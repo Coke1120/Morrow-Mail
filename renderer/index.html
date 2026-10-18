@@ -1,0 +1,654 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data: https: http:;" />
+    <title>Morrow Mail</title>
+    <link rel="icon" href="./morrow-icon.svg" />
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body data-ui="first-party">
+    <div class="app">
+    <nav class="rail" aria-label="Morrow Mail">
+      <img class="rail-logo" src="./morrow-icon.svg" width="36" height="36" alt="" title="Morrow Mail" aria-hidden="true" />
+      <div class="rail-rule" aria-hidden="true"></div>
+      <button type="button" class="rail-btn" id="rail-agent" aria-current="false" aria-label="Agent" title="Agent">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path fill="currentColor" d="M12 3a3 3 0 0 1 3 3v1h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2V6a3 3 0 0 1 3-3Zm-1 4h2V6a1 1 0 1 0-2 0v1Zm-4 3v9h10V10H7Zm2 2h2v2H9v-2Zm4 0h2v2h-2v-2Z" />
+        </svg>
+        <span class="sr">Agent</span>
+      </button>
+      <button type="button" class="rail-btn" id="rail-mail" aria-current="page" aria-label="Mail" title="Mail">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path fill="currentColor" d="M3.5 6.2 12 12.2l8.5-6V17a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3.5 17V6.2Zm1.7-.7h13.6L12 10.6 5.2 5.5Z" />
+        </svg>
+        <span class="sr">Mail</span>
+      </button>
+      <button type="button" class="rail-btn" id="rail-calendar" aria-current="false" aria-label="Calendar" title="Calendar">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path fill="currentColor" d="M7 2h2v2h6V2h2v2h3v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4h3V2Zm11 8H6v10h12V10Z" />
+        </svg>
+        <span class="sr">Calendar</span>
+      </button>
+      <button type="button" class="rail-btn" id="rail-brain" aria-current="false" aria-label="Email Brain" title="Email Brain">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path fill="currentColor" d="M8.5 4A3.5 3.5 0 0 0 5 7.5c0 .6.1 1.2.4 1.7A3 3 0 0 0 4 11.5a3 3 0 0 0 2.2 2.9A3 3 0 0 0 8 19h3V4.3A3.5 3.5 0 0 0 8.5 4Zm7 0A3.5 3.5 0 0 0 13 4.3V19h3a3 3 0 0 0 1.8-4.6A3 3 0 0 0 20 11.5a3 3 0 0 0-1.4-2.3c.3-.5.4-1.1.4-1.7A3.5 3.5 0 0 0 15.5 4Z" />
+        </svg>
+        <span class="sr">Brain</span>
+      </button>
+    </nav>
+    <div class="workspace">
+    <header>
+      <h1 class="sr">Morrow Mail</h1>
+      <div class="leading">
+        <button type="button" class="primary" id="compose-open">
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+            <path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" />
+          </svg>
+          New Mail
+        </button>
+      </div>
+      <div class="actions">
+        <button type="button" class="ghost icon-label" id="refresh" aria-label="Sync mail">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <polyline points="1 20 1 14 7 14"></polyline>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"></path>
+            <path d="M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+          </svg>
+          <span>Sync</span>
+        </button>
+        <button type="button" class="ghost icon-label" id="settings-open">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>Settings</span>
+        </button>
+        <form id="search-form" role="search">
+          <label class="sr" for="search-query">Search all mail</label>
+          <input id="search-query" type="search" placeholder="Search all mail" title="Search synced subject, from, and body" autocomplete="off" spellcheck="false" />
+        </form>
+      </div>
+    </header>
+    <div id="notice">
+      <p id="status" role="status"></p>
+      <button type="button" class="ghost" id="undo" hidden>Undo</button>
+      <button type="button" class="ghost" id="undo-send" hidden>Undo send</button>
+    </div>
+    <div class="stage">
+    <div class="stage-main">
+    <div class="shell" id="shell">
+      <div class="side">
+        <div id="side-mail" class="side-pane">
+          <nav id="folders" aria-label="Folders"></nav>
+        <div id="updates" role="region" aria-label="Updates">
+          <p id="product-name" class="product-name">Morrow Mail</p>
+          <p id="banner"></p>
+          <p id="version"></p>
+          <p id="update-status" role="status"></p>
+          <button type="button" class="ghost" id="update-check">Check for updates</button>
+            <button type="button" class="ghost" id="update-install" hidden>Install</button>
+          </div>
+        </div>
+      </div>
+      <div class="split" data-split="folders" role="separator" aria-orientation="vertical" aria-label="Resize folders" tabindex="0"></div>
+      <div id="messages" aria-label="Messages">
+        <div class="list-head" id="list-head">
+          <div class="list-tools">
+            <h2 class="list-title" id="list-title">Messages</h2>
+            <button type="button" class="select-visible" id="select-visible" aria-label="Select all visible messages">Select all</button>
+          </div>
+          <div id="selection-bar" class="selection-bar" hidden>
+            <p id="selection-count">0 selected</p>
+            <div id="selection-actions" class="selection-actions" role="toolbar" aria-label="Selected messages"></div>
+          </div>
+          <div id="list-chips" class="chips" role="group" aria-label="Primary folders" hidden></div>
+          <div class="list-filter">
+            <label class="sr" for="list-filter">Filter loaded messages</label>
+            <input id="list-filter" data-testid="list-filter" type="search" placeholder="Filter subject, from, snippet" autocomplete="off" spellcheck="false" />
+            <p class="list-filter-note">Loaded messages only. Does not search the server. Toolbar search uses the local index.</p>
+          </div>
+        </div>
+      </div>
+      <div class="split" data-split="messages" role="separator" aria-orientation="vertical" aria-label="Resize message list" tabindex="0"></div>
+      <article id="reader" aria-label="Message"></article>
+    </div>
+    <section id="calendar-panel" hidden aria-label="Calendar">
+      <div class="calendar-bar">
+        <button type="button" class="ghost" id="calendar-prev">Previous month</button>
+        <h2 id="calendar-heading">Calendar</h2>
+        <button type="button" class="ghost" id="calendar-next">Next month</button>
+        <button type="button" class="ghost" id="calendar-today">Today</button>
+        <label class="sr" for="calendar-account">Account</label>
+        <select id="calendar-account"></select>
+        <button type="button" class="ghost" id="calendar-grant">Grant calendar access</button>
+      </div>
+      <p id="calendar-status" role="status"></p>
+      <div id="calendar-layout" hidden>
+        <div id="calendar-body"></div>
+        <div id="calendar-side">
+          <h3>Agenda</h3>
+          <div id="calendar-agenda"></div>
+        </div>
+      </div>
+      <div id="calendar-detail" hidden></div>
+      <form id="calendar-create" hidden>
+        <label for="calendar-pick">Calendar</label>
+        <select id="calendar-pick"></select>
+        <label for="calendar-event-title">Title</label>
+        <input id="calendar-event-title" type="text" maxlength="200" />
+        <label for="calendar-location">Location <span class="optional">(optional)</span></label>
+        <input id="calendar-location" type="text" maxlength="200" />
+        <label for="calendar-start">Start</label>
+        <input id="calendar-start" type="datetime-local" />
+        <label for="calendar-end">End</label>
+        <input id="calendar-end" type="datetime-local" />
+        <div class="row">
+          <button type="submit" class="primary">Add event</button>
+        </div>
+      </form>
+    </section>
+    <section id="agent-panel" class="primary-space" hidden aria-label="Agent">
+      <div class="space-head">
+        <div>
+          <p class="space-kicker">Morrow Mail</p>
+          <h2 id="agent-greeting">Agent</h2>
+        </div>
+        <div class="row space-actions">
+          <button type="button" class="ghost" id="agent-triage">Refresh todos</button>
+          <button type="button" class="ghost" id="agent-manage-skills">Manage Skills</button>
+        </div>
+      </div>
+      <p id="agent-status" role="status"></p>
+      <p id="agent-context" class="hint"></p>
+      <div class="agent-scroll">
+        <div id="agent-home" aria-label="Suggested todos"></div>
+        <div id="agent-sections" class="agent-thread" role="log" aria-live="polite"></div>
+      </div>
+      <div id="agent-skill-chips" aria-label="Home skill shortcuts"></div>
+      <details id="agent-tools">
+        <summary>Skills and history</summary>
+        <p class="hint">Only when I ask, or on a saved interval or cron schedule. Auto-execute is off. A schedule runs in the background and does not send mail. Pause stops it. Drafts stay in compose until you send them yourself.</p>
+        <p id="agent-skill-status" role="status"></p>
+        <div id="agent-result" hidden></div>
+        <label for="agent-contact">Person <span class="optional">(Brief This Person)</span></label>
+        <input id="agent-contact" type="email" spellcheck="false" autocomplete="off" placeholder="name@example.com" />
+        <h3 id="agent-skills-title">Home skills</h3>
+        <div id="studio-home"></div>
+        <h3>Library skills</h3>
+        <div id="studio-library"></div>
+        <section id="agent-proposals-wrap" aria-labelledby="agent-proposals-title">
+          <h3 id="agent-proposals-title">Proposed moves</h3>
+          <p class="hint">Nothing moves until you confirm. Auto-run is off.</p>
+          <div id="agent-proposals"></div>
+        </section>
+        <h3 id="agent-history-title">Run history</h3>
+        <div id="agent-history"></div>
+        <label for="agent-memory">Notes for the agent</label>
+        <textarea id="agent-memory" maxlength="2000" placeholder="Standing notes. Saved on this computer."></textarea>
+        <div class="row">
+          <button type="button" class="ghost" id="agent-memory-save">Save notes</button>
+        </div>
+        <p id="agent-memory-status" role="status"></p>
+      </details>
+      <form id="agent-composer" class="agent-composer">
+        <label class="sr" for="agent-input">Message the agent</label>
+        <textarea id="agent-input" rows="2" maxlength="2000" placeholder="Ask Morrow Mail…"></textarea>
+        <button type="submit" class="primary" id="agent-send">Ask</button>
+      </form>
+    </section>
+    <section id="brain" class="primary-space" hidden aria-labelledby="brain-title">
+      <div class="brain-head">
+        <div>
+          <p class="space-kicker">Email Brain</p>
+          <h2 id="brain-title">Email Brain</h2>
+        </div>
+        <button type="button" class="ghost" id="brain-close">Mail</button>
+      </div>
+      <div class="brain-tabs" id="brain-tabs" role="tablist" aria-label="Email Brain sections">
+        <button type="button" class="brain-tab" role="tab" id="brain-tab-profile" aria-controls="brain-profile" aria-selected="true">Profile</button>
+        <button type="button" class="brain-tab" role="tab" id="brain-tab-categories" aria-controls="brain-categories" aria-selected="false" tabindex="-1">Categories</button>
+        <button type="button" class="brain-tab" role="tab" id="brain-tab-skills" aria-controls="brain-skills" aria-selected="false" tabindex="-1">Skills</button>
+        <button type="button" class="brain-tab" role="tab" id="brain-tab-rules" aria-controls="brain-rules" aria-selected="false" tabindex="-1">Rules</button>
+      </div>
+      <section id="brain-profile" role="tabpanel" aria-labelledby="brain-tab-profile">
+        <p id="brain-status" role="status"></p>
+        <div id="brain-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span></span></div>
+        <dl id="brain-meta" class="brain-meta" hidden></dl>
+        <div id="brain-sections"></div>
+        <section id="brain-activity" aria-label="Recent updates" hidden>
+          <h3>Recent updates</h3>
+          <div id="brain-activity-list"></div>
+        </section>
+        <form id="brain-rule-form">
+          <label for="brain-rule">Writing rule</label>
+          <input id="brain-rule" type="text" autocomplete="off" />
+          <div class="row">
+            <button type="submit" class="primary" id="brain-add">Add</button>
+            <button type="button" class="ghost" id="brain-cancel" hidden>Cancel</button>
+            <button type="button" class="ghost" id="brain-refresh">Refresh</button>
+            <button type="button" class="ghost" id="brain-rebuild">Rebuild</button>
+          </div>
+        </form>
+        <label for="brain-fix-note">Fix note <span class="optional">(optional)</span></label>
+        <input id="brain-fix-note" type="text" autocomplete="off" />
+        <p class="hint">Fix rewrites a learned row. Forget removes it. A missing AI key points to Morrow Mail → AI Setup. Rebuild uses a connected mailbox and never sample mail.</p>
+      </section>
+      <section id="brain-categories" role="tabpanel" aria-labelledby="brain-tab-categories" hidden>
+        <h3 id="brain-categories-title">Categories</h3>
+        <p class="hint">Edits stay here until Save. Drag a row to reorder. The next Agent home uses the saved list. Add with AI and Fix need an API key.</p>
+        <p id="brain-category-defaults" class="hint"></p>
+        <p id="brain-category-status" role="status"></p>
+        <div id="brain-category-list"></div>
+        <form id="brain-category-form">
+          <label for="brain-category-name">Name</label>
+          <input id="brain-category-name" type="text" autocomplete="off" />
+          <label for="brain-category-description">Description</label>
+          <input id="brain-category-description" type="text" autocomplete="off" />
+          <label class="check" for="brain-category-collapse"><input id="brain-category-collapse" type="checkbox" /> Collapse view</label>
+          <div class="row">
+            <button type="submit" class="primary" id="brain-category-add">Add</button>
+            <button type="button" class="ghost" id="brain-category-cancel" hidden>Cancel</button>
+            <button type="button" class="primary" id="brain-category-save">Save categories</button>
+            <button type="button" class="ghost" id="brain-category-defaults-btn" hidden>Use defaults</button>
+          </div>
+        </form>
+        <form id="brain-category-ai-form">
+          <label for="brain-category-prompt">Describe a category</label>
+          <input id="brain-category-prompt" type="text" autocomplete="off" />
+          <div class="row">
+            <button type="submit" class="ghost" id="brain-category-ai">Add with AI</button>
+          </div>
+        </form>
+      </section>
+      <section id="brain-skills" role="tabpanel" aria-labelledby="brain-tab-skills" hidden>
+        <h3 id="brain-skills-title">Skills</h3>
+        <p class="hint">Only when I ask, unless you save an interval or cron schedule. A schedule runs in the background while Morrow Mail is open and does not block the window. Pause keeps it from firing. Nothing is sent.</p>
+        <p id="brain-skill-status" role="status"></p>
+        <div id="brain-skill-result"></div>
+        <h3>Home skills</h3>
+        <div id="brain-home-skills"><p class="hint">Loading skills…</p></div>
+        <h3>Library skills</h3>
+        <div id="brain-library-skills"><p class="hint">Loading skills…</p></div>
+      </section>
+      <section id="brain-rules" role="tabpanel" aria-labelledby="brain-tab-rules" hidden>
+        <h3 id="brain-rules-title">Inbox rules</h3>
+        <p class="hint" id="inbox-rules-note">Match mail, then mark it, file it, or trash it. Gmail and Outlook keep the rule on the provider. Other accounts run it here when new Inbox mail arrives.</p>
+        <p id="inbox-rules-status" role="status"></p>
+        <div id="inbox-rules-list"></div>
+        <form id="inbox-rule-form">
+          <div id="inbox-rule-name-field">
+            <label for="inbox-rule-name">Name</label>
+            <input id="inbox-rule-name" type="text" maxlength="200" autocomplete="off" />
+          </div>
+          <div id="inbox-rule-enabled-field">
+            <label class="check" for="inbox-rule-enabled"><input id="inbox-rule-enabled" type="checkbox" checked /> Enabled</label>
+          </div>
+          <label for="inbox-rule-from">From contains</label>
+          <input id="inbox-rule-from" type="text" maxlength="200" autocomplete="off" />
+          <label for="inbox-rule-to">To contains</label>
+          <input id="inbox-rule-to" type="text" maxlength="200" autocomplete="off" />
+          <label for="inbox-rule-subject">Subject contains</label>
+          <input id="inbox-rule-subject" type="text" maxlength="200" autocomplete="off" />
+          <label for="inbox-rule-text">Text contains</label>
+          <input id="inbox-rule-text" type="text" maxlength="200" autocomplete="off" />
+          <label for="inbox-rule-attachment">Attachment</label>
+          <select id="inbox-rule-attachment">
+            <option value="">Any</option>
+            <option value="yes">Has attachment</option>
+            <option value="no">No attachment</option>
+          </select>
+          <div id="inbox-rule-actions">
+            <label class="check" for="inbox-rule-read"><input id="inbox-rule-read" type="checkbox" /> Mark read</label>
+            <label class="check" id="inbox-rule-star-field" for="inbox-rule-star"><input id="inbox-rule-star" type="checkbox" /> Star</label>
+            <label class="check" for="inbox-rule-archive"><input id="inbox-rule-archive" type="checkbox" /> Archive</label>
+            <label class="check" for="inbox-rule-trash"><input id="inbox-rule-trash" type="checkbox" /> Trash</label>
+            <label class="check" id="inbox-rule-stop-field" for="inbox-rule-stop"><input id="inbox-rule-stop" type="checkbox" checked /> Stop after this rule</label>
+          </div>
+          <label for="inbox-rule-move">Move to</label>
+          <select id="inbox-rule-move"></select>
+          <div id="inbox-rule-label-field">
+            <label for="inbox-rule-label">Also label</label>
+            <select id="inbox-rule-label"></select>
+          </div>
+          <div class="row">
+            <button type="submit" class="primary" id="inbox-rule-save">Add rule</button>
+            <button type="button" class="ghost" id="inbox-rule-cancel" hidden>Cancel</button>
+          </div>
+        </form>
+        <div class="row">
+          <button type="button" class="ghost" id="inbox-rule-grant" hidden>Grant inbox rules</button>
+        </div>
+      </section>
+    </section>
+    </div>
+    </div>
+    </div>
+    </div>
+
+    <dialog id="connect" aria-labelledby="connect-title">
+      <form id="connect-form">
+        <h2 id="connect-title">Connect account</h2>
+        <p class="hint">IMAP password, or Google / Microsoft in the browser. Labels, inbox rules, and calendar each ask for their own consent. The password stays in this app's keychain.</p>
+        <label for="profile">Provider</label>
+        <select id="profile" name="profile"></select>
+        <div id="custom-fields" hidden>
+          <label for="imap-host">IMAP host</label>
+          <input id="imap-host" name="imap-host" spellcheck="false" autocomplete="off" />
+          <label for="imap-port">IMAP port</label>
+          <input id="imap-port" name="imap-port" inputmode="numeric" value="993" />
+          <label class="check" for="imap-tls"><input id="imap-tls" type="checkbox" checked /> IMAP TLS</label>
+          <label for="smtp-host">SMTP host</label>
+          <input id="smtp-host" name="smtp-host" spellcheck="false" autocomplete="off" />
+          <label for="smtp-port">SMTP port</label>
+          <input id="smtp-port" name="smtp-port" inputmode="numeric" value="465" />
+          <label class="check" for="smtp-tls"><input id="smtp-tls" type="checkbox" checked /> SMTP TLS</label>
+        </div>
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="username" spellcheck="false" required />
+        <label for="username">Username <span class="optional">(optional)</span></label>
+        <input id="username" name="username" autocomplete="off" spellcheck="false" />
+        <label for="password">Password or app password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required />
+        <div class="row">
+          <button type="submit" class="primary" id="connect-submit">Connect</button>
+          <button type="button" class="ghost" id="oauth-google">Google</button>
+          <button type="button" class="ghost" id="oauth-microsoft">Microsoft</button>
+          <button type="button" class="ghost" id="connect-close">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="compose" aria-labelledby="compose-title" data-quote="off" data-layout="" data-quote-collapsed="false">
+      <form id="compose-form">
+        <div class="compose-head">
+          <h2 id="compose-title">New message</h2>
+          <button type="button" class="ghost icon-label" id="compose-quote-toggle" hidden aria-pressed="false">
+            <svg class="quote-icon quote-icon-hide" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+              <line x1="1" y1="1" x2="23" y2="23"></line>
+            </svg>
+            <svg class="quote-icon quote-icon-show" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+            <span id="compose-quote-toggle-label">Show quoted message</span>
+          </button>
+        </div>
+        <p id="compose-note" class="hint"></p>
+        <div id="compose-split" class="compose-split">
+          <section id="compose-quote" class="compose-quote" aria-label="Quoted message" hidden>
+            <div class="compose-quote-head">
+              <p class="compose-quote-label" id="compose-quote-label">Original message</p>
+              <button type="button" class="ghost icon-label" id="compose-quote-collapse" aria-expanded="true" aria-controls="compose-quote-body">
+                <svg class="quote-chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+                <span id="compose-quote-collapse-label">Collapse</span>
+              </button>
+            </div>
+            <div id="compose-quote-body" class="compose-quote-body"></div>
+          </section>
+          <div id="compose-split-handle" class="compose-split-handle" role="separator" aria-orientation="vertical" aria-label="Resize quoted message" aria-valuemin="220" aria-valuemax="720" aria-valuenow="420" tabindex="0" hidden></div>
+          <div class="compose-draft">
+            <p id="compose-quote-note" class="hint" hidden>The quoted message is included when you save or send.</p>
+        <div class="compose-fields">
+          <div class="field-row">
+            <label for="compose-to">To</label>
+            <input id="compose-to" type="text" autocomplete="email" spellcheck="false" />
+          </div>
+          <div class="field-row">
+            <label for="compose-cc">Cc</label>
+            <input id="compose-cc" type="text" autocomplete="email" spellcheck="false" />
+          </div>
+          <div class="field-row">
+            <label for="compose-bcc">Bcc</label>
+            <input id="compose-bcc" type="text" autocomplete="email" spellcheck="false" />
+          </div>
+          <div class="field-row">
+            <label for="compose-subject">Subject</label>
+            <input id="compose-subject" type="text" />
+          </div>
+        </div>
+        <label class="sr" for="compose-body">Message</label>
+        <textarea id="compose-body" placeholder="Message"></textarea>
+        <div class="ai-write">
+          <label for="ai-mode">AI write</label>
+          <select id="ai-mode">
+            <option value="rewrite">Rewrite</option>
+            <option value="continue">Continue</option>
+            <option value="custom">Custom</option>
+          </select>
+          <label class="sr" for="ai-prompt">Prompt</label>
+          <input id="ai-prompt" type="text" placeholder="Prompt" />
+          <button type="button" class="ghost" id="ai-generate">Generate</button>
+          <button type="button" class="ghost" id="ai-cancel" hidden>Cancel</button>
+          <p id="ai-write-error" class="error" role="status" hidden></p>
+        </div>
+        <div class="signature-head">
+          <label for="signature">Signature</label>
+          <button type="button" class="ghost" id="signatures-from-compose">Signatures</button>
+        </div>
+        <select id="signature" hidden></select>
+        <p id="signature-empty" class="hint" hidden>No signatures.</p>
+        <label for="schedule-preset">Send later</label>
+        <select id="schedule-preset">
+          <option value="1h">In 1 hour</option>
+          <option value="tonight">Tonight</option>
+          <option value="morning">Tomorrow morning</option>
+          <option value="custom">Pick a time</option>
+        </select>
+        <label for="schedule-at" id="schedule-at-label" hidden>Date and time</label>
+        <input id="schedule-at" type="datetime-local" hidden />
+        <p id="scheduled-heading" class="hint">Scheduled</p>
+        <ul id="scheduled" aria-labelledby="scheduled-heading"></ul>
+        <p class="hint" id="schedule-note">Sends while the app is open. If Morrow Mail is closed at that time, it sends the next time you open it.</p>
+          </div>
+        </div>
+        <div class="row">
+          <button type="submit" class="primary" id="compose-send">Send</button>
+          <button type="button" class="ghost" id="compose-schedule">Schedule send</button>
+          <button type="button" class="ghost" id="compose-save">Save draft</button>
+          <button type="button" class="ghost" id="compose-close">Close</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="signatures" aria-labelledby="signatures-title">
+      <div class="dialog-body">
+      <div class="sheet-head">
+        <h2 id="signatures-title">Signatures</h2>
+        <button type="button" class="ghost" id="signatures-close">Close</button>
+      </div>
+      <div class="settings-layout">
+        <div>
+          <p class="hint">Saved on this computer for the selected account. They are not stored on the mail server.</p>
+          <p id="signatures-status" role="status"></p>
+          <div id="signature-list"></div>
+        </div>
+        <form id="signature-form">
+          <label for="signature-name">Name</label>
+          <input id="signature-name" type="text" autocomplete="off" />
+          <label for="signature-body">Text</label>
+          <textarea id="signature-body"></textarea>
+          <label class="check" for="signature-html"><input id="signature-html" type="checkbox" /> HTML</label>
+          <label class="check" for="signature-default"><input id="signature-default" type="checkbox" /> Default for this account</label>
+          <div class="row">
+            <button type="submit" class="primary" id="signature-save">Add</button>
+            <button type="button" class="ghost" id="signature-cancel" hidden>Cancel</button>
+          </div>
+        </form>
+      </div>
+      </div>
+    </dialog>
+    <dialog id="settings" aria-labelledby="settings-title">
+      <div class="dialog-body">
+      <div class="sheet-head">
+        <h2 id="settings-title">Settings</h2>
+        <button type="button" class="ghost" id="settings-close">Close</button>
+      </div>
+      <div class="settings-layout">
+        <section aria-labelledby="settings-prefs-title">
+          <h3 id="settings-prefs-title">Preferences</h3>
+          <div id="prefs">
+            <div class="field">
+              <label for="pref-theme">Theme</label>
+              <select id="pref-theme">
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="pref-accent">Accent</label>
+              <input id="pref-accent" type="text" maxlength="7" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="pref-undo">Undo send (seconds)</label>
+              <input id="pref-undo" type="number" min="0" max="30" step="1" />
+            </div>
+            <div class="checks">
+              <label class="check" for="pref-conversation"><input id="pref-conversation" type="checkbox" /> Conversation view</label>
+              <label class="check" for="pref-images"><input id="pref-images" type="checkbox" /> Load remote images</label>
+              <label class="check" for="pref-snooze"><input id="pref-snooze" type="checkbox" /> Snooze</label>
+              <label class="check" for="pref-ai-reply"><input id="pref-ai-reply" type="checkbox" /> Open AI write on reply</label>
+              <label class="check" for="pref-folder-chips"><input id="pref-folder-chips" type="checkbox" /> Folder chips</label>
+              <label class="check" for="pref-gmail-folders"><input id="pref-gmail-folders" type="checkbox" /> Gmail folders expanded</label>
+              <label class="check" for="pref-outlook-folders"><input id="pref-outlook-folders" type="checkbox" /> Outlook folders expanded</label>
+            </div>
+            <p id="settings-status" role="status"></p>
+          </div>
+        </section>
+        <section aria-labelledby="settings-ai-title">
+          <h3 id="settings-ai-title">AI</h3>
+          <div id="ai-fields">
+            <label for="ai-base">Base URL</label>
+            <input id="ai-base" type="text" spellcheck="false" autocomplete="off" />
+            <label for="ai-model">Model id</label>
+            <input id="ai-model" type="text" list="ai-model-list" spellcheck="false" autocomplete="off" />
+            <datalist id="ai-model-list"></datalist>
+            <label for="ai-key">API key</label>
+            <input id="ai-key" type="password" spellcheck="false" autocomplete="off" />
+            <div class="row">
+              <button type="button" class="primary" id="ai-save">Save AI</button>
+              <button type="button" class="ghost" id="ai-fetch">Fetch models</button>
+              <button type="button" class="ghost" id="ai-test">Test connection</button>
+            </div>
+            <p id="ai-status" role="status"></p>
+          </div>
+          <h3 id="settings-mailbox-title">Mailbox</h3>
+          <ul id="settings-accounts" class="settings-accounts" aria-label="Mailbox push"></ul>
+          <div class="row mailbox-actions" role="group" aria-labelledby="settings-mailbox-title">
+            <button type="button" class="ghost icon-label" id="inbox-rules-open">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon>
+              </svg>
+              <span>Inbox rules</span>
+            </button>
+            <button type="button" class="ghost icon-label" id="signatures-open">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+              </svg>
+              <span>Signatures</span>
+            </button>
+            <button type="button" class="ghost icon-label" id="connect-open">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+              </svg>
+              <span>Connect account</span>
+            </button>
+            <button type="button" class="ghost icon-label" id="remove" disabled>
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6"></polyline>
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                <line x1="10" y1="11" x2="10" y2="17"></line>
+                <line x1="14" y1="11" x2="14" y2="17"></line>
+              </svg>
+              <span>Remove account</span>
+            </button>
+          </div>
+        </section>
+        <section id="settings-ooo" aria-labelledby="settings-ooo-title">
+          <h3 id="settings-ooo-title">Out of Office</h3>
+          <p id="ooo-account" class="hint"></p>
+          <p id="ooo-note" class="hint"></p>
+          <div class="row">
+            <button type="button" class="ghost" id="ooo-refresh">Refresh provider settings</button>
+            <button type="button" class="ghost" id="ooo-grant" hidden>Allow Out of Office settings…</button>
+            <a id="ooo-provider-link" href="https://mail.google.com/mail/u/0/#settings/general" target="_blank" rel="noreferrer" hidden>Open provider settings</a>
+          </div>
+          <div id="ooo-fields" hidden>
+            <label for="ooo-mode">Automatic replies
+              <select id="ooo-mode">
+                <option value="disabled">Disabled</option>
+                <option value="always">Always enabled</option>
+                <option value="scheduled">Scheduled</option>
+              </select>
+            </label>
+            <div id="ooo-schedule" hidden>
+              <label for="ooo-start">Start <input id="ooo-start" type="datetime-local" /></label>
+              <label for="ooo-end">End <input id="ooo-end" type="datetime-local" /></label>
+            </div>
+            <label for="ooo-subject" id="ooo-subject-label">Subject prefix <input id="ooo-subject" type="text" maxlength="200" autocomplete="off" /></label>
+            <label for="ooo-message" id="ooo-message-label"><span id="ooo-message-caption">Reply message</span> <textarea id="ooo-message" rows="5" maxlength="10000"></textarea></label>
+            <label for="ooo-audience" id="ooo-audience-label">Reply audience
+              <select id="ooo-audience">
+                <option value="none">No external replies</option>
+                <option value="contacts">Contacts only</option>
+                <option value="all">All senders</option>
+              </select>
+            </label>
+            <label for="ooo-external" id="ooo-external-label">External reply message <textarea id="ooo-external" rows="5" maxlength="10000"></textarea></label>
+            <label class="check" id="ooo-domain-label" for="ooo-domain"><input id="ooo-domain" type="checkbox" /> Only my Google Workspace domain</label>
+            <p id="ooo-help" class="hint"></p>
+            <div class="row">
+              <button type="button" class="primary" id="ooo-save">Save and enable…</button>
+              <button type="button" class="ghost" id="ooo-disable">Disable automatic replies…</button>
+            </div>
+          </div>
+          <p id="ooo-status" role="status"></p>
+        </section>
+      </div>
+      <p class="hint">The API key stays in local AI config, the same store as Morrow Mail → AI Setup. Leave the key blank to keep the saved one. Fetch models uses this form, or the saved key when the box is blank. Test connection uses the saved config — Save AI first if you changed these fields. Preferences are saved on this computer.</p>
+      </div>
+    </dialog>
+    <dialog id="move-picker" aria-labelledby="move-picker-title">
+      <form id="move-picker-form">
+        <h2 id="move-picker-title">Move</h2>
+        <p id="move-picker-source"></p>
+        <label for="move-picker-filter">Filter</label>
+        <div class="move-filter">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></line>
+          </svg>
+          <input id="move-picker-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by path" />
+        </div>
+        <div id="move-picker-tree" role="tree" aria-label="Destinations"></div>
+        <p id="move-picker-preview"></p>
+        <div class="row">
+          <button type="submit" class="primary" id="move-picker-ok">Move</button>
+          <button type="button" class="ghost" id="move-picker-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="confirm" aria-labelledby="confirm-title">
+      <form id="confirm-form">
+        <h2 id="confirm-title">Confirm</h2>
+        <p id="confirm-body"></p>
+        <div id="confirm-field" hidden>
+          <label for="confirm-name">Name</label>
+          <input id="confirm-name" type="text" maxlength="200" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="row">
+          <button type="submit" class="primary" id="confirm-ok">Confirm</button>
+          <button type="button" class="ghost" id="confirm-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <script src="./motion.bundle.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>

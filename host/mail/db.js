@@ -1,0 +1,1424 @@
+const fs = require("fs");
+const path = require("path");
+
+let db = null;
+let filePath = "";
+
+function all(sql, params = []) {
+  const stmt = db.prepare(sql);
+  stmt.bind(params);
+  const rows = [];
+  while (stmt.step()) rows.push(stmt.getAsObject());
+  stmt.free();
+  return rows;
+}
+
+function get(sql, params = []) {
+  return all(sql, params)[0] || null;
+}
+
+function run(sql, params = []) {
+  db.run(sql, params);
+}
+
+function persist() {
+  const data = db.export();
+  const tmp = `${filePath}.tmp`;
+  fs.writeFileSync(tmp, Buffer.from(data), { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+  fs.chmodSync(filePath, 0o600);
+}
+
+function transaction(fn) {
+  run("BEGIN");
+  try {
+    const value = fn();
+    run("COMMIT");
+    persist();
+    return value;
+  } catch (error) {
+    try { run("ROLLBACK"); } catch { /* already closed */ }
+    throw error;
+  }
+}
+
+function migrate() {
+  run(`CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    username TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    imap_host TEXT NOT NULL,
+    imap_port INTEGER NOT NULL,
+    imap_tls INTEGER NOT NULL,
+    smtp_host TEXT NOT NULL,
+    smtp_port INTEGER NOT NULL,
+    smtp_tls INTEGER NOT NULL,
+    delimiter TEXT NOT NULL DEFAULT '/',
+    auth_error TEXT,
+    created_at INTEGER NOT NULL,
+    display_name TEXT
+  )`);
+  
+  try {
+    const cols = all("PRAGMA table_info(accounts)").map((row) => row.name);
+    if (!cols.includes("auth_kind")) {
+      run("ALTER TABLE accounts ADD COLUMN auth_kind TEXT NOT NULL DEFAULT 'password'");
+    }
+    if (!cols.includes("display_name")) {
+      run("ALTER TABLE accounts ADD COLUMN display_name TEXT");
+    }
+  } catch { /* fresh DB */ }
+
+  run(`CREATE TABLE IF NOT EXISTS folders (
+    account_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    well_known TEXT,
+    uid_validity INTEGER,
+    unread INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    synced_at INTEGER,
+    uid_cursor INTEGER NOT NULL DEFAULT 0,
+    window_done INTEGER NOT NULL DEFAULT 0,
+    sync_horizon_days INTEGER,
+    PRIMARY KEY (account_id, path)
+  )`);
+  run(`CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    folder_path TEXT NOT NULL,
+    uid INTEGER NOT NULL,
+    uid_validity INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    rfc_message_id TEXT,
+    in_reply_to TEXT,
+    subject TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '',
+    from_addr TEXT NOT NULL DEFAULT '',
+    to_json TEXT NOT NULL DEFAULT '[]',
+    cc_json TEXT NOT NULL DEFAULT '[]',
+    bcc_json TEXT NOT NULL DEFAULT '[]',
+    date_iso TEXT NOT NULL,
+    list_sort_ts INTEGER NOT NULL,
+    unread INTEGER NOT NULL DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0,
+    is_draft INTEGER NOT NULL DEFAULT 0,
+    has_attachments INTEGER NOT NULL DEFAULT 0,
+    html_body TEXT,
+    text_body TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    body_complete INTEGER NOT NULL DEFAULT 0
+  )`);
+  try {
+    const folderCols = all("PRAGMA table_info(folders)").map((row) => row.name);
+    if (!folderCols.includes("uid_cursor")) {
+      run("ALTER TABLE folders ADD COLUMN uid_cursor INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!folderCols.includes("window_done")) {
+      run("ALTER TABLE folders ADD COLUMN window_done INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!folderCols.includes("sync_horizon_days")) {
+      run("ALTER TABLE folders ADD COLUMN sync_horizon_days INTEGER");
+    }
+  } catch { /* fresh table already has the columns */ }
+
+  run(`CREATE INDEX IF NOT EXISTS messages_folder ON messages(account_id, folder_path, list_sort_ts)`);
+  run(`CREATE INDEX IF NOT EXISTS messages_thread ON messages(account_id, thread_id)`);
+  run(`CREATE TABLE IF NOT EXISTS snooze (
+    account_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    until_iso TEXT NOT NULL,
+    PRIMARY KEY (account_id, thread_id)
+  )`);
+  run(`CREATE TABLE IF NOT EXISTS blobs (
+    id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    data BLOB NOT NULL
+  )`);
+  run(`CREATE TABLE IF NOT EXISTS ops (
+    id TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL
+  )`);
+  run(`CREATE TABLE IF NOT EXISTS signatures (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    body_text TEXT,
+    body_html TEXT,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`);
+  run(`CREATE INDEX IF NOT EXISTS signatures_account ON signatures(account_id, created_at)`);
+  run(`CREATE TABLE IF NOT EXISTS scheduled_sends (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    send_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    created_at INTEGER NOT NULL
+  )`);
+  run(`CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled_sends(status, send_at)`);
+  run(`CREATE TABLE IF NOT EXISTS inbox_rules (
+    account_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    match_json TEXT NOT NULL,
+    actions_json TEXT NOT NULL,
+    since_uid INTEGER NOT NULL DEFAULT 0,
+    position INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, id)
+  )`);
+  run(`CREATE INDEX IF NOT EXISTS inbox_rules_account ON inbox_rules(account_id, position)`);
+  ensureSearchIndex();
+}
+
+async function open(target) {
+  const initSqlJs = require("sql.js");
+  const wasmDir = path.dirname(require.resolve("sql.js"));
+  const SQL = await initSqlJs({ locateFile: (name) => path.join(wasmDir, name) });
+  filePath = target;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (fs.existsSync(target)) db = new SQL.Database(fs.readFileSync(target));
+  else db = new SQL.Database();
+  migrate();
+  persist();
+}
+
+function close() {
+  if (!db) return;
+  try { persist(); } catch { /* the test may already have removed the dir */ }
+  db.close();
+  db = null;
+}
+
+function hasAccounts() {
+  if (!db) return false;
+  return get("SELECT COUNT(*) AS n FROM accounts").n > 0;
+}
+
+function listAccountRows() {
+  return all("SELECT * FROM accounts ORDER BY created_at ASC, id ASC");
+}
+
+function accountById(id) {
+  if (!id) return null;
+  return get("SELECT * FROM accounts WHERE id = ?", [id]);
+}
+
+function accountByEmail(email) {
+  return get("SELECT * FROM accounts WHERE lower(email) = lower(?)", [email]);
+}
+
+function insertAccount(row) {
+  transaction(() => {
+    run(
+      `INSERT INTO accounts (
+        id, email, username, profile, imap_host, imap_port, imap_tls,
+        smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, auth_kind, display_name
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+      [
+        row.id, row.email, row.username, row.profile,
+        row.imapHost, row.imapPort, row.imapTls ? 1 : 0,
+        row.smtpHost, row.smtpPort, row.smtpTls ? 1 : 0,
+        row.delimiter || "/", row.createdAt,
+        row.authKind || "password",
+        row.displayName || null,
+      ]
+    );
+  });
+}
+
+function updateAccountLogin(id, row) {
+  transaction(() => {
+    run(
+      `UPDATE accounts SET
+        username = ?, profile = ?, imap_host = ?, imap_port = ?, imap_tls = ?,
+        smtp_host = ?, smtp_port = ?, smtp_tls = ?, auth_error = NULL,
+        auth_kind = COALESCE(?, auth_kind),
+        display_name = COALESCE(?, display_name)
+      WHERE id = ?`,
+      [
+        row.username, row.profile, row.imapHost, row.imapPort, row.imapTls ? 1 : 0,
+        row.smtpHost, row.smtpPort, row.smtpTls ? 1 : 0,
+        row.authKind || null,
+        row.displayName == null ? null : String(row.displayName),
+        id,
+      ]
+    );
+  });
+}
+
+function setAuthError(id, message) {
+  transaction(() => run("UPDATE accounts SET auth_error = ? WHERE id = ?", [message, id]));
+}
+
+function clearAuthError(id) {
+  transaction(() => {
+    if (id) run("UPDATE accounts SET auth_error = NULL WHERE id = ?", [id]);
+    else run("UPDATE accounts SET auth_error = NULL");
+  });
+}
+
+function removeAccount(id) {
+  transaction(() => {
+    forgetIds(all("SELECT id FROM messages WHERE account_id = ?", [id]));
+    run("DELETE FROM messages WHERE account_id = ?", [id]);
+    run("DELETE FROM folders WHERE account_id = ?", [id]);
+    run("DELETE FROM snooze WHERE account_id = ?", [id]);
+    run("DELETE FROM signatures WHERE account_id = ?", [id]);
+    run("DELETE FROM scheduled_sends WHERE account_id = ?", [id]);
+    run("DELETE FROM inbox_rules WHERE account_id = ?", [id]);
+    run("DELETE FROM accounts WHERE id = ?", [id]);
+  });
+}
+
+function replaceFolders(accountId, folders, delimiter) {
+  transaction(() => {
+    if (delimiter) run("UPDATE accounts SET delimiter = ? WHERE id = ?", [delimiter, accountId]);
+    const existing = new Set(all("SELECT path FROM folders WHERE account_id = ?", [accountId]).map((row) => row.path));
+    const next = new Set(folders.map((folder) => folder.path));
+    for (const folder of folders) {
+      if (existing.has(folder.path)) {
+        run(
+          `UPDATE folders SET name = ?, well_known = ? WHERE account_id = ? AND path = ?`,
+          [folder.name, folder.wellKnown, accountId, folder.path]
+        );
+      } else {
+        run(
+          `INSERT INTO folders (account_id, path, name, well_known, uid_validity, unread, total, synced_at)
+           VALUES (?, ?, ?, ?, NULL, 0, 0, NULL)`,
+          [accountId, folder.path, folder.name, folder.wellKnown]
+        );
+      }
+    }
+    for (const pathName of existing) {
+      if (next.has(pathName)) continue;
+      forgetIds(all("SELECT id FROM messages WHERE account_id = ? AND folder_path = ?", [accountId, pathName]));
+      run("DELETE FROM messages WHERE account_id = ? AND folder_path = ?", [accountId, pathName]);
+      run("DELETE FROM folders WHERE account_id = ? AND path = ?", [accountId, pathName]);
+    }
+  });
+}
+
+function foldersFor(accountId) {
+  return all("SELECT * FROM folders WHERE account_id = ? ORDER BY path ASC", [accountId]);
+}
+
+function folderByPath(accountId, folderPath) {
+  return get("SELECT * FROM folders WHERE account_id = ? AND path = ?", [accountId, folderPath]);
+}
+
+function folderByWellKnown(accountId, wellKnown) {
+  return get(
+    "SELECT * FROM folders WHERE account_id = ? AND well_known = ? ORDER BY path ASC LIMIT 1",
+    [accountId, wellKnown]
+  );
+}
+
+function pathsForKey(accountId, folderKey) {
+  const well = {
+    inbox: "inbox",
+    drafts: "drafts",
+    sent: "sentitems",
+    trash: "deleteditems",
+    archive: "archive",
+    spam: "junkemail",
+  }[folderKey];
+  if (!well) return [];
+  const sql = accountId
+    ? "SELECT account_id, path FROM folders WHERE well_known = ? AND account_id = ?"
+    : "SELECT account_id, path FROM folders WHERE well_known = ?";
+  const params = accountId ? [well, accountId] : [well];
+  return all(sql, params);
+}
+
+function newMessageId() {
+  return `m-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function newInboxRuleId() {
+  return `rule-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function decodeInboxRule(row) {
+  if (!row) return null;
+  let match = {};
+  let actions = {};
+  try {
+    match = JSON.parse(row.match_json || "{}");
+    actions = JSON.parse(row.actions_json || "{}");
+  } catch {
+    return null;
+  }
+  if (!match || typeof match !== "object" || !actions || typeof actions !== "object") return null;
+  const labels = Array.isArray(actions.addLabelIds) ? actions.addLabelIds.map((item) => String(item || "")).filter(Boolean) : [];
+  return {
+    id: row.id,
+    name: row.name || "",
+    enabled: row.enabled === 1,
+    editable: true,
+    unsupported: "",
+    sequence: Number(row.position) || 0,
+    sinceUid: Number(row.since_uid) || 0,
+    position: Number(row.position) || 0,
+    match: {
+      from: String(match.from || ""),
+      to: String(match.to || ""),
+      subject: String(match.subject || ""),
+      text: String(match.text || ""),
+      hasAttachment: match.hasAttachment === true ? true : match.hasAttachment === false ? false : null,
+    },
+    actions: {
+      markRead: actions.markRead === true,
+      star: actions.star === true,
+      archive: actions.archive === true,
+      trash: actions.trash === true,
+      moveToId: String(actions.moveToId || ""),
+      addLabelIds: labels,
+      stopProcessing: actions.stopProcessing !== false,
+    },
+  };
+}
+
+function listInboxRules(accountId) {
+  return all(
+    "SELECT * FROM inbox_rules WHERE account_id = ? ORDER BY position ASC, id ASC",
+    [accountId]
+  ).map(decodeInboxRule).filter(Boolean);
+}
+
+function inboxRuleById(accountId, id) {
+  if (!accountId || !id) return null;
+  return decodeInboxRule(get(
+    "SELECT * FROM inbox_rules WHERE account_id = ? AND id = ?",
+    [accountId, id]
+  ));
+}
+
+function countInboxRules(accountId) {
+  const row = get("SELECT COUNT(*) AS n FROM inbox_rules WHERE account_id = ?", [accountId]);
+  return row ? Number(row.n) || 0 : 0;
+}
+
+function nextInboxRulePosition(accountId) {
+  const row = get("SELECT COALESCE(MAX(position), 0) AS n FROM inbox_rules WHERE account_id = ?", [accountId]);
+  return (row ? Number(row.n) || 0 : 0) + 1;
+}
+
+function saveInboxRule(accountId, rule) {
+  const existing = get(
+    "SELECT since_uid, position FROM inbox_rules WHERE account_id = ? AND id = ?",
+    [accountId, rule.id]
+  );
+  const inbox = folderByWellKnown(accountId, "inbox");
+  const sinceUid = existing ? Number(existing.since_uid) || 0 : (inbox ? Number(inbox.uid_cursor) || 0 : 0);
+  const position = existing ? Number(existing.position) || 0 : nextInboxRulePosition(accountId);
+  const now = new Date().toISOString();
+  const matchJson = JSON.stringify(rule.match || {});
+  const actionsJson = JSON.stringify(rule.actions || {});
+  transaction(() => {
+    if (existing) {
+      run(
+        `UPDATE inbox_rules
+         SET name = ?, enabled = ?, match_json = ?, actions_json = ?, updated_at = ?
+         WHERE account_id = ? AND id = ?`,
+        [rule.name || "", rule.enabled ? 1 : 0, matchJson, actionsJson, now, accountId, rule.id]
+      );
+    } else {
+      run(
+        `INSERT INTO inbox_rules (
+          account_id, id, name, enabled, match_json, actions_json, since_uid, position, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [accountId, rule.id, rule.name || "", rule.enabled ? 1 : 0, matchJson, actionsJson, sinceUid, position, now]
+      );
+    }
+  });
+  return inboxRuleById(accountId, rule.id);
+}
+
+function deleteInboxRule(accountId, id) {
+  if (!inboxRuleById(accountId, id)) return false;
+  transaction(() => run("DELETE FROM inbox_rules WHERE account_id = ? AND id = ?", [accountId, id]));
+  return true;
+}
+
+function resetInboxRuleWatermarks(accountId) {
+  transaction(() => run("UPDATE inbox_rules SET since_uid = 0 WHERE account_id = ?", [accountId]));
+}
+
+function horizonWrite(report) {
+  if (!report || !Object.prototype.hasOwnProperty.call(report, "horizonDays")) {
+    return { touch: 0, value: null };
+  }
+  if (report.horizonDays == null || report.horizonDays === "") return { touch: 1, value: null };
+  const days = Number(report.horizonDays);
+  if (!Number.isFinite(days)) return { touch: 1, value: null };
+  return { touch: 1, value: days };
+}
+
+// Local full-text index for synced mail. sql.js in this app has no FTS5 module,
+// so subject, from, and body are tokenized into message_fts. The list filter
+// stays a separate in-memory match and does not read this index.
+const SEARCH_INDEX_VERSION = "1";
+const SEARCH_BODY_CAP = 200000;
+const SEARCH_TERM_CAP = 4000;
+const SEARCH_QUERY_CAP = 16;
+const SEARCH_RESULT_CAP = 100;
+const INDEXED_PATCH = new Set(["subject", "from_addr", "text_body", "html_body", "snippet"]);
+
+function safePoint(code) {
+  if (!Number.isFinite(code) || code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) return " ";
+  return String.fromCodePoint(code);
+}
+
+function htmlToText(html) {
+  return String(html || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#(\d+);/g, (_match, n) => safePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_match, n) => safePoint(parseInt(n, 16)));
+}
+
+function squash(value) {
+  return String(value || "").replace(/\s+/g, " ").trim().slice(0, SEARCH_BODY_CAP);
+}
+
+function plainBody(row) {
+  const text = squash(row.text_body);
+  if (text) return text;
+  const html = squash(htmlToText(row.html_body));
+  if (html) return html;
+  return squash(row.snippet);
+}
+
+function foldTerm(value) {
+  return String(value || "").normalize("NFKC").toLowerCase().normalize("NFD").replace(/\p{M}+/gu, "");
+}
+
+function tokenize(value) {
+  const found = foldTerm(value).match(/[\p{L}\p{N}]+/gu) || [];
+  const terms = [];
+  const seen = new Set();
+  for (const term of found) {
+    if (!term || term.length > 80) continue;
+    if (seen.has(term)) continue;
+    seen.add(term);
+    terms.push(term);
+    if (terms.length >= SEARCH_TERM_CAP) break;
+  }
+  return terms;
+}
+
+function termUpper(term) {
+  const chars = Array.from(term);
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const code = chars[i].codePointAt(0);
+    if (code < 0x10FFFD) {
+      chars[i] = String.fromCodePoint(code + 1);
+      return chars.slice(0, i + 1).join("");
+    }
+  }
+  return `${term}\u{10FFFD}`;
+}
+
+function forgetIndex(messageId) {
+  if (!messageId) return;
+  run("DELETE FROM message_fts WHERE message_id = ?", [messageId]);
+  run("DELETE FROM message_fts_doc WHERE message_id = ?", [messageId]);
+}
+
+function forgetIds(rows) {
+  for (const row of rows) forgetIndex(row.id);
+}
+
+function indexText(messageId) {
+  forgetIndex(messageId);
+  const row = get(
+    "SELECT id, subject, from_addr, text_body, html_body, snippet FROM messages WHERE id = ?",
+    [messageId]
+  );
+  if (!row) return;
+  const subject = row.subject || "";
+  const sender = row.from_addr || "";
+  const body = plainBody(row);
+  run(
+    "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES (?, ?, ?, ?)",
+    [messageId, subject, sender, body]
+  );
+  const stmt = db.prepare("INSERT INTO message_fts (term, message_id, field) VALUES (?, ?, ?)");
+  try {
+    const fields = [
+      ["subject", subject],
+      ["sender", sender],
+      ["body", body],
+    ];
+    for (const [field, text] of fields) {
+      for (const term of tokenize(text)) stmt.run([term, messageId, field]);
+    }
+  } finally {
+    stmt.free();
+  }
+}
+
+function ensureSearchIndex() {
+  run(`CREATE TABLE IF NOT EXISTS message_fts_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+  )`);
+  run(`CREATE TABLE IF NOT EXISTS message_fts_doc (
+    message_id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    body TEXT NOT NULL
+  )`);
+  run(`CREATE TABLE IF NOT EXISTS message_fts (
+    term TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    PRIMARY KEY (term, message_id, field)
+  )`);
+  run("CREATE INDEX IF NOT EXISTS message_fts_message ON message_fts(message_id)");
+  const version = get("SELECT meta_value AS value FROM message_fts_meta WHERE meta_key = 'version'");
+  const messages = get("SELECT COUNT(*) AS n FROM messages").n;
+  const docs = get("SELECT COUNT(*) AS n FROM message_fts_doc").n;
+  if (version && version.value === SEARCH_INDEX_VERSION && messages === docs) return;
+  transaction(() => {
+    run("DELETE FROM message_fts");
+    run("DELETE FROM message_fts_doc");
+    for (const row of all("SELECT id FROM messages")) indexText(row.id);
+    run("DELETE FROM message_fts_meta WHERE meta_key = 'version'");
+    run("INSERT INTO message_fts_meta (meta_key, meta_value) VALUES ('version', ?)", [SEARCH_INDEX_VERSION]);
+  });
+}
+
+function searchResultLimit(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return SEARCH_RESULT_CAP;
+  return Math.min(Math.max(Math.trunc(n), 1), SEARCH_RESULT_CAP);
+}
+
+function searchMessages(options) {
+  if (!db) return [];
+  const query = options || {};
+  const tokens = tokenize(query.query).slice(0, SEARCH_QUERY_CAP);
+  if (!tokens.length) return [];
+  const joins = [];
+  const params = [];
+  tokens.forEach((token, index) => {
+    joins.push(
+      `JOIN (
+        SELECT message_id, MAX(CASE field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight
+        FROM message_fts
+        WHERE term >= ? AND term < ?
+        GROUP BY message_id
+      ) t${index} ON t${index}.message_id = m.id`
+    );
+    params.push(token, termUpper(token));
+  });
+  const rank = tokens.map((_token, index) => `t${index}.weight`).join(" + ");
+  let where = "";
+  if (query.accountId) {
+    where = " WHERE m.account_id = ?";
+    params.push(query.accountId);
+  }
+  params.push(searchResultLimit(query.limit));
+  return all(
+    `SELECT m.* FROM messages m
+     ${joins.join("\n")}
+     ${where}
+     ORDER BY (${rank}) DESC, m.list_sort_ts DESC
+     LIMIT ?`,
+    params
+  );
+}
+
+function applyFolderSync(accountId, folderPath, report) {
+  return transaction(() => {
+    const previous = get(
+      "SELECT uid_validity FROM folders WHERE account_id = ? AND path = ?",
+      [accountId, folderPath]
+    );
+    if (previous && previous.uid_validity && report.validity && previous.uid_validity !== report.validity) {
+      forgetIds(all("SELECT id FROM messages WHERE account_id = ? AND folder_path = ?", [accountId, folderPath]));
+      run("DELETE FROM messages WHERE account_id = ? AND folder_path = ?", [accountId, folderPath]);
+      run(
+        "UPDATE folders SET uid_cursor = 0, window_done = 0, sync_horizon_days = NULL WHERE account_id = ? AND path = ?",
+        [accountId, folderPath]
+      );
+    }
+    if (Array.isArray(report.uids) && !report.keepOthers) {
+      const keep = new Set(report.uids.map((uid) => Number(uid)));
+      const stored = all(
+        "SELECT id, uid, list_sort_ts FROM messages WHERE account_id = ? AND folder_path = ?",
+        [accountId, folderPath]
+      );
+      for (const row of stored) {
+        // uid <= 0 is a local-only copy (a send or draft not yet given a server uid).
+        if (Number(row.uid) <= 0 || keep.has(Number(row.uid))) continue;
+        if (report.retainOlderThan && Number(row.list_sort_ts) < report.retainOlderThan) continue;
+        forgetIndex(row.id);
+        run("DELETE FROM messages WHERE id = ?", [row.id]);
+      }
+    }
+    for (const message of report.messages) {
+      let found = get(
+        `SELECT id FROM messages
+         WHERE account_id = ? AND folder_path = ? AND uid = ? AND uid_validity = ?`,
+        [accountId, folderPath, message.uid, report.validity]
+      );
+      if (!found && message.rfcMessageId) {
+        found = get(
+          `SELECT id FROM messages
+           WHERE account_id = ? AND folder_path = ? AND rfc_message_id = ? AND uid <= 0`,
+          [accountId, folderPath, message.rfcMessageId]
+        );
+      }
+      if (!found && message.subject) {
+        found = get(
+          `SELECT id FROM messages
+           WHERE account_id = ? AND folder_path = ? AND uid <= 0 AND subject = ?
+             AND abs(list_sort_ts - ?) < 120000
+           LIMIT 1`,
+          [accountId, folderPath, message.subject, message.listSortTs || 0]
+        );
+      }
+      const id = found ? found.id : (message.id || newMessageId());
+      const fields = [
+        message.threadId || null, message.rfcMessageId || null, message.inReplyTo || null,
+        message.subject || "", message.snippet || "",
+        message.from || "", JSON.stringify(message.to || []), JSON.stringify(message.cc || []),
+        JSON.stringify(message.bcc || []), message.date || null, Number(message.listSortTs) || 0,
+        message.unread ? 1 : 0, message.starred ? 1 : 0, message.isDraft ? 1 : 0,
+        message.hasAttachments ? 1 : 0, message.htmlBody || null, message.textBody || null,
+        JSON.stringify(message.attachments || []), message.bodyComplete ? 1 : 0,
+      ];
+      if (found) {
+        run(
+          `UPDATE messages SET
+            uid = ?, uid_validity = ?,
+            thread_id = ?, rfc_message_id = ?, in_reply_to = ?, subject = ?, snippet = ?,
+            from_addr = ?, to_json = ?, cc_json = ?, bcc_json = ?, date_iso = ?, list_sort_ts = ?,
+            unread = ?, starred = ?, is_draft = ?, has_attachments = ?, html_body = ?, text_body = ?,
+            attachments_json = ?, body_complete = ?
+          WHERE id = ?`,
+          [message.uid, report.validity, ...fields, id]
+        );
+      } else {
+        run(
+          `INSERT INTO messages (
+            id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to,
+            subject, snippet, from_addr, to_json, cc_json, bcc_json, date_iso, list_sort_ts,
+            unread, starred, is_draft, has_attachments, html_body, text_body, attachments_json, body_complete
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            id, accountId, folderPath, message.uid, report.validity,
+            ...fields,
+          ]
+        );
+      }
+      indexText(id);
+    }
+    const cursor = report.uidCursor == null ? null : Number(report.uidCursor);
+    const done = report.windowDone === true ? 1 : (report.windowDone === false ? 0 : null);
+    const horizon = horizonWrite(report);
+    if (report.keepOthers) {
+      if (cursor != null || done != null || report.validity || horizon.touch) {
+        run(
+          `UPDATE folders SET
+             uid_validity = COALESCE(?, uid_validity),
+             uid_cursor = COALESCE(?, uid_cursor),
+             window_done = COALESCE(?, window_done),
+             sync_horizon_days = CASE WHEN ? = 1 THEN ? ELSE sync_horizon_days END
+           WHERE account_id = ? AND path = ?`,
+          [
+            report.validity || null,
+            Number.isFinite(cursor) ? cursor : null,
+            done,
+            horizon.touch,
+            horizon.value,
+            accountId,
+            folderPath,
+          ]
+        );
+      }
+      return;
+    }
+    const cachedUnread = get(
+      "SELECT COUNT(*) AS n FROM messages WHERE account_id = ? AND folder_path = ? AND unread = 1",
+      [accountId, folderPath]
+    ).n;
+    const unread = typeof report.unseen === "number" ? report.unseen : cachedUnread;
+    const total = typeof report.exists === "number" ? report.exists : get(
+      "SELECT COUNT(*) AS n FROM messages WHERE account_id = ? AND folder_path = ?",
+      [accountId, folderPath]
+    ).n;
+    run(
+      `UPDATE folders SET uid_validity = ?, unread = ?, total = ?, synced_at = ?,
+         uid_cursor = COALESCE(?, uid_cursor), window_done = COALESCE(?, window_done),
+         sync_horizon_days = CASE WHEN ? = 1 THEN ? ELSE sync_horizon_days END
+       WHERE account_id = ? AND path = ?`,
+      [
+        report.validity || null, unread, total, Date.now(),
+        Number.isFinite(cursor) ? cursor : null, done,
+        horizon.touch, horizon.value,
+        accountId, folderPath,
+      ]
+    );
+  });
+}
+
+function uidsFor(accountId, folderPath) {
+  return all(
+    "SELECT uid FROM messages WHERE account_id = ? AND folder_path = ? AND uid > 0",
+    [accountId, folderPath]
+  ).map((row) => Number(row.uid));
+}
+
+function messageByUid(accountId, folderPath, uid, validity) {
+  return get(
+    "SELECT * FROM messages WHERE account_id = ? AND folder_path = ? AND uid = ? AND uid_validity = ?",
+    [accountId, folderPath, uid, validity]
+  );
+}
+
+function messageByRfc(accountId, rfcMessageId) {
+  if (!rfcMessageId) return null;
+  return get(
+    "SELECT * FROM messages WHERE account_id = ? AND rfc_message_id = ? ORDER BY uid DESC LIMIT 1",
+    [accountId, rfcMessageId]
+  );
+}
+
+function pruneMissing(accountId, folderPath, liveUids, retainOlderThan) {
+  const keep = new Set((liveUids || []).map((uid) => Number(uid)));
+  transaction(() => {
+    const stored = all(
+      "SELECT id, uid, list_sort_ts FROM messages WHERE account_id = ? AND folder_path = ?",
+      [accountId, folderPath]
+    );
+    for (const row of stored) {
+      if (Number(row.uid) <= 0 || keep.has(Number(row.uid))) continue;
+      if (retainOlderThan && Number(row.list_sort_ts) < retainOlderThan) continue;
+      forgetIndex(row.id);
+      run("DELETE FROM messages WHERE id = ?", [row.id]);
+    }
+  });
+}
+
+function countInFolder(accountId, folderPath) {
+  const row = get(
+    "SELECT COUNT(*) AS n FROM messages WHERE account_id = ? AND folder_path = ?",
+    [accountId, folderPath]
+  );
+  return row ? row.n : 0;
+}
+
+function insertMessage(row) {
+  transaction(() => {
+    run(
+      `INSERT INTO messages (
+        id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to,
+        subject, snippet, from_addr, to_json, cc_json, bcc_json, date_iso, list_sort_ts,
+        unread, starred, is_draft, has_attachments, html_body, text_body, attachments_json, body_complete
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        row.id, row.accountId, row.folderPath, row.uid || 0, row.uidValidity || 0,
+        row.threadId || row.id, row.rfcMessageId || null, row.inReplyTo || null,
+        row.subject || "", row.snippet || "", row.from || "",
+        JSON.stringify(row.to || []), JSON.stringify(row.cc || []), JSON.stringify(row.bcc || []),
+        row.date, row.listSortTs, row.unread ? 1 : 0, row.starred ? 1 : 0, row.isDraft ? 1 : 0,
+        row.hasAttachments ? 1 : 0, row.htmlBody || null, row.textBody || null,
+        JSON.stringify(row.attachments || []), row.bodyComplete ? 1 : 0,
+      ]
+    );
+    indexText(row.id);
+  });
+}
+
+function messageById(id) {
+  if (!id) return null;
+  return get("SELECT * FROM messages WHERE id = ?", [id]);
+}
+
+function messagesByThread(accountId, threadId) {
+  return all(
+    "SELECT * FROM messages WHERE account_id = ? AND thread_id = ? ORDER BY list_sort_ts ASC",
+    [accountId, threadId]
+  );
+}
+
+function updateMessage(id, patch) {
+  const assignments = [];
+  const params = [];
+  for (const [column, value] of Object.entries(patch)) {
+    assignments.push(`${column} = ?`);
+    params.push(value);
+  }
+  if (!assignments.length) return;
+  params.push(id);
+  const reindex = Object.keys(patch).some((key) => INDEXED_PATCH.has(key));
+  transaction(() => {
+    run(`UPDATE messages SET ${assignments.join(", ")} WHERE id = ?`, params);
+    if (reindex) indexText(id);
+  });
+}
+
+function deleteMessage(id) {
+  transaction(() => {
+    forgetIndex(id);
+    run("DELETE FROM messages WHERE id = ?", [id]);
+  });
+}
+
+function jsonList(value) {
+  try {
+    const parsed = JSON.parse(value || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+const WELL_TO_KEY = {
+  inbox: "inbox",
+  drafts: "drafts",
+  sentitems: "sent",
+  deleteditems: "trash",
+  archive: "archive",
+  junkemail: "spam",
+};
+
+function whereFor(query) {
+  const clauses = [];
+  const params = [];
+  if (query.accountId) {
+    clauses.push("m.account_id = ?");
+    params.push(query.accountId);
+  }
+  if (query.folderPaths && query.folderPaths.length) {
+    clauses.push(`m.folder_path IN (${query.folderPaths.map(() => "?").join(", ")})`);
+    params.push(...query.folderPaths);
+  } else if (query.folderPath) {
+    clauses.push("m.folder_path = ?");
+    params.push(query.folderPath);
+  }
+  if (query.category && query.category !== "all" && query.category !== "primary") {
+    clauses.push("0 = 1");
+  }
+  if (query.filterUnread) {
+    clauses.push("m.unread = 1");
+  }
+  if (query.filterFlagged) {
+    clauses.push("m.starred = 1");
+  }
+  if (query.filterAttachments === true) clauses.push("m.has_attachments = 1");
+  if (query.filterAttachments === false) clauses.push("m.has_attachments = 0");
+  if (query.beforeTs) {
+    clauses.push("m.list_sort_ts < ?");
+    params.push(query.beforeTs);
+  }
+  if (query.sinceTs) {
+    clauses.push("m.list_sort_ts >= ?");
+    params.push(query.sinceTs);
+  }
+  if (query.excludeSnoozed) {
+    clauses.push(`NOT EXISTS (
+      SELECT 1 FROM snooze s
+      WHERE s.account_id = m.account_id AND s.thread_id = m.thread_id AND s.until_iso > ?
+    )`);
+    params.push(new Date().toISOString());
+  }
+  if (query.onlySnoozed) {
+    clauses.push(`EXISTS (
+      SELECT 1 FROM snooze s
+      WHERE s.account_id = m.account_id AND s.thread_id = m.thread_id AND s.until_iso > ?
+    )`);
+    params.push(new Date().toISOString());
+  }
+  for (const token of query.tokens || []) {
+    clauses.push(`(
+      lower(m.subject) LIKE ? OR lower(m.from_addr) LIKE ? OR lower(m.snippet) LIKE ?
+      OR lower(m.text_body) LIKE ? OR lower(m.to_json) LIKE ?
+    )`);
+    const like = `%${token}%`;
+    params.push(like, like, like, like, like);
+  }
+  if (query.participant) {
+    const like = `%${query.participant}%`;
+    clauses.push("(lower(m.from_addr) LIKE ? OR lower(m.to_json) LIKE ? OR lower(m.cc_json) LIKE ?)");
+    params.push(like, like, like);
+  }
+  if (query.fromMe) {
+    clauses.push("lower(m.from_addr) LIKE '%' || lower(a.email) || '%'");
+  }
+  return { clauses, params };
+}
+
+function resolveScope(query) {
+  const next = { ...query };
+  if (query.folderKey) {
+    const paths = pathsForKey(query.accountId, query.folderKey);
+    next.folderPaths = paths.map((row) => row.path);
+    if (query.accountId) {
+      next.folderPaths = paths.filter((row) => row.account_id === query.accountId).map((row) => row.path);
+    }
+    next.excludeSnoozed = query.folderKey === "inbox";
+    if (!next.folderPaths.length) next.folderPaths = ["__missing__"];
+  } else if (query.folderId && query.accountId) {
+    const folder = folderByPath(query.accountId, query.folderId);
+    next.folderPath = query.folderId;
+    next.excludeSnoozed = folder && folder.well_known === "inbox";
+  }
+  return next;
+}
+
+function selectMessages(query) {
+  const scope = resolveScope(query);
+  const { clauses, params } = whereFor(scope);
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 500);
+  const offset = Math.max(Number(query.offset) || 0, 0);
+  const join = query.fromMe ? "JOIN accounts a ON a.id = m.account_id" : "";
+  return all(
+    `SELECT m.* FROM messages m ${join} ${where} ORDER BY m.list_sort_ts DESC, m.id DESC LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+}
+
+function countMessages(query) {
+  const scope = resolveScope(query);
+  const { clauses, params } = whereFor(scope);
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const join = query.fromMe ? "JOIN accounts a ON a.id = m.account_id" : "";
+  return get(`SELECT COUNT(*) AS n FROM messages m ${join} ${where}`, params).n;
+}
+
+function oldestTs(query) {
+  const scope = resolveScope(query);
+  const { clauses, params } = whereFor(scope);
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const row = get(`SELECT MIN(m.list_sort_ts) AS ts FROM messages m ${where}`, params);
+  return row && row.ts != null ? row.ts : null;
+}
+
+function inboxUnread(accountId) {
+  const folder = folderByWellKnown(accountId, "inbox");
+  if (folder && typeof folder.unread === "number") return folder.unread;
+  return 0;
+}
+
+function draftCount(accountId) {
+  const params = [];
+  let sql = `SELECT COUNT(*) AS n FROM messages m
+    JOIN folders f ON f.account_id = m.account_id AND f.path = m.folder_path
+    WHERE f.well_known = 'drafts'`;
+  if (accountId) {
+    sql += " AND m.account_id = ?";
+    params.push(accountId);
+  }
+  return get(sql, params).n;
+}
+
+function setSnooze(accountId, threadId, untilIso) {
+  transaction(() => {
+    run(
+      `INSERT INTO snooze (account_id, thread_id, until_iso) VALUES (?, ?, ?)
+       ON CONFLICT(account_id, thread_id) DO UPDATE SET until_iso = excluded.until_iso`,
+      [accountId, threadId, untilIso]
+    );
+  });
+}
+
+function clearSnooze(accountId, threadId) {
+  transaction(() => run("DELETE FROM snooze WHERE account_id = ? AND thread_id = ?", [accountId, threadId]));
+}
+
+function snoozeRows(accountId, mode) {
+  const now = new Date().toISOString();
+  if (mode === "active") {
+    return all(
+      "SELECT * FROM snooze WHERE account_id = ? AND until_iso > ? ORDER BY until_iso ASC",
+      [accountId, now]
+    );
+  }
+  return all(
+    "SELECT * FROM snooze WHERE account_id = ? AND until_iso <= ? ORDER BY until_iso ASC",
+    [accountId, now]
+  );
+}
+
+function saveBlob(id, filename, mime, data) {
+  transaction(() => {
+    run("INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?, ?, ?, ?)", [id, filename, mime, data]);
+  });
+}
+
+function readBlob(id) {
+  return get("SELECT id, filename, mime, data FROM blobs WHERE id = ?", [id]);
+}
+
+function saveOp(id, payload) {
+  transaction(() => run("INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?, ?)", [id, JSON.stringify(payload)]));
+}
+
+function readOp(id) {
+  const row = get("SELECT payload_json FROM ops WHERE id = ?", [id]);
+  if (!row) return null;
+  try { return JSON.parse(row.payload_json); } catch { return null; }
+}
+
+function recentForAi(limit) {
+  return all(
+    `SELECT from_addr, subject, snippet FROM messages
+     ORDER BY list_sort_ts DESC LIMIT ?`,
+    [limit]
+  ).map((row) => ({
+    from: row.from_addr,
+    subject: row.subject,
+    snippet: row.snippet,
+    category: "primary",
+  }));
+}
+
+function inboxRow(row) {
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    from: row.from_addr || "",
+    subject: row.subject || "",
+    snippet: String(row.snippet || "").slice(0, 280),
+    date: row.date_iso || "",
+    unread: row.unread === 1,
+    starred: row.starred === 1,
+    hasAttachments: row.has_attachments === 1,
+    threadId: row.thread_id || "",
+    folderPath: row.folder_path || "",
+  };
+}
+
+function recentInWellKnown(wellKnown, limit) {
+  if (!db) return [];
+  const key = String(wellKnown || "").trim();
+  if (!key) return [];
+  const n = Math.min(Math.max(Number(limit) || 20, 1), 40);
+  const columns = `m.id, m.account_id, m.subject, m.snippet, m.from_addr, m.date_iso,
+            m.unread, m.starred, m.has_attachments, m.thread_id, m.folder_path`;
+  return all(
+    `SELECT ${columns}
+     FROM messages m
+     JOIN folders f ON f.account_id = m.account_id AND f.path = m.folder_path
+     WHERE f.well_known = ?
+     ORDER BY m.list_sort_ts DESC
+     LIMIT ?`,
+    [key, n]
+  ).map(inboxRow);
+}
+
+function listSignatures(accountId) {
+  if (!db) return [];
+  if (accountId) {
+    return all(
+      "SELECT * FROM signatures WHERE account_id = ? ORDER BY created_at ASC, id ASC",
+      [accountId]
+    );
+  }
+  return all("SELECT * FROM signatures ORDER BY created_at ASC, id ASC");
+}
+
+function signatureById(id) {
+  if (!db || !id) return null;
+  return get("SELECT * FROM signatures WHERE id = ?", [id]);
+}
+
+function signatureDefaults() {
+  if (!db) return [];
+  return all("SELECT id, account_id FROM signatures WHERE is_default = 1 ORDER BY account_id ASC");
+}
+
+function saveSignature(row) {
+  const now = Date.now();
+  transaction(() => {
+    const existing = get("SELECT id FROM signatures WHERE id = ?", [row.id]);
+    if (existing) {
+      run(
+        "UPDATE signatures SET name = ?, body_text = ?, body_html = ?, updated_at = ? WHERE id = ?",
+        [row.name, row.bodyText, row.bodyHtml, now, row.id]
+      );
+    } else {
+      run(
+        `INSERT INTO signatures (
+          id, account_id, name, body_text, body_html, is_default, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+        [row.id, row.accountId, row.name, row.bodyText, row.bodyHtml, now, now]
+      );
+    }
+    if (row.isDefault === true) {
+      run("UPDATE signatures SET is_default = 0 WHERE account_id = ?", [row.accountId]);
+      run("UPDATE signatures SET is_default = 1 WHERE id = ?", [row.id]);
+    } else if (row.isDefault === false) {
+      run("UPDATE signatures SET is_default = 0 WHERE id = ? AND account_id = ?", [row.id, row.accountId]);
+    }
+  });
+  return signatureById(row.id);
+}
+
+function deleteSignature(id) {
+  if (!signatureById(id)) return false;
+  transaction(() => run("DELETE FROM signatures WHERE id = ?", [id]));
+  return true;
+}
+
+function insertScheduled(row) {
+  transaction(() => {
+    run(
+      `INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, error, created_at)
+       VALUES (?, ?, ?, ?, 'pending', NULL, ?)`,
+      [row.id, row.accountId, row.payloadJson, row.sendAt, row.createdAt]
+    );
+  });
+  return get("SELECT * FROM scheduled_sends WHERE id = ?", [row.id]);
+}
+
+function listScheduled(accountId) {
+  if (!db) return [];
+  if (accountId) {
+    return all(
+      `SELECT * FROM scheduled_sends
+       WHERE account_id = ? AND status IN ('pending', 'failed')
+       ORDER BY send_at ASC, created_at ASC`,
+      [accountId]
+    );
+  }
+  return all(
+    `SELECT * FROM scheduled_sends
+     WHERE status IN ('pending', 'failed')
+     ORDER BY send_at ASC, created_at ASC`
+  );
+}
+
+function dueScheduled(now) {
+  if (!db) return [];
+  return all(
+    `SELECT * FROM scheduled_sends
+     WHERE status = 'pending' AND send_at <= ?
+     ORDER BY send_at ASC, created_at ASC`,
+    [now]
+  );
+}
+
+function deleteScheduled(id) {
+  if (!db || !id || !get("SELECT id FROM scheduled_sends WHERE id = ?", [id])) return false;
+  transaction(() => run("DELETE FROM scheduled_sends WHERE id = ?", [id]));
+  return true;
+}
+
+function markScheduledFailed(id, message) {
+  transaction(() => {
+    run("UPDATE scheduled_sends SET status = 'failed', error = ? WHERE id = ?", [String(message || "Send failed."), id]);
+  });
+}
+
+function setScheduledSendAt(id, sendAt) {
+  transaction(() => run("UPDATE scheduled_sends SET send_at = ?, status = 'pending', error = NULL WHERE id = ?", [sendAt, id]));
+}
+
+function planImapPathMove(folders, sourcePath, destinationParent, delimiter) {
+  const sep = delimiter || "/";
+  const rows = (Array.isArray(folders) ? folders : []).filter((row) => row && row.path);
+  const source = String(sourcePath || "");
+  const row = rows.find((item) => item.path === source);
+  if (!row) return { ok: false, code: "not-found", message: "That folder is not in this mailbox." };
+  const well = row.wellKnown || row.well_known || "";
+  if (well || source.toUpperCase() === "INBOX") {
+    return { ok: false, code: "invalid", message: "This folder cannot be moved." };
+  }
+  const parent = destinationParent ? String(destinationParent) : "";
+  if (parent === source || (parent && (parent.startsWith(`${source}${sep}`)))) {
+    return { ok: false, code: "invalid", message: "A folder cannot move into itself or one of its own sub-folders." };
+  }
+  const known = new Set(rows.map((item) => item.path));
+  let current = "";
+  let cursor = source;
+  let cut = cursor.lastIndexOf(sep);
+  while (cut > 0) {
+    const maybe = cursor.slice(0, cut);
+    if (known.has(maybe)) {
+      current = maybe;
+      break;
+    }
+    cursor = maybe;
+    cut = cursor.lastIndexOf(sep);
+  }
+  if (parent === current) return { ok: false, code: "invalid", message: "This folder is already there." };
+  const leafCut = source.lastIndexOf(sep);
+  const leaf = leafCut >= 0 ? source.slice(leafCut + 1) : source;
+  if (!leaf) return { ok: false, code: "invalid", message: "That folder name cannot be moved." };
+  const next = parent ? `${parent}${sep}${leaf}` : leaf;
+  const moving = rows.filter((item) => item.path === source || item.path.startsWith(`${source}${sep}`));
+  const movingPaths = new Set(moving.map((item) => item.path));
+  const renames = moving.map((item) => {
+    const suffix = item.path.slice(source.length);
+    const to = next + suffix;
+    const nameCut = to.lastIndexOf(sep);
+    return { from: item.path, to, name: nameCut >= 0 ? to.slice(nameCut + 1) : to };
+  });
+  const used = new Set();
+  for (const step of renames) {
+    const clash = rows.find((item) => item.path === step.to && !movingPaths.has(item.path));
+    if (clash || used.has(step.to)) {
+      return {
+        ok: false,
+        code: "collision",
+        message: `“${step.to}” already exists, so this move was not started.`,
+      };
+    }
+    used.add(step.to);
+  }
+  return { ok: true, source, next, renames, delimiter: sep };
+}
+
+function confirmedImapRenames(plan, serverFolders) {
+  const server = new Set((serverFolders || []).map((folder) => folder && folder.path).filter(Boolean));
+  return ((plan && plan.renames) || []).filter((step) => step && step.from !== step.to && server.has(step.to) && !server.has(step.from));
+}
+
+function rewriteFolderPaths(accountId, moves) {
+  const ordered = (Array.isArray(moves) ? moves : [])
+    .filter((move) => move && move.from && move.to && move.from !== move.to)
+    .sort((a, b) => b.from.length - a.from.length || String(b.from).localeCompare(String(a.from)));
+  return transaction(() => {
+    const moved = [];
+    const skipped = [];
+    for (const move of ordered) {
+      const source = get("SELECT * FROM folders WHERE account_id = ? AND path = ?", [accountId, move.from]);
+      if (!source) {
+        skipped.push({ from: move.from, to: move.to, reason: "missing" });
+        continue;
+      }
+      const dest = get("SELECT path FROM folders WHERE account_id = ? AND path = ?", [accountId, move.to]);
+      if (dest) {
+        skipped.push({ from: move.from, to: move.to, reason: "collision" });
+        continue;
+      }
+      run(
+        "UPDATE folders SET path = ?, name = ? WHERE account_id = ? AND path = ?",
+        [move.to, move.name || source.name, accountId, move.from]
+      );
+      run(
+        "UPDATE messages SET folder_path = ? WHERE account_id = ? AND folder_path = ?",
+        [move.to, accountId, move.from]
+      );
+      moved.push({ from: move.from, to: move.to });
+    }
+    return { moved, skipped };
+  });
+}
+
+function recentInbox(limit) {
+  if (!db) return [];
+  const n = Math.min(Math.max(Number(limit) || 20, 1), 40);
+  const columns = `m.id, m.account_id, m.subject, m.snippet, m.from_addr, m.date_iso,
+            m.unread, m.starred, m.has_attachments, m.thread_id, m.folder_path`;
+  const inbox = all(
+    `SELECT ${columns}
+     FROM messages m
+     JOIN folders f ON f.account_id = m.account_id AND f.path = m.folder_path
+     WHERE f.well_known = 'inbox'
+     ORDER BY m.list_sort_ts DESC
+     LIMIT ?`,
+    [n]
+  );
+  if (inbox.length) return inbox.map(inboxRow);
+  return all(
+    `SELECT id, account_id, subject, snippet, from_addr, date_iso,
+            unread, starred, has_attachments, thread_id, folder_path
+     FROM messages
+     WHERE lower(folder_path) IN ('inbox', 'inbox/')
+     ORDER BY list_sort_ts DESC
+     LIMIT ?`,
+    [n]
+  ).map(inboxRow);
+}
+
+module.exports = {
+  open,
+  close,
+  hasAccounts,
+  listAccountRows,
+  accountById,
+  accountByEmail,
+  insertAccount,
+  updateAccountLogin,
+  setAuthError,
+  clearAuthError,
+  removeAccount,
+  replaceFolders,
+  planImapPathMove,
+  confirmedImapRenames,
+  rewriteFolderPaths,
+  foldersFor,
+  folderByPath,
+  folderByWellKnown,
+  pathsForKey,
+  applyFolderSync,
+  uidsFor,
+  messageByUid,
+  messageByRfc,
+  pruneMissing,
+  insertMessage,
+  searchMessages,
+  messageById,
+  messagesByThread,
+  updateMessage,
+  deleteMessage,
+  selectMessages,
+  countMessages,
+  countInFolder,
+  oldestTs,
+  inboxUnread,
+  draftCount,
+  setSnooze,
+  clearSnooze,
+  snoozeRows,
+  saveBlob,
+  readBlob,
+  saveOp,
+  readOp,
+  recentForAi,
+  recentInWellKnown,
+  recentInbox,
+  listSignatures,
+  signatureById,
+  signatureDefaults,
+  saveSignature,
+  deleteSignature,
+  insertScheduled,
+  listScheduled,
+  dueScheduled,
+  deleteScheduled,
+  markScheduledFailed,
+  setScheduledSendAt,
+  jsonList,
+  newMessageId,
+  newInboxRuleId,
+  listInboxRules,
+  inboxRuleById,
+  countInboxRules,
+  saveInboxRule,
+  deleteInboxRule,
+  resetInboxRuleWatermarks,
+  WELL_TO_KEY,
+  file: () => filePath,
+};
