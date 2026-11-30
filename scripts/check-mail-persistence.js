@@ -177,8 +177,10 @@ async function checkTransactions(file) {
   assert.equal(fs.statSync(journal).size, before);
   db.updateMessage("p-2", { starred: 1, text_body: "Updatedindexword café" });
   const bytes = Uint8Array.from([0, 255, 73, 0, 42]);
+  const otherBytes = Uint8Array.from([11, 0, 255]);
   db.saveBlob("binary", "binary.bin", "application/octet-stream", bytes);
   db.insertScheduled({ id: "queued", accountId: account.id, payloadJson: "{}", sendAt: Date.now() + 100000, createdAt: 1 });
+  db.saveBlob("other-binary", "other.bin", "application/octet-stream", otherBytes);
   db.scheduledToDraft("queued", { id: "draft", accountId: account.id, folderPath: "Drafts", isDraft: true,
     textBody: "Durabledraftword", date: "2026-10-19", listSortTs: 1 });
   await db.close();
@@ -186,6 +188,7 @@ async function checkTransactions(file) {
   assert.equal(db.messageById("p-2").starred, 1);
   assert.equal(db.searchMessages({ query: "updatedindexword" })[0].id, "p-2");
   assert.deepEqual(db.readBlob("binary").data, bytes);
+  assert.deepEqual(db.readBlob("other-binary").data, otherBytes, "repeated replay SQL rebinds each record's blob");
   assert.equal(db.scheduledById("queued"), null);
   assert.equal(db.searchMessages({ query: "durabledraftword" })[0].id, "draft");
   db.applyFolderSync(account.id, "INBOX", report([], { uids: [2, 3], exists: 2 }));
