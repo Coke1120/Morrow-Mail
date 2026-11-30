@@ -271,6 +271,7 @@ let folderNavKey = "";
 let folderNavRestore = false;
 let searchAccountKey = "";
 const messageRows = new Map();
+const visibleMessageRows = new Map();
 let brainView = {
   accepted: null,
   refreshing: false,
@@ -1709,6 +1710,7 @@ function cancelMailColumnDrag() {
 let mailColumnResize = null;
 let mailColumnWidthSave = Promise.resolve();
 let mailColumnWidthRevision = 0;
+let mailColumnMeasureFrame = null;
 const mailColumnDefaultMinimum = { star: 40, date: 110, recipient: 130, sender: 130, subject: 180 };
 function normalizedMailColumnWidths(value = state.mailColumnWidths) {
   return window.morrowMailColumns?.normalizeWidths ? window.morrowMailColumns.normalizeWidths(value) : {};
@@ -1716,7 +1718,26 @@ function normalizedMailColumnWidths(value = state.mailColumnWidths) {
 function mailColumnWidthBounds(key) {
   return window.morrowMailColumns?.widthBounds?.[key] || ({ star: [32, 120], date: [80, 360], recipient: [100, 640], sender: [100, 640], subject: [140, 1200] })[key];
 }
-function applyMailColumnWidths(list = $("message-list")) {
+function paintMailColumnWidthValues(handles, saved) {
+  // Collect all automatic widths before updating any accessible values.
+  const widths = handles.map(handle => {
+    const key = handle.dataset.resizeColumn;
+    if (Object.hasOwn(saved, key)) return saved[key];
+    const measured = handle.parentElement.getBoundingClientRect?.().width || 0;
+    const [min, max] = mailColumnWidthBounds(key);
+    return Math.max(min, Math.min(max, Math.round(measured || mailColumnDefaultMinimum[key])));
+  });
+  handles.forEach((handle, index) => {
+    const width = widths[index];
+    handle.setAttribute("aria-valuenow", String(width));
+    handle.setAttribute("aria-valuetext", width + " pixels" + (Object.hasOwn(saved, handle.dataset.resizeColumn) ? "" : ", automatic width"));
+  });
+}
+function applyMailColumnWidths(list = $("message-list"), deferMeasurements = false) {
+  if (mailColumnMeasureFrame !== null) {
+    window.cancelAnimationFrame(mailColumnMeasureFrame);
+    mailColumnMeasureFrame = null;
+  }
   if (!list) return;
   const saved = normalizedMailColumnWidths();
   const defaults = { star: "40px", date: "110px", recipient: "minmax(130px, 1fr)", sender: "minmax(130px, 1fr)", subject: "minmax(180px, 1.6fr)" };
@@ -1724,14 +1745,17 @@ function applyMailColumnWidths(list = $("message-list")) {
   list.style.setProperty("--mail-star-column", String(visible.indexOf("star") + 1));
   list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
   list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? mailColumnDefaultMinimum[key]), 54) + (visible.length - 1) * 10) + "px");
-  for (const handle of list.querySelectorAll("[data-resize-column]")) {
-    const key = handle.dataset.resizeColumn;
-    const measured = handle.parentElement.getBoundingClientRect?.().width || 0;
-    const [min, max] = mailColumnWidthBounds(key);
-    const width = saved[key] ?? Math.max(min, Math.min(max, Math.round(measured || mailColumnDefaultMinimum[key])));
-    handle.setAttribute("aria-valuenow", String(width));
-    handle.setAttribute("aria-valuetext", width + " pixels" + (Object.hasOwn(saved, key) ? "" : ", automatic width"));
+  const handles = [...list.querySelectorAll("[data-resize-column]")];
+  if (!deferMeasurements) {
+    paintMailColumnWidthValues(handles, saved);
+    return;
   }
+  paintMailColumnWidthValues(handles.filter(handle => Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
+  // Layout can settle between frames before measuring the automatic columns.
+  mailColumnMeasureFrame = window.requestAnimationFrame(() => {
+    mailColumnMeasureFrame = null;
+    paintMailColumnWidthValues(handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
+  });
 }
 async function loadMailColumnWidths() {
   const revision = mailColumnWidthRevision;
@@ -1820,6 +1844,7 @@ function wireMailColumnResize(cell, key) {
     const list = $("message-list"), before = normalizedMailColumnWidths();
     const startWidth = cell.getBoundingClientRect().width || before[key] || mailColumnDefaultMinimum[key];
     const session = { key, pointerId: event.pointerId, before, startWidth, x: event.clientX, scroll: list.scrollLeft, changed: false };
+    let frame = null;
     ++mailColumnWidthRevision; // Fence settings reads from before this interaction.
     const move = next => {
       if (mailColumnResize !== session || next.pointerId !== session.pointerId) return;
@@ -1830,15 +1855,21 @@ function wireMailColumnResize(cell, key) {
       const keepAutomatic = before[key] == null && startWidth >= max && targetWidth >= startWidth;
       session.changed = !keepAutomatic && width !== Math.round(startWidth);
       state.mailColumnWidths = session.changed ? { ...before, [key]: width } : before;
-      applyMailColumnWidths(list);
+      if (frame === null) {
+        frame = window.requestAnimationFrame(() => {
+          frame = null;
+          applyMailColumnWidths(list, true);
+        });
+      }
     };
     const finish = next => {
       if (mailColumnResize !== session || next.pointerId !== session.pointerId) return;
       next.preventDefault(); next.stopPropagation();
+      const pendingPreview = frame !== null;
       mailColumnResize = null; session.cleanup();
       mailColumnClickUntil = Date.now() + 300;
+      if (pendingPreview) applyMailColumnWidths(list, true);
       if (session.changed) saveMailColumnWidths(key).catch(() => {});
-      else { state.mailColumnWidths = before; applyMailColumnWidths(list); }
     };
     const cancelPointer = next => { if (next.pointerId === session.pointerId) cancelMailColumnResize(); };
     const escape = next => {
@@ -1847,6 +1878,7 @@ function wireMailColumnResize(cell, key) {
     };
     const cancel = () => cancelMailColumnResize();
     session.cleanup = () => {
+      if (frame !== null) window.cancelAnimationFrame(frame);
       document.removeEventListener("pointermove", move, true);
       document.removeEventListener("pointerup", finish, true);
       document.removeEventListener("pointercancel", cancelPointer, true);
@@ -8988,17 +9020,31 @@ function rememberLoadedSelection() {
   state.selectionAnchor = next.anchor;
 }
 
-function commitSelection(next) {
-  if (state.outbox) {
-    state.selectedIds = [];
-    state.selectionAnchor = "";
-    renderList();
-    return;
+function paintMessageRowSelection(cached, selected) {
+  if (!cached || cached.selected === selected) return;
+  cached.selected = selected;
+  cached.row.classList.toggle("selected", selected);
+  const check = cached.row.querySelector(".row-check");
+  if (check) {
+    check.setAttribute("aria-checked", String(selected));
+    check.replaceChildren(strokeIcon(selected ? [CHECK_BOX, CHECK_MARK] : [CHECK_BOX], 16));
   }
-  const row = next || clearListSelection();
-  state.selectedIds = row.ids;
-  state.selectionAnchor = row.anchor || "";
-  renderList();
+}
+
+function commitSelection(next) {
+  const previous = new Set(state.selectedIds);
+  const selection = !state.outbox && next ? next : clearListSelection();
+  state.selectedIds = selection.ids;
+  state.selectionAnchor = selection.anchor || "";
+  rememberLoadedSelection();
+  const selected = new Set(state.selectedIds);
+  for (const id of previous) {
+    if (!selected.has(id)) paintMessageRowSelection(visibleMessageRows.get(id), false);
+  }
+  for (const id of selected) {
+    if (!previous.has(id)) paintMessageRowSelection(visibleMessageRows.get(id), true);
+  }
+  paintSelectionBar(visibleMessageRows);
 }
 
 function selectedMessages() {
@@ -9036,8 +9082,7 @@ function paintReaderDelete() {
   if (text) text.textContent = label;
 }
 
-function selectionMoveMessages() {
-  const rows = selectedMessages();
+function selectionMoveMessages(rows = selectedMessages()) {
   if (!rows.length) return [];
   const accountId = rows.some((email) => email.accountId === state.accountId)
     ? state.accountId
@@ -9071,19 +9116,20 @@ function setSelectionLabel(id, label) {
   if (text) text.textContent = label;
 }
 
-function paintSelectionBar(shown) {
+function paintSelectionBar(shownById) {
   paintReaderDelete();
   const bar = $("selection-bar");
   const count = $("selection-count");
   const selectAll = $("select-visible");
   const list = $("messages");
   if (list) list.classList.toggle("has-selection", state.selectedIds.length > 0);
+  const shown = shownById.size;
+  const selected = state.selectedIds.filter(id => shownById.has(id)).length;
   if (selectAll) {
-    const selected = shown.filter(email => state.selectedIds.includes(email.id)).length;
-    selectAll.disabled = !shown.length;
-    selectAll.checked = shown.length > 0 && selected === shown.length;
-    selectAll.indeterminate = selected > 0 && selected < shown.length;
-    selectAll.setAttribute("aria-label", `Select ${shown.length} messages shown on this page`);
+    selectAll.disabled = !shown;
+    selectAll.checked = shown > 0 && selected === shown;
+    selectAll.indeterminate = selected > 0 && selected < shown;
+    selectAll.setAttribute("aria-label", `Select ${shown} messages shown on this page`);
   }
   if (!bar) return;
   const wasHidden = bar.hidden;
@@ -9094,11 +9140,12 @@ function paintSelectionBar(shown) {
   bar.hidden = false;
   if (count) {
     const n = state.selectedIds.length;
-    const hidden = state.selectedIds.filter((id) => !shown.some((row) => row.id === id)).length;
+    const hidden = n - selected;
     count.textContent = n + " selected" + (hidden ? " · " + hidden + " hidden by this filter" : "");
   }
-  const messages = selectionMoveMessages();
-  const starred = selectedMessages().length > 0 && selectedMessages().every((email) => email.isStarred);
+  const selectedRows = selectedMessages();
+  const messages = selectionMoveMessages(selectedRows);
+  const starred = selectedRows.length > 0 && selectedRows.every((email) => email.isStarred);
   setSelectionLabel("selection-star", starred ? "Unstar" : "Star");
   const starButton = $("selection-star");
   if (starButton) {
@@ -9209,7 +9256,7 @@ function renderList() {
   if (title) title.classList.toggle("sr", !state.query && !state.allInbox && !state.outbox && state.prefs.chips && chipFolders(account, state.folderId).some(item => item.id === state.folderId));
   if (!state.listLoading || state.query || state.outbox) displayedListFilter = currentListFilter();
   const shown = shownEmails();
-  paintSelectionBar(shown);
+  visibleMessageRows.clear();
   paintSearchCoverage(shown);
   const keys = new Set(shown.map(email => email.accountId + "\0" + email.id));
   const focusedStarRow = document.activeElement?.closest?.(".row-star-overlay")?.parentElement;
@@ -9303,16 +9350,8 @@ function renderList() {
         cached.starred = !!email.isStarred;
         paintRowStar(row, cached.starred);
       }
-      const isSelected = selected.has(email.id);
-      if (cached.selected !== isSelected) {
-        cached.selected = isSelected;
-        row.classList.toggle("selected", isSelected);
-        const check = row.querySelector(".row-check");
-        if (check) {
-          check.setAttribute("aria-checked", String(isSelected));
-          check.replaceChildren(strokeIcon(isSelected ? [CHECK_BOX, CHECK_MARK] : [CHECK_BOX], 16));
-        }
-      }
+      visibleMessageRows.set(email.id, cached);
+      paintMessageRowSelection(cached, selected.has(email.id));
       const current = readerCurrentId() === email.id;
       if (cached.current !== current) {
         cached.current = current;
@@ -9325,6 +9364,7 @@ function renderList() {
       previous = row;
     }
   }
+  paintSelectionBar(visibleMessageRows);
   if (returnStarFocus) {
     (list.querySelector(".row-star-overlay button") || $("list-chips")?.querySelector('[aria-current="true"]') || list)
       .focus({ preventScroll: true });
@@ -13048,6 +13088,10 @@ function noteMailListLoaded(gen) {
   offerChangelog().catch(() => {});
 }
 
+function currentMailListScope() {
+  return JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly]);
+}
+
 async function loadList(fromNetwork, requestedOffset) {
   clearTimeout(listFilterTimer);
   listFilterTimer = null;
@@ -13056,7 +13100,7 @@ async function loadList(fromNetwork, requestedOffset) {
   const gen = ++listGen;
   if (localFilterSearchOrigin && localFilterSearchOrigin.folderId !== localFilterSearchFolder()?.id) endLocalFilterSearch();
   noteUnreadScope();
-  const scope = JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly]);
+  const scope = currentMailListScope();
   const scopeChanged = state.listScope !== scope;
   const filterChanged = state.loadedListFilter !== listFilter;
   state.loadedListFilter = listFilter;
@@ -13184,6 +13228,7 @@ async function loadList(fromNetwork, requestedOffset) {
     noteMailListLoaded(gen);
     return data;
   } catch (error) {
+    if (gen === listGen && scopeChanged && state.allInbox) state.listScope = "";
     if (gen === listGen && listFilter && !state.query && !state.outbox) {
       state.listFilterError = true;
       state.listLoading = false;
@@ -15216,13 +15261,16 @@ function selectAllInbox(unreadOnly, starredOnly = false) {
 
 async function selectAggregateMail(view) {
   if (!state.accounts.length) return;
-  defaultMailSearchScope(null);
-  ++mailboxNavigationGen;
-  cancelCrossMailboxMoveOnNavigation();
   const nextUnread = view === "unread";
   const starredOnly = view === "starred";
   const nextFolder = view === "sent" || view === "drafts" ? view : "inbox";
-  const staying = state.allInbox && !state.query && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
+  const staying = state.allInbox && !state.outbox && !state.query
+    && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
+  if (staying && state.allInboxUnreadOnly === nextUnread && state.searchAccountId !== LOCAL_ACCOUNT_ID
+      && !state.listFilterError && state.listScope === currentMailListScope()) return;
+  defaultMailSearchScope(null);
+  ++mailboxNavigationGen;
+  cancelCrossMailboxMoveOnNavigation();
   if (!staying) {
     invalidateReaderOpen();
     state.email = null;
@@ -21549,8 +21597,7 @@ const READER_PREFS = {
 
 async function loadLook() {
   try {
-    const theme = await api.invoke("config:getTheme");
-    const accent = await api.invoke("morrow:configGetAccent");
+    const [theme, accent] = await Promise.all([api.invoke("config:getTheme"), api.invoke("morrow:configGetAccent")]);
     applyShellTheme(document.documentElement, theme, accent);
   } catch (error) {
     showStatus(error instanceof Error ? error.message : String(error), true);
@@ -31761,6 +31808,32 @@ async function bootTranslateWindow() {
   }
 }
 
+async function loadBootUpdateState() {
+  try {
+    const version = await api.invoke("app:getVersion");
+    appVersion = typeof version === "string" ? version : "";
+  } catch {
+    appVersion = "";
+  }
+  const updateSerial = updateGen;
+  try {
+    const next = await api.invoke("host:updateGetState");
+    if (updateSerial === updateGen) bumpUpdate(next);
+  } catch (error) {
+    if (updateSerial === updateGen) bumpUpdate({ error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function loadBootSyncStatus() {
+  const previous = state.sync;
+  try {
+    const snapshot = await call("mail:getSyncStatus");
+    if (state.sync !== previous) return;
+    rememberSyncStatus(snapshot);
+    paintSyncControl();
+  } catch { /* the button stays on Sync until the next status */ }
+}
+
 async function boot() {
   timelineView = window.morrowTimeline?.mount({ api, openDialog, closeDialog });
   if (isComposeWindow()) {
@@ -31837,31 +31910,12 @@ async function boot() {
   api.on("emailBrain:refreshState", onBrainRefreshState);
   api.on("emailBrain:rebuildState", onBrainRebuildState);
   api.on("emailBrain:scheduleFired", onScheduleFired);
-  try {
-    const version = await api.invoke("app:getVersion");
-    appVersion = typeof version === "string" ? version : "";
-  } catch {
-    appVersion = "";
-  }
-  const updateSerial = updateGen;
-  try {
-    const next = await api.invoke("host:updateGetState");
-    if (updateSerial === updateGen) bumpUpdate(next);
-  } catch (error) {
-    if (updateSerial === updateGen) bumpUpdate({ error: error instanceof Error ? error.message : String(error) });
-  }
-  await loadLook();
-  await refreshBodySyncStatus();
+  await Promise.all([loadBootUpdateState(), loadLook(), refreshBodySyncStatus(), loadBootSyncStatus()]);
   window.addEventListener("focus", () => { refreshBodySyncStatus().catch(() => {}); });
-  try {
-    rememberSyncStatus(await call("mail:getSyncStatus"));
-    paintSyncControl();
-  } catch { /* the button stays on Sync until the next status */ }
-  await loadPresets();
-  await loadOauthStatus();
+  await Promise.all([loadPresets(), loadOauthStatus()]);
   await loadShellPrefs();
-  await loadMailView();
-  await loadMailColumnOrder();
+  await Promise.all([loadMailView(), loadMailColumnOrder()]);
+  // The first cached list and reader render use the saved mail preferences.
   await loadAccounts();
   notificationShellReady = true;
   await onMailNotificationClick();
