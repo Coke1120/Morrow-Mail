@@ -34,7 +34,7 @@ const DEFAULTS = {
   mailView: { layout: "right", listHeight: 320 },
   changelogSeen: "",
   onboarding: null,
-  mailColumnOrder: ["date", "time", "recipient", "sender", "subject"],
+  mailColumnOrder: require("../shared/mail-columns").defaults,
   mailHiddenColumns: [],
   mailColumnWidths: {},
 };
