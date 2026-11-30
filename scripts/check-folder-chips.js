@@ -208,3 +208,55 @@ test("aggregate chips share the same controls, preserve focus and hide in Search
     assert.equal(view.chips().length, 5);
   }
 });
+
+
+test("reselecting the active aggregate chip leaves its page, focus and selection intact", async t => {
+  const view = fixture(t);
+  await view.ui.run(`
+    wireSelection();
+    globalThis.listRequests = 0;
+    noteMailListLoaded = () => {};
+    call = async (channel) => {
+      if (channel !== 'mail:listFromCache') return null;
+      listRequests++;
+      return {emails:[
+        {id:'first', accountId:state.accountId, subject:'First', isStarred:true},
+        {id:'second', accountId:state.accountId, subject:'Second'},
+        {id:'third', accountId:state.accountId, subject:'Third'},
+      ], total:500};
+    };
+    selectAggregateMail('sent');
+  `);
+  const sent = view.chips().find(button => button.textContent === "Sent");
+  const list = view.get("message-list");
+  const rows = [...list.querySelectorAll(".message-row")];
+  assert.equal(rows.length, 3);
+  const first = rows[0].querySelector(".row-check");
+  const second = rows[1].querySelector(".row-check");
+  first.focus();
+  first.click();
+  assert.equal(view.window.document.activeElement, first);
+  assert.equal(first.getAttribute("aria-checked"), "true");
+  assert.equal(view.get("selection-star").getAttribute("aria-pressed"), "true");
+  second.dispatchEvent(new view.window.MouseEvent("click", { bubbles: true, shiftKey: true }));
+  assert.equal(second.getAttribute("aria-checked"), "true");
+  assert.equal(view.get("selection-star").getAttribute("aria-pressed"), "false");
+  assert.match(view.get("selection-count").textContent, /2 selected/);
+  view.ui.run("state.listOffset = 200");
+  const generation = view.ui.run("listGen");
+  sent.focus();
+  sent.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.ui.run("listRequests"), 1);
+  assert.equal(view.ui.run("listGen"), generation);
+  assert.equal(view.ui.run("state.listOffset"), 200);
+  assert.equal(view.window.document.activeElement, sent);
+  const retained = [...list.querySelectorAll(".message-row")];
+  assert.equal(retained.length, rows.length);
+  rows.forEach((row, index) => assert.equal(retained[index], row));
+  assert.deepEqual(Array.from(view.ui.run("state.selectedIds")), ["first", "second"]);
+  view.get("selection-clear").click();
+  assert.equal(first.getAttribute("aria-checked"), "false");
+  assert.equal(second.getAttribute("aria-checked"), "false");
+  assert.equal(view.get("selection-bar").hidden, true);
+});
