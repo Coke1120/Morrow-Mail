@@ -11,11 +11,20 @@ function uiFixture(t) {
   const dom = new JSDOM(fs.readFileSync(require.resolve('../renderer/index.html'),'utf8'),{url:'https://fixture.invalid'});
   const window = dom.window, document = window.document; t.after(()=>window.close());
   window.morrowMailColumns=columns;
+  const frames = new Map();
+  let nextFrame = 0;
+  window.requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame; };
+  window.cancelAnimationFrame = id => frames.delete(id);
+  const paintFrame = () => {
+    const callbacks = [...frames.values()];
+    frames.clear();
+    for (const callback of callbacks) callback();
+  };
   const saved=[]; window.morrow={invoke:async(channel,payload)=>{saved.push({channel,payload});return payload},on(){}};
   for(const d of document.querySelectorAll('dialog')) { d.showModal=()=>{d.open=true};d.close=()=>{d.open=false;d.dispatchEvent(new window.Event('close'))}; }
   const ui=renderer({window,document,localStorage:window.localStorage,Event:window.Event,Node:window.Node});
   ui.run("globalThis.productionRenderList=renderList;renderList=()=>paintMailListColumns($('message-list'));globalThis.sortCalls=[];changeMailListSort=async key=>sortCalls.push(key);paintMailListColumns($('message-list'));wireMailColumnEditor();");
-  return {ui,window,document,saved,get:id=>document.getElementById(id)};
+  return {ui,window,document,saved,frames,paintFrame,get:id=>document.getElementById(id)};
 }
 test('column normalization upgrades missing/new columns and rejects unknown/duplicate entries',()=>{
   assert.deepEqual(columns.normalize(['subject','subject','obsolete','date']),['star','subject','date','recipient','sender']);
@@ -339,16 +348,24 @@ test('pointer resizing previews live, saves only release, and never sorts or reo
   assert.equal(handle.tabIndex, 0);
   const order = Array.from(f.ui.run('mailColumnOrder()'));
   pointer(f, handle, 'pointerdown', { clientX: 100 });
+  pointer(f, f.document, 'pointermove', { clientX: 120 });
   pointer(f, f.document, 'pointermove', { clientX: 140 });
   assert.equal(f.ui.run('state.mailColumnWidths.sender'), 220);
+  assert.equal(f.frames.size, 1);
+  assert.doesNotMatch(f.get('message-list').style.getPropertyValue('--mail-columns'), /220px/);
+  f.paintFrame();
   assert.match(f.get('message-list').style.getPropertyValue('--mail-columns'), /220px/);
   assert.equal(handle.getAttribute('aria-valuenow'), '220');
+  f.paintFrame(); // Automatic column measurements run after the preview frame.
   await settle(); assert.equal(widthSaves(f).length, 0);
   pointer(f, f.document, 'pointermove', { pointerId: 2, clientX: 500 });
   assert.equal(f.ui.run('state.mailColumnWidths.sender'), 220);
-  pointer(f, f.document, 'pointerup', { clientX: 140 }); await settle();
+  pointer(f, f.document, 'pointermove', { clientX: 145 });
+  pointer(f, f.document, 'pointerup', { clientX: 145 }); await settle();
   assert.equal(widthSaves(f).length, 1);
-  assert.equal(widthSaves(f)[0].payload.sender, 220);
+  assert.equal(widthSaves(f)[0].payload.sender, 225);
+  assert.match(f.get('message-list').style.getPropertyValue('--mail-columns'), /225px/);
+  assert.equal(handle.getAttribute('aria-valuenow'), '225');
   handle.click(); await settle();
   assert.equal(f.ui.run('sortCalls.length'), 0);
   assert.deepEqual(Array.from(f.ui.run('mailColumnOrder()')), order);
@@ -365,6 +382,7 @@ test('pointer cancellation, capture loss, Escape, blur and resize restore exact 
       if (reason === 'Escape') f.document.dispatchEvent(new f.window.KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
       else if (['blur','resize'].includes(reason)) f.window.dispatchEvent(new f.window.Event(reason));
       else pointer(f, reason === 'lostpointercapture' ? handle : f.document, reason, {clientX:130});
+      assert.equal(f.frames.size, 0, reason + ' canceled frame');
       await settle();
       assert.equal(f.ui.run("Object.hasOwn(state.mailColumnWidths,'date')"), saved, reason);
       if (saved) assert.equal(f.ui.run('state.mailColumnWidths.date'), 150, reason);
@@ -481,4 +499,51 @@ test('width load failures retain the current layout and an older read cannot rep
   finish({sender:400});await loading;assert.equal(f.ui.run('state.mailColumnWidths.sender'),250);
   pointer(f,f.document,'pointercancel');await settle();assert.equal(f.ui.run('state.mailColumnWidths.sender'),230);
   assert.equal(widthSaves(f).length,0);
+});
+
+
+test('main-shell startup overlaps independent reads and presents the first list with saved preferences', async t => {
+  const f = uiFixture(t);
+  const pending = new Map();
+  const events = [];
+  const version = 'app:getVersion';
+  const updater = 'host:updateGetState';
+  const theme = 'config:getTheme';
+  const accent = 'morrow:configGetAccent';
+  const body = 'mail:getBodySyncStatus';
+  const sync = 'mail:getSyncStatus';
+  const delay = channel => {
+    events.push(channel);
+    return new Promise(resolve => pending.set(channel, resolve));
+  };
+  f.window.morrow.invoke = (channel) => [version, updater, theme, accent].includes(channel) ? delay(channel) : Promise.resolve(null);
+  f.ui.context.delayBoot = delay;
+  f.ui.context.bootEvents = events;
+  f.ui.run(`
+    wire = () => {};
+    watchMailListDates = () => {};
+    setNavCollapsed = () => {};
+    watchNetwork = () => {};
+    call = delayBoot;
+    loadPresets = loadOauthStatus = async () => {};
+    loadShellPrefs = async () => { bootEvents.push('preferences'); state.prefs.compactList = true; };
+    loadMailView = async () => { bootEvents.push('reading-layout'); };
+    loadMailColumnOrder = async () => { bootEvents.push('columns'); };
+    loadAccounts = async () => { bootEvents.push(state.prefs.compactList ? 'configured-list' : 'default-list'); };
+    onMailNotificationClick = applyFeaturesHash = startSetupGuide = async () => {};
+    loadScheduled = async () => {};
+  `);
+  const booted = f.ui.run('boot()');
+  assert.deepEqual(events, [version, theme, accent, body, sync]);
+  pending.get(version)('1.0.0');
+  await settle();
+  assert.equal(events.at(-1), updater);
+  assert.equal(f.ui.run('appVersion'), '1.0.0');
+  assert.equal(events.includes('preferences'), false);
+  f.ui.run("rememberSyncStatus({state:'syncing', accountId:'current'})");
+  for (const channel of [theme, accent, body, updater]) pending.get(channel)(null);
+  pending.get(sync)({ state: 'done', accountId: 'older' });
+  await booted;
+  assert.deepEqual(events.slice(-4), ['preferences', 'reading-layout', 'columns', 'configured-list']);
+  assert.equal(f.ui.run('state.sync.accountId'), 'current');
 });

@@ -33,10 +33,12 @@ app.whenReady().then(async () => {
   await win.webContents.debugger.sendCommand('Performance.enable');
   await run(`
     window.fixtureCalls = {};
+    window.fixtureEmails = Array.from({length:500},(_,i)=>({id:'message-'+i,accountId:'fixture',folderId:'Inbox',
+      from:'Sender '+i+' <sender@example.test>',subject:'Message '+i,snippet:'Preview text '+i,date:'2026-10-19T08:00:00Z',unread:i%2===0}));
     call = async (channel, params) => {
       fixtureCalls[channel] = (fixtureCalls[channel] || 0) + 1;
       if (channel === 'mail:listAccounts') return state.accounts;
-      if (channel === 'mail:listFromCache' || channel === 'mail:listFromNetwork') return {emails: state.emails};
+      if (channel === 'mail:listFromCache' || channel === 'mail:listFromNetwork') return {emails: fixtureEmails.slice(), total: fixtureEmails.length};
       if (channel === 'mail:listSnoozed') return {records:[]};
       if (channel === 'mail:listProviderFolders') return {api:false,folders:[]};
       if (channel === 'mail:vacationGet') return {accountId:params.accountId,supported:true,settings:{mode:'disabled'}};
@@ -54,8 +56,7 @@ app.whenReady().then(async () => {
     state.accounts = [{id:'fixture',email:'fixture@example.test',platform:'imap',imapSmtpProfile:'custom',folders:{
       primary:[{id:'Inbox',name:'Inbox',wellKnownName:'inbox'}],
       more:Array.from({length:150},(_,i)=>({id:'folder-'+i,name:'Folder '+i}))}}];
-    state.emails = Array.from({length:500},(_,i)=>({id:'message-'+i,accountId:'fixture',folderId:'Inbox',
-      from:'Sender '+i+' <sender@example.test>',subject:'Message '+i,snippet:'Preview text '+i,date:'2026-10-19T08:00:00Z',unread:i%2===0}));
+    state.emails = fixtureEmails.slice();
     renderAccounts(); renderList();
   `);
   await sleep(400);
@@ -69,6 +70,21 @@ app.whenReady().then(async () => {
     const removed = observer.takeRecords().reduce((sum,row)=>sum+row.removedNodes.length,0); observer.disconnect();
     return {ms, removed, retained:original===document.querySelector('.message-row')};
   })()`));
+  const columnResize = await profile('20 moves in one column drag frame', `(async () => {
+    const handle = document.querySelector('[data-resize-column="sender"]');
+    const pointer = (target, type, clientX) => target.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, clientX,
+    }));
+    pointer(handle, 'pointerdown', 100);
+    const started = performance.now();
+    for (let i = 1; i <= 20; i++) pointer(document, 'pointermove', 100 + i);
+    const ms = performance.now() - started;
+    await new Promise(requestAnimationFrame);
+    const width = Number(handle.getAttribute('aria-valuenow'));
+    const matches = width === state.mailColumnWidths.sender;
+    pointer(document, 'pointercancel', 120);
+    return {ms, width, matches};
+  })()`);
   report.push(await profile('unchanged sidebar', `(() => {
     const original = $('folders').firstElementChild; const started = performance.now();
     for(let i=0;i<10;i++) renderAccounts();
@@ -134,7 +150,7 @@ app.whenReady().then(async () => {
     const reachedLast=document.activeElement===last&&last.getBoundingClientRect().bottom<=$('messages').getBoundingClientRect().bottom+2;
     openDialog('settings');setSettingsFold('ai',true,true);setSettingsFold('ooo',true,true);setSettingsFold('prefs',true,true);
     await new Promise(r=>setTimeout(r,220));
-    const folds=[...document.querySelectorAll('#settings .fold')].every(f=>f.querySelector('.fold-panel').hidden!==f.classList.contains('is-open'));
+    const folds=[...settingsFolds()].every(f=>(f.hidden||f.querySelector('.fold-panel').hidden)!==f.classList.contains('is-open'));
     $('settings').close();
     mailVacation.set('fixture',{error:true,at:Date.now()});paintMailVacation();
     const oooError=!$('mail-ooo').classList.contains('is-off')&&!$('mail-ooo-refresh').hidden;
@@ -153,13 +169,11 @@ app.whenReady().then(async () => {
   win.setSize(800,600);await sleep(100);
   const narrow=await run(`(()=>{const p=$('log-panel'),l=$('log-lines');return {width:p.clientWidth,scroll:p.scrollWidth,height:l.clientHeight,bottom:p.getBoundingClientRect().bottom,viewport:innerHeight};})()`);
   if(out)fs.writeFileSync(path.join(out,'log-narrow.png'),(await win.webContents.capturePage()).toPNG());
+  console.log(JSON.stringify({baseline,report,columnResize,ooo,log,behavior,narrow},null,2));
   if(!baseline){
     assert.ok(Object.entries(behavior).filter(([key])=>key!=='logReads').every(([,value])=>value),JSON.stringify(behavior));
     assert.equal(behavior.logReads,1,'sync log bursts must coalesce reads');
     assert.ok(narrow.scroll<=narrow.width+1&&narrow.height>40&&narrow.bottom<=narrow.viewport,'short log viewport must fit');
-  }
-  console.log(JSON.stringify({baseline,report,ooo,log,behavior,narrow},null,2));
-  if(!baseline){
     assert.equal(report[0].result.retained,true,'selection must retain existing rows');
     assert.equal(report[0].result.removed,0,'selection must not rebuild rows');
     assert.equal(report[1].result.retained,true,'unchanged sidebar must retain nodes');
