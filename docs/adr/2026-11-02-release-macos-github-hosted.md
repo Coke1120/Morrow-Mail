@@ -1,5 +1,7 @@
 # Standard GitHub-hosted macOS release runner
 
+Superseded by [Mac mini for macOS releases](2026-12-01-release-macos-self-hosted-mac-mini.md).
+
 ## Decision
 
 After the already-started v0.3.17 release, use the standard GitHub-hosted

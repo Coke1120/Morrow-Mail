@@ -58,9 +58,8 @@ jobs:
           retention-days: 7
 
   macos:
-    # Standard GitHub-hosted ARM64 runner; public-repository compute is free.
-    # Pin the OS label so macos-latest cannot silently move this build.
-    runs-on: macos-15
+    # Use the Mac mini for tag and manual releases only. PR and CI jobs stay GitHub-hosted.
+    runs-on: [self-hosted, macOS, ARM64, mac-mini]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,11 +73,10 @@ jobs:
         env:
           SIGNING_KEY_AVAILABLE: ${{ secrets.MORROW_UPDATE_SIGNING_KEY != '' }}
         run: node scripts/release-preflight.js
-      # Homebrew Python 3.15 has no distutils. node-gyp 9 imports it when the
-      # better-sqlite3 Node 20 darwin prebuild is missing. That interpreter is
-      # externally managed, so pip needs the system-packages override.
+      # node-gyp 9 needs setuptools when the Node 20 prebuild is unavailable.
+      # Reuse the runner's installed copy.
       - name: Install setuptools for the native module compile
-        run: python3 -m pip install --upgrade setuptools --break-system-packages
+        run: python3 -c "import setuptools" 2>/dev/null || python3 -m pip install --upgrade setuptools --break-system-packages
       - name: Verify native ARM64 toolchain
         run: node -e "const assert = require('node:assert/strict'); assert.equal(process.platform, 'darwin'); assert.equal(process.arch, 'arm64');"
       - run: npm ci

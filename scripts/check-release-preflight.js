@@ -147,20 +147,20 @@ const { verifyManifest } = require('../host/update-manifest');
   } finally { await fs.rm(aliasRoot, { recursive: true, force: true }); }
 
   // Structural regression checks for authority boundaries and release ordering.
-  const source = (await fs.readFile(path.join(__dirname, '..', '.github/workflows/release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+  const workflowDir = path.join(__dirname, '..', '.github/workflows');
+  const source = (await fs.readFile(path.join(workflowDir, 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+  const hostedSetuptools = 'python3 -m pip install --upgrade setuptools --break-system-packages';
+  const macosSetuptools = `python3 -c "import setuptools" 2>/dev/null || ${hostedSetuptools}`;
   for (const checkout of [source, source.replace(/\n/g, '\r\n')]) {
   const workflow = checkout.replace(/\r\n/g, '\n');
   const windows = workflow.split('\n  windows:\n')[1].split('\n  macos:\n')[0];
   const macos = workflow.split('\n  macos:\n')[1].split('\n  publish:\n')[0];
-  const macosSetuptools = 'python3 -m pip install --upgrade setuptools --break-system-packages';
   assert.ok(!windows.includes('MORROW_UPDATE_SIGNING_KEY:'));
   assert.ok(windows.includes("SIGNING_KEY_AVAILABLE: ${{ secrets.MORROW_UPDATE_SIGNING_KEY != '' }}"));
   assert.ok(windows.indexOf('release-preflight.js') < windows.indexOf('npm ci'));
   assert.ok(windows.includes('python3 -m pip install --upgrade setuptools'));
   assert.ok(!windows.includes('--break-system-packages'));
   assert.ok(macos.includes(macosSetuptools));
-  assert.match(macos, /^    runs-on: macos-15$/m, 'Release uses the standard hosted ARM64 label');
-  assert.ok(!/self-hosted|mac-mini/.test(macos), 'Release does not depend on the local runner');
   assert.ok(macos.includes("assert.equal(process.arch, 'arm64')"));
   assert.ok(macos.indexOf('release-preflight.js') < macos.indexOf(macosSetuptools));
   assert.ok(macos.indexOf(macosSetuptools) < macos.indexOf('npm ci'));
@@ -172,9 +172,15 @@ const { verifyManifest } = require('../host/update-manifest');
   assert.ok(workflow.indexOf('sign-release-manifest.js') < workflow.indexOf('Publish and verify paired release'));
   assert.ok(workflow.indexOf('actions/download-artifact@v4') < workflow.indexOf('Publish and verify paired release'));
   }
-  const nativeCheck = yaml.load(await fs.readFile(path.join(__dirname, '..', '.github/workflows/macos-release-check.yml'), 'utf8'), { schema: yaml.JSON_SCHEMA });
+  const nativeSource = await fs.readFile(path.join(workflowDir, 'macos-release-check.yml'), 'utf8');
+  const ciSource = await fs.readFile(path.join(workflowDir, 'ci.yml'), 'utf8');
+  for (const [file, text] of [['ci.yml', ciSource], ['macos-release-check.yml', nativeSource]]) {
+    assert.doesNotMatch(text, /\b(?:self-hosted|mac-mini)\b/i, `${file} must stay on GitHub-hosted runners`);
+  }
+  const nativeCheck = yaml.load(nativeSource, { schema: yaml.JSON_SCHEMA });
   const releaseWorkflow = yaml.load(source, { schema: yaml.JSON_SCHEMA });
-  assert.deepEqual(releaseWorkflow.on, { workflow_dispatch: null, push: { tags: ['v*'] } });
+  assert.deepEqual(releaseWorkflow.on, { workflow_dispatch: null, push: { tags: ['v*'] } },
+    'The self-hosted release workflow is limited to release tags and manual dispatch');
   assert.deepEqual(releaseWorkflow.concurrency, { group: 'morrow-release', 'cancel-in-progress': false });
   assert.deepEqual(releaseWorkflow.permissions, { contents: 'read' });
   const { jobs } = releaseWorkflow;
@@ -185,6 +191,7 @@ const { verifyManifest } = require('../host/update-manifest');
   assert.deepEqual(publisher.permissions, { contents: 'write' });
   assert.equal(publisher['runs-on'], 'ubuntu-latest');
   assert.equal(jobs.windows['runs-on'], 'windows-2022');
+  assert.deepEqual(jobs.macos['runs-on'], ['self-hosted', 'macOS', 'ARM64', 'mac-mini']);
   assert.ok(publisher.steps.some(step => step.run === 'npm ci --ignore-scripts'));
   assert.ok(!JSON.stringify(publisher).includes('secrets.'));
   const actionSteps = (job, action) => job.steps.filter(step => step.uses?.startsWith(`actions/${action}@`));
@@ -222,14 +229,17 @@ const { verifyManifest } = require('../host/update-manifest');
   assert.deepEqual(Object.keys(nativeCheck.jobs), ['macos-package']);
   const nativeJob = nativeCheck.jobs['macos-package'];
   assert.equal(nativeJob.permissions, undefined);
-  assert.equal(nativeJob['runs-on'], releaseWorkflow.jobs.macos['runs-on']);
+  assert.equal(nativeJob['runs-on'], 'macos-15');
   assert.ok(!/pull_request_target|secrets\.|sign-release-manifest\.js|publish-release\.js|upload-artifact/.test(JSON.stringify(nativeCheck)), 'PR packaging never receives release authority or uploads assets');
   const commands = job => job.steps.filter(step => step.run).map(step => step.run);
   const nativeCommands = commands(nativeJob), releaseCommands = commands(releaseWorkflow.jobs.macos);
   const nativeBuild = nativeJob.steps.find(step => step.run === 'npm run dist:mac -- --arm64 --publish never');
   assert.deepEqual(nativeBuild.env, { CSC_IDENTITY_AUTO_DISCOVERY: 'false', CSC_FOR_PULL_REQUEST: 'true' }, 'PR packaging explicitly enables the existing keyless ad hoc signer');
-  for (const command of nativeCommands) assert.ok(releaseCommands.includes(command), `PR build matches the release command: ${command}`);
-  for (const command of ['npm ci', 'npm run check', 'npm run dist:mac -- --arm64 --publish never', 'node scripts/verify-release-macos.js']) assert.ok(nativeCommands.includes(command));
+  for (const command of nativeCommands) {
+    const releaseCommand = command === hostedSetuptools ? macosSetuptools : command;
+    assert.ok(releaseCommands.includes(releaseCommand), `PR build matches the release command: ${releaseCommand}`);
+  }
+  for (const command of [hostedSetuptools, 'npm ci', 'npm run check', 'npm run dist:mac -- --arm64 --publish never', 'node scripts/verify-release-macos.js']) assert.ok(nativeCommands.includes(command));
   assert.ok(nativeCommands.indexOf('npm run dist:mac -- --arm64 --publish never') < nativeCommands.indexOf('node scripts/verify-release-macos.js'));
   console.log('Release preflight and signing checks passed (ephemeral fixture keys only)');
 })().catch(error => { console.error(error); process.exitCode = 1; });
