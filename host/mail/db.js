@@ -1286,7 +1286,7 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
   const accountSize = query.accountId ? get(`SELECT COUNT(*) AS n FROM
     (SELECT 1 FROM messages WHERE account_id = ? LIMIT ?)`, [query.accountId, SEARCH_ACCOUNT_PROBE + 1]).n : Infinity;
   const params = [];
-  const weight = "MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END)";
+  const weightColumn = query.sortBy ? "" : ", MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight";
   const seed = terms[0];
   let accountFirst = accountSize < seed.size;
   if (!accountFirst && accountSize <= SEARCH_ACCOUNT_PROBE && seed.size > SEARCH_SCOPE_PROBE) {
@@ -1305,7 +1305,7 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
     : "message_fts f CROSS JOIN messages scoped ON scoped.id = f.message_id";
   params.push(seed.token, seed.upper);
   if (query.accountId) params.push(query.accountId);
-  const ctes = [`search_seed AS MATERIALIZED (SELECT f.message_id, ${weight} AS weight
+  const ctes = [`search_seed AS MATERIALIZED (SELECT f.message_id${weightColumn}
     FROM ${seedFrom} WHERE f.term >= ? AND f.term < ? ${query.accountId ? "AND scoped.account_id = ?" : ""}
     GROUP BY f.message_id)`];
   const joins = [];
@@ -1316,7 +1316,7 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
     const from = candidateFirst
       ? "search_seed s CROSS JOIN message_fts f ON f.message_id = s.message_id"
       : "message_fts f";
-    ctes.push(`search_term_${index + 1} AS MATERIALIZED (SELECT f.message_id, ${weight} AS weight
+    ctes.push(`search_term_${index + 1} AS MATERIALIZED (SELECT f.message_id${weightColumn}
       FROM ${from} WHERE f.term >= ? AND f.term < ? GROUP BY f.message_id)`);
     params.push(term.token, term.upper);
     joins.push(`CROSS JOIN search_term_${index + 1} t${index + 1} ON t${index + 1}.message_id = t0.message_id`);
@@ -1329,16 +1329,25 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
   }
   if (query.filterToMe === true) clauses.push(toMeClause());
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const sort = messageSort(query.sortBy ? query : {});
+  const rankColumn = query.sortBy ? "" : `, (${rank}) AS relevance`;
+  const innerOrder = (query.sortBy ? "" : "relevance DESC, ") + pageKeyOrder(sort);
+  const outerOrder = (query.sortBy ? "" : "page.relevance DESC, ") + pageKeyOrder(sort, "page");
   params.push(timelineLimit ? 1001 : searchResultLimit(query.limit));
+  // Limit the materialized ordering keys before reading the wide result rows.
   return all(
-    `WITH ${ctes.join(",\n")}
-     SELECT ${headersOnly ? metadataColumns("m") : "m.*"} FROM search_seed t0
-     ${joins.join("\n")}
-     CROSS JOIN messages m ON m.id = t0.message_id
-     CROSS JOIN accounts connected ON connected.id = m.account_id
-     ${where}
-     ORDER BY ${query.sortBy ? messageOrder(query) : `(${rank}) DESC, m.list_sort_ts DESC, m.id DESC`}
-     LIMIT ?`,
+    `WITH ${ctes.join(",\n")},
+     search_page AS MATERIALIZED (
+       SELECT m.id AS message_key, ${sort.expression} AS sort_key${rankColumn} FROM search_seed t0
+       ${joins.join("\n")}
+       CROSS JOIN messages m ON m.id = t0.message_id
+       CROSS JOIN accounts connected ON connected.id = m.account_id
+       ${where}
+       ORDER BY ${innerOrder} LIMIT ?
+     )
+     SELECT ${headersOnly ? metadataColumns("m") : "m.*"}
+     FROM search_page page CROSS JOIN messages m ON m.id = page.message_key
+     ORDER BY ${outerOrder}`,
     params
   );
 }
@@ -2054,7 +2063,7 @@ function metadataColumns(table) {
 }
 
 // SQL identifiers and directions come only from this allowlist, never IPC text.
-function messageOrder(query, table = "m") {
+function messageSort(query, table = "m") {
   const prefix = table ? table + "." : "";
   const dir = query.sortDirection === "asc" ? "ASC" : "DESC";
   const recipient = query.includeDraftTo
@@ -2062,12 +2071,22 @@ function messageOrder(query, table = "m") {
     : `json_extract(${prefix}to_json, '$[0]')`;
   const fields = {
     date: `${prefix}list_sort_ts`,
-    sender: `COALESCE(NULLIF(${prefix}from_display_name, ''), ${prefix}from_addr, '') COLLATE NOCASE`,
-    recipient: `COALESCE(${recipient}, '') COLLATE NOCASE`,
-    subject: `COALESCE(${prefix}subject, '') COLLATE NOCASE`,
+    sender: `COALESCE(NULLIF(${prefix}from_display_name, ''), ${prefix}from_addr, '')`,
+    recipient: `COALESCE(${recipient}, '')`,
+    subject: `COALESCE(${prefix}subject, '')`,
   };
   const field = Object.hasOwn(fields, query.sortBy) ? query.sortBy : "date";
-  return `${fields[field]} ${dir}, ${prefix}id ${dir}`;
+  return { expression: fields[field], collation: field === "date" ? "" : " COLLATE NOCASE", dir };
+}
+
+function messageOrder(query, table = "m") {
+  const { expression, collation, dir } = messageSort(query, table);
+  return `${expression}${collation} ${dir}, ${table ? table + "." : ""}id ${dir}`;
+}
+
+function pageKeyOrder({ collation, dir }, table = "") {
+  const prefix = table ? table + "." : "";
+  return `${prefix}sort_key${collation} ${dir}, ${prefix}message_key ${dir}`;
 }
 
 function selectMessages(query, { headersOnly = false, now = Date.now() } = {}) {
@@ -2085,6 +2104,13 @@ function selectMessages(query, { headersOnly = false, now = Date.now() } = {}) {
   const merged = scope.mailboxes?.length > 1 && !query.fromMe;
   if (merged || retainId) {
     const bindings = [];
+    const projection = headersOnly ? metadataColumns("m") : "m.*";
+    // Deep offset branches visit many rows. Carry only their ordering keys
+    // until the final page is known. First pages and cursor seeks stay direct.
+    const lateHydration = merged && offset > 0 && !scope.beforeMessage;
+    const sort = lateHydration ? messageSort(query) : null;
+    const branchProjection = lateHydration ? `m.id AS message_key, ${sort.expression} AS sort_key` : projection;
+    const branchOrder = messageOrder(query);
     const branches = merged ? scope.mailboxes.filter(box => !scope.accountId || box.accountId === scope.accountId)
       .map(box => ({ ...scope, mailboxes: null, folderPaths: null, accountId: box.accountId, folderPath: box.path })) : [scope];
     if (!branches.length) return [];
@@ -2095,11 +2121,17 @@ function selectMessages(query, { headersOnly = false, now = Date.now() } = {}) {
       const filtered = whereFor(branch, now);
       if (retainId && branch.retainOnly) filtered.clauses.push("m.unread != 1");
       bindings.push(...filtered.params, limit + offset);
-      return `SELECT * FROM (SELECT ${headersOnly ? metadataColumns("m") : "m.*"} FROM ${source} ${join}
-        WHERE ${filtered.clauses.join(" AND ")} ORDER BY ${messageOrder(query)} LIMIT ?)`;
+      return `SELECT * FROM (SELECT ${branchProjection} FROM ${source} ${join}
+        WHERE ${filtered.clauses.join(" AND ")} ORDER BY ${branchOrder} LIMIT ?)`;
     });
-    return perf.sync(scope.needsBody ? "db.body.pending" : "db.list.merged", () => all(`SELECT * FROM (${parts.join(" UNION ALL ")})
-      ORDER BY ${messageOrder(query, "")} LIMIT ? OFFSET ?`, [...bindings, limit, offset]));
+    const page = `SELECT * FROM (${parts.join(" UNION ALL ")})
+      ORDER BY ${lateHydration ? pageKeyOrder(sort) : messageOrder(query, "")} LIMIT ? OFFSET ?`;
+    const sql = lateHydration
+      ? `WITH merged_page AS MATERIALIZED (${page})
+         SELECT ${projection} FROM merged_page page CROSS JOIN messages m ON m.id = page.message_key
+         ORDER BY ${pageKeyOrder(sort, "page")}`
+      : page;
+    return perf.sync(scope.needsBody ? "db.body.pending" : "db.list.merged", () => all(sql, [...bindings, limit, offset]));
   }
   return perf.sync(scope.needsBody ? "db.body.pending" : headersOnly ? "db.list.headers" : "db.list.full", () => all(
     `SELECT ${headersOnly ? metadataColumns("m") : "m.*"} FROM ${source} ${join} ${where} ORDER BY ${messageOrder(query)} LIMIT ? OFFSET ?`,
