@@ -70,7 +70,7 @@ for (const layout of ['right','bottom','window']) {
     await f.click('c',{shiftKey:true});assert.deepEqual(f.selection(),{ids:['b','c'],anchor:'b'});
     await f.click('a',{shiftKey:true});assert.deepEqual(f.selection(),{ids:['a','b'],anchor:'b'});
     assert.deepEqual(f.json('calls'),opens,'Shift changes only selection, never opens or marks a target read');
-    assert.equal(f.document.querySelector('[data-email-id="a"]').getAttribute('aria-selected'),'true');
+    assert.equal(f.document.querySelector('[data-email-id="a"] .row-check').getAttribute('aria-checked'),'true');
     assert.equal(f.document.querySelector('[data-email-id="b"] .row-check').getAttribute('aria-checked'),'true');
     assert.match(f.document.getElementById('selection-count').textContent,/2 selected/);
   });
