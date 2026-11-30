@@ -139,7 +139,7 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('node:os').tmpd
     await page.setViewportSize({ width: 2240, height: 1000 });
     await page.evaluate(() => {
       state.prefs.mailView = { layout: 'window' };
-      state.mailHiddenColumns = ['date', 'time', 'recipient', 'sender'];
+      state.mailHiddenColumns = ['star', 'date', 'recipient', 'sender'];
       renderList();
     });
     const [wide] = await alignment();

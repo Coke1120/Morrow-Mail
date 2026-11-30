@@ -53,23 +53,21 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
   assert.equal(await page.locator('[data-mail-column="subject"]').first().locator('.mail-reply-forward [data-state="replied"]').count(),1);
   assert.equal(await page.locator('[data-mail-column="subject"]').nth(3).locator('.mail-reply-forward').isVisible(),false);
   assert.equal(await page.locator('[data-mail-column="subject"]').first().evaluate(cell=>cell.firstElementChild.className==='mail-reply-forward'&&cell.firstElementChild.nextElementSibling.className==='subject'),true);
-  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['date','time','recipient','sender','subject'],'an old saved layout gains Time beside Date');
+  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','sender','subject'],'an old saved layout gains Star without moving Date');
   const stamps=await page.evaluate(()=>['2026-11-01T05:30:00.000Z','2026-11-01T06:30:00.000Z','2026-11-02T00:30:00.000Z'].map((date,index)=>{
-   const row=messageRow({id:'zone-'+index,date});
-   const time=row.querySelector('[data-mail-column="time"]');
-   return {date:row.querySelector('[data-mail-column="date"]').textContent,time:time.textContent,title:time.title,datetime:time.dateTime};
+   const cell=messageRow({id:'zone-'+index,date}).querySelector('[data-mail-column="date"]');
+   return {date:cell.textContent,title:cell.title,label:cell.getAttribute('aria-label'),datetime:cell.dateTime};
   }));
   assert.deepEqual(stamps.map(row=>row.date),['2026-11-01','2026-11-01','2026-11-01']);
-  assert.deepEqual(stamps.map(row=>row.time),['01:30','01:30','19:30'],'device timezone and 24-hour preference apply across DST and UTC date boundaries');
-  for(const row of stamps){assert.match(row.title,/America\/New_York/);assert.ok(row.title.includes(row.datetime));}
+  for(const row of stamps){assert.match(row.title,/America\/New_York/);assert.ok(row.title.includes(row.datetime));assert.equal(row.label,row.title);}
   assert.notEqual(stamps[0].title,stamps[1].title,'repeated DST times retain distinct exact UTC tooltips');
-  assert.match(await page.evaluate(()=>{state.prefs.timeFormat='12h';const row=messageRow({id:'twelve',date:'2026-11-01T05:30:00.000Z'});state.prefs.timeFormat='24h';return row.querySelector('[data-mail-column="time"]').textContent;}),/1:30 AM/);
+  assert.match(await page.evaluate(()=>{state.prefs.timeFormat='12h';const text=mailListDateText(new Date('2026-11-01T05:30:00.000Z'),new Date('2026-11-01T10:00:00.000Z'));state.prefs.timeFormat='24h';return text;}),/1:30 AM/);
   const relative = await page.evaluate(() => {
    const local = new Date('2026-11-02T04:59:00.000Z');
    const values = ['2026-11-02T03:30:00.000Z','2026-11-01T03:30:00.000Z','2026-10-31T03:30:00.000Z','2026-11-02T05:00:00.000Z','bad'];
    return values.map(value => mailListDateText(new Date(value), local));
   });
-  assert.deepEqual(relative,['Today','Yesterday','2026-10-30','2026-11-02',''],'relative labels use local calendar days, not UTC dates or rolling 24-hour windows');
+  assert.deepEqual(relative,['22:30','2026-10-31','2026-10-30','2026-11-02','']);
   await page.clock.setFixedTime(new Date('2026-11-02T04:59:00.000Z'));
   await page.evaluate(() => {
    watchMailListDates();
@@ -77,43 +75,45 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
    focusedDateRow.focus();
   });
   const firstDate = page.locator('.message-row [data-mail-column="date"]').first();
-  assert.equal(await firstDate.textContent(),'Today');
+  assert.match(await firstDate.textContent(),/^\d{2}:\d{2}$/);
   const exactStamp = await firstDate.getAttribute('datetime');
   assert.ok((await firstDate.getAttribute('title')).includes(exactStamp));
-  assert.equal(await page.evaluate(() => messageRow({id:'outbox-date',outbox:true,date:'2026-11-02T03:30:00.000Z'}).querySelector('[data-mail-column="date"]').textContent),'2026-11-01');
+  const scheduled = await page.evaluate(() => {
+   const row = messageRow({id:'outbox-date',outbox:true,date:'2026-11-02T03:30:00.000Z'});
+   return {label:row.querySelector('[data-mail-column="date"]').textContent, star:!!row.querySelector('.row-star-overlay')};
+  });
+  assert.deepEqual(scheduled,{label:'22:30',star:false});
   await page.clock.setFixedTime(new Date('2026-11-02T05:00:00.000Z'));
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  assert.equal(await firstDate.textContent(),'Yesterday');
+  assert.equal(await firstDate.textContent(),'2026-11-01');
   assert.equal(await firstDate.getAttribute('datetime'),exactStamp);
   assert.equal(await page.evaluate(() => focusedDateRow === document.activeElement),true,'midnight rollover keeps row focus');
-  await page.locator('[data-sort-key="time"] button').click();
-  await page.waitForFunction(()=>document.querySelector('[data-sort-key="time"]').getAttribute('aria-sort')==='descending');
-  await page.locator('[data-sort-key="time"] button').press('Space');
-  await page.waitForFunction(()=>document.querySelector('[data-sort-key="time"]').getAttribute('aria-sort')==='ascending');
-  const sorted=await page.evaluate(()=>({first:state.emails[0].date,expected:fixtureRows.map(row=>row.date).sort()[0],sort:{...state.listSort},saved:readMailListSortColumn(),requests:listRequests.map(row=>row.sortBy)}));
-  assert.equal(sorted.first,sorted.expected,'Time sorts all dates before paging rather than grouping by time of day');
-  assert.deepEqual(sorted.sort,{sortBy:'date',sortDirection:'asc'});assert.equal(sorted.saved,'time');assert.ok(sorted.requests.every(key=>key!=='time'));
+
+  await page.locator('[data-sort-key="date"] button').press('Space');
+  await page.waitForFunction(()=>document.querySelector('[data-sort-key="date"]').getAttribute('aria-sort')==='ascending');
+  const sorted=await page.evaluate(()=>({first:state.emails[0].date,expected:fixtureRows.map(row=>row.date).sort()[0],sort:{...state.listSort},saved:readMailListSort().sortBy,requests:listRequests.map(row=>row.sortBy)}));
+  assert.equal(sorted.first,sorted.expected,'Date sorts all dates before paging rather than grouping by time of day');
+  assert.deepEqual(sorted.sort,{sortBy:'date',sortDirection:'asc'});assert.equal(sorted.saved,'date');assert.ok(sorted.requests.every(key=>key!=='time'));
   await page.locator('[data-sort-key="subject"] button').click({button:'right'});
-  await page.getByRole('menuitemcheckbox',{name:'Time',exact:true}).click();
+  await page.getByRole('menuitemcheckbox',{name:'Star',exact:true}).click();
   await page.evaluate(()=>mailColumnSave);
-  assert.equal(await page.locator('[data-sort-key="time"]').isVisible(),false);
-  assert.equal(await page.locator('[data-mail-column="time"]').count(),0);
+  assert.equal(await page.locator('[data-sort-key="star"]').isVisible(),false);
+  assert.equal(await page.locator('[data-mail-column="star"]').count(),0);
   assert.deepEqual(await page.evaluate(()=>state.listSort),{sortBy:'date',sortDirection:'asc'});
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('[data-sort-key="subject"] button').evaluate(node=>node===document.activeElement),true);
   await page.reload();await initialize();await page.evaluate(()=>loadList(false,0));
-  assert.equal(await page.locator('[data-sort-key="time"]').isVisible(),false,'Time visibility survives restart');
-  assert.equal(await page.evaluate(()=>state.listSortColumn),'time');
+  assert.equal(await page.locator('[data-sort-key="star"]').isVisible(),false,'Star visibility survives restart');
+  assert.equal(await page.evaluate(()=>state.listSort.sortBy),'date');
   await page.locator('[data-sort-key="subject"] button').press('Shift+F10');
-  await page.keyboard.press('ArrowDown');
-  assert.equal(await page.getByRole('menuitemcheckbox',{name:'Time',exact:true}).evaluate(node=>node===document.activeElement),true);
+  assert.equal(await page.getByRole('menuitemcheckbox',{name:'Star',exact:true}).evaluate(node=>node===document.activeElement),true);
   await page.keyboard.press('Space');await page.evaluate(()=>mailColumnSave);
-  assert.equal(await page.locator('[data-sort-key="time"]').isVisible(),true);
+  assert.equal(await page.locator('[data-sort-key="star"]').isVisible(),true);
   await page.keyboard.press('Escape');
-  await page.locator('[data-sort-key="time"] button').press('Alt+ArrowRight');await page.evaluate(()=>mailColumnSave);
-  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['date','recipient','time','sender','subject']);
+  await page.locator('[data-sort-key="star"] button').press('Alt+ArrowRight');await page.evaluate(()=>mailColumnSave);
+  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['date','star','recipient','sender','subject']);
   await page.reload();await initialize();await page.evaluate(()=>loadList(false,0));
-  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['date','recipient','time','sender','subject'],'an explicit Time position survives restart');
+  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['date','star','recipient','sender','subject'],'Star position survives restart');
   await page.locator('[data-sort-key="subject"] button').click();
   await page.waitForFunction(()=>document.querySelector('[data-sort-key="subject"]').getAttribute('aria-sort')==='ascending');
   await page.locator('[data-sort-key="subject"] button').press('Enter');
@@ -317,10 +317,10 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
   const columnHelp=page.locator('.feature-card').filter({has:page.getByRole('heading',{name:'Mail columns and sorting',exact:true})});
   assert.match(await columnHelp.textContent(),/Show draft recipients/);
   assert.match(await page.locator('#mail-columns-help').textContent(),/Show draft recipients/);
-  assert.match(await columnHelp.textContent(),/Date shows Today or Yesterday/);
-  assert.match(await page.locator('#mail-columns-help').textContent(),/Date column shows Today or Yesterday/);
-  assert.match(await columnHelp.textContent(),/Both headers sort by the full timestamp, including the date/);
-  assert.match(await columnHelp.textContent(),/Older saved layouts gain Time immediately after Date/);
+  assert.match(await columnHelp.textContent(),/Date shows the time for today/);
+  assert.match(await page.locator('#mail-columns-help').textContent(),/displays only the time for today/);
+  assert.match(await columnHelp.textContent(),/Date, Recipient, Sender and Subject headers sort/);
+  assert.match(await columnHelp.textContent(),/Obsolete Time entries are ignored/);
   const replyHelp=page.locator('.feature-card').filter({has:page.getByRole('heading',{name:'Reply / forward indicators',exact:true})});
   await replyHelp.scrollIntoViewIfNeeded();
   assert.match(await replyHelp.textContent(),/verified original Gmail identity even when its Message-ID is missing/);
@@ -335,6 +335,6 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
   await page.setViewportSize({width:860,height:700});await replyHelp.scrollIntoViewIfNeeded();
   await page.screenshot({path:path.join(output,'reply-features-narrow.png')});
   assert.deepEqual(errors,[]);
-  console.log('browser-ok: five columns, Time show/hide and saved order migration, keyboard visibility/reorder and restart persistence, full-timestamp sort, DST/timezone and date/time preferences, subject-prefix provider icons, real renderer sorting, aligned columns, narrow scroll, compact/comfortable layouts and current Gmail/IMAP Reply Features/help');
+  console.log('browser-ok: five columns, Star show/hide and saved order migration, keyboard visibility/reorder and restart persistence, full-timestamp sort, DST/timezone and date/time preferences, subject-prefix provider icons, real renderer sorting, aligned columns, narrow scroll, compact/comfortable layouts and current Gmail/IMAP Reply Features/help');
  } finally {await browser.close();server.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

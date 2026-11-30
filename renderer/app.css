@@ -6475,7 +6475,7 @@ html[data-window="translate"] #reader .translate-column h2 {
 .outbox-files { overflow-wrap: anywhere; }
 
 /* Mail columns share one horizontal scroll surface, including narrow windows. */
-#message-list { --mail-columns: 78px minmax(130px, 1fr) minmax(130px, 1fr) minmax(180px, 1.6fr); }
+#message-list { --mail-columns: 40px 110px minmax(130px, 1fr) minmax(130px, 1fr) minmax(180px, 1.6fr); }
 .mail-list-columns { position: sticky; top: 0; z-index: 3; min-width: var(--mail-columns-min, 804px); background: var(--paper); border-bottom: 1px solid var(--line); padding: 0 12px 0 42px; }
 .mail-list-columns [role="row"] { display: grid; grid-template-columns: var(--mail-columns); gap: 10px; }
 .mail-list-columns [role="columnheader"] { min-width: 0; }
@@ -6486,6 +6486,28 @@ html[data-window="translate"] #reader .translate-column h2 {
 #messages #message-list .avatar { display: none; }
 #messages #message-list .gutter { position: absolute; left: 0; width: 10px; }
 #messages #message-list .row-main { display: grid; grid-template-columns: var(--mail-columns); align-items: center; gap: 4px 10px; padding-right: 0; }
+/* A sibling control overlays the reserved star track of the message button. */
+#messages #message-list .row-main > [data-mail-column="star"] { min-height: 24px; }
+.row-star-overlay {
+  position: absolute;
+  inset: 6px 12px auto 42px;
+  display: grid;
+  grid-template-columns: var(--mail-columns);
+  column-gap: 10px;
+  pointer-events: none;
+}
+#messages.compact-list .row-star-overlay { top: 4px; }
+#messages.compact-list .row-star-overlay .row-action { width: 24px; height: 24px; }
+.row-star-overlay .row-action {
+  grid-column: var(--mail-star-column);
+  justify-self: start;
+  color: #656d75;
+  pointer-events: auto;
+}
+:root[data-theme="dark"] .row-star-overlay .row-action { color: #a3a3a3; }
+.row-star-overlay .row-action.is-starred,
+:root[data-theme="dark"] .row-star-overlay .row-action.is-starred { color: var(--star); }
+:root:not([data-theme="dark"]) .row-star-overlay .is-starred path { stroke: #885b00; }
 #messages #message-list .row-main > * { min-width: 0; }
 #messages #message-list .when { display: block; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 #messages #message-list .recipient, #messages #message-list .from { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
