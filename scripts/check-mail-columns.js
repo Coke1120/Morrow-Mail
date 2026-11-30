@@ -188,7 +188,9 @@ async function run() {
     refreshMailListDates(beforeMidnight);
   `);
   const relativeCell = dom.window.document.querySelector('.message-row [data-mail-column="date"]');
-  assert.equal(relativeCell.textContent, "00:01");
+  // ICU may render midnight as 00:01 or 24:01 for the same 24-hour preference.
+  assert.equal(relativeCell.textContent, ui.run("displayStamp(new Date(state.emails[0].date), 'time')"));
+  assert.match(relativeCell.textContent, /^(?:00|24):01$/);
   assert.ok(relativeCell.title.includes(relativeCell.dateTime));
   const stampLabel = relativeCell.getAttribute("aria-label");
   ui.run('refreshMailListDates(afterMidnight)');
