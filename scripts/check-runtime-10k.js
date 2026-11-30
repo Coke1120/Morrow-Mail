@@ -89,8 +89,10 @@ async function run() {
     const searchStatement = scopedSearch.statements.find(entry => entry.sql.includes("WITH search_seed"));
     assert.match(searchStatement.sql, /FROM messages scoped CROSS JOIN message_fts f/);
     assert.match(searchStatement.sql, /search_seed s CROSS JOIN message_fts f/);
-    assert.match(plan(searchStatement), /SEARCH m USING INDEX sqlite_autoindex_messages_1 \(id=\?\)/);
-    console.log("scoped-search-plan", plan(searchStatement));
+    const searchPlan = plan(searchStatement);
+    assert.match(searchPlan, /MATERIALIZE search_page[\s\S]*SCAN page\nSEARCH m USING INDEX sqlite_autoindex_messages_1 \(id=\?\)/);
+    assert.doesNotMatch(searchStatement.sql, /\bm\.(html_body|text_body)\b/);
+    console.log("scoped-search-plan", searchPlan);
     for (const [query, owner] of [["common", "b"], ["rareterm", "a"]]) {
       const sample = await trace(() => db.searchMessages({ query, accountId: owner }, { headersOnly: true }));
       const current = sample.statements.find(entry => entry.sql.includes("WITH search_seed"));
@@ -282,6 +284,14 @@ async function run() {
     }
     assert.deepEqual(visited, ids(expected));
     assert.equal(cursor, null);
+    const deepOffset = await trace(() => ask("mail:listFromCache", { ...merged, offset: 4800 }));
+    assert.equal(deepOffset.value.total, expected.length);
+    assert.deepEqual(ids(deepOffset.value.emails), ids(expected.slice(4800, 5000)));
+    const offsetStatement = deepOffset.statements.find(entry => entry.sql.includes("WITH merged_page"));
+    assert.ok(offsetStatement);
+    const offsetPlan = plan(offsetStatement);
+    assert.match(offsetPlan, /USING INDEX messages_folder_page/);
+    assert.match(offsetPlan, /MATERIALIZE merged_page[\s\S]*SCAN page\nSEARCH m USING INDEX sqlite_autoindex_messages_1 \(id=\?\)/);
     const duplicateScope = { ...merged, accountId: "b", mailboxes: [{ accountId: "a", path: "INBOX" }, { accountId: "b", path: "INBOX" }, { accountId: "b", path: "INBOX" }] };
     const unique = db.selectMessages(duplicateScope, { headersOnly: true });
     assert.ok(unique.every(row => row.account_id === "b"));
