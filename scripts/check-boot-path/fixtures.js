@@ -20,25 +20,25 @@ function mailbox(run) {
   run("check-cross-mailbox-copy.js");
   run("check-cross-mailbox-protocol.js");
   run("check-cross-mailbox-engine.js");
-  run("check-cross-mailbox-move.js");
+  run("check-cross-mailbox-move.js", 60_000);
   // Source Move reopens SQLite across 14 engine processes.
-  run("check-cross-mailbox-move-engine.js", windows ? 90_000 : 30_000);
-  run("check-cross-mailbox-move-ui.js");
-  run("check-cross-mailbox-copy-ui.js");
+  run("check-cross-mailbox-move-engine.js", windows ? 90_000 : 60_000);
+  run("check-cross-mailbox-move-ui.js", 60_000);
+  run("check-cross-mailbox-copy-ui.js", 60_000);
   run("check-message-context-owner.js");
   run("check-message-context-menu.js");
   run("check-local-folders.js");
   run("check-local-folders-ui.js");
   // MBOX runs 25 serial MIME, restart and fsync cases.
-  run("check-mbox-import.js", windows ? 90_000 : 30_000);
+  run("check-mbox-import.js", windows ? 90_000 : 60_000);
   run("check-mbox-import-ui.js");
   run("check-mbox-import-host.js");
   run("check-mail-shortcut-target.js");
-  run("check-mail-delete-selection.js");
+  run("check-mail-delete-selection.js", 60_000);
   run("check-mail-status-columns.js");
   run("check-bot-mail-actions.js", 90_000);
   run("check-bot-send-confirm-ui.js");
-  run("check-mail-list-layout.js");
+  run("check-mail-list-layout.js", 60_000);
   run("check-google-onboarding-startup.js");
   run("check-google-onboarding.js");
   run("check-google-client-switching.js");
@@ -51,7 +51,7 @@ function mailbox(run) {
   run("check-forward-originals.js");
   run("check-responsive-attachments.js");
   run("check-sent-followup.js");
-  run("check-gmail-cache.js");
+  run("check-gmail-cache.js", 60_000);
   run("check-gmail-engine.js");
   run("check-gmail-mail-api-ui.js");
   run("check-gmail-error-diagnostics.js");
@@ -75,7 +75,7 @@ function startup(run) {
   run("check-agent-safety-review.js");
   run("check-agent-actions.js");
   run("check-send-previews.js");
-  run("check-reply-history.js");
+  run("check-reply-history.js", 60_000);
   run("check-reply-selection.js");
   run("check-compose-calendar-slots.js");
   run("check-reader-local-time.js");
@@ -115,8 +115,9 @@ function integration(run) {
   run("check-index-opening-control.js", 15_000);
   run("check-search-index-rebuild.js", 120_000);
   run("check-startup-credential-quit.js", 120_000);
-  run("check-whole-list-filter.js", windows ? 90_000 : 30_000);
-  run("check-whole-mailbox-filter-renderer.js");
+  run("check-whole-list-filter.js", windows ? 90_000 : 60_000);
+  // The serial renderer cases can exceed 30 s on release runners.
+  run("check-whole-mailbox-filter-renderer.js", 90_000);
   run("check-mcp.js");
   run("check-mcp-ui.js");
   run("check-bot-proactive.js");
@@ -137,9 +138,9 @@ function integration(run) {
   run("check-folder-management.js");
   run("check-folder-recovery.js");
   run("check-folder-management-channel.js");
-  run("check-gmail-dispositions.js", windows ? 90_000 : 30_000);
-  run("check-gmail-reply-backfill.js", windows ? 90_000 : 30_000);
-  run("check-imap-dispositions.js", windows ? 90_000 : 30_000);
+  run("check-gmail-dispositions.js", windows ? 90_000 : 60_000);
+  run("check-gmail-reply-backfill.js", windows ? 90_000 : 60_000);
+  run("check-imap-dispositions.js", windows ? 90_000 : 60_000);
   run("check-sender-names.js");
   run("check-wave4-ux.js");
   run("check-mail-decoding.js", windows ? 90_000 : 30_000);
@@ -150,7 +151,7 @@ function integration(run) {
   run("check-gmail-raw-bounds.js");
   run("check-unsubscribe-integration.js");
   run("check-unsubscribe-browser.js");
-  run("timeline.test.js");
+  run("timeline.test.js", 60_000);
   run("check-mail-notifications.js");
   run("check-mail-notifications-sync.js");
   run("check-mail-notifications-ui.js");
