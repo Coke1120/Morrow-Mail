@@ -15,7 +15,7 @@ function account(id, profile = "custom") {
         { id: "Sent", name: "Sent", wellKnownName: "sentitems", chip: true },
         { id: "Drafts", name: "Drafts", wellKnownName: "drafts", chip: true },
         { id: "INBOX", name: "INBOX", wellKnownName: "inbox", chip: true, unreadCount: 2 },
-        { id: "starred", name: "Starred", wellKnownName: "starred", type: "virtual", chip: false },
+        { id: "starred", name: "Starred", wellKnownName: "starred", type: "virtual", chip: true },
         { id: "unread", name: "Unread", wellKnownName: "unread", type: "virtual", chip: true },
       ],
       more: [
@@ -40,6 +40,7 @@ function fixture(testContext, accounts = [account("custom"), account("gmail", "g
   };
   window.morrowFeaturesCatalog = require("../renderer/features-catalog");
   window.morrowMailColumns = require("../shared/mail-columns");
+  window.morrowMailChips = require("../renderer/mail-chips");
   const ui = renderer({
     window, document: window.document, localStorage: window.localStorage, Event: window.Event, Node: window.Node,
     morrowFolderCollapse: require("../shared/folder-collapse"),
@@ -63,12 +64,12 @@ test("noisy IMAP roles produce a bounded, canonical chip order without changing 
   const view = fixture(testContext);
   const original = JSON.stringify(view.accounts);
   view.ui.run("renderChips(selectedAccount())");
-  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread"]);
+  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread", "Starred"]);
   assert.equal(view.chips().filter(button => button.hasAttribute("aria-current")).length, 1);
   assert.equal(view.chips()[0].getAttribute("aria-current"), "true");
   assert.equal(view.ui.run("chipFolders(selectedAccount()).find(folder => folder.label === 'Sent').id"), "Sent");
   view.ui.run("state.accounts[0].folders.primary.reverse(); renderChips(selectedAccount())");
-  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread"]);
+  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread", "Starred"]);
   assert.equal(view.ui.run("chipFolders(selectedAccount()).find(folder => folder.label === 'Sent').id"), "Sent");
   view.ui.run("state.accounts[0].folders.primary.reverse()");
   assert.equal(JSON.stringify(view.accounts), original);
@@ -81,7 +82,7 @@ test("known aliases share labels while disabled, malformed and custom folders do
   ].map(([wellKnownName, name]) => ({ id: wellKnownName, wellKnownName, name, chip: true }));
   const view = fixture(testContext, [{ id: "aliases", folders: { primary: [null, { chip: true }, { id: "wrong", name: "Sent", chip: true }], more: rows } }]);
   view.ui.run("renderChips(selectedAccount())");
-  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Starred", "Unread", "Trash", "Junk", "Archived"]);
+  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread", "Starred", "Trash", "Junk", "Archived"]);
   view.ui.run("state.accounts[0].folders.more.forEach(folder => { folder.chip = false; }); renderChips(selectedAccount())");
   assert.equal(view.get("list-chips").hidden, true);
   assert.equal(view.chips().length, 0);
@@ -110,14 +111,14 @@ test("adding and switching accounts never merges folder chips; All Account Mail 
   const view = fixture(testContext);
   view.ui.context.addedAccount = account("added");
   view.ui.run("renderList(); state.accounts.push(addedAccount); renderList()");
-  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread"]);
+  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread", "Starred"]);
   view.ui.run("state.allInbox = true; renderList()");
-  assert.equal(view.get("list-chips").hidden, true);
+  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread", "Starred"]);
   assert.equal(view.get("list-title").textContent, "All Account Mail");
   view.ui.run("state.allInbox = false; state.outbox = true; renderList()");
   assert.equal(view.get("list-chips").hidden, true);
   view.ui.run("state.outbox = false; state.accountId = 'outlook'; state.folderId = 'INBOX'; renderList()");
-  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread"]);
+  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread", "Starred"]);
   view.ui.run("state.prefs.chips = false; renderList()");
   assert.equal(view.get("list-chips").hidden, true);
 });
@@ -178,7 +179,32 @@ test("the actual Features catalog tab describes chip scope, supported roles and 
   assert.match(card.textContent, /Folder chips stay left aligned below a visible title/);
   assert.match(card.textContent, /Sent Items, Sent Mail and casing variants share one Sent chip/);
   assert.match(card.textContent, /Expanded IMAP, Gmail and Outlook accounts share the same colorful folder icons/);
-  assert.match(card.textContent, /cross-account Sent, Drafts, Trash, Junk and Archived chips are unavailable/);
+  assert.match(card.textContent, /All Account Mail offers Inbox, Sent, Drafts, Unread and Starred/);
   assert.equal(view.get("features-pane-catalog").hidden, false);
   assert.equal(view.get("features-tab-catalog").getAttribute("aria-selected"), "true");
+});
+
+
+test("aggregate chips share the same controls, preserve focus and hide in Search and Outbox", testContext => {
+  const view = fixture(testContext);
+  view.ui.run(`
+    state.allInbox = true;
+    selectAggregateMail = async id => {
+      state.allInboxFolder = id;
+      renderChips(selectedAccount());
+    };
+    renderChips(selectedAccount());
+  `);
+  assert.deepEqual(view.chips().map(button => button.textContent), ["Inbox", "Sent", "Drafts", "Unread", "Starred"]);
+  const sent = view.chips()[1];
+  sent.focus();
+  sent.click();
+  assert.equal(view.window.document.activeElement, sent);
+  assert.deepEqual(view.chips().filter(button => button.getAttribute("aria-current")).map(button => button.textContent), ["Sent"]);
+  for (const hidden of ["state.outbox = true", "state.query = 'query'", "state.prefs.chips = false"]) {
+    view.ui.run(`${hidden}; renderChips(selectedAccount())`);
+    assert.equal(view.get("list-chips").hidden, true);
+    view.ui.run("state.outbox = false; state.query = ''; state.prefs.chips = true; renderChips(selectedAccount())");
+    assert.equal(view.chips().length, 5);
+  }
 });

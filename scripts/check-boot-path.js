@@ -1156,7 +1156,7 @@ assert.ok(html.includes('href="https://buymeacoffee.com/coke1120" target="_blank
   assert.ok(readme.includes("https://buymeacoffee.com/coke1120"));
   assert.ok(readme.includes("Support: [GitHub Sponsors](https://github.com/sponsors/Coke1120)"));
 }
-assert.ok(html.includes('id="list-chips"') && html.includes('aria-label="Primary folders"'));
+assert.ok(html.includes('id="list-chips"') && html.includes('aria-label="Mail views"') && html.includes('src="./mail-chips.js"'));
 assert.ok(html.includes('aria-label="Email Brain"') && html.includes('id="rail-brain"'));
 assert.ok(!html.includes('id="agent-open"') && !html.includes('id="brain-open"'));
 assert.ok(main.includes('getElementById("rail-brain")') && main.includes('getElementById("rail-agent")'));
@@ -1224,9 +1224,9 @@ for (const token of rowOrder) {
   assert.ok(next > rowAt, "row action order missing " + token);
   rowAt = next;
 }
-assert.ok(messageRowSrc.includes("toggleStar(row.mailMessage)"), "row star does not use toggleStar");
+assert.ok(messageRowSrc.includes("toggleStar(row.mailMessage, false)"), "row star does not use toggleStar");
 assert.ok(messageRowSrc.includes('replyFromList(row.mailMessage, "forward")'), "row forward does not open forward compose");
-assert.ok(messageRowSrc.includes("starIcon(starred, 16)"), "row star does not use the shared star icon");
+assert.ok(functionSource(appJs, "paintRowStar").includes("starIcon(starred, 16)"), "row star does not use the shared star icon");
 const filteredEmails = extractFunction(appJs, "filteredEmails");
 assert.deepStrictEqual(filteredEmails([
   { subject: "Engine", from: "Charles", snippet: "table" },
@@ -4720,7 +4720,7 @@ assert.strictEqual(refusedStarDrop.reason, "virtual");
 assert.match(refusedStarDrop.message, /Starred is a filter/);
 const toggleStarSource = functionSource(appJs, "toggleStar");
 assert.ok(toggleStarSource.indexOf("paintStars") < toggleStarSource.indexOf("await call"));
-assert.ok(toggleStarSource.includes("paintStars([email], previous, true)"));
+assert.ok(toggleStarSource.includes("paintStars([email], previous, focus)"));
 assert.ok(!appJs.includes("__morrow_starred__"));
 assert.ok(!appJs.includes("__morrow_unread__"));
 assert.ok(appJs.includes("starIcon(starredOn)"));

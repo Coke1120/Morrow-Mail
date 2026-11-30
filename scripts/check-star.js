@@ -87,7 +87,7 @@ async function run() {
     assert.strictEqual(accounts.data[0].folders.primary[3].id, "__morrow_starred__");
     assert.strictEqual(accounts.data[0].folders.primary[3].type, "virtual");
     assert.strictEqual(accounts.data[0].folders.primary[0].chip, true);
-    assert.strictEqual(accounts.data[0].folders.primary[3].chip, false);
+    assert.strictEqual(accounts.data[0].folders.primary[3].chip, true);
     assert.strictEqual(accounts.data[0].folders.primary[3].unreadCount, 0);
     const unreadFolder = accounts.data[0].folders.primary[4];
     assert.strictEqual(unreadFolder.id, "__morrow_unread__");

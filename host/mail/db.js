@@ -2029,9 +2029,9 @@ function resolveScope(query) {
     next.excludeSnoozed = query.folderKey === "inbox";
     if (query.accountId) {
       next.folderPaths = paths.filter((row) => row.account_id === query.accountId).map((row) => row.path);
-      if (!next.folderPaths.length) next.folderPaths = ["__missing__"];
+      if (!next.folderPaths.length) next.category = "none";
     } else if (!paths.length) {
-      next.folderPaths = ["__missing__"];
+      next.category = "none";
     } else {
       next.mailboxes = paths.map((row) => ({ accountId: row.account_id, path: row.path }));
     }

@@ -9,8 +9,9 @@ const state = {
   allInbox: false,
   allInboxUnreadOnly: false,
   allInboxStarredOnly: false,
+  allInboxFolder: "inbox",
   toMeOnly: false,
-  mailColumnOrder: ["date", "time", "recipient", "sender", "subject"],
+  mailColumnOrder: ["star", "date", "recipient", "sender", "subject"],
   mailHiddenColumns: [],
   mailColumnWidths: {},
   outbox: false,
@@ -21,7 +22,6 @@ const state = {
   folderId: null,
   emails: [],
   listSort: readMailListSort(),
-  listSortColumn: readMailListSortColumn(),
   listOffset: 0,
   listCursors: [],
   listTotal: 0,
@@ -269,7 +269,6 @@ const accountExpansionGenerations = new Map();
 const accountExpansionPending = new Set();
 let folderNavKey = "";
 let folderNavRestore = false;
-let chipRenderKey = "";
 let searchAccountKey = "";
 const messageRows = new Map();
 let brainView = {
@@ -1443,8 +1442,8 @@ function chipFolders(account, selectedId) {
   const primary = folders && Array.isArray(folders.primary) ? folders.primary : [];
   const more = folders && Array.isArray(folders.more) ? folders.more : [];
   const labels = {
-    inbox: "Inbox", sentitems: "Sent", drafts: "Drafts", starred: "Starred",
-    unread: "Unread", deleteditems: "Trash", junkemail: "Junk", archive: "Archived",
+    inbox: "Inbox", sentitems: "Sent", drafts: "Drafts", unread: "Unread",
+    starred: "Starred", deleteditems: "Trash", junkemail: "Junk", archive: "Archived",
     all: "All Mail", important: "Important",
   };
   const chosen = new Map();
@@ -1607,7 +1606,12 @@ function allAccountMailLabel() {
   return "All Account Mail";
 }
 
-function allAccountMailTitle(unreadOnly, starredOnly) {
+function aggregateMailView() {
+  return state.allInboxStarredOnly ? "starred" : state.allInboxUnreadOnly ? "unread" : state.allInboxFolder;
+}
+
+function allAccountMailTitle(unreadOnly, starredOnly, folder = "inbox") {
+  if (folder === "sent" || folder === "drafts") return "All Account Mail · " + (folder === "sent" ? "Sent" : "Drafts");
   if (starredOnly) return "All Account Mail · Starred";
   return unreadOnly ? "All Account Mail · Unread" : "All Account Mail";
 }
@@ -1616,7 +1620,9 @@ function allAccountMailSyncCopy() {
   return "All Account Mail shows mail already downloaded. Open Gmail All Mail, or Inbox for another account, to sync that account.";
 }
 
-function allAccountMailEmptyCopy(unreadOnly, starredOnly) {
+function allAccountMailEmptyCopy(unreadOnly, starredOnly, folder = "inbox") {
+  if (folder === "sent") return "No downloaded sent messages across your accounts.";
+  if (folder === "drafts") return "No downloaded drafts across your accounts.";
   if (starredOnly) return "No starred messages in the mail already downloaded across your accounts.";
   if (unreadOnly) return "No unread messages in All Account Mail.";
   return "No downloaded messages in All Account Mail. Open Gmail All Mail, or Inbox for another account, and use Sync to download recent mail.";
@@ -1685,7 +1691,7 @@ let mailColumnDrag = null;
 let mailColumnClickUntil = 0;
 let mailColumnSave = Promise.resolve();
 let mailColumnRevision = 0;
-const mailColumnLabels = { date: "Date", time: "Time", recipient: "Recipient", sender: "Sender", subject: "Subject" };
+const mailColumnLabels = { star: "Star", date: "Date", recipient: "Recipient", sender: "Sender", subject: "Subject" };
 function mailColumnOrder() {
   return window.morrowMailColumns ? window.morrowMailColumns.normalize(state.mailColumnOrder) : Object.keys(mailColumnLabels);
 }
@@ -1703,18 +1709,19 @@ function cancelMailColumnDrag() {
 let mailColumnResize = null;
 let mailColumnWidthSave = Promise.resolve();
 let mailColumnWidthRevision = 0;
-const mailColumnDefaultMinimum = { date: 110, time: 82, recipient: 130, sender: 130, subject: 180 };
+const mailColumnDefaultMinimum = { star: 40, date: 110, recipient: 130, sender: 130, subject: 180 };
 function normalizedMailColumnWidths(value = state.mailColumnWidths) {
   return window.morrowMailColumns?.normalizeWidths ? window.morrowMailColumns.normalizeWidths(value) : {};
 }
 function mailColumnWidthBounds(key) {
-  return window.morrowMailColumns?.widthBounds?.[key] || ({ date: [80, 360], time: [60, 240], recipient: [100, 640], sender: [100, 640], subject: [140, 1200] })[key];
+  return window.morrowMailColumns?.widthBounds?.[key] || ({ star: [32, 120], date: [80, 360], recipient: [100, 640], sender: [100, 640], subject: [140, 1200] })[key];
 }
 function applyMailColumnWidths(list = $("message-list")) {
   if (!list) return;
   const saved = normalizedMailColumnWidths();
-  const defaults = { date: "110px", time: "82px", recipient: "minmax(130px, 1fr)", sender: "minmax(130px, 1fr)", subject: "minmax(180px, 1.6fr)" };
+  const defaults = { star: "40px", date: "110px", recipient: "minmax(130px, 1fr)", sender: "minmax(130px, 1fr)", subject: "minmax(180px, 1.6fr)" };
   const visible = visibleMailColumns();
+  list.style.setProperty("--mail-star-column", String(visible.indexOf("star") + 1));
   list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
   list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? mailColumnDefaultMinimum[key]), 54) + (visible.length - 1) * 10) + "px");
   for (const handle of list.querySelectorAll("[data-resize-column]")) {
@@ -2056,26 +2063,13 @@ function readMailListSort() {
   return { sortBy: "date", sortDirection: "desc" };
 }
 
-function readMailListSortColumn() {
-  const sort = readMailListSort();
-  try {
-    const saved = JSON.parse(localStorage.getItem("morrow.mailListSort"));
-    if (sort.sortBy === "date" && saved?.sortColumn === "time") return "time";
-  } catch { /* Older preferences select their existing sort header. */ }
-  return sort.sortBy;
-}
-
-async function changeMailListSort(column) {
-  if (state.outbox || !Object.hasOwn(mailColumnLabels, column)) return;
-  // Date and Time show different parts of one timestamp. Provider/cache sorting
-  // must keep full chronology, including the date, across pages and searches.
-  const sortBy = column === "time" ? "date" : column;
-  const sameColumn = state.listSort.sortBy === sortBy && (sortBy !== "date" || state.listSortColumn === column);
+async function changeMailListSort(sortBy) {
+  if (state.outbox || sortBy === "star" || !Object.hasOwn(mailColumnLabels, sortBy)) return;
+  const sameColumn = state.listSort.sortBy === sortBy;
   const sortDirection = sameColumn
     ? (state.listSort.sortDirection === "asc" ? "desc" : "asc") : (sortBy === "date" ? "desc" : "asc");
   state.listSort = { sortBy, sortDirection };
-  state.listSortColumn = column;
-  try { localStorage.setItem("morrow.mailListSort", JSON.stringify({ ...state.listSort, sortColumn: column })); } catch { /* Keep window choice. */ }
+  try { localStorage.setItem("morrow.mailListSort", JSON.stringify(state.listSort)); } catch { /* Keep window choice. */ }
   state.listCursors = [];
   await loadList(false, 0);
   $("message-list").scrollTop = 0;
@@ -2116,14 +2110,19 @@ function paintMailListColumns(list) {
     if (headerRow.children[index] !== cell) headerRow.insertBefore(cell, headerRow.children[index] || null);
   });
   for (const cell of header.querySelectorAll("[data-sort-key]")) {
-    const sortColumn = state.listSort.sortBy === "date" && state.listSortColumn === "time" ? "time" : state.listSort.sortBy;
-    const active = !state.outbox && cell.dataset.sortKey === sortColumn;
+    const sortable = cell.dataset.sortKey !== "star";
+    const active = !state.outbox && cell.dataset.sortKey === state.listSort.sortBy;
     const ascending = state.listSort.sortDirection === "asc";
-    cell.setAttribute("aria-sort", active ? (ascending ? "ascending" : "descending") : "none");
+    if (sortable) cell.setAttribute("aria-sort", active ? (ascending ? "ascending" : "descending") : "none");
     const button = cell.querySelector("button");
-    button.disabled = state.outbox;
+    button.disabled = state.outbox && sortable;
     button.textContent = button.dataset.label + (active ? (ascending ? " ↑" : " ↓") : "");
-    const timestampColumn = ["date", "time"].includes(cell.dataset.sortKey);
+    if (!sortable) {
+      button.title = "Drag to reorder, or press Alt + Left / Right.";
+      button.setAttribute("aria-label", "Star column. " + button.title);
+      continue;
+    }
+    const timestampColumn = cell.dataset.sortKey === "date";
     const sortHelp = timestampColumn ? " Sorts by the full date and time, in chronological order." : "";
     button.title = state.outbox ? "Outbox uses scheduled send order. Use Columns to change the layout." : "Click to sort by " + button.dataset.label.toLowerCase() + "." + sortHelp + " Drag to reorder, or press Alt + Left / Right.";
     button.setAttribute("aria-label", button.dataset.label + (active ? (ascending ? ", ascending. Sort descending" : ", descending. Sort ascending") : ". Sort " + (timestampColumn ? "descending" : "ascending")) + sortHelp);
@@ -2208,10 +2207,11 @@ function mailListRequest(view) {
   const filterParams = listFilter ? { listFilter } : {};
   const retainSource = Array.isArray(source.retainIds) ? source.retainIds[0] : "";
   const retainId = typeof retainSource === "string" && retainSource && retainSource.length <= 200 ? retainSource : "";
-  if (source.allInbox && (source.aggregateView === "starred" || source.aggregateView === "unread")) {
+  if (source.allInbox && ["starred", "unread", "sent", "drafts"].includes(source.aggregateView)) {
     const params = { aggregateView: source.aggregateView, limit, offset, ...filterParams, ...(source.listSort || {}) };
     if (source.toMeOnly) params.filterToMe = true;
     if (retainId && source.aggregateView === "unread") params.retainIds = [retainId];
+    if (source.pageCursor && !listFilter) params.pageCursor = source.pageCursor;
     return { channel: "mail:listFromCache", params };
   }
   if (source.allInbox) {
@@ -4314,7 +4314,7 @@ function applyMailView() {
   if (!shell || typeof shell.getBoundingClientRect !== "function" || isReaderWindow()) return;
   const pref = mailViewPref(state.prefs.mailView);
   const layout = effectiveMailViewLayout();
-  const scope = JSON.stringify([state.accountId, state.folderId, state.query, state.listOffset, state.allInbox, state.allInboxUnreadOnly, state.allInboxStarredOnly, state.outbox, state.toMeOnly]);
+  const scope = JSON.stringify([state.accountId, state.folderId, state.query, state.listOffset, state.allInbox, aggregateMailView(), state.outbox, state.toMeOnly]);
   if (mailViewScrollScope !== scope) { cancelMailColumnResize(); mailViewScroll.clear(); mailViewScrollScope = scope; }
   const previous = shell.dataset.mailLayout, list = $("message-list");
   const moving = previous && previous !== layout && list;
@@ -6170,17 +6170,22 @@ function applyNestDrag(node, kind, folder, accountId, baseTitle, baseLabel) {
 
 function aggregateFlagCount(kind) {
   return state.accounts.reduce((sum, account) => {
-    const folder = foldersOf(account).find(row => row.type === "virtual" && (kind === "starred" ? row.view?.flagged === true : row.view?.unread === true));
-    const count = Number(folder?.totalCount);
-    return sum + (Number.isFinite(count) && count > 0 ? Math.floor(count) : 0);
+    const folders = foldersOf(account);
+    const matching = kind === "sent" || kind === "drafts"
+      ? folders.filter(row => canonicalFolderRole(row.wellKnownName || row.wellKnown) === (kind === "sent" ? "sentitems" : "drafts"))
+      : folders.filter(row => row.type === "virtual" && (kind === "starred" ? row.view?.flagged === true : row.view?.unread === true));
+    return sum + matching.reduce((total, folder) => {
+      const count = Number(folder.totalCount);
+      return total + (Number.isFinite(count) && count > 0 ? Math.floor(count) : 0);
+    }, 0);
   }, 0);
 }
 function applyAllAccountMailChrome(root) {
   if (!root || typeof root.querySelector !== "function") return;
-  for (const kind of ["inbox", "starred", "unread"]) {
+  for (const kind of ["inbox", "sent", "drafts", "unread", "starred"]) {
     const button = root.querySelector("button.all-" + kind);
     if (!button) continue;
-    const current = state.allInbox && (kind === "unread" ? state.allInboxUnreadOnly : kind === "starred" ? state.allInboxStarredOnly : !state.allInboxUnreadOnly && !state.allInboxStarredOnly);
+    const current = state.allInbox && !state.query && kind === aggregateMailView();
     if (current) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
     const count = button.querySelector(".count");
     if (count) count.textContent = String(aggregateFlagCount(kind));
@@ -6193,13 +6198,14 @@ function allAccountFlagRow(kind) {
   button.setAttribute("data-testid", "all-account-" + kind);
   const label = document.createElement("span"); label.className = "folder-label";
   const icon = document.createElement("span"); icon.className = "folder-icon"; icon.setAttribute("aria-hidden", "true"); icon.textContent = folderIcon(kind);
-  const name = document.createElement("span"); name.className = "name"; name.textContent = kind === "starred" ? "Starred" : "Unread";
+  const name = document.createElement("span"); name.className = "name"; name.textContent = kind[0].toUpperCase() + kind.slice(1);
   label.append(icon, name);
   const count = document.createElement("span"); count.className = "count";
   button.append(label, count);
-  button.title = kind === "unread" ? "Unread downloaded mail across accounts, excluding Sent, Drafts, Trash, Spam and snoozed messages." : "Starred downloaded mail across accounts.";
+  button.title = kind === "unread" ? "Unread downloaded mail across accounts, excluding Sent, Drafts, Trash, Spam and snoozed messages." : name.textContent + " downloaded mail across accounts.";
   markFolderNav(button, { key: "all-" + kind, kind: "aggregate", parent: "all" });
-  button.addEventListener("click", () => { folderNavKey = "all-" + kind; selectAllInbox(kind === "unread", kind === "starred").catch(error => showStatus(error.message, true)); });
+  button.addEventListener("click", () => { folderNavKey = "all-" + kind; (kind === "sent" || kind === "drafts" ? selectAggregateMail(kind) : selectAllInbox(kind === "unread", kind === "starred"))
+    .catch(error => showStatus(error.message, true)); });
   line.append(indent, button); applyAllAccountMailChrome(line); return line;
 }
 
@@ -6568,7 +6574,9 @@ function renderAccounts() {
   const outboxMatch = outboxMatches(folderQuery);
   const starredMatch = !folderQuery || "starred".includes(folderQuery);
   const unreadMatch = !folderQuery || "unread".includes(folderQuery);
-  const sectionHasChild = filtering ? (inboxMatch || outboxMatch || starredMatch || unreadMatch) : true;
+  const sentMatch = !folderQuery || "sent".includes(folderQuery);
+  const draftsMatch = !folderQuery || "drafts".includes(folderQuery);
+  const sectionHasChild = inboxMatch || outboxMatch || starredMatch || unreadMatch || sentMatch || draftsMatch;
   const sectionOpen = filtering ? sectionHasChild : allAccountSectionOpen();
   const showSection = allAccountMailMatches(folderQuery) || (filtering && sectionHasChild);
   let shownFolder = false;
@@ -6579,6 +6587,8 @@ function renderAccounts() {
     if (sectionOpen && outboxMatch) nav.appendChild(outboxMailRow());
     if (sectionOpen && starredMatch) nav.appendChild(allAccountFlagRow("starred"));
     if (sectionOpen && unreadMatch) nav.appendChild(allAccountFlagRow("unread"));
+    if (sectionOpen && sentMatch) nav.appendChild(allAccountFlagRow("sent"));
+    if (sectionOpen && draftsMatch) nav.appendChild(allAccountFlagRow("drafts"));
   }
   for (const account of mailAccounts()) {
     const provider = folderProvider(account);
@@ -7593,30 +7603,16 @@ function threadMembers(fromOpen, listed) {
 }
 
 function renderChips(account) {
-  const row = $("list-chips");
-  if (!row) return;
-  const folders = state.prefs.chips && account ? chipFolders(account, state.folderId) : [];
-  const key = JSON.stringify([account?.id, state.folderId, folders]);
-  if (key === chipRenderKey) return;
-  chipRenderKey = key;
-  row.replaceChildren();
-  row.hidden = folders.length === 0;
-  for (const folder of folders) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "chip";
-    const label = chipLabel(folder);
-    button.textContent = label;
-    const server = String(folder.name || folder.id || "");
-    if (server && server !== label) button.title = server;
-    if (account.id === state.accountId && folder.id === state.folderId) {
-      button.setAttribute("aria-current", "true");
-    }
-    button.addEventListener("click", () => {
-      selectFolder(account.id, folder.id).catch((error) => showStatus(error.message, true));
-    });
-    row.appendChild(button);
-  }
+  const strip = $("list-chips");
+  const chips = window.morrowMailChips;
+  if (!strip || !chips) return;
+  const available = state.prefs.chips && !state.outbox && !state.query;
+  const items = !available ? [] : state.allInbox ? chips.aggregate : chipFolders(account, state.folderId);
+  const current = state.allInbox ? aggregateMailView() : account?.id === state.accountId ? state.folderId : "";
+  chips.render(strip, items, current, state.allInbox ? "aggregate" : account?.id, id => {
+    (state.allInbox ? selectAggregateMail(id) : selectFolder(account.id, id))
+      .catch(error => showStatus(error.message, true));
+  });
 }
 
 function paintToMeFilter() {
@@ -8747,15 +8743,10 @@ function mailAttachmentPrefix() {
   return prefix;
 }
 
-// Only the mail-list Date column uses relative calendar-day labels. Readers,
-// Time, Outbox and stored/sort timestamps keep their existing formats.
+// Device calendar dates, rather than elapsed hours, decide which part to show.
 function mailListDateText(date, now = new Date()) {
   if (!(date instanceof Date) || Number.isNaN(date.getTime())) return "";
-  if (date.toDateString() === now.toDateString()) return "Today";
-  const yesterday = new Date(now);
-  yesterday.setDate(yesterday.getDate() - 1);
-  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return displayStamp(date, "date");
+  return displayStamp(date, date.toDateString() === now.toDateString() ? "time" : "date");
 }
 
 let mailListDateDay = "";
@@ -8765,7 +8756,7 @@ function refreshMailListDates(now = new Date()) {
   mailListDateDay = day;
   for (const { row } of messageRows.values()) {
     const email = row.mailMessage;
-    if (!email || email.outbox) continue;
+    if (!email) continue;
     const when = row.querySelector('[data-mail-column="date"]');
     if (!when) continue;
     const text = mailListDateText(email.date ? new Date(email.date) : null, now);
@@ -8799,7 +8790,6 @@ function messageRow(email) {
   row.dataset.folderId = email.folderId || "";
   const selected = state.selectedIds.indexOf(String(email.id || "")) >= 0;
   if (selected) row.classList.add("selected");
-  row.setAttribute("aria-selected", selected ? "true" : "false");
   const button = document.createElement("button");
   button.type = "button";
   button.className = "message";
@@ -8811,12 +8801,6 @@ function messageRow(email) {
     const flag = document.createElement("span");
     flag.className = "sr";
     flag.textContent = "Unread";
-    button.appendChild(flag);
-  }
-  if (email.isStarred) {
-    const flag = document.createElement("span");
-    flag.className = "sr";
-    flag.textContent = "Starred";
     button.appendChild(flag);
   }
   const name = senderName(email.from);
@@ -8837,14 +8821,6 @@ function messageRow(email) {
   main.className = "row-main";
   const from = document.createElement("span");
   from.className = "from";
-  if (email.isStarred) {
-    const star = document.createElement("span");
-    star.className = "star";
-    star.setAttribute("aria-hidden", "true");
-    star.appendChild(starIcon(true, 13));
-    from.appendChild(star);
-  }
-  if (email.isStarred) row.dataset.starred = "true";
   from.append(email.from || "(no sender)");
   from.title = email.from || "(no sender)";
   const subjectLine = document.createElement("span");
@@ -8858,16 +8834,10 @@ function messageRow(email) {
   const validStamp = stamp && !Number.isNaN(stamp.getTime());
   const stampTitle = validStamp ? shownWhen(stamp, true) + " · " + stamp.toISOString() : "No date or time";
   if (validStamp) when.dateTime = stamp.toISOString();
-  when.textContent = validStamp ? (email.outbox ? displayStamp(stamp, "date") : mailListDateText(stamp)) : "";
-  const time = document.createElement("time");
-  time.className = "when mail-time";
-  if (validStamp) time.dateTime = stamp.toISOString();
-  time.textContent = validStamp ? displayStamp(stamp, "time") : "";
-  time.title = stampTitle;
-  time.setAttribute("aria-label", validStamp ? "Time: " + stampTitle : "Time unavailable");
+  when.textContent = validStamp ? mailListDateText(stamp) : "";
   subject.title = subject.textContent;
   when.title = stampTitle;
-  when.setAttribute("aria-label", validStamp ? "Date: " + stampTitle : "Date unavailable");
+  when.setAttribute("aria-label", validStamp ? stampTitle : "Date and time unavailable");
   const recipient = document.createElement("span");
   recipient.className = "recipient";
   recipient.textContent = mailRecipientText(email) || "(no recipient)";
@@ -8882,8 +8852,12 @@ function messageRow(email) {
     ? accountLabel(mailbox) + " · "
     : (state.query && mailbox ? (mailbox.email || accountLabel(mailbox)) + " · " : "");
   snippet.textContent = prefix + (email.snippet || "");
-  const cells = { date: when, time, recipient, sender: from, subject: subjectLine };
-  for (const key of visibleMailColumns()) { cells[key].dataset.mailColumn = key; main.append(cells[key]); }
+  const starSlot = document.createElement("span");
+  starSlot.setAttribute("aria-hidden", "true");
+  const columns = visibleMailColumns();
+  const hasStarColumn = columns.includes("star");
+  const cells = { star: starSlot, date: when, recipient, sender: from, subject: subjectLine };
+  for (const key of columns) { cells[key].dataset.mailColumn = key; main.append(cells[key]); }
   main.append(snippet);
   button.append(gutter, avatar, main);
   button.addEventListener("click", (event) => {
@@ -8915,9 +8889,17 @@ function messageRow(email) {
   actions.className = "row-actions";
   actions.setAttribute("data-testid", "mail-row-actions");
   const unread = !!email.unread;
-  const starred = !!email.isStarred;
+  const starAction = rowAction("star", "Star", () => toggleStar(row.mailMessage, false), starIcon(false, 16));
+  if (hasStarColumn && !email.outbox) {
+    const overlay = document.createElement("span");
+    overlay.className = "row-star-overlay";
+    overlay.appendChild(starAction);
+    row.append(rowCheck(email, selected), button, overlay, actions);
+  } else if (!email.outbox) {
+    actions.appendChild(starAction);
+    row.append(rowCheck(email, selected), button, actions);
+  }
   actions.append(
-    rowAction("star", starred ? "Unstar" : "Star", () => toggleStar(row.mailMessage), starIcon(starred, 16)),
     rowAction("read", unread ? "Mark read" : "Mark unread", () => setRead(row.mailMessage, !!row.mailMessage.unread)),
     rowAction("reply", "Reply", () => replyFromList(row.mailMessage, "reply")),
     rowAction("reply-all", "Reply All", () => replyFromList(row.mailMessage, "all")),
@@ -8932,8 +8914,31 @@ function messageRow(email) {
     row.append(button, actions);
     return row;
   }
-  row.append(rowCheck(email, selected), button, actions);
+  paintRowStar(row, !!email.isStarred);
   return row;
+}
+
+function paintRowStar(row, starred) {
+  const control = row.querySelector('button[data-action="star"]');
+  if (!control) return;
+  control.setAttribute("aria-pressed", String(starred));
+  control.title = starred ? "Unstar" : "Star";
+  control.classList.toggle("is-starred", starred);
+  control.replaceChildren(starIcon(starred, 16));
+  if (starred) row.dataset.starred = "true";
+  else delete row.dataset.starred;
+  // Keep the sender indicator only when the separate column is hidden.
+  const sender = row.querySelector(".from");
+  const indicator = sender?.querySelector(".star");
+  if (!starred || row.querySelector(".row-star-overlay")) {
+    indicator?.remove();
+  } else if (sender && !indicator) {
+    const star = document.createElement("span");
+    star.className = "star";
+    star.setAttribute("aria-hidden", "true");
+    star.appendChild(starIcon(true, 13));
+    sender.prepend(star);
+  }
 }
 
 function currentUnreadView() {
@@ -9197,9 +9202,9 @@ function renderList() {
   const folder = foldersOf(account).find((item) => item.id === state.folderId);
   const title = $("list-title");
   if (title) {
-    title.textContent = state.query ? `Search: ${state.query}` : (state.outbox ? "Outbox" : (state.allInbox ? allAccountMailTitle(state.allInboxUnreadOnly, state.allInboxStarredOnly) : (chipLabel(folder) || "Messages")));
+    title.textContent = state.query ? `Search: ${state.query}` : (state.outbox ? "Outbox" : (state.allInbox ? allAccountMailTitle(state.allInboxUnreadOnly, state.allInboxStarredOnly, state.allInboxFolder) : (chipLabel(folder) || "Messages")));
   }
-  renderChips(state.allInbox || state.outbox ? null : account);
+  renderChips(account);
   paintToMeFilter();
   if (title) title.classList.toggle("sr", !state.query && !state.allInbox && !state.outbox && state.prefs.chips && chipFolders(account, state.folderId).some(item => item.id === state.folderId));
   if (!state.listLoading || state.query || state.outbox) displayedListFilter = currentListFilter();
@@ -9207,8 +9212,14 @@ function renderList() {
   paintSelectionBar(shown);
   paintSearchCoverage(shown);
   const keys = new Set(shown.map(email => email.accountId + "\0" + email.id));
+  const focusedStarRow = document.activeElement?.closest?.(".row-star-overlay")?.parentElement;
+  let returnStarFocus = false;
   for (const [key, cached] of messageRows) {
-    if (!keys.has(key)) { cached.row.remove(); messageRows.delete(key); }
+    if (!keys.has(key)) {
+      returnStarFocus ||= cached.row === focusedStarRow;
+      cached.row.remove();
+      messageRows.delete(key);
+    }
   }
   list.querySelector(":scope > .empty")?.remove();
   list.querySelector(":scope > .outbox-load-error")?.remove();
@@ -9240,7 +9251,7 @@ function renderList() {
     } else if (state.outbox && !listQuery && !state.emails.length) {
       empty.textContent = state.outboxError ? "Waiting sends are unknown. Retry to load Outbox." : outboxEmptyCopy();
     } else if (state.allInbox && !listQuery && (state.allInboxUnreadOnly || state.allInboxStarredOnly || !state.emails.length)) {
-      empty.textContent = allAccountMailEmptyCopy(state.allInboxUnreadOnly, state.allInboxStarredOnly);
+      empty.textContent = allAccountMailEmptyCopy(state.allInboxUnreadOnly, state.allInboxStarredOnly, state.allInboxFolder);
     } else if (!listQuery && folder && folder.emptyCopy) {
       empty.textContent = folder.emptyCopy;
     } else if (!state.emails.length && account?.isLocal) {
@@ -9262,7 +9273,7 @@ function renderList() {
       // Retained rows keep keyboard focus and read the latest message for actions.
       const mailbox = state.accounts.find((item) => item.id === email.accountId);
       const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, email.date,
-        email.unread, email.isStarred, !!state.query, state.allInbox, state.outbox, visibleMailColumns().join(","),
+        email.unread, !!state.query, state.allInbox, state.outbox, visibleMailColumns().join(","),
         state.allInbox && mailbox ? accountLabel(mailbox) : "",
         state.query && mailbox ? mailbox.email : "",
         state.prefs.timeFormat, state.prefs.dateFormat]);
@@ -9270,7 +9281,7 @@ function renderList() {
       if (!cached || cached.stamp !== stamp) {
         const row = messageRow(email);
         if (cached) cached.row.replaceWith(row);
-        cached = { row, stamp, replied: email.replied, forwarded: email.forwarded, hasAttachments: email.hasAttachments === true,
+        cached = { row, stamp, starred: !!email.isStarred, replied: email.replied, forwarded: email.forwarded, hasAttachments: email.hasAttachments === true,
           selected: selected.has(email.id), current: readerCurrentId() === email.id };
         messageRows.set(key, cached);
       }
@@ -9288,11 +9299,14 @@ function renderList() {
         cached.hasAttachments = hasAttachments;
       }
       row.mailMessage = email;
+      if (cached.starred !== !!email.isStarred) {
+        cached.starred = !!email.isStarred;
+        paintRowStar(row, cached.starred);
+      }
       const isSelected = selected.has(email.id);
       if (cached.selected !== isSelected) {
         cached.selected = isSelected;
         row.classList.toggle("selected", isSelected);
-        row.setAttribute("aria-selected", String(isSelected));
         const check = row.querySelector(".row-check");
         if (check) {
           check.setAttribute("aria-checked", String(isSelected));
@@ -9311,9 +9325,13 @@ function renderList() {
       previous = row;
     }
   }
+  if (returnStarFocus) {
+    (list.querySelector(".row-star-overlay button") || $("list-chips")?.querySelector('[aria-current="true"]') || list)
+      .focus({ preventScroll: true });
+  }
   paintDraftRecipients();
   refreshMailListDates();
-  const motionKey = [state.accountId || "", state.folderId || "", state.query, state.listOffset, state.allInbox ? "all" : "", state.outbox ? "outbox" : "", state.allInboxUnreadOnly ? "unread" : "", state.allInboxStarredOnly ? "starred" : ""].join("\0");
+  const motionKey = [state.accountId || "", state.folderId || "", state.query, state.listOffset, state.allInbox ? "all" : "", state.outbox ? "outbox" : "", aggregateMailView()].join("\0");
   if (motionKey !== listMotionKey) {
     listMotionKey = motionKey;
     const motion = motionApi();
@@ -12433,18 +12451,18 @@ function applyActionSettlement(batch) {
   if (moved) loadList(false).catch(() => {});
 }
 
-async function toggleStar(email) {
+async function toggleStar(email, focus = true) {
   if (!email || !email.id) throw new Error("That message is no longer in the mailbox.");
   const next = !email.isStarred;
   const previous = !!email.isStarred;
-  paintStars([email], next, true);
+  paintStars([email], next, focus);
   let data;
   try {
     data = await call("mail:toggleStar", { emailId: email.id, accountId: email.accountId, isStarred: next });
     rememberActionGeneration(data && data.pending);
     rememberActionGeneration(data && data.outcomes);
   } catch (error) {
-    paintStars([email], previous, true);
+    paintStars([email], previous, focus);
     throw error;
   }
   const rejected = data?.outcomes?.find((row) => row.status !== "completed");
@@ -12893,6 +12911,7 @@ function rememberSelection(preferredId) {
     state.allInbox = false;
     state.allInboxUnreadOnly = false;
     state.allInboxStarredOnly = false;
+    state.allInboxFolder = "inbox";
     state.outbox = false;
     state.outboxRows = [];
     state.outboxCount = 0;
@@ -12902,6 +12921,7 @@ function rememberSelection(preferredId) {
       state.allInbox = false;
       state.allInboxUnreadOnly = false;
       state.allInboxStarredOnly = false;
+      state.allInboxFolder = "inbox";
     }
     state.accountId = preferredId;
   }
@@ -13036,7 +13056,7 @@ async function loadList(fromNetwork, requestedOffset) {
   const gen = ++listGen;
   if (localFilterSearchOrigin && localFilterSearchOrigin.folderId !== localFilterSearchFolder()?.id) endLocalFilterSearch();
   noteUnreadScope();
-  const scope = JSON.stringify([state.allInbox, state.allInboxUnreadOnly, state.allInboxStarredOnly, state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly]);
+  const scope = JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly]);
   const scopeChanged = state.listScope !== scope;
   const filterChanged = state.loadedListFilter !== listFilter;
   state.loadedListFilter = listFilter;
@@ -13096,7 +13116,7 @@ async function loadList(fromNetwork, requestedOffset) {
       listSort: state.listSort,
       toMeOnly: state.toMeOnly,
       allInbox: state.allInbox,
-      aggregateView: state.allInboxStarredOnly ? "starred" : state.allInboxUnreadOnly ? "unread" : "",
+      aggregateView: aggregateMailView(),
       unreadOnly: state.allInbox && state.allInboxUnreadOnly,
       fromNetwork: !state.allInbox && fromNetwork && isLive(account),
       accountId: account && account.id,
@@ -13117,7 +13137,7 @@ async function loadList(fromNetwork, requestedOffset) {
         listSort: state.listSort,
         toMeOnly: state.toMeOnly,
         allInbox: state.allInbox,
-        aggregateView: state.allInboxStarredOnly ? "starred" : state.allInboxUnreadOnly ? "unread" : "",
+        aggregateView: aggregateMailView(),
         unreadOnly: state.allInbox && state.allInboxUnreadOnly,
         accountId: account && account.id,
         folderId: state.folderId,
@@ -15168,6 +15188,7 @@ async function selectOutbox() {
   state.allInbox = false;
   state.allInboxUnreadOnly = false;
   state.allInboxStarredOnly = false;
+  state.allInboxFolder = "inbox";
   noteUnreadScope();
   state.query = "";
   const search = $("search-query");
@@ -15189,13 +15210,19 @@ async function selectOutbox() {
   renderList();
 }
 
-async function selectAllInbox(unreadOnly, starredOnly = false) {
+function selectAllInbox(unreadOnly, starredOnly = false) {
+  return selectAggregateMail(starredOnly ? "starred" : unreadOnly ? "unread" : "inbox");
+}
+
+async function selectAggregateMail(view) {
   if (!state.accounts.length) return;
   defaultMailSearchScope(null);
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
-  const nextUnread = unreadOnly === true;
-  const staying = state.allInbox && !state.query && state.allInboxStarredOnly === starredOnly;
+  const nextUnread = view === "unread";
+  const starredOnly = view === "starred";
+  const nextFolder = view === "sent" || view === "drafts" ? view : "inbox";
+  const staying = state.allInbox && !state.query && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
   if (!staying) {
     invalidateReaderOpen();
     state.email = null;
@@ -15213,6 +15240,7 @@ async function selectAllInbox(unreadOnly, starredOnly = false) {
   state.allInbox = true;
   state.allInboxUnreadOnly = nextUnread;
   state.allInboxStarredOnly = starredOnly;
+  state.allInboxFolder = nextFolder;
   state.listScope = "";
   renderAccounts();
   if (state.view === "folders") paintProviderPage();
@@ -15231,6 +15259,7 @@ async function selectFolder(accountId, folderId) {
   state.allInbox = false;
   state.allInboxUnreadOnly = false;
   state.allInboxStarredOnly = false;
+  state.allInboxFolder = "inbox";
   state.listScope = "";
   state.accountId = accountId;
   defaultMailSearchScope(accountId);
@@ -15642,7 +15671,7 @@ let snoozeDirty = false;
 function onEmailsUpdated(payload) {
   if (state.outbox) return;
   const request = mailListRequest({
-      listSort: state.listSort, allInbox: state.allInbox, aggregateView: state.allInboxStarredOnly ? "starred" : state.allInboxUnreadOnly ? "unread" : "", accountId: state.accountId, folderId: state.folderId,
+      listSort: state.listSort, allInbox: state.allInbox, aggregateView: aggregateMailView(), accountId: state.accountId, folderId: state.folderId,
     accounts: state.accounts, query: state.query, searchAccountId: state.searchAccountId });
   const params = request.params || {};
   if (payload?.accountId) {
@@ -15650,6 +15679,14 @@ function onEmailsUpdated(payload) {
     const paths = payload.folderIds || (payload.folderId ? [payload.folderId] : []);
     if (paths.length && params.folderId && !paths.includes(params.folderId) && !isVirtualMailbox(selectedFolderNode())) return;
     if (params.mailboxes?.length && !params.mailboxes.some(box => box.accountId === payload.accountId && (!paths.length || paths.includes(box.path)))) return;
+    if (paths.length && (params.aggregateView === "sent" || params.aggregateView === "drafts")) {
+      const account = state.accounts.find(row => row.id === payload.accountId);
+      const role = params.aggregateView === "sent" ? "sentitems" : "drafts";
+      const folders = foldersOf(account);
+      if (paths.every(path => folders.some(folder => folder.id === path))
+        && !folders.some(folder => paths.includes(folder.id)
+          && canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === role)) return;
+    }
   }
   if (!payload?.folderId && !payload?.folderIds?.length) snoozeDirty = true;
   if (state.view !== "mail") { mailListDirty = true; return; }
