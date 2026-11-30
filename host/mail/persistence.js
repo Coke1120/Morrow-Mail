@@ -15,6 +15,7 @@ const { checkpointDelay, checkpointHeadroom, checkpointRetry } = require("./chec
 const MAGIC = Buffer.from("MORROWJ1");
 const HEADER_SIZE = 80;
 const CHECKPOINT_TIMEOUT_MS = 60000;
+const REPLAY_STATEMENT_LIMIT = 64;
 
 // shortcut: checkpoint wait is 60s plus 30s per 256 MiB, raise it when a healthy copy of a large mailbox is still killed
 function checkpointTimeout(file) {
@@ -259,6 +260,9 @@ function replayJournal(database, file, { repairTail = false, onProgress } = {}) 
   if (!fs.existsSync(file)) return;
   const current = state(database);
   if (!current) throw new Error("Mail journal has no matching SQLite checkpoint.");
+  // Interleaved writes often repeat the same SQL thousands of times. Cache
+  // only DML for this replay so other SQL is still prepared each time.
+  const statements = new Map();
   const fd = fs.openSync(file, repairTail ? "r+" : "r");
   try {
     const size = fs.fstatSync(fd).size;
@@ -289,7 +293,14 @@ function replayJournal(database, file, { repairTail = false, onProgress } = {}) 
         database.run("BEGIN");
         try {
           for (const { sql, bindings } of record.commands) {
-            const stmt = database.prepare(sql);
+            let stmt = statements.get(sql);
+            if (!stmt) {
+              stmt = database.prepare(sql);
+              if (/^\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)) {
+                if (statements.size === REPLAY_STATEMENT_LIMIT) statements.delete(statements.keys().next().value);
+                statements.set(sql, stmt);
+              }
+            }
             try {
               for (const params of bindings) stmt.run(params.map((value) => {
                 if (value === null || typeof value !== "object") return value;

@@ -7,6 +7,11 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "1.0.3": [
+      "The Date column shows the time for today's mail and the date for older mail. Hover to see the full timestamp.",
+      "Click the Star column to star a message without opening it. Use the Starred filter in one account or All Account Mail, which also includes Sent and Drafts across accounts.",
+      "Morrow initializes faster and spends less time recovering local mail changes at startup. Later mail pages and local search results load more efficiently, and selecting messages or resizing columns is smoother.",
+    ],
     "1.0.2": [
       "Timeline shows which account it uses and avoids sending exact repeated reply history again when that saves input or requests.",
       "In Compose, find and replace draft text, or right-click selected text you wrote to review and edit a translation before applying it.",

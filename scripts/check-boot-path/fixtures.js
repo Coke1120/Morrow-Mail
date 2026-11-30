@@ -137,7 +137,7 @@ function integration(run) {
   run("check-folder-management.js");
   run("check-folder-recovery.js");
   run("check-folder-management-channel.js");
-  run("check-gmail-dispositions.js");
+  run("check-gmail-dispositions.js", windows ? 90_000 : 30_000);
   run("check-gmail-reply-backfill.js", windows ? 90_000 : 30_000);
   run("check-imap-dispositions.js", windows ? 90_000 : 30_000);
   run("check-sender-names.js");

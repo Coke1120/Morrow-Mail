@@ -122,22 +122,28 @@ async function run() {
   assert.ok(ui.run("loads.every(row => row.offset === 0 && row.network === false)"));
   assert.equal(ui.run("readMailListSort().sortDirection"), "desc");
   assert.equal(ui.run(`mailListRequest({allInbox:true,listSort:state.listSort}).params.sortBy`), "subject");
-  await ui.run(`changeMailListSort('time');paintMailListColumns($('message-list'))`);
-  assert.equal(ui.run("state.listSort.sortBy"), "date", "Time uses the supported full-timestamp backend sort");
+  await ui.run(`changeMailListSort('date');paintMailListColumns($('message-list'))`);
+  assert.equal(ui.run("state.listSort.sortBy"), "date");
   assert.equal(ui.run("state.listSort.sortDirection"), "desc");
-  assert.equal(ui.run("readMailListSortColumn()"), "time");
-  assert.equal(dom.window.document.querySelector('[data-sort-key="time"]').getAttribute("aria-sort"), "descending");
-  assert.equal(dom.window.document.querySelector('[data-sort-key="date"]').getAttribute("aria-sort"), "none");
-  assert.match(dom.window.document.querySelector('[data-sort-key="time"] button').getAttribute("aria-label"), /full date and time/);
+  assert.equal(ui.run("readMailListSort().sortBy"), "date");
+  assert.equal(dom.window.document.querySelector('[data-sort-key="time"]'), null);
+  assert.equal(dom.window.document.querySelector('[data-sort-key="date"]').getAttribute("aria-sort"), "descending");
+  assert.match(dom.window.document.querySelector('[data-sort-key="date"] button').getAttribute("aria-label"), /full date and time/);
+  assert.equal(dom.window.document.querySelector('[data-sort-key="star"]').hasAttribute("aria-sort"), false);
+  await ui.run(`changeMailListSort('star')`);
+  assert.equal(ui.run("state.listSort.sortBy"), "date");
+  ui.run(`localStorage.setItem('morrow.mailListSort', JSON.stringify({sortBy:'date',sortColumn:'time',sortDirection:'asc'}))`);
+  assert.equal(ui.run("readMailListSort().sortBy"), "date");
+  assert.equal(ui.run("readMailListSort().sortDirection"), "asc");
   for (const view of [{allInbox:true}, {accountId:"synthetic",folderId:"INBOX"}, {query:"needle"}]) {
     ui.context.sortView = view;
     assert.equal(ui.run("mailListRequest({...sortView,listSort:state.listSort}).params.sortBy"), "date");
     assert.equal(ui.run("'sortColumn' in mailListRequest({...sortView,listSort:state.listSort}).params"), false);
   }
-  await ui.run(`changeMailListSort('time')`);
+  await ui.run(`changeMailListSort('date')`);
   assert.equal(ui.run("state.listSort.sortDirection"), "asc");
   ui.run(`localStorage.setItem('morrow.mailListSort',JSON.stringify({sortBy:'sender',sortDirection:'desc'}))`);
-  assert.equal(ui.run("readMailListSortColumn()"), "sender", "old saved sorts keep their header");
+  assert.equal(ui.run("readMailListSort().sortBy"), "sender", "old saved sorts keep their header");
   ui.run(`localStorage.setItem('morrow.mailListSort',JSON.stringify({sortBy:'time',sortDirection:'asc'}))`);
   assert.equal(ui.run("readMailListSort().sortBy"), "date", "unsupported backend keys still fall back safely");
   assert.equal(ui.run(`mailRecipientText({to:['first@fixture.invalid','second@fixture.invalid']})`), "first@fixture.invalid, second@fixture.invalid");
@@ -160,18 +166,19 @@ async function run() {
   assert.equal(ui.run(`messageRow({id:"bad-date",to:[],date:"invalid"}).querySelector("time").textContent`), "");
   for (const date of ["", "invalid"]) {
     ui.context.stampFixture = {id:"unknown-stamp",date};
-    assert.equal(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="time"]').textContent`), "");
-    assert.equal(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="time"]').hasAttribute('datetime')`), false);
-    assert.equal(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="time"]').getAttribute('aria-label')`), "Time unavailable");
+    assert.equal(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="date"]').textContent`), "");
+    assert.equal(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="date"]').hasAttribute('datetime')`), false);
+    assert.equal(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="date"]').getAttribute('aria-label')`), "Date and time unavailable");
   }
   const timestamp = "2026-11-01T06:30:00.000Z";
   ui.context.stampFixture = {id:"valid-stamp",date:timestamp};
-  assert.equal(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="time"]').dateTime`), timestamp);
-  assert.match(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="time"]').title`), /2026-11-01T06:30:00.000Z/);
-  assert.ok(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="time"]').textContent.length > 0`));
+  assert.equal(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="date"]').dateTime`), timestamp);
+  assert.match(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="date"]').title`), /2026-11-01T06:30:00.000Z/);
+  assert.ok(ui.run(`messageRow(stampFixture).querySelector('[data-mail-column="date"]').textContent.length > 0`));
   ui.run(`
     state.outbox = false;
     state.prefs.dateFormat = 'yyyy-mm-dd';
+    state.prefs.timeFormat = '24h';
     globalThis.beforeMidnight = new Date(2026, 10, 1, 23, 59);
     globalThis.afterMidnight = new Date(2026, 10, 2);
     state.emails = [{id:'relative-date',accountId:'synthetic',date:new Date(2026,10,1,0,1).toISOString()}];
@@ -181,22 +188,23 @@ async function run() {
     refreshMailListDates(beforeMidnight);
   `);
   const relativeCell = dom.window.document.querySelector('.message-row [data-mail-column="date"]');
-  assert.equal(relativeCell.textContent, "Today");
+  // ICU may render midnight as 00:01 or 24:01 for the same 24-hour preference.
+  assert.equal(relativeCell.textContent, ui.run("displayStamp(new Date(state.emails[0].date), 'time')"));
+  assert.match(relativeCell.textContent, /^(?:00|24):01$/);
   assert.ok(relativeCell.title.includes(relativeCell.dateTime));
-  const timeCell = dom.window.document.querySelector('.message-row [data-mail-column="time"]');
-  const originalTime = timeCell.textContent;
+  const stampLabel = relativeCell.getAttribute("aria-label");
   ui.run('refreshMailListDates(afterMidnight)');
-  assert.equal(relativeCell.textContent, "Yesterday");
+  assert.equal(relativeCell.textContent, "2026-11-01");
   assert.equal(ui.run("document.activeElement === relativeRow.querySelector('button.message')"), true);
-  assert.equal(timeCell.textContent, originalTime);
+  assert.equal(relativeCell.getAttribute("aria-label"), stampLabel);
   ui.run('refreshMailListDates(new Date(2026,10,3))');
   assert.equal(relativeCell.textContent, "2026-11-01");
   assert.equal(ui.run(`messageRow({...state.emails[0],outbox:true}).querySelector('[data-mail-column="date"]').textContent`), "2026-11-01");
   assert.equal(ui.run('mailListDateText(new Date(2026,10,2),beforeMidnight)'), "2026-11-02");
-  assert.equal(ui.run('mailListDateText(new Date(2026,9,31,0,1),beforeMidnight)'), "Yesterday", "calendar days work across month boundaries");
-  assert.match(dom.window.document.getElementById("mail-columns-help").textContent, /Date column shows Today or Yesterday/);
+  assert.equal(ui.run('mailListDateText(new Date(2026,9,31,0,1),beforeMidnight)'), "2026-10-31", "calendar days work across month boundaries");
+  assert.match(dom.window.document.getElementById("mail-columns-help").textContent, /displays only the time for today/);
   ui.run(`paintFeatureCatalog()`);
-  assert.match(dom.window.document.getElementById("features-catalog").textContent, /Date shows Today or Yesterday/);
+  assert.match(dom.window.document.getElementById("features-catalog").textContent, /Date shows the time for today/);
   assert.match(dom.window.document.getElementById("features-catalog").textContent, /sort all matching downloaded mail before paging/);
   assert.match(dom.window.document.getElementById("features-catalog").textContent, /Reply \/ forward icons appear inline before Subject/);
   const dispositionHelp = dom.window.document.getElementById("mail-columns-provider-help").textContent;
@@ -214,8 +222,8 @@ async function run() {
   assert.doesNotMatch(dom.window.document.getElementById("features-catalog").textContent, /The Reply \/ forward column shows/);
   assert.match(dom.window.document.getElementById("mail-sort-help").textContent, /first To recipient/);
   assert.match(dom.window.document.getElementById("mail-sort-help").textContent, /icons appear before the subject/);
-  assert.match(dom.window.document.getElementById("features-catalog").textContent, /Both headers sort by the full timestamp, including the date/);
-  assert.match(dom.window.document.getElementById("mail-columns-help").textContent, /separate Date and Time columns/);
+  assert.match(dom.window.document.getElementById("features-catalog").textContent, /Date shows the time for today/);
+  assert.match(dom.window.document.getElementById("mail-columns-help").textContent, /Star column toggles stars/);
   dom.window.close();
   console.log("mail-columns-ui-ok: toggles, persistence, page reset, reader retention, accessible headers and rendered Features help");
 }
