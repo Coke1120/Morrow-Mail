@@ -55,16 +55,16 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   await page.goto(url);await initialize();
   await page.evaluate(()=>changeMailColumnVisibility('recipient',false));
   await page.locator('[data-sort-key="sender"] button').focus();await page.keyboard.press('Alt+ArrowRight');
-  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['date','time','recipient','subject','sender']);
+  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','subject','sender']);
   await page.keyboard.press('Alt+ArrowLeft');
   await page.evaluate(()=>changeMailColumnVisibility('recipient',true));
-  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['date','time','recipient','sender','subject']);
+  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','sender','subject']);
   const outerCorners=await verifyOuterMailCardCorners(page);
   const folderChips=await verifyFolderChipAlignment(page);
   console.log(JSON.stringify({folderChips}));
   await page.reload();await initialize();
-  await page.locator('[data-sort-key="date"] button').dragTo(page.locator('[data-sort-key="subject"]'),{targetPosition:{x:150,y:12}});
-  await page.waitForFunction(()=>mailColumnOrder()[0]!=='date');
+  await page.locator('[data-sort-key="star"] button').dragTo(page.locator('[data-sort-key="subject"]'),{targetPosition:{x:150,y:12}});
+  await page.waitForFunction(()=>mailColumnOrder()[0]!=='star');
   const dragged=await page.evaluate(()=>mailColumnOrder());assert.equal(dragged.length,5);
   assert.equal(await page.evaluate(()=>state.listSort.sortBy),'date');
   await page.waitForTimeout(350);await page.locator('[data-sort-key="subject"] button').click();
@@ -74,8 +74,8 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   await page.locator('#mail-columns-open').click();await page.locator('#mail-columns[open]').waitFor();
   await page.addScriptTag({url:'/axe.js'});
   const violations=await page.evaluate(async()=> (await axe.run(document.getElementById('mail-columns'),{runOnly:{type:'tag',values:['wcag2a','wcag2aa']}})).violations.map(v=>v.id));assert.deepEqual(violations,[]);
-  await page.getByRole('button',{name:'Reset column order',exact:true}).click();assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['date','time','recipient','sender','subject']);
-  await page.getByRole('button',{name:'Move right: Date',exact:true}).click();assert.equal(await page.evaluate(()=>mailColumnOrder()[1]),'date');
+  await page.getByRole('button',{name:'Reset column order',exact:true}).click();assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','sender','subject']);
+  await page.getByRole('button',{name:'Move left: Date',exact:true}).click();assert.equal(await page.evaluate(()=>mailColumnOrder()[0]),'date');
   await page.locator('#mail-columns-close').click();await page.locator('#mail-columns').waitFor({state:'hidden'});
   const align=await page.evaluate(()=>({head:[...document.querySelectorAll('.mail-list-columns [role="columnheader"]')].map(n=>n.getBoundingClientRect().x),row:[...document.querySelector('.row-main').children].slice(0,5).map(n=>n.getBoundingClientRect().x)}));assert.ok(align.head.every((x,i)=>Math.abs(x-align.row[i])<2),JSON.stringify(align));
   assert.equal(await page.locator('.all-account-inbox .count').count(),0);assert.ok(await page.locator('button.folder[data-account-id="a"] .count').count()>0);
@@ -100,9 +100,10 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   });
   assert.deepEqual(notificationRoute,{newReaders:1,target:{accountId:'b',messageId:'row-1'},previewReads:0});
   assert.equal(await page.locator('#reader').isVisible(),false);
+  const dateStarChips = await verifyDateStarChips(page);
   await page.evaluate(()=>showFeatures());assert.match(await page.locator('#features-catalog').textContent(),/Drag headers to reorder columns independently of sorting/);
   assert.match(await page.locator('#features-catalog').textContent(),/View, beside Search downloaded mail/);
-  assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',url,title:await page.title(),checks:'drag, sort, reload persistence, keyboard/dialog/reset, aligned cells, aggregate flags and live counts, Inbox chip removal, whole All Mail card top corners with negative control, right/bottom/window layouts, splitter keyboard and pointer, selection/search/scroll retention, double-click and keyboard popout, narrow/mobile/light/dark/reduced-motion, rendered Features, status flags, visibility menu/restart, Sync stacking with negative control, hidden-column keyboard order, visible notification popout, axe',outerCorners,columns,output}));
+  assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',url,title:await page.title(),checks:'drag, sort, reload persistence, keyboard/dialog/reset, aligned cells, aggregate flags and live counts, shared mailbox chips, whole All Mail card top corners with negative control, right/bottom/window layouts, splitter keyboard and pointer, selection/search/scroll retention, double-click and keyboard popout, narrow/mobile/light/dark/reduced-motion, rendered Features, status flags, visibility menu/restart, Sync stacking with negative control, hidden-column keyboard order, visible notification popout, axe',outerCorners,columns,dateStarChips,output}));
  }finally{await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
 
@@ -324,7 +325,7 @@ async function verifyColumnControls(page, initialize) {
  await page.keyboard.press('Shift+F10');await page.keyboard.press('End');
  assert.equal(await page.locator('#mail-column-menu [data-column="sender"]').evaluate(node=>node===document.activeElement),true);
  assert.equal(await page.locator('#mail-column-menu [data-column="status"]').count(),0);
- await page.keyboard.press('Home');await page.keyboard.press('Space');assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),false);
+ await page.keyboard.press('Home');await page.keyboard.press('ArrowDown');await page.keyboard.press('Space');assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),false);
  await page.keyboard.press('Escape');
  await page.reload();await initialize();
  assert.equal(await page.locator('[data-sort-key="sender"]').isVisible(),false);assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),false);
@@ -370,7 +371,7 @@ async function verifyColumnControls(page, initialize) {
  }
  await page.setViewportSize({width:900,height:700});
  await page.locator('#mail-columns-open').tap();
- for(const key of ['date','time','recipient','sender'])await page.locator(`[data-visibility="${key}"]`).tap();
+ for(const key of ['star','date','recipient','sender'])await page.locator(`[data-visibility="${key}"]`).tap();
  await page.locator('#mail-columns-close').click();
  assert.equal(await page.locator('.mail-list-columns [role="columnheader"]:visible').count(),1);
  const overflow=await page.locator('#message-list').evaluate(node=>node.scrollWidth>node.clientWidth);assert.equal(overflow,false,'hiding columns reduces the grid minimum width');
@@ -390,4 +391,97 @@ async function verifyColumnControls(page, initialize) {
  await page.mouse.click(disabledHeader.x+12,disabledHeader.y+12,{button:'right'});
  assert.equal(await page.locator('#mail-column-menu').isVisible(),true,'Outbox disabled sorting header still offers column choices');await page.keyboard.press('Escape');
  return {stacking,menuAxeViolations:a11y,editorGeometry,subjectOnlyOverflow:overflow,outboxRecipients:'formatted multi-account To and empty To passed'};
+}
+
+
+async function verifyDateStarChips(page) {
+ await page.setViewportSize({width:1440,height:960});
+ await page.evaluate(async () => {
+   await saveMailView({layout:'window',listHeight:320});
+   await changeMailColumnVisibility('star',true);
+   state.prefs.chips=true;
+   document.getElementById('search-query').value='';
+   state.query='';
+   const today = new Date();
+   const yesterday = new Date(today); yesterday.setDate(yesterday.getDate() - 1);
+   const folders = {a:{sent:'Sent',drafts:'Drafts'},b:{sent:'Sent Items',drafts:'Work Drafts'}};
+   globalThis.viewFixtures = ['a','b'].flatMap(accountId => ['inbox','sent','drafts','unread','starred'].map(view => ({
+     id:accountId+'-'+view, accountId, folderId:folders[accountId][view] || 'INBOX', subject:accountId+' '+view,
+     from:'Synthetic <owner@fixture.invalid>', to:['recipient@fixture.invalid'], snippet:'Synthetic preview',
+     date:(accountId==='a'?today:yesterday).toISOString(), unread:view==='unread', isStarred:view==='starred', view,
+   })));
+   for (const account of state.accounts) {
+     account.folders.primary[0].chip = true;
+     for (const [role,id] of Object.entries(folders[account.id])) {
+       account.folders.primary.push({id,name:id,wellKnownName:role==='sent'?'sentitems':role,chip:true,totalCount:1});
+     }
+     account.folders.primary.filter(folder=>folder.type==='virtual').forEach(folder=>{folder.chip=true;folder.totalCount=1});
+     account.folders.primary.forEach(folder=>{folder.syncs=false});
+   }
+   const original = call;
+   globalThis.fixtureStarCalls = [];
+   call = async (channel,p) => {
+     if (channel==='mail:toggleStar') {
+       fixtureStarCalls.push(p);
+       viewFixtures.find(row=>row.id===p.emailId&&row.accountId===p.accountId).isStarred=p.isStarred;
+       return {outcomes:[{id:p.emailId,status:'completed'}]};
+     }
+     if (channel==='mail:listFromCache') {
+       const view=p.aggregateView || (p.folderId==='__morrow_unread__'?'unread':p.folderId==='__morrow_starred__'?'starred':'inbox');
+       const virtual=view==='unread'||view==='starred';
+       const emails=viewFixtures.filter(row=> (!p.accountId || row.accountId===p.accountId) &&
+         (view==='starred'?row.isStarred:view==='unread'?row.unread:
+           p.folderId && !virtual?row.folderId===p.folderId:row.view===view));
+       return {emails:emails.map(row=>({...row})),total:emails.length,initialSyncDone:true};
+     }
+     return original(channel,p);
+   };
+   await selectAllInbox(false);
+ });
+ const chip = label => page.locator('#list-chips').getByRole('button',{name:label,exact:true});
+ const labels = ['Inbox','Sent','Drafts','Unread','Starred'];
+ assert.deepEqual(await page.locator('#list-chips button').allTextContents(),labels);
+ for (const label of labels) {
+   await chip(label).press('Space');
+   await page.waitForFunction(label=>!state.listLoading && document.querySelector('#list-chips [aria-current="true"]')?.textContent===label,label);
+   assert.equal(await page.evaluate(()=>state.listTotal),2);
+   assert.deepEqual(await page.evaluate(()=>state.emails.map(row=>row.accountId)),['a','b']);
+   assert.equal(await page.locator('.folder.all-'+label.toLowerCase()).getAttribute('aria-current'),'true');
+   if (label!=='Inbox') assert.match(await page.locator('#list-title').textContent(),new RegExp(label+'$'));
+ }
+ await chip('Inbox').click();
+ await page.waitForFunction(()=>!state.listLoading && state.emails[0]?.id==='a-inbox');
+ assert.equal(await page.locator('.message-row button button').count(),0);
+ const star = page.locator('.message-row').first().locator('.row-star-overlay button');
+ const before = await page.evaluate(() => ({selection:[...state.selectedIds],reader:state.email?.id ?? null,windows:popouts.length}));
+ for (const theme of ['light','dark']) {
+   await page.evaluate(theme=>applyShellTheme(document.documentElement,theme,'#193C34'),theme);
+   assert.equal(await star.locator('path').getAttribute('fill'),'none');
+   await star.click();
+   await page.waitForFunction(()=>!state.busy);
+   assert.equal(await star.getAttribute('aria-pressed'),'true');
+   assert.equal(await star.locator('path').getAttribute('fill'),'currentColor');
+   assert.equal(await star.evaluate(node=>node===document.activeElement),true);
+   assert.equal(await page.locator('.message-row .from .star').count(),0);
+   await page.screenshot({path:path.join(output,'star-filled-'+theme+'.png')});
+   await star.press('Space');
+   await page.waitForFunction(()=>!state.busy);
+   assert.equal(await star.getAttribute('aria-pressed'),'false');
+ }
+ assert.deepEqual(await page.evaluate(() => ({selection:[...state.selectedIds],reader:state.email?.id ?? null,windows:popouts.length})),before);
+ assert.deepEqual(await page.evaluate(()=>fixtureStarCalls.map(row=>[row.emailId,row.accountId,row.isStarred])),
+   [['a-inbox','a',true],['a-inbox','a',false],['a-inbox','a',true],['a-inbox','a',false]]);
+ await page.addScriptTag({url:'/axe.js'});
+ const violations = await page.evaluate(async()=> (await axe.run({include:[['#list-chips'],['.message-row'],['.mail-list-columns']]},{
+   runOnly:{type:'tag',values:['wcag2a','wcag2aa']}
+ })).violations.map(row=>({id:row.id,nodes:row.nodes.map(node=>node.target)})));
+ assert.deepEqual(violations,[]);
+ await page.evaluate(()=>selectFolder('a','INBOX'));
+ assert.deepEqual(await page.locator('#list-chips button').allTextContents(),labels);
+ for (const label of labels) {
+   await chip(label).press('Enter');
+   await page.waitForFunction(label=>!state.listLoading && document.querySelector('#list-chips [aria-current="true"]')?.textContent===label,label);
+   assert.ok(await page.evaluate(()=>state.emails.length && state.emails.every(row=>row.accountId==='a')),label);
+ }
+ return {aggregate:labels,account:labels,stars:'mouse and keyboard preserve focus and selection',axe:violations};
 }

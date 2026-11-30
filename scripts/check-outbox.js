@@ -261,7 +261,7 @@ function rendererChecks() {
   ui.run("renderAccounts()");
   const nav = document.getElementById("folders");
   const testIds = () => [...nav.querySelectorAll("[data-testid]")].map((node) => node.getAttribute("data-testid"));
-  assert.deepEqual(testIds(), ["all-account-mail", "all-account-inbox", "outbox", "all-account-starred", "all-account-unread"]);
+  assert.deepEqual(testIds(), ["all-account-mail", "all-account-inbox", "outbox", "all-account-starred", "all-account-unread", "all-account-sent", "all-account-drafts"]);
   const header = nav.querySelector("[data-testid=all-account-mail]");
   assert.equal(header.getAttribute("aria-expanded"), "true");
   assert.equal(header.querySelector(".name").textContent, "All Account Mail");
@@ -279,7 +279,7 @@ function rendererChecks() {
     return ui.run("new Promise((resolve) => setTimeout(resolve, 0))");
   }).then(() => {
     assert.equal(nav.querySelector("[data-testid=all-account-mail]").getAttribute("aria-expanded"), "true");
-    assert.deepEqual(testIds(), ["all-account-mail", "all-account-inbox", "outbox", "all-account-starred", "all-account-unread"]);
+    assert.deepEqual(testIds(), ["all-account-mail", "all-account-inbox", "outbox", "all-account-starred", "all-account-unread", "all-account-sent", "all-account-drafts"]);
     assert.deepEqual(ui.run("state.prefs.collapsedFolders"), {});
     ui.run(`onFolderNavKey({ key: "ArrowLeft", target: document.querySelector("[data-testid=all-account-mail]"), preventDefault() {}, stopPropagation() {} })`);
     return ui.run("new Promise((resolve) => setTimeout(resolve, 0))");

@@ -1143,6 +1143,11 @@ function queryFrom(params) {
     out.folderKey = null;
     out.folderId = query.aggregateView === "starred" ? virtuals.STARRED_ID : virtuals.UNREAD_ID;
     out.aggregateView = query.aggregateView;
+  } else if (query.aggregateView === "sent" || query.aggregateView === "drafts") {
+    // Resolve the saved well-known role independently for each account.
+    out.folderKey = query.aggregateView;
+    out.folderId = null;
+    out.mailboxes = null;
   }
   out = virtuals.apply(out);
   if (!out.folderKey && out.folderId && !out.accountId && KEY_TO_WELL[out.folderId]) {
@@ -1150,9 +1155,10 @@ function queryFrom(params) {
     out.folderId = null;
   }
   // Derive To matching from the saved folder role and the effective list scope.
-  if (out.accountId && out.folderId && !out.folderKey && !out.mailboxes?.length) {
-    out.includeDraftTo = isSystemDraftFolder(out.accountId, out.folderId);
-  }
+  out.includeDraftTo = query.aggregateView === "drafts" || (
+    !!out.accountId && !!out.folderId && !out.folderKey && !out.mailboxes?.length
+    && isSystemDraftFolder(out.accountId, out.folderId)
+  );
   if (query.beforeDate) {
     const ts = Date.parse(query.beforeDate);
     if (Number.isFinite(ts)) out.beforeTs = ts;
