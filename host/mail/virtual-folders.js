@@ -12,7 +12,7 @@ const VIRTUALS = [
     id: STARRED_ID,
     name: "Starred",
     wellKnownName: "starred",
-    chip: false,
+    chip: true,
     badge: "none",
     view: { flagged: true },
     scope: "any",
