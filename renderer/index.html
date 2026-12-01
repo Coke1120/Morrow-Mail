@@ -2193,6 +2193,21 @@
           <p class="hint">These exact filenames are mentioned as attached but are not in Files. Cancel to edit or continue if the file list is intentional.</p>
           <ul id="compose-preview-attachment-review-items"></ul>
         </section>
+        <details id="compose-preview-attachment-ai" hidden>
+          <summary>Check attachments with AI</summary>
+          <div id="compose-preview-attachment-ai-review" class="preview-roster-controls" hidden>
+            <p class="hint">The saved AI connection receives the text below with instructions to classify attachment promises. Morrow compares filenames with Files on this device.</p>
+            <dl class="preview-meta">
+              <div class="preview-row"><dt>Saved AI destination</dt><dd id="compose-preview-attachment-ai-destination"></dd></div>
+              <div class="preview-row"><dt>Saved model</dt><dd id="compose-preview-attachment-ai-model"></dd></div>
+            </dl>
+            <label for="compose-preview-attachment-ai-source">Authored text shared with AI</label>
+            <textarea id="compose-preview-attachment-ai-source" rows="5" readonly></textarea>
+            <button type="button" class="ghost" id="compose-preview-attachment-ai-run">Run attachment check</button>
+          </div>
+          <p id="compose-preview-attachment-ai-status" role="status"></p>
+          <ul id="compose-preview-attachment-ai-findings"></ul>
+        </details>
         <div id="compose-preview-body" role="region" aria-label="Message preview" tabindex="0"></div>
         <details id="compose-preview-links" hidden>
           <summary>Review links <span id="compose-preview-link-count"></span></summary>
@@ -2276,6 +2291,7 @@
     <script src="./reader-calendar-selection.js"></script>
     <script src="./compose-bcc-roster.js"></script>
     <script src="./compose-attachment-review.js"></script>
+    <script src="./compose-attachment-promises.js"></script>
     <script src="./sent-followup.js"></script>
     <script src="./compose-find.js"></script>
     <script src="./reader-checklist.js"></script>

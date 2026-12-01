@@ -19668,7 +19668,7 @@ function paintComposePreviewLinks(body) {
   if (focused) review.firstElementChild.focus({ preventScroll: true });
 }
 
-function composeAttachmentReviewText() {
+function composeAttachmentReviewText(forAi = false) {
   // Some loaded drafts already contain history without reliable quote markers.
   if (state.composeMeta?.attachmentReviewUnverified) return "";
   const editor = $("compose-editor");
@@ -19677,7 +19677,18 @@ function composeAttachmentReviewText() {
     return splitComposeSignature($("compose-body").value, state.signatureText).message;
   }
   const copy = editor.cloneNode(true);
-  const ignored = "[data-compose-reply-quote], [data-compose-signature], blockquote, [type=cite], .gmail_quote, .yahoo_quoted, [hidden], [aria-hidden=true]";
+  let ignored = "[data-compose-reply-quote], [data-compose-signature], blockquote, [type=cite], .gmail_quote, .yahoo_quoted, [hidden], [aria-hidden=true]";
+  if (forAi) {
+    ignored += ", .mmail-gmail_quote, .mmail-yahoo_quoted, .protonmail_quote, .mmail-protonmail_quote, .gmail_signature, .mmail-gmail_signature";
+    const history = copy.querySelector("hr, #divRplyFwdMsg, #mmail-divRplyFwdMsg, #replyforwardmsg, #mmail-replyforwardmsg, .moz-cite-prefix, .mmail-moz-cite-prefix");
+    if (history) {
+      // Some clients retain only the header marker, followed by sibling mail.
+      const tail = document.createRange();
+      tail.setStartBefore(history);
+      tail.setEnd(copy, copy.childNodes.length);
+      tail.deleteContents();
+    }
+  }
   for (const node of copy.querySelectorAll(ignored + ", [style]")) {
     if (node.matches(ignored) || node.style.display === "none" || node.style.visibility === "hidden" || node.style.opacity === "0") {
       node.replaceWith(document.createElement("br"));
@@ -19702,6 +19713,128 @@ function paintComposeAttachmentReview(findings = []) {
     list.appendChild(item);
   }
   section.hidden = !findings.length;
+}
+
+let composePreviewAttachmentPromise = null;
+
+function invokeComposePreviewAttachmentPromise(action, fields) {
+  return api.invoke("compose:translateSelection", { attachmentPromise: { action, ...fields } });
+}
+
+function resetComposePreviewAttachmentPromise(message = "", close = true) {
+  const review = composePreviewAttachmentPromise;
+  composePreviewAttachmentPromise = null;
+  clearTimeout(review?.timer);
+  if (review?.token) void invokeComposePreviewAttachmentPromise("cancel", { token: review.token }).catch(() => {});
+  const panel = $("compose-preview-attachment-ai");
+  if (!panel) return;
+  if (close) panel.open = false;
+  $("compose-preview-attachment-ai-review").hidden = true;
+  $("compose-preview-attachment-ai-source").value = "";
+  $("compose-preview-attachment-ai-destination").textContent = "";
+  $("compose-preview-attachment-ai-model").textContent = "";
+  $("compose-preview-attachment-ai-status").textContent = message;
+  $("compose-preview-attachment-ai-findings").replaceChildren();
+}
+
+function composePreviewAttachmentOwner() {
+  const account = composeAccount();
+  const names = (state.composeAttachments || []).map(file => file.filename);
+  return JSON.stringify([state.accountId, account?.id, contextAccountProof(account?.id), account?.bodyEpoch, account?.needsReauth, names]);
+}
+
+function composePreviewAttachmentReviewCurrent(review) {
+  return review === composePreviewAttachmentPromise && !!review && review.draft === previewDraftState
+    && $("compose-preview").open && $("compose-preview-attachment-ai").open
+    && review.draft.session === state.composeSession && review.draft.snapshot === composeSnapshot()
+    && review.owner === composePreviewAttachmentOwner();
+}
+
+// Called by the Compose host immediately before submission and on completion.
+function composePreviewAttachmentPromiseCurrent(token) {
+  const review = composePreviewAttachmentPromise;
+  return composePreviewAttachmentReviewCurrent(review) && review.token === token && review.running
+    && $("compose-preview-attachment-ai-source").value === review.draft.attachmentPromiseText;
+}
+
+function keepComposePreviewAttachmentPromiseCurrent(review) {
+  review.timer = setTimeout(async () => {
+    if (review !== composePreviewAttachmentPromise) return;
+    const { stale } = window.morrowComposeAttachmentPromises;
+    if (!composePreviewAttachmentReviewCurrent(review)) return resetComposePreviewAttachmentPromise(stale, false);
+    const result = await invokeComposePreviewAttachmentPromise("check", { token: review.token }).catch(() => null);
+    if (review !== composePreviewAttachmentPromise) return;
+    if (!result?.ok || !composePreviewAttachmentReviewCurrent(review)) return resetComposePreviewAttachmentPromise(stale, false);
+    keepComposePreviewAttachmentPromiseCurrent(review);
+  }, 1000);
+}
+
+async function prepareComposePreviewAttachmentPromise() {
+  const draft = previewDraftState;
+  if (!draft?.attachmentPromiseText || composePreviewAttachmentPromise) return;
+  const review = { draft, owner: draft.attachmentPromiseOwner };
+  composePreviewAttachmentPromise = review;
+  const { stale } = window.morrowComposeAttachmentPromises;
+  if (!composePreviewAttachmentReviewCurrent(review)) return resetComposePreviewAttachmentPromise(stale, false);
+  $("compose-preview-attachment-ai-status").textContent = "Reading the saved AI connection…";
+  const result = await invokeComposePreviewAttachmentPromise("prepare", { text: draft.attachmentPromiseText }).catch(() => null);
+  if (result?.ok) review.token = result.token;
+  if (review !== composePreviewAttachmentPromise) {
+    if (review.token) void invokeComposePreviewAttachmentPromise("cancel", { token: review.token }).catch(() => {});
+    return;
+  }
+  if (!composePreviewAttachmentReviewCurrent(review)) return resetComposePreviewAttachmentPromise(stale, false);
+  if (!result?.ok) return resetComposePreviewAttachmentPromise(result?.message || "The saved AI connection could not be verified.", false);
+  $("compose-preview-attachment-ai-source").value = draft.attachmentPromiseText;
+  $("compose-preview-attachment-ai-destination").textContent = result.label ? result.label + " · " + result.destination : result.destination;
+  $("compose-preview-attachment-ai-model").textContent = result.model;
+  $("compose-preview-attachment-ai-run").disabled = false;
+  $("compose-preview-attachment-ai-status").textContent = "";
+  $("compose-preview-attachment-ai-review").hidden = false;
+  keepComposePreviewAttachmentPromiseCurrent(review);
+}
+
+function paintComposePreviewAttachmentPromises(review, findings) {
+  const list = $("compose-preview-attachment-ai-findings");
+  const source = $("compose-preview-attachment-ai-source");
+  const labels = { "missing": "Missing from Files", "excluded-staged": "Explicitly excluded but in Files", "manual": "Review manually" };
+  for (const { kind, filename, evidence, offset } of findings) {
+    const item = document.createElement("li");
+    const title = document.createElement("strong");
+    title.textContent = filename ? labels[kind] + " · " + filename : labels[kind];
+    const citation = document.createElement("button");
+    citation.type = "button";
+    citation.className = "preview-link-row";
+    citation.dir = "auto";
+    citation.textContent = evidence;
+    citation.addEventListener("click", () => {
+      if (!composePreviewAttachmentReviewCurrent(review)) return;
+      source.focus();
+      source.setSelectionRange(offset, offset + evidence.length);
+    });
+    item.append(title, citation);
+    list.appendChild(item);
+  }
+}
+
+async function runComposePreviewAttachmentPromise() {
+  const review = composePreviewAttachmentPromise;
+  const { stale, failed, compare } = window.morrowComposeAttachmentPromises;
+  if (!composePreviewAttachmentReviewCurrent(review) || !review.token) return resetComposePreviewAttachmentPromise(stale, false);
+  if (review.started) return;
+  review.started = review.running = true;
+  $("compose-preview-attachment-ai-run").disabled = true;
+  const status = $("compose-preview-attachment-ai-status");
+  status.textContent = "Checking attachment promises…";
+  const result = await invokeComposePreviewAttachmentPromise("run", { token: review.token }).catch(() => null);
+  if (review !== composePreviewAttachmentPromise) return;
+  if (!composePreviewAttachmentPromiseCurrent(review.token)) return resetComposePreviewAttachmentPromise(stale, false);
+  review.running = false;
+  if (!result?.ok) return resetComposePreviewAttachmentPromise(result?.message || failed, false);
+  const checked = compare(review.draft.attachmentPromiseText, review.draft.payload.attachments, result.output);
+  if (!checked.ok) return resetComposePreviewAttachmentPromise("The model’s attachment findings could not be verified. Review Files manually.", false);
+  paintComposePreviewAttachmentPromises(review, checked.findings);
+  status.textContent = checked.findings.length ? "Review these attachment findings." : "No attachment issues identified. Review Files before confirming.";
 }
 
 function paintPreview(draft) {
@@ -19743,6 +19876,7 @@ function paintPreview(draft) {
 
 function openComposePreview(when) {
   if (!composeReady()) return false;
+  resetComposePreviewAttachmentPromise();
   window.morrowComposeBccRoster?.reset();
   const fields = composeFields();
   const quote = state.composeQuote;
@@ -19750,7 +19884,12 @@ function openComposePreview(when) {
   if (quote && quote.inEditor) fields.body = plainFromComposeHtml(payload.body);
   const draft = previewDraft(fields, quote && !quote.inEditor && quote.text, when, state.composeAttachments);
   const attachmentReview = window.morrowComposeAttachmentReview?.missing(composeAttachmentReviewText(), payload.attachments) || [];
-  previewDraftState = { ...draft, payload, attachmentReview, session: state.composeSession, snapshot: composeSnapshot() };
+  const attachmentPromiseText = isComposeWindow()
+    ? window.morrowComposeAttachmentPromises?.authoredText(splitComposeSignature(composeAttachmentReviewText(true), state.signatureText?.trim()).message) || ""
+    : "";
+  previewDraftState = { ...draft, payload, attachmentReview, attachmentPromiseText, attachmentPromiseOwner: composePreviewAttachmentOwner(),
+    session: state.composeSession, snapshot: composeSnapshot() };
+  if ($("compose-preview-attachment-ai")) $("compose-preview-attachment-ai").hidden = !attachmentPromiseText;
   paintPreview(previewDraftState);
   openDialog("compose-preview");
   const focus = attachmentReview.length ? $("compose-preview-attachment-review") : $("compose-preview-confirm");
@@ -19786,6 +19925,7 @@ async function confirmComposePreview() {
   const draft = previewDraftState;
   if (!draft) return false;
   previewDraftState = null;
+  resetComposePreviewAttachmentPromise();
   paintComposeAttachmentReview();
   window.morrowComposeBccRoster?.reset();
   await closeDialog("compose-preview");
@@ -19800,6 +19940,7 @@ async function confirmComposePreview() {
 
 function cancelComposePreview() {
   previewDraftState = null;
+  resetComposePreviewAttachmentPromise();
   paintComposeAttachmentReview();
   resetComposePreviewLinks();
   window.morrowComposeBccRoster?.reset();
@@ -31108,10 +31249,16 @@ function wire() {
     guard(confirmComposePreview);
   });
   $("compose-preview-cancel").addEventListener("click", () => cancelComposePreview());
+  $("compose-preview-attachment-ai")?.addEventListener("toggle", event => {
+    if (event.currentTarget.open) void prepareComposePreviewAttachmentPromise();
+    else resetComposePreviewAttachmentPromise();
+  });
+  $("compose-preview-attachment-ai-run")?.addEventListener("click", () => { void runComposePreviewAttachmentPromise(); });
   window.morrowComposeBccRoster?.wire(() => previewDraftState?.payload);
   $("compose-preview").addEventListener("close", (event) => {
     if (event.currentTarget.open) return;
     previewDraftState = null;
+    resetComposePreviewAttachmentPromise();
     paintComposeAttachmentReview();
     resetComposePreviewLinks();
     window.morrowComposeBccRoster?.reset();
