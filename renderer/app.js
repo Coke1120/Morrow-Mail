@@ -119,6 +119,8 @@ const state = {
 
 let accountGen = 0;
 let listGen = 0;
+// A pending or failed list request must remain retryable from its folder control.
+let loadedFolderListGen = -1;
 let listFilterTimer = null;
 let listFilterEditPending = false;
 let filterBeforeComposition = null;
@@ -6269,7 +6271,7 @@ function renderAccounts() {
       });
       button.addEventListener("click", () => {
         folderNavKey = button.dataset.navKey || "";
-        selectFolder(account.id, folder.id).catch((error) => showStatus(error.message, true));
+        selectFolderFromControl(account.id, folder.id).catch((error) => showStatus(error.message, true));
       });
       button.addEventListener("keydown", event => {
         if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
@@ -7133,7 +7135,7 @@ function renderChips(account) {
   const items = !available ? [] : state.allInbox ? chips.aggregate : chipFolders(account, state.folderId);
   const current = state.allInbox ? aggregateMailView() : account?.id === state.accountId ? state.folderId : "";
   chips.render(strip, items, current, state.allInbox ? "aggregate" : account?.id, id => {
-    (state.allInbox ? selectAggregateMail(id) : selectFolder(account.id, id))
+    (state.allInbox ? selectAggregateMail(id) : selectFolderFromControl(account.id, id))
       .catch(error => showStatus(error.message, true));
   });
 }
@@ -12726,6 +12728,7 @@ async function loadList(fromNetwork, requestedOffset) {
     if (!state.allInbox && data && data.sync) rememberSyncStatus(Object.assign({ accountId: account.id }, data.sync));
     state.listLoading = false;
     renderList();
+    loadedFolderListGen = gen;
     noteMailListLoaded(gen);
     return data;
   } catch (error) {
@@ -14797,6 +14800,18 @@ async function selectAggregateMail(view) {
   if (!staying) renderReader(false);
   if (!undoOpIds && !sendTimer) showStatus("");
   await loadList();
+}
+
+async function selectFolderFromControl(accountId, folderId) {
+  const sameFolder = !state.allInbox && !state.outbox && state.accountId === accountId && state.folderId === folderId;
+  if (sameFolder && loadedFolderListGen === listGen && state.listScope === currentMailListScope()) {
+    const hasSearch = state.query || $("search-query").value;
+    const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null;
+    const localSearch = state.searchAccountId === LOCAL_ACCOUNT_ID;
+    if (!hasSearch && !hasFilter && localSearch === (accountId === LOCAL_ACCOUNT_ID)
+        && !isVirtualMailbox(selectedFolderNode()) && currentFolderSync()?.state !== "error") return;
+  }
+  return selectFolder(accountId, folderId);
 }
 
 async function selectFolder(accountId, folderId) {

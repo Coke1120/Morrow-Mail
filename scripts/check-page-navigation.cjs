@@ -85,6 +85,11 @@ app.whenReady().then(async () => {
   await waitCalls('app:getVersion', 1);
   assert.equal(startupWaiters.length, 1, 'startup is held at the version barrier');
   assert.equal(count('host:updateGetState'), 0, 'startup must not advance past the barrier');
+  if (process.argv.includes('--folder-reselect')) {
+    await require('./check-folder-reselect.cjs')({ accounts, routes, calls, ok, run, waitFor });
+    app.exit(0);
+    return;
+  }
   await waitFor(`document.querySelector('[aria-controls="sent-followups-dialog"]')?.textContent === 'Follow-ups (12)'`);
   const previousFolderWidth = await run(`document.documentElement.style.getPropertyValue('--folders')`);
   await run(`renderScheduled(Array.from({length: 12}, () => ({status: 'unknown'})))`);
