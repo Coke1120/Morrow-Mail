@@ -9642,9 +9642,8 @@ function acceptDsnRedraft(view, data) {
   $("dsn-redraft-failed").textContent = data.failedAddress;
   $("dsn-redraft-subject").textContent = data.subject || "(no subject)";
   const preview = $("dsn-redraft-body");
-  preview.textContent = data.htmlBody ? "" : data.body;
-  preview.classList.toggle("is-html", !!data.htmlBody);
-  if (data.htmlBody) appendSafeMailHtml(preview, data.htmlBody, false);
+  preview.replaceChildren();
+  appendMessageBody(preview, { htmlBody: data.htmlBody, textBody: data.body }, { literalText: true });
 }
 
 async function openDsnRedraft(email) {
@@ -10510,11 +10509,15 @@ function renderReader(focus, onlyChanged = false) {
   }
 }
 
-function appendMessageBody(parent, email, imagesOn) {
+function appendMessageBody(parent, email, options) {
+  const { imagesOn = false, outgoing = false, literalText = false } = options ?? {};
   const wrap = document.createElement("div");
-  wrap.className = email && email.htmlBody ? "body is-html" : "body is-plain";
-  if (email && email.htmlBody) {
+  wrap.className = email?.htmlBody ? "body is-html" : "body is-plain";
+  if (outgoing) wrap.classList.add("body--outgoing");
+  if (email?.htmlBody) {
     appendSafeMailHtml(wrap, email.htmlBody, imagesOn);
+  } else if (literalText) {
+    wrap.textContent = email?.textBody || "";
   } else {
     for (const node of bodyNodes(readable(email))) {
       const block = document.createElement("p");
@@ -10545,7 +10548,7 @@ function appendSendPreviewBody(parent, email) {
   // Local send previews never inherit received-mail image permission. Rendering
   // a frozen payload must not contact its sender or change the saved message.
   const content = email && (email.htmlBody || email.textBody) ? email : { textBody: "(empty message)" };
-  return appendMessageBody(parent, content, false);
+  return appendMessageBody(parent, content, { outgoing: true });
 }
 
 function bodyRetryButton(email, refresh, label = "Retry download") {
@@ -10658,7 +10661,9 @@ function renderBody(pane, email, refresh) {
   const body = document.createElement("div");
   const paint = () => {
     body.replaceChildren();
-    const wrapper = appendMessageBody(body, choice.plain ? { ...email, htmlBody: null } : email, remoteVisible(state.prefs.images, allowed));
+    const wrapper = appendMessageBody(body, choice.plain ? { ...email, htmlBody: null } : email, {
+      imagesOn: remoteVisible(state.prefs.images, allowed),
+    });
     if (pane.id === "reader" && !email.isDraft) {
       wrapper.tabIndex = 0;
       wrapper.setAttribute("role", "region");
@@ -10693,9 +10698,18 @@ function readerChecklistEligible(email) {
 }
 
 function renderRemoteGate(pane, email, repaint) {
-  const images = remoteImageSrcs(email && email.htmlBody);
   const allowed = !!(email && state.remoteAllowed && state.remoteAllowed[email.id]);
-  if (!images.length || remoteVisible(state.prefs.images, allowed)) return;
+  if (remoteVisible(state.prefs.images, allowed)) return;
+  appendRemoteImageGate(pane, email, () => {
+    state.remoteAllowed[email.id] = true;
+    if (typeof repaint === "function") repaint();
+    else renderReader(false);
+  }, "remote");
+}
+
+function appendRemoteImageGate(pane, email, onAllow, action) {
+  const images = remoteImageSrcs(email?.htmlBody);
+  if (!images.length) return;
   const bar = document.createElement("div");
   bar.className = "remote-gate";
   const note = document.createElement("p");
@@ -10705,13 +10719,9 @@ function renderRemoteGate(pane, email, repaint) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "ghost";
-  button.dataset.action = "remote";
+  if (action) button.dataset.action = action;
   button.textContent = "Load remote content";
-  button.addEventListener("click", () => {
-    state.remoteAllowed[email.id] = true;
-    if (typeof repaint === "function") repaint();
-    else renderReader(false);
-  });
+  button.addEventListener("click", onAllow);
   bar.append(note, button);
   pane.appendChild(bar);
 }
@@ -18696,10 +18706,7 @@ function paintQuoteBody() {
   if (!quote.email) {
     const text = String(quote.text || "").trim();
     if (!text) return;
-    const block = document.createElement("p");
-    block.className = "body is-plain";
-    block.textContent = text;
-    root.appendChild(block);
+    appendMessageBody(root, { textBody: text }, { literalText: true });
     return;
   }
   if (quote.historyNote || quote.formattingNote) {
@@ -18742,20 +18749,9 @@ function paintQuoteBody() {
       head.appendChild(line);
     }
     root.appendChild(head);
-    const images = remoteImageSrcs(email.htmlBody);
-    const allowed = quoteImagesOn(email);
-    if (images.length && !allowed) {
-      const bar = document.createElement("div");
-      bar.className = "remote-gate";
-      const note = document.createElement("p");
-      note.textContent = images.length === 1
-        ? "1 remote image is blocked."
-        : images.length + " remote images are blocked.";
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "ghost";
-      button.textContent = "Load remote content";
-      button.addEventListener("click", () => {
+    const imagesOn = quoteImagesOn(email);
+    if (!imagesOn) {
+      appendRemoteImageGate(root, email, () => {
         if (email.id) {
           state.remoteAllowed[email.id] = true;
           if (state.email && state.email.id === email.id) renderReader(false);
@@ -18764,8 +18760,6 @@ function paintQuoteBody() {
         }
         paintQuoteBody();
       });
-      bar.append(note, button);
-      root.appendChild(bar);
     }
     if (email.historyUnavailable || email.historyUnsupported) {
       const missing = document.createElement("p");
@@ -18775,7 +18769,7 @@ function paintQuoteBody() {
         : "Body not downloaded. This message is not included in the reply.";
       root.appendChild(missing);
     } else appendMessageBody(root, email.quoteFormattingLimited
-      ? { ...email, htmlBody: "", textBody: readable({ ...email, snippet: "" }) } : email, allowed);
+      ? { ...email, htmlBody: "", textBody: readable({ ...email, snippet: "" }) } : email, { imagesOn });
     const files = quote.kind === "forward" ? attachmentNote(email) : "";
     if (files) {
       const line = document.createElement("p");
@@ -31949,7 +31943,7 @@ async function boot() {
   }
   if (api) {
     sentFollowups = window.morrowSentFollowups?.create({
-      call, paintOriginal: (parent, email) => appendMessageBody(parent, email, false),
+      call, paintOriginal: appendMessageBody,
     });
   }
   if (isReaderWindow()) {

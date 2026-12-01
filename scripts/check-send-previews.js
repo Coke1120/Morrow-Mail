@@ -90,6 +90,52 @@ function assertInert(body) {
   assert.equal(body.querySelectorAll('a[href^="javascript:"]').length, 0);
 }
 
+test("Send and Schedule retain the exact Compose HTML from before the read-only refactor", async t => {
+  const f = fixture(t);
+  f.get("compose-editor").innerHTML = "<p>Hello <strong>Ada</strong></p><ul><li>First</li></ul>";
+  f.run(`state.composeQuote = { text: "Previous <literal> & symbols" }`);
+  const original = '<div data-compose-send-body="" style="font-size: medium; line-height: 1.45;">'
+    + '<p style="margin-top: 0px; margin-bottom: 0.45em;">Hello <strong>Ada</strong></p>'
+    + '<ul style="margin-top: 0.35em; margin-bottom: 0.35em; padding-left: 1.4em;"><li>First</li></ul>'
+    + '<br><br>Previous &lt;literal&gt; &amp; symbols</div>';
+
+  for (const when of ["null", 'new Date(Date.now() + 3600000)']) {
+    assert.equal(f.run(`openComposePreview(${when})`), true);
+    assert.equal(f.run("previewDraftState.payload.body"), original);
+    await f.run("confirmComposePreview()");
+    assert.equal(f.run("confirmed.at(-1).payload.body"), original);
+  }
+  assert.equal(f.run("confirmed.map(item => item.kind).join(',')"), "send,schedule");
+});
+
+test("Reader, Peek and the original sidebar retain their separate remote image decisions", t => {
+  const f = fixture(t);
+  const remote = "https://track.fixture.invalid/reader.png";
+  f.context.remote = remote;
+  f.run(`
+    state.prefs.images = false;
+    globalThis.readerEmail = { id: "reader", accountId: "a", subject: "Read", htmlBody: '<img src="' + remote + '">' };
+    globalThis.peekEmailFixture = { ...readerEmail, id: "peek" };
+    globalThis.quoteEmail = { ...readerEmail, id: "quote" };
+    state.email = readerEmail;
+    renderReader(false);
+    paintPeek(peekEmailFixture);
+    state.composeQuote = { kind: "reply", email: quoteEmail };
+    paintQuoteBody();
+  `);
+  const surfaces = ["reader", "agent-peek-body", "compose-quote-body"];
+  for (const surface of surfaces) assert.equal(f.get(surface).querySelector(".body img"), null);
+  for (const [index, surface] of surfaces.entries()) {
+    const pane = f.get(surface);
+    pane.querySelector(".remote-gate button").click();
+    assert.equal(pane.querySelector(".body img").src, remote);
+    assert.equal(pane.querySelector(".remote-gate"), null);
+    for (const other of surfaces.slice(index + 1)) assert.equal(f.get(other).querySelector(".body img"), null);
+  }
+  assert.equal(f.run("Object.keys(state.remoteAllowed).sort().join(',')"), "peek,quote,reader");
+  assert.equal(f.run("state.prefs.images"), false);
+});
+
 test("Preview Send paints frozen rich HTML and attachment metadata instead of the plaintext cache", async t => {
   const f = fixture(t);
   f.get("compose-editor").innerHTML = '<h2>Heading</h2><p>Hello <b>Ada</b>, <a href="https://docs.fixture.invalid/plan">review</a>.</p><ul><li>First</li><li>Second</li></ul><table><tr><td>Item</td><td>Cost</td></tr></table><p style="color:#193c34">Signature</p>';

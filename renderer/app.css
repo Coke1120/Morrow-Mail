@@ -4513,8 +4513,21 @@ button.attachment-name:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 
+:root {
+  --mail-paper: #fff;
+  --mail-paper-ink: #1c1c1c;
+  --mail-paper-link: #1a56c4;
+  --mail-body-size: medium;
+  --mail-body-leading: 1.45;
+  --mail-body-paragraph-gap: 0.75em;
+  --mail-authored-paragraph-gap: 0.45em;
+  --mail-authored-list-gap: 0.35em;
+  --mail-authored-list-indent: 1.4em;
+}
+
 .body {
   font: inherit;
+  overflow-wrap: anywhere;
   padding-top: 12px;
   padding-bottom: 24px;
 }
@@ -4538,13 +4551,19 @@ button.attachment-name:hover { text-decoration: underline; }
 
 .body.is-plain { white-space: pre-wrap; }
 
+.body--outgoing {
+  font-size: var(--mail-body-size);
+  line-height: var(--mail-body-leading);
+}
+
 /* HTML mail is authored for white paper and content-box table widths.
    pre-wrap here turns the source whitespace between cells into extra columns. */
 .body.is-html,
 .compose-editor :where([data-compose-reply-html], blockquote[type=cite]) {
   white-space: normal;
-  color: #1c1c1c;
-  background: #fff;
+  color-scheme: light;
+  color: var(--mail-paper-ink);
+  background: var(--mail-paper);
   overflow-wrap: break-word;
   max-width: 100%;
   position: relative;
@@ -4563,10 +4582,10 @@ button.attachment-name:hover { text-decoration: underline; }
 }
 
 .body.is-html a,
-.compose-editor :where([data-compose-reply-html], blockquote[type=cite]) a { color: #1a56c4; }
+.compose-editor :where([data-compose-reply-html], blockquote[type=cite]) a { color: var(--mail-paper-link); }
 
 .body p,
-.compose-editor :where([data-compose-reply-html], blockquote[type=cite]) p { margin: 0 0 0.75em; }
+.compose-editor :where([data-compose-reply-html], blockquote[type=cite]) p { margin: 0 0 var(--mail-body-paragraph-gap); }
 
 .unsubscribe-banner {
   display: flex;
@@ -5016,20 +5035,24 @@ dialog h2 {
   background: var(--hover);
   font: inherit;
 }
-#dsn-redraft-body { overflow-wrap: anywhere; }
-#dsn-redraft-body:not(.is-html) { white-space: pre-wrap; }
 #dsn-redraft .field { margin-top: 12px; }
 #dsn-redraft-status:empty { display: none; }
 #compose-preview-body {
   padding: 8px 10px;
   background: var(--paper);
-  font-size: medium;
-  line-height: 1.45;
+  font-size: var(--mail-body-size);
+  line-height: var(--mail-body-leading);
 }
-#compose-preview-body > .body { padding: 0; }
-#compose-preview-body > .body.is-html { background: transparent; color: inherit; }
-#compose-preview-body .body a:not(:where(blockquote[type=cite] *)) { color: var(--accent-ink); }
+#compose-preview-body > .body,
+#dsn-redraft-body > .body { padding: 0; }
+#compose-preview-body:has(> .body.is-html),
+#dsn-redraft-body:has(> .body.is-html) {
+  color-scheme: light;
+  color: var(--mail-paper-ink);
+  background: var(--mail-paper);
+}
 #compose-preview-body .preview-remote-note { margin: 0 0 8px; }
+#compose-preview-body:has(> .body.is-html) .preview-remote-note { color: inherit; }
 
 #compose-preview-attachment-review {
   margin: 8px 0;
@@ -5123,8 +5146,8 @@ dialog h2 {
   font: 600 12px system-ui, sans-serif;
 }
 #compose-preview-body [data-preview-link-target] {
-  outline: 2px solid var(--ink);
-  box-shadow: 0 0 0 4px var(--paper);
+  outline: 2px solid var(--mail-paper-ink);
+  box-shadow: 0 0 0 4px var(--mail-paper);
   scroll-margin: 5px;
 }
 @media (forced-colors: active) {
@@ -5488,7 +5511,7 @@ label.check input { width: auto; accent-color: var(--accent-ink); }
 textarea { min-height: 140px; resize: vertical; }
 
 #compose textarea,
-#compose .compose-editor { min-height: 180px; margin-top: 8px; font-size: medium; }
+#compose .compose-editor { min-height: 180px; margin-top: 8px; font-size: var(--mail-body-size); }
 
 #compose textarea.compose-body-source {
   position: absolute;
@@ -5650,7 +5673,7 @@ textarea { min-height: 140px; resize: vertical; }
   border-radius: 8px;
   background: var(--paper);
   overflow: auto;
-  line-height: 1.45;
+  line-height: var(--mail-body-leading);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -5672,13 +5695,13 @@ textarea { min-height: 140px; resize: vertical; }
   pointer-events: none;
 }
 
-:is(.compose-editor, #compose-preview-body > .body) :is(ul, ol):not(:where([data-compose-reply-html] *, blockquote[type=cite] *)) {
-  margin: 0.35em 0;
-  padding-left: 1.4em;
+:is(.compose-editor, .body--outgoing) :is(ul, ol):not(:where([data-compose-reply-html] *, blockquote[type=cite] *)) {
+  margin: var(--mail-authored-list-gap) 0;
+  padding-left: var(--mail-authored-list-indent);
 }
 
-:is(.compose-editor, #compose-preview-body > .body.is-html) p:not(:where([data-compose-reply-html] *, blockquote[type=cite] *)) {
-  margin: 0 0 0.45em;
+:is(.compose-editor, .body--outgoing.is-html) p:not(:where([data-compose-reply-html] *, blockquote[type=cite] *)) {
+  margin: 0 0 var(--mail-authored-paragraph-gap);
 }
 
 .compose-editor [data-compose-reply-quote] {
