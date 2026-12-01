@@ -4541,7 +4541,7 @@ button.attachment-name:hover { text-decoration: underline; }
 /* HTML mail is authored for white paper and content-box table widths.
    pre-wrap here turns the source whitespace between cells into extra columns. */
 .body.is-html,
-:where(.compose-editor [data-compose-reply-html]) {
+.compose-editor :where([data-compose-reply-html], blockquote[type=cite]) {
   white-space: normal;
   color: #1c1c1c;
   background: #fff;
@@ -4553,20 +4553,20 @@ button.attachment-name:hover { text-decoration: underline; }
 
 .body.is-html,
 .body.is-html *,
-:where(.compose-editor [data-compose-reply-html], .compose-editor [data-compose-reply-html] *) { box-sizing: content-box; }
+:where(.compose-editor :is([data-compose-reply-html], blockquote[type=cite]), .compose-editor :is([data-compose-reply-html], blockquote[type=cite]) *) { box-sizing: content-box; }
 
 .body.is-html img,
-:where(.compose-editor [data-compose-reply-html]) img {
+.compose-editor :where([data-compose-reply-html], blockquote[type=cite]) img {
   max-width: 100%;
   border: 0;
   vertical-align: middle;
 }
 
 .body.is-html a,
-:where(.compose-editor [data-compose-reply-html]) a { color: #1a56c4; }
+.compose-editor :where([data-compose-reply-html], blockquote[type=cite]) a { color: #1a56c4; }
 
 .body p,
-:where(.compose-editor [data-compose-reply-html]) p { margin: 0 0 0.75em; }
+.compose-editor :where([data-compose-reply-html], blockquote[type=cite]) p { margin: 0 0 0.75em; }
 
 .unsubscribe-banner {
   display: flex;
@@ -5020,7 +5020,15 @@ dialog h2 {
 #dsn-redraft-body:not(.is-html) { white-space: pre-wrap; }
 #dsn-redraft .field { margin-top: 12px; }
 #dsn-redraft-status:empty { display: none; }
+#compose-preview-body {
+  padding: 8px 10px;
+  background: var(--paper);
+  font-size: medium;
+  line-height: 1.45;
+}
 #compose-preview-body > .body { padding: 0; }
+#compose-preview-body > .body.is-html { background: transparent; color: inherit; }
+#compose-preview-body .body a:not(:where(blockquote[type=cite] *)) { color: var(--accent-ink); }
 #compose-preview-body .preview-remote-note { margin: 0 0 8px; }
 
 #compose-preview-attachment-review {
@@ -5664,18 +5672,19 @@ textarea { min-height: 140px; resize: vertical; }
   pointer-events: none;
 }
 
-.compose-editor :is(ul, ol):not(:where([data-compose-reply-html] *)) {
+:is(.compose-editor, #compose-preview-body > .body) :is(ul, ol):not(:where([data-compose-reply-html] *, blockquote[type=cite] *)) {
   margin: 0.35em 0;
   padding-left: 1.4em;
 }
 
-.compose-editor p:not(:where([data-compose-reply-html] *)) { margin: 0 0 0.45em; }
+:is(.compose-editor, #compose-preview-body > .body.is-html) p:not(:where([data-compose-reply-html] *, blockquote[type=cite] *)) {
+  margin: 0 0 0.45em;
+}
 
 .compose-editor [data-compose-reply-quote] {
   margin-top: 1em;
   padding-left: 10px;
-  border-left: 2px solid var(--line);
-  color: var(--muted);
+  border-left: 2px solid #83938b;
 }
 
 .compose-fields {

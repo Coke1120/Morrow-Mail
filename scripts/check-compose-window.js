@@ -853,13 +853,18 @@ app.whenReady().then(async () => {
     transfer.items.add(file);
     editor.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));
   `, true);
-  await waitFor(reply, `(document.getElementById("compose-attachments").textContent || "").includes("note.txt")`, "dropped attachment");
+  await waitFor(reply, `[...document.querySelectorAll("#compose-attachments .compose-file")]
+    .some(row => row.textContent.includes("note.txt")) && !document.getElementById("compose-send").disabled`, "prepared dropped attachment");
   await reply.webContents.executeJavaScript(`
     const field = document.getElementById("compose-to");
     if (!field.value.trim()) field.value = "charles.babbage@example.com";
     document.getElementById("compose-send").click();
   `, true);
   await waitFor(reply, `document.getElementById("compose-preview").open === true`, "send preview");
+  assert.equal(await reply.webContents.executeJavaScript(`
+    getComputedStyle(document.getElementById("compose-preview-body")).fontSize === getComputedStyle(document.getElementById("compose-editor")).fontSize
+    && getComputedStyle(document.getElementById("compose-preview-body")).lineHeight === getComputedStyle(document.getElementById("compose-editor")).lineHeight
+  `, true), true, "reply preview shares the editor's base typography");
   await Promise.race([whenClosed(reply), reply.webContents.executeJavaScript(`document.getElementById("compose-preview-confirm").click()`, true)]);
   const undoStart = Date.now();
   while (!reply.isDestroyed() && Date.now() - undoStart < 15000) await sleep(50);
