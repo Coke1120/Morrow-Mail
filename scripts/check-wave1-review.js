@@ -170,15 +170,27 @@ test("Mail F1: an uncertain Outbox claim retains content, identity and recovery 
 
 test("Mail F2/F8: CSS image functions cannot bypass opt-out and backgrounds expose the per-message gate", () => {
   const ui = uiFixture();
-  for (const value of ['image-set("https://example.invalid/pixel" 1x)', '-webkit-image-set("https://example.invalid/pixel" 1x)', 'cross-fade(url(https://example.invalid/pixel), red, 50%)', 'image("https://example.invalid/pixel")']) {
-    ui.context.css = value;
-    assert.equal(ui.run("mailCssValue('background-image',css,false)"), "");
-  }
-  assert.equal(ui.run("mailCssValue('background-image','url(https://example.invalid/pixel)',false)"), "");
-  assert.match(ui.run("mailCssValue('background-image','url(https://example.invalid/pixel)',true)"), /https:/);
-  assert.match(ui.run("mailCssValue('background-image','linear-gradient(red, blue)',false)"), /gradient/);
-  ui.run(`globalThis.cssWrites=[]; mailApplyCss({style:{setProperty:(...args)=>cssWrites.push(args)}}, 'background-image:image-set("https://example.invalid/pixel" 1x)', false, false);`);
-  assert.equal(ui.run("cssWrites.length"), 0);
+  const { JSDOM } = require("jsdom");
+  const { window } = new JSDOM("");
+  try {
+    const { document } = window;
+    const sanitizer = renderer({ window, document }).context.window.morrowMailSanitizer;
+    const background = (value, remoteImages, policy = "received") => {
+      const root = document.createElement("div");
+      sanitizer.append(root, `<p style='background-image:${value}'>Fixture</p>`, policy, { remoteImages });
+      return root.firstElementChild.style.backgroundImage;
+    };
+    for (const value of ['image-set("https://example.invalid/pixel" 1x)', '-webkit-image-set("https://example.invalid/pixel" 1x)', 'cross-fade(url(https://example.invalid/pixel), red, 50%)', 'image("https://example.invalid/pixel")']) {
+      assert.equal(background(value, false), "");
+    }
+    assert.equal(background("url(https://example.invalid/pixel)", false), "");
+    assert.match(background("url(https://example.invalid/pixel)", true), /https:/);
+    assert.match(background("linear-gradient(red, blue)", false), /gradient/);
+    const writes = [];
+    sanitizer.applyEditorStyle({ style: { setProperty: (...args) => writes.push(args) } },
+      'background-image:image-set("https://example.invalid/pixel" 1x)');
+    assert.deepEqual(writes, []);
+  } finally { window.close(); }
   ui.run(`globalThis.message={id:'one',htmlBody:'<table background="https://example.invalid/table"><td style="background-image:url(https://example.invalid/css)"></td></table>'}; renderRemoteGate($('reader'),message);`);
   assert.match(ui.nodes.get("reader").textContent, /2 remote images.*Load remote content/);
   ui.nodes.get("reader").querySelector("button").click();

@@ -4945,508 +4945,6 @@ function translateNodes(text) {
     .map((part, index) => ({ node_id: "n" + index, text: part }));
 }
 
-// Layout attributes and a filtered CSS subset. Handlers, embedded documents, and
-// active URLs stay out. Style attributes are renamed before the HTML parser sees
-// them, then declarations are applied through CSSOM. style-src stays 'self'.
-const MAIL_ALIGN = new Set("left right center justify top middle bottom baseline absbottom absmiddle texttop".split(" "));
-const MAIL_CSS_PROPS = new Set(("color background background-color background-image background-repeat background-position background-size " +
-  "font font-family font-size font-weight font-style font-variant line-height letter-spacing word-spacing word-break overflow-wrap " +
-  "text-align text-decoration text-transform text-indent white-space vertical-align " +
-  "margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left " +
-  "border border-width border-style border-color border-collapse border-spacing border-radius " +
-  "border-top border-right border-bottom border-left " +
-  "border-top-width border-right-width border-bottom-width border-left-width " +
-  "border-top-style border-right-style border-bottom-style border-left-style " +
-  "border-top-color border-right-color border-bottom-color border-left-color " +
-  "width height max-width min-width max-height min-height display float clear table-layout empty-cells " +
-  "list-style list-style-type list-style-position overflow overflow-x overflow-y opacity direction box-sizing position").split(/\s+/));
-const MAIL_LAYOUT = {
-  table: ["width", "height", "align", "border", "cellpadding", "cellspacing", "bgcolor"],
-  thead: ["align", "valign", "bgcolor"],
-  tbody: ["align", "valign", "bgcolor"],
-  tfoot: ["align", "valign", "bgcolor"],
-  tr: ["align", "valign", "bgcolor", "height"],
-  td: ["width", "height", "align", "valign", "colspan", "rowspan", "bgcolor", "nowrap"],
-  th: ["width", "height", "align", "valign", "colspan", "rowspan", "bgcolor", "nowrap"],
-  col: ["width", "span", "align"],
-  colgroup: ["width", "span", "align"],
-  caption: ["align"],
-  img: ["width", "height", "align", "border"],
-  font: ["color", "face", "size"],
-  p: ["align"], div: ["align"], span: ["align"], hr: ["width", "align"],
-  h1: ["align"], h2: ["align"], h3: ["align"], h4: ["align"], h5: ["align"], h6: ["align"],
-};
-
-function mailMeasure(value) {
-  const v = String(value || "").trim();
-  if (/^\d{1,4}$/.test(v) || /^\d{1,4}%$/.test(v)) return v;
-  const px = v.match(/^(\d{1,4})px$/i);
-  return px ? px[1] : "";
-}
-
-function mailInt(value, max) {
-  const v = String(value || "").trim();
-  if (!/^\d{1,3}$/.test(v)) return "";
-  const n = Number(v);
-  return n <= max ? String(n) : "";
-}
-
-function mailColor(value) {
-  const v = String(value || "").trim();
-  if (/^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v)) return v;
-  if (/^[a-z]{3,20}$/i.test(v)) return v.toLowerCase();
-  if (/^rgba?\(\s*(?:\d{1,3}\s*,\s*){2}\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i.test(v)) return v.replace(/\s+/g, "");
-  return "";
-}
-
-function mailRemoteUrl(value) {
-  const v = String(value || "").trim();
-  if (/^https?:\/\/[^\s"'<>]+$/i.test(v) && v.length <= 2000) return v;
-  return "";
-}
-
-function mailHref(value) {
-  const v = String(value || "").trim();
-  if (mailRemoteUrl(v)) return v;
-  if (/^mailto:[^\s"'<>]+$/i.test(v) && v.length <= 500) return v;
-  return "";
-}
-
-function mailImageSrc(src, imagesOn) {
-  const value = String(src || "").replace(/\s+/g, "").trim();
-  if (/^https?:\/\/[^\s"'<>]+$/i.test(value) && value.length <= 2000) return imagesOn ? value : "";
-  if (/^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(value) && value.length <= 8000000) return value;
-  return "";
-}
-
-function mailScopeToken(name) {
-  const clean = String(name || "").replace(/[^\w-]/g, "");
-  if (!/^[_a-zA-Z][\w-]*$/.test(clean)) return "";
-  return "mmail-" + clean.slice(0, 80);
-}
-
-function mailScopeClass(value) {
-  return String(value || "").split(/\s+/).map(mailScopeToken).filter(Boolean).join(" ");
-}
-
-function mailSelectorToken(token) {
-  if (token === "*") return true;
-  return /^(?:[a-z][\w-]*)?(?:[.#][-_a-zA-Z0-9]+)+$/i.test(token) || /^[a-z][\w-]*$/i.test(token);
-}
-
-function mailSelectorOk(selector) {
-  if (!selector || selector.length > 500) return false;
-  if (/[{}<>]|url\s*\(|expression\s*\(|javascript\s*:|@|\\|:/i.test(selector)) return false;
-  return selector.split(",").every((group) => {
-    const tokens = group.trim().split(/\s*[>+~]\s*|\s+/).filter(Boolean);
-    return tokens.length > 0 && tokens.length <= 8 && tokens.every(mailSelectorToken);
-  });
-}
-
-function mailScopeSelector(selector) {
-  return selector.split(",").map((group) => group.trim()
-    .replace(/\.(-?[_a-zA-Z][\w-]*)/g, (_, name) => ".mmail-" + name.slice(0, 80))
-    .replace(/#(-?[_a-zA-Z][\w-]*)/g, (_, name) => "#mmail-" + name.slice(0, 80))).join(", ");
-}
-
-function mailSplitDecls(css) {
-  const out = [];
-  let cur = "";
-  let quote = "";
-  let paren = 0;
-  const text = String(css || "");
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote) {
-      cur += ch;
-      if (ch === quote && text[i - 1] !== "\\") quote = "";
-      continue;
-    }
-    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
-    if (ch === "(") paren++;
-    if (ch === ")") paren = Math.max(0, paren - 1);
-    if (ch === ";" && paren === 0) { out.push(cur); cur = ""; continue; }
-    cur += ch;
-  }
-  if (cur.trim()) out.push(cur);
-  return out;
-}
-
-const MAIL_CSS_FUNCTIONS = new Set(["url", "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix", "calc", "min", "max", "clamp", "linear-gradient", "radial-gradient", "conic-gradient", "repeating-linear-gradient", "repeating-radial-gradient", "repeating-conic-gradient"]);
-function mailCssValue(prop, raw, imagesOn) {
-  let value = String(raw || "").trim();
-  if (!value || value.length > 100000) return "";
-  if (/\/\*|[\u0000-\u001f\u007f]/.test(value)) return "";
-  if (/[{}<>]|expression\s*\(|javascript\s*:|@import|-moz-binding|behavior\s*:|\\/i.test(value)) return "";
-  for (const match of value.matchAll(/([a-z][a-z0-9-]*)\s*\(/gi)) {
-    if (!MAIL_CSS_FUNCTIONS.has(match[1].toLowerCase())) return "";
-  }
-  const urls = [];
-  const urlRe = /url\(\s*(?:(['"])([\s\S]*?)\1|([^)'"\s]+))\s*\)/gi;
-  value.replace(urlRe, (_all, _q, quoted, bare) => { urls.push(String(quoted || bare || "").trim()); return ""; });
-  if (urls.length && !imagesOn) {
-    value = value.replace(/url\(\s*(?:(['"])([\s\S]*?)\1|([^)'"\s]+))\s*\)/gi, " ").replace(/\s+/g, " ").trim();
-    urls.length = 0;
-    if (!value) return "";
-  }
-  for (const url of urls) {
-    const remote = /^https?:\/\/[^\s"'<>]+$/i.test(url) && url.length <= 2000;
-    const raster = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(url.replace(/\s+/g, "")) && url.length <= 500000;
-    if (!remote && !raster) return "";
-  }
-  const name = String(prop || "").toLowerCase();
-  if (name === "position" && !/^(static|relative)$/i.test(value)) return "";
-  if (name === "display" && !/^(block|inline|inline-block|inline-table|table|table-row|table-cell|table-row-group|table-header-group|table-footer-group|none|flex|inline-flex|list-item)$/i.test(value)) return "";
-  if ((name === "overflow" || name === "overflow-x" || name === "overflow-y") && !/^(visible|hidden|auto|scroll)$/i.test(value)) return "";
-  if (name === "white-space" && !/^(normal|nowrap|pre-line)$/i.test(value)) return "";
-  return value;
-}
-
-function mailApplyCss(el, css, imagesOn, wantImportant) {
-  if (!el || !el.style || typeof el.style.setProperty !== "function") return;
-  for (const part of mailSplitDecls(css)) {
-    const idx = part.indexOf(":");
-    if (idx <= 0) continue;
-    const prop = part.slice(0, idx).trim().toLowerCase();
-    let raw = part.slice(idx + 1).trim();
-    const important = /!important\s*$/i.test(raw);
-    if (important !== !!wantImportant) continue;
-    raw = raw.replace(/!important\s*$/i, "").trim();
-    if (!MAIL_CSS_PROPS.has(prop)) continue;
-    const value = mailCssValue(prop, raw, imagesOn);
-    if (!value) continue;
-    try { el.style.setProperty(prop, value, important ? "important" : ""); } catch { /* ignore a rejected declaration */ }
-  }
-}
-
-function mailMediaMatches(selector) {
-  const query = String(selector || "").replace(/^@media\s+/i, "").trim();
-  if (!query || query.length > 240 || /[{};]|url\s*\(|expression|javascript:|@|\\/i.test(query)) return false;
-  try { return typeof matchMedia === "function" && matchMedia(query).matches; } catch { return false; }
-}
-
-function mailStyleRules(css) {
-  const text = String(css || "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/@import[^;]*;?/gi, "").replace(/@charset[^;]*;?/gi, "").slice(0, 100000);
-  const rules = [];
-  function walk(body) {
-    let i = 0;
-    while (i < body.length && rules.length < 300) {
-      while (i < body.length && /\s/.test(body[i])) i++;
-      const open = body.indexOf("{", i);
-      if (open < 0) break;
-      const selector = body.slice(i, open).trim();
-      let depth = 1;
-      let j = open + 1;
-      let quote = "";
-      for (; j < body.length && depth; j++) {
-        const ch = body[j];
-        if (quote) { if (ch === quote && body[j - 1] !== "\\") quote = ""; continue; }
-        if (ch === '"' || ch === "'") { quote = ch; continue; }
-        if (ch === "{") depth++;
-        else if (ch === "}") depth--;
-      }
-      const inner = body.slice(open + 1, j - 1);
-      if (/^@media\b/i.test(selector)) { if (mailMediaMatches(selector)) walk(inner); }
-      else if (selector && !selector.startsWith("@") && mailSelectorOk(selector)) rules.push({ selector: mailScopeSelector(selector), body: inner });
-      i = j;
-    }
-  }
-  walk(text);
-  return rules;
-}
-
-function mailSet(el, name, value) {
-  if (value == null || value === "" || !el || typeof el.setAttribute !== "function") return;
-  el.setAttribute(name, value);
-}
-
-function mailCopyLayout(el, tag, source, imagesOn) {
-  const names = MAIL_LAYOUT[tag] || [];
-  for (const name of names) {
-    if (name === "nowrap") {
-      if (source.getAttribute("nowrap") != null) el.setAttribute("nowrap", "");
-      continue;
-    }
-    const raw = source.getAttribute(name);
-    if (raw == null || String(raw).trim() === "") continue;
-    if (name === "align" || name === "valign") {
-      const token = String(raw).trim().toLowerCase();
-      if (MAIL_ALIGN.has(token)) mailSet(el, name, token);
-    } else if (name === "bgcolor" || name === "color") {
-      const color = mailColor(raw);
-      if (color) mailSet(el, name, color);
-    } else if (name === "face") {
-      if (/^[\w\s,"'-]{1,80}$/.test(String(raw).trim())) mailSet(el, "face", String(raw).trim());
-    } else if (name === "size") {
-      if (/^[1-7]$/.test(String(raw).trim())) mailSet(el, "size", String(raw).trim());
-    } else if (name === "colspan" || name === "rowspan" || name === "span") {
-      const n = mailInt(raw, 24);
-      if (n) mailSet(el, name, n);
-    } else if (name === "border" || name === "cellpadding" || name === "cellspacing") {
-      const n = mailInt(raw, 40);
-      if (n) mailSet(el, name, n);
-    } else if (name === "width" || name === "height") {
-      const measure = mailMeasure(raw);
-      if (measure) mailSet(el, name, measure);
-    }
-  }
-  if (tag === "blockquote" && source.getAttribute("type") === "cite") el.setAttribute("type", "cite");
-  const klass = mailScopeClass(source.getAttribute("class"));
-  if (klass) mailSet(el, "class", klass);
-  const id = mailScopeToken(source.getAttribute("id"));
-  if (id) mailSet(el, "id", id);
-  if (imagesOn && /^(table|thead|tbody|tfoot|tr|td|th)$/.test(tag)) {
-    const bg = mailRemoteUrl(source.getAttribute("background"));
-    if (bg) mailSet(el, "background", bg);
-  }
-}
-
-// style-src 'self' refuses a style attribute while the parser builds the tree.
-// Rename it first so the console stays quiet, then read the parked value below.
-function parkMailStyleAttributes(html) {
-  const src = String(html || "");
-  const out = [];
-  const len = src.length;
-  let i = 0;
-  while (i < len) {
-    const lt = src.indexOf("<", i);
-    if (lt < 0) { out.push(src.slice(i)); break; }
-    if (lt > i) out.push(src.slice(i, lt));
-    if (src.startsWith("<!--", lt)) {
-      const end = src.indexOf("-->", lt + 4);
-      const stop = end < 0 ? len : end + 3;
-      out.push(src.slice(lt, stop));
-      i = stop;
-      continue;
-    }
-    if (src.startsWith("<!", lt) || src.startsWith("<?", lt)) {
-      const end = src.indexOf(">", lt + 2);
-      const stop = end < 0 ? len : end + 1;
-      out.push(src.slice(lt, stop));
-      i = stop;
-      continue;
-    }
-    if (src.charCodeAt(lt + 1) === 47) {
-      const end = src.indexOf(">", lt + 2);
-      const stop = end < 0 ? len : end + 1;
-      out.push(src.slice(lt, stop));
-      i = stop;
-      continue;
-    }
-    let j = lt + 1;
-    const nameStart = j;
-    while (j < len) {
-      const c = src.charCodeAt(j);
-      const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45 || c === 58 || c === 95;
-      if (!ok) break;
-      j += 1;
-    }
-    if (j === nameStart) { out.push("<"); i = lt + 1; continue; }
-    const tag = src.slice(nameStart, j);
-    out.push(src.slice(lt, j));
-    let closed = false;
-    while (j < len && !closed) {
-      const c = src.charCodeAt(j);
-      if (c === 32 || c === 9 || c === 10 || c === 12 || c === 13) { out.push(src[j]); j += 1; continue; }
-      if (c === 62) { out.push(">"); j += 1; closed = true; break; }
-      if (c === 47 && src.charCodeAt(j + 1) === 62) { out.push("/>"); j += 2; closed = true; break; }
-      const attrStart = j;
-      while (j < len) {
-        const a = src.charCodeAt(j);
-        if (a === 32 || a === 9 || a === 10 || a === 12 || a === 13 || a === 61 || a === 47 || a === 62) break;
-        j += 1;
-      }
-      const name = src.slice(attrStart, j);
-      if (!name) { out.push(src[j] || ""); j += 1; continue; }
-      out.push(/^style$/i.test(name) ? "data-mail-style" : name);
-      while (j < len) {
-        const s = src.charCodeAt(j);
-        if (s !== 32 && s !== 9 && s !== 10 && s !== 12 && s !== 13) break;
-        out.push(src[j]);
-        j += 1;
-      }
-      if (src.charCodeAt(j) !== 61) continue;
-      out.push("=");
-      j += 1;
-      while (j < len) {
-        const s = src.charCodeAt(j);
-        if (s !== 32 && s !== 9 && s !== 10 && s !== 12 && s !== 13) break;
-        out.push(src[j]);
-        j += 1;
-      }
-      const q = src.charCodeAt(j);
-      if (q === 34 || q === 39) {
-        const end = src.indexOf(src[j], j + 1);
-        const stop = end < 0 ? len : end + 1;
-        out.push(src.slice(j, stop));
-        j = stop;
-      } else {
-        const start = j;
-        while (j < len) {
-          const u = src.charCodeAt(j);
-          if (u === 32 || u === 9 || u === 10 || u === 12 || u === 13 || u === 62) break;
-          j += 1;
-        }
-        out.push(src.slice(start, j));
-      }
-    }
-    i = j;
-    if (/^(style|script|textarea|title)$/i.test(tag)) {
-      const rest = src.slice(i);
-      const close = new RegExp("</" + tag.replace(/[^\w:-]/g, "") + "\\s*>", "i");
-      const found = close.exec(rest);
-      if (!found) { out.push(rest); i = len; }
-      else {
-        const stop = found.index + found[0].length;
-        out.push(rest.slice(0, stop));
-        i += stop;
-      }
-    }
-  }
-  return out.join("");
-}
-
-function mailInlineStyle(source) {
-  if (!source || typeof source.getAttribute !== "function") return "";
-  const live = source.getAttribute("style");
-  if (live) return live;
-  return source.getAttribute("data-mail-style") || "";
-}
-
-function appendSafeMailHtml(parent, html, imagesOn, limits) {
-  const template = document.createElement("template");
-  template.innerHTML = parkMailStyleAttributes(html);
-  const allowed = new Set("p div span br hr b strong i em u s small sub sup blockquote pre code ul ol li table tbody thead tfoot tr td th col colgroup caption center font h1 h2 h3 h4 h5 h6 a".split(" "));
-  const blocked = new Set("script iframe object embed svg math title template link meta base audio video source input textarea select noscript".split(" "));
-  const styles = [];
-  const inlines = [];
-  let styleChars = 0;
-  const applyCss = (el, css, important) => {
-    styleChars += String(css || "").length;
-    if (limits && styleChars > limits.maxStyleChars) throw new Error("Quoted HTML style limit exceeded");
-    mailApplyCss(el, css, imagesOn, important);
-  };
-  function decorate(dest, tag, source) {
-    mailCopyLayout(dest, tag, source, imagesOn);
-    const inline = mailInlineStyle(source);
-    if (inline) inlines.push({ el: dest, css: inline });
-  }
-  function placeImage(source, target) {
-    const alt = String(source.getAttribute("alt") || "").slice(0, 300);
-    const shown = mailImageSrc(source.getAttribute("src"), imagesOn);
-    const remote = mailRemoteUrl(source.getAttribute("src"));
-    const width = mailMeasure(source.getAttribute("width"));
-    const height = mailMeasure(source.getAttribute("height"));
-    if (shown) {
-      const image = document.createElement("img");
-      image.alt = alt;
-      image.referrerPolicy = "no-referrer";
-      image.src = shown;
-      if (width) image.setAttribute("width", width);
-      if (height) image.setAttribute("height", height);
-      const align = String(source.getAttribute("align") || "").trim().toLowerCase();
-      if (MAIL_ALIGN.has(align)) image.setAttribute("align", align);
-      const klass = mailScopeClass(source.getAttribute("class"));
-      if (klass) image.setAttribute("class", klass);
-      const id = mailScopeToken(source.getAttribute("id"));
-      if (id) image.setAttribute("id", id);
-      const inline = mailInlineStyle(source);
-      if (inline) inlines.push({ el: image, css: inline });
-      if (typeof image.addEventListener === "function") {
-        image.addEventListener("load", () => {
-          if (image.naturalWidth > image.clientWidth + 1 && image.style && image.style.setProperty) image.style.setProperty("height", "auto");
-        });
-      }
-      target.appendChild(image);
-      return;
-    }
-    if (remote && (width || height)) {
-      const hold = document.createElement("span");
-      hold.className = "mail-image-hold";
-      if (typeof hold.setAttribute === "function") {
-        hold.setAttribute("class", "mail-image-hold");
-        hold.setAttribute("role", "img");
-        if (alt) hold.setAttribute("aria-label", alt);
-      }
-      const px = (measure) => /^\d+$/.test(measure) ? measure + "px" : measure;
-      if (hold.style && hold.style.setProperty) {
-        hold.style.setProperty("display", "inline-block");
-        hold.style.setProperty("max-width", "100%");
-        hold.style.setProperty("vertical-align", "middle");
-        hold.style.setProperty("background", "#eef1f4");
-        if (width) hold.style.setProperty("width", px(width));
-        if (height) hold.style.setProperty("height", px(height));
-      }
-      target.appendChild(hold);
-      return;
-    }
-    if (alt) target.appendChild(document.createTextNode(alt));
-  }
-  function copy(source, target) {
-    if (!source) return;
-    if (source.nodeType === 3) { target.appendChild(document.createTextNode(source.textContent)); return; }
-    if (source.nodeType !== 1) return;
-    const tag = String(source.localName || "").toLowerCase();
-    if (!tag) return;
-    if (tag === "style") { styles.push(source.textContent || ""); return; }
-    if (tag === "head") {
-      for (const child of source.childNodes) if (child.nodeType === 1) copy(child, target);
-      return;
-    }
-    if (tag === "html" || tag === "body" || tag === "form") {
-      if (tag === "body" && target.style && target.style.setProperty) {
-        const bg = mailColor(source.getAttribute("bgcolor"));
-        if (bg) target.style.setProperty("background-color", bg);
-        const text = mailColor(source.getAttribute("text"));
-        if (text) target.style.setProperty("color", text);
-        if (imagesOn) {
-          const bgUrl = mailRemoteUrl(source.getAttribute("background"));
-          if (bgUrl) target.style.setProperty("background-image", 'url("' + bgUrl.replace(/"/g, "") + '")');
-        }
-      }
-      for (const child of source.childNodes) copy(child, target);
-      return;
-    }
-    if (blocked.has(tag)) return;
-    if (tag === "img") { placeImage(source, target); return; }
-    if (tag === "a") {
-      const href = mailHref(source.getAttribute("href"));
-      const dest = href ? document.createElement("a") : document.createElement("span");
-      if (href) {
-        dest.setAttribute("href", href);
-        dest.setAttribute("target", "_blank");
-        dest.setAttribute("rel", "noopener noreferrer");
-        const title = String(source.getAttribute("title") || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 200);
-        if (title) dest.setAttribute("title", title);
-      }
-      decorate(dest, href ? "a" : "span", source);
-      for (const child of source.childNodes) copy(child, dest);
-      target.appendChild(dest);
-      return;
-    }
-    const keep = allowed.has(tag);
-    const dest = keep ? document.createElement(tag) : document.createElement("span");
-    decorate(dest, keep ? tag : "span", source);
-    for (const child of source.childNodes) copy(child, dest);
-    target.appendChild(dest);
-  }
-  const fragment = template.content || template;
-  for (const child of fragment.childNodes) copy(child, parent);
-  const rules = styles.flatMap(mailStyleRules);
-  const applySheet = (important) => {
-    if (typeof parent.querySelectorAll !== "function") return;
-    for (const rule of rules) {
-      let nodes = [];
-      try { nodes = parent.querySelectorAll(rule.selector); } catch { continue; }
-      for (const node of nodes) applyCss(node, rule.body, important);
-    }
-  };
-  applySheet(false);
-  for (const item of inlines) applyCss(item.el, item.css, false);
-  applySheet(true);
-  for (const item of inlines) applyCss(item.el, item.css, true);
-}
-
 // shortcut: one string is one address, upgrade if the host sends a comma-separated To.
 function addressRows(value) {
   const parts = Array.isArray(value) ? value : (value ? [value] : []);
@@ -5583,14 +5081,6 @@ function outgoingBody(draft, quote) {
   if (!quoted) return text;
   if (!text) return quoted;
   return text + "\n\n" + quoted;
-}
-
-function joinComposeHtml(html, quoteHtml) {
-  const body = String(html || "").trim();
-  const quote = String(quoteHtml || "").trim();
-  if (!quote) return body;
-  if (!body) return quote;
-  return body + "<br><br>" + quote;
 }
 
 function plainFromComposeHtml(html) {
@@ -9642,9 +9132,8 @@ function acceptDsnRedraft(view, data) {
   $("dsn-redraft-failed").textContent = data.failedAddress;
   $("dsn-redraft-subject").textContent = data.subject || "(no subject)";
   const preview = $("dsn-redraft-body");
-  preview.textContent = data.htmlBody ? "" : data.body;
-  preview.classList.toggle("is-html", !!data.htmlBody);
-  if (data.htmlBody) appendSafeMailHtml(preview, data.htmlBody, false);
+  preview.replaceChildren();
+  appendMessageBody(preview, { htmlBody: data.htmlBody, textBody: data.body }, { literalText: true });
 }
 
 async function openDsnRedraft(email) {
@@ -10510,11 +9999,15 @@ function renderReader(focus, onlyChanged = false) {
   }
 }
 
-function appendMessageBody(parent, email, imagesOn) {
+function appendMessageBody(parent, email, options) {
+  const { imagesOn = false, outgoing = false, literalText = false } = options ?? {};
   const wrap = document.createElement("div");
-  wrap.className = email && email.htmlBody ? "body is-html" : "body is-plain";
-  if (email && email.htmlBody) {
-    appendSafeMailHtml(wrap, email.htmlBody, imagesOn);
+  wrap.className = email?.htmlBody ? "body is-html" : "body is-plain";
+  if (outgoing) wrap.classList.add("body--outgoing");
+  if (email?.htmlBody) {
+    window.morrowMailSanitizer.append(wrap, email.htmlBody, outgoing ? "send-preview" : "received", { remoteImages: imagesOn });
+  } else if (literalText) {
+    wrap.textContent = email?.textBody || "";
   } else {
     for (const node of bodyNodes(readable(email))) {
       const block = document.createElement("p");
@@ -10545,7 +10038,7 @@ function appendSendPreviewBody(parent, email) {
   // Local send previews never inherit received-mail image permission. Rendering
   // a frozen payload must not contact its sender or change the saved message.
   const content = email && (email.htmlBody || email.textBody) ? email : { textBody: "(empty message)" };
-  return appendMessageBody(parent, content, false);
+  return appendMessageBody(parent, content, { outgoing: true });
 }
 
 function bodyRetryButton(email, refresh, label = "Retry download") {
@@ -10658,7 +10151,9 @@ function renderBody(pane, email, refresh) {
   const body = document.createElement("div");
   const paint = () => {
     body.replaceChildren();
-    const wrapper = appendMessageBody(body, choice.plain ? { ...email, htmlBody: null } : email, remoteVisible(state.prefs.images, allowed));
+    const wrapper = appendMessageBody(body, choice.plain ? { ...email, htmlBody: null } : email, {
+      imagesOn: remoteVisible(state.prefs.images, allowed),
+    });
     if (pane.id === "reader" && !email.isDraft) {
       wrapper.tabIndex = 0;
       wrapper.setAttribute("role", "region");
@@ -10666,7 +10161,7 @@ function renderBody(pane, email, refresh) {
       wrapper.setAttribute("aria-keyshortcuts", "Shift+F10");
     }
     if (pane.id === "reader" && !choice.plain && email?.htmlBody && typeof window !== "undefined") {
-      window.morrowReaderTableColumns?.mount(wrapper, email.htmlBody, parkMailStyleAttributes);
+      window.morrowReaderTableColumns?.mount(wrapper, email.htmlBody, window.morrowMailSanitizer.parkStyles);
     }
   };
   if (email?.htmlBody && email?.textBody?.trim()) {
@@ -10693,9 +10188,18 @@ function readerChecklistEligible(email) {
 }
 
 function renderRemoteGate(pane, email, repaint) {
-  const images = remoteImageSrcs(email && email.htmlBody);
   const allowed = !!(email && state.remoteAllowed && state.remoteAllowed[email.id]);
-  if (!images.length || remoteVisible(state.prefs.images, allowed)) return;
+  if (remoteVisible(state.prefs.images, allowed)) return;
+  appendRemoteImageGate(pane, email, () => {
+    state.remoteAllowed[email.id] = true;
+    if (typeof repaint === "function") repaint();
+    else renderReader(false);
+  }, "remote");
+}
+
+function appendRemoteImageGate(pane, email, onAllow, action) {
+  const images = remoteImageSrcs(email?.htmlBody);
+  if (!images.length) return;
   const bar = document.createElement("div");
   bar.className = "remote-gate";
   const note = document.createElement("p");
@@ -10705,13 +10209,9 @@ function renderRemoteGate(pane, email, repaint) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "ghost";
-  button.dataset.action = "remote";
+  if (action) button.dataset.action = action;
   button.textContent = "Load remote content";
-  button.addEventListener("click", () => {
-    state.remoteAllowed[email.id] = true;
-    if (typeof repaint === "function") repaint();
-    else renderReader(false);
-  });
+  button.addEventListener("click", onAllow);
   bar.append(note, button);
   pane.appendChild(bar);
 }
@@ -15968,157 +15468,34 @@ function dismissConnect() {
   call("mail:cancelOAuth").catch(() => {});
 }
 
-function sanitizeComposeHtml(html) {
-  const root = document.createElement("div");
-  appendSafeMailHtml(root, html, false);
-  return root.innerHTML || "";
-}
-
 function composeEditorLive() {
   const editor = $("compose-editor");
   return !!(editor && editor.nodeType === 1 && typeof editor.appendChild === "function" && typeof editor.replaceChildren === "function");
 }
 
-function blankComposeHtml(html) {
-  const value = String(html || "").replace(/\s+/g, "").toLowerCase();
-  return !value || value === "<br>" || value === "<br/>" || value === "<div><br></div>" || value === "<div><br/></div>" || value === "<p><br></p>" || value === "<p><br/></p>";
-}
-
-function preserveComposeWhitespace(root) {
-  const edits = [];
-  let startsLine = true;
-  let spaces = [];
-
-  function flushSpaces(endsLine) {
-    const length = spaces.reduce((sum, { parts, index }) => sum + parts[index].length, 0);
-    let offset = 0;
-    for (const { parts, index } of spaces) {
-      parts[index] = parts[index].replace(/ /g, () => {
-        const nonbreaking = offset % 2 === (startsLine ? 0 : 1) || (endsLine && offset === length - 1);
-        offset++;
-        return nonbreaking ? "\u00a0" : " ";
-      });
-    }
-    spaces = [];
-  }
-
-  function lineBoundary() {
-    flushSpaces(true);
-    startsLine = true;
-  }
-
-  function visit(node) {
-    if (node.nodeType === 3) {
-      if (node.parentElement?.matches("table, thead, tbody, tfoot, tr, colgroup")) return;
-      const parts = node.data.split(/( +|\n)/);
-      edits.push({ node, parts });
-      for (let index = 0; index < parts.length; index++) {
-        const part = parts[index];
-        if (part === "\n") lineBoundary();
-        else if (part.startsWith(" ")) spaces.push({ parts, index });
-        else if (part) {
-          flushSpaces(false);
-          startsLine = false;
-        }
-      }
-      return;
-    }
-    if (node.nodeType !== 1) return;
-    if (node.matches("br, hr, pre, [data-compose-reply-html], blockquote[type=cite]")) {
-      lineBoundary();
-      return;
-    }
-    const block = node.matches("div, p, ul, ol, li, blockquote, table, thead, tbody, tfoot, tr, td, th, caption, h1, h2, h3, h4, h5, h6, center");
-    if (block) lineBoundary();
-    for (const child of node.childNodes) visit(child);
-    if (block) lineBoundary();
-    if (node.matches("img")) {
-      flushSpaces(false);
-      startsLine = false;
-    }
-  }
-
-  for (const child of root.childNodes) visit(child);
-  lineBoundary();
-  for (const { node, parts } of edits) {
-    if (!parts.includes("\n") && parts.join("") === node.data) continue;
-    const replacement = document.createDocumentFragment();
-    for (const part of parts) {
-      if (part) replacement.appendChild(part === "\n" ? document.createElement("br") : document.createTextNode(part));
-    }
-    node.replaceWith(replacement);
-  }
-}
-
-function applyComposeSendLayout(root) {
-  const quoteSelector = "[data-compose-reply-html], blockquote[type=cite]";
-  for (const quote of root.querySelectorAll(quoteSelector)) {
-    quote.setAttribute("type", "cite");
-    quote.style.whiteSpace ||= "normal";
-    quote.style.backgroundColor ||= "#fff";
-    quote.style.color ||= "#1c1c1c";
-  }
-  for (const quote of root.querySelectorAll("[data-compose-reply-quote]")) {
-    quote.style.marginTop ||= "1em";
-    quote.style.paddingLeft ||= "10px";
-    quote.style.borderLeft ||= "2px solid #83938b";
-  }
-  for (const node of root.querySelectorAll("p, ul, ol")) {
-    const quoted = !!node.closest(quoteSelector);
-    if (node.localName === "p") {
-      node.style.marginTop ||= "0";
-      node.style.marginBottom ||= quoted ? "0.75em" : "0.45em";
-    } else if (!quoted) {
-      node.style.marginTop ||= "0.35em";
-      node.style.marginBottom ||= "0.35em";
-      node.style.paddingLeft ||= "1.4em";
-    }
-  }
-}
-
 function readComposeEditorHtml() {
   const editor = $("compose-editor");
-  if (!editor || editor.nodeType !== 1) return "";
-  const html = typeof editor.innerHTML === "string" ? editor.innerHTML : "";
-  if (blankComposeHtml(html)) return "";
-  if (typeof sanitizeComposeHtml !== "function") return "";
-  try {
-    // Work on a copy so previewing never changes editing, selection, or Undo.
-    const copy = editor.cloneNode(true);
-    // Chromium needs inert style attributes to retain paste formatting in its
-    // Undo history. Serialize the live CSSOM styles instead.
-    for (const node of copy.querySelectorAll("[data-mail-style]")) node.removeAttribute("data-mail-style");
-    preserveComposeWhitespace(copy);
-    applyComposeSendLayout(copy);
-    return sanitizeComposeHtml(copy.innerHTML);
-  } catch { return ""; }
+  return editor?.nodeType === 1 ? window.morrowComposeFormat.capture(editor) : "";
 }
 
 function composeEditorSnapshot() {
   const editor = $("compose-editor");
   if (!editor || editor.nodeType !== 1 || typeof editor.innerHTML !== "string") return "";
-  if (blankComposeHtml(editor.innerHTML)) return "";
+  if (window.morrowComposeFormat.isBlank(editor.innerHTML)) return "";
   return editor.innerHTML;
 }
 
 function paintComposeEditor(plain, html) {
   if (!composeEditorLive()) return;
   const editor = $("compose-editor");
-  editor.replaceChildren();
   const markup = String(html || "");
   if (markup.trim()) {
-    let content = markup;
-    if (markup.startsWith('<div data-compose-send-body=""')) {
-      // Reopening a sent-format draft restores the editor's own base typography.
-      const template = document.createElement("template");
-      template.innerHTML = parkMailStyleAttributes(markup);
-      if (template.content.childNodes.length === 1) content = template.content.firstElementChild.innerHTML;
-    }
-    appendSafeMailHtml(editor, content, false);
+    window.morrowComposeFormat.hydrate(editor, markup);
     return;
   }
+  editor.replaceChildren();
   const parts = splitComposeSignature(plain, state.signatureText);
-  if (parts.message) appendSafeMailHtml(editor, toHtml(parts.message), false);
+  if (parts.message) window.morrowMailSanitizer.append(editor, toHtml(parts.message), "editor-input");
   if (!parts.signature) return;
   if (editor.childNodes.length) {
     editor.appendChild(document.createElement("br"));
@@ -16126,7 +15503,7 @@ function paintComposeEditor(plain, html) {
   }
   const block = document.createElement("div");
   block.setAttribute("data-compose-signature", "1");
-  appendSafeMailHtml(block, state.signatureHtml || toHtml(parts.signature), false);
+  window.morrowMailSanitizer.append(block, state.signatureHtml || toHtml(parts.signature), "editor-readback");
   editor.appendChild(block);
 }
 
@@ -16153,7 +15530,7 @@ function composeReplyQuoteMessage(email) {
   // Never inherit the reader's remote-content permission. Only inert HTML and
   // embedded raster images may enter editable/outgoing quoted content.
   if (email.htmlBody) {
-    try { appendSafeMailHtml(body, email.htmlBody, false, { maxStyleChars: 250000 }); }
+    try { window.morrowMailSanitizer.append(body, email.htmlBody, "editable-quote"); }
     catch {
       // Stop stylesheet expansion while it is bounded, not after constructing
       // a potentially enormous serialized subtree. Keep the available text.
@@ -16163,7 +15540,7 @@ function composeReplyQuoteMessage(email) {
   }
   if (!body.textContent.trim() && !body.querySelector("img")) {
     body = document.createElement("blockquote");
-    appendSafeMailHtml(body, toHtml(readable({ ...email, snippet: "" })), false);
+    window.morrowMailSanitizer.append(body, toHtml(readable({ ...email, snippet: "" })), "editable-quote");
   } else {
     // Share the reader's layout for sanitized HTML only. This editor marker
     // is not copied by the outgoing sanitizer and does not affect plain text.
@@ -16193,7 +15570,7 @@ function seedComposeReplyQuote(fields) {
   const message = excerpt ? null : composeReplyQuoteMessage(quote.email);
   if (excerpt) node.appendChild(window.morrowReplySelection.quoteBody(document, excerpt));
   else if (message) node.appendChild(message);
-  else appendSafeMailHtml(node, toHtml(outgoingBody("", quote.text)), false);
+  else window.morrowMailSanitizer.append(node, toHtml(outgoingBody("", quote.text)), "editable-quote");
   quote.inEditor = true;
   quote.editorNode = node;
   quote.editorHtml = node.innerHTML;
@@ -16240,7 +15617,7 @@ function updateComposeSignatureNode(text, html) {
     editor.insertBefore(node, quote);
   }
   node.replaceChildren();
-  appendSafeMailHtml(node, markup.trim() ? markup : toHtml(next), false);
+  window.morrowMailSanitizer.append(node, markup.trim() ? markup : toHtml(next), "editor-readback");
 }
 
 function commitComposeSignature(previous, next, html) {
@@ -16263,7 +15640,7 @@ function composeSignatureUntouched() {
   if (!state.signatureText && !state.signatureHtml) return !node;
   // The live node is authoritative: HTML-only signatures can have different
   // plain-text forms (block boundaries and entities) without any user edit.
-  return !!node && node.innerHTML === sanitizeComposeHtml(state.signatureHtml || toHtml(state.signatureText));
+  return !!node && node.innerHTML === window.morrowMailSanitizer.serialize(state.signatureHtml || toHtml(state.signatureText), "editor-readback");
 }
 
 function syncComposePlainFromEditor() {
@@ -16320,14 +15697,14 @@ function revealEditorStyles(root) {
     if (!el || el === root) continue;
     // An empty live style in Compose can also mean that Undo or a format
     // command cleared it. Only a missing style needs the parked paste value.
-    const css = root.id === "compose-editor" ? (el.getAttribute("style") ?? mailInlineStyle(el)) : mailInlineStyle(el);
-    if (css) mailApplyCss(el, css, false, false);
+    const css = root.id === "compose-editor" ? (el.getAttribute("style") ?? window.morrowMailSanitizer.inlineStyle(el)) : window.morrowMailSanitizer.inlineStyle(el);
+    if (css) window.morrowMailSanitizer.applyEditorStyle(el, css);
     if (typeof el.getAttribute !== "function" || !el.style || typeof el.style.setProperty !== "function") continue;
     if (String(el.tagName || "").toLowerCase() === "font") {
-      const color = mailColor(el.getAttribute("color"));
+      const color = window.morrowMailSanitizer.color(el.getAttribute("color"));
       if (color) el.style.setProperty("color", color);
     }
-    const bg = mailColor(el.getAttribute("bgcolor"));
+    const bg = window.morrowMailSanitizer.color(el.getAttribute("bgcolor"));
     if (bg) el.style.setProperty("background-color", bg);
   }
 }
@@ -16369,7 +15746,7 @@ function restoreEditorRange(editor, range) {
 function paintColorSwatch(input) {
   const label = input && input.closest ? input.closest(".compose-color") : null;
   if (!label || !label.style || typeof label.style.setProperty !== "function") return;
-  const color = mailColor(input.value);
+  const color = window.morrowMailSanitizer.color(input.value);
   if (color) label.style.setProperty("--swatch", color);
 }
 
@@ -16412,7 +15789,7 @@ function applyComposeCommand(command, editor, value) {
   const fontSize = command === "fontSize";
   if (fontSize && !/^[1-7]$/.test(value)) return;
   const colored = command === "foreColor" || command === "hiliteColor" || command === "backColor";
-  const color = colored ? mailColor(value) : "";
+  const color = colored ? window.morrowMailSanitizer.color(value) : "";
   if (colored && !color) return;
   let applied = false;
   // CSS keeps a chosen size inside pasted styles and avoids a legacy
@@ -16446,13 +15823,13 @@ function insertComposeMarkup(markup, editor) {
   // Paste uses sanitized markup. Insert it through Chromium so Undo can restore
   // both the previous text and selection, and normal input updates the draft.
   if (target.id === "compose-editor" && typeof document.execCommand === "function") {
-    if (!document.execCommand("insertHTML", false, parkMailStyleAttributes(markup))) {
+    if (!document.execCommand("insertHTML", false, window.morrowMailSanitizer.parkStyles(markup))) {
       document.execCommand("insertText", false, plainFromComposeHtml(markup));
     }
     return;
   }
   const holder = document.createElement("div");
-  appendSafeMailHtml(holder, markup, false);
+  window.morrowMailSanitizer.append(holder, markup, "editor-readback");
   const sel = typeof document.getSelection === "function" ? document.getSelection() : null;
   const anchor = sel && sel.rangeCount ? sel.anchorNode : null;
   const inside = !!(anchor && (anchor === target || (target.contains && target.contains(anchor))));
@@ -16640,7 +16017,7 @@ function bindRichEditor(bar, editor, onInput) {
     const text = event.clipboardData.getData("text/plain");
     if (!html && !text) return;
     event.preventDefault();
-    const markup = html ? sanitizeComposeHtml(html) : toHtml(text);
+    const markup = html ? window.morrowMailSanitizer.serialize(html, "editor-input") : toHtml(text);
     if (!markup) return;
     insertComposeMarkup(markup, editor);
     revealEditorStyles(editor);
@@ -16673,8 +16050,7 @@ function composePayload(account) {
     to: $("compose-to").value.trim(),
     subject: $("compose-subject").value,
     body: rich
-      ? '<div data-compose-send-body="" style="font-size: medium; line-height: 1.45;">'
-        + joinComposeHtml(rich, toHtml(outgoingBody("", quote))) + "</div>"
+      ? window.morrowComposeFormat.serialize(rich, outgoingBody("", quote))
       : toHtml(outgoingBody(plain, quote)),
     fromAddress: meta.fromAddress || account.preferredFromAddress || account.email,
     fromDisplayName: meta.fromDisplayName,
@@ -17746,7 +17122,7 @@ function paintSignatureEditor(body, asHtml) {
   editor.replaceChildren();
   const value = String(body || "");
   if (!value.trim()) return;
-  appendSafeMailHtml(editor, asHtml ? value : toHtml(value), false);
+  window.morrowMailSanitizer.append(editor, asHtml ? value : toHtml(value), "editor-readback");
   revealEditorStyles(editor);
 }
 
@@ -17765,8 +17141,8 @@ function showSignatureEditor(body, asHtml) {
 function readSignatureEditorHtml() {
   const editor = $("signature-editor");
   if (!editor || editor.nodeType !== 1 || typeof editor.innerHTML !== "string") return "";
-  if (blankComposeHtml(editor.innerHTML)) return "";
-  try { return sanitizeComposeHtml(editor.innerHTML); } catch { return ""; }
+  if (window.morrowComposeFormat.isBlank(editor.innerHTML)) return "";
+  try { return window.morrowMailSanitizer.serialize(editor.innerHTML, "editor-readback"); } catch { return ""; }
 }
 
 function syncSignatureSource() {
@@ -18696,10 +18072,7 @@ function paintQuoteBody() {
   if (!quote.email) {
     const text = String(quote.text || "").trim();
     if (!text) return;
-    const block = document.createElement("p");
-    block.className = "body is-plain";
-    block.textContent = text;
-    root.appendChild(block);
+    appendMessageBody(root, { textBody: text }, { literalText: true });
     return;
   }
   if (quote.historyNote || quote.formattingNote) {
@@ -18742,20 +18115,9 @@ function paintQuoteBody() {
       head.appendChild(line);
     }
     root.appendChild(head);
-    const images = remoteImageSrcs(email.htmlBody);
-    const allowed = quoteImagesOn(email);
-    if (images.length && !allowed) {
-      const bar = document.createElement("div");
-      bar.className = "remote-gate";
-      const note = document.createElement("p");
-      note.textContent = images.length === 1
-        ? "1 remote image is blocked."
-        : images.length + " remote images are blocked.";
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "ghost";
-      button.textContent = "Load remote content";
-      button.addEventListener("click", () => {
+    const imagesOn = quoteImagesOn(email);
+    if (!imagesOn) {
+      appendRemoteImageGate(root, email, () => {
         if (email.id) {
           state.remoteAllowed[email.id] = true;
           if (state.email && state.email.id === email.id) renderReader(false);
@@ -18764,8 +18126,6 @@ function paintQuoteBody() {
         }
         paintQuoteBody();
       });
-      bar.append(note, button);
-      root.appendChild(bar);
     }
     if (email.historyUnavailable || email.historyUnsupported) {
       const missing = document.createElement("p");
@@ -18775,7 +18135,7 @@ function paintQuoteBody() {
         : "Body not downloaded. This message is not included in the reply.";
       root.appendChild(missing);
     } else appendMessageBody(root, email.quoteFormattingLimited
-      ? { ...email, htmlBody: "", textBody: readable({ ...email, snippet: "" }) } : email, allowed);
+      ? { ...email, htmlBody: "", textBody: readable({ ...email, snippet: "" }) } : email, { imagesOn });
     const files = quote.kind === "forward" ? attachmentNote(email) : "";
     if (files) {
       const line = document.createElement("p");
@@ -20298,7 +19658,7 @@ function composeAttachmentReviewText() {
   if (state.composeMeta?.attachmentReviewUnverified) return "";
   const editor = $("compose-editor");
   if (composeEditorLive() && editor.innerHTML.length > 96000) return "";
-  if (!composeEditorLive() || blankComposeHtml(editor.innerHTML)) {
+  if (!composeEditorLive() || window.morrowComposeFormat.isBlank(editor.innerHTML)) {
     return splitComposeSignature($("compose-body").value, state.signatureText).message;
   }
   const copy = editor.cloneNode(true);
@@ -20308,7 +19668,7 @@ function composeAttachmentReviewText() {
       node.replaceWith(document.createElement("br"));
     }
   }
-  try { return plainFromComposeHtml(sanitizeComposeHtml(copy.innerHTML)); }
+  try { return plainFromComposeHtml(window.morrowMailSanitizer.serialize(copy.innerHTML, "editor-readback")); }
   catch { return ""; }
 }
 
@@ -31949,7 +31309,7 @@ async function boot() {
   }
   if (api) {
     sentFollowups = window.morrowSentFollowups?.create({
-      call, paintOriginal: (parent, email) => appendMessageBody(parent, email, false),
+      call, paintOriginal: appendMessageBody,
     });
   }
   if (isReaderWindow()) {

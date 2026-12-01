@@ -23,6 +23,20 @@ must not introduce tracking requests. A note explains blocked images. This chang
 adds no remote-content opt-in or stored permission. Embedded raster data images
 remain supported; unresolved CID sources retain their safe fallback.
 
+The renderer applies named HTML policies. Received mail can load remote images
+and backgrounds only when its surface grants permission. Editable quotes use a
+stylesheet expansion budget. Editor input, editor readback, saved Compose and
+send previews all keep remote content blocked. Receipt PDF and Timeline printing
+keep their independent sandboxed document pipelines.
+
+Compose captures formatting from a detached copy of the editor. The outgoing
+body uses fixed typography and spacing so the same HTML can be saved with a
+draft or captured for confirmation. Hydration recognizes the marked top-level
+wrapper by its DOM structure and base style, independent of attribute order,
+and rebuilds its descendants through the sanitizer. Other provider markup is
+sanitized as editor input. Reopened canonical drafts retain scoped class and ID
+names without adding a prefix or another wrapper on every save.
+
 Outbox keeps its scheduled-send ID, account, status, Undo and delivery boundary.
 Opening or repainting a queued item neither sends it nor extends its delay.
 Files display as names and sizes only. Mailbox attachment actions require a

@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const { JSDOM } = require("jsdom");
 const { simpleParser } = require("mailparser");
 const dsn = require("../host/mail/dsn-report");
+const { loadComposeBodyModules } = require("./check-ux-workflows");
 
 const valid = 91;
 const oldAddress = "former@example.test";
@@ -147,6 +148,7 @@ async function rendererChecks(invoke, email, waiting, legacy, mailAccount, temp)
     for (const script of ["compose-policy", "display-format", "mailbox-roles", "mail-context-owner", "recipient-suggest"]) {
       vm.runInContext(fs.readFileSync(path.join(__dirname, `../shared/${script}.js`), "utf8"), context);
     }
+    loadComposeBodyModules(context);
     vm.runInContext(app.slice(0, app.lastIndexOf("\nboot().catch(")) + `\n`
       + `globalThis.fixture = { state, wire, renderReader, acceptDsnRedraft, paintFeatureCatalog, showFeaturesTab };`, context);
     const fixture = window.fixture;
@@ -187,7 +189,9 @@ async function rendererChecks(invoke, email, waiting, legacy, mailAccount, temp)
     assert.equal($("dsn-redraft-failed").textContent, oldAddress);
     assert.equal($("dsn-redraft-subject").textContent, originalSubject);
     assert.equal($("dsn-redraft-body").textContent.trim(), originalText.replace(/\r\n/g, "\n").trim());
-    assert.equal($("dsn-redraft-body").childElementCount, 0);
+    const plainBody = $("dsn-redraft-body").querySelector(":scope > .body.is-plain");
+    assert.ok(plainBody, "plain DSN uses the shared read-only body");
+    assert.equal(plainBody.childElementCount, 0);
     assert.equal($("dsn-redraft-to").value, "");
     assert.equal($("dsn-redraft-save").disabled, true);
     $("dsn-redraft-close").click();
@@ -237,6 +241,7 @@ async function rendererChecks(invoke, email, waiting, legacy, mailAccount, temp)
       date: sentAt.toISOString(), failedAddress: oldAddress, subject: originalSubject, body: "Plain fallback",
       htmlBody: originalHtml + '<p><a href="https://example.test/terms">Terms</a></p>' });
     const formatted = $("dsn-redraft-body");
+    assert.ok(formatted.querySelector(":scope > .body.is-html"), "HTML DSN uses the shared read-only body");
     assert.match(formatted.textContent, /Original & safe/);
     assert.equal(formatted.querySelector("a")?.getAttribute("href"), "https://example.test/terms");
     assert.equal(formatted.querySelector("script, img"), null);
