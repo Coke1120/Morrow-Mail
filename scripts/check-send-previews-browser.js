@@ -19,12 +19,19 @@ async function run() {
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const browser = await chromium.launch({ executablePath: process.env.MORROW_CHROMIUM || "/usr/bin/chromium", headless: true, args: ["--no-sandbox"] });
-  const errors = [], external = [], checks = [];
+  const errors = [], external = [], checks = [], blockedInlineHandlers = [];
   try {
     fs.mkdirSync(output, { recursive: true });
     const page = await browser.newPage({ viewport: { width: 1400, height: 960 }, reducedMotion: "reduce" });
     page.on("pageerror", error => errors.push(error.message));
-    page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
+    page.on("console", message => {
+      if (message.type() !== "error") return;
+      const text = message.text();
+      // Newer Chromium reports CSP rejecting built-in inline handlers during
+      // focus/keyboard checks. Keep those reports separate from renderer errors.
+      if (text.startsWith("Executing inline event handler violates") && text.endsWith("The action has been blocked.")) blockedInlineHandlers.push(text);
+      else errors.push(text);
+    });
     await page.route("**/*", route => {
       const url = new URL(route.request().url());
       if (url.hostname === "127.0.0.1" && url.port === String(server.address().port)) return route.continue();
@@ -65,10 +72,11 @@ async function run() {
       await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
       const layout = await page.evaluate(() => {
         const dialog = $("compose-preview"), body = $("compose-preview-body"), html = body.querySelector(".body");
-        return { dialog: dialog.clientWidth, scroll: dialog.scrollWidth, whitespace: getComputedStyle(html).whiteSpace, background: getComputedStyle(html).backgroundColor };
+        return { dialog: dialog.clientWidth, scroll: dialog.scrollWidth, whitespace: getComputedStyle(html).whiteSpace, background: getComputedStyle(body).backgroundColor };
       });
       assert.ok(layout.scroll <= layout.dialog + 2, JSON.stringify(layout));
-      assert.equal(layout.whitespace, "normal"); assert.equal(layout.background, "rgb(255, 255, 255)");
+      assert.equal(layout.whitespace, "normal");
+      assert.equal(layout.background, theme === "light" ? "rgb(255, 255, 255)" : "rgb(31, 31, 31)");
       await page.locator("#compose-preview").screenshot({ path: path.join(output, `preview-${width}-${theme}.png`) });
       checks.push(`preview ${width}px ${theme}`);
     }
@@ -111,7 +119,57 @@ async function run() {
       return;
     }
     await page.evaluate(() => {
-      writeComposeBody("First line\nLiteral <b>text</b> & symbols"); state.composeQuote = null; openComposePreview(null);
+      openDialog("compose");
+      state.composeQuote = null;
+      const editor = $("compose-editor");
+      editor.innerHTML = '<p>  First  line\nSecond <strong> step</strong></p>' +
+        '<ul><li>A list item</li></ul><pre>  raw\n source</pre>';
+      editor.querySelector("strong").style.setProperty("font-size", "large");
+      state.composeQuote = { email: { from: "Ada", htmlBody:
+        '<p>Quote  source\n wraps</p><table><tbody>\n<tr><td>One</td> <td>Two</td></tr>\n</tbody></table>' } };
+      seedComposeReplyQuote({ kind: "reply" });
+      syncComposePlainFromEditor();
+      globalThis.composeFormatLayout = (root, surface) => {
+        const box = getComputedStyle(surface), first = root.querySelector("p"), list = root.querySelector("ul");
+        const quote = root.querySelector("blockquote"), frame = getComputedStyle(quote.parentElement.parentElement);
+        const table = quote.querySelector("table");
+        return {
+          typography: [box.fontSize, box.lineHeight, getComputedStyle(root.querySelector("strong")).fontSize],
+          paragraph: [getComputedStyle(first).marginTop, getComputedStyle(first).marginBottom],
+          list: [getComputedStyle(list).marginTop, getComputedStyle(list).marginBottom, getComputedStyle(list).paddingLeft],
+          text: first.innerText.replaceAll("\u00a0", " "),
+          pre: root.querySelector("pre").innerText,
+          frame: [frame.borderLeftWidth, frame.paddingLeft],
+          quote: [getComputedStyle(quote).whiteSpace, getComputedStyle(quote).backgroundColor, quote.querySelector("p").innerText, table.rows[0].cells.length],
+          surface: [box.color, box.backgroundColor, box.paddingTop, box.paddingLeft],
+        };
+      };
+      openComposePreview(null);
+    });
+    for (const theme of ["light", "dark"]) {
+      const actual = await page.evaluate(theme => {
+        document.documentElement.dataset.theme = theme;
+        const preview = $("compose-preview-body");
+        const editor = $("compose-editor");
+        return {
+          editor: composeFormatLayout(editor, editor),
+          preview: composeFormatLayout(preview.querySelector(".body"), preview),
+        };
+      }, theme);
+      assert.deepEqual(actual.preview, actual.editor, JSON.stringify(actual));
+      assert.deepEqual(actual.preview.typography, ["16px", "23.2px", "18px"]);
+      assert.equal(actual.preview.text, "  First  line\nSecond  step");
+      assert.equal(actual.preview.pre, "  raw\n source");
+      assert.deepEqual(actual.preview.frame, ["2px", "10px"]);
+      assert.deepEqual(actual.preview.quote, ["normal", "rgb(255, 255, 255)", "Quote source wraps", 2]);
+      await page.locator("#compose-preview").screenshot({ path: path.join(output, `format-parity-${theme}.png`) });
+    }
+    await page.locator("#compose-preview-cancel").click();
+    await page.evaluate(() => closeDialog("compose"));
+    checks.push("authored whitespace, typography, paragraphs, lists and framed white-paper quote match in both themes");
+    await page.evaluate(() => {
+      state.composeQuote = null;
+      writeComposeBody("First line\nLiteral <b>text</b> & symbols"); openComposePreview(null);
     });
     assert.equal(await page.locator("#compose-preview-body .body").innerText(), "First line\nLiteral <b>text</b> & symbols");
     await page.locator("#compose-preview-cancel").click();
@@ -160,7 +218,7 @@ async function run() {
     assert.equal(await page.evaluate(() => window.attack || 0), 0);
     assert.deepEqual(external, [], "no remote image, CSS, frame or other external request");
     assert.deepEqual(errors, []);
-    fs.writeFileSync(path.join(output,"results.json"), JSON.stringify({checks,external,errors,queueReads:1,liveIpc:0},null,2));
+    fs.writeFileSync(path.join(output,"results.json"), JSON.stringify({checks,external,errors,blockedInlineHandlers:blockedInlineHandlers.length,queueReads:1,liveIpc:0},null,2));
     console.log("send-previews-browser-ok: " + checks.length + " groups, zero external requests; " + output);
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 }
