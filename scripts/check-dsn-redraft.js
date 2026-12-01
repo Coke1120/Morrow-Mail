@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const { JSDOM } = require("jsdom");
 const { simpleParser } = require("mailparser");
 const dsn = require("../host/mail/dsn-report");
+const { loadComposeBodyModules } = require("./check-ux-workflows");
 
 const valid = 91;
 const oldAddress = "former@example.test";
@@ -147,6 +148,7 @@ async function rendererChecks(invoke, email, waiting, legacy, mailAccount, temp)
     for (const script of ["compose-policy", "display-format", "mailbox-roles", "mail-context-owner", "recipient-suggest"]) {
       vm.runInContext(fs.readFileSync(path.join(__dirname, `../shared/${script}.js`), "utf8"), context);
     }
+    loadComposeBodyModules(context);
     vm.runInContext(app.slice(0, app.lastIndexOf("\nboot().catch(")) + `\n`
       + `globalThis.fixture = { state, wire, renderReader, acceptDsnRedraft, paintFeatureCatalog, showFeaturesTab };`, context);
     const fixture = window.fixture;

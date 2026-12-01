@@ -382,7 +382,7 @@ async function checkDraftWindowLabels(host, opener) {
   await closeClean(other);
 }
 
-async function checkEditing(host) {
+async function checkEditing(host, network) {
   app.on("window-all-closed", () => {});
   const { id } = host.open({ title: "Editing smoke", kind: "reply", quoteEmail: message,
     accountId: account.id, to: message.from, subject: "Re: " + message.subject,
@@ -395,12 +395,18 @@ async function checkEditing(host) {
   await waitFor(win, `document.getElementById("compose-status").textContent.includes("Draft saved.")`, "saved formatted draft");
   assert.match(savedDraft.htmlBody, /size="5"|font-size: x-large/);
   assert.match(savedDraft.htmlBody, /color="#2867bd"|color: rgb\(40, 103, 189\)/);
+  const savedHtml = savedDraft.htmlBody;
+  savedDraft.htmlBody = savedHtml.replace(/^<div data-compose-send-body="" style="([^"]+)">/,
+    '<div style="$1" data-compose-send-body="">');
+  assert.notEqual(savedDraft.htmlBody, savedHtml, "synthetic provider reordered the attributes");
   await win.webContents.executeJavaScript(`resumeDraft({ id: "draft-1", accountId: "acct-ada" })`);
   const reopened = [...host.records.values()].find(record => record.win !== win)?.win;
   assert.ok(reopened, "saved draft opens a new Compose window");
   await waitFor(reopened, ready, "reopened formatted draft");
   await closeClean(win);
   const html = await reopened.webContents.executeJavaScript(`composePayload(composeAccount()).body`);
+  assert.equal(html, savedHtml, "the recovered draft preserves canonical HTML bytes");
+  assert.equal(await reopened.webContents.executeJavaScript(`$("compose-editor").querySelector("[data-compose-send-body]") === null`), true);
   assert.match(html, /size="5"|font-size: x-large/);
   assert.match(html, /color="#2867bd"|color: rgb\(40, 103, 189\)/);
   await reopened.webContents.executeJavaScript(`document.getElementById("compose-send").click()`);
@@ -410,10 +416,12 @@ async function checkEditing(host) {
   while (!sentChannels.includes("mail:scheduleSend") && Date.now() - start < 5000) await sleep(50);
   const queued = sentPayloads.find(item => item.channel === "mail:scheduleSend");
   assert.equal(queued?.payload.outbox, true);
+  assert.equal(queued.payload.body, savedHtml, "confirmed Outbox content uses the reviewed body");
   assert.match(queued.payload.body, /size="5"|font-size: x-large/);
   assert.match(queued.payload.body, /color="#2867bd"|color: rgb\(40, 103, 189\)/);
   assert.equal(sentChannels.includes("mail:send"), false);
-  console.log("compose-editing-ok: paste Undo/Redo and quote, font size steps, preset/default text color Undo/Redo, saved/reopened draft, simulated Outbox");
+  assert.deepEqual(network, [], "Compose did not attempt external requests");
+  console.log("compose-editing-ok: paste Undo/Redo and quote, font and color, provider-reordered draft, Outbox byte parity, zero external requests");
 }
 
 async function checkFindReplace(host, shell) {
@@ -637,10 +645,12 @@ const consoleNotes = [];
 
 app.whenReady().then(async () => {
   const translationTest = process.argv.includes("--translation-selection");
-  if (translationTest) {
-    Menu.buildFromTemplate = items => ({ popup() { translationFixture.menus.push(items); } });
+  const editingTest = process.argv.includes("--editing");
+  const network = translationTest ? translationFixture.network : [];
+  if (translationTest) Menu.buildFromTemplate = items => ({ popup() { translationFixture.menus.push(items); } });
+  if (translationTest || editingTest) {
     session.defaultSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*"] },
-      (request, done) => { translationFixture.network.push(request.url); done({ cancel: true }); });
+      (request, done) => { network.push(request.url); done({ cancel: true }); });
   }
   let shellWin;
   const host = composeWindows.createComposeHost({
@@ -660,8 +670,8 @@ app.whenReady().then(async () => {
     ipcMain.handle(channel, (_event, payload) => answer(channel, payload));
   }
 
-  if (process.argv.includes("--editing")) {
-    await checkEditing(host);
+  if (editingTest) {
+    await checkEditing(host, network);
     app.exit(0);
     return;
   }

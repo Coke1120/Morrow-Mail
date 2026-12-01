@@ -298,7 +298,7 @@ test("Compose P2: untouched multiline HTML signatures follow an alias; edited si
     editor.innerHTML = "<p>Message</p><div data-compose-signature>" + signature.innerHTML + "</div>";
     editor.querySelector = () => signature;
     editor.cloneNode = () => { const clone = { innerHTML: editor.innerHTML }; clone.querySelector = () => ({ remove() { clone.innerHTML = "<p>Message</p>"; } }); return clone; };
-    ui.run("appendSafeMailHtml=(node,html)=>{node.innerHTML=html;};sanitizeComposeHtml=html=>html;syncComposePlainFromEditor()");
+    ui.run("window.morrowMailSanitizer={...window.morrowMailSanitizer,append(node,html){node.innerHTML=html;},serialize:html=>html};syncComposePlainFromEditor()");
     ui.get("compose-from").value = "alice@alias.test";
     ui.run("changeComposeFrom()");
     assert.match(ui.get("compose-body").value, edited ? /My edit/ : /Message\n\nAlias team/);

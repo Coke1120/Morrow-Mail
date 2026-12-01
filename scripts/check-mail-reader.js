@@ -75,13 +75,15 @@ const document = {
     return node;
   },
 };
-const ctx = vm.createContext({ document });
+const ctx = vm.createContext({ document, window: {} });
 vm.runInContext(between(app, 'function readable(email)', '// shortcut: one string'), ctx);
+vm.runInContext(fs.readFileSync(require.resolve('../renderer/mail-html-sanitizer.js'), 'utf8'), ctx);
+const sanitizer = ctx.window.morrowMailSanitizer;
 const hostile = '<style>evil-css</style><script>evil-script</script><table style="background:url(https://bad.test)"><tr><td onclick="evil()">Hello &amp; welcome</td></tr></table><svg><script>bad</script></svg><iframe src="https://bad.test"></iframe><a href="javascript:evil()">Link</a><img src="https://example.test/pixel" onerror="evil()" alt="Picture"><img src="file:///secret"><img src="data:image/svg+xml,bad">';
 const walk = node => [node, ...node.childNodes.flatMap(walk)];
 for (const allowed of [false, true]) {
   const root = new Node('div');
-  ctx.appendSafeMailHtml(root, hostile, allowed);
+  sanitizer.append(root, hostile, "received", { remoteImages: allowed });
   const nodes = walk(root);
   assert(nodes.some(n => n.localName === 'table'));
   assert(root.textContent.includes('Hello & welcome'));
@@ -100,7 +102,7 @@ const newsletter = '<html><head><style>.logo{color:#e10600}.nav a{color:#ffffff;
   '<img src="data:image/png;base64,aaaa" alt="pixel"><img src="data:image/svg+xml,bad" alt="svg"><img src="file:///secret" alt="secret"></td></tr></table></body></html>';
 for (const allowed of [false, true]) {
   const root = new Node('div');
-  ctx.appendSafeMailHtml(root, newsletter, allowed);
+  sanitizer.append(root, newsletter, "received", { remoteImages: allowed });
   const nodes = walk(root);
   const table = nodes.find(n => n.localName === 'table');
   assert.equal(table.attrs.width, '640');
@@ -138,17 +140,17 @@ for (const allowed of [false, true]) {
   assert.equal(bar.attrs.style, undefined);
   assert.equal(bar.attrs['data-mail-style'], undefined);
 }
-const parked = ctx.parkMailStyleAttributes('<td STYLE = "color:#ffffff;text-align:center;padding:8px" class="nav">');
+const parked = sanitizer.parkStyles('<td STYLE = "color:#ffffff;text-align:center;padding:8px" class="nav">');
 assert.equal(/(?:^|[\s/>])style\s*=/i.test(parked), false);
 assert.equal(parked.includes('data-mail-style = "color:#ffffff;text-align:center;padding:8px"'), true);
 assert.equal(parked.includes('class="nav"'), true);
-const quoted = ctx.parkMailStyleAttributes("<span style='background-color:#fff3a0'>Ada</span>");
+const quoted = sanitizer.parkStyles("<span style='background-color:#fff3a0'>Ada</span>");
 assert.equal(quoted.includes("data-mail-style='background-color:#fff3a0'"), true);
 assert.equal(/\sstyle\s*=/i.test(quoted), false);
-const unquoted = ctx.parkMailStyleAttributes('<span style=color:red class=x>');
+const unquoted = sanitizer.parkStyles('<span style=color:red class=x>');
 assert.equal(unquoted.includes('data-mail-style=color:red'), true);
 assert.equal(unquoted.includes('class=x'), true);
-const kept = ctx.parkMailStyleAttributes('<style>.logo{color:#e10600}</style><!-- <i style="x"> --><script>var style="color:red"</script><b style="color:blue">');
+const kept = sanitizer.parkStyles('<style>.logo{color:#e10600}</style><!-- <i style="x"> --><script>var style="color:red"</script><b style="color:blue">');
 assert.equal(kept.includes('<style>.logo{color:#e10600}</style>'), true);
 assert.equal(kept.includes('<!-- <i style="x"> -->'), true);
 assert.equal(kept.includes('var style="color:red"'), true);
@@ -159,7 +161,7 @@ function parkedStyleAttrs(html) {
     if (node.attribs && Object.prototype.hasOwnProperty.call(node.attribs, 'style')) found.push(node.attribs.style);
     for (const child of node.children || []) walkNode(child);
   };
-  walkNode(parseDocument(ctx.parkMailStyleAttributes(html)));
+  walkNode(parseDocument(sanitizer.parkStyles(html)));
   return found;
 }
 assert.deepEqual(parkedStyleAttrs(newsletter), []);
