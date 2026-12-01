@@ -120,6 +120,45 @@ test("Preview Send paints frozen rich HTML and attachment metadata instead of th
   assert.equal(f.run("calls.length"), 0);
 });
 
+test("Authored spacing and quote layout survive preview, confirmation and draft reopen", async t => {
+  const f = fixture(t);
+  const editor = f.get("compose-editor");
+  editor.innerHTML = '<p>  Start  now\nNext <strong> step</strong></p><ol><li>Check</li></ol>' +
+    '<pre>  raw\n spacing</pre><div data-compose-reply-quote><p>Ada wrote:</p>' +
+    '<blockquote data-compose-reply-html><p>Quote  source\n wraps</p>' +
+    '<table>\n<tbody>\n<tr><td>One</td> <td>Two</td></tr>\n</tbody></table></blockquote></div>';
+  f.run("syncComposePlainFromEditor()");
+  const live = editor.innerHTML;
+  assert.equal(f.run("openComposePreview(null)"), true);
+  assert.equal(editor.innerHTML, live, "Preview does not edit the live draft");
+  const body = f.run("previewDraftState.payload.body");
+  const sent = f.document.createElement("template");
+  sent.innerHTML = body;
+  const root = sent.content.firstElementChild;
+  const [authored] = root.children;
+  assert.equal(root.style.fontSize, "medium");
+  assert.equal(root.style.lineHeight, "1.45");
+  assert.equal(authored.innerHTML.replaceAll("&nbsp;", " "), '  Start  now<br>Next <strong> step</strong>');
+  assert.equal(authored.style.marginBottom, "0.45em");
+  assert.equal(root.querySelector("ol").style.paddingLeft, "1.4em");
+  assert.equal(root.querySelector("pre").textContent, "  raw\n spacing");
+  const quote = root.querySelector("blockquote[type=cite]");
+  assert.equal(quote.style.whiteSpace, "normal");
+  assert.equal(quote.querySelector("p").innerHTML, "Quote  source\n wraps");
+  assert.equal(quote.querySelector("tr").cells.length, 2);
+  assert.equal(quote.parentElement.style.borderLeftWidth, "2px");
+  assert.equal(quote.parentElement.style.paddingLeft, "10px");
+  assert.equal(f.body().querySelector("blockquote[type=cite]").parentElement.style.borderLeftWidth, "2px");
+  assert.equal(await f.run("confirmComposePreview()"), true);
+  assert.equal(f.run("confirmed[0].payload.body"), body);
+
+  f.context.saved = body;
+  f.run('paintComposeEditor("", saved)');
+  assert.equal(editor.querySelector("[data-compose-send-body]"), null);
+  assert.equal(f.run("composePayload(composeAccount()).body"), body);
+  assert.match(f.run("plainFromComposeHtml(saved)"), /Start  now\nNext  step/);
+});
+
 test("Cancel is inert and send/schedule confirmation retains the captured HTML", async t => {
   const f = fixture(t);
   f.get("compose-editor").innerHTML = "<p><strong>Reviewed</strong></p>";
