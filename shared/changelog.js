@@ -7,6 +7,10 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "1.0.5": [
+      "Preview Send and outgoing HTML preserve the line breaks, spaces, fonts, and list spacing you see in Compose.",
+      "Rich reply quotes keep their white background and visible border in Preview Send and outgoing HTML.",
+    ],
     "1.0.4": [
       "The Date column shows the time for today's mail and the date for older mail. Hover to see the full timestamp.",
       "Click the Star column to star a message without opening it. Use the Starred filter in one account or All Account Mail, which also includes Sent and Drafts across accounts.",
