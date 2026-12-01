@@ -179,6 +179,7 @@ test("the actual Features catalog tab describes chip scope, supported roles and 
   assert.match(card.textContent, /Folder chips stay left aligned below a visible title/);
   assert.match(card.textContent, /Sent Items, Sent Mail and casing variants share one Sent chip/);
   assert.match(card.textContent, /Expanded IMAP, Gmail and Outlook accounts share the same colorful folder icons/);
+  assert.match(card.textContent, /Selecting the active mailbox folder again keeps the open message/);
   assert.match(card.textContent, /All Account Mail offers Inbox, Sent, Drafts, Unread and Starred/);
   assert.equal(view.get("features-pane-catalog").hidden, false);
   assert.equal(view.get("features-tab-catalog").getAttribute("aria-selected"), "true");
@@ -259,4 +260,31 @@ test("reselecting the active aggregate chip leaves its page, focus and selection
   assert.equal(first.getAttribute("aria-checked"), "false");
   assert.equal(second.getAttribute("aria-checked"), "false");
   assert.equal(view.get("selection-bar").hidden, true);
+});
+
+test("an active mailbox chip keeps a loaded empty folder but retries a failed same-scope read", async t => {
+  const view = fixture(t);
+  await view.ui.run(`
+    globalThis.cacheReads = 0;
+    globalThis.unavailable = false;
+    selectedFolderNode().syncs = false;
+    call = async channel => {
+      if (channel !== "mail:listFromCache") return null;
+      cacheReads++;
+      if (unavailable) throw new Error("Fixture cache unavailable");
+      return {emails: [], total: 0};
+    };
+    noteMailListLoaded = () => {};
+    loadList();
+  `);
+  const chip = view.chips().find(button => button.textContent === "Inbox");
+  chip.click();
+  assert.equal(view.ui.run("cacheReads"), 1);
+  await assert.rejects(view.ui.run("unavailable = true; loadList()"), /Fixture cache unavailable/);
+  view.ui.run("unavailable = false");
+  chip.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.ui.run("cacheReads"), 3);
+  chip.click();
+  assert.equal(view.ui.run("cacheReads"), 3);
 });
