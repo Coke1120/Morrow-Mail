@@ -284,7 +284,8 @@ function createReaderHost(options) {
     const record = records.get(event.sender.id);
     if (!record && opts.isShellFrame?.(event)) {
       if (params?.bindReaderLocalLink !== true) return null;
-      const observation = { sender: event.sender, frame: event.senderFrame, email: null };
+      shellOpen?.controller.abort();
+      const observation = { sender: event.sender, frame: event.senderFrame, email: null, controller: new AbortController() };
       shellOpen = observation;
       return reply => {
         const email = reply?.data?.email;
@@ -308,7 +309,10 @@ function createReaderHost(options) {
   }
 
   function clearShellLocalLink(event) {
-    if (opts.isShellFrame?.(event)) shellOpen = null;
+    if (opts.isShellFrame?.(event)) {
+      shellOpen?.controller.abort();
+      shellOpen = null;
+    }
   }
 
   function readLink(event, params, cached = false) {
@@ -329,7 +333,7 @@ function createReaderHost(options) {
     const detached = record && event.senderFrame === record.win.webContents.mainFrame && receiptSource(record.win);
     const current = !record && opts.isShellFrame?.(event) && shellOpen?.sender === event.sender &&
       shellOpen.frame === event.senderFrame ? shellOpen.email : null;
-    const source = detached || (current && { accountId: current.accountId, messageId: current.id, bodyEpoch: current.bodyEpoch });
+    const source = detached || (current && { accountId: current.accountId, messageId: current.id, bodyEpoch: current.bodyEpoch, signal: shellOpen.controller.signal });
     return source && source.messageId === params?.messageId && source.accountId === params?.accountId &&
       source.bodyEpoch === params?.bodyEpoch ? source : null;
   }
@@ -489,7 +493,7 @@ function createReaderHost(options) {
     return { open: open, records: records };
   }
 
-  return { open, register, records, receiptRecord, receiptSource, observeOpen, readLink, copyLocalLink, clearShellLocalLink, privateChecklist };
+  return { open, register, records, receiptRecord, receiptSource, observeOpen, readLink, copyLocalLink, clearShellLocalLink, privateChecklist, privateReaderSource };
 }
 
 module.exports = {

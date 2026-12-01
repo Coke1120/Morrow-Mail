@@ -10163,6 +10163,16 @@ function renderBody(pane, email, refresh) {
     if (pane.id === "reader" && !choice.plain && email?.htmlBody && typeof window !== "undefined") {
       window.morrowReaderTableColumns?.mount(wrapper, email.htmlBody, window.morrowMailSanitizer.parkStyles);
     }
+    if (pane.id === "reader" && typeof window !== "undefined" && window.morrowReaderQuestion) {
+      const account = mailAccounts().find(row => row.id === email.accountId);
+      window.morrowReaderQuestion.mount(pane, controls, wrapper, {
+        api, allowAsk: !!account && !isLocalMail(email) && !email.isDraft && !email.outbox,
+        identity: { accountId: email.accountId, accountLabel: account?.email, emailId: email.id,
+          bodyEpoch: email.bodyEpoch, format: wrapper.classList.contains("is-html") ? "html" : "plain" },
+        current: () => !pendingOpenId && state.email?.id === email.id && state.email.accountId === email.accountId
+          && state.email.bodyEpoch === email.bodyEpoch && state.email.htmlBody === email.htmlBody && state.email.textBody === email.textBody,
+      });
+    }
   };
   if (email?.htmlBody && email?.textBody?.trim()) {
     const toggle = document.createElement("button");

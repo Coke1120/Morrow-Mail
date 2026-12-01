@@ -14,6 +14,7 @@ const { init: initMail, answer: mailAnswer, startBackgroundSync, resolveResumedD
   localMessageLinkProof, readLocalMessageLink, dataFile: mailDataFile } = require("./mail/engine");
 const { SCHEME: MESSAGE_LINK_SCHEME, createLocalMessageLinks } = require("./local-message-link");
 const COPY_LOCAL_MESSAGE_LINK = "reader:copyLocalMessageLink";
+const readerQuestions = require("./reader-question");
 const PRIVATE_READER_CHECKLIST = "reader:privateChecklist";
 const CLEAR_LOCAL_MESSAGE_LINK = "reader:clearLocalMessageLink";
 const { startupFailureDialog, startupStatusHtml, startupProgressScript, isStartupExternalUrl } = require("./startup-error");
@@ -277,6 +278,8 @@ function attachIpc(preloadFile) {
   directHost.add("reader:openFailed");
   directHost.add(COPY_LOCAL_MESSAGE_LINK);
   directHost.add(PRIVATE_READER_CHECKLIST);
+  for (const channel of readerQuestions.CHANNELS) directHost.add(channel);
+  directHost.add(readerQuestions.RETIRED);
   directHost.add(CLEAR_LOCAL_MESSAGE_LINK);
   for (const name of translateWindows.CHANNELS) directHost.add(name);
   for (const channel of channels) {
@@ -1093,6 +1096,10 @@ app.whenReady().then(async () => {
       privateChecklist: (source, params) => updateGate.run(() => require("./mail/engine").privateChecklist(source, params)),
     });
     readerHost.register();
+    readerQuestions.registerReaderQuestions({
+      ipcMain, run: work => updateGate.run(work), currentSource: readerHost.privateReaderSource,
+      readMessage: params => require("./mail/engine").readerQuestionMessage(params),
+    });
     ipcMain.handle(COPY_LOCAL_MESSAGE_LINK, readerHost.copyLocalLink);
     ipcMain.handle(PRIVATE_READER_CHECKLIST, readerHost.privateChecklist);
     ipcMain.handle(CLEAR_LOCAL_MESSAGE_LINK, readerHost.clearShellLocalLink);

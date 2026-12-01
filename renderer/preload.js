@@ -270,6 +270,10 @@ const INVOKE = [
   "reader:pullSeed",
   "reader:copyLocalMessageLink",
   "reader:privateChecklist",
+  "reader-question:prepare",
+  "reader-question:ask",
+  "reader-question:current",
+  "reader-question:cancel",
   "reader:clearLocalMessageLink",
   "translate:open",
   "translate:pullSeed",
@@ -304,6 +308,7 @@ const EVENTS = [
   "app:dismissQuitScheduled",
   "compose:requestClose",
   "reader:openFailed",
+  "reader-question:retired",
 ];
 
 const invokeSet = new Set(INVOKE);

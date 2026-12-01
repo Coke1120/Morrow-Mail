@@ -83,6 +83,7 @@ function startup(run) {
   run("check-local-message-link.js");
   run("check-compose-translation.js");
   run("check-reader-private-checklist.js");
+  run("check-reader-question-cache.cjs");
   run("check-ui-editor-feedback.js", 15_000);
   run("check-calendar-keyboard-followup.js", 15_000);
   run("check-body-sync-status.js", 15_000);
