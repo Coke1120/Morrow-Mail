@@ -5190,6 +5190,7 @@ function mailCopyLayout(el, tag, source, imagesOn) {
       if (measure) mailSet(el, name, measure);
     }
   }
+  if (tag === "blockquote" && source.getAttribute("type") === "cite") el.setAttribute("type", "cite");
   const klass = mailScopeClass(source.getAttribute("class"));
   if (klass) mailSet(el, "class", klass);
   const id = mailScopeToken(source.getAttribute("id"));
@@ -15983,18 +15984,112 @@ function blankComposeHtml(html) {
   return !value || value === "<br>" || value === "<br/>" || value === "<div><br></div>" || value === "<div><br/></div>" || value === "<p><br></p>" || value === "<p><br/></p>";
 }
 
+function preserveComposeWhitespace(root) {
+  const edits = [];
+  let startsLine = true;
+  let spaces = [];
+
+  function flushSpaces(endsLine) {
+    const length = spaces.reduce((sum, { parts, index }) => sum + parts[index].length, 0);
+    let offset = 0;
+    for (const { parts, index } of spaces) {
+      parts[index] = parts[index].replace(/ /g, () => {
+        const nonbreaking = offset % 2 === (startsLine ? 0 : 1) || (endsLine && offset === length - 1);
+        offset++;
+        return nonbreaking ? "\u00a0" : " ";
+      });
+    }
+    spaces = [];
+  }
+
+  function lineBoundary() {
+    flushSpaces(true);
+    startsLine = true;
+  }
+
+  function visit(node) {
+    if (node.nodeType === 3) {
+      if (node.parentElement?.matches("table, thead, tbody, tfoot, tr, colgroup")) return;
+      const parts = node.data.split(/( +|\n)/);
+      edits.push({ node, parts });
+      for (let index = 0; index < parts.length; index++) {
+        const part = parts[index];
+        if (part === "\n") lineBoundary();
+        else if (part.startsWith(" ")) spaces.push({ parts, index });
+        else if (part) {
+          flushSpaces(false);
+          startsLine = false;
+        }
+      }
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (node.matches("br, hr, pre, [data-compose-reply-html], blockquote[type=cite]")) {
+      lineBoundary();
+      return;
+    }
+    const block = node.matches("div, p, ul, ol, li, blockquote, table, thead, tbody, tfoot, tr, td, th, caption, h1, h2, h3, h4, h5, h6, center");
+    if (block) lineBoundary();
+    for (const child of node.childNodes) visit(child);
+    if (block) lineBoundary();
+    if (node.matches("img")) {
+      flushSpaces(false);
+      startsLine = false;
+    }
+  }
+
+  for (const child of root.childNodes) visit(child);
+  lineBoundary();
+  for (const { node, parts } of edits) {
+    if (!parts.includes("\n") && parts.join("") === node.data) continue;
+    const replacement = document.createDocumentFragment();
+    for (const part of parts) {
+      if (part) replacement.appendChild(part === "\n" ? document.createElement("br") : document.createTextNode(part));
+    }
+    node.replaceWith(replacement);
+  }
+}
+
+function applyComposeSendLayout(root) {
+  const quoteSelector = "[data-compose-reply-html], blockquote[type=cite]";
+  for (const quote of root.querySelectorAll(quoteSelector)) {
+    quote.setAttribute("type", "cite");
+    quote.style.whiteSpace ||= "normal";
+    quote.style.backgroundColor ||= "#fff";
+    quote.style.color ||= "#1c1c1c";
+  }
+  for (const quote of root.querySelectorAll("[data-compose-reply-quote]")) {
+    quote.style.marginTop ||= "1em";
+    quote.style.paddingLeft ||= "10px";
+    quote.style.borderLeft ||= "2px solid #83938b";
+  }
+  for (const node of root.querySelectorAll("p, ul, ol")) {
+    const quoted = !!node.closest(quoteSelector);
+    if (node.localName === "p") {
+      node.style.marginTop ||= "0";
+      node.style.marginBottom ||= quoted ? "0.75em" : "0.45em";
+    } else if (!quoted) {
+      node.style.marginTop ||= "0.35em";
+      node.style.marginBottom ||= "0.35em";
+      node.style.paddingLeft ||= "1.4em";
+    }
+  }
+}
+
 function readComposeEditorHtml() {
   const editor = $("compose-editor");
   if (!editor || editor.nodeType !== 1) return "";
-  const html = typeof editor.innerHTML === "string" ? editor.innerHTML.trim() : "";
+  const html = typeof editor.innerHTML === "string" ? editor.innerHTML : "";
   if (blankComposeHtml(html)) return "";
   if (typeof sanitizeComposeHtml !== "function") return "";
   try {
-    if (!editor.querySelector("[data-mail-style]")) return sanitizeComposeHtml(html);
-    // Chromium needs inert style attributes to retain paste formatting in
-    // its Undo history. Serialize the live CSSOM styles after later edits.
+    // Work on a copy so previewing never changes editing, selection, or Undo.
     const copy = editor.cloneNode(true);
+    // Chromium needs inert style attributes to retain paste formatting in its
+    // Undo history. Serialize the live CSSOM styles instead.
     for (const node of copy.querySelectorAll("[data-mail-style]")) node.removeAttribute("data-mail-style");
+    preserveComposeWhitespace(copy);
+    applyComposeSendLayout(copy);
     return sanitizeComposeHtml(copy.innerHTML);
   } catch { return ""; }
 }
@@ -16012,7 +16107,14 @@ function paintComposeEditor(plain, html) {
   editor.replaceChildren();
   const markup = String(html || "");
   if (markup.trim()) {
-    appendSafeMailHtml(editor, markup, false);
+    let content = markup;
+    if (markup.startsWith('<div data-compose-send-body=""')) {
+      // Reopening a sent-format draft restores the editor's own base typography.
+      const template = document.createElement("template");
+      template.innerHTML = parkMailStyleAttributes(markup);
+      if (template.content.childNodes.length === 1) content = template.content.firstElementChild.innerHTML;
+    }
+    appendSafeMailHtml(editor, content, false);
     return;
   }
   const parts = splitComposeSignature(plain, state.signatureText);
@@ -16571,7 +16673,8 @@ function composePayload(account) {
     to: $("compose-to").value.trim(),
     subject: $("compose-subject").value,
     body: rich
-      ? joinComposeHtml(rich, toHtml(outgoingBody("", quote)))
+      ? '<div data-compose-send-body="" style="font-size: medium; line-height: 1.45;">'
+        + joinComposeHtml(rich, toHtml(outgoingBody("", quote))) + "</div>"
       : toHtml(outgoingBody(plain, quote)),
     fromAddress: meta.fromAddress || account.preferredFromAddress || account.email,
     fromDisplayName: meta.fromDisplayName,
@@ -20268,9 +20371,9 @@ function openComposePreview(when) {
   window.morrowComposeBccRoster?.reset();
   const fields = composeFields();
   const quote = state.composeQuote;
-  if (quote && quote.inEditor) fields.body = plainFromComposeHtml(readComposeEditorHtml());
-  const draft = previewDraft(fields, quote && !quote.inEditor && quote.text, when, state.composeAttachments);
   const payload = JSON.parse(JSON.stringify(composePayload(composeAccount())));
+  if (quote && quote.inEditor) fields.body = plainFromComposeHtml(payload.body);
+  const draft = previewDraft(fields, quote && !quote.inEditor && quote.text, when, state.composeAttachments);
   const attachmentReview = window.morrowComposeAttachmentReview?.missing(composeAttachmentReviewText(), payload.attachments) || [];
   previewDraftState = { ...draft, payload, attachmentReview, session: state.composeSession, snapshot: composeSnapshot() };
   paintPreview(previewDraftState);
