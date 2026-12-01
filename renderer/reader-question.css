@@ -1,0 +1,38 @@
+.reader-question {
+  display: grid;
+  gap: .35rem;
+  padding: .7rem;
+  margin-block: .5rem;
+  border: 1px solid currentColor;
+  border-radius: .4rem;
+}
+
+.reader-question h3,
+.reader-question h4,
+.reader-question p {
+  margin-block: .2rem;
+}
+
+.reader-question form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  align-items: center;
+}
+
+.reader-question textarea {
+  flex: 1 1 100%;
+}
+
+.reader-question details {
+  max-block-size: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.reader-question blockquote {
+  margin: .3rem .25rem .1rem;
+  padding-inline-start: .6rem;
+  border-inline-start: .2rem solid currentColor;
+  overflow-wrap: anywhere;
+}

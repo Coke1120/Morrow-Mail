@@ -1048,6 +1048,11 @@ function cachedBody(row) {
   return detailOf(row);
 }
 
+function aiMailboxStamp(account) {
+  return JSON.stringify([account.created_at, accountEpochs.get(account.id) || 0, account.auth_kind, account.profile,
+    account.username, account.imap_host, account.imap_port, account.imap_tls, account.mail_transport, account.gmail_generation]);
+}
+
 function summaryMessage(params) {
   const row = db.messageById(params.emailId);
   if (!row || row.account_id !== params.accountId || !db.accountById(row.account_id)) {
@@ -6049,6 +6054,13 @@ actions.install({ exclusive, secretFor, withMailClient, emitAccounts, broadcast,
   assertContextOwner: owner => assertMessageContextOwner(owner, false) });
 
 module.exports = {
+  readerQuestionMessage(params) {
+    if (!ready || !db.isReady()) throw removedAccountError();
+    const account = db.accountById(params.accountId);
+    if (!account || account.auth_error) throw removedAccountError();
+    const email = summaryMessage(params);
+    return { ...email, connection: aiMailboxStamp(account) };
+  },
   privateChecklist(source, params) {
     if (!ready || !db.isReady()) throw new Error("Local mail is still opening.");
     return readerChecklist(db, source, params, accountId => accountEpochs.get(accountId) || 0);
@@ -6066,8 +6078,7 @@ module.exports = {
   timelineAccountStamp(id) {
     const account = db.accountById(id);
     if (!account) throw removedAccountError();
-    return JSON.stringify([account.created_at, accountEpochs.get(id) || 0, account.auth_kind, account.profile,
-      account.username, account.imap_host, account.imap_port, account.imap_tls, account.mail_transport, account.gmail_generation]);
+    return aiMailboxStamp(account);
   },
   async timelineDownload(id, accountId) {
     const row = db.messageById(id);
