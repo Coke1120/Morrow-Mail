@@ -218,6 +218,8 @@ async function run() {
     assert.match(await page.locator("#features-catalog").innerText(), /Check for missing attachments before sending/);
     await page.screenshot({path:path.join(output,"features.png")});
     checks.push("actual Features tab describes implemented behavior");
+    await checkSavedCompose(page);
+    checks.push("provider-reordered Compose draft, light and dark preview, and stable send and schedule body");
     await checkReadOnlyBodies(page);
     checks.push("all eight read-only bodies use white HTML paper in both themes and block remote content");
     await page.waitForTimeout(100);
@@ -228,6 +230,45 @@ async function run() {
     fs.writeFileSync(path.join(output,"results.json"), JSON.stringify({checks,external,errors,blockedInlineHandlers:blockedInlineHandlers.length,queueReads:1,liveIpc:0},null,2));
     console.log("send-previews-browser-ok: " + checks.length + " groups, zero external requests; " + output);
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+}
+
+async function checkSavedCompose(page) {
+  const saved = await page.evaluate(() => {
+    state.composeQuote = null;
+    const editor = $("compose-editor");
+    const format = window.morrowComposeFormat;
+    format.hydrate(editor, '<div class="note"><p>Recovered draft</p><table><tr><td>Table</td></tr></table>' +
+      '<img src="https://track.fixture.invalid/draft.png"></div>');
+    const html = composePayload(composeAccount()).body;
+    const reordered = html.replace('<div data-compose-send-body="" style="font-size: medium; line-height: 1.45;">',
+      "<div style='line-height: 1.45; font-size: medium' data-compose-send-body>");
+    if (reordered === html) throw new Error("Fixture failed to reorder the saved Compose wrapper");
+    paintComposeEditor("", reordered);
+    syncComposePlainFromEditor();
+    return { html, reopened: composePayload(composeAccount()).body, children: editor.children.length,
+      authoredRoot: editor.firstElementChild.className, remoteImages: editor.querySelectorAll("img").length };
+  });
+  assert.equal(saved.reopened, saved.html);
+  assert.equal(saved.children, 1);
+  assert.equal(saved.authoredRoot, "mmail-note");
+  assert.equal(saved.remoteImages, 0);
+  const before = await page.evaluate(() => confirmed.length);
+  for (const theme of ["light", "dark"]) {
+    const preview = await page.evaluate(theme => {
+      document.documentElement.dataset.theme = theme;
+      openComposePreview(theme === "dark" ? new Date("2099-01-01T09:00:00Z") : null);
+      const editor = $("compose-editor"), body = $("compose-preview-body");
+      const style = node => {
+        const css = getComputedStyle(node);
+        return [css.fontSize, css.lineHeight];
+      };
+      return { editor: style(editor), preview: style(body.querySelector("p")), html: previewDraftState.payload.body };
+    }, theme);
+    assert.deepEqual(preview.preview, preview.editor);
+    assert.equal(preview.html, saved.html);
+    await page.locator("#compose-preview-confirm").click();
+  }
+  assert.deepEqual(await page.evaluate(before => confirmed.slice(before).map(payload => payload.body), before), [saved.html, saved.html]);
 }
 
 async function checkReadOnlyBodies(page) {
