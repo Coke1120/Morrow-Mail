@@ -196,6 +196,8 @@ const syntax = [
   "renderer/preload.js",
   "renderer/compose-attachments.js",
   "renderer/app.js",
+  "renderer/mail-html-sanitizer.js",
+  "renderer/compose-format.js",
   "renderer/pdf-preview.js",
   "scripts/check-pdf-preview.js",
   "scripts/bundle-pdf.js",
@@ -1911,7 +1913,7 @@ assert.ok(html.split('aria-label="Highlight"').length - 1 >= 2);
 assert.ok(functionSource(appJs, "clearSignatureForm").includes('signature-html").checked = true'));
 assert.ok(functionSource(appJs, "wireComposeFormat").includes('$("signature-format")'));
 assert.ok(functionSource(appJs, "wireComposeFormat").includes('$("signature-editor")') && functionSource(appJs, "wireComposeFormat").includes('$("compose-editor")'));
-assert.ok(functionSource(appJs, "bindRichEditor").includes("sanitizeComposeHtml"));
+assert.ok(functionSource(appJs, "bindRichEditor").includes('serialize(html, "editor-input")'));
 assert.ok(functionSource(appJs, "revealEditorStyles").includes("background-color"));
 assert.ok(css.includes(".compose-color") && css.includes("#signature-form .compose-editor") && css.includes("#signature-form textarea"));
 assert.ok(html.includes('id="brain-compose-bcc"') && html.includes("Account default is used when From has no domain signature"));
@@ -2797,15 +2799,14 @@ assert.ok(!html.includes('id="draft-close-save"'));
 assert.ok(html.includes('id="compose-editor"') && html.includes('aria-label="Bold"') && html.includes('aria-label="Underline"'));
 assert.ok(html.includes('aria-label="Italic"') && html.includes('aria-label="Bulleted list"') && html.includes('aria-label="Numbered list"'));
 assert.ok(css.includes("min(85vw, calc(100vw - 24px))"));
-const htmlCompose = loadFunctions(appJs, ["joinComposeHtml", "plainFromComposeHtml", "splitComposeSignature", "blankComposeHtml"]);
-assert.strictEqual(htmlCompose.joinComposeHtml("<p>Hi</p>", "Quoted"), "<p>Hi</p><br><br>Quoted");
-assert.strictEqual(htmlCompose.joinComposeHtml("", "Quoted"), "Quoted");
-assert.strictEqual(htmlCompose.joinComposeHtml("<p>Hi</p>", ""), "<p>Hi</p>");
+const htmlCompose = loadFunctions(appJs, ["plainFromComposeHtml", "splitComposeSignature"]);
+const composeFormatWindow = {};
+require("node:vm").runInNewContext(fs.readFileSync(path.join(root, "renderer/compose-format.js"), "utf8"), { window: composeFormatWindow });
 assert.strictEqual(htmlCompose.plainFromComposeHtml("<p>Hi <strong>there</strong></p><ul><li>One</li></ul>"), "Hi there\nOne");
 assert.ok(!htmlCompose.plainFromComposeHtml("<script>alert(1)</script><p>Safe</p>").includes("alert"));
-assert.strictEqual(htmlCompose.blankComposeHtml("<br>"), true);
-assert.strictEqual(htmlCompose.blankComposeHtml("<div><br></div>"), true);
-assert.strictEqual(htmlCompose.blankComposeHtml("<p>Hi</p>"), false);
+assert.strictEqual(composeFormatWindow.morrowComposeFormat.isBlank("<br>"), true);
+assert.strictEqual(composeFormatWindow.morrowComposeFormat.isBlank("<div><br></div>"), true);
+assert.strictEqual(composeFormatWindow.morrowComposeFormat.isBlank("<p>Hi</p>"), false);
 assert.deepStrictEqual(htmlCompose.splitComposeSignature("Hello\n\nAda", "Ada"), { message: "Hello", signature: "Ada" });
 assert.deepStrictEqual(htmlCompose.splitComposeSignature("Hello\n\nAda\n\nps", "Ada"), { message: "Hello\n\nAda\n\nps", signature: "" });
 assert.ok(!functionSource(appJs, "dismissCompose").includes("mail:send"));
@@ -4412,6 +4413,10 @@ assert.ok(html.includes('id="features-title"') && html.includes('id="features-ca
 const activeHtml = html.replace(/<!--[^]*?-->/g, "");
 const catalogScript = activeHtml.indexOf('<script src="./features-catalog.js"></script>');
 const appScript = activeHtml.indexOf('<script src="./app.js"></script>');
+const mailSanitizerScript = activeHtml.indexOf('<script src="./mail-html-sanitizer.js"></script>');
+const composeFormatScript = activeHtml.indexOf('<script src="./compose-format.js"></script>');
+assert.ok(mailSanitizerScript >= 0 && mailSanitizerScript < composeFormatScript && composeFormatScript < appScript,
+  "The renderer loads the sanitizer and Compose body format before boot");
 assert.ok(catalogScript >= 0 && appScript >= 0 && catalogScript < appScript,
   "Features catalog and app scripts must both be present, with the catalog first");
 const composeAttachmentsScript = activeHtml.indexOf('<script src="./compose-attachments.js"></script>');
@@ -6454,7 +6459,7 @@ async function checkComposeMailbox() {
   }).map(([id, value]) => [id, { value }]));
   const calls = [];
   const call = async (channel, payload) => { calls.push({ channel, payload }); return {draftId:"saved"}; };
-  const syncNames = ["selectedAccount", "composeAccount", "isLive", "composeFileMeta", "composeAttachmentList", "attachmentPayload", "composePayload", "composeHasRecipient", "outgoingBody", "toHtml", "joinComposeHtml", "blankComposeHtml", "readComposeEditorHtml", "explicitAgentTodo", "withAgentReplyTodo", "composeFilesPending"];
+  const syncNames = ["selectedAccount", "composeAccount", "isLive", "composeFileMeta", "composeAttachmentList", "attachmentPayload", "composePayload", "composeHasRecipient", "outgoingBody", "toHtml", "readComposeEditorHtml", "explicitAgentTodo", "withAgentReplyTodo", "composeFilesPending"];
   const asyncNames = ["saveDraft", "scheduleMail", "sendMail"];
   const methods = new Function("state", "$", "call", "showStatus", "scheduleAt", "loadScheduled", "sendDelayMs", "hideUndoSend", "deliverMail", `
     const composeOperation = async work => { await work(); return true; };
