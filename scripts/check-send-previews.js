@@ -31,8 +31,9 @@ function fixture(t) {
     state.prefs.images = true; state.remoteAllowed = {}; state.thread = [];
     globalThis.calls = []; globalThis.confirmed = [];
     call = async (channel, payload) => { calls.push({channel, payload}); throw new Error('Unexpected IPC: ' + channel); };
+    globalThis.deliveryHandlers = { sendMail, scheduleMail };
     sendMail = async payload => { confirmed.push({ kind: 'send', payload }); };
-    scheduleMail = async (when, payload) => { confirmed.push({ kind: 'schedule', sendAt: when.toISOString(), payload }); };
+    scheduleMail = async (when, payload) => { confirmed.push({ kind: 'schedule', sendAt: when.toISOString(), payload }); return true; };
   `);
   const get = id => document.getElementById(id);
   get("compose-to").value = "recipient@fixture.invalid";
@@ -89,6 +90,52 @@ function assertInert(body) {
   }
   assert.equal(body.querySelectorAll('a[href^="javascript:"]').length, 0);
 }
+
+test("Send and Schedule retain the exact Compose HTML from before the read-only refactor", async t => {
+  const f = fixture(t);
+  f.get("compose-editor").innerHTML = "<p>Hello <strong>Ada</strong></p><ul><li>First</li></ul>";
+  f.run(`state.composeQuote = { text: "Previous <literal> & symbols" }`);
+  const original = '<div data-compose-send-body="" style="font-size: medium; line-height: 1.45;">'
+    + '<p style="margin-top: 0px; margin-bottom: 0.45em;">Hello <strong>Ada</strong></p>'
+    + '<ul style="margin-top: 0.35em; margin-bottom: 0.35em; padding-left: 1.4em;"><li>First</li></ul>'
+    + '<br><br>Previous &lt;literal&gt; &amp; symbols</div>';
+
+  for (const when of ["null", 'new Date(Date.now() + 3600000)']) {
+    assert.equal(f.run(`openComposePreview(${when})`), true);
+    assert.equal(f.run("previewDraftState.payload.body"), original);
+    await f.run("confirmComposePreview()");
+    assert.equal(f.run("confirmed.at(-1).payload.body"), original);
+  }
+  assert.equal(f.run("confirmed.map(item => item.kind).join(',')"), "send,schedule");
+});
+
+test("Reader, Peek and the original sidebar retain their separate remote image decisions", t => {
+  const f = fixture(t);
+  const remote = "https://track.fixture.invalid/reader.png";
+  f.context.remote = remote;
+  f.run(`
+    state.prefs.images = false;
+    globalThis.readerEmail = { id: "reader", accountId: "a", subject: "Read", htmlBody: '<img src="' + remote + '">' };
+    globalThis.peekEmailFixture = { ...readerEmail, id: "peek" };
+    globalThis.quoteEmail = { ...readerEmail, id: "quote" };
+    state.email = readerEmail;
+    renderReader(false);
+    paintPeek(peekEmailFixture);
+    state.composeQuote = { kind: "reply", email: quoteEmail };
+    paintQuoteBody();
+  `);
+  const surfaces = ["reader", "agent-peek-body", "compose-quote-body"];
+  for (const surface of surfaces) assert.equal(f.get(surface).querySelector(".body img"), null);
+  for (const [index, surface] of surfaces.entries()) {
+    const pane = f.get(surface);
+    pane.querySelector(".remote-gate button").click();
+    assert.equal(pane.querySelector(".body img").src, remote);
+    assert.equal(pane.querySelector(".remote-gate"), null);
+    for (const other of surfaces.slice(index + 1)) assert.equal(f.get(other).querySelector(".body img"), null);
+  }
+  assert.equal(f.run("Object.keys(state.remoteAllowed).sort().join(',')"), "peek,quote,reader");
+  assert.equal(f.run("state.prefs.images"), false);
+});
 
 test("Preview Send paints frozen rich HTML and attachment metadata instead of the plaintext cache", async t => {
   const f = fixture(t);
@@ -157,6 +204,122 @@ test("Authored spacing and quote layout survive preview, confirmation and draft 
   assert.equal(editor.querySelector("[data-compose-send-body]"), null);
   assert.equal(f.run("composePayload(composeAccount()).body"), body);
   assert.match(f.run("plainFromComposeHtml(saved)"), /Start  now\nNext  step/);
+});
+
+test("Saved Compose unwraps a single canonical body regardless of provider attribute order", t => {
+  const f = fixture(t);
+  const editor = f.get("compose-editor");
+  const markup = '<style>.reply{color:#173c44}</style><div class="reply" id="provider-note"><ul><li>A  B</li></ul></div>';
+  f.context.markup = markup;
+  f.run('paintComposeEditor("", markup)');
+  const initial = f.run("composePayload(composeAccount()).body");
+  assert.match(initial, /class="mmail-reply" id="mmail-provider-note"/);
+  const reordered = initial.replace('<div data-compose-send-body="" style="font-size: medium; line-height: 1.45;">',
+    "<DIV STYLE='line-height:1.45; FONT-SIZE: medium' data-compose-send-body>");
+  assert.notEqual(initial, reordered);
+  for (const draft of [initial, " \n<!-- MIME -->" + reordered + "\n ", initial.replace(/ style="font-size: medium; line-height: 1.45;"/, "")]) {
+    f.context.draft = draft;
+    f.run('paintComposeEditor("", draft)');
+    assert.equal(editor.children.length, 1);
+    assert.equal(editor.firstElementChild.id, "mmail-provider-note");
+    assert.equal(f.run("composePayload(composeAccount()).body"), initial);
+  }
+
+  f.context.draft = '<div data-compose-send-body="" style="font-size: 20px;" dir="rtl"><b>Provider format</b></div>Sibling text';
+  f.run('paintComposeEditor("", draft)');
+  assert.equal(editor.firstElementChild.style.fontSize, "20px");
+  assert.equal(editor.textContent, "Provider formatSibling text");
+  f.context.draft = '<div data-compose-send-body="provider" style="font-size: 20px;"><b>Custom marker</b></div>';
+  f.run('paintComposeEditor("", draft)');
+  assert.equal(editor.firstElementChild.style.fontSize, "20px");
+});
+
+test("Only received policy grants remote resources; editable quotes enforce their style budget", t => {
+  const f = fixture(t);
+  const sanitizer = f.context.window.morrowMailSanitizer;
+  const html = '<p class="source" style="background-image:url(https://fixture.invalid/css.png);color:red">Body</p>' +
+    '<img src="https://fixture.invalid/image.png" alt="Remote"><img src="' + raster + '">' +
+    '<table background="https://fixture.invalid/table.png"><tr><td>Body</td></tr></table>';
+  for (const policy of ["received", "editable-quote", "editor-input", "editor-readback", "saved-compose", "send-preview"]) {
+    for (const remoteImages of [false, true]) {
+      const parent = f.document.createElement("div");
+      sanitizer.append(parent, html, policy, { remoteImages });
+      const permitted = policy === "received" && remoteImages;
+      assert.equal(parent.querySelectorAll('img[src^="https:"]').length, Number(permitted), policy);
+      assert.equal(parent.querySelectorAll('img[src^="data:"]').length, 1, policy);
+      assert.equal(Boolean(parent.querySelector("p").style.backgroundImage), permitted, policy);
+      assert.equal(parent.querySelector("table").hasAttribute("background"), permitted, policy);
+    }
+  }
+  const blocked = f.document.createElement("div");
+  assert.throws(() => sanitizer.append(blocked, html, "unknown", { remoteImages: true }), /Unknown mail HTML policy/);
+  assert.equal(blocked.childNodes.length, 0);
+  f.context.longQuote = "<style>p{" + "color:red;".repeat(1000) + "}</style>" + "<p>Long quote row</p>".repeat(30);
+  const quote = f.run('composeReplyQuoteMessage({ htmlBody: longQuote, textBody: "Available fallback", from: "Fixture" })');
+  assert.equal(quote.quoteFormattingLimited, true);
+  assert.equal(quote.querySelector("blockquote").textContent, "Available fallback");
+});
+
+test("Edited rich reply and signature survive save, undo, and scheduled preview as the same body", async t => {
+  const f = fixture(t);
+  const editor = f.get("compose-editor");
+  f.run(String.raw`
+    state.composeMeta.kind = "reply";
+    state.signatureText = "Fixture signature";
+    state.signatureHtml = '<em class="signature">Fixture signature</em>';
+    paintComposeEditor("Reply\n\nFixture signature", "");
+    state.composeQuote = { email: { from: "Fixture sender", htmlBody:
+      '<table><tr><td style="color:red" class="row">Old  text</td></tr></table><img src="https://fixture.invalid/image.png">' } };
+    seedComposeReplyQuote({ kind: "reply" });
+    $("compose-editor").querySelector("td").textContent = "Edited  quote";
+    syncComposePlainFromEditor();
+    call = async (channel, payload) => { calls.push({channel, payload}); return {draftId:"fixture-saved", draftRevision:"1"}; };
+  `);
+  assert.equal(await f.run("saveDraft()"), true);
+  const saved = f.run("calls[0].payload.body");
+  assert.match(saved, /Edited  quote/);
+  assert.match(saved, /type="cite"/);
+  assert.doesNotMatch(saved, /fixture\.invalid/);
+  assert.equal((saved.match(/Fixture signature/g) || []).length, 1);
+  f.run(`
+    const recovered = outboxComposeSeed({ id: "pending", status: "pending" }, calls[0].payload);
+    state.composeQuote = quoteStateFromSeed(recovered);
+    paintComposeEditor(recovered.body, recovered.htmlBody);
+    seedComposeReplyQuote(recovered);
+    syncComposePlainFromEditor();
+  `);
+  assert.equal(editor.querySelectorAll("blockquote").length, 1);
+  assert.equal(f.run("composePayload(composeAccount()).body"), saved);
+  f.run(`
+    ({ sendMail, scheduleMail } = deliveryHandlers);
+    state.prefs.undoSend = 0;
+    loadList = loadScheduled = async () => {};
+    call = async (channel, payload) => {
+      calls.push({ channel, payload });
+      if (channel !== "mail:send" && channel !== "mail:scheduleSend") throw new Error("Unexpected IPC: " + channel);
+      return { success: true };
+    };
+  `);
+  for (const when of ["null", "new Date('2099-01-01T09:00:00Z')"]) {
+    assert.equal(f.run("openComposePreview(" + when + ")"), true);
+    assert.equal(f.run("previewDraftState.payload.body"), saved);
+    assert.equal(f.body().querySelector("td").textContent, "Edited  quote");
+    assert.equal(await f.run("confirmComposePreview()"), true);
+  }
+  assert.deepEqual(Array.from(f.run("calls"), ({channel, payload}) => [channel, payload.body]),
+    [["mail:upsertDraft", saved], ["mail:send", saved], ["mail:scheduleSend", saved]]);
+});
+
+test("Forward stores escaped source text only and normalizes spacing before recovery", t => {
+  const f = fixture(t);
+  f.context.source = "Forwarded <b>source</b> & details\n  aligned  text";
+  f.run('paintComposeEditor("Author", ""); state.composeQuote = { kind: "forward", text: source }; syncComposePlainFromEditor()');
+  const original = f.run("composePayload(composeAccount())");
+  f.context.original = original;
+  assert.match(original.body, /Forwarded &lt;b&gt;source&lt;\/b&gt; &amp; details/);
+  f.run('state.composeQuote = null; paintComposeEditor("", original.body)');
+  assert.equal(f.get("compose-editor").querySelector("b"), null);
+  assert.equal(f.run("composePayload(composeAccount()).body"), original.body);
 });
 
 test("Cancel is inert and send/schedule confirmation retains the captured HTML", async t => {

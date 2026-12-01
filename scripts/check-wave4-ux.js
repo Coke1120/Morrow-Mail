@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
-const { renderer } = require('./check-ux-workflows');
+const { renderer, loadComposeBodyModules } = require('./check-ux-workflows');
 const primaryMailboxes = require('../shared/primary-mailboxes');
 
 function fixture(syncRetry) {
@@ -630,6 +630,7 @@ test('W4-4 real DOM paint, picker and Refresh events check only the selected mai
   dom.window.morrowFeaturesCatalog = require('../renderer/features-catalog');
   dom.window.morrowPrimaryMailboxes = primaryMailboxes;
   const context = dom.getInternalVMContext();
+  loadComposeBodyModules(context);
   const run = code => vm.runInContext(code, context);
   const document = dom.window.document;
   const css = fs.readFileSync(path.join(__dirname, '../renderer/app.css'), 'utf8');

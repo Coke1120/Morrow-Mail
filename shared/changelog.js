@@ -7,6 +7,10 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "1.0.6": [
+      "Email bodies keep the same layout across Reader, Peek, Preview Send, Outbox, and other read-only views. Formatted messages and delivery reports use a white page with dark text in both themes.",
+      "Reopening a Compose draft preserves its formatting, editable quotes, and signatures, even when a mail provider rearranges the saved HTML.",
+    ],
     "1.0.5": [
       "Preview Send and outgoing HTML preserve the line breaks, spaces, fonts, and list spacing you see in Compose.",
       "Rich reply quotes keep their white background and visible border in Preview Send and outgoing HTML.",

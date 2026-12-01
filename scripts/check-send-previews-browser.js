@@ -76,7 +76,7 @@ async function run() {
       });
       assert.ok(layout.scroll <= layout.dialog + 2, JSON.stringify(layout));
       assert.equal(layout.whitespace, "normal");
-      assert.equal(layout.background, theme === "light" ? "rgb(255, 255, 255)" : "rgb(31, 31, 31)");
+      assert.equal(layout.background, "rgb(255, 255, 255)");
       await page.locator("#compose-preview").screenshot({ path: path.join(output, `preview-${width}-${theme}.png`) });
       checks.push(`preview ${width}px ${theme}`);
     }
@@ -141,7 +141,8 @@ async function run() {
           pre: root.querySelector("pre").innerText,
           frame: [frame.borderLeftWidth, frame.paddingLeft],
           quote: [getComputedStyle(quote).whiteSpace, getComputedStyle(quote).backgroundColor, quote.querySelector("p").innerText, table.rows[0].cells.length],
-          surface: [box.color, box.backgroundColor, box.paddingTop, box.paddingLeft],
+          padding: [box.paddingTop, box.paddingLeft],
+          paper: [box.color, box.backgroundColor],
         };
       };
       openComposePreview(null);
@@ -156,7 +157,11 @@ async function run() {
           preview: composeFormatLayout(preview.querySelector(".body"), preview),
         };
       }, theme);
-      assert.deepEqual(actual.preview, actual.editor, JSON.stringify(actual));
+      const { paper: previewPaper, ...previewFormat } = actual.preview;
+      const { paper: editorPaper, ...editorFormat } = actual.editor;
+      assert.deepEqual(previewFormat, editorFormat, JSON.stringify(actual));
+      assert.deepEqual(previewPaper, ["rgb(28, 28, 28)", "rgb(255, 255, 255)"]);
+      assert.equal(editorPaper[1], theme === "light" ? "rgb(255, 255, 255)" : "rgb(31, 31, 31)");
       assert.deepEqual(actual.preview.typography, ["16px", "23.2px", "18px"]);
       assert.equal(actual.preview.text, "  First  line\nSecond  step");
       assert.equal(actual.preview.pre, "  raw\n source");
@@ -166,7 +171,7 @@ async function run() {
     }
     await page.locator("#compose-preview-cancel").click();
     await page.evaluate(() => closeDialog("compose"));
-    checks.push("authored whitespace, typography, paragraphs, lists and framed white-paper quote match in both themes");
+    checks.push("authored formatting and framed two-column quote match in both themes; preview uses white paper");
     await page.evaluate(() => {
       state.composeQuote = null;
       writeComposeBody("First line\nLiteral <b>text</b> & symbols"); openComposePreview(null);
@@ -213,6 +218,10 @@ async function run() {
     assert.match(await page.locator("#features-catalog").innerText(), /Check for missing attachments before sending/);
     await page.screenshot({path:path.join(output,"features.png")});
     checks.push("actual Features tab describes implemented behavior");
+    await checkSavedCompose(page);
+    checks.push("provider-reordered Compose draft, light and dark preview, and stable send and schedule body");
+    await checkReadOnlyBodies(page);
+    checks.push("all eight read-only bodies use white HTML paper in both themes and block remote content");
     await page.waitForTimeout(100);
     assert.deepEqual(await page.evaluate(() => ipcCalls.map(row => row.channel)), ["mail:listScheduled"]);
     assert.equal(await page.evaluate(() => window.attack || 0), 0);
@@ -221,5 +230,111 @@ async function run() {
     fs.writeFileSync(path.join(output,"results.json"), JSON.stringify({checks,external,errors,blockedInlineHandlers:blockedInlineHandlers.length,queueReads:1,liveIpc:0},null,2));
     console.log("send-previews-browser-ok: " + checks.length + " groups, zero external requests; " + output);
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+}
+
+async function checkSavedCompose(page) {
+  const saved = await page.evaluate(() => {
+    state.composeQuote = null;
+    const editor = $("compose-editor");
+    const format = window.morrowComposeFormat;
+    format.hydrate(editor, '<div class="note"><p>Recovered draft</p><table><tr><td>Table</td></tr></table>' +
+      '<img src="https://track.fixture.invalid/draft.png"></div>');
+    const html = composePayload(composeAccount()).body;
+    const reordered = html.replace('<div data-compose-send-body="" style="font-size: medium; line-height: 1.45;">',
+      "<div style='line-height: 1.45; font-size: medium' data-compose-send-body>");
+    if (reordered === html) throw new Error("Fixture failed to reorder the saved Compose wrapper");
+    paintComposeEditor("", reordered);
+    syncComposePlainFromEditor();
+    return { html, reopened: composePayload(composeAccount()).body, children: editor.children.length,
+      authoredRoot: editor.firstElementChild.className, remoteImages: editor.querySelectorAll("img").length };
+  });
+  assert.equal(saved.reopened, saved.html);
+  assert.equal(saved.children, 1);
+  assert.equal(saved.authoredRoot, "mmail-note");
+  assert.equal(saved.remoteImages, 0);
+  const before = await page.evaluate(() => confirmed.length);
+  for (const theme of ["light", "dark"]) {
+    const preview = await page.evaluate(theme => {
+      document.documentElement.dataset.theme = theme;
+      openComposePreview(theme === "dark" ? new Date("2099-01-01T09:00:00Z") : null);
+      const editor = $("compose-editor"), body = $("compose-preview-body");
+      const style = node => {
+        const css = getComputedStyle(node);
+        return [css.fontSize, css.lineHeight];
+      };
+      return { editor: style(editor), preview: style(body.querySelector("p")), html: previewDraftState.payload.body };
+    }, theme);
+    assert.deepEqual(preview.preview, preview.editor);
+    assert.equal(preview.html, saved.html);
+    await page.locator("#compose-preview-confirm").click();
+  }
+  assert.deepEqual(await page.evaluate(before => confirmed.slice(before).map(payload => payload.body), before), [saved.html, saved.html]);
+}
+
+async function checkReadOnlyBodies(page) {
+  await page.evaluate(() => {
+    state.prefs.images = false;
+    state.remoteAllowed = {};
+    state.outbox = false;
+    state.view = "mail";
+    globalThis.sharedEmail = {
+      id: "shared-readonly", accountId: "a", subject: "Shared body", date: "2026-12-01T00:00:00Z",
+      from: "sender@fixture.invalid", to: ["recipient@fixture.invalid"],
+      htmlBody: '<p>Shared <strong>body</strong></p><table><tbody>\n<tr><td>One</td> <td>Two</td></tr>\n</tbody></table>' +
+        '<img src="https://track.fixture.invalid/body.png"><a href="https://docs.fixture.invalid/">Link</a>',
+      textBody: "Shared body",
+    };
+    state.email = sharedEmail;
+    renderReader(false);
+    // Capture both Reader mounts before reusing the pane for Outbox.
+    globalThis.readerBodies = [$("reader").querySelector(".body")];
+    document.documentElement.dataset.window = "reader";
+    renderReader(false);
+    readerBodies.push($("reader").querySelector(".body"));
+    delete document.documentElement.dataset.window;
+    $("reader").append(...readerBodies);
+    paintPeek(sharedEmail);
+    state.composeQuote = { kind: "reply", email: sharedEmail };
+    paintQuoteBody();
+
+    // These read-only surfaces keep images blocked even when Reader allows them.
+    state.prefs.images = true;
+    state.remoteAllowed[sharedEmail.id] = true;
+    const followups = window.morrowSentFollowups.create({
+      call: async (_channel, { action }) => action === "list"
+        ? [{ accountId: "a", messageId: "shared", subject: "Shared body", dueAt: 1, state: "due", canOpen: true }]
+        : { email: sharedEmail },
+      paintOriginal: appendMessageBody,
+    });
+    const controls = document.createElement("div");
+    document.body.appendChild(controls);
+    followups.installList(controls);
+    controls.querySelector("button").click();
+    acceptDsnRedraft({}, {
+      ...sharedEmail, review: "fixture", fromAddress: sharedEmail.from, body: sharedEmail.textBody,
+    });
+    paintPreview({ payload: { body: sharedEmail.htmlBody } });
+    renderOutboxReader($("reader"), sharedEmail, false);
+  });
+  await page.getByRole("button", { name: "Open sent message" }).click();
+  await page.locator("#sent-followups-dialog .body").waitFor();
+  await page.locator("#sent-followups-dialog").getByRole("button", { name: "Close", exact: true }).click();
+
+  for (const theme of ["light", "dark"]) {
+    const styles = await page.evaluate(theme => {
+      document.documentElement.dataset.theme = theme;
+      const selectors = ["#agent-peek-body", "#compose-quote-body", "#sent-followups-dialog", "#dsn-redraft-body",
+        "#compose-preview-body", ".outbox-body"];
+      return [...readerBodies, ...selectors.map(selector => document.querySelector(selector + " .body"))].map(body => {
+        if (!body?.matches(".body.is-html")) return null;
+        const css = getComputedStyle(body);
+        return [css.backgroundColor, css.color, css.whiteSpace, css.boxSizing,
+          body.querySelector("tr")?.cells.length, body.querySelectorAll("img").length];
+      });
+    }, theme);
+    assert.deepEqual(styles, Array.from({ length: 8 }, () => [
+      "rgb(255, 255, 255)", "rgb(28, 28, 28)", "normal", "content-box", 2, 0,
+    ]), theme);
+  }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });
