@@ -48,7 +48,9 @@ const plainMail = {
 const directMail = {
   ...message, id: "direct", subject: "Volunteer meeting notes",
   htmlBody: `Direct text <span class="direct-line">${prose}</span><br><span>Bring your badge.</span>
-    <pre>${command}</pre><span class="direct-line">${prose}</span><br>See you there.`,
+    <div class="mixed-body"><div><span class="direct-line">${prose}</span><br>
+    <pre>    ${command}\n    echo "Done"</pre><span class="direct-line">${prose}</span><br></div>
+    <span class="direct-line">${prose}</span><br>See you there.</div>`,
 };
 const messages = [htmlMail, plainMail, directMail, ...Array.from({ length: 97 }, (_, i) => ({
   ...message, id: "row-" + i, subject: "List row " + i, textBody: "Ordinary message",
@@ -205,9 +207,10 @@ async function checkContrast(win, theme) {
     linkRatio: Math.round(ratio(linkInk, background) * 100) / 100 };
 }
 
-async function checkDirectWidth(win) {
-  await run(win, 'openMessage("direct", false)');
+async function checkDirectWidth(win, { detached = false } = {}) {
+  if (!detached) await run(win, 'openMessage("direct", false)');
   await until(win, `state.email?.id === "direct" && ${select(".mmail-direct-line")}`);
+  const lines = `${body}.querySelectorAll(".mmail-direct-line")`;
   const lineWidths = () => run(win, `Array.from(${body}.querySelectorAll(".mmail-direct-line"), node => {
     const range = document.createRange();
     range.selectNodeContents(node);
@@ -215,13 +218,49 @@ async function checkDirectWidth(win) {
   })`);
   const original = await lineWidths();
   assert(original.every(px => px > 650), `Direct text fixture has wide lines: ${original}`);
+  const selection = () => run(win, `(() => {
+    const selection = getSelection();
+    const range = selection.getRangeAt(0);
+    const forward = selection.anchorNode === range.startContainer && selection.anchorOffset === range.startOffset;
+    return [String(selection), forward ? "forward" : "backward"];
+  })()`);
+  await run(win, `(() => {
+    const lines = ${lines};
+    if (${detached}) {
+      const first = lines[1];
+      const parent = first.parentNode;
+      const offset = Array.from(parent.childNodes).indexOf(first);
+      getSelection().setBaseAndExtent(parent, offset, parent, offset + 1);
+    } else {
+      const text = lines[0].firstChild;
+      getSelection().setBaseAndExtent(text, 29, text, 4);
+    }
+  })()`);
+  const selected = await selection();
+  assert(selected[0].trim().length > 0);
+  assert.equal(selected[1], detached ? "forward" : "backward");
+  const pre = `${body}.querySelector("pre")`;
+  const format = () => run(win, `[${pre}.textContent, getComputedStyle(${pre}).whiteSpace]`);
+  const originalFormat = await format();
+  assert.deepEqual(originalFormat, ["    " + command + '\n    echo "Done"', "pre"]);
   await key(win, width, "Enter");
+  assert.deepEqual(await selection(), selected, "First width toggle preserves the selected text and direction");
   const comfortable = await lineWidths();
   assert(comfortable.every((px, index) => px > 0 && px < original[index] * 0.85),
     `Direct inline text must wrap before and after the wide block: ${comfortable}`);
-  assert(await run(win, `${body}.querySelector("pre").scrollWidth > ${body}.clientWidth`));
+  assert.deepEqual(await format(), originalFormat, "Wide command keeps indentation, newlines and pre formatting");
+  const client = await driver(win);
+  const viewport = await run(win, "({ width: innerWidth, height: innerHeight })");
+  await client.sendCommand("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
+  await until(win, "innerWidth === 390");
+  assert((await lineWidths()).every(px => px > 0 && px <= 390));
+  assert(await run(win, `(() => { const node = ${body}; node.scrollLeft = 300; return node.scrollLeft >= 300; })()`),
+    "Wide mixed-body command remains horizontally reachable");
+  await client.sendCommand("Emulation.setDeviceMetricsOverride", { ...viewport, deviceScaleFactor: 1, mobile: false });
+  await until(win, "innerWidth === " + viewport.width);
   await key(win, width, "Space");
   assert.deepEqual(await lineWidths(), original, "Original direct text layout is restored");
+  assert.deepEqual(await selection(), selected, "Restoring the width keeps the selection");
   return { originalPx: original.map(Math.round), comfortablePx: comfortable.map(Math.round) };
 }
 
@@ -290,7 +329,10 @@ app.whenReady().then(async () => {
     await until(main, `${contrast}.getAttribute("aria-pressed") === "true"`);
     assert.equal(await run(receipt, `${contrast}.getAttribute("aria-pressed")`), "false", "Contrast is local to its window");
     console.log("HTML contrast detached", await checkContrast(receipt, "dark"));
-    console.log("Direct HTML width main", await checkDirectWidth(main));
+    console.log("Mixed HTML width and selection main", await checkDirectWidth(main));
+    const mixed = detached(directMail);
+    await (await driver(mixed)).sendCommand("Emulation.setDeviceMetricsOverride", { width: 1250, height: 800, deviceScaleFactor: 1, mobile: false });
+    console.log("Mixed HTML width and selection detached", await checkDirectWidth(mixed, { detached: true }));
     await run(main, "showFeatures()");
     assert.match(await run(main, `${select("#features-catalog")}.textContent`), /Reading width and high contrast/);
     console.log("reader-presentation-electron-ok");

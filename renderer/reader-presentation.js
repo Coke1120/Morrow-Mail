@@ -17,13 +17,14 @@
     }
   }
 
-  function markDirectProse(body) {
+  function markDirectProse(container) {
     // HTML mail can put entire paragraphs directly in the body as text, spans and breaks.
     const inlineRuns = [];
     let run = [];
-    for (const node of body.childNodes) {
+    for (const node of container.childNodes) {
       const display = node.nodeType === 1 ? getComputedStyle(node).display : "";
-      if (node.nodeType === 3 || display.startsWith("inline") || display === "none") run.push(node);
+      const inline = display.startsWith("inline") && !node.matches("pre,table");
+      if (node.nodeType === 3 || inline || display === "none") run.push(node);
       else {
         inlineRuns.push(run);
         run = [];
@@ -32,11 +33,36 @@
     inlineRuns.push(run);
     for (const nodes of inlineRuns) {
       if (!nodes.some(node => node.textContent.trim())) continue;
-      const wrapper = body.ownerDocument.createElement("div");
+      const wrapper = container.ownerDocument.createElement("span");
       wrapper.className = "reader-prose reader-direct-prose";
       nodes[0].before(wrapper);
       for (const node of nodes) wrapper.appendChild(node);
     }
+  }
+
+  function selectionBoundary(node, offset) {
+    // Track the child on either side of an element boundary when it moves to a prose wrapper.
+    const next = node.childNodes[offset];
+    const sibling = next ?? node.childNodes[offset - 1];
+    if (!sibling) return () => [node, offset];
+    return () => {
+      const parent = sibling.parentNode;
+      const index = Array.prototype.indexOf.call(parent.childNodes, sibling);
+      return [parent, index + (next ? 0 : 1)];
+    };
+  }
+
+  function preserveSelection(body, update) {
+    const selection = body.ownerDocument.getSelection();
+    if (!selection || selection.isCollapsed
+      || !(body.contains(selection.anchorNode) || body.contains(selection.focusNode))) {
+      update();
+      return;
+    }
+    const anchor = selectionBoundary(selection.anchorNode, selection.anchorOffset);
+    const focus = selectionBoundary(selection.focusNode, selection.focusOffset);
+    update();
+    selection.setBaseAndExtent(...anchor(), ...focus());
   }
 
   function markProse(body, readPlainText) {
@@ -46,7 +72,13 @@
     const tags = "p,h1,h2,h3,h4,h5,h6,ul,ol,blockquote,div,center";
     const prose = body.querySelectorAll(`:is(${tags}):not(:has(table,pre,img), table *, pre *, .reader-command)`);
     for (const element of prose) element.classList.add("reader-prose");
-    if (body.classList.contains("is-html")) markDirectProse(body);
+    if (body.classList.contains("is-html")) {
+      const mixed = body.querySelectorAll(`:is(${tags}):has(table,pre,img):not(table *,pre *)`);
+      preserveSelection(body, () => {
+        markDirectProse(body);
+        for (const container of mixed) markDirectProse(container);
+      });
+    }
   }
 
   function applyContrast(body) {
