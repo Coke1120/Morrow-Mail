@@ -10166,9 +10166,14 @@ function renderBody(pane, email, refresh) {
     if (pane.id === "reader" && !choice.plain && email?.htmlBody && typeof window !== "undefined") {
       window.morrowReaderTableColumns?.mount(wrapper, email.htmlBody, window.morrowMailSanitizer.parkStyles);
     }
-    if (pane.id === "reader") {
-      window.morrowReaderFind?.mount(pane, controls, wrapper, () =>
-        state.view === "mail" && !pendingOpenId && state.email === email);
+    if (pane.id === "reader" && window.morrowReaderFind) {
+      const identity = bodyIdentity(email);
+      // A cache refresh can replace the email object without repainting the body.
+      window.morrowReaderFind.mount(pane, controls, wrapper, () =>
+        state.view === "mail" && !pendingOpenId && !!identity
+        && bodyIdentity(state.email)?.key === identity.key
+        && (state.email.htmlBody ?? null) === (email.htmlBody ?? null)
+        && (state.email.textBody ?? null) === (email.textBody ?? null));
     }
   };
   if (email?.htmlBody && email?.textBody?.trim()) {
