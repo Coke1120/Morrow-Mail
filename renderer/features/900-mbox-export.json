@@ -1,0 +1,6 @@
+{
+  "id": "mbox-export",
+  "title": "MBOX export",
+  "category": "Mail",
+  "blurb": "In Local Folders, open the selected-message menu and choose Export selected as MBOX. Review the listed messages, including any selected rows hidden by a list filter, then choose a new local filename. Export writes one mboxrd archive of complete original MIME, including headers and attachments. Morrow checks that its mboxrd reader can recover the original bytes before saving. Use Save original EML for an original that cannot round-trip. Select 1–50 local messages, up to 32 MiB each and 64 MiB of originals per archive. Cancel the review or save picker to leave the destination untouched. Existing files are kept. Use a destination on a filesystem that supports hard links, such as APFS or NTFS. Export leaves source messages unchanged and transfers no provider data, account settings, or separately stored local read/star flags."
+}

@@ -1,0 +1,30 @@
+.image-preview-controls,
+.image-preview-controls > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.image-preview-controls { flex: none; column-gap: 12px; }
+.image-preview-controls p { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
+.image-preview-controls button { min-height: 32px; }
+.image-preview-controls button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+.image-preview-controls button[aria-pressed="true"] { border-color: currentColor; }
+
+.image-preview-content { display: none; }
+#attachment-preview-stage.is-image { overflow-anchor: none; }
+#attachment-preview-stage.is-image .image-preview-content {
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  width: max-content;
+  height: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  padding: 12px;
+}
+
+#attachment-preview-stage.can-pan-image img { cursor: grab; }
+#attachment-preview-stage.is-dragging-image img { cursor: grabbing; }
+#attachment-preview-image { display: block; user-select: none; }

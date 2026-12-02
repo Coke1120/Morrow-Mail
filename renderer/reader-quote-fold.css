@@ -1,0 +1,12 @@
+.reader-quote-fold > summary {
+  cursor: pointer;
+  width: fit-content;
+  max-width: 100%;
+  margin-block: .35em;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.reader-quote-fold > summary::after {
+  content: attr(aria-label);
+}

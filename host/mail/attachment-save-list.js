@@ -76,7 +76,7 @@ async function checkTarget(target, created) {
 
 async function writeReviewed(destination, filename, data, check) {
   const target = path.join(destination.real, filename);
-  let file, created;
+  let file, created, writeCompleted = false;
   try {
     await checkDirectory(destination);
     check();
@@ -88,6 +88,7 @@ async function writeReviewed(destination, filename, data, check) {
     await checkDirectory(destination);
     check();
     await file.writeFile(data);
+    writeCompleted = true;
     await file.close();
   } catch (error) {
     let cleanupFailed = !!file;
@@ -101,7 +102,7 @@ async function writeReviewed(destination, filename, data, check) {
       } catch { /* the output may already have moved or been replaced */ }
     }
     if (file) await file.close().catch(() => {});
-    return { failure: error || issue("write-failed", "The reviewed file could not be saved."), cleanupFailed };
+    return { failure: error || issue("write-failed", "The reviewed file could not be saved."), cleanupFailed, writeCompleted };
   }
   // A completed write still counts if the source changes or the user cancels
   // while the write finishes. Preserve the result and report the failed check.
@@ -125,6 +126,19 @@ function failureStatus(error, stage, signal) {
 
 function checkCancellation(signal) {
   if (signal?.aborted) throw issue("cancelled", "Cancelled.");
+}
+
+function assertCurrentSource(source) {
+  try {
+    const current = source.assertCurrent();
+    if (isPromise(current)) {
+      current.catch(() => {});
+      throw new Error("The attachment check must be synchronous.");
+    }
+    if (current === false) throw new Error("Attachment changed.");
+  } catch {
+    throw issue("source-unavailable", "The source attachment changed or is unavailable.");
+  }
 }
 
 function createAttachmentSaveList({ readBytes }) {
@@ -165,18 +179,10 @@ function createAttachmentSaveList({ readBytes }) {
     let transferred = 0;
     for (const [index, source] of plan.selections.entries()) {
       const row = review.files[index];
-      let stage = "destination", failure, cleanupFailed = false, data, verificationFailure;
+      let stage = "destination", failure, cleanupFailed = false, data, verificationFailure, writeCompleted;
       const checkSource = () => {
         checkCancellation(signal);
-        try {
-          const current = source.assertCurrent();
-          if (isPromise(current)) {
-            current.catch(() => {});
-            throw new Error("The attachment check must be synchronous.");
-          }
-          if (current === false) throw new Error("Attachment changed.");
-        }
-        catch { throw issue("source-unavailable", "The source attachment changed or is unavailable."); }
+        assertCurrentSource(source);
       };
       try {
         checkCancellation(signal);
@@ -194,12 +200,16 @@ function createAttachmentSaveList({ readBytes }) {
         if (data.length > maxBytes) throw issue("too-large", "This file exceeds the remaining download limit.");
         checkSource();
         stage = "write";
-        ({ failure, cleanupFailed, verificationFailure } = await writeReviewed(plan.destination, row.filename, data, checkSource));
+        ({ failure, cleanupFailed, verificationFailure, writeCompleted } = await writeReviewed(plan.destination, row.filename, data, checkSource));
       } catch (error) {
         failure = error || (signal?.aborted && error === signal.reason
           ? issue("cancelled", "Cancelled.") : issue("source-unavailable", "The attachment could not be read."));
       }
-      if (failure) outcomes.push({ ...row, status: failureStatus(failure, stage, signal), cleanupFailed });
+      if (failure) {
+        const result = { ...row, status: failureStatus(failure, stage, signal), cleanupFailed };
+        if (writeCompleted) result.verification = "write-unconfirmed";
+        outcomes.push(result);
+      }
       else {
         const result = { ...row, status: "saved", bytes: data.length, cleanupFailed };
         if (verificationFailure) result.verification = failureStatus(verificationFailure, "write", signal);
@@ -218,10 +228,11 @@ function selectionKey({ accountId, emailId, attachmentId }) {
 
 function createAttachmentSaveSessions({ capture, chooseFolder, requests }) {
   const sessions = new WeakMap();
+  const retryable = new Set(["collision", "source-unavailable", "destination-changed", "too-large", "write-failed"]);
 
   function open(owner) {
     const entries = new Map();
-    const state = { entries, review: null, request: null };
+    const state = { entries, review: null, request: null, retryStage: null };
     state.saver = createAttachmentSaveList({ readBytes: (source, options) =>
       entries.get(selectionKey(source)).read(options) });
     const clear = () => {
@@ -246,6 +257,16 @@ function createAttachmentSaveSessions({ capture, chooseFolder, requests }) {
     const state = found || open(owner);
     if (state.request) throw issue("busy", "Wait for the current attachment save to finish.");
     const list = () => Array.from(state.entries.values(), source => source.display);
+    const revalidateRetry = () => {
+      let unavailable = 0;
+      for (const [id, source] of state.entries) {
+        try { assertCurrentSource(source); }
+        catch { state.entries.delete(id); unavailable++; }
+      }
+      return { items: list(), unavailable };
+    };
+    if ((state.retryStage === "results" && !["retry", "clear"].includes(action))
+        || (state.retryStage && action === "add")) throw issue("invalid-review", "Review the previous save results first.");
     switch (action) {
       case "add": {
         const source = capture(params);
@@ -256,6 +277,10 @@ function createAttachmentSaveSessions({ capture, chooseFolder, requests }) {
         state.review = null;
         return { items: list() };
       }
+      case "retry":
+        if (state.retryStage !== "results") throw issue("invalid-review", "There are no failed files to review.");
+        state.retryStage = "review";
+        return revalidateRetry();
       case "remove":
         state.entries.delete(params.id);
         state.review = null;
@@ -281,9 +306,17 @@ function createAttachmentSaveSessions({ capture, chooseFolder, requests }) {
     try {
       if (action === "prepare") {
         state.review = null;
+        if (state.retryStage === "review") {
+          const ready = revalidateRetry();
+          if (ready.unavailable) return ready;
+        }
         const directory = await chooseFolder(owner);
         request.signal.throwIfAborted();
         if (!directory) return { cancelled: true };
+        if (state.retryStage === "review") {
+          const ready = revalidateRetry();
+          if (ready.unavailable) return ready;
+        }
         const plan = await state.saver.prepare(directory, Array.from(state.entries.values()));
         request.signal.throwIfAborted();
         const id = randomUUID();
@@ -297,10 +330,17 @@ function createAttachmentSaveSessions({ capture, chooseFolder, requests }) {
       const { plan } = state.review;
       state.review = null;
       const outcomes = await state.saver.save(plan, { signal: request.signal });
-      const files = outcomes.map(row => ({ ...state.entries.get(selectionKey(row)).display, filename: row.filename,
-        status: row.status, verification: row.verification, cleanupFailed: row.cleanupFailed }));
+      const files = outcomes.map(row => {
+        const id = selectionKey(row);
+        const eligible = retryable.has(row.status) && !row.cleanupFailed && !row.verification;
+        const file = { ...state.entries.get(id).display, filename: row.filename,
+          status: row.status, verification: row.verification, cleanupFailed: row.cleanupFailed, retryable: eligible };
+        if (!eligible) state.entries.delete(id);
+        return file;
+      });
       state.request = null;
-      state.clear();
+      if (state.entries.size) state.retryStage = "results";
+      else state.clear();
       return { files };
     } finally {
       state.request = null;

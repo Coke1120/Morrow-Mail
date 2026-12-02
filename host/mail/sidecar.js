@@ -817,7 +817,8 @@ async function listCalendar(params) {
       truncated: listed.truncated === true,
       calendarId: calendarIds[0] || "",
       calendarIds: requested ? listed.calendarIds : calendarIds,
-      ...(requested && listed.incompleteCalendarIds ? { incompleteCalendarIds: listed.incompleteCalendarIds } : {}),
+      ...((requested || params.includeCoverage === true) && listed.incompleteCalendarIds
+        ? { incompleteCalendarIds: listed.incompleteCalendarIds } : {}),
       accountId: account.id,
       provider: gate.provider,
       timeMin: range.timeMin,

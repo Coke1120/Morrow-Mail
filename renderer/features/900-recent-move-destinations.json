@@ -1,0 +1,6 @@
+{
+  "id": "recent-move-destinations",
+  "title": "Recent Move to folder destinations",
+  "category": "Mail",
+  "blurb": "The connected mailbox Move to folder picker shows up to five destinations from confirmed moves in that mailbox. Choose a recent folder to preview it, then use the usual Move review to confirm. Pending, uncertain and canceled moves do not add destinations. Removed or read-only destinations are unavailable. This does not change cross-mailbox transfers."
+}

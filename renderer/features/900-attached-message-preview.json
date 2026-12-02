@@ -1,0 +1,6 @@
+{
+  "id": "attached-message-preview",
+  "title": "Attached email preview",
+  "category": "Mail",
+  "blurb": "Choose Preview on an attached .eml or message/rfc822 file to read its own sender, subject, date and message body. Attachment names inside it are text only. Links are inactive and remote images are blocked. The preview never imports the attached message into your mailbox. Save the original if the 4 MiB preview limit is exceeded."
+}

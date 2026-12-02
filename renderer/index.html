@@ -7,6 +7,13 @@
     <title>Morrow Mail</title>
     <link rel="icon" href="./morrow-icon.svg" />
     <link rel="stylesheet" href="./app.css" />
+    <link rel="stylesheet" href="./compose-recipient-review.css" />
+    <link rel="stylesheet" href="./compose-draft-tools.css" />
+    <link rel="stylesheet" href="./reader-find.css" />
+    <link rel="stylesheet" href="./reader-quote-fold.css" />
+    <link rel="stylesheet" href="./reader-presentation.css" />
+    <link rel="stylesheet" href="./reader-links.css" />
+    <link rel="stylesheet" href="./image-preview.css" />
     <link rel="stylesheet" href="./ai-consent.css" />
     <link rel="stylesheet" href="./timeline.css" />
     <script src="./compose-role.js"></script>
@@ -206,12 +213,43 @@
           </div>
           <p class="sr" id="to-me-help">To Me shows downloaded messages whose To field includes the primary email address of that message's mailbox. Cc, Bcc, aliases and delivery headers do not match. It keeps the current folder, other filters and sort. It also applies to search before its 100-result limit. Sent mail to yourself can match. Outbox is excluded.</p>
           <p id="list-coverage" class="list-filter-note" role="status"></p>
-          <div id="search-scope" hidden>
+          <details id="search-dates">
+            <summary id="search-dates-summary">Search dates</summary>
+            <label for="search-date-from">Start date</label>
+            <input id="search-date-from" type="date" form="search-form" aria-describedby="search-dates-help" />
+            <label for="search-date-through">End date</label>
+            <input id="search-date-through" type="date" form="search-form" aria-describedby="search-dates-help" />
+            <button type="submit" form="search-form" class="ghost">Search</button>
+            <button type="button" id="search-dates-clear" class="ghost">Clear dates</button>
+            <p id="search-dates-help" class="list-filter-note">Dates include both endpoints in your local time zone. Messages with an unknown date are excluded when either date is set.</p>
+            <p id="search-dates-error" class="list-filter-note" role="alert"></p>
+          </details>
+          <details id="search-scope">
+            <summary>Search scope and saved searches</summary>
             <label class="sr" for="search-account">Search account</label>
             <select id="search-account" aria-label="Search account"></select>
+            <label class="sr" for="search-folder">Search folder</label>
+            <select id="search-folder" aria-label="Search folder"></select>
+            <button type="submit" form="search-form" class="ghost">Search this scope</button>
+            <div class="retrieval-controls">
+              <label class="sr" for="saved-search">Saved search</label>
+              <select id="saved-search" aria-label="Saved search"></select>
+              <button type="button" id="saved-search-run" class="ghost">Run</button>
+              <button type="button" id="saved-search-rename" class="ghost">Rename</button>
+              <button type="button" id="saved-search-delete" class="ghost">Delete</button>
+            </div>
+            <form id="saved-search-form" class="retrieval-controls" hidden>
+              <label class="sr" for="saved-search-name">Search name</label>
+              <input id="saved-search-name" maxlength="80" placeholder="Search name" autocomplete="off" required />
+              <button type="submit" id="saved-search-confirm" class="ghost">Save search</button>
+              <button type="button" id="saved-search-cancel" class="ghost">Cancel</button>
+            </form>
+            <button type="button" id="saved-search-add" class="ghost" hidden>Save this search</button>
+            <p id="retrieval-status" class="list-filter-note" role="status"></p>
+            <button type="button" id="retrieval-cancel-reveal" class="ghost" hidden>Cancel locating message</button>
             <p id="local-search-help" class="list-filter-note">Entering Local Folders defaults to its separate search scope for saved subject, sender, To and plain text. An explicit connected-account scope stays selected until you enter a local folder again. It matches the entered phrase after Unicode normalization and lowercasing on both sides, preserving accents, and returns up to 100 results. The local reader Trash button follows all selected rows, including filter-hidden selections. All connected accounts and All Account Mail exclude local copies.</p>
             <details><summary>Search coverage</summary><p class="list-filter-note">Only downloaded mail is searched, across subject, sender, and available text. Older mail or complete bodies may not be downloaded. Sync history is set in Settings → Mail &amp; Sync (180 days, 365 days, or All); older cached mail may remain. All typed words must match word beginnings. Provider search syntax and attachment contents are not searched. Search ranks all matching candidates before its result limit; broad searches may still take time.</p><p id="search-rebuild-help" class="list-filter-note">Opening names local copy, journal recovery, schema, body metadata, search and final preparation phases, not an overall startup percentage. Body metadata work checks an 8 ms budget after each message, commits at most 64 rows before yielding and resumes remaining metadata on reopen. If the local index needs repair, the opening window shows preparation progress. Mail and search wait for verification; quitting keeps saved batches for the next open. Rebuilding uses downloaded mail and does not fetch mail. Work yields between batches, while a large message or disk call can still cause a pause.</p></details>
-          </div>
+          </details>
           <button type="button" class="ghost" id="filter-chip" hidden></button>
           <div id="selection-bar" class="selection-bar" hidden>
             <p id="selection-count">0 selected</p>
@@ -222,9 +260,23 @@
             <label class="sr" for="list-filter">Filter downloaded view</label>
             <input id="list-filter" data-testid="list-filter" type="search" aria-describedby="list-filter-help" placeholder="Filter downloaded view" autocomplete="off" spellcheck="false" />
             <button type="button" id="list-to-me" class="chip" data-filter="to-me" aria-pressed="false" aria-controls="message-list" aria-describedby="to-me-help" title="To includes this message's mailbox address. Cc, Bcc and aliases do not match." hidden>To Me</button>
+            <button type="button" id="list-has-files" class="chip" aria-pressed="false" aria-controls="message-list" hidden>Has files</button>
             <button type="button" class="ghost" id="mail-columns-open" aria-haspopup="dialog">Columns</button>
             <p class="sr" id="list-filter-help">Matches a case-insensitive literal phrase in sender, subject, and preview text across all downloaded messages in the selected folder or view, including Local Folders, before paging. In a local folder with zero matches, choose Search all Local Folders for this text to include saved plain-text bodies. Choose Back to filtered folder or clear the toolbar search to restore the folder filter. In an account’s Drafts folder, it also matches any saved To name or address, even when Recipient is hidden. Search and Outbox filter only their returned or loaded rows. Does not search the server or download older mail; Settings → Mail &amp; Sync controls sync history.</p>
           </div>
+          <details id="recipient-filter" hidden>
+            <summary id="recipient-filter-summary">Filter by recipient</summary>
+            <form id="recipient-filter-form" aria-label="Filter by recipient">
+              <label for="recipient-filter-address">Full email address</label>
+              <input id="recipient-filter-address" type="text" inputmode="email" maxlength="254" autocomplete="off" spellcheck="false" aria-describedby="recipient-filter-help" />
+              <label for="recipient-filter-field">Match in</label>
+              <select id="recipient-filter-field"><option value="either">To or Cc</option><option value="to">To</option><option value="cc">Cc</option></select>
+              <button type="submit" class="ghost">Apply</button>
+              <button type="button" id="recipient-filter-clear" class="ghost">Clear recipient</button>
+            </form>
+            <p id="recipient-filter-help" class="list-filter-note">Matches the full address in saved To or Cc, ignoring case.</p>
+            <p id="recipient-filter-error" class="list-filter-note" role="alert"></p>
+          </details>
           <button type="button" class="ghost local-filter-action" id="local-filter-search" hidden>Search all Local Folders for this text</button>
           <button type="button" class="ghost local-filter-action" id="local-filter-return" hidden>Back to filtered folder</button>
           <button type="button" class="chip" id="draft-recipients" aria-pressed="false" aria-controls="message-list" hidden>Show draft recipients</button>
@@ -234,7 +286,9 @@
         <div id="message-list" tabindex="0" aria-label="Downloaded messages" aria-describedby="mail-sort-help mail-view-help mail-selection-help"></div>
           <div id="list-paging" class="list-paging" role="group" aria-label="Message pages" hidden>
             <p id="list-page-status" class="list-filter-note" role="status"></p>
+            <p id="next-unread-status" class="list-filter-note" role="status" hidden></p>
             <div class="row">
+              <button type="button" id="next-unread" class="ghost" aria-controls="message-list">Next unread</button>
               <button type="button" class="ghost icon-label" id="list-prev" aria-label="Previous message page"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg><span class="sr">Previous</span></button>
               <button type="button" class="ghost icon-label" id="list-next" aria-label="Next message page"><span class="sr">Next</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg></button>
               <button type="button" class="ghost" id="list-sync-more" title="Continue downloading older messages within your Mail &amp; Sync history window" hidden>Load older messages</button>
@@ -324,6 +378,7 @@
         <button type="button" class="ghost icon-btn" id="calendar-next" aria-label="Next month" title="Next month">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
         </button>
+        <button type="button" class="ghost" id="calendar-go-to-date" aria-haspopup="dialog" aria-controls="calendar-date-dialog">Go to date…</button>
         <h2 id="calendar-heading">Calendar</h2>
         <span class="calendar-bar-spacer"></span>
         <label class="sr" for="calendar-account">Account</label>
@@ -346,6 +401,18 @@
       </div>
       <div id="calendar-detail" hidden></div>
     </section>
+    <dialog id="calendar-date-dialog" aria-labelledby="calendar-date-title">
+      <form id="calendar-date-form" novalidate>
+        <h2 id="calendar-date-title">Go to date</h2>
+        <label for="calendar-date-value">Date (YYYY-MM-DD)</label>
+        <input id="calendar-date-value" type="text" placeholder="2028-02-29" autocomplete="off" spellcheck="false" maxlength="10" aria-describedby="calendar-date-error" />
+        <p id="calendar-date-error" class="hint error" role="alert"></p>
+        <div class="row">
+          <button type="submit" class="primary">Go to date</button>
+          <button type="button" class="ghost" id="calendar-date-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="calendar-event-dialog" aria-labelledby="calendar-dialog-title">
       <form id="calendar-create" aria-describedby="calendar-save-note">
         <h2 id="calendar-dialog-title">Add event</h2>
@@ -370,6 +437,7 @@
         <input id="calendar-start" type="datetime-local" />
         <label for="calendar-end">End</label>
         <input id="calendar-end" type="datetime-local" />
+        <p id="calendar-overlap-status" class="hint" role="status"></p>
         <p id="calendar-form-status" role="alert" tabindex="-1"></p>
         <p id="calendar-save-note" class="hint">Cancel closes this editor, not a pending save or delete. Confirmed changes invalidate this mailbox's cached months. Retry unchanged creation in this editor to reuse the same provider operation; check the provider before starting another event after an uncertain result. Editing a timed event preserves each time you leave unchanged. Ambiguous local time edits need an explicit offset in the provider editor. Switching All day keeps the dates; an all-day end is exclusive. Switching back without changing the all-day range restores the previous times; otherwise timed defaults are 09:00/10:00.</p>
         <div class="row">
@@ -678,7 +746,7 @@
           </div>
         </div>
         <p class="hint" id="cli-note"></p>
-        <p class="hint" id="cli-mbox-help">MBOX import is available through the Import MBOX icon button beside Local Folders in the account list. It has no CLI command or bot operation; use the file, format and destination review in the app.</p>
+        <p class="hint" id="cli-mbox-help">MBOX import is available through the Import MBOX icon button beside Local Folders in the account list. It has no CLI command or bot operation; use the file, format and destination review in the app. Individual EML originals have a separate Import EML action in Local Folders.</p>
         <p class="hint" id="cli-timeline">Timelines are explicit desktop actions from Timeline beside Summary in an opened message's action bar, not bot operations, CLI commands or scheduled skills. This downloaded thread retains the lightweight mode. Case / client mode searches only the current account's downloaded mail; accumulate selected messages across token-prefix search rounds, classify Main / Background, Review selected mail and confirm before Generate. If the opened thread exceeds its capture limits, Case mode still supports a smaller explicit selection. Every search word must match subject, sender or indexed body (first 200,000 characters); Gmail query syntax and To/Cc search are unavailable. At most 100 results per query; limited queries and all coverage gaps are disclosed. Search never proves completeness. Independent To/Cc stay local evidence; addresses may still occur in body or focus. AI sends reviewed bodies/quoted history, subjects, sender names/addresses, mail timestamps/provenance, attachment names, optional focus and Main/Background selections to the saved destination when you choose Generate after reviewing the selected mail. Case overviews cite sources for status, follow-ups, gaps and mentioned dates; mail dates remain distinct. No task is automatically checked off. Cached source reading does not download or mark read. Unsupported/incomplete mail needs explicit omission acceptance. No automatic older-mail download. 1,000 messages / 200 threads are ceilings; lower run budgets apply. Preflight includes the complete request and optional focus. Failed runs show attempted AI request counts. An explicit retry revalidates the same source and sends the reviewed mail again. Case synthesis/retries share existing limits; the estimate covers initial extraction only. Closing cancels later requests; delivered data cannot be recalled. Opening the sheet, local search, source evidence, saved history and exports use no AI. HTML, Markdown, isolated PDF and public JSON require fresh export review. Thread schema 1.0.0 and Case schema 1.1.0 are both readable. No URL/webhook export. Run <code>npm run test:timeline</code> for synthetic privacy, selection, schema, source, extraction, export, persistence, consent and rendered-sheet checks; no real mail, credentials, AI requests or Electron GUI are used.</p>
         <p class="hint" id="cli-page-recovery">Compose attachment preparation, inert Undo recovery and Calendar retry identities are desktop operations; bot capabilities and permissions are unchanged. Calendar reauthorization uses the existing provider grant, separately from Google mail. These fixes do not expose calendar writes through the Node bot client.</p>
         <p class="hint" id="cli-folder-labels">Folders &amp; labels and Open in Mail are desktop actions. Label edits and Outlook moves use the selected message identity; ambiguous legacy Message-ID matches are refused. These fixes add no bot operations, command-line options or provider scopes.</p>
@@ -1038,6 +1106,10 @@
             <label for="compose-bcc">Bcc</label>
             <input id="compose-bcc" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
           </div>
+          <div class="row">
+            <button type="button" class="ghost field-toggle" id="compose-recipient-move-open" aria-haspopup="dialog" aria-controls="compose-recipient-move">Move recipient…</button>
+            <button type="button" class="ghost field-toggle" id="compose-recipient-move-undo" hidden>Undo recipient move</button>
+          </div>
           <div class="field-row">
             <label for="compose-subject">Subject</label>
             <input id="compose-subject" type="text" />
@@ -1083,6 +1155,12 @@
             <span class="compose-swatch" aria-hidden="true"></span>
             <input type="color" data-command="hiliteColor" value="#fff3a0" aria-label="Highlight" />
           </label>
+          <button type="button" id="compose-link-open" aria-label="Insert or edit link" title="Insert or edit link" aria-haspopup="dialog" aria-controls="compose-link">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"></path></svg>
+          </button>
+          <button type="button" id="compose-clear-format" aria-label="Clear text styles" title="Clear text styles">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h15M11 6 8 17m6-2 6 6m0-6-6 6M5 17h6"></path></svg>
+          </button>
           <button type="button" id="compose-find-open" aria-label="Find and replace" title="Find and replace" aria-expanded="false" aria-controls="compose-find-panel">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"></circle><path d="m16 16 4 4"></path></svg>
           </button>
@@ -1148,6 +1226,7 @@
         <details id="compose-editing-help"><summary>Editing and attachment help</summary>
           <p class="hint">Use A− and A+ to change font size one step at a time. Text color opens common colors, Default text color, and Custom…. Formatting applies to selected text or the next text you type. Use Command+Z on Mac or Ctrl+Z on Windows to undo an edit.</p>
           <p class="hint">Find &amp; Replace searches your editable message text, not its signature, quoted history or other fields. It ignores case and treats symbols literally. Use Command+F or Command+H on Mac, or Ctrl+F or Ctrl+H on Windows/Linux. An empty replacement deletes matching text. Undo reverses one replacement action.</p>
+          <p class="hint">Use Insert or edit link to change the display text and address together. For a link already in your draft, place the cursor inside it. Select text and choose Clear text styles to remove font, size, color and background while keeping emphasis, links and lists.</p>
           <p class="hint" id="compose-calendar-slots-help" hidden>In Reply or Reply All, choose Offer two times… and add two available half-hours from one or two dates. The options use the checked calendars for the From mailbox. Insert times adds the two lines at your message caret. Cancel leaves your draft as it was.</p>
           <p class="hint">In a new draft or reply, select an authored passage and right-click to choose Translate selection…. Review the languages, exact passage and saved AI destination before Translate. Review and edit the result before Replace selection. Undo restores the original text.</p>
           <p class="hint">Right-click an editable compose field, or use the context-menu key, for available spelling corrections and editing actions. Spelling depends on system dictionaries; no AI or automatic dictionary changes are used.</p>
@@ -1167,7 +1246,16 @@
           </select>
           <label for="schedule-at" id="schedule-at-label" hidden>Date and time</label>
           <input id="schedule-at" type="datetime-local" hidden />
-          <p class="hint" id="schedule-note">Sends while the app is open. If Morrow Mail is closed at that time, it sends the next time you open it.</p>
+          <div id="schedule-zone-row" hidden>
+            <label for="schedule-zone">Time zone</label>
+            <input id="schedule-zone" list="schedule-zone-options" placeholder="Computer time zone" autocomplete="off" />
+            <datalist id="schedule-zone-options"></datalist>
+          </div>
+          <div id="schedule-offset-row" hidden>
+            <label for="schedule-offset">Which occurrence?</label>
+            <select id="schedule-offset"></select>
+          </div>
+          <p class="hint" id="schedule-note" role="status">Sends while the app is open. If Morrow Mail is closed at that time, it sends the next time you open it.</p>
           <button type="button" class="primary" id="compose-schedule">Schedule send</button>
           </details>
         <div class="signature-head">
@@ -1185,6 +1273,37 @@
           <button type="button" class="ghost" id="compose-send-now" hidden>Send now</button>
           <button type="button" class="ghost" id="compose-save" aria-keyshortcuts="Control+S Meta+S">Save draft</button>
           <button type="button" class="ghost" id="compose-close">Close</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="compose-recipient-move" aria-labelledby="compose-recipient-move-title">
+      <form id="compose-recipient-move-form">
+        <h2 id="compose-recipient-move-title">Move recipient</h2>
+        <label for="compose-recipient-move-source">Source field</label>
+        <select id="compose-recipient-move-source" autofocus></select>
+        <label for="compose-recipient-move-address">Recipient</label>
+        <select id="compose-recipient-move-address" disabled></select>
+        <label for="compose-recipient-move-destination">Destination field</label>
+        <select id="compose-recipient-move-destination" disabled></select>
+        <p id="compose-recipient-move-status" class="hint" role="status"></p>
+        <div class="row">
+          <button type="button" class="ghost" id="compose-recipient-move-cancel">Cancel</button>
+          <button type="submit" class="primary" id="compose-recipient-move-confirm" disabled>Move recipient</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="compose-link" aria-labelledby="compose-link-title">
+      <form id="compose-link-form">
+        <h2 id="compose-link-title">Insert or edit link</h2>
+        <label for="compose-link-label">Display text</label>
+        <input id="compose-link-label" type="text" aria-describedby="compose-link-error" />
+        <label for="compose-link-address">Web or email address</label>
+        <input id="compose-link-address" type="text" inputmode="url" spellcheck="false" autocomplete="off" aria-describedby="compose-link-error" />
+        <p class="error" id="compose-link-error" role="status"></p>
+        <div class="row">
+          <button type="submit" class="primary">Apply link</button>
+          <button type="button" class="ghost" id="compose-link-remove" hidden>Remove link</button>
+          <button type="button" class="ghost" id="compose-link-cancel">Cancel</button>
         </div>
       </form>
     </dialog>
@@ -1499,9 +1618,10 @@
                 <p class="hint settings-inline-status" id="pref-schedule-status" role="status" hidden></p>
               </div>
               <div class="checks">
-                <p id="local-folders-help" class="hint">Local Folders stores complete messages and attachments on this computer. The plus (New local folder) and Import MBOX icon buttons beside its account-list heading have tooltips and keyboard focus. Use the message menu to Copy or Move to Local Folders; Move verifies the copy before putting the server original in Trash. Gmail affects all labels. Offline reading and local folder management remain available after disconnecting an account. Local copies are excluded from All Account Mail and All connected accounts search; choose Local Folders in search scope. Back up local-folders.sqlite with Morrow closed. Import MBOX… reviews mailbox exports, format and destination; stopped Thunderbird extensionless files are supported. From a completed job, choose Open original destination to view the folder if it still exists. .msf indexes and .sbd trees are unsupported. See Features → Local Folders and MBOX import for limits and recovery.</p>
+                <p id="local-folders-help" class="hint">Local Folders stores complete messages and attachments on this computer. The plus (New local folder) and Import MBOX icon buttons beside its account-list heading have tooltips and keyboard focus. Use the message menu to Copy or Move to Local Folders; Move verifies the copy before putting the server original in Trash. Gmail affects all labels. Offline reading and local folder management remain available after disconnecting an account. Local copies are excluded from All Account Mail and All connected accounts search; choose Local Folders in search scope. Back up local-folders.sqlite with Morrow closed. Import MBOX… reviews mailbox exports, format and destination; stopped Thunderbird extensionless files are supported. From a completed job, choose Open original destination to view the folder if it still exists. .msf indexes and .sbd trees are unsupported. In the selected-message menu, Export selected as MBOX… reviews the local originals before choosing a new archive filename. See Features → Local Folders, MBOX import and MBOX export for limits and recovery.</p>
                 <label class="check" for="pref-conversation"><input id="pref-conversation" type="checkbox" /> Conversation view</label>
                 <p id="conversation-copy-help" class="hint">Gmail label copies appear once per conversation within the same account. The selected folder copy stays selected; folder records remain stored. Different provider messages and messages without a reliable provider ID stay separate. A single message has no Earlier section.</p>
+                <label class="check" for="pref-keep-inbox-unread"><input id="pref-keep-inbox-unread" type="checkbox" /> Keep Inbox messages unread when opened from the list</label>
                 <label class="check" for="pref-images"><input id="pref-images" type="checkbox" checked aria-describedby="pref-images-help" /> Load remote images</label>
                 <p class="hint check-hint" id="pref-images-help">Remote images can include tracking pixels that report when and where you opened a message and may identify your device to the sender. This is on for new profiles. Turn it off to block remote images, including CSS and table backgrounds; Load remote content allows them for one message.</p>
                 <label class="check" for="pref-snooze"><input id="pref-snooze" type="checkbox" /> Snooze</label>
@@ -1993,15 +2113,19 @@
       <form id="mbox-form">
         <h2 id="mbox-title">Import MBOX to Local Folders</h2>
         <p class="hint" id="mbox-help">Copy exported or stopped Thunderbird mailbox files, including files without extensions. .msf indexes, .sbd trees, profiles and Maildir are unsupported. Source files stay unchanged. No provider upload or automatic mail actions run.</p>
+        <p class="hint" id="eml-help" hidden>Choose up to 20 individual .eml files, each up to 32 MiB. Originals and attachments stay in Local Folders. Source files stay unchanged and no automatic mail actions run.</p>
         <label for="mbox-history">Saved import jobs (latest 100)</label><select id="mbox-history"></select>
         <button type="button" class="ghost" id="mbox-pick">Choose files…</button><ul id="mbox-files" aria-label="Selected source files"></ul>
+        <p id="mbox-space" class="hint" role="status" hidden></p>
         <label for="mbox-folder">Local destination</label><select id="mbox-folder"></select>
         <details><summary>Create a destination folder</summary><label for="mbox-folder-name">New destination name</label><input id="mbox-folder-name" maxlength="200" autocomplete="off" /><button type="button" class="ghost" id="mbox-new-folder">Create folder</button></details>
-        <label for="mbox-variant">Source format</label><select id="mbox-variant" aria-describedby="mbox-format-help"><option value="mboxrd">mboxrd · Thunderbird / recursive From quoting</option><option value="mboxo">mboxo · single From quote (lossy legacy convention)</option></select>
-        <p class="hint" id="mbox-format-help">Choose the export's actual format; it cannot be inferred reliably. Ctime-style From separators required. mboxo uses a lossy legacy quoting convention; review the format details if unsure.</p>
-        <p class="hint" id="mbox-duplicate-help">Skip identical de-framed MIME bytes already imported to this destination, including receipts for mail later moved locally. Message-ID alone never merges mail. Other destinations keep independent copies. Line ending or header changes count as different content. Thunderbird read/star/reply/forward flags are mapped; deleted entries are skipped and Partial entries fail as incomplete. Other tags and profile settings are not imported.</p>
-        <p class="hint">A private source copy needs additional disk space. Stop/Escape retains saved mail. Continue resumes interrupted work after verification; restart never starts it automatically.</p>
-        <details><summary>Format details, limits and recovery</summary><p class="hint">mboxrd removes one quote from &gt;From and &gt;&gt;From body lines; mboxo removes one from &gt;From only. Content-Length variants are rejected. Ordinary From text stays intact.</p><p class="hint" id="mbox-limits">Up to 20 files / 100 GiB per job; 32 MiB per original message, 256 KiB per line/header block, 256 attachments. Jobs pause after 512 MiB or 10 minutes per run. Private snapshots remain until Remove snapshots, which ends recovery for failed input while preserving saved mail and your original files. Back up local-folders.sqlite with Morrow closed, plus mbox-imports for recovery. See Features → MBOX import for all limits.</p></details>
+        <div id="mbox-format">
+          <label for="mbox-variant">Source format</label><select id="mbox-variant" aria-describedby="mbox-format-help"><option value="mboxrd">mboxrd · Thunderbird / recursive From quoting</option><option value="mboxo">mboxo · single From quote (lossy legacy convention)</option></select>
+          <p class="hint" id="mbox-format-help">Choose the export's actual format; it cannot be inferred reliably. Ctime-style From separators required. mboxo uses a lossy legacy quoting convention; review the format details if unsure.</p>
+          <p class="hint" id="mbox-duplicate-help">Skip identical de-framed MIME bytes already imported to this destination, including receipts for mail later moved locally. Message-ID alone never merges mail. Other destinations keep independent copies. Line ending or header changes count as different content. Thunderbird read/star/reply/forward flags are mapped; deleted entries are skipped and Partial entries fail as incomplete. Other tags and profile settings are not imported.</p>
+          <p class="hint">A private source copy needs additional disk space. Stop/Escape retains saved mail. Continue resumes interrupted work after verification; restart never starts it automatically.</p>
+          <details><summary>Format details, limits and recovery</summary><p class="hint">mboxrd removes one quote from &gt;From and &gt;&gt;From body lines; mboxo removes one from &gt;From only. Content-Length variants are rejected. Ordinary From text stays intact.</p><p class="hint" id="mbox-limits">Up to 20 files / 100 GiB per job; 32 MiB per original message, 256 KiB per line/header block, 256 attachments. Jobs pause after 512 MiB or 10 minutes per run. Private snapshots remain until Remove snapshots, which ends recovery for failed input while preserving saved mail and your original files. Back up local-folders.sqlite with Morrow closed, plus mbox-imports for recovery. See Features → MBOX import for all limits.</p></details>
+        </div>
         <progress id="mbox-progress" aria-label="Committed input bytes" hidden></progress><p id="mbox-bytes" class="hint"></p>
         <p id="mbox-status" role="status" aria-live="polite"></p><ul id="mbox-errors" aria-label="Failed entry offsets"></ul>
         <p class="hint" id="mbox-result-hint" hidden>Moved originals stay in their current folders. Search Local Folders by subject or message text to find them.</p>
@@ -2039,6 +2163,7 @@
           </svg>
           <input id="move-picker-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by path" />
         </div>
+        <div id="move-picker-recent" role="group" aria-label="Recent destinations" hidden></div>
         <div id="move-picker-tree" role="tree" aria-label="Destinations"></div>
         <p id="move-picker-preview"></p>
         <div class="row">
@@ -2116,10 +2241,25 @@
           </div>
         </div>
         <p id="attachment-preview-arrange-status" class="hint" role="status" hidden></p>
+        <div class="image-preview-controls" role="group" aria-label="Image preview controls" hidden>
+          <div role="group" aria-label="Browse attached images">
+            <button type="button" class="ghost" data-image-previous aria-label="Previous image" aria-keyshortcuts="PageUp">Previous</button>
+            <button type="button" class="ghost" data-image-next aria-label="Next image" aria-keyshortcuts="PageDown">Next</button>
+          </div>
+          <div role="group" aria-label="Image zoom">
+            <button type="button" class="ghost" data-image-zoom-out aria-label="Zoom out">−</button>
+            <button type="button" class="ghost" data-image-zoom-in aria-label="Zoom in">+</button>
+            <button type="button" class="ghost" data-image-actual>Actual size</button>
+            <button type="button" class="ghost" data-image-fit>Fit</button>
+            <output class="hint" data-image-zoom aria-label="Zoom level"></output>
+          </div>
+          <p class="hint" role="status" data-image-count></p>
+        </div>
         <p id="attachment-preview-status" class="hint" role="status" hidden>Loading preview…</p>
         <div id="attachment-preview-stage" role="region" aria-label="Attachment preview" tabindex="0">
-          <img id="attachment-preview-image" alt="" hidden />
+          <div class="image-preview-content"><img id="attachment-preview-image" alt="" draggable="false" hidden /></div>
           <div id="attachment-preview-pages" hidden role="document" aria-label="PDF pages"></div>
+          <article id="attachment-preview-message" aria-label="Attached message" hidden></article>
         </div>
       </div>
     </dialog>
@@ -2188,11 +2328,44 @@
           <div class="preview-row"><dt>Subject</dt><dd id="compose-preview-subject"></dd></div>
           <div class="preview-row" id="compose-preview-files-row" hidden><dt>Files</dt><dd id="compose-preview-files"></dd></div>
         </dl>
+        <section id="compose-preview-recipient-changes" aria-labelledby="compose-preview-recipient-changes-title" hidden>
+          <h3 id="compose-preview-recipient-changes-title">Recipient changes</h3>
+          <ul id="compose-preview-recipient-changes-list"></ul>
+        </section>
+        <details id="compose-preview-recipient-domains">
+          <summary>Check recipient domains</summary>
+          <div class="recipient-domain-controls">
+            <label for="compose-preview-recipient-domains-input">Expected domains</label>
+            <p class="hint" id="compose-preview-recipient-domains-help">Check this preview’s To, Cc and Bcc on this device. Separate exact domains with spaces, commas, semicolons or line breaks. Clear the field to skip.</p>
+            <textarea id="compose-preview-recipient-domains-input" aria-describedby="compose-preview-recipient-domains-help compose-preview-recipient-domains-status" rows="2" autocomplete="off" spellcheck="false"></textarea>
+            <button type="button" class="ghost" id="compose-preview-recipient-domains-check">Check</button>
+            <p id="compose-preview-recipient-domains-status" role="status"></p>
+            <div id="compose-preview-recipient-domains-findings" role="region" aria-label="Recipient domain findings" tabindex="0" hidden></div>
+            <label class="check" id="compose-preview-recipient-domains-keep" hidden>
+              <input type="checkbox" /> Keep these recipients
+            </label>
+          </div>
+        </details>
         <section id="compose-preview-attachment-review" aria-labelledby="compose-preview-attachment-review-title" tabindex="-1" hidden>
           <h3 id="compose-preview-attachment-review-title">Check for missing attachments</h3>
           <p class="hint">These exact filenames are mentioned as attached but are not in Files. Cancel to edit or continue if the file list is intentional.</p>
           <ul id="compose-preview-attachment-review-items"></ul>
         </section>
+        <details id="compose-preview-attachment-ai" hidden>
+          <summary>Check attachments with AI</summary>
+          <div id="compose-preview-attachment-ai-review" class="preview-roster-controls" hidden>
+            <p class="hint">The saved AI connection receives the text below with instructions to classify attachment promises. Morrow compares filenames with Files on this device.</p>
+            <dl class="preview-meta">
+              <div class="preview-row"><dt>Saved AI destination</dt><dd id="compose-preview-attachment-ai-destination"></dd></div>
+              <div class="preview-row"><dt>Saved model</dt><dd id="compose-preview-attachment-ai-model"></dd></div>
+            </dl>
+            <label for="compose-preview-attachment-ai-source">Authored text shared with AI</label>
+            <textarea id="compose-preview-attachment-ai-source" rows="5" readonly></textarea>
+            <button type="button" class="ghost" id="compose-preview-attachment-ai-run">Run attachment check</button>
+          </div>
+          <p id="compose-preview-attachment-ai-status" role="status"></p>
+          <ul id="compose-preview-attachment-ai-findings"></ul>
+        </details>
         <div id="compose-preview-body" role="region" aria-label="Message preview" tabindex="0"></div>
         <details id="compose-preview-links" hidden>
           <summary>Review links <span id="compose-preview-link-count"></span></summary>
@@ -2244,7 +2417,13 @@
       </form>
     </dialog>
     <aside id="folder-operation-activity" class="folder-operation-activity" aria-label="Pending folder actions" hidden></aside>
-    <aside id="attachment-transfer-activity" class="attachment-task-list" data-attachment-tasks="all" aria-label="Attachment transfers" hidden></aside>
+    <aside id="attachment-transfer-activity" aria-label="Attachment transfers" hidden>
+      <div class="attachment-task-list" data-attachment-tasks="all" hidden></div>
+      <div id="attachment-saved-location" class="attachment-task" hidden>
+        <span id="attachment-saved-filename" role="status"></span>
+        <button type="button" id="attachment-reveal-location" class="ghost">Show in folder</button>
+      </div>
+    </aside>
     <script src="./motion.bundle.js"></script>
     <script src="../shared/compose-policy.js"></script>
     <script src="../shared/mail-context-owner.js"></script>
@@ -2270,19 +2449,35 @@
     <script src="./reader-attachment-save-list.js"></script>
     <script src="./forward-originals.js"></script>
     <script src="./compose-calendar-slots.js"></script>
+    <script src="./calendar-overlaps.js"></script>
     <script src="./reader-table-columns.js"></script>
     <script src="./reply-selection.js"></script>
     <script src="./reader-local-time.js"></script>
     <script src="./reader-calendar-selection.js"></script>
     <script src="./compose-bcc-roster.js"></script>
+    <script src="./compose-schedule-zone.js"></script>
+    <script src="./compose-draft-tools.js"></script>
+    <script src="./compose-recipient-review.js"></script>
+    <script src="./compose-recipient-move.js"></script>
     <script src="./compose-attachment-review.js"></script>
+    <script src="./compose-attachment-promises.js"></script>
     <script src="./sent-followup.js"></script>
     <script src="./compose-find.js"></script>
     <script src="./reader-checklist.js"></script>
+    <script src="./reader-quote-fold.js"></script>
+    <script src="./reader-presentation.js"></script>
+    <script src="./reader-find.js"></script>
+    <script src="./reader-position.js"></script>
+    <script src="./reader-links.js"></script>
+    <script src="./image-preview.js"></script>
+    <script src="../shared/attached-message-preview.js"></script>
     <script src="./compose-translation.js"></script>
     <script src="./mail-chips.js"></script>
     <script src="./mail-html-sanitizer.js"></script>
     <script src="./compose-format.js"></script>
+    <script src="./compose-selection-format.js"></script>
+    <script src="./mail-retrieval.js"></script>
+    <script src="./mail-triage.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>
