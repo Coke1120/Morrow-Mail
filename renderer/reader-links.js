@@ -33,7 +33,7 @@
     const links = [];
     // Read only the already-sanitized, rendered body, in its original DOM order.
     for (const link of root.querySelectorAll('a[href][target="_blank"]')) {
-      if (styleOf(link).visibility !== "visible"
+      if (link.closest(".reader-quote-fold:not([open])") || styleOf(link).visibility !== "visible"
         || !Array.from(link.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)) continue;
       let visible = true;
       for (let node = link; node; node = node.parentElement) {
