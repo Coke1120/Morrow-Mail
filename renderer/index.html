@@ -2260,7 +2260,13 @@
       </form>
     </dialog>
     <aside id="folder-operation-activity" class="folder-operation-activity" aria-label="Pending folder actions" hidden></aside>
-    <aside id="attachment-transfer-activity" class="attachment-task-list" data-attachment-tasks="all" aria-label="Attachment transfers" hidden></aside>
+    <aside id="attachment-transfer-activity" aria-label="Attachment transfers" hidden>
+      <div class="attachment-task-list" data-attachment-tasks="all" hidden></div>
+      <div id="attachment-saved-location" class="attachment-task" hidden>
+        <span id="attachment-saved-filename" role="status"></span>
+        <button type="button" id="attachment-reveal-location" class="ghost">Show in folder</button>
+      </div>
+    </aside>
     <script src="./motion.bundle.js"></script>
     <script src="../shared/compose-policy.js"></script>
     <script src="../shared/mail-context-owner.js"></script>

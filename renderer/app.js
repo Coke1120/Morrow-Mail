@@ -10806,6 +10806,43 @@ function attachmentTaskCopy(task) {
   return `${task.label}: ${phases[task.phase] || "Waiting…"}${bytes}${file}`;
 }
 
+let attachmentSavedLocation = null;
+let attachmentSavedTimer;
+let latestAttachmentSaveId;
+
+function paintAttachmentActivity() {
+  const activity = $("attachment-transfer-activity");
+  const tasks = activity?.querySelector?.(".attachment-task-list");
+  if (tasks) activity.hidden = tasks.hidden && !attachmentSavedLocation;
+}
+
+function paintSavedAttachmentLocation() {
+  const row = $("attachment-saved-location");
+  if (!row) return;
+  const receipt = attachmentSavedLocation;
+  const button = $("attachment-reveal-location");
+  row.hidden = !receipt;
+  $("attachment-saved-filename").textContent = receipt ? "Saved " + receipt.filename : "";
+  button.disabled = !receipt;
+  button.setAttribute("aria-label", receipt ? "Show " + receipt.filename + " in folder" : "Show in folder");
+  button.onclick = receipt ? async () => {
+    button.disabled = true;
+    try { await call("mail:revealSavedAttachment", { token: receipt.token }); }
+    catch (error) { showStatus(error.message, true); }
+    finally { if (attachmentSavedLocation === receipt) showSavedAttachmentLocation(null); }
+  } : null;
+  paintAttachmentActivity();
+}
+
+function showSavedAttachmentLocation(receipt) {
+  clearTimeout(attachmentSavedTimer);
+  attachmentSavedLocation = receipt?.token && receipt.filename ? receipt : null;
+  if (attachmentSavedLocation) {
+    attachmentSavedTimer = setTimeout(() => showSavedAttachmentLocation(null), receipt.expiresInMs);
+  }
+  paintSavedAttachmentLocation();
+}
+
 function paintAttachmentTasks() {
   for (const list of document.querySelectorAll(".attachment-task-list")) {
     list.replaceChildren();
@@ -10821,6 +10858,7 @@ function paintAttachmentTasks() {
     }
     list.hidden = !list.childNodes.length;
   }
+  paintAttachmentActivity();
 }
 
 function cancelAttachmentTask(task) {
@@ -10841,6 +10879,10 @@ function startAttachmentTask(channel, email, files, label, accountId, rename) {
   if (existing && !existing.cancelRequested) return existing;
   const task = { requestId: crypto.randomUUID(), viewKey, label, filename: prepare ? (forward ? "Forward attachments" : "Draft attachments") : zip ? "Attachments ZIP" : files[0].filename || "Attachment", phase: "queued", done: false, key };
   attachmentTasks.set(key, task);
+  if (channel === "mail:downloadAttachment") {
+    latestAttachmentSaveId = task.requestId;
+    showSavedAttachmentLocation(null);
+  }
   const off = typeof api.on === "function" ? api.on("mail:attachmentProgress", value => {
     if (value?.requestId !== task.requestId || task.done) return;
     Object.assign(task, { phase: value.phase, loaded: value.loaded, cached: value.cached, index: value.index, count: value.count }); paintAttachmentTasks();
@@ -10851,7 +10893,12 @@ function startAttachmentTask(channel, email, files, label, accountId, rename) {
     ...(draft ? { draftRevision: email.draftRevision } : forward ? { accountId: email.accountId, attachmentIds: ids } : zip ? { attachmentIds: ids } : { attachmentId: files[0].id, filename: files[0].filename }) };
   if (rename) Object.assign(params, { renameStem: rename.stem, folderId: rename.folderId, bodyEpoch: rename.bodyEpoch,
     attachmentId: String(files[0].id), filename: files[0].filename || "attachment" });
-  task.promise = call(channel, params).finally(() => {
+  task.promise = call(channel, params).then(result => {
+    if (channel === "mail:downloadAttachment" && task.requestId === latestAttachmentSaveId) {
+      showSavedAttachmentLocation(result?.savedLocation);
+    }
+    return result;
+  }).finally(() => {
     task.done = true; off?.(); if (attachmentTasks.get(key) === task) attachmentTasks.delete(key); paintAttachmentTasks();
   });
   paintAttachmentTasks(); return task;

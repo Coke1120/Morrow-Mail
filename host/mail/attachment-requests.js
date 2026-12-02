@@ -1,6 +1,7 @@
 "use strict";
 const { randomUUID } = require("node:crypto");
 const { cancelled } = require("./attachment-cache");
+const { createSavedAttachmentLocations } = require("./saved-attachment-location");
 
 function createAttachmentRequests() {
   const owners = new Map();
@@ -31,7 +32,7 @@ function createAttachmentRequests() {
     bucket.jobs.set(id, job);
     return job;
   }
-  return { begin, cancel(id, owner = null) {
+  return { begin, savedLocations: createSavedAttachmentLocations(), cancel(id, owner = null) {
     const job = owners.get(owner)?.jobs.get(id);
     if (job) job.controller.abort(cancelled());
     return !!job;

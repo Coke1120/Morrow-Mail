@@ -4321,6 +4321,8 @@ async function attachmentOperation(channel, params, owner, frame) {
   try {
     request = attachmentRequests.begin(params, owner);
     const zip = channel === "mail:downloadAttachmentsZip";
+    const saveLocation = channel === "mail:downloadAttachment"
+      ? attachmentRequests.savedLocations.capture(owner, frame, attachmentReaderUrl) : null;
     const selection = attachmentSelection(params, zip);
     if (!selection || !selection.files.length) return fail("not-found", "That attachment is no longer available.");
     const { row, files } = selection;
@@ -4375,9 +4377,10 @@ async function attachmentOperation(channel, params, owner, frame) {
     // A started write can finish after cancellation; never launch an external
     // application or report a stale request as current after this await.
     request.report({ phase: "waitingToSave" });
-    await queueAttachmentWrite(request.signal, () => {
+    const savedStat = await queueAttachmentWrite(request.signal, () => {
       assertCurrent();
       request.report({ phase: "writing" });
+      if (saveLocation) return saveLocation.write(target, data, !!namedSource);
       return fs.promises.writeFile(target, data, { mode: 0o600, ...(namedSource ? { flag: "wx" } : {}) });
     });
     assertCurrent();
@@ -4386,6 +4389,7 @@ async function attachmentOperation(channel, params, owner, frame) {
       const opened = await require("electron").shell.openPath(target);
       if (opened) return fail("open", opened);
     }
+    if (saveLocation) return ok({ savedLocation: saveLocation.finish(target, savedStat) });
     return ok({ path: target });
   } catch (error) {
     if (request?.signal.aborted || error?.code === "cancelled" || error?.name === "AbortError") return fail("cancelled", "cancelled");
@@ -4394,6 +4398,15 @@ async function attachmentOperation(channel, params, owner, frame) {
     }
     return fail(error?.code || "attachment", remote.explain(error));
   } finally { request?.finish(); }
+}
+
+async function revealSavedAttachment(params, event) {
+  try {
+    return ok(await attachmentRequests.savedLocations.reveal(event?.sender, event?.senderFrame, attachmentReaderUrl,
+      params, target => require("electron").shell.showItemInFolder(target)));
+  } catch {
+    return fail("saved-location-unavailable", "This save location is no longer available. The file may have moved or changed.");
+  }
 }
 
 async function prepareForward(params, owner) {
@@ -5375,6 +5388,7 @@ function answer(channel, args, event) {
   if (channel === "mail:crossMailboxCopy") return crossMailboxCopyAnswer(params || {});
   if (channel === "mail:crossMailboxMove") return crossMailboxMoveAnswer(params || {}, event);
   if (channel === "mail:attachmentSaveList") return attachmentSaveListAnswer(params, event);
+  if (channel === "mail:revealSavedAttachment") return revealSavedAttachment(params, event);
   let assertContextCurrent;
   try { assertContextCurrent = contextMessageAdmission(channel, params); }
   catch (error) { return fail(error.code || "invalid_context", error.message); }
