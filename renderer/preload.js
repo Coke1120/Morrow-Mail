@@ -173,6 +173,7 @@ const INVOKE = [
   "mail:suggestRecipients",
   "mail:listThreadMessages",
   "mail:downloadAttachment",
+  "mail:revealSavedAttachment",
   "mail:downloadAttachmentsZip",
   "mail:attachmentSaveList",
   "mail:fetchAttachmentBytes",
