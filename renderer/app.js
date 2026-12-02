@@ -10328,6 +10328,7 @@ function renderBody(pane, email, refresh) {
   let choice = plainBodyViews.get(pane);
   if (!choice || choice.key !== key) { choice = { key, plain: false }; plainBodyViews.set(pane, choice); }
   const body = document.createElement("div");
+  let presentBody;
   const paint = () => {
     if (pane.id === "reader") window.morrowReaderLinks?.clear();
     body.replaceChildren();
@@ -10358,6 +10359,7 @@ function renderBody(pane, email, refresh) {
         window.morrowReaderLinks?.mount(wrapper, current);
       }
     }
+    presentBody?.(wrapper);
   };
   if (email?.htmlBody && email?.textBody?.trim()) {
     const toggle = document.createElement("button");
@@ -10365,6 +10367,9 @@ function renderBody(pane, email, refresh) {
     const label = () => { toggle.textContent = choice.plain ? "Show HTML version" : "Show plain-text version"; toggle.setAttribute("aria-pressed", String(choice.plain)); };
     toggle.addEventListener("click", () => { choice.plain = !choice.plain; label(); paint(); });
     label(); controls.appendChild(toggle);
+  }
+  if (pane.id === "reader" && !email.isDraft && !email.outbox) {
+    presentBody = window.morrowReaderPresentation?.mount(controls, () => readable(email));
   }
   pane.appendChild(body);
   paint();
