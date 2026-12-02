@@ -96,8 +96,8 @@ function createLocalMessageLinks({ profileDir, readProof }) {
   const context = Buffer.from(PREFIX + profile, "utf8");
   const proofPattern = /^[a-f0-9]{64}$/;
 
-  function currentProof(accountId, messageId) {
-    const proof = readProof({ accountId, messageId });
+  function currentProof(accountId, messageId, bodyEpoch) {
+    const proof = readProof(bodyEpoch === undefined ? { accountId, messageId } : { accountId, messageId, bodyEpoch });
     if (isPromise(proof)) {
       // Resolution must stay synchronous through the final identity check.
       proof.catch(() => {});
@@ -108,9 +108,9 @@ function createLocalMessageLinks({ profileDir, readProof }) {
 
   function mint(target) {
     try {
-      const { accountId, messageId } = target ?? {};
+      const { accountId, messageId, bodyEpoch } = target ?? {};
       if (!identifier(accountId) || !identifier(messageId)) return null;
-      const proof = currentProof(accountId, messageId);
+      const proof = currentProof(accountId, messageId, bodyEpoch);
       if (!proof) return null;
       const plaintext = Buffer.from(JSON.stringify([accountId, messageId, proof]), "utf8");
       if (plaintext.length + IV_BYTES + TAG_BYTES > MAX_ENVELOPE_BYTES) return null;

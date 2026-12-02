@@ -14,6 +14,7 @@ const { init: initMail, answer: mailAnswer, startBackgroundSync, resolveResumedD
   localMessageLinkProof, readLocalMessageLink, dataFile: mailDataFile } = require("./mail/engine");
 const { SCHEME: MESSAGE_LINK_SCHEME, createLocalMessageLinks } = require("./local-message-link");
 const COPY_LOCAL_MESSAGE_LINK = "reader:copyLocalMessageLink";
+const { COPY_CHANNEL: COPY_MAIL_LIST_TABLE, createCopyMailListTable } = require("./mail-list-table");
 const PRIVATE_READER_CHECKLIST = "reader:privateChecklist";
 const CLEAR_LOCAL_MESSAGE_LINK = "reader:clearLocalMessageLink";
 const { startupFailureDialog, startupStatusHtml, startupProgressScript, isStartupExternalUrl } = require("./startup-error");
@@ -1080,6 +1081,14 @@ app.whenReady().then(async () => {
       icon: APP_ICON,
       backgroundColor: () => (shellSession && shellSession.mode === "asar" ? "#193c34" : "#e7f0e4"),
     }).register();
+    const isBundledShellFrame = event => shellSession?.mode === "bundled" && fromShellFrame(shellWindow, event) &&
+      event.senderFrame.url === require("node:url").pathToFileURL(FIRST_PARTY_HTML).href;
+    ipcMain.handle(COPY_MAIL_LIST_TABLE, createCopyMailListTable({
+      allowed: event => isBundledShellFrame(event) && !updateGate.closed,
+      mint: target => messageLinks?.mint(target),
+      canOpenLinks: () => !app.isPackaged || process.platform !== "win32" || registerWindowsMessageLink(),
+      writeText: value => clipboard.writeText(value),
+    }));
     readerHost = readerWindows.createReaderHost({
       getParent: () => shellWindow,
       preloadFile: () => shellSession && shellSession.preloadFile,
@@ -1087,8 +1096,7 @@ app.whenReady().then(async () => {
       htmlFile: FIRST_PARTY_HTML,
       icon: APP_ICON,
       backgroundColor: () => (shellSession && shellSession.mode === "asar" ? "#193c34" : "#e7f0e4"),
-      isShellFrame: event => shellSession?.mode === "bundled" && fromShellFrame(shellWindow, event) &&
-        event.senderFrame.url === require("node:url").pathToFileURL(FIRST_PARTY_HTML).href,
+      isShellFrame: isBundledShellFrame,
       copyLocalLink: copyLocalMessageLink,
       privateChecklist: (source, params) => updateGate.run(() => require("./mail/engine").privateChecklist(source, params)),
     });

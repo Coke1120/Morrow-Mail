@@ -8816,6 +8816,8 @@ function paintSelectionBar(shownById) {
   const outlook = $("selection-outlook");
   if (labels) labels.hidden = provider !== "gmail" || !model.add.length;
   if (outlook) outlook.hidden = !model.outlook.length;
+  const copy = $("selection-copy-table");
+  if (copy) copy.disabled = !selected;
   if (wasHidden) {
     const motion = motionApi();
     if (motion) {
@@ -15044,6 +15046,21 @@ function selectionButton(id, label, paths, run) {
   return button;
 }
 
+async function copySelectionAsTable() {
+  const selected = new Set(state.selectedIds);
+  const rows = state.view === "mail" && !state.outbox ? shownEmails().filter(row => selected.has(String(row.id))) : [];
+  if (!rows.length) return showStatus("Select messages visible in this list to copy as a table.", true);
+  const result = await api.invoke("mail-list:copyAsTable", rows.map(email => ({
+    from: email.from || email.fromAddress || "",
+    subject: email.subject || "",
+    received: email.received ?? (email.dateSource === "received" ? email.date : null),
+    link: localMessageLinkUnavailable(email) ? null
+      : { accountId: email.accountId, messageId: email.id, bodyEpoch: email.bodyEpoch },
+  })));
+  if (!result?.ok) throw new Error(result?.message || "Could not copy the selected messages.");
+  showStatus(`Copied ${result.count} ${result.count === 1 ? "row" : "rows"} as a table.`);
+}
+
 function wireSelection() {
   $("filter-chip").addEventListener("click", () => { clearListFilterInput(); applyListFilter(); });
   $("local-filter-search")?.addEventListener("click", startLocalFilterSearch);
@@ -15096,7 +15113,9 @@ function wireSelection() {
   labels.hidden = true;
   labels.setAttribute("aria-haspopup", "dialog");
   labels.title = "Edit Gmail labels";
-  bar.append(labels, selectionButton("selection-clear", "Clear", clear, () => commitSelection(clearListSelection())));
+  const table = ["M3 4h18v16H3z", "M3 10h18", "M11 4v16"];
+  bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable),
+    selectionButton("selection-clear", "Clear", clear, () => commitSelection(clearListSelection())));
   const selectAll = $("select-visible");
   if (selectAll) {
     selectAll.addEventListener("change", () => {
@@ -31539,6 +31558,15 @@ function wire() {
     session: () => state.composeSession,
     notify: message => setComposeStatus(message, true),
   });
+  window.morrowComposeTablePaste?.mount({
+    compose: $("compose"), editor: $("compose-editor"), toolbar: $("compose-format"),
+    available: () => $("compose").open && ["compose", "compose-paste-table"].includes(topOpenDialog()?.id)
+      && !composeActionsLocked() && !state.composePartialReceipt && $("compose-editor").isContentEditable,
+    owner: () => $("compose").open ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
+    authored: window.morrowComposeSelectionFormat.authored,
+    rememberRange: rememberEditorRange, restoreRange: restoreEditorRange,
+    notify: message => setComposeStatus(message, true),
+  });
   if (isComposeWindow()) window.morrowComposeTranslation?.mount({
     editor: $("compose-editor"), invoke: params => api.invoke("compose:translateSelection", params), sync: syncComposePlainFromEditor,
     notify: message => setComposeStatus(message, true),
@@ -31614,7 +31642,7 @@ function wire() {
         else closeDialog("quit-scheduled");
         return;
       }
-      if (dialog.id === "compose-link" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
+      if (dialog.id === "compose-link" || dialog.id === "compose-paste-table" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
       if (dialog.id === "connect") {
         event.preventDefault();
         dismissConnect();
