@@ -21,6 +21,7 @@ const accounts = ["events", "residents"].map(id => ({ id, email: id + "@fixture.
 const anchor = "Collection timetable: the shuttle leaves the east entrance at nine.";
 const decoy = "An invisible preview that disappears on refresh.";
 const clipped = text => `<div style="height:1px;overflow:hidden"><p style="margin:36px 0 0">${text}</p></div>`;
+const selfClipped = `<p style="height:1px;overflow:hidden"><br>${anchor}</p>`;
 const before = Array.from({ length: 18 }, (_row, index) => `Earlier instructions for checkpoint ${index}.`);
 const after = Array.from({ length: 35 }, (_row, index) => `Later instructions for checkpoint ${index}.`);
 const header = { folderId: "INBOX", bodyEpoch: 0, bodyVersion: 1, bodyComplete: true, unread: false,
@@ -50,7 +51,7 @@ async function wait(win, expression) {
 async function offset(win, move = false) {
   return run(win, `(() => {
     const reader = document.getElementById("reader");
-    const target = [...reader.querySelectorAll(".body > p")].find(node => node.textContent === ${JSON.stringify(anchor)} && node.getClientRects().length);
+    const target = [...reader.querySelectorAll(".body > p")].find(node => node.textContent === ${JSON.stringify(anchor)} && !node.querySelector("br") && node.getClientRects().length);
     const top = reader.getBoundingClientRect().top + reader.clientTop;
     if (${move}) reader.scrollTop += target.getBoundingClientRect().top - top - 4;
     return { expected: 4, offset: target.getBoundingClientRect().top - top, scroll: reader.scrollTop, height: reader.clientHeight };
@@ -62,7 +63,7 @@ function edit(row, version, ambiguous = false) {
   if (row.htmlBody) {
     const prefix = '<p style="display:none">' + anchor + '</p>' + added.map(text => `<p>${text}</p>`).join("");
     const withoutPreview = row.htmlBody.replace(clipped(decoy), "");
-    return { ...row, bodyVersion: version, htmlBody: prefix + clipped(anchor) + withoutPreview + (ambiguous ? `<p>${anchor}</p>` : "") };
+    return { ...row, bodyVersion: version, htmlBody: prefix + clipped(anchor) + selfClipped + withoutPreview + (ambiguous ? `<p>${anchor}</p>` : "") };
   }
   return { ...row, bodyVersion: version, textBody: [...added, row.textBody, ...(ambiguous ? [anchor] : [])].join("\n\n") };
 }
@@ -99,6 +100,21 @@ async function exercise(win, row, useReload) {
   }
   await wait(win, "state.email?.bodyVersion === 2 && !pendingOpenId");
   await delay(50);
+  if (row.htmlBody) {
+    const clippedText = await run(win, `(() => {
+      const paragraph = [...$("reader").querySelectorAll(".body > p")].find(node => node.querySelector("br")
+        && node.textContent === ${JSON.stringify(anchor)});
+      const range = document.createRange();
+      range.selectNodeContents(paragraph.lastChild);
+      const box = paragraph.getBoundingClientRect();
+      const text = range.getBoundingClientRect();
+      return { boxTop: box.top, clipBottom: box.top + paragraph.clientTop + paragraph.clientHeight,
+        textTop: text.top, textBottom: text.bottom, overflow: getComputedStyle(paragraph).overflowY };
+    })()`);
+    assert(clippedText.boxTop < clippedText.clipBottom && clippedText.textTop >= clippedText.clipBottom
+      && clippedText.textBottom > clippedText.textTop && clippedText.overflow === "hidden", JSON.stringify(clippedText));
+    console.log("self-clipped-range", JSON.stringify({ ...clippedText, ...await offset(win) }));
+  }
   const restored = await positioned(win, useReload ? "explicit reload holds the anchor offset" : "bodyUpdated holds the anchor offset");
   if (row.htmlBody) {
     assert(restored.scroll - initial.scroll > initial.height, "the target was outside the old Reader viewport");
