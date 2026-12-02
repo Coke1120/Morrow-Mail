@@ -1,0 +1,6 @@
+{
+  "id": "pdf-preview-controls",
+  "title": "Navigate, find and rotate pages in attachment PDFs",
+  "category": "Mail",
+  "blurb": "Open a PDF attachment in Preview and enter a physical page number to jump there. Find searches the open document’s embedded text. Use the previous and next match buttons to review the matching page and extracted text. Results report checked pages and pages without extractable text. Scanned pages have no OCR. Rotate the current page left or right for this preview only. Close returns to the message, and Save or Open still uses the original PDF."
+}
