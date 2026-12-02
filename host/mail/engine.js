@@ -727,11 +727,6 @@ function publicAttachment(item) {
 
 function listRow(row, generations, memberships, includeDraftTo = false) {
   const attachments = db.jsonList(row.attachments_json).map(publicAttachment);
-  // Older outgoing copies counted every MIME part. Local storage identifies
-  // our outgoing metadata, without reinterpreting a provider's attachment bit.
-  const inlineOutgoingOnly = row.has_attachments === 1 && attachments.length > 0
-    && attachments.every(file => file.storageUrl)
-    && !db.hasOutgoingFileAttachments(attachments);
   const recipientHeaders = JSON.parse(row.recipient_headers_json || "{}");
   delete recipientHeaders.followupReply;
   delete recipientHeaders.followupConfirmedRecipient;
@@ -772,7 +767,7 @@ function listRow(row, generations, memberships, includeDraftTo = false) {
     forwarded: row.forwarded == null ? null : row.forwarded === 1,
     actionGeneration: generations instanceof Map ? generations.get(row.id) || 0 : actions.generationOf(row.id),
     isDraft: row.is_draft === 1,
-    hasAttachments: row.has_attachments === 1 && !inlineOutgoingOnly,
+    hasAttachments: db.hasListFileAttachments(row.has_attachments, attachments),
     unifiedCategory: "primary",
     providerCategory: "primary",
     platform: "imap",
@@ -1303,7 +1298,7 @@ function listPayload(params) {
 
 function cachedList(params) {
   const payload = listPayload(params);
-  if (!params?.exactRecipient) scheduleVisibleBodyPrefetch(payload.emails);
+  if (!params?.exactRecipient && !params?.cacheOnly && !params?.filterAttachments) scheduleVisibleBodyPrefetch(payload.emails);
   return { ...payload, sync: publicSync(params) };
 }
 
@@ -3517,6 +3512,7 @@ function searchLocal(params) {
     sortBy: query.sortBy,
     sortDirection: query.sortDirection,
     accountId: query.accountId || null,
+    folderId: query.folderId || null,
     limit: query.limit,
     filterToMe: query.filterToMe === true,
   }, { headersOnly: true }));
@@ -5570,7 +5566,14 @@ function answer(channel, args, event) {
     case "mail:listFromCache":
     case "mail:listWindowRead":
     case "mail:loadMoreAggregate":
-      if (params && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
+      if (params?.revealId) {
+        const row = db.messageById(params.revealId, { headersOnly: true });
+        if (!row || row.account_id !== params.accountId || row.folder_path !== params.folderId
+            || !db.folderByPath(params.accountId, params.folderId)) {
+          return fail("email-gone", "This message or folder is no longer available in downloaded mail.");
+        }
+      }
+      if (params && !params.cacheOnly && !params.filterAttachments && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
         noteActive(params.accountId, params.folderId);
       }
       return ok(cachedList(params));
@@ -5652,6 +5655,10 @@ function answer(channel, args, event) {
     case "mail:ops:getNetworkState":
       return ok({ state: "connected" });
     case "mail:searchLocal":
+      if ((params?.accountId && !db.accountById(params.accountId))
+          || (params?.folderId && (!params.accountId || !db.folderByPath(params.accountId, params.folderId)))) {
+        return fail("search_scope", "The search account or folder is unavailable. Choose an available scope and search again.");
+      }
       return ok(searchLocal(params || {}));
     case "mail:search":
       return (async () => {

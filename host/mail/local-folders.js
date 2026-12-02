@@ -191,6 +191,9 @@ function createLocalStore(file, { database = Database } = {}) {
   }
   function list(params = {}) {
     folder(params.folderId || ARCHIVE_ID);
+    if (params.revealId && !sql.prepare("SELECT 1 FROM messages WHERE id=? AND folder_id=?").get(params.revealId, params.folderId)) {
+      throw new Error("This message or folder is no longer available in downloaded mail.");
+    }
     const rules = ["folder_id=@folder"], args = { folder: params.folderId || ARCHIVE_ID };
     if (params.filterUnread) rules.push("unread=1");
     if (params.filterFlagged) rules.push("starred=1");
@@ -226,6 +229,7 @@ function createLocalStore(file, { database = Database } = {}) {
     return save(digest(JSON.stringify([id, existing.raw_sha])), destination, { raw: existing.raw, info, body, files }, message(id));
   }
   function search(params = {}) {
+    if (params.folderId) folder(params.folderId);
     const dates = dateConditions(dateBounds(params), "json_extract(info,'$.date')", "json_extract(info,'$.dateSource')");
     const query = searchText(params.query).trim();
     if (!query) return [];
@@ -233,8 +237,9 @@ function createLocalStore(file, { database = Database } = {}) {
       (instr(morrow_local_search_text(json_extract(info,'$.subject')),?)>0 OR instr(morrow_local_search_text(json_extract(info,'$.from')),?)>0
       OR instr(morrow_local_search_text(json_extract(info,'$.to')),?)>0 OR instr(morrow_local_search_text(json_extract(body,'$.textBody')),?)>0)
       ${params.filterToMe ? "AND json_extract(info,'$.toMe')=1" : ""}
+      ${params.folderId ? "AND folder_id=?" : ""}
       ${dates.clauses.length ? "AND " + dates.clauses.join(" AND ") : ""}
-      ORDER BY ${ordering(params)} LIMIT 100`).all(query, query, query, query, ...dates.params);
+      ORDER BY ${ordering(params)} LIMIT 100`).all(query, query, query, query, ...(params.folderId ? [params.folderId] : []), ...dates.params);
     return rows.map(row => message(row.id, false));
   }
   function ordering(params) {
