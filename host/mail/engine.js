@@ -758,6 +758,7 @@ function listRow(row, generations, memberships, includeDraftTo = false) {
     ...(membership ? { labelIds: db.jsonList(membership.labels_json) } : {}),
     subject: listText(row.subject),
     snippet: listText(row.snippet),
+    ...(row.searchPreview ? { searchPreview: row.searchPreview } : {}),
     from: row.from_display_name && bareSender ? composePolicy.senderPreview(bareSender, row.from_display_name) : row.from_addr || "",
     to: includeDraftTo ? listFilter.savedTo(row.to_json) : db.jsonList(row.to_json),
     cc: db.jsonList(row.cc_json),
@@ -3541,7 +3542,7 @@ function searchLocal(params) {
     folderId: query.folderId || null,
     limit: query.limit,
     filterToMe: query.filterToMe === true,
-  }, { headersOnly: true }));
+  }, { headersOnly: true, includeSearchPreview: query.includeSearchPreview === true }));
 }
 
 async function searchRemote(params) {
