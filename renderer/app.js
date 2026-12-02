@@ -10793,6 +10793,7 @@ let attachmentPreviewEmailId = "";
 let attachmentPreviewAbort = null;
 let attachmentPreviewRequest = null;
 let attachmentPreviewFileId = "";
+let imageAttachmentPreview;
 let pdfPreviewLoader = null;
 const attachmentTasks = new Map();
 const PDF_PREVIEW_SOURCE_CHANGED = "The attachment list changed. Reopen the PDF to save it.";
@@ -10975,6 +10976,7 @@ async function arrangePdfReaders() {
 
 function clearAttachmentPreview() {
   updatePdfPreviewHeader(null);
+  if (imageAttachmentPreview?.active()) imageAttachmentPreview.clear();
   attachmentPreviewToken += 1;
   attachmentPreviewEmailId = "";
   attachmentPreviewFileId = "";
@@ -11010,6 +11012,7 @@ function clearAttachmentPreview() {
 function closeAttachmentPreview() {
   const dialog = $("attachment-preview");
   if (!dialog || !dialog.open) return;
+  if (imageAttachmentPreview?.active()) cancelAttachmentTask(attachmentPreviewRequest);
   dialog.close();
 }
 
@@ -11027,6 +11030,10 @@ function finishAttachmentPreview() {
 function syncAttachmentPreview(email) {
   const dialog = $("attachment-preview");
   if (!dialog || !dialog.open || state.composePdfPreview) return;
+  if (imageAttachmentPreview?.active()) {
+    if (!imageAttachmentPreview.isCurrent(true)) closeAttachmentPreview();
+    return;
+  }
   const id = email && email.id;
   if (id && id === attachmentPreviewEmailId) {
     // renderReader has already removed the row that opened this preview.
@@ -11044,7 +11051,10 @@ function showAttachmentPreviewShell(file, kind, email) {
   const stage = $("attachment-preview-stage");
   const img = $("attachment-preview-image");
   const label = (file && file.filename) || "Attachment";
-  if (title) title.textContent = label;
+  if (title) {
+    title.textContent = label;
+    title.title = kind === "image" ? label : "";
+  }
   if (status) {
     status.hidden = false;
     status.textContent = "Loading preview…";
@@ -11060,6 +11070,7 @@ function showAttachmentPreviewShell(file, kind, email) {
     stage.classList.toggle("is-image", kind === "image");
     stage.classList.toggle("is-pdf", kind === "pdf");
   }
+  if (kind === "image" && dialog?.open && imageAttachmentPreview?.active()) return;
   if (dialog && !dialog.open) openDialog("attachment-preview");
   const close = $("attachment-preview-close");
   if (close) close.focus();
@@ -11103,7 +11114,9 @@ function pdfPreviewError(error, inCompose) {
 async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   const kind = composeBytes ? "pdf" : attachmentPreviewKind(file);
   if (!kind || !file || !file.id) return;
-  if (email && attachmentPreviewEmailId === email.id && attachmentPreviewFileId === file.id && $("attachment-preview")?.open) return;
+  const isImage = kind === "image";
+  if (email && attachmentPreviewEmailId === email.id && attachmentPreviewFileId === file.id && $("attachment-preview")?.open
+      && (isImage ? imageAttachmentPreview?.matches(email) : !imageAttachmentPreview?.active())) return;
   const gen = ++attachmentPreviewToken;
   if (attachmentPreviewAbort) {
     attachmentPreviewAbort.abort();
@@ -11117,9 +11130,17 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   attachmentPreviewFileId = file.id;
   const inCompose = !!(composeBytes || draftPdf);
   state.composePdfPreview = inCompose ? { session: state.composeSession, storageUrl: file.storageUrl } : null;
+  if (isImage) rememberPreviewUrl("");
+  else if (imageAttachmentPreview?.active()) imageAttachmentPreview.clear();
   showAttachmentPreviewShell(file, kind, inCompose ? null : email);
-  const current = () => gen === attachmentPreviewToken && (!draftPdf
-    || ($("attachment-preview").open && $("compose").open && currentComposeDraftPdf() === draftPdf));
+  if (isImage) {
+    imageAttachmentPreview ||= window.morrowImagePreview?.create($("attachment-preview"), attachmentPreviewKind,
+      (message, image, imageOwner) => attachmentAction(() => previewAttachment(message, image, null, null, { imageOwner })));
+    imageAttachmentPreview?.show(email, file, source?.imageOwner || (() => email));
+  }
+  const current = () => gen === attachmentPreviewToken
+    && (!isImage || ($("attachment-preview").open && (!imageAttachmentPreview || imageAttachmentPreview.isCurrent())))
+    && (!draftPdf || ($("attachment-preview").open && $("compose").open && currentComposeDraftPdf() === draftPdf));
   const changed = "The saved draft or attachment changed. Reopen the draft to preview it.";
   const status = $("attachment-preview-status");
   const label = file.filename || "attachment";
@@ -11134,7 +11155,8 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
         if (!savedId) throw new Error(changed);
         selected = { id: savedId, filename: file.filename };
       }
-      task = startAttachmentTask("mail:fetchAttachmentBytes", draftPdf || email, [selected], "Preview", draftPdf?.accountId);
+      task = startAttachmentTask("mail:fetchAttachmentBytes", draftPdf || email, [selected], "Preview",
+        draftPdf?.accountId || (isImage ? email.accountId : undefined));
       attachmentPreviewRequest = task;
       data = await task.promise;
     }
@@ -11163,31 +11185,28 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
     }
     return;
   }
-  if (kind === "image") {
+  if (isImage) {
     const url = URL.createObjectURL(new Blob([bytes], { type: previewMime(file, kind) }));
     rememberPreviewUrl(url);
-    if (gen !== attachmentPreviewToken) {
-      if (attachmentPreviewUrl === url) revokeAttachmentPreviewUrl();
-      return;
-    }
     const img = $("attachment-preview-image");
     if (!img) return;
     img.alt = label;
-    img.onload = () => {
-      if (gen !== attachmentPreviewToken) return;
+    img.src = url;
+    try {
+      await img.decode();
+      if (!current()) return;
       img.hidden = false;
       if (status) status.hidden = true;
-    };
-    img.onerror = () => {
-      if (gen !== attachmentPreviewToken) return;
+      imageAttachmentPreview?.ready();
+    } catch {
+      if (!current()) return;
       attachmentPreviewFileId = "";
-      img.hidden = true;
+      revokeAttachmentPreviewUrl();
       if (status) {
         status.hidden = false;
         status.textContent = "This image could not be previewed. Save or Open it instead.";
       }
-    };
-    img.src = url;
+    }
     return;
   }
   if (gen !== attachmentPreviewToken) return;
@@ -11368,6 +11387,8 @@ function renderAttachments(pane, email) {
     const source = kind === "pdf" && email.id && pane === $("reader") ? {
       isCurrent: () => item.isConnected && pane.contains(item),
       save,
+    } : kind === "image" ? {
+      imageOwner: pane === $("reader") ? () => state.email : () => peekEmail,
     } : null;
     const preview = () => attachmentAction(() => previewAttachment(email, file, null, null, source));
     const name = document.createElement(kind ? "button" : "span");
@@ -15188,6 +15209,7 @@ function applyBodyUpdate(payload) {
 }
 
 function paintReaderPending(email) {
+  if (imageAttachmentPreview?.active() && !imageAttachmentPreview.matches(email)) closeAttachmentPreview();
   syncReaderLocalTime(null);
   const pane = $("reader");
   window.morrowReaderFind?.clear();
@@ -26274,6 +26296,7 @@ function paintMailBody(pane, email, repaint, refresh) {
 }
 
 function paintPeek(email) {
+  if (imageAttachmentPreview?.active() && !imageAttachmentPreview.isCurrent(true)) closeAttachmentPreview();
   const title = $("agent-peek-title");
   if (title) title.textContent = (email && String(email.subject || "").trim()) || "Message";
   const pane = $("agent-peek-body");
