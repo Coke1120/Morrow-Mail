@@ -5,6 +5,25 @@
   const fields = Object.keys(roles);
   let refresh = () => {};
 
+  function mailboxKey(mailbox) {
+    if (/[<>\p{Cc}\p{Cf}]/u.test(mailbox)) return "";
+    const policy = window.morrowComposePolicy;
+    const address = mailbox.trim();
+    const at = address.lastIndexOf("@");
+    const domain = address.slice(at + 1).toLowerCase();
+    // Compare IDN spellings using the same host mapping as MIME. Only a domain
+    // can enter the URL parser, so URL delimiters cannot change its meaning.
+    if (at > 0 && /[^\x00-\x7f]/.test(domain) && /^[a-z0-9.\-\u0080-\u{10ffff}]+$/u.test(domain)) {
+      try {
+        const hostname = new URL("https://" + domain).hostname;
+        if (policy.domain(hostname)) return policy.address(address.slice(0, at + 1) + hostname);
+      } catch {
+        // Leave an unmappable domain to the existing address validation.
+      }
+    }
+    return policy.address(address);
+  }
+
   function mailboxes(value) {
     // MIME treats comments as whitespace. Mask them without moving any offsets
     // so edits still use the exact original text, including display names.
@@ -22,7 +41,7 @@
       const prefix = header.slice(range.start, range.end).trim();
       const named = /^(?:[^"<>()@:;]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(prefix);
       const mailbox = named ? named[1] : prefix;
-      const email = /[<>\p{Cc}\p{Cf}]/u.test(mailbox) ? "" : window.morrowComposePolicy.address(mailbox);
+      const email = mailboxKey(mailbox);
       if (!email) return null;
       rows.push({ ...range, text, email });
     }

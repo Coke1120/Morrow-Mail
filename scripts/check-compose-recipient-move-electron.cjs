@@ -168,14 +168,18 @@ async function main() {
   const prefixComment = "(Sales)alex@example.test";
   const namedComment = "Alex (Sales) <alex@example.test>";
   const neighbor = "next@example.test (Sales, Q2)";
-  for (const [destination, source] of [
-    [prefixComment, "alex@example.test"],
-    ["alex@example.test", namedComment],
+  const unicode = "alex@bücher.test";
+  const punycode = "alex@xn--bcher-kva.test";
+  for (const [destination, source, mailbox] of [
+    [prefixComment, "alex@example.test", "alex@example.test"],
+    ["alex@example.test", namedComment, "alex@example.test"],
+    [punycode, unicode, unicode],
+    [unicode, "Alex <" + punycode + ">", unicode],
   ]) {
     const original = [destination + ", keep@example.test", source + ", " + neighbor, ""];
-    const win = await draft("Recipient comments", original);
+    const win = await draft("Equivalent recipients", original);
     assert.deepEqual(await mimeRecipients({ to: original[0], cc: original[1] }),
-      [["alex@example.test", "keep@example.test"], ["alex@example.test", "next@example.test"], []]);
+      [[mailbox, "keep@example.test"], [mailbox, "next@example.test"], []]);
     await start(win, "C", "cc", "A", "0", "T", "to");
     assert.equal(await run(win, `${get(move("confirm"))}.textContent`), "Replace in To");
     assert.match(await run(win, `${get(move("status"))}.textContent`), /already contains this address/);
@@ -188,9 +192,9 @@ async function main() {
     assert.deepEqual(await values(win), moved, "retain the selected recipient spelling and adjacent addresses");
     const payload = await receipt(win, moved);
     assert.deepEqual(await mimeRecipients(payload),
-      [["alex@example.test", "keep@example.test"], ["next@example.test"], []]);
+      [[mailbox, "keep@example.test"], ["next@example.test"], []]);
     await activate(win, move("undo"));
-    assert.deepEqual(await values(win), original, "undo restores comments and spacing");
+    assert.deepEqual(await values(win), original, "undo restores the exact original address spelling, comments, and spacing");
     await receipt(win, original);
     await run(win, '$("compose").close(); showFeatures()');
     assert.match(await run(win, '$("features-panel").textContent'), /Move recipients between fields/);
@@ -200,7 +204,7 @@ async function main() {
     && /^(mail:.*(send|draft|schedule)|host:ai|aiDraftWrite:)/i.test(channel)), []);
   assert.deepEqual(network, []);
   console.log("compose-recipient-move-electron-ok", process.platform, process.versions.electron,
-    "keyboard Cc→To and To→Bcc, named and commented addresses, MIME identity, neighbors, duplicate cancel/replace, undo, Preview Send, Features, zero sends/outbound");
+    "keyboard Cc→To and To→Bcc, named and commented addresses, Unicode/Punycode MIME identity, neighbors, duplicate cancel/replace, undo, Preview Send, Features, zero sends/outbound");
 }
 
 const deadline = setTimeout(() => { console.error("Electron acceptance test timed out."); finish(1); }, 20000);
