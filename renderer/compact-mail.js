@@ -213,22 +213,27 @@
     bar.setAttribute("role", "group");
     bar.setAttribute("aria-label", "Message actions");
     function layout() {
-      if (!bar.isConnected) { readerObserver?.disconnect(); return; }
+      if (!bar.isConnected) { observer.disconnect(); return; }
       const width = bar.clientWidth;
-      for (const [action, minimum] of [[forward, 340], [archive, 520], [move, 520]]) {
-        if (!action) continue;
-        const target = width < minimum ? overflow : secondary;
-        if (action.parentNode !== target) {
-          if (document.activeElement === action && target === overflow && !more.opened()) more.trigger.focus();
-          target.append(action);
-        }
+      const place = (action, target) => {
+        if (!action || action.parentNode === target) return;
+        if (document.activeElement === action && target === overflow && !more.opened()) more.trigger.focus();
+        target.append(action);
+      };
+      for (const [action, minimum] of [[forward, 375], [archive, 520], [move, 520]]) {
+        place(action, width < minimum ? overflow : secondary);
+      }
+      for (const action of [move, archive, forward]) {
+        if (bar.scrollWidth <= width) break;
+        if (action?.parentNode === secondary) place(action, overflow);
       }
     }
+    const observer = new ResizeObserver(layout);
+    readerObserver = observer;
     layout();
-    readerObserver = new ResizeObserver(layout);
-    readerObserver.observe(bar);
+    observer.observe(bar);
   }
 
-  const hasOpenPanel = () => !!document.querySelector(".compact-menu[popover]:popover-open");
+  const hasOpenPanel = () => !!HTMLElement.prototype.showPopover && !!document.querySelector(".compact-menu:popover-open");
   window.morrowCompactMail = { mountInbox, paintInbox, openSearch, searchFinished, focusTarget, mountReader, hasOpenPanel };
 })();

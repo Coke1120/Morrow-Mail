@@ -265,7 +265,10 @@
       if (!pane.contains(event.target) && event.target.closest?.("input, textarea, select, [contenteditable=true]")) return;
       event.preventDefault();
       event.stopPropagation();
-      open(doc.activeElement === doc.body ? trigger : doc.activeElement);
+      const active = doc.activeElement;
+      const compact = active?.closest(".compact-menu");
+      if (compact?.matches(":popover-open")) compact.hidePopover();
+      open(compact?.compactOpener || (active === doc.body ? trigger : active));
     }
     doc.addEventListener("keydown", shortcut, true);
     disposePrevious = () => {
