@@ -811,6 +811,19 @@ function conversationRows(rows, selectedId) {
   return unique;
 }
 
+function cachedReplyParent(row) {
+  const value = typeof row.in_reply_to === "string" ? row.in_reply_to.trim() : "";
+  const messageId = value.startsWith("<") && value.endsWith(">") ? value.slice(1, -1) : value;
+  if (!/^[^<>\s\x00-\x1f@]+@[^<>\s\x00-\x1f@]+$/.test(messageId)) return null;
+  const rows = db.cachedParentCandidates(row.account_id, messageId, 101);
+  if (rows.length > 100) return null;
+  const matches = conversationRows(rows, row.id);
+  const parent = matches[0];
+  return matches.length === 1 && parent.id !== row.id
+    ? { id: parent.id, accountId: parent.account_id, threadId: parent.thread_id }
+    : null;
+}
+
 function parseUnsubscribeMetadata(row) {
   try { return JSON.parse(row?.list_unsubscribe_json || "null"); }
   catch { return null; }
@@ -5681,11 +5694,12 @@ function answer(channel, args, event) {
         if (!stored) return fail("email-gone", "That message is no longer in the mailbox.");
         if (params?.accountId && params.accountId !== stored.account_id) return fail("email-gone", "That message is no longer in this mailbox.");
         const generation = accountEpochs.get(stored.account_id) || 0;
-        const paintFirst = !(params && (params.full === true || params.retry === true))
+        const cacheOnly = params?.cacheOnly === true;
+        const paintFirst = !cacheOnly && !(params && (params.full === true || params.retry === true))
           && stored.body_complete !== 1
           && usableStoredBody(stored);
         let row;
-        try { row = assertReadableBody(paintFirst ? stored : await ensureBody(stored, { retry: params?.full === true || params?.retry === true, reload: params?.retry === true })); }
+        try { row = cacheOnly ? stored : assertReadableBody(paintFirst ? stored : await ensureBody(stored, { retry: params?.full === true || params?.retry === true, reload: params?.retry === true })); }
         catch (error) { return fail(error.code || "read", error.message); }
         if (!row) return fail("email-gone", "That message is no longer in the mailbox.");
         if (generation !== (accountEpochs.get(stored.account_id) || 0)) return fail("message_changed", "The mailbox connection changed. Reopen the message.");
@@ -5694,8 +5708,13 @@ function answer(channel, args, event) {
         if (paintFirst) queueOpenFill(stored);
         const members = params?.includeThread === false ? []
           : listRows(conversationRows(db.messagesByThread(row.account_id, row.thread_id, { headersOnly: true }), row.id));
+        const email = detailOf(row);
+        if (params?.includeReplyParent === true && row.in_reply_to) email.replyParent = cachedReplyParent(row);
+        if (cacheOnly && !email.bodyComplete && !email.bodyWarning) {
+          email.bodyWarning = "Only downloaded content is shown. Use Retry download for the complete message.";
+        }
         return ok({
-          email: detailOf(row),
+          email,
           isThread: members.length > 1,
           threadMessages: members,
         });

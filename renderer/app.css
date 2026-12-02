@@ -4464,6 +4464,20 @@ button.attachment-name:hover { text-decoration: underline; }
 
 .reader-actions select { width: auto; height: 28px; padding: 0 8px; }
 
+.reader-navigation {
+  margin: 8px 12px;
+}
+
+.reader-navigation > button {
+  margin: 0 6px 4px 0;
+}
+
+.reader-navigation li button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 #reader button.ghost,
 .suggest-list button {
   height: 28px;

@@ -1,0 +1,6 @@
+[
+  "reader-message-history",
+  "Go back and forward between messages",
+  "Mail",
+  "Back and Forward in the main Reader restore the original downloaded folder or search, selection and reading position for up to 24 opened messages during this session. Opening a different message after Back clears Forward. Changing mailboxes clears history."
+]
