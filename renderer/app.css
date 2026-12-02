@@ -5254,20 +5254,6 @@ dialog h2 {
   background: var(--hover);
 }
 
-#attachment-preview-stage.is-image {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 12px;
-}
-
-#attachment-preview-image {
-  display: block;
-  max-width: 100%;
-  max-height: min(68vh, 640px);
-  object-fit: contain;
-}
-
 #attachment-preview-stage.is-pdf {
   overflow-x: hidden;
   overflow-y: auto;

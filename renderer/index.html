@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="./app.css" />
     <link rel="stylesheet" href="./reader-find.css" />
     <link rel="stylesheet" href="./reader-links.css" />
+    <link rel="stylesheet" href="./image-preview.css" />
     <link rel="stylesheet" href="./ai-consent.css" />
     <link rel="stylesheet" href="./timeline.css" />
     <script src="./compose-role.js"></script>
@@ -2118,9 +2119,23 @@
           </div>
         </div>
         <p id="attachment-preview-arrange-status" class="hint" role="status" hidden></p>
+        <div class="image-preview-controls" role="group" aria-label="Image preview controls" hidden>
+          <div role="group" aria-label="Browse attached images">
+            <button type="button" class="ghost" data-image-previous aria-label="Previous image" aria-keyshortcuts="PageUp">Previous</button>
+            <button type="button" class="ghost" data-image-next aria-label="Next image" aria-keyshortcuts="PageDown">Next</button>
+          </div>
+          <div role="group" aria-label="Image zoom">
+            <button type="button" class="ghost" data-image-zoom-out aria-label="Zoom out">−</button>
+            <button type="button" class="ghost" data-image-zoom-in aria-label="Zoom in">+</button>
+            <button type="button" class="ghost" data-image-actual>Actual size</button>
+            <button type="button" class="ghost" data-image-fit>Fit</button>
+            <output class="hint" data-image-zoom aria-label="Zoom level"></output>
+          </div>
+          <p class="hint" role="status" data-image-count></p>
+        </div>
         <p id="attachment-preview-status" class="hint" role="status" hidden>Loading preview…</p>
         <div id="attachment-preview-stage" role="region" aria-label="Attachment preview" tabindex="0">
-          <img id="attachment-preview-image" alt="" hidden />
+          <div class="image-preview-content"><img id="attachment-preview-image" alt="" draggable="false" hidden /></div>
           <div id="attachment-preview-pages" hidden role="document" aria-label="PDF pages"></div>
         </div>
       </div>
@@ -2299,6 +2314,7 @@
     <script src="./reader-checklist.js"></script>
     <script src="./reader-find.js"></script>
     <script src="./reader-links.js"></script>
+    <script src="./image-preview.js"></script>
     <script src="./compose-translation.js"></script>
     <script src="./mail-chips.js"></script>
     <script src="./mail-html-sanitizer.js"></script>

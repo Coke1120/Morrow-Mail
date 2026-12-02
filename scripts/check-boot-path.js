@@ -199,6 +199,8 @@ const syntax = [
   "renderer/mail-html-sanitizer.js",
   "renderer/compose-format.js",
   "renderer/pdf-preview.js",
+  "renderer/image-preview.js",
+  "scripts/check-image-preview-electron.cjs",
   "scripts/check-pdf-preview.js",
   "scripts/bundle-pdf.js",
   "renderer/features-catalog.js",
@@ -1433,6 +1435,9 @@ assert.ok(html.includes("connect-src 'self'"), "PDF preview cannot load local fo
 assert.ok(!html.includes("unsafe-eval") && !html.includes("unsafe-inline") && !html.includes("unsafe-hashes"));
 assert.ok(!html.includes("img-src *"));
 assert.ok(html.includes('id="attachment-preview"') && html.includes('id="attachment-preview-pages"'));
+assert.ok(html.includes('href="./image-preview.css"'));
+assert.ok(html.indexOf('src="./image-preview.js"') >= 0 &&
+  html.indexOf('src="./image-preview.js"') < html.indexOf('src="./app.js"'));
 assert.ok(!html.includes("attachment-preview-frame"), "PDF preview still embeds the Chromium viewer");
 assert.ok(css.includes(".attachment-preview-page") && css.includes("#attachment-preview-stage.is-pdf"));
 assert.ok(css.includes("#attachment-preview-stage.is-pdf::-webkit-scrollbar { width: 12px;"));
