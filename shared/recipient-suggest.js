@@ -90,6 +90,7 @@
     let quote = false;
     let angle = false;
     let mailboxEnd;
+    let checkedBarePrefix = false;
     let comment = false;
     let malformedComment = false;
     let start = 0;
@@ -101,6 +102,13 @@
         // Nodemailer closes a header comment at the first unescaped ")".
         else if (ch === "(") malformedComment = true;
         continue;
+      }
+      if (trailingComments && !checkedBarePrefix && !quote && !angle && ch === "(") {
+        checkedBarePrefix = true;
+        if (mailboxEnd === undefined) {
+          const prefix = text.slice(start, i).trim();
+          if (prefix && !/[()]/.test(prefix) && policy.address(prefix) === prefix.toLowerCase()) mailboxEnd = i;
+        }
       }
       if (mailboxEnd !== undefined) {
         if (ch === "(") { comment = true; continue; }
@@ -119,6 +127,7 @@
         yield mailboxEnd !== undefined && !malformedComment ? { start, end: i, mailboxEnd } : { start, end: i };
         start = i + 1;
         mailboxEnd = undefined;
+        checkedBarePrefix = false;
         malformedComment = false;
       }
     }

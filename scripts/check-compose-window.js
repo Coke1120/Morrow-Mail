@@ -1055,7 +1055,9 @@ async function checkRecipientReview(host, shell, network) {
   assert.equal(await previewHidden(keep), true, "clearing expected domains opts out");
   await cancel();
   await closeClean(win);
-  recipientFixtureReplyTo = ["Cast <cast@theatre.example.test>"];
+  const bareCast = "cast@theatre.example.test";
+  const namedCast = "Cast <cast@theatre.example.test>";
+  recipientFixtureReplyTo = [bareCast];
   win = await openRecipientReviewReply(host, shell, "reply");
   assert.equal(await run('$("compose-to").value'), recipientFixtureReplyTo[0]);
   const { buildRaw } = require("../host/mail/remote");
@@ -1071,8 +1073,13 @@ async function checkRecipientReview(host, shell, network) {
   const originalMimeTo = await previewMimeTo();
   assert.deepEqual(originalMimeTo, ["cast@theatre.example.test"]);
   await cancel();
-  for (const comment of ["(Volunteer)", "(Volunteer, Usher; Desk) (Shift \\) team)"]) {
-    const editedTo = recipientFixtureReplyTo[0] + " " + comment;
+  const commentedRecipients = [
+    bareCast + " (Volunteer)",
+    namedCast + " (Volunteer)",
+    namedCast + " (Volunteer, Usher; Desk) (Shift \\) team)",
+    bareCast + " (Volunteer, Usher; Desk) (Shift \\) team)",
+  ];
+  for (const editedTo of commentedRecipients) {
     await set("compose-to", editedTo);
     await preview();
     assert.equal(await run("previewDraftState.payload.to"), editedTo);
@@ -1083,9 +1090,19 @@ async function checkRecipientReview(host, shell, network) {
     await run(`$("${check}").click()`);
     assert.equal(await previewHidden(findings), true, "the address with a trailing comment is recognized");
     assert.match(await textOf(status), /all recipient domains match/i);
+    assert.equal(await previewHidden(keep), true, "a matching domain does not require keeping recipients");
+    assert.equal(await run("morrowComposeRecipientReview.canConfirm(previewDraftState)"), true);
     await cancel();
   }
-  console.log("compose-recipient-comment-mime-ok: To.cast@theatre.example.test unchanged with trailing comments; no Preview changes or domain findings");
+  await set("compose-to", "usher@outside.example.test (Volunteer)");
+  await preview();
+  assert.deepEqual(await previewMimeTo(), ["usher@outside.example.test"]);
+  assert.match(await textOf(changes), /Removed.*cast@theatre\.example\.test/s, "a genuine To removal is still shown");
+  await run(`$("${check}").click()`);
+  assert.match(await textOf(findings), /To.*usher@outside\.example\.test/, "a genuine domain mismatch is still shown");
+  assert.equal(await run("morrowComposeRecipientReview.canConfirm(previewDraftState)"), false);
+  await cancel();
+  console.log("compose-recipient-comment-mime-ok: bare and named To preserve cast@theatre.example.test with trailing comments; no Preview changes, domain findings or acknowledgement");
   await closeClean(win);
   await shellRun("paintFeatureCatalog()");
   assert.match(await shellRun('$("features-catalog").textContent'), /recipient.*before sending/i);

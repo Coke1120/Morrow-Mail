@@ -16,12 +16,11 @@
     for (const { start, end, mailboxEnd } of recipientRanges(text, { trailingComments: true })) {
       const token = text.slice(start, end).trim();
       if (!token) continue;
+      const prefix = mailboxEnd === undefined ? token : text.slice(start, mailboxEnd).trim();
       // Identify the terminal mailbox so an angle address in a quoted name
       // cannot be mistaken for the recipient.
-      const named = /^(?:[^"<>]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(
-        mailboxEnd === undefined ? token : text.slice(start, mailboxEnd),
-      );
-      const mailbox = named ? named[1] : token;
+      const named = /^(?:[^"<>]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(prefix);
+      const mailbox = named ? named[1] : prefix;
       const email = /[<>]/.test(mailbox) ? "" : policy.address(mailbox);
       if (email && !/[\p{Cc}\p{Cf}]/u.test(email)) emails.add(email);
       else unreadable.push(token);
