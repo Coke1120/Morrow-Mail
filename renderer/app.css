@@ -6775,3 +6775,16 @@ html[data-window="translate"] #reader .translate-column h2 {
 #compose-translation mark { background-color: Mark; color: MarkText; }
 #compose-translation-destination { overflow-wrap: anywhere; }
 @media (max-width: 560px) { .compose-translation-columns { grid-template-columns: minmax(0, 1fr); } }
+
+/* Downloaded mail retrieval controls and provenance. */
+#search-scope:not([open]) > :not(summary), .retrieval-controls[hidden] { display: none; }
+.retrieval-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+#search-scope select, .retrieval-controls input { max-width: 100%; min-width: 0; }
+#messages #message-list [data-mail-column="location"] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+#messages #message-list .row-actions .show-in-folder { width: auto; padding-inline: 6px; white-space: nowrap; }

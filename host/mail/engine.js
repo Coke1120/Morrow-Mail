@@ -727,11 +727,6 @@ function publicAttachment(item) {
 
 function listRow(row, generations, memberships, includeDraftTo = false) {
   const attachments = db.jsonList(row.attachments_json).map(publicAttachment);
-  // Older outgoing copies counted every MIME part. Local storage identifies
-  // our outgoing metadata, without reinterpreting a provider's attachment bit.
-  const inlineOutgoingOnly = row.has_attachments === 1 && attachments.length > 0
-    && attachments.every(file => file.storageUrl)
-    && !db.hasOutgoingFileAttachments(attachments);
   const recipientHeaders = JSON.parse(row.recipient_headers_json || "{}");
   delete recipientHeaders.followupReply;
   delete recipientHeaders.followupConfirmedRecipient;
@@ -772,7 +767,7 @@ function listRow(row, generations, memberships, includeDraftTo = false) {
     forwarded: row.forwarded == null ? null : row.forwarded === 1,
     actionGeneration: generations instanceof Map ? generations.get(row.id) || 0 : actions.generationOf(row.id),
     isDraft: row.is_draft === 1,
-    hasAttachments: row.has_attachments === 1 && !inlineOutgoingOnly,
+    hasAttachments: db.hasListFileAttachments(row.has_attachments, attachments),
     unifiedCategory: "primary",
     providerCategory: "primary",
     platform: "imap",
@@ -1303,7 +1298,7 @@ function listPayload(params) {
 
 function cachedList(params) {
   const payload = listPayload(params);
-  if (!params?.exactRecipient) scheduleVisibleBodyPrefetch(payload.emails);
+  if (!params?.exactRecipient && !params?.cacheOnly && !params?.filterAttachments) scheduleVisibleBodyPrefetch(payload.emails);
   return { ...payload, sync: publicSync(params) };
 }
 
@@ -3517,6 +3512,7 @@ function searchLocal(params) {
     sortBy: query.sortBy,
     sortDirection: query.sortDirection,
     accountId: query.accountId || null,
+    folderId: query.folderId || null,
     limit: query.limit,
     filterToMe: query.filterToMe === true,
   }, { headersOnly: true }));
@@ -5570,7 +5566,14 @@ function answer(channel, args, event) {
     case "mail:listFromCache":
     case "mail:listWindowRead":
     case "mail:loadMoreAggregate":
-      if (params && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
+      if (params?.revealId) {
+        const row = db.messageById(params.revealId, { headersOnly: true });
+        if (!row || row.account_id !== params.accountId || row.folder_path !== params.folderId
+            || !db.folderByPath(params.accountId, params.folderId)) {
+          return fail("email-gone", "This message or folder is no longer available in downloaded mail.");
+        }
+      }
+      if (params && !params.cacheOnly && !params.filterAttachments && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
         noteActive(params.accountId, params.folderId);
       }
       return ok(cachedList(params));
@@ -5652,6 +5655,10 @@ function answer(channel, args, event) {
     case "mail:ops:getNetworkState":
       return ok({ state: "connected" });
     case "mail:searchLocal":
+      if ((params?.accountId && !db.accountById(params.accountId))
+          || (params?.folderId && (!params.accountId || !db.folderByPath(params.accountId, params.folderId)))) {
+        return fail("search_scope", "The search account or folder is unavailable. Choose an available scope and search again.");
+      }
       return ok(searchLocal(params || {}));
     case "mail:search":
       return (async () => {
@@ -5709,6 +5716,42 @@ function answer(channel, args, event) {
       return updateGate.run(() => prepareForward(params || {}, event?.sender));
     case "mail:dsnRedraft":
       return dsnRedraftAnswer(params, event);
+    case "mail:readDraftWording": {
+      const row = db.messageById(params?.emailId);
+      if (!row?.is_draft || row.account_id !== params?.accountId || !db.accountById(row.account_id)
+          || !isSystemDraftFolder(row.account_id, row.folder_path) || db.messageHeld(row.id)) {
+        return fail("draft_unavailable", "That draft is no longer available in this mailbox.");
+      }
+      const bodyEpoch = accountEpochs.get(row.account_id) || 0;
+      if (params.bodyEpoch !== bodyEpoch) return fail("message_changed", "The mailbox connection changed. Reopen the draft.");
+      if (row.body_complete !== 1 || row.body_warning) return fail("draft_unavailable", "The complete wording is not available on this computer. Open the draft to finish downloading it.");
+      const revision = db.draftRevision(row);
+      if (params.purpose === "compare" && (!/^[a-f0-9]{64}$/.test(params.revision || "") || params.revision === revision)) {
+        return fail("draft_unavailable", "A newer saved draft is no longer available for comparison.");
+      }
+      if (params.purpose === "reuse") {
+        // Synced drafts use the RFC root as their thread key. The draft’s own
+        // Message-ID is the root of a new message; a reply uses an earlier ID.
+        const ownRoot = row.rfc_message_id?.replace(/[<>\s]/g, "").slice(0, 180);
+        const ordinaryThread = !row.thread_id || row.thread_id === row.id || (ownRoot && row.thread_id === "thr:" + ownRoot);
+        if (!ordinaryThread || row.in_reply_to || row.dsn_redraft_json || row.disposition_json) {
+          return fail("draft_unavailable", "Only ordinary new-message drafts can be reused. Copy the wording manually.");
+        }
+      }
+      if (params.purpose !== "compare" && params.purpose !== "reuse") return fail("invalid", "Choose how to read the draft.");
+      const stored = [row.subject, row.text_body, row.html_body, row.to_json, row.cc_json, row.bcc_json];
+      if (stored.reduce((length, field) => length + (field?.length || 0), 0) > 500_000) {
+        return fail("draft_unavailable", "This draft is too large for this action. Copy the wording manually.");
+      }
+      const draft = detailOf(row);
+      const wording = { id: row.id, accountId: row.account_id, bodyEpoch, revision,
+        subject: draft.subject || "", textBody: draft.textBody || "", htmlBody: draft.htmlBody || "" };
+      if (params.purpose === "compare") {
+        return ok({ ...wording, to: addrList(draft.to).join(", "), cc: addrList(draft.cc).join(", "),
+          bcc: addrList(draft.bcc).join(", ") });
+      }
+      return ok({ ...wording, hasEmbeddedContent: db.jsonList(row.attachments_json).some(file => file?.contentId || file?.inline === true) });
+    }
     case "mail:prepareDraft":
       return updateGate.run(() => prepareDraft(params || {}, event?.sender));
     case "mail:readEmail":

@@ -195,6 +195,7 @@ const INVOKE = [
   "mail:unsnoozeThread",
   "mail:listSnoozed",
   "mail:upsertDraft",
+  "mail:readDraftWording",
   "mail:send",
   "mail:scheduleSend",
   "mail:listScheduled",
