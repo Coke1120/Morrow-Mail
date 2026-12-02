@@ -86,22 +86,44 @@
     return sliced.replace(/[\u0000-\u001f]/g, "").slice(0, 200);
   }
 
-  function* recipientRanges(text) {
+  function* recipientRanges(text, { trailingComments = false } = {}) {
     let quote = false;
     let angle = false;
+    let mailboxEnd;
+    let comment = false;
+    let malformedComment = false;
     let start = 0;
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
+      if (comment) {
+        if (ch === "\\") i += 1;
+        else if (ch === ")") comment = false;
+        // Nodemailer closes a header comment at the first unescaped ")".
+        else if (ch === "(") malformedComment = true;
+        continue;
+      }
+      if (mailboxEnd !== undefined) {
+        if (ch === "(") { comment = true; continue; }
+        if (/\s/.test(ch)) continue;
+        if (ch !== "," && ch !== ";") mailboxEnd = undefined;
+      }
       if (quote && ch === "\\") { i += 1; continue; }
       if (ch === '"') { quote = !quote; continue; }
       if (!quote && ch === "<") { angle = true; continue; }
-      if (!quote && ch === ">") { angle = false; continue; }
+      if (!quote && ch === ">") {
+        if (trailingComments && angle) mailboxEnd = i + 1;
+        angle = false;
+        continue;
+      }
       if (!quote && !angle && (ch === "," || ch === ";")) {
-        yield { start, end: i };
+        yield mailboxEnd !== undefined && !malformedComment ? { start, end: i, mailboxEnd } : { start, end: i };
         start = i + 1;
+        mailboxEnd = undefined;
+        malformedComment = false;
       }
     }
-    yield { start, end: text.length };
+    const end = text.length;
+    yield mailboxEnd !== undefined && !comment && !malformedComment ? { start, end, mailboxEnd } : { start, end };
   }
 
   function recipientAt(value, selectionStart, selectionEnd = selectionStart) {

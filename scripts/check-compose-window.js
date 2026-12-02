@@ -80,6 +80,7 @@ const composeContext = {
 };
 
 const recipientReviewTest = process.argv.includes("--recipient-review");
+let recipientFixtureReplyTo = ["Desk <desk@venue.example.test>", "coordinator@venue.example.test"];
 const recipientPerfTest = process.argv.includes("--recipient-review-perf");
 const otherAccount = {
   ...account, id: "acct-grace", email: "grace@other.example.test", name: "Grace Hopper",
@@ -130,7 +131,7 @@ function mailData(channel, payload) {
         selfAddresses: [otherAccount.email], receivedAddress: "", defaultCc: [] };
     }
     if (recipientReviewTest && payload?.sourceMessageId === message.id) {
-      return { ...composeContext, replyTo: ["Desk <desk@venue.example.test>", "coordinator@venue.example.test"],
+      return { ...composeContext, replyTo: recipientFixtureReplyTo,
         defaultCc: payload.kind === "all" ? ["log@venue.example.test"] : [] };
     }
     return composeContext;
@@ -1053,6 +1054,38 @@ async function checkRecipientReview(host, shell, network) {
   await set(domains, "  ");
   assert.equal(await previewHidden(keep), true, "clearing expected domains opts out");
   await cancel();
+  await closeClean(win);
+  recipientFixtureReplyTo = ["Cast <cast@theatre.example.test>"];
+  win = await openRecipientReviewReply(host, shell, "reply");
+  assert.equal(await run('$("compose-to").value'), recipientFixtureReplyTo[0]);
+  const { buildRaw } = require("../host/mail/remote");
+  const { simpleParser } = require("mailparser");
+  const previewMimeTo = async () => {
+    const { fromAddress, to, cc, bcc, subject, body } = await run("previewDraftState.payload");
+    const addressList = field => field ? [field] : [];
+    const parsed = await simpleParser(await buildRaw({ from: fromAddress, to: addressList(to),
+      cc: addressList(cc), bcc: addressList(bcc), subject, html: body }));
+    return parsed.to?.value.map(entry => entry.address);
+  };
+  await preview();
+  const originalMimeTo = await previewMimeTo();
+  assert.deepEqual(originalMimeTo, ["cast@theatre.example.test"]);
+  await cancel();
+  for (const comment of ["(Volunteer)", "(Volunteer, Usher; Desk) (Shift \\) team)"]) {
+    const editedTo = recipientFixtureReplyTo[0] + " " + comment;
+    await set("compose-to", editedTo);
+    await preview();
+    assert.equal(await run("previewDraftState.payload.to"), editedTo);
+    assert.deepEqual(await previewMimeTo(), originalMimeTo, "the sending layer keeps the same MIME recipient");
+    assert.equal(await previewHidden(changes), true, "an accepted trailing comment is not a To removal");
+    await run(`$("${domainPanel}").open = true`);
+    await set(domains, "theatre.example.test");
+    await run(`$("${check}").click()`);
+    assert.equal(await previewHidden(findings), true, "the address with a trailing comment is recognized");
+    assert.match(await textOf(status), /all recipient domains match/i);
+    await cancel();
+  }
+  console.log("compose-recipient-comment-mime-ok: To.cast@theatre.example.test unchanged with trailing comments; no Preview changes or domain findings");
   await closeClean(win);
   await shellRun("paintFeatureCatalog()");
   assert.match(await shellRun('$("features-catalog").textContent'), /recipient.*before sending/i);
