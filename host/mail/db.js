@@ -606,6 +606,7 @@ async function openDatabase(target, operation) {
     ownedDb.raw.function("morrow_has_file", { deterministic: true }, (raw) => Number(hasListFileAttachments(1, jsonList(raw))));
     ownedDb.raw.function("morrow_to_me", { deterministic: true }, require("./to-me").matches);
     ownedDb.raw.function("morrow_scheduled_header", { deterministic: true }, scheduledHeader);
+    ownedDb.raw.function("morrow_search_excerpt", { deterministic: true }, searchExcerpt);
     db = ownedDb;
     storage = ownedStorage;
     await startupPhase(operation, "migrate", "startup.migrate", () => internal(() => transaction(migrate)));
@@ -1069,6 +1070,79 @@ function termUpper(term) {
   return `${term}\u{10FFFD}`;
 }
 
+const searchGraphemes = new Intl.Segmenter();
+const SEARCH_PREVIEW_LENGTH = 144;
+
+function searchExcerpt(text, tokenPattern) {
+  const ascii = !/[^\x00-\x7f]/.test(text);
+  const folded = ascii ? text.toLowerCase() : foldTerm(text);
+  const matches = new RegExp(String.raw`(?:${tokenPattern})[\p{L}\p{N}]*`, "gu");
+  for (const match of folded.matchAll(matches)) {
+    const before = folded.slice(Math.max(0, match.index - 2), match.index);
+    if (match[0].length > 80 || /[\p{L}\p{N}]$/u.test(before)) continue;
+    // Find the anchor in the original text. Folding can expand a ligature,
+    // remove accents or change case, so folded offsets are not source offsets.
+    const segments = searchGraphemes.segment(text);
+    let anchor = match.index;
+    if (!ascii) {
+      let offset = 0;
+      for (let start = 0; start < text.length;) {
+        // Count complete graphemes in chunks. Only the chunk containing the
+        // anchor needs individual grapheme offsets.
+        const end = segments.containing(Math.min(start + 1023, text.length - 1));
+        const next = end.index + end.segment.length;
+        const chunk = text.slice(start, next);
+        const length = foldTerm(chunk).length;
+        if (offset + length > match.index) {
+          for (const { segment, index } of searchGraphemes.segment(chunk)) {
+            offset += foldTerm(segment).length;
+            if (offset > match.index) { anchor = start + index; break; }
+          }
+          break;
+        }
+        offset += length;
+        start = next;
+      }
+      if (offset <= match.index) return "";
+    }
+    // Put the hit near the start so it is visible in a narrow result row.
+    const start = Math.max(0, anchor - 12);
+    const end = Math.min(text.length, start + SEARCH_PREVIEW_LENGTH);
+    const first = segments.containing(start);
+    const last = segments.containing(end - 1);
+    // Trim at grapheme boundaries without exceeding the output budget.
+    const left = first.index === start ? start : first.index + first.segment.length;
+    const right = last.index + last.segment.length === end ? end : last.index;
+    if (left >= right || anchor < left || anchor >= right) return "";
+    const excerpt = text.slice(left, right).replace(/\s+/g, " ").trim();
+    return (left ? "…" : "") + excerpt + (right < text.length ? "…" : "");
+  }
+  return "";
+}
+
+function addSearchPreviews(rows, terms) {
+  if (!rows.length) return rows;
+  const ids = rows.map(row => row.id);
+  const tokenPattern = terms.map(({ token }) => token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  // Probe postings only by IDs from the ordered, limited result page.
+  const matches = all(`WITH fields AS (
+    SELECT message_id, MAX(CASE field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight
+    FROM message_fts WHERE message_id IN (${ids.map(() => "?").join(", ")})
+      AND (${terms.map(() => "(term >= ? AND term < ?)").join(" OR ")})
+    GROUP BY message_id
+  )
+  SELECT d.message_id, CASE f.weight WHEN 6 THEN 'subject' WHEN 4 THEN 'sender' ELSE 'body' END AS field,
+    morrow_search_excerpt(CASE f.weight WHEN 6 THEN d.subject WHEN 4 THEN d.sender ELSE d.body END, ?) AS excerpt
+  FROM fields f JOIN message_fts_doc d ON d.message_id = f.message_id`,
+  [...ids, ...terms.flatMap(({ token, upper }) => [token, upper]), tokenPattern]);
+  const previews = new Map(matches.map(match => [match.message_id, match]));
+  for (const row of rows) {
+    const preview = previews.get(row.id);
+    if (preview?.excerpt) row.searchPreview = { field: preview.field, text: preview.excerpt };
+  }
+  return rows;
+}
+
 function forgetIndex(messageId) {
   if (!messageId) return;
   run("DELETE FROM message_fts WHERE message_id = ?", [messageId]);
@@ -1265,11 +1339,11 @@ function inspectSearchTokens(value) {
   return { tokens, overlong };
 }
 
-function searchMessages(options, { headersOnly = false, timelineLimit = false } = {}) {
-  return perf.sync("db.search", () => searchMessageRows(options, { headersOnly, timelineLimit }));
+function searchMessages(options, { headersOnly = false, timelineLimit = false, includeSearchPreview = false } = {}) {
+  return perf.sync("db.search", () => searchMessageRows(options, { headersOnly, timelineLimit, includeSearchPreview }));
 }
 
-function searchMessageRows(options, { headersOnly = false, timelineLimit = false } = {}) {
+function searchMessageRows(options, { headersOnly, timelineLimit, includeSearchPreview }) {
   if (!db) return [];
   const query = options || {};
   if (query.accountRequired && !query.accountId) return [];
@@ -1350,7 +1424,7 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
   const outerOrder = (query.sortBy ? "" : "page.relevance DESC, ") + pageKeyOrder(sort, "page");
   params.push(timelineLimit ? 1001 : searchResultLimit(query.limit));
   // Limit the materialized ordering keys before reading the wide result rows.
-  return all(
+  const rows = all(
     `WITH ${ctes.join(",\n")},
      search_page AS MATERIALIZED (
        SELECT m.id AS message_key, ${sort.expression} AS sort_key${rankColumn} FROM search_seed t0
@@ -1365,6 +1439,7 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
      ORDER BY ${outerOrder}`,
     params
   );
+  return headersOnly && !timelineLimit && includeSearchPreview ? addSearchPreviews(rows, terms) : rows;
 }
 
 function localOutgoingAttachments(json) {

@@ -2298,7 +2298,7 @@ function paintDraftRecipients(focusFallback = $("mail-columns-open")) {
   }
 }
 
-function mailListRequest(view) {
+function mailListRequest(view, includeSearchPreview = false) {
   const source = view || {};
   const limit = source.limit || 200;
   const offset = Number.isFinite(source.offset) ? source.offset : 0;
@@ -2307,6 +2307,7 @@ function mailListRequest(view) {
     if (source.searchAccountId) params.accountId = source.searchAccountId;
     if (source.searchFolderId) params.folderId = source.searchFolderId;
     if (source.toMeOnly) params.filterToMe = true;
+    if (includeSearchPreview) params.includeSearchPreview = true;
     return { channel: "mail:searchLocal", params };
   }
   const listFilter = String(source.listFilter || "").trim();
@@ -8444,6 +8445,18 @@ function watchMailListDates() {
   tick();
 }
 
+function searchPreviewLine(email) {
+  const preview = state.query && email.searchPreview;
+  if (!preview?.text) return "";
+  const fullBodyAvailable = email.bodyComplete === true && !email.bodyWarning;
+  if (preview.field === "body") {
+    const label = fullBodyAvailable ? "Body match (cached excerpt)" : "Body match (partial cache)";
+    return label + ": " + preview.text;
+  }
+  const label = preview.field === "subject" ? "Subject match" : "Sender match";
+  return label + (fullBodyAvailable ? "" : " (full body unavailable)") + ": " + preview.text;
+}
+
 function messageRow(email, mailbox = null, columns = visibleMailColumns(), location = "") {
   const row = document.createElement("div");
   row.className = "message-row" + (email.outbox ? " outbox-row" : "");
@@ -8510,10 +8523,17 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   subjectLine.append(subject);
   const snippet = document.createElement("span");
   snippet.className = "snippet";
-  const prefix = (state.allInbox || state.outbox) && mailbox
-    ? accountLabel(mailbox) + " · "
-    : (state.query && mailbox ? (mailbox.email || accountLabel(mailbox)) + " · " : "");
-  snippet.textContent = prefix + (email.snippet || "");
+  const mailboxLabel = (state.allInbox || state.outbox) && mailbox
+    ? accountLabel(mailbox)
+    : (state.query && mailbox ? (mailbox.email || accountLabel(mailbox)) : "");
+  const preview = searchPreviewLine(email);
+  if (preview) {
+    snippet.classList.add("search-match-preview");
+    snippet.textContent = preview + (mailboxLabel ? " · " + mailboxLabel : "");
+    snippet.title = snippet.textContent;
+  } else {
+    snippet.textContent = (mailboxLabel ? mailboxLabel + " · " : "") + (email.snippet || "");
+  }
   const starSlot = document.createElement("span");
   starSlot.setAttribute("aria-hidden", "true");
   const locationCell = location ? document.createElement("span") : null;
@@ -9067,6 +9087,8 @@ function wireSavedSearch() {
 
 function paintSearchCoverage(shown) {
   paintLocalFilterSearch();
+  const matchControl = $("search-match-control");
+  if (matchControl) matchControl.hidden = !state.query || state.searchAccountId === LOCAL_ACCOUNT_ID;
   const filter = currentListFilter();
   const recipientPanel = $("recipient-filter");
   if (recipientPanel) {
@@ -9230,7 +9252,7 @@ function renderList() {
         ? (mailbox ? accountLabel(mailbox) : "Mailbox unavailable") + " · "
           + (locations.get(email.accountId)?.get(email.folderId) || "Folder unavailable")
         : "";
-      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, email.date,
+      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, searchPreviewLine(email), email.date,
         email.unread, !!state.query, state.allInbox, state.outbox, columnKey, location,
         state.allInbox && mailbox ? accountLabel(mailbox) : "",
         state.query && mailbox ? mailbox.email : "",
@@ -13433,7 +13455,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
       return null;
     }
     if (state.query) {
-      const request = mailListRequest(state);
+      const request = mailListRequest(state, state.searchAccountId !== LOCAL_ACCOUNT_ID && $("search-match-previews")?.checked === true);
       const data = await call(request.channel, request.params);
       if (gen !== listGen) return null;
       completedSearchScope = currentMailListScope();
@@ -32082,6 +32104,9 @@ function wire() {
   });
   searchQuery.addEventListener("input", restoreListIfCleared);
   searchQuery.addEventListener("search", restoreListIfCleared);
+  $("search-match-previews")?.addEventListener("change", () => {
+    if (state.query && state.searchAccountId !== LOCAL_ACCOUNT_ID) guard(() => loadList());
+  });
   const listFilter = $("list-filter");
   if (listFilter) {
     listFilter.addEventListener("compositionstart", () => {

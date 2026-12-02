@@ -37,14 +37,18 @@ const preload = path.resolve(__dirname, "../renderer/preload.js");
 const ask = (channel, params) => engine.answer(channel, [params]);
 const ok = data => ({ success: true, data });
 const nested = "Projects/Receipts";
+const previewFolder = "Search previews";
 const connectedFolders = [...fixture.folders, { path: "Projects", name: "Client projects" },
-  { path: nested, name: "Receipts" }, { path: "Deep", name: "Deep" }];
+  { path: nested, name: "Receipts" }, { path: "Deep", name: "Deep" }, { path: previewFolder, name: previewFolder }];
 const realFile = { hasAttachments: true, attachments: [{ id: "file", filename: "receipt.pdf" }] };
 const inlineLogo = { attachments: [{ id: "logo", filename: "logo.png", isInlineFromApi: true, contentId: "logo" }] };
 const make = (id, uid, subject, props = {}) => fixture.message(uid, {
   id, rfcMessageId: `<${id}@fixture.invalid>`, threadId: id, subject,
   date: "2026-10-26T12:00:00.000Z", dateSource: "header", ...props,
 });
+const fakeMarkup = '<img src=x onerror="window.previewMarkupRan=true">';
+const bodyMatch = "ＢＡＮＫ De\u0301tail";
+const searchableBody = "Background context. ".repeat(20) + bodyMatch + " " + fakeMarkup + " End of message.";
 
 function seed() {
   for (const id of ["office", "club"]) {
@@ -61,6 +65,14 @@ function seed() {
   ]));
   db.applyFolderSync("office", "Vanishing", fixture.report([make("gone", 1, "Retrieval needle disappeared")]));
   db.applyFolderSync("club", "INBOX", fixture.report([make("club-inbox", 300, "Club inbox")]));
+  db.applyFolderSync("office", previewFolder, fixture.report([
+    make("preview-subject", 1, "Bank details for Friday", { from: "Bank Desk <sender@fixture.invalid>", textBody: "Bank transfer via the side entrance." }),
+    make("preview-sender", 2, "Payment information", { from: "Bank Desk <sender@fixture.invalid>", textBody: "Confirm the detail before payment." }),
+    make("preview-body", 3, "Payment instructions", { textBody: searchableBody }),
+    make("preview-header", 4, "Bank detail pending", { bodyComplete: false, textBody: null, snippet: "" }),
+    make("preview-partial", 5, "Payment reminder", { bodyComplete: false, textBody: null, snippet: "Cached bank detail fragment" }),
+    make("preview-decoy", 6, "Riverbank detail", { textBody: "The hillside entrance." }),
+  ]));
   for (let first = 1; first <= 6401; first += 200) {
     const messages = Array.from({ length: Math.min(200, 6402 - first) }, (_, i) => {
       const uid = first + i;
@@ -105,6 +117,8 @@ async function run() {
       case "morrow:configGetOnboarding": return { status: "existing" };
       case "mail:listAccounts":
       case "mail:localFolders": return ask(channel, params);
+      case "mail:openEmail":
+      case "mail:readCachedBody":
       case "mail:listFromCache":
       case "mail:searchLocal": {
         calls.push({ channel, params });
@@ -150,6 +164,7 @@ async function run() {
     await verifySavedSearches();
     return;
   }
+  await verifySearchPreviews();
   await js('showMail(); selectFolder("office", "INBOX")');
   await ready(200);
   assert.equal(await js("state.listTotal"), 206);
@@ -248,6 +263,8 @@ async function run() {
   await change("search-account", local.ACCOUNT_ID);
   await search("local verification");
   await ready(2);
+  assert.equal(calls.at(-1).params.includeSearchPreview, undefined);
+  assert.ok(await js('state.emails.every(row => !Object.hasOwn(row, "searchPreview"))'));
   for (const [name, { folderId, messageId }] of Object.entries(localReceipts)) {
     const expected = name + " › Receipts";
     assert.ok((await location(messageId)).endsWith(expected));
@@ -303,6 +320,68 @@ async function run() {
   await open();
   await verifySavedSearches();
 
+  async function verifySearchPreviews() {
+    const compactList = await js("state.prefs.compactList");
+    const snippet = id => js(`document.querySelector('[data-email-id="${id}"] .snippet')?.textContent`);
+    await js(`showMail(); selectFolder("office", ${JSON.stringify(previewFolder)})`);
+    await ready(6);
+    await js("state.prefs.compactList = false; renderList()");
+    assert.equal(await snippet("preview-body"), "Synthetic snippet");
+    const start = calls.length;
+    await search("bank detail");
+    await ready(5);
+    const { params } = calls.slice(start).find(call => call.channel === "mail:searchLocal");
+    assert.equal(params.includeSearchPreview, true);
+    const plain = await ask("mail:searchLocal", { ...params, includeSearchPreview: false });
+    assert.equal(plain.success, true);
+    assert.deepEqual(await ids(), plain.data.map(row => row.id));
+    assert.ok(plain.data.every(row => !Object.hasOwn(row, "searchPreview")));
+    assert.deepEqual(await js("state.emails.map(({ searchPreview, ...row }) => row)"), plain.data);
+    assert.match(await snippet("preview-subject"), /^Subject match: Bank details/);
+    assert.match(await snippet("preview-sender"), /^Sender match: Bank Desk/);
+    assert.match(await snippet("preview-header"), /^Subject match \(full body unavailable\): Bank detail/);
+    assert.match(await snippet("preview-partial"), /^Body match \(partial cache\): Cached bank detail fragment · office@fixture.invalid$/);
+    const bodySnippet = await snippet("preview-body");
+    assert.ok(bodySnippet.startsWith("Body match (cached excerpt): …"));
+    assert.ok(bodySnippet.includes(bodyMatch + " " + fakeMarkup));
+    assert.equal(await js(`document.querySelector('[data-email-id="preview-body"] .snippet').childElementCount`), 0);
+    assert.equal(await js("window.previewMarkupRan"), undefined);
+    assert.ok(await js(`state.emails.every(row => row.searchPreview.text.length <= 146
+      && !Object.hasOwn(row, "htmlBody") && !Object.hasOwn(row, "textBody"))`));
+    assert.equal(await js('state.emails.find(row => row.id === "preview-header").hasBody'), false);
+    assert.equal(await js('state.emails.find(row => row.id === "preview-partial").bodyComplete'), false);
+    assert.ok(calls.slice(start).every(call => !["mail:openEmail", "mail:readCachedBody"].includes(call.channel)));
+
+    assert.ok(await js(`state.prefs.compactList = true; renderList();
+      document.querySelector('[data-email-id="preview-body"] .search-match-preview').offsetWidth > 0`));
+    await js('$("search-match-previews").click()');
+    await until('!state.listLoading && !document.querySelector(".search-match-preview")');
+    assert.equal(calls.at(-1).params.includeSearchPreview, undefined);
+    await js('$("search-match-previews").click()');
+    await until('!state.listLoading && document.querySelector(".search-match-preview")');
+    assert.equal(calls.at(-1).params.includeSearchPreview, true);
+    await js(`state.prefs.compactList = false; renderList();
+      document.querySelector('[data-email-id="preview-body"] button.message').click()`);
+    await until('state.email?.id === "preview-body"');
+    assert.equal(await js("state.email.textBody"), searchableBody);
+    assert.equal(await js(`(() => {
+      const { accountId, id: emailId, bodyEpoch } = state.email;
+      return call("mail:readCachedBody", { accountId, emailId, bodyEpoch }).then(data => data.email.textBody);
+    })()`), searchableBody);
+    assert.ok(calls.slice(start).some(call => call.channel === "mail:openEmail" && call.params.emailId === "preview-body"));
+
+    await search("side entrance");
+    await ready(1);
+    assert.deepEqual(await ids(), ["preview-subject"]);
+    assert.match(await snippet("preview-subject"), /^Body match \(cached excerpt\): .*side entrance/);
+    await js('$("search-query").value = ""; $("search-query").dispatchEvent(new Event("input"))');
+    await ready(6);
+    assert.equal(await js("state.query"), "");
+    assert.equal(await snippet("preview-subject"), "Synthetic snippet");
+    assert.ok(await js('state.emails.every(row => !Object.hasOwn(row, "searchPreview"))'));
+    await js(`state.prefs.compactList = ${JSON.stringify(compactList)}; renderList()`);
+  }
+
   async function verifySavedSearches() {
     db.applyFolderSync("office", nested, fixture.report([make("new-receipt", 2, "Retrieval needle new receipt")]));
     await change("search-account", "office");
@@ -328,8 +407,9 @@ async function run() {
     assert.equal(calls.at(-1).params.folderId, undefined);
     await js("showFeatures()");
     assert.match(await js('$("features-catalog").textContent'), /Find downloaded mail and its folder/);
+    assert.match(await js('$("features-catalog").textContent'), /An indexed result can show one short excerpt/);
     assert.deepEqual(outbound, []);
-    console.log("mail-retrieval-electron-ok: canonical file counts, folder paths, cached reveal, saved-search rerun and no outbound calls");
+    console.log("mail-retrieval-electron-ok: indexed match previews, canonical file counts, folder paths, cached reveal, saved-search rerun and no outbound calls");
   }
 }
 
