@@ -1,0 +1,30 @@
+.reader-find {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--paper);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+  padding-block: .4rem;
+}
+
+.reader-find[hidden] {
+  display: none;
+}
+
+.reader-find input {
+  flex: 1 1 10rem;
+  min-inline-size: 0;
+}
+
+::highlight(reader-find) {
+  background: #ffe470;
+  color: #1c1700;
+}
+
+::highlight(reader-find-current) {
+  background: #ffac59;
+  color: #1c1700;
+}
