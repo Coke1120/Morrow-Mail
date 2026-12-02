@@ -56,6 +56,22 @@
     return node;
   }
 
+  function trimEmptyRangeEdges(editor, range) {
+    if (!range || range.collapsed) return range;
+    // A caret inside the start of the next paragraph intersects that
+    // paragraph's node even when the range selects none of its content.
+    while (range.endContainer !== editor && range.endOffset === 0) {
+      range.setEndBefore(range.endContainer);
+    }
+    while (range.startContainer !== editor) {
+      const node = range.startContainer;
+      const length = node.nodeType === Node.TEXT_NODE ? node.length : node.childNodes.length;
+      if (range.startOffset !== length) break;
+      range.setStartAfter(node);
+    }
+    return range;
+  }
+
   function clearAppearance(source, range, inherited) {
     const selected = range.intersectsNode(source);
     if (source.nodeType === Node.TEXT_NODE) {
@@ -273,7 +289,7 @@
 
     $("compose-clear-format").addEventListener("click", () => {
       if (!available()) return;
-      const range = currentRange();
+      const range = trimEmptyRangeEdges(editor, currentRange());
       if (!authored(editor, range) || range.collapsed || !range.toString().trim()) {
         notify("Select the text you want to clear in the message body.");
         return;

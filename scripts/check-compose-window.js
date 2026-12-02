@@ -424,8 +424,80 @@ async function checkEditing(host, network) {
   console.log("compose-editing-ok: paste Undo/Redo and quote, font and color, provider-reordered draft, Outbox byte parity, zero external requests");
 }
 
+async function checkClearFormatBoundaries(host) {
+  const { id } = host.open({ title: "Formatting boundaries", kind: "new", accountId: account.id,
+    to: message.from, subject: "Formatting boundaries" });
+  const win = host.records.get(id).win;
+  await waitFor(win, '!state.composeInitializing && $("compose").open', "formatting boundaries Compose ready");
+  const run = code => win.webContents.executeJavaScript(code);
+  win.focus();
+  win.webContents.focus();
+  await run(`writeComposeBody("", '<p style="background-color: yellow"><strong>Paragraph before</strong></p>'
+    + '<p style="background-color: pink"><strong>Selected paragraph</strong></p>'
+    + '<p style="background-color: cyan"><strong><em style="color: navy">Paragraph after</em></strong></p>');
+    $("compose-editor").focus();
+    getSelection().collapse($("compose-editor").querySelector("p:nth-child(2) strong").firstChild, 0);`);
+  const mousePositions = () => run(`(() => {
+    const editor = $("compose-editor");
+    editor.scrollTop = 0;
+    const nodes = [...editor.querySelectorAll("p")].map(p => (p.querySelector("em") || p.querySelector("strong")).firstChild);
+    const position = (node, offset, dx) => {
+      const range = document.createRange();
+      range.setStart(node, offset);
+      range.collapse(true);
+      const box = range.getBoundingClientRect();
+      return { x: Math.round(box.left) + dx, y: Math.round((box.top + box.bottom) / 2) };
+    };
+    const button = $("compose-clear-format").getBoundingClientRect();
+    return {
+      beforeEnd: position(nodes[0], nodes[0].length, 3),
+      afterStart: position(nodes[2], 0, 1),
+      toolbar: { x: Math.round(button.left + button.width / 2), y: Math.round(button.top + button.height / 2) },
+    };
+  })()`);
+  const backgrounds = () => run(`[...$("compose-editor").querySelectorAll("p")].map(node => getComputedStyle(node).backgroundColor)`);
+  const original = await backgrounds();
+  assert.deepEqual(original, ["rgb(255, 255, 0)", "rgb(255, 192, 203)", "rgb(0, 255, 255)"]);
+  const boundary = () => run(`(() => {
+    const selection = getSelection(), range = selection.getRangeAt(0);
+    const paragraphs = $("compose-editor").querySelectorAll("p");
+    return { text: selection.toString().trim(), before: paragraphs[0].contains(range.startContainer),
+      after: paragraphs[2].contains(range.endContainer), endOffset: range.endOffset };
+  })()`);
+  const cleared = [original[0], "rgba(0, 0, 0, 0)", original[2]];
+  for (const type of ["keyDown", "keyUp"]) win.webContents.sendInputEvent({ type, keyCode: "Down", modifiers: ["shift"] });
+  await waitFor(win, 'getSelection().toString().trim() === "Selected paragraph"', "keyboard selects up to the next paragraph");
+  assert.deepEqual(await boundary(), { text: "Selected paragraph", before: false, after: true, endOffset: 0 });
+  await run('$("compose-clear-format").focus()');
+  for (const type of ["keyDown", "keyUp"]) win.webContents.sendInputEvent({ type, keyCode: "Space" });
+  await waitFor(win, '!$("compose-editor").querySelectorAll("p")[1].style.backgroundColor', "keyboard clears the selected paragraph");
+  assert.deepEqual(await backgrounds(), cleared, "keyboard selection keeps the next paragraph background on the block");
+  win.webContents.undo();
+  await waitFor(win, '$("compose-editor").querySelectorAll("p")[1].style.backgroundColor === "pink"', "one Undo restores the selected paragraph");
+  assert.deepEqual(await backgrounds(), original);
+
+  const positions = await mousePositions();
+  const click = (point, modifiers = []) => {
+    for (const type of ["mouseDown", "mouseUp"]) {
+      win.webContents.sendInputEvent({ type, ...point, button: "left", clickCount: 1, modifiers });
+    }
+  };
+  click(positions.afterStart);
+  await waitFor(win, 'getSelection().isCollapsed && $("compose-editor").querySelector("p:nth-child(3)").contains(getSelection().anchorNode)',
+    "mouse places the caret at the next paragraph");
+  click(positions.beforeEnd, ["shift"]);
+  await waitFor(win, 'getSelection().toString().trim() === "Selected paragraph"', "reverse mouse selection includes only the middle paragraph");
+  assert.deepEqual(await boundary(), { text: "Selected paragraph", before: true, after: true, endOffset: 0 });
+  click(positions.toolbar);
+  await waitFor(win, '!$("compose-editor").querySelectorAll("p")[1].style.backgroundColor', "mouse clears the selected paragraph");
+  assert.deepEqual(await backgrounds(), cleared, "reverse mouse selection keeps both adjacent paragraph backgrounds on their blocks");
+  assert.equal(await run('$("compose-editor").querySelector("p:nth-child(2) strong").textContent'), "Selected paragraph");
+  await closeClean(win);
+}
+
 async function checkSelectionFormat(host, network) {
   app.on("window-all-closed", () => {});
+  await checkClearFormatBoundaries(host);
   const { id } = host.open({ title: "Formatting smoke", kind: "reply", quoteEmail: message,
     accountId: account.id, to: message.from, subject: "Re: " + message.subject,
     sourceMessageId: message.id, threadId: message.threadId });
@@ -586,7 +658,7 @@ async function checkSelectionFormat(host, network) {
   while (!sentChannels.includes("mail:scheduleSend") && Date.now() - started < 5000) await sleep(50);
   assert.equal(sentPayloads.find(item => item.channel === "mail:scheduleSend")?.payload.body, html);
   assert.deepEqual(network, [], "No address is fetched, including the rejected destination");
-  console.log("compose-selection-format-electron-ok: proposal and event draft, keyboard, safe links, selected styles, Undo/Redo, live quote, save/reopen and outgoing HTML parity");
+  console.log("compose-selection-format-electron-ok: proposal and event draft, keyboard, mouse, exclusive paragraph bounds, safe links, selected styles, Undo/Redo, live quote, save/reopen and outgoing HTML parity");
 }
 
 async function checkFindReplace(host, shell) {
