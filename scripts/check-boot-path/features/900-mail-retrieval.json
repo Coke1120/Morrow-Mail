@@ -1,0 +1,6 @@
+[
+  "mail-retrieval",
+  "Find downloaded mail and its folder",
+  "Mail",
+  "Use Has files in a downloaded mail view to match messages with the paperclip before paging. Inline-only parts are excluded; messages with a known file still match when their body is unavailable. Enable Location in Columns for combined views to see the cached mailbox and folder path. In search results, focus a message row to reach Show in folder. It locates the downloaded row without opening it or marking it read, and you can cancel while it looks. Use Search scope and saved searches to choose a mailbox and optional folder. Save a named search from its results, then run, rename or delete it on this profile. Saved searches keep the query, dates and scope and search the current cache each time. If a scope is unavailable, choose one explicitly before searching."
+]

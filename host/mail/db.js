@@ -595,6 +595,7 @@ async function openDatabase(target, operation) {
     ownedDb.raw.function("morrow_list_text", { deterministic: true }, listFilter.connectedText);
     ownedDb.raw.function("morrow_list_draft_to", { deterministic: true }, listFilter.matchesDraftTo);
     ownedDb.raw.function("morrow_first_draft_to", { deterministic: true }, listFilter.firstDraftTo);
+    ownedDb.raw.function("morrow_has_file", { deterministic: true }, (raw) => Number(hasListFileAttachments(1, jsonList(raw))));
     ownedDb.raw.function("morrow_to_me", { deterministic: true }, require("./to-me").matches);
     ownedDb.raw.function("morrow_scheduled_header", { deterministic: true }, scheduledHeader);
     db = ownedDb;
@@ -1302,14 +1303,16 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
     accountFirst = postings > threshold;
   }
   const dates = dateConditions(dateBounds(query), "scoped.date_iso", "scoped.date_source");
-  const seedFrom = !query.accountId && !dates.clauses.length ? "message_fts f" : accountFirst
+  const seedFrom = !query.accountId && !query.folderId && !dates.clauses.length ? "message_fts f" : accountFirst
     ? "messages scoped CROSS JOIN message_fts f ON f.message_id = scoped.id"
     : "message_fts f CROSS JOIN messages scoped ON scoped.id = f.message_id";
   params.push(seed.token, seed.upper);
   if (query.accountId) params.push(query.accountId);
+  if (query.folderId) params.push(query.folderId);
   params.push(...dates.params);
   const ctes = [`search_seed AS MATERIALIZED (SELECT f.message_id${weightColumn}
     FROM ${seedFrom} WHERE f.term >= ? AND f.term < ? ${query.accountId ? "AND scoped.account_id = ?" : ""}
+    ${query.folderId ? "AND scoped.folder_path = ?" : ""}
     ${dates.clauses.map(clause => "AND " + clause).join(" ")}
     GROUP BY f.message_id)`];
   const joins = [];
@@ -1969,7 +1972,7 @@ function whereFor(query, now = Date.now()) {
     clauses.push(`(${match.join(" OR ")})`);
     params.push(...match.map(() => address));
   }
-  if (query.filterAttachments === true) clauses.push("m.has_attachments = 1");
+  if (query.filterAttachments === true) clauses.push("m.has_attachments = 1 AND morrow_has_file(m.attachments_json) = 1");
   if (query.filterAttachments === false) clauses.push("m.has_attachments = 0");
   if (query.needsBody) {
     clauses.push("m.uid > 0");
@@ -2239,7 +2242,7 @@ function messageSummary(query, { includeOldest = true, now = Date.now() } = {}) 
       ...(includeOldest ? { oldest: extra ? Math.min(base.oldest ?? Infinity, extra.list_sort_ts) : base.oldest } : {}) };
   }
   const key = JSON.stringify([includeOldest, whereFor(scope, 0), !!scope.fromMe, summaryVersion(scope, includeOldest)]);
-  const cacheable = !query.tokens?.length && !query.needsBody && !query.participant && !query.fromMe;
+  const cacheable = !query.filterAttachments && !query.tokens?.length && !query.needsBody && !query.participant && !query.fromMe;
   const cached = cacheable && (pendingSummaries?.get(key) || listSummaries.get(key));
   if (cached && cached.expiresAt > now) return cached;
   const { clauses, params } = whereFor(scope, now);
@@ -2563,6 +2566,14 @@ function insertScheduled(row) {
     run("UPDATE scheduled_sends SET summary_json = ? WHERE id = ?", [scheduledHeader(row.payloadJson), row.id]);
   });
   return get("SELECT * FROM scheduled_sends WHERE id = ?", [row.id]);
+}
+
+function hasListFileAttachments(bit, attachments) {
+  if (bit !== 1) return false;
+  // Legacy outgoing copies counted local inline MIME parts. Provider bits
+  // remain authoritative, including messages whose bodies are unavailable.
+  return !attachments.length || !attachments.every(file => typeof file?.storageUrl === "string"
+    && file.storageUrl.startsWith("local:")) || hasOutgoingFileAttachments(attachments);
 }
 
 function hasOutgoingFileAttachments(attachments) {
@@ -3316,6 +3327,7 @@ module.exports = {
   listScheduled,
   scheduledOverview,
   hasOutgoingFileAttachments,
+  hasListFileAttachments,
   dueScheduled,
   deleteScheduled,
   markScheduledFailed,
