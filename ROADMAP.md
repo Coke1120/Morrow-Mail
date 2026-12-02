@@ -10,7 +10,7 @@ Morrow Mail is a lightweight, local-first desktop mail client that protects user
 
 1. **Everyday value.** Does it help a task people do routinely while reading, finding, writing, or sending mail? Frequent tasks rank above occasional conveniences.
 2. **Safety.** Does it help prevent phishing, misdirected mail, or lost work? Changes that make a risk visible before the user acts rank higher.
-3. **Weight and performance.** Does it avoid bundling or downloading heavy OCR or LLM models, adding resident background processes, adding persistent schema, slowing the mail list, search, or message-open paths, or growing `renderer/app.js` significantly? Work that does any of these needs a clear benefit and before/after measurements.
+3. **Weight and performance.** Bundled or downloaded heavy OCR or LLM models and new resident background processes are out of scope. Changes to persistent schema or to list, search and message-open performance, and substantial growth of `renderer/app.js`, require a clear benefit and before/after measurements.
 4. **Reuse.** Does it extend an existing capability (for example the bundled PDF viewer, MIME parsing, or Preview Send checks) instead of adding a new subsystem?
 5. **No duplication or fragmentation.** Is it already implemented, in progress, or a narrow slice of a broader topic? Duplicates are closed with a link to the existing feature, and closely related Issues are combined into one PR.
 
@@ -22,9 +22,11 @@ Out of scope unless the direction changes: contact-manager features, calendar-pl
 | --- | ---: | --- |
 | Wave 1 | 15 (9 PRs) | Start now: safety or everyday value, small change surface, no new persistent schema |
 | Wave 2 | 22 | Worth doing after Wave 1 merges |
-| Already implemented | 3 | Close with a link to the existing feature |
+| Partially delivered | 3 | Keep the shipped subset. The remaining work is outside the current plan. |
 | Later | 26 | Valid, but low frequency or needs evidence first |
 | Not a fit | 34 | Close: outside the product's lightweight scope |
+
+The five batches account for all 100 Issues in the baseline. The closure decision covers 37 Issues: 34 outside scope and the remaining work on 3 partially delivered proposals.
 
 ## Wave 1
 
@@ -42,7 +44,7 @@ Wave 1 PRs work in separate areas so they can be developed in parallel. Each PR 
 | W1-8 | [#765](https://github.com/Coke1120/Morrow-Mail/issues/765) | Messages forwarded as attachments currently need saving or importing before they can be read. Existing MIME parsing and sanitization can show them safely, with nested attachments listed but inert. | M |
 | W1-9 | [#766](https://github.com/Coke1120/Morrow-Mail/issues/766) | After saving an attachment, especially when the system renames it, users need a direct way to reveal the exact file that was written. | S |
 
-Open draft PR [#731](https://github.com/Coke1120/Morrow-Mail/pull/731) (attachment promises in Preview Send) fits the same send-safety goal and should continue through review. Draft PR [#729](https://github.com/Coke1120/Morrow-Mail/pull/729) (questions about an open email) is a large AI feature and is on hold until the AI feature scope is decided.
+PR [#731](https://github.com/Coke1120/Morrow-Mail/pull/731) is in review for attachment checks in Preview Send. Its paired experiment missed the 20% target. The review will assess the evidence before a separate decision on shipping. Draft PR [#729](https://github.com/Coke1120/Morrow-Mail/pull/729) (questions about an open email) is a large AI feature and is on hold until the AI feature scope is decided.
 
 ## Wave 2
 
@@ -59,13 +61,13 @@ These Issues have real value but either touch the recently optimized search and 
 | Reading comfort | [#792](https://github.com/Coke1120/Morrow-Mail/issues/792), [#793](https://github.com/Coke1120/Morrow-Mail/issues/793) | Readable line width and a high-contrast body option. |
 | Local data and portability | [#739](https://github.com/Coke1120/Morrow-Mail/issues/739), [#769](https://github.com/Coke1120/Morrow-Mail/issues/769), [#770](https://github.com/Coke1120/Morrow-Mail/issues/770), [#771](https://github.com/Coke1120/Morrow-Mail/issues/771), [#772](https://github.com/Coke1120/Morrow-Mail/issues/772) | Saved searches, retrying failed attachment saves, EML import, MBOX export, and a disk-space check before MBOX import. MBOX export has the highest value for a local-first client. |
 
-## Already implemented
+## Partially delivered
 
-| Issue | Existing feature |
-| --- | --- |
-| [#652](https://github.com/Coke1120/Morrow-Mail/issues/652) | Private message checklist (`900-reader-private-checklist`, PR #707) |
-| [#673](https://github.com/Coke1120/Morrow-Mail/issues/673) | Prepare calendar event from a Reader selection (`900-reader-calendar-selection`) |
-| [#675](https://github.com/Coke1120/Morrow-Mail/issues/675) | Translate a Compose selection with side-by-side review (`900-compose-translation-selection`) |
+| Issue | Delivered | Remaining scope outside the current plan |
+| --- | --- | --- |
+| [#652](https://github.com/Coke1120/Morrow-Mail/issues/652) | [Reader checklist](https://github.com/Coke1120/Morrow-Mail/pull/707) | Show checklist progress beside the original message in Compose and measure both interrupted workflows. |
+| [#673](https://github.com/Coke1120/Morrow-Mail/issues/673) | [Editable event from selected text](https://github.com/Coke1120/Morrow-Mail/pull/706) | Extract appointment details semantically and compare both booking workflows. |
+| [#675](https://github.com/Coke1120/Morrow-Mail/issues/675) | [Translation review within one authored paragraph](https://github.com/Coke1120/Morrow-Mail/pull/709) | Cover broader draft selections and measure both translation workflows. |
 
 ## Later
 
