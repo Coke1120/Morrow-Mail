@@ -4248,6 +4248,7 @@ button.thread-item[aria-current="true"]:hover { background: var(--selected); }
 .attachment-task { display: flex; align-items: center; gap: 10px; padding: 3px 0; font-size: 12px; }
 .attachment-task > span { overflow-wrap: anywhere; flex: 1; }
 .attachment-task button { flex: none; }
+.attachment-task[hidden] { display: none; }
 
 .attachment-card-head {
   display: flex;
