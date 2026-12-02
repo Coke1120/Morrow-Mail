@@ -1,0 +1,59 @@
+#reader .reader-width {
+  inline-size: auto;
+  max-inline-size: 100%;
+}
+
+#reader .body.reader-comfortable-width {
+  /* Keep a single horizontal scroll surface for tables and preformatted code. */
+  overflow-x: auto;
+}
+
+.reader-comfortable-width .reader-prose {
+  max-inline-size: min(100%, 68ch) !important;
+}
+
+.reader-comfortable-width :is(pre, .reader-command) {
+  white-space: pre !important;
+  overflow-wrap: normal !important;
+}
+
+#reader .reader-high-contrast {
+  --reader-contrast-background: #fff;
+  --reader-contrast-text: #111;
+  --reader-contrast-link: #003caa;
+  --reader-contrast-rule: #595959;
+  background: var(--reader-contrast-background) !important;
+  color: var(--reader-contrast-text) !important;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] #reader .reader-high-contrast {
+  --reader-contrast-background: #111;
+  --reader-contrast-text: #fff;
+  --reader-contrast-link: #96c5ff;
+  --reader-contrast-rule: #bbb;
+  color-scheme: dark;
+}
+
+#reader .reader-high-contrast :not(img) {
+  background-color: transparent !important;
+  background-image: none !important;
+  color: var(--reader-contrast-text) !important;
+  border-color: var(--reader-contrast-rule) !important;
+}
+
+#reader .reader-high-contrast :is(a[href], a[href] :not(img)) {
+  color: var(--reader-contrast-link) !important;
+  text-decoration: underline !important;
+}
+
+#reader .reader-high-contrast:focus-visible,
+#reader .reader-high-contrast :focus-visible {
+  outline: 2px solid var(--reader-contrast-link);
+  outline-offset: -2px;
+}
+
+#reader .reader-contrast[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--accent-ink);
+}
