@@ -1,0 +1,6 @@
+{
+  "id": "reader-header-details",
+  "title": "Inspect reply addresses and message times",
+  "category": "Mail",
+  "blurb": "Expand Message details in either Reader to inspect and copy the full From address and any Reply-To addresses that differ. The same normalized mailbox adds no Reply-To row. The details show retained sent and received times separately, with the device’s time zone and exact UTC values. Missing address or time evidence is identified as unavailable."
+}

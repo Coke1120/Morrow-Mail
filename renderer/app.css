@@ -4513,6 +4513,18 @@ button.attachment-name:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 
+.reader-header-details {
+  margin-inline: 20px;
+  overflow-wrap: anywhere;
+}
+
+.reader-header-details > summary { cursor: pointer; width: fit-content; }
+.reader-header-details dl { margin: .5em 0; }
+.reader-header-details dt { color: var(--ink); font-weight: 600; }
+.reader-header-details dd { margin: 0 0 .4em; }
+.reader-header-details [role="status"] { margin: 0; }
+.reader-header-mailbox { display: block; }
+
 :root {
   --mail-paper: #fff;
   --mail-paper-ink: #1c1c1c;
