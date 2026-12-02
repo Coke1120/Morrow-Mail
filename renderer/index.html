@@ -8,6 +8,7 @@
     <link rel="icon" href="./morrow-icon.svg" />
     <link rel="stylesheet" href="./app.css" />
     <link rel="stylesheet" href="./compose-recipient-review.css" />
+    <link rel="stylesheet" href="./compose-draft-tools.css" />
     <link rel="stylesheet" href="./reader-find.css" />
     <link rel="stylesheet" href="./reader-quote-fold.css" />
     <link rel="stylesheet" href="./reader-links.css" />
@@ -1217,7 +1218,16 @@
           </select>
           <label for="schedule-at" id="schedule-at-label" hidden>Date and time</label>
           <input id="schedule-at" type="datetime-local" hidden />
-          <p class="hint" id="schedule-note">Sends while the app is open. If Morrow Mail is closed at that time, it sends the next time you open it.</p>
+          <div id="schedule-zone-row" hidden>
+            <label for="schedule-zone">Time zone</label>
+            <input id="schedule-zone" list="schedule-zone-options" placeholder="Computer time zone" autocomplete="off" />
+            <datalist id="schedule-zone-options"></datalist>
+          </div>
+          <div id="schedule-offset-row" hidden>
+            <label for="schedule-offset">Which occurrence?</label>
+            <select id="schedule-offset"></select>
+          </div>
+          <p class="hint" id="schedule-note" role="status">Sends while the app is open. If Morrow Mail is closed at that time, it sends the next time you open it.</p>
           <button type="button" class="primary" id="compose-schedule">Schedule send</button>
           </details>
         <div class="signature-head">
@@ -2399,6 +2409,8 @@
     <script src="./reader-local-time.js"></script>
     <script src="./reader-calendar-selection.js"></script>
     <script src="./compose-bcc-roster.js"></script>
+    <script src="./compose-schedule-zone.js"></script>
+    <script src="./compose-draft-tools.js"></script>
     <script src="./compose-recipient-review.js"></script>
     <script src="./compose-attachment-review.js"></script>
     <script src="./compose-attachment-promises.js"></script>
