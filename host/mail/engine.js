@@ -28,6 +28,7 @@ const attachmentFilename = require("../../shared/attachment-filename");
 const attachedMessage = require("./attached-message-preview");
 const localFolders = require("./local-folders");
 const forwardOriginals = require("./forward-originals");
+const mboxExport = require("./mbox-export");
 const contextOwner = require("../../shared/mail-context-owner");
 const { createImporter } = require("./mbox-import");
 const { createJournal: createFolderJournal } = require("./folder-recovery");
@@ -428,6 +429,25 @@ async function transferToLocal(params, assertContextCurrent = () => {}) {
       return ok(result);
     }));
   } catch (error) { return fail(error.code || "local_copy", error.message); }
+}
+
+async function mboxExportAnswer(params, event) {
+  if (params?.accountId !== localFolders.ACCOUNT_ID) return fail("invalid", "Choose messages from Local Folders.");
+  if (!db.isReady()) return fail("mail_not_ready", "Local mail is still opening. Try again when it is ready.");
+  try {
+    const store = localArchive();
+    if (params.action === "review") return ok(mboxExport.review(store, params.sources));
+    if (params.action !== "save") return fail("invalid", "Review the selection before saving.");
+    return ok(await mboxExport.save(store, params.sources, params.proof, async () => {
+      const { BrowserWindow, dialog } = require("electron");
+      const win = event?.sender && BrowserWindow.fromWebContents(event.sender);
+      const picked = await dialog.showSaveDialog(win || undefined, { title: "Save selected messages as MBOX",
+        defaultPath: "selected-messages.mbox", filters: [{ name: "MBOX archive", extensions: ["mbox"] }] });
+      return picked.canceled ? null : picked.filePath;
+    }));
+  } catch (error) {
+    return fail("local_mbox_export", error.code ? "The selected originals or destination could not be accessed." : error.message);
+  }
 }
 
 function localAnswer(channel, params, event) {
@@ -5427,6 +5447,7 @@ function answer(channel, args, event) {
   if (["mail:mboxPick", "mail:mboxJobs", "mail:mboxStatus", "mail:mboxStart", "mail:mboxCancel", "mail:mboxDiscard"].includes(channel)) return mboxAnswer(channel, params || {}, event);
   if (channel === "mail:transferToLocal") return transferToLocal(params || {}, assertContextCurrent || undefined);
   if (channel === "mail:folderManagement") return folderManagementAnswer(params || {});
+  if (channel === "mail:exportLocalMbox") return updateGate.run(() => mboxExportAnswer(params, event));
   if (channel === "mail:unsubscribe") return updateGate.run(() => unsubscribeAnswer(params || {}, event));
   if (channel === "mail:reviewForwardOriginals" || channel === "mail:stageForwardOriginals") {
     return updateGate.run(() => localAnswer(channel, params, event));

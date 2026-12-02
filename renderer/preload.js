@@ -109,6 +109,7 @@ const INVOKE = [
   "mail:crossMailboxMove",
   "mail:moveLocalMessage",
   "mail:exportLocalMessage",
+  "mail:exportLocalMbox",
   "mail:reviewForwardOriginals",
   "mail:stageForwardOriginals",
   "mail:getComposeContext",
