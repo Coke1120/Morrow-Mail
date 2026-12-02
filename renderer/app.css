@@ -5180,10 +5180,10 @@ dialog h2 {
   max-height: calc(100vh - 32px);
 }
 
-/* A4 portrait at CSS reference scale, plus the toolbar, padding and scrollbar. */
+/* A4 portrait at CSS reference scale, plus the controls, padding and scrollbar. */
 #attachment-preview:has(#attachment-preview-stage.is-pdf) {
   width: min(calc(210mm + 84px), calc(100vw - 24px));
-  height: min(calc(297mm + 136px), calc(100vh - 32px));
+  height: min(calc(297mm + 184px), calc(100vh - 32px));
 }
 
 #attachment-preview .dialog-body {
@@ -5227,6 +5227,21 @@ dialog h2 {
 
 #attachment-preview-status,
 #attachment-preview-arrange-status { margin: 0; flex: none; }
+
+.pdf-preview-controls,
+.pdf-preview-controls form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pdf-preview-controls { flex: none; row-gap: 4px; }
+.pdf-preview-controls :is(input, button) { min-height: 32px; }
+.pdf-preview-controls input { width: auto; max-width: 100%; }
+.pdf-preview-controls input[inputmode="numeric"] { width: 4em; }
+.pdf-preview-controls input[type="search"] { width: 11em; }
+.pdf-preview-controls .pdf-preview-result { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
 
 #attachment-preview-stage {
   position: relative;
