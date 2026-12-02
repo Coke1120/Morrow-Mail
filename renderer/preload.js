@@ -98,6 +98,7 @@ const INVOKE = [
   "mail:listAccounts",
   "mail:localFolders",
   "mail:mboxPick",
+  "mail:emlPick",
   "mail:mboxJobs",
   "mail:mboxStatus",
   "mail:mboxStart",
