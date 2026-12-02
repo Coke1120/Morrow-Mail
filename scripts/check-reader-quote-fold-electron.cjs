@@ -69,11 +69,11 @@ async function driver(win) {
   return client;
 }
 
-async function key(win, name) {
-  const spec = { Enter: ["Enter", 13, "\r"], Space: [" ", 32, " "], Escape: ["Escape", 27] }[name];
+async function key(win, name, modifiers = 0) {
+  const spec = { Enter: ["Enter", 13, "\r"], Space: [" ", 32, " "], Escape: ["Escape", 27], F10: ["F10", 121] }[name];
   const [key, windowsVirtualKeyCode, text] = spec;
   const client = await driver(win);
-  const input = { key, code: name, windowsVirtualKeyCode };
+  const input = { key, code: name, windowsVirtualKeyCode, modifiers };
   await client.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", ...input, ...(text && { text }) });
   await client.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", ...input });
 }
@@ -117,7 +117,35 @@ async function inspect(win, addresses, openCalls, checkActions) {
   await until(win, "!" + links + " && document.activeElement === " + linkTrigger, "link inspection restores focus");
 }
 
-async function verify(win, email, openCalls) {
+async function verifySelectedReply(win, email, composeSeeds) {
+  const [start, end, expected] = email.htmlBody
+    ? ["New supplier note.", "New date agreed", "supplier note. Confirmation New date agreed"]
+    : ["New run sheet.", "Yes, I have", "run sheet. Yes, I have"];
+  await run(win, `(() => {
+    const root = ${body};
+    root.focus();
+    const paragraphs = Array.from(root.querySelectorAll(":scope > p"));
+    const start = paragraphs.find(node => node.textContent.startsWith(${JSON.stringify(start)})).firstChild;
+    const end = paragraphs.find(node => node.textContent.startsWith(${JSON.stringify(end)})).firstChild;
+    getSelection().setBaseAndExtent(start, 4, end, ${end.length});
+  })()`);
+  await key(win, "F10", 8); // Shift+F10 opens the Reader's native keyboard context route.
+  const item = `Array.from(document.querySelectorAll("#organize-menu [role=menuitem]"))
+    .find(node => node.textContent === "Reply quoting selection")`;
+  await until(win, `${item} && !document.querySelector("#organize-menu").hidden`, "selected Reply action");
+  await run(win, `${item}.focus()`);
+  await key(win, "Enter");
+  const deadline = Date.now() + 1500;
+  while (!composeSeeds.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(composeSeeds.length, 1, "Reply opens exactly one compose window");
+  const [seed] = composeSeeds.splice(0);
+  assert.equal(seed.sourceMessageId, email.id);
+  assert.equal(seed.selectedReplyQuote.replace(/\s+/g, " ").trim(), expected, "Reply quotes only the selected visible mail text");
+  assert.equal(seed.quote, seed.selectedReplyQuote);
+  await run(win, "getSelection().removeAllRanges()");
+}
+
+async function verify(win, email, openCalls, composeSeeds) {
   await until(win, body + " && state.email.id === " + JSON.stringify(email.id) + " && !document.querySelector('dialog[open]')", email.subject);
   assert.equal(await run(win, labels + ".length"), 2);
   if (email.htmlBody) assert.equal(await run(win, query("blockquote[style*='none']") + ".parentElement.matches('details')"), false);
@@ -144,6 +172,7 @@ async function verify(win, email, openCalls) {
   assert.deepEqual(await run(win, "[state.email.textBody, state.email.htmlBody]"), [email.textBody, email.htmlBody]);
   assert.match(await run(win, "replyBody(state.email)"), /Earlier promise: (first docket|open the hall)/);
   assert.match(await run(win, "composeReplyQuoteMessage(state.email).textContent"), /Earlier promise: (second docket|set up the tables)/);
+  await verifySelectedReply(win, email, composeSeeds);
   await fold(win, 1, true, "Space");
   await afterFold("1 of 1");
   assert.match(await run(win, "[...CSS.highlights.get('reader-find')][0].startContainer.textContent"), /first docket|open the hall/);
@@ -163,7 +192,7 @@ async function measure(win) {
 }
 
 app.whenReady().then(async () => {
-  const requests = [], opened = [];
+  const requests = [], opened = [], composeSeeds = [];
   session.defaultSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] },
     (request, done) => { requests.push(request.url); done({ cancel: true }); });
   shell.openExternal = async address => { opened.push(address); };
@@ -175,6 +204,7 @@ app.whenReady().then(async () => {
     ipcMain.handle(channel, (_, data) => {
       switch (channel) {
         case "app:getVersion": return "1.0.0";
+        case "compose:open": composeSeeds.push(data); return ok({});
         case "config:getTheme": return "light";
         case "morrow:configGetMailView": return { layout: "right" };
         case "morrow:configGetChangelogSeen": return "1.0.0";
@@ -199,10 +229,10 @@ app.whenReady().then(async () => {
   if (baseline < 0) {
     for (const email of fixtures) {
       await run(main, "openMessage(" + JSON.stringify(email.id) + ", false)");
-      await verify(main, email, opened);
+      await verify(main, email, opened, composeSeeds);
       const { id } = reader.open({ accountId: email.accountId, messageId: email.id });
       const detached = reader.records.get(id).win;
-      await verify(detached, email, opened);
+      await verify(detached, email, opened, composeSeeds);
       detached.destroy();
     }
     await run(main, 'openMessage("row-0", false)');
@@ -210,7 +240,7 @@ app.whenReady().then(async () => {
     await run(main, "showFeatures()");
     assert.match(await run(main, query("#features-catalog") + ".textContent"), /Fold quoted history in the Reader/);
     assert.deepEqual(opened, []);
-    console.log("reader-quote-fold-electron-ok: HTML and plain, main and detached, keyboard/AX, Find, preserved body and links");
+    console.log("reader-quote-fold-electron-ok: HTML and plain, main and detached, keyboard/AX, Find, Links, selected and whole-message Reply");
   }
   assert.deepEqual(requests, []);
 }).then(() => finish(0), error => {

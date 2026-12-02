@@ -7,7 +7,8 @@
     fold.open = true;
     const label = doc.createElement("summary");
     label.className = "reader-quote-label";
-    label.textContent = "Quoted text";
+    // Keep the control label out of message selections and quoted replies.
+    label.setAttribute("aria-label", "Quoted text");
     fold.append(label);
     return fold;
   }
