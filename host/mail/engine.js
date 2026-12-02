@@ -341,13 +341,14 @@ function localImporter() {
 async function mboxAnswer(channel, params, event) {
   try {
     const importer = localImporter();
-    if (channel === "mail:mboxPick") {
+    if (channel === "mail:mboxPick" || channel === "mail:emlPick") {
+      const eml = channel === "mail:emlPick";
       const { dialog, BrowserWindow } = require("electron");
       const win = event?.sender && BrowserWindow.fromWebContents?.(event.sender);
-      const chosen = await dialog.showOpenDialog(win || undefined, { title: "Choose MBOX or Thunderbird mailbox exports",
-        properties: ["openFile", "multiSelections"], filters: [{ name: "Mailbox / extensionless files", extensions: ["*"] }] });
+      const chosen = await dialog.showOpenDialog(win || undefined, { title: eml ? "Choose EML originals" : "Choose MBOX or Thunderbird mailbox exports",
+        properties: ["openFile", "multiSelections"], filters: eml ? [{ name: "EML messages", extensions: ["eml"] }] : [{ name: "Mailbox / extensionless files", extensions: ["*"] }] });
       if (chosen.canceled || !chosen.filePaths?.length) return ok({ cancelled: true });
-      return ok(await importer.select(chosen.filePaths));
+      return ok(await importer.select(chosen.filePaths, eml ? "eml" : "mbox"));
     }
     if (channel === "mail:mboxJobs") return ok(importer.list());
     if (channel === "mail:mboxStatus") return ok(importer.status(params.jobId));
@@ -5452,7 +5453,7 @@ function answer(channel, args, event) {
   let assertContextCurrent;
   try { assertContextCurrent = contextMessageAdmission(channel, params); }
   catch (error) { return fail(error.code || "invalid_context", error.message); }
-  if (["mail:mboxPick", "mail:mboxJobs", "mail:mboxStatus", "mail:mboxStart", "mail:mboxCancel", "mail:mboxDiscard"].includes(channel)) return mboxAnswer(channel, params || {}, event);
+  if (["mail:emlPick", "mail:mboxPick", "mail:mboxJobs", "mail:mboxStatus", "mail:mboxStart", "mail:mboxCancel", "mail:mboxDiscard"].includes(channel)) return mboxAnswer(channel, params || {}, event);
   if (channel === "mail:transferToLocal") return transferToLocal(params || {}, assertContextCurrent || undefined);
   if (channel === "mail:folderManagement") return folderManagementAnswer(params || {});
   if (channel === "mail:exportLocalMbox") return updateGate.run(() => mboxExportAnswer(params, event));

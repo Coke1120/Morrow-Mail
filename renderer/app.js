@@ -501,6 +501,7 @@ function openLocalFolderMenu(folder, x, y) {
   const menu = ensureOrganizeMenu(); menu.replaceChildren(); menu.setAttribute("aria-label", "Local folder");
   appendMenuAction(menu, folder ? "New subfolder…" : "New local folder…", () => guard(() => manageLocalFolder("create", folder)));
   appendMenuAction(menu, "Import MBOX…", () => guard(() => openMboxImport(folder?.id)));
+  appendMenuAction(menu, "Import EML…", () => guard(() => openMboxImport(folder?.id, "eml")));
   if (folder && !folder.system) {
     appendMenuAction(menu, "Rename local folder…", () => guard(() => manageLocalFolder("rename", folder)));
     appendMenuAction(menu, "Delete empty local folder…", () => guard(() => manageLocalFolder("delete", folder)));
@@ -599,11 +600,11 @@ function mboxJobFinished(job) {
   return !!job && !job.running && (job.status === "completed" || job.status === "completed_with_errors");
 }
 
-async function openMboxImport(folderId) {
+async function openMboxImport(folderId, format = "mbox") {
   await loadLocalFolders();
   const dialog = $("mbox-import");
   if (dialog.open && dialog.dataset.closing === "1") releaseClosingDialog(dialog);
-  const session = { trigger: document.activeElement, folderId: folderId || "local-folder:archive", job: null, timer: null };
+  const session = { format, trigger: document.activeElement, folderId: folderId || "local-folder:archive", job: null, timer: null };
   mboxReview = session;
   if (!dialog.dataset.wired) {
     dialog.dataset.wired = "1";
@@ -639,11 +640,11 @@ async function openMboxImport(folderId) {
       const current = mboxReview; if (!current) return;
       clearTimeout(current.timer); mboxReview = null;
       if (current.navigating) return;
-      const trigger = current.trigger?.isConnected ? current.trigger : document.querySelector("#folders .local-mbox-open");
+      const trigger = current.trigger?.isConnected ? current.trigger : document.querySelector(current.format === "eml" ? "#folders .local-eml-open" : "#folders .local-mbox-open");
       trigger?.focus?.();
     });
   }
-  const jobs = await call("mail:mboxJobs");
+  const jobs = (await call("mail:mboxJobs")).filter(job => (job.format || "mbox") === format);
   if (mboxReview !== session) return;
   $("mbox-history").replaceChildren(option("", "Choose files to start a new import"), ...jobs.map(job => option(job.id, mboxJobLabel(job))));
   session.job = jobs.find(job => job.running) || jobs.find(job => job.status !== "discarded") || null;
@@ -675,8 +676,14 @@ async function selectMboxHistory() {
 
 function paintMboxImport() {
   const session = mboxReview; if (!session) return;
+  const eml = session.format === "eml";
   const pending = !!session.historyRequest;
   const job = pending ? null : session.job;
+  $("mbox-title").textContent = eml ? "Import EML to Local Folders" : "Import MBOX to Local Folders";
+  $("mbox-help").hidden = eml;
+  $("eml-help").hidden = !eml;
+  $("mbox-import").setAttribute("aria-describedby", eml ? "eml-help" : "mbox-help");
+  $("mbox-format").hidden = eml;
   const running = !!job?.running, review = !pending && (!job || job.status === "review");
   const history = $("mbox-history"), selected = history.selectedOptions[0];
   if (job && selected?.value === job.id) selected.textContent = mboxJobLabel(job);
@@ -690,15 +697,21 @@ function paintMboxImport() {
   $("mbox-files").replaceChildren(...(job?.files || []).map(file => {
     const row = document.createElement("li"); row.textContent = `${file.name} · ${fileSize(file.size)}`; return row;
   }));
+  const space = job?.space;
+  const capacity = space && (space.available === null ? "Available disk space: unknown." : `Available disk space: ${fileSize(space.available)}.`);
+  $("mbox-space").hidden = !space;
+  $("mbox-space").textContent = space
+    ? `Private snapshot estimate: ${fileSize(space.required)}. ${capacity}${space.insufficient ? " There is not enough space for the snapshots." : ""} The archive database can grow further and available space may change.`
+    : "";
   const deleted = job?.expunged ?? 0, duplicates = (job?.skipped ?? 0) - deleted;
   const duplicateCount = `${duplicates} ${duplicates === 1 ? "duplicate" : "duplicates"}`;
   const deletedCount = `${deleted} Thunderbird-deleted ${deleted === 1 ? "entry" : "entries"}`;
-  const counts = job ? `${job.imported} imported · ${job.skipped} skipped (${duplicateCount}, ${deletedCount}) · ${job.failed} failed.` : "";
+  const counts = job && eml ? `${job.imported} imported · ${duplicateCount} skipped · ${job.failed} failed.` : job ? `${job.imported} imported · ${job.skipped} skipped (${duplicateCount}, ${deletedCount}) · ${job.failed} failed.` : "";
   const finished = mboxJobFinished(job);
   const destination = finished && folders.find(folder => folder.id === job.destination);
   $("mbox-status").textContent = job
     ? `${mboxStatusLabels[job.status] || job.status}. ${counts} ${job.detail}${finished && !destination ? " The original destination is unavailable." : ""}`
-    : pending ? "Loading the selected import job…" : "Choose exported mailbox files, then review the destination and format.";
+    : pending ? "Loading the selected import job…" : eml ? "Choose individual EML originals, then review the destination." : "Choose exported mailbox files, then review the destination and format.";
   $("mbox-result-hint").hidden = duplicates <= 0;
   const openDestination = $("mbox-open-destination");
   if (!destination && document.activeElement === openDestination) $("mbox-close").focus();
@@ -708,12 +721,12 @@ function paintMboxImport() {
   if (running && ["staging", "verifying"].includes(job.status)) progress.removeAttribute("value");
   else { progress.max = job?.totalBytes || 1; progress.value = job?.consumedBytes || 0; }
   $("mbox-errors").replaceChildren(...(job?.errors || []).map(item => {
-    const row = document.createElement("li"); row.textContent = `${item.file}, bytes ${item.start}–${item.end}: ${item.detail}`; return row;
+    const row = document.createElement("li"); row.textContent = eml ? `${item.file}: ${item.detail}` : `${item.file}, bytes ${item.start}–${item.end}: ${item.detail}`; return row;
   }));
-  $("mbox-start").disabled = !job || running || !!session.starting || (!review && !job.canContinue);
+  $("mbox-start").disabled = !job || running || !!session.starting || !!space?.insufficient || (!review && !job.canContinue);
   $("mbox-start").textContent = job?.status === "review" ? "Import" : "Continue";
   $("mbox-close").textContent = running ? "Stop import" : "Close";
-  $("mbox-discard").hidden = !job || running || job.status === "review" || job.status === "discarded";
+  $("mbox-discard").hidden = eml || !job || running || job.status === "review" || job.status === "discarded";
 }
 
 async function openMboxDestination() {
@@ -757,7 +770,7 @@ async function pickMboxFiles() {
   const previous = session.job;
   if (!mboxJobSelected(session, previous)) return;
   session.openingDestination = null;
-  const job = await call("mail:mboxPick");
+  const job = await call(session.format === "eml" ? "mail:emlPick" : "mail:mboxPick");
   if (job.cancelled || !mboxJobSelected(session, previous)) return;
   session.job = job;
   $("mbox-history").appendChild(option(job.id, mboxJobLabel(job)));
@@ -766,7 +779,7 @@ async function pickMboxFiles() {
 
 async function startMboxImport() {
   const session = mboxReview, previous = session?.job;
-  if (!previous || previous.running || session.starting || !mboxJobSelected(session, previous)) return;
+  if (!previous || previous.running || previous.space?.insufficient || session.starting || !mboxJobSelected(session, previous)) return;
   session.starting = true;
   $("mbox-start").disabled = $("mbox-history").disabled = $("mbox-pick").disabled = true;
   try {
@@ -6242,7 +6255,13 @@ function renderAccounts() {
       importer.setAttribute("aria-controls", "mbox-import");
       importer.appendChild(strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], 16));
       importer.addEventListener("click", () => guard(() => openMboxImport()));
-      actions.append(create, importer);
+      const emlImporter = importer.cloneNode(true);
+      emlImporter.classList.replace("local-mbox-open", "local-eml-open");
+      emlImporter.title = "Import EML…";
+      emlImporter.setAttribute("aria-label", emlImporter.title);
+      emlImporter.replaceChildren(strokeIcon(["M6 3h8l4 4v14H6z", "M14 3v5h5", "M9 13h6", "M9 17h6"], 16));
+      emlImporter.addEventListener("click", () => guard(() => openMboxImport(undefined, "eml")));
+      actions.append(create, importer, emlImporter);
       row.append(heading, actions);
       nav.appendChild(row);
     } else nav.appendChild(heading);
@@ -16754,6 +16773,7 @@ function syncComposeRecipientRows() {
     bccBtn.hidden = showBcc;
     bccBtn.setAttribute?.("aria-expanded", String(showBcc));
   }
+  window.morrowComposeRecipientMove?.refresh();
 }
 
 function syncComposeActions() {
@@ -31273,6 +31293,12 @@ function wire() {
     call, notify: showStatus, formatDate: value => shownWhen(new Date(value), true),
   });
   wireRecipientSuggest();
+  window.morrowComposeRecipientMove?.mount({
+    owner: () => $("compose").open && !composeActionsLocked() && !state.composePartialReceipt
+      ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
+    update: syncComposeRecipientRows,
+    notify: setComposeStatus,
+  });
   wireComposeFormat();
   window.morrowComposeSelectionFormat?.mount({
     compose: $("compose"), editor: $("compose-editor"), bar: $("compose-format"),

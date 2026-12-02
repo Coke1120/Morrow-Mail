@@ -1,0 +1,6 @@
+{
+  "id": "eml-import",
+  "title": "EML import",
+  "category": "Mail",
+  "blurb": "Choose Import EML beside Local Folders or from a local folder menu. Review up to 20 individual .eml files and their destination before importing. Complete originals up to 32 MiB and their inline and binary attachments are saved for offline reading and original EML export. Identical bytes already imported to the same destination are skipped; a shared Message-ID does not merge different originals. Invalid and oversized inputs are reported per file. Stop or Escape retains committed mail. Continue starts at the next unprocessed file and requires those selected originals to remain available. Only explicitly selected files are read. Source files remain unchanged; no provider writes, AI or mail rules run."
+}
