@@ -771,6 +771,8 @@ assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "
 assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "bad\n" }), /That message could not be opened/);
 assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m".repeat(201) }), /That message could not be opened/);
 assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", extra: "no" }), { accountId: "a", messageId: "m" });
+assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", keepUnread: true }), { accountId: "a", messageId: "m", keepUnread: true });
+assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", keepUnread: "true" }), { accountId: "a", messageId: "m" });
 const readerPlaced = readerHost.readerWindowBounds({ x: 0, y: 0 }, 1);
 assert.strictEqual(readerPlaced.x, 48 + 28);
 assert.strictEqual(readerPlaced.y, 48 + 28);
