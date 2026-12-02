@@ -17,6 +17,28 @@
     }
   }
 
+  function markDirectProse(body) {
+    // HTML mail can put entire paragraphs directly in the body as text, spans and breaks.
+    const inlineRuns = [];
+    let run = [];
+    for (const node of body.childNodes) {
+      const display = node.nodeType === 1 ? getComputedStyle(node).display : "";
+      if (node.nodeType === 3 || display.startsWith("inline") || display === "none") run.push(node);
+      else {
+        inlineRuns.push(run);
+        run = [];
+      }
+    }
+    inlineRuns.push(run);
+    for (const nodes of inlineRuns) {
+      if (!nodes.some(node => node.textContent.trim())) continue;
+      const wrapper = body.ownerDocument.createElement("div");
+      wrapper.className = "reader-prose reader-direct-prose";
+      nodes[0].before(wrapper);
+      for (const node of nodes) wrapper.appendChild(node);
+    }
+  }
+
   function markProse(body, readPlainText) {
     markPlainCommands(body, readPlainText);
     // Detect wide descendants only on demand. A live :has() style selector
@@ -24,6 +46,7 @@
     const tags = "p,h1,h2,h3,h4,h5,h6,ul,ol,blockquote,div,center";
     const prose = body.querySelectorAll(`:is(${tags}):not(:has(table,pre,img), table *, pre *, .reader-command)`);
     for (const element of prose) element.classList.add("reader-prose");
+    if (body.classList.contains("is-html")) markDirectProse(body);
   }
 
   function applyContrast(body) {
@@ -32,17 +55,44 @@
     const originals = new Map();
     const properties = ["color", "background-color", "background-image"];
     const styled = [...body.querySelectorAll("[style]:not(img)"), body];
+    const faded = new Map();
+    const saveStyle = element => {
+      if (!originals.has(element)) originals.set(element, element.hasAttribute("style") ? element.style.cssText : null);
+    };
     for (const element of styled) {
+      if (element.style.getPropertyValue("opacity")) {
+        const opacity = Number(getComputedStyle(element).opacity);
+        if (opacity > 0 && opacity < 1) faded.set(element, opacity);
+      }
       for (const property of properties) {
         if (element.style.getPropertyPriority(property) !== "important") continue;
-        if (!originals.has(element)) originals.set(element, element.style.cssText);
+        saveStyle(element);
         element.style.setProperty(property, element.style.getPropertyValue(property));
+      }
+    }
+    if (faded.size) {
+      for (const image of body.querySelectorAll("img")) {
+        // Keep image opacity when lifting the opacity of a parent shared with text.
+        let factor = 1;
+        for (let parent = image.parentElement; parent && body.contains(parent); parent = parent.parentElement) {
+          factor *= faded.get(parent) ?? 1;
+        }
+        if (factor === 1) continue;
+        saveStyle(image);
+        image.style.setProperty("opacity", String(Number(getComputedStyle(image).opacity) * factor), "important");
+      }
+      for (const element of faded.keys()) {
+        saveStyle(element);
+        element.style.setProperty("opacity", "1", "important");
       }
     }
     body.classList.add("reader-high-contrast");
     return () => {
       body.classList.remove("reader-high-contrast");
-      for (const [element, style] of originals) element.style.cssText = style;
+      for (const [element, style] of originals) {
+        if (style === null) element.removeAttribute("style");
+        else element.style.cssText = style;
+      }
     };
   }
 

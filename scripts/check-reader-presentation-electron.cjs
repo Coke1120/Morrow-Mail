@@ -30,19 +30,27 @@ const command = "configure --package " + "package-with-very-long-machine-specifi
 const htmlMail = {
   ...message, id: "receipt", subject: "Ticket receipt and change link",
   htmlBody: `<div style="background:#fafafa !important"><p class="terms">${prose}
-    <span style="color:#ddd !important"><small style="color:#eee">Cancellation fee applies</small></span>
+    <span style="color:#ddd !important;opacity:.12 !important"><small style="color:#eee;opacity:.5">Cancellation fee applies</small></span>
     <a href="https://tickets.example.invalid/change" style="color:#eee !important"><span style="color:#eee !important">Change ticket</span></a>
     </p></div><table width="1300" bgcolor="#eee"><thead><tr><th>Status</th><th>Seats</th></tr></thead>
     <tbody><tr><td>Confirmed</td><td>Two</td></tr></tbody></table>
     <pre>${command}</pre><blockquote><p>Previous booking terms</p></blockquote>
-    <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHioAAAAASUVORK5CYII=" alt="Ticket logo">
+    <span style="opacity:.4">Ticket logo
+    <img style="opacity:.5" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHioAAAAASUVORK5CYII=" alt="Ticket logo"></span>
+    <span class="transparent" style="opacity:0 !important"><span style="opacity:.12">Hidden preheader</span></span>
+    <span class="display-hidden" style="display:none !important;opacity:.12">Hidden routing note</span>
     <img src="https://tickets.example.invalid/pixel.png" alt="Remote logo">`,
 };
 const plainMail = {
   ...message, id: "guide", subject: "Installation guide",
   textBody: `Install the club calendar plugin. ${prose}\n\n    ${command}\n    echo "Installation finished"`,
 };
-const messages = [htmlMail, plainMail, ...Array.from({ length: 98 }, (_, i) => ({
+const directMail = {
+  ...message, id: "direct", subject: "Volunteer meeting notes",
+  htmlBody: `Direct text <span class="direct-line">${prose}</span><br><span>Bring your badge.</span>
+    <pre>${command}</pre><span class="direct-line">${prose}</span><br>See you there.`,
+};
+const messages = [htmlMail, plainMail, directMail, ...Array.from({ length: 97 }, (_, i) => ({
   ...message, id: "row-" + i, subject: "List row " + i, textBody: "Ordinary message",
 }))];
 const ok = data => ({ success: true, data });
@@ -91,6 +99,20 @@ function ratio(a, b) {
   }).reduce((sum, part, i) => sum + part * [0.2126, 0.7152, 0.0722][i], 0);
   const values = [luminance(a), luminance(b)].sort((x, y) => y - x);
   return (values[0] + 0.05) / (values[1] + 0.05);
+}
+
+const opacity = `node => {
+  let factor = 1;
+  for (; node && node !== ${body}.parentElement; node = node.parentElement) {
+    factor *= Number(getComputedStyle(node).opacity);
+  }
+  return factor;
+}`;
+
+function composite(ink, background, alpha) {
+  const channels = color => color.match(/\d+/g).slice(0, 3).map(Number);
+  const paper = channels(background);
+  return "rgb(" + channels(ink).map((part, i) => Math.round(part * alpha + paper[i] * (1 - alpha))).join(", ") + ")";
 }
 
 async function checkWidth(win, email) {
@@ -147,18 +169,26 @@ async function checkContrast(win, theme) {
   const before = () => run(win, `[getComputedStyle(${ink}).color, getComputedStyle(${link}).color,
     ${body}.innerHTML, ${body}.querySelector("img").getAttribute("src"), state.email.htmlBody]`);
   const original = await before();
+  const originalOpacity = await run(win, `(${opacity})(${ink})`);
+  const imageOpacity = await run(win, `(${opacity})(${body}.querySelector("img"))`);
+  assert.equal(originalOpacity, 0.06, "Fixture starts with faint nested text");
+  assert.equal(imageOpacity, 0.2, "Fixture image inherits sender opacity");
   assert.equal(original[0], "rgb(238, 238, 238)");
   assert.equal(original[1], "rgb(238, 238, 238)");
   assert.equal(await run(win, `${contrast}.getAttribute("aria-pressed")`), "false");
   await key(win, contrast, "Space");
   await until(win, `${contrast}.getAttribute("aria-pressed") === "true"`);
   assert.equal(await run(win, `document.activeElement === ${contrast}`), true);
-  const [foreground, background, linkInk] = await run(win, `[getComputedStyle(${ink}).color,
-    getComputedStyle(${body}).backgroundColor, getComputedStyle(${link}.firstElementChild).color]`);
+  const [inkColor, background, linkInk, inkOpacity] = await run(win, `[getComputedStyle(${ink}).color,
+    getComputedStyle(${body}).backgroundColor, getComputedStyle(${link}.firstElementChild).color, (${opacity})(${ink})]`);
+  const foreground = composite(inkColor, background, inkOpacity);
   assert.equal(background, theme === "dark" ? "rgb(17, 17, 17)" : "rgb(255, 255, 255)");
   assert(ratio(foreground, background) >= 7, "Body palette passes 7:1 contrast");
   assert(ratio(linkInk, background) >= 4.5, "Link palette passes 4.5:1 contrast");
   assert.notEqual(linkInk, foreground);
+  assert.equal(await run(win, `(${opacity})(${body}.querySelector("img"))`), imageOpacity);
+  assert.equal(await run(win, `(${opacity})(${select(".mmail-transparent span")})`), 0);
+  assert.equal(await run(win, `${select(".mmail-display-hidden")}.getClientRects().length`), 0);
   const after = await before();
   assert.deepEqual(after.slice(3), original.slice(3), "Image source and original email remain intact");
   assert.equal(await run(win, `${body}.querySelector("table").textContent.replace(/\\s+/g, "")`), "StatusSeatsConfirmedTwo");
@@ -170,8 +200,29 @@ async function checkContrast(win, theme) {
   await key(win, contrast, "Enter");
   await until(win, `${contrast}.getAttribute("aria-pressed") === "false"`);
   assert.deepEqual(await before(), original, "One action restores the full authored body");
+  assert.equal(await run(win, `(${opacity})(${ink})`), originalOpacity);
   return { theme, textRatio: Math.round(ratio(foreground, background) * 100) / 100,
     linkRatio: Math.round(ratio(linkInk, background) * 100) / 100 };
+}
+
+async function checkDirectWidth(win) {
+  await run(win, 'openMessage("direct", false)');
+  await until(win, `state.email?.id === "direct" && ${select(".mmail-direct-line")}`);
+  const lineWidths = () => run(win, `Array.from(${body}.querySelectorAll(".mmail-direct-line"), node => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    return Math.max(...Array.from(range.getClientRects(), rect => rect.width));
+  })`);
+  const original = await lineWidths();
+  assert(original.every(px => px > 650), `Direct text fixture has wide lines: ${original}`);
+  await key(win, width, "Enter");
+  const comfortable = await lineWidths();
+  assert(comfortable.every((px, index) => px > 0 && px < original[index] * 0.85),
+    `Direct inline text must wrap before and after the wide block: ${comfortable}`);
+  assert(await run(win, `${body}.querySelector("pre").scrollWidth > ${body}.clientWidth`));
+  await key(win, width, "Space");
+  assert.deepEqual(await lineWidths(), original, "Original direct text layout is restored");
+  return { originalPx: original.map(Math.round), comfortablePx: comfortable.map(Math.round) };
 }
 
 async function measure(win) {
@@ -239,6 +290,7 @@ app.whenReady().then(async () => {
     await until(main, `${contrast}.getAttribute("aria-pressed") === "true"`);
     assert.equal(await run(receipt, `${contrast}.getAttribute("aria-pressed")`), "false", "Contrast is local to its window");
     console.log("HTML contrast detached", await checkContrast(receipt, "dark"));
+    console.log("Direct HTML width main", await checkDirectWidth(main));
     await run(main, "showFeatures()");
     assert.match(await run(main, `${select("#features-catalog")}.textContent`), /Reading width and high contrast/);
     console.log("reader-presentation-electron-ok");

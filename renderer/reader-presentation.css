@@ -12,6 +12,14 @@
   max-inline-size: min(100%, 68ch) !important;
 }
 
+.reader-direct-prose {
+  display: contents;
+}
+
+.reader-comfortable-width .reader-direct-prose {
+  display: block;
+}
+
 .reader-comfortable-width :is(pre, .reader-command) {
   white-space: pre !important;
   overflow-wrap: normal !important;
