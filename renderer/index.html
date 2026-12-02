@@ -329,6 +329,7 @@
         <button type="button" class="ghost icon-btn" id="calendar-next" aria-label="Next month" title="Next month">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
         </button>
+        <button type="button" class="ghost" id="calendar-go-to-date" aria-haspopup="dialog" aria-controls="calendar-date-dialog">Go to date…</button>
         <h2 id="calendar-heading">Calendar</h2>
         <span class="calendar-bar-spacer"></span>
         <label class="sr" for="calendar-account">Account</label>
@@ -351,6 +352,18 @@
       </div>
       <div id="calendar-detail" hidden></div>
     </section>
+    <dialog id="calendar-date-dialog" aria-labelledby="calendar-date-title">
+      <form id="calendar-date-form" novalidate>
+        <h2 id="calendar-date-title">Go to date</h2>
+        <label for="calendar-date-value">Date (YYYY-MM-DD)</label>
+        <input id="calendar-date-value" type="text" placeholder="2028-02-29" autocomplete="off" spellcheck="false" maxlength="10" aria-describedby="calendar-date-error" />
+        <p id="calendar-date-error" class="hint error" role="alert"></p>
+        <div class="row">
+          <button type="submit" class="primary">Go to date</button>
+          <button type="button" class="ghost" id="calendar-date-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="calendar-event-dialog" aria-labelledby="calendar-dialog-title">
       <form id="calendar-create" aria-describedby="calendar-save-note">
         <h2 id="calendar-dialog-title">Add event</h2>
@@ -375,6 +388,7 @@
         <input id="calendar-start" type="datetime-local" />
         <label for="calendar-end">End</label>
         <input id="calendar-end" type="datetime-local" />
+        <p id="calendar-overlap-status" class="hint" role="status"></p>
         <p id="calendar-form-status" role="alert" tabindex="-1"></p>
         <p id="calendar-save-note" class="hint">Cancel closes this editor, not a pending save or delete. Confirmed changes invalidate this mailbox's cached months. Retry unchanged creation in this editor to reuse the same provider operation; check the provider before starting another event after an uncertain result. Editing a timed event preserves each time you leave unchanged. Ambiguous local time edits need an explicit offset in the provider editor. Switching All day keeps the dates; an all-day end is exclusive. Switching back without changing the all-day range restores the previous times; otherwise timed defaults are 09:00/10:00.</p>
         <div class="row">
@@ -2351,6 +2365,7 @@
     <script src="./reader-attachment-save-list.js"></script>
     <script src="./forward-originals.js"></script>
     <script src="./compose-calendar-slots.js"></script>
+    <script src="./calendar-overlaps.js"></script>
     <script src="./reader-table-columns.js"></script>
     <script src="./reply-selection.js"></script>
     <script src="./reader-local-time.js"></script>

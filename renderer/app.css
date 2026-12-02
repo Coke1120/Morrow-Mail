@@ -2816,6 +2816,8 @@ button.agent-action:disabled { opacity: 0.55; }
 .calendar-day.pad { background: var(--hover); }
 
 .calendar-day.is-focus { background: #f8fbff; }
+.calendar-day:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+#calendar-overlap-status:empty, #calendar-date-error:empty { display: none; }
 
 .calendar-num {
   align-self: center;

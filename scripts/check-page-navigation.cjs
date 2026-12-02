@@ -85,6 +85,12 @@ app.whenReady().then(async () => {
   await waitCalls('app:getVersion', 1);
   assert.equal(startupWaiters.length, 1, 'startup is held at the version barrier');
   assert.equal(count('host:updateGetState'), 0, 'startup must not advance past the barrier');
+  if (process.argv.includes('--calendar-editor-navigation')) {
+    await require('./check-calendar-editor-navigation.cjs')({ accounts, calls, ok, routes, run, waitFor, key,
+      insertText: text => win.webContents.insertText(text) });
+    app.exit(0);
+    return;
+  }
   if (process.argv.includes('--folder-reselect')) {
     await require('./check-folder-reselect.cjs')({ accounts, routes, calls, ok, run, waitFor });
     app.exit(0);
