@@ -9997,6 +9997,7 @@ function renderReader(focus, onlyChanged = false) {
     state.translate = null;
   }
   window.morrowReaderFind?.clear();
+  window.morrowReaderLinks?.clear();
   pane.replaceChildren();
   syncAttachmentPreview(email);
   if (!email) {
@@ -10239,6 +10240,7 @@ function renderBody(pane, email, refresh) {
   if (!choice || choice.key !== key) { choice = { key, plain: false }; plainBodyViews.set(pane, choice); }
   const body = document.createElement("div");
   const paint = () => {
+    if (pane.id === "reader") window.morrowReaderLinks?.clear();
     body.replaceChildren();
     const wrapper = appendMessageBody(body, choice.plain ? { ...email, htmlBody: null } : email, {
       imagesOn: remoteVisible(state.prefs.images, allowed),
@@ -10252,14 +10254,17 @@ function renderBody(pane, email, refresh) {
     if (pane.id === "reader" && !choice.plain && email?.htmlBody && typeof window !== "undefined") {
       window.morrowReaderTableColumns?.mount(wrapper, email.htmlBody, window.morrowMailSanitizer.parkStyles);
     }
-    if (pane.id === "reader" && window.morrowReaderFind) {
+    if (pane.id === "reader" && (window.morrowReaderFind || window.morrowReaderLinks)) {
       const identity = bodyIdentity(email);
       // A cache refresh can replace the email object without repainting the body.
-      window.morrowReaderFind.mount(pane, controls, wrapper, () =>
-        state.view === "mail" && !pendingOpenId && !!identity
+      const current = () => state.view === "mail" && !pendingOpenId && !!identity
         && bodyIdentity(state.email)?.key === identity.key
         && (state.email.htmlBody ?? null) === (email.htmlBody ?? null)
-        && (state.email.textBody ?? null) === (email.textBody ?? null));
+        && (state.email.textBody ?? null) === (email.textBody ?? null);
+      window.morrowReaderFind?.mount(pane, controls, wrapper, current);
+      if (!choice.plain && email.htmlBody && !email.isDraft && !email.outbox) {
+        window.morrowReaderLinks?.mount(wrapper, current);
+      }
     }
   };
   if (email?.htmlBody && email?.textBody?.trim()) {
@@ -15186,6 +15191,7 @@ function paintReaderPending(email) {
   syncReaderLocalTime(null);
   const pane = $("reader");
   window.morrowReaderFind?.clear();
+  window.morrowReaderLinks?.clear();
   pane.replaceChildren();
   if (isReaderWindow()) pane.appendChild(readerCloseBar());
   pane.setAttribute("aria-busy", "true");
@@ -15227,7 +15233,10 @@ async function openMessage(emailId, focus, full = false) {
   const showing = state.email && String(state.email.id) === String(emailId)
     && (state.email.htmlBody || state.email.textBody);
   const waitForBody = !showing && !listedHasBody(known) && !!(known && known.bodyComplete === false);
-  if (state.email?.id !== emailId) window.morrowReaderFind?.clear();
+  if (state.email?.id !== emailId) {
+    window.morrowReaderFind?.clear();
+    window.morrowReaderLinks?.clear();
+  }
   pendingOpenId = emailId;
   pendingOpenBody = waitForBody;
   if (waitForBody) paintReaderPending(known);

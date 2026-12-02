@@ -1,0 +1,6 @@
+{
+  "id": "reader-links",
+  "title": "Inspect links in a received email",
+  "category": "Mail",
+  "blurb": "In either Reader, choose Links in this email to review link labels, destination hosts and full addresses in message order. Choose Copy or Open for the link you want. Inspecting the list stays on this device. Escape closes the list and returns focus."
+}
