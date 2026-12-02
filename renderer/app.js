@@ -518,6 +518,10 @@ function openLocalMessageMenu(messages, x, y, origin, selection, readerBody) {
   appendMessageFlagActions(menu, messages);
   appendMenuAction(menu, "Move to trash", () => guard(() => trashLocalMessages(messages)), contextTrashReason(messages));
   if (messages.length === 1) appendMenuAction(menu, "Save original EML…", () => guard(() => exportLocalMessage(messages[0])));
+  const exportReason = selection && selection.ids.length !== messages.length
+    ? "A selected message is unavailable. Select the originals again."
+    : messages.length > 50 ? "Select up to 50 local messages." : "";
+  appendMenuAction(menu, "Export selected as MBOX…", () => guard(() => exportLocalMbox(messages)), exportReason);
   if (selection && window.morrowForwardOriginals) {
     const { ids, view } = selection;
     const reason = messages.length !== ids.length ? "A selected message is unavailable. Select the originals again."
@@ -1375,6 +1379,27 @@ async function trashLocalMessages(messages) {
   if (messages.every(email => email.folderId === "local-folder:trash")) { showStatus("These messages are already in local Trash. Move them to another local folder to restore them."); return; }
   const answer = await askConfirm({ title: "Move to local Trash?", body: `${messages.length} local messages will move to Trash on this computer. Restore them with Move locally. Server mail is unchanged.`, confirm: "Move to local Trash", cancel: "Cancel" });
   if (answer.ok) await fileLocalMessages(messages, "local-folder:trash");
+}
+
+async function exportLocalMbox(messages) {
+  const request = { accountId: LOCAL_ACCOUNT_ID, sources: messages.map(({ id, folderId }) => ({ id, folderId })) };
+  const review = await call("mail:exportLocalMbox", { ...request, action: "review" });
+  const list = review.items.map((item, index) => {
+    const subject = (item.subject || "(no subject)").replace(/\s+/g, " ").slice(0, 120);
+    const from = (item.from || "Unknown sender").replace(/\s+/g, " ").slice(0, 100);
+    const date = item.date ? shownWhen(new Date(item.date), true) : "Unknown date";
+    return `${index + 1}. ${subject} · ${from} · ${date} · ${fileSize(item.size)}`;
+  });
+  const answer = await askConfirm({
+    title: "Export selected Local Folders messages?",
+    body: [`${review.items.length} selected · ${fileSize(review.totalBytes)} of originals`,
+      "", ...list, "", "Choose a new local MBOX filename in the next step. Existing files are kept."].join("\n"),
+    confirm: "Choose destination…", cancel: "Cancel",
+  });
+  await confirmSettled();
+  if (!answer.ok) return;
+  const result = await call("mail:exportLocalMbox", { ...request, action: "save", proof: review.proof });
+  if (result?.saved) showStatus(`${result.count} ${result.count === 1 ? "message" : "messages"} saved as MBOX.`);
 }
 
 async function exportLocalMessage(email) {
