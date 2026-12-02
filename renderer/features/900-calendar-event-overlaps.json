@@ -1,0 +1,6 @@
+{
+  "id": "calendar-event-overlaps",
+  "title": "Check calendar overlaps while editing",
+  "category": "Calendar",
+  "blurb": "As you enter an event’s dates and times, Calendar shows overlaps in the loaded data for the current mailbox’s checked calendars. Free events and the event you are editing are excluded. Calendar labels any incomplete coverage. You can change the time or keep it. Only the existing Save or Add event action submits a change."
+}
