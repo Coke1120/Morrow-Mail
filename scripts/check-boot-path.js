@@ -201,6 +201,9 @@ const syntax = [
   "renderer/compose-selection-format.js",
   "renderer/pdf-preview.js",
   "renderer/image-preview.js",
+  "shared/attached-message-preview.js",
+  "host/mail/attached-message-preview.js",
+  "scripts/check-attached-message-preview-electron.cjs",
   "scripts/check-image-preview-electron.cjs",
   "scripts/check-pdf-preview.js",
   "scripts/bundle-pdf.js",
@@ -1439,6 +1442,9 @@ assert.ok(html.includes('id="attachment-preview"') && html.includes('id="attachm
 assert.ok(html.includes('href="./image-preview.css"'));
 assert.ok(html.indexOf('src="./image-preview.js"') >= 0 &&
   html.indexOf('src="./image-preview.js"') < html.indexOf('src="./app.js"'));
+assert.ok(html.includes('id="attachment-preview-message"') &&
+  html.indexOf('src="../shared/attached-message-preview.js"') >= 0 &&
+  html.indexOf('src="../shared/attached-message-preview.js"') < html.indexOf('src="./app.js"'));
 assert.ok(!html.includes("attachment-preview-frame"), "PDF preview still embeds the Chromium viewer");
 assert.ok(css.includes(".attachment-preview-page") && css.includes("#attachment-preview-stage.is-pdf"));
 assert.ok(css.includes("#attachment-preview-stage.is-pdf::-webkit-scrollbar { width: 12px;"));

@@ -176,6 +176,7 @@ const INVOKE = [
   "mail:downloadAttachmentsZip",
   "mail:attachmentSaveList",
   "mail:fetchAttachmentBytes",
+  "mail:previewAttachedMessage",
   "mail:cancelAttachmentRequest",
   "mail:uploadAttachment",
   "mail:openAttachmentExternally",
