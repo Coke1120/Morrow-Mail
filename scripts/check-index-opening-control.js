@@ -162,6 +162,7 @@ async function run() {
     require(name) {
       if (name === "./persistence") return { Persistence };
       if (name === "./list-filter") return require("../host/mail/list-filter");
+      if (name === "./search-date-range") return require("../host/mail/search-date-range");
       if (name === "./dsn-report") return require("../host/mail/dsn-report");
       if (name === "./imap-dispositions") return require("../host/mail/imap-dispositions");
       if (name === "crypto" || name === "node:perf_hooks") return require(name);
