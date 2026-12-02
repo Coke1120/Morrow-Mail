@@ -7,6 +7,7 @@
     <title>Morrow Mail</title>
     <link rel="icon" href="./morrow-icon.svg" />
     <link rel="stylesheet" href="./app.css" />
+    <link rel="stylesheet" href="./compose-recipient-review.css" />
     <link rel="stylesheet" href="./reader-find.css" />
     <link rel="stylesheet" href="./reader-quote-fold.css" />
     <link rel="stylesheet" href="./reader-links.css" />
@@ -2229,6 +2230,24 @@
           <div class="preview-row"><dt>Subject</dt><dd id="compose-preview-subject"></dd></div>
           <div class="preview-row" id="compose-preview-files-row" hidden><dt>Files</dt><dd id="compose-preview-files"></dd></div>
         </dl>
+        <section id="compose-preview-recipient-changes" aria-labelledby="compose-preview-recipient-changes-title" hidden>
+          <h3 id="compose-preview-recipient-changes-title">Recipient changes</h3>
+          <ul id="compose-preview-recipient-changes-list"></ul>
+        </section>
+        <details id="compose-preview-recipient-domains">
+          <summary>Check recipient domains</summary>
+          <div class="recipient-domain-controls">
+            <label for="compose-preview-recipient-domains-input">Expected domains</label>
+            <p class="hint" id="compose-preview-recipient-domains-help">Check this preview’s To, Cc and Bcc on this device. Separate exact domains with spaces, commas, semicolons or line breaks. Clear the field to skip.</p>
+            <textarea id="compose-preview-recipient-domains-input" aria-describedby="compose-preview-recipient-domains-help compose-preview-recipient-domains-status" rows="2" autocomplete="off" spellcheck="false"></textarea>
+            <button type="button" class="ghost" id="compose-preview-recipient-domains-check">Check</button>
+            <p id="compose-preview-recipient-domains-status" role="status"></p>
+            <div id="compose-preview-recipient-domains-findings" role="region" aria-label="Recipient domain findings" tabindex="0" hidden></div>
+            <label class="check" id="compose-preview-recipient-domains-keep" hidden>
+              <input type="checkbox" /> Keep these recipients
+            </label>
+          </div>
+        </details>
         <section id="compose-preview-attachment-review" aria-labelledby="compose-preview-attachment-review-title" tabindex="-1" hidden>
           <h3 id="compose-preview-attachment-review-title">Check for missing attachments</h3>
           <p class="hint">These exact filenames are mentioned as attached but are not in Files. Cancel to edit or continue if the file list is intentional.</p>
@@ -2331,6 +2350,7 @@
     <script src="./reader-local-time.js"></script>
     <script src="./reader-calendar-selection.js"></script>
     <script src="./compose-bcc-roster.js"></script>
+    <script src="./compose-recipient-review.js"></script>
     <script src="./compose-attachment-review.js"></script>
     <script src="./compose-attachment-promises.js"></script>
     <script src="./sent-followup.js"></script>
