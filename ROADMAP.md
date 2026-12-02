@@ -1,8 +1,8 @@
 # Morrow Mail Roadmap
 
-This roadmap records how open Issues are prioritized for pull requests. It is a planning document: items listed here are **proposals, not shipped behavior**. The **Features** catalog in the app and the release notes describe what is available.
+This roadmap records which proposals have landed and what remains under consideration. **Merged into `dev`** means integrated for development. For availability in the downloadable app, see the **Features** catalog for that version and the [published releases](https://github.com/Coke1120/Morrow-Mail/releases).
 
-Baseline for this review: `dev` at `e5049c3` (2026-12-02), 100 open Issues. Each Issue was read in full and checked against the Features manifests in `renderer/features/` and the `dev` source for existing or partial implementations.
+The original review covered 100 open issues at `dev@e5049c3` on 2 December 2026. The delivery check at [`dev@a887032`](https://github.com/Coke1120/Morrow-Mail/commit/a8870324d90b218ba86a9527099e7c7d82cbbb1b) verified all 37 issues across both waves. At that checkpoint, the latest published desktop release was [v1.0.6](https://github.com/Coke1120/Morrow-Mail/releases/tag/v1.0.6), which did not include either wave.
 
 ## Selection principles
 
@@ -18,48 +18,48 @@ Out of scope unless the direction changes: contact-manager features, calendar-pl
 
 ## Summary
 
-| Batch | Issues | Meaning |
+| Batch | Issues | Status |
 | --- | ---: | --- |
-| Wave 1 | 15 (9 PRs) | Start now: safety or everyday value, small change surface, no new persistent schema |
-| Wave 2 | 22 | Worth doing after Wave 1 merges |
-| Partially delivered | 3 | Keep the shipped subset. The remaining work is outside the current plan. |
-| Later | 26 | Valid, but low frequency or needs evidence first |
-| Not a fit | 34 | Close: outside the product's lightweight scope |
+| Wave 1 | 15 | 15 completed and closed, with 9 PRs merged into `dev` |
+| Wave 2 | 22 | 22 completed and closed, with 10 PRs merged into `dev` |
+| Partially delivered | 3 | Existing subset retained. Remaining scope closed as not planned. |
+| Later | 26 | Open for reconsideration when usage or evidence warrants it |
+| Not a fit | 34 | Closed as not planned |
 
-The five batches account for all 100 Issues in the baseline. The closure decision covers 37 Issues: 34 outside scope and the remaining work on 3 partially delivered proposals.
+These five batches account for all 100 issues in the original review. At the delivery check, 74 were closed and 26 remained open.
 
 ## Wave 1
 
-Wave 1 PRs work in separate areas so they can be developed in parallel. Each PR needs synthetic Electron validation, an updated Features manifest where behavior is user-facing, and evidence that list and message-open performance has not regressed.
+Wave 1 focused on safety and everyday tasks. The linked PRs record synthetic Electron validation, Features updates, and the relevant performance checks.
 
-| PR | Issues | Why it is needed | Size |
-| --- | --- | --- | --- |
-| W1-1 | [#790](https://github.com/Coke1120/Morrow-Mail/issues/790), [#791](https://github.com/Coke1120/Morrow-Mail/issues/791) | A Reply-To that differs from From is a common phishing pattern: replying sends mail to an address the user never saw. Show the difference in the Reader header, with exact sent and received times in the same header detail. | S |
-| W1-2 | [#789](https://github.com/Coke1120/Morrow-Mail/issues/789) | A link label can point to a different domain. List each link's label, destination host, and full address before Copy or Open, reusing the presentation of the existing send-side link review. | S–M |
-| W1-3 | [#795](https://github.com/Coke1120/Morrow-Mail/issues/795) | Long threads repeat quoted history in every reply. Compose can already collapse quotes; the Reader cannot. Collapse clearly delimited quotes at display time without changing the message. | M |
-| W1-4 | [#777](https://github.com/Coke1120/Morrow-Mail/issues/777), [#778](https://github.com/Coke1120/Morrow-Mail/issues/778) | Compose lacks two basic editor actions: inserting and editing a labelled link, and clearing pasted font, size, and color styles while keeping meaningful structure. | S–M |
-| W1-5 | [#734](https://github.com/Coke1120/Morrow-Mail/issues/734), [#776](https://github.com/Coke1120/Morrow-Mail/issues/776) | Edited Reply All recipients are a common cause of misdirected mail. Preview Send shows which To and Cc entries changed and, optionally, recipients outside expected domains. Advisory only; it never blocks sending. | M |
-| W1-6 | [#757](https://github.com/Coke1120/Morrow-Mail/issues/757), [#758](https://github.com/Coke1120/Morrow-Mail/issues/758), [#759](https://github.com/Coke1120/Morrow-Mail/issues/759) | Long PDF attachments need page jump, find, and rotation. The bundled PDF viewer already supports these, so only controls are added. | M |
-| W1-7 | [#760](https://github.com/Coke1120/Morrow-Mail/issues/760), [#761](https://github.com/Coke1120/Morrow-Mail/issues/761) | Photos and screenshots need zoom and pan to read detail, and messages with several images need previous and next controls. | M |
-| W1-8 | [#765](https://github.com/Coke1120/Morrow-Mail/issues/765) | Messages forwarded as attachments currently need saving or importing before they can be read. Existing MIME parsing and sanitization can show them safely, with nested attachments listed but inert. | M |
-| W1-9 | [#766](https://github.com/Coke1120/Morrow-Mail/issues/766) | After saving an attachment, especially when the system renames it, users need a direct way to reveal the exact file that was written. | S |
+| Slice | Issues | Why it was selected | Size | Merged PR |
+| --- | --- | --- | --- | --- |
+| W1-1 | [#790](https://github.com/Coke1120/Morrow-Mail/issues/790), [#791](https://github.com/Coke1120/Morrow-Mail/issues/791) | A Reply-To that differs from From is a common phishing pattern: replying sends mail to an address the user never saw. Show the difference in the Reader header, with exact sent and received times in the same header detail. | S | [#822](https://github.com/Coke1120/Morrow-Mail/pull/822) |
+| W1-2 | [#789](https://github.com/Coke1120/Morrow-Mail/issues/789) | A link label can point to a different domain. List each link's label, destination host, and full address before Copy or Open, reusing the presentation of the existing send-side link review. | S–M | [#824](https://github.com/Coke1120/Morrow-Mail/pull/824) |
+| W1-3 | [#795](https://github.com/Coke1120/Morrow-Mail/issues/795) | Long threads repeat quoted history in every reply. Compose can already collapse quotes; the Reader cannot. Collapse clearly delimited quotes at display time without changing the message. | M | [#828](https://github.com/Coke1120/Morrow-Mail/pull/828) |
+| W1-4 | [#777](https://github.com/Coke1120/Morrow-Mail/issues/777), [#778](https://github.com/Coke1120/Morrow-Mail/issues/778) | Compose lacks two basic editor actions: inserting and editing a labelled link, and clearing pasted font, size, and color styles while keeping meaningful structure. | S–M | [#826](https://github.com/Coke1120/Morrow-Mail/pull/826) |
+| W1-5 | [#734](https://github.com/Coke1120/Morrow-Mail/issues/734), [#776](https://github.com/Coke1120/Morrow-Mail/issues/776) | Edited Reply All recipients are a common cause of misdirected mail. Preview Send shows which To and Cc entries changed and, optionally, recipients outside expected domains. Advisory only; it never blocks sending. | M | [#830](https://github.com/Coke1120/Morrow-Mail/pull/830) |
+| W1-6 | [#757](https://github.com/Coke1120/Morrow-Mail/issues/757), [#758](https://github.com/Coke1120/Morrow-Mail/issues/758), [#759](https://github.com/Coke1120/Morrow-Mail/issues/759) | Long PDF attachments need page jump, find, and rotation. The bundled PDF viewer already supports these, so only controls are added. | M | [#823](https://github.com/Coke1120/Morrow-Mail/pull/823) |
+| W1-7 | [#760](https://github.com/Coke1120/Morrow-Mail/issues/760), [#761](https://github.com/Coke1120/Morrow-Mail/issues/761) | Photos and screenshots need zoom and pan to read detail, and messages with several images need previous and next controls. | M | [#827](https://github.com/Coke1120/Morrow-Mail/pull/827) |
+| W1-8 | [#765](https://github.com/Coke1120/Morrow-Mail/issues/765) | Messages forwarded as attachments currently need saving or importing before they can be read. Existing MIME parsing and sanitization can show them safely, with nested attachments listed but inert. | M | [#829](https://github.com/Coke1120/Morrow-Mail/pull/829) |
+| W1-9 | [#766](https://github.com/Coke1120/Morrow-Mail/issues/766) | After saving an attachment, especially when the system renames it, users need a direct way to reveal the exact file that was written. | S | [#825](https://github.com/Coke1120/Morrow-Mail/pull/825) |
 
-PR [#731](https://github.com/Coke1120/Morrow-Mail/pull/731) merged into `dev` on 2 December 2026 following maintainer approval. It adds attachment checks to Preview Send. Neither test scenario reached the 20% target. The handover scenario took 18.6% less time, and the data-pack check went from 2.3 ms to 32.6 ms. Draft PR [#729](https://github.com/Coke1120/Morrow-Mail/pull/729) (questions about an open email) is a large AI feature and is on hold until the AI feature scope is decided.
+PR [#731](https://github.com/Coke1120/Morrow-Mail/pull/731) merged into `dev` on 2 December 2026 following maintainer approval. It adds attachment checks to Preview Send. Neither test scenario reached the 20% target. The handover scenario took 18.6% less time, and the data-pack check went from 2.3 ms to 32.6 ms. Draft PR [#729](https://github.com/Coke1120/Morrow-Mail/pull/729) (questions about an open email) remains open and on hold until the AI feature scope is decided. [Local Find](https://github.com/Coke1120/Morrow-Mail/pull/732) landed separately and searches only the text displayed in the Reader.
 
 ## Wave 2
 
-These Issues have real value but either touch the recently optimized search and list paths, add small local preferences, or share files with Wave 1. Search and list changes need before/after benchmarks.
+Wave 2 extended search, triage, and local preferences. The linked search and list PRs include before-and-after measurements.
 
-| Topic | Issues | Why it is needed |
-| --- | --- | --- |
-| Finding mail | [#741](https://github.com/Coke1120/Morrow-Mail/issues/741) (with [#742](https://github.com/Coke1120/Morrow-Mail/issues/742)), [#743](https://github.com/Coke1120/Morrow-Mail/issues/743), [#746](https://github.com/Coke1120/Morrow-Mail/issues/746) | Date-range and recipient search, a files-only filter, and revealing a search result in its folder are frequent retrieval tasks. |
-| Combined views | [#747](https://github.com/Coke1120/Morrow-Mail/issues/747) | Combined views across accounts need each row's mailbox and folder. |
-| Triage | [#753](https://github.com/Coke1120/Morrow-Mail/issues/753), [#755](https://github.com/Coke1120/Morrow-Mail/issues/755), [#756](https://github.com/Coke1120/Morrow-Mail/issues/756) | Recent move destinations, an opt-in keep-unread preference, and Next unread reduce repeated triage steps. |
-| Compose | [#737](https://github.com/Coke1120/Morrow-Mail/issues/737), [#773](https://github.com/Coke1120/Morrow-Mail/issues/773), [#786](https://github.com/Coke1120/Morrow-Mail/issues/786) | Reusing draft wording, moving recipients between fields, and choosing a time zone for scheduled mail. |
-| Preventing lost work | [#784](https://github.com/Coke1120/Morrow-Mail/issues/784), [#803](https://github.com/Coke1120/Morrow-Mail/issues/803) | Comparing a conflicting draft revision, and keeping the reading position when a message refreshes (reproduce first). |
-| Calendar safety | [#805](https://github.com/Coke1120/Morrow-Mail/issues/805), [#806](https://github.com/Coke1120/Morrow-Mail/issues/806) | Overlap warnings before saving an event, and jumping to a date. |
-| Reading comfort | [#792](https://github.com/Coke1120/Morrow-Mail/issues/792), [#793](https://github.com/Coke1120/Morrow-Mail/issues/793) | Readable line width and a high-contrast body option. |
-| Local data and portability | [#739](https://github.com/Coke1120/Morrow-Mail/issues/739), [#769](https://github.com/Coke1120/Morrow-Mail/issues/769), [#770](https://github.com/Coke1120/Morrow-Mail/issues/770), [#771](https://github.com/Coke1120/Morrow-Mail/issues/771), [#772](https://github.com/Coke1120/Morrow-Mail/issues/772) | Saved searches, retrying failed attachment saves, EML import, MBOX export, and a disk-space check before MBOX import. MBOX export has the highest value for a local-first client. |
+| Topic | Issues | Why it was selected | Merged PRs |
+| --- | --- | --- | --- |
+| Finding mail | [#741](https://github.com/Coke1120/Morrow-Mail/issues/741) (with [#742](https://github.com/Coke1120/Morrow-Mail/issues/742)), [#743](https://github.com/Coke1120/Morrow-Mail/issues/743), [#746](https://github.com/Coke1120/Morrow-Mail/issues/746) | Date-range and recipient search, a files-only filter, and revealing a search result in its folder are frequent retrieval tasks. | [#833](https://github.com/Coke1120/Morrow-Mail/pull/833), [#838](https://github.com/Coke1120/Morrow-Mail/pull/838) |
+| Combined views | [#747](https://github.com/Coke1120/Morrow-Mail/issues/747) | Combined views across accounts need each row's mailbox and folder. | [#838](https://github.com/Coke1120/Morrow-Mail/pull/838) |
+| Triage | [#753](https://github.com/Coke1120/Morrow-Mail/issues/753), [#755](https://github.com/Coke1120/Morrow-Mail/issues/755), [#756](https://github.com/Coke1120/Morrow-Mail/issues/756) | Recent move destinations, an opt-in keep-unread preference, and Next unread reduce repeated triage steps. | [#837](https://github.com/Coke1120/Morrow-Mail/pull/837) |
+| Compose | [#737](https://github.com/Coke1120/Morrow-Mail/issues/737), [#773](https://github.com/Coke1120/Morrow-Mail/issues/773), [#786](https://github.com/Coke1120/Morrow-Mail/issues/786) | Reusing draft wording, moving recipients between fields, and choosing a time zone for scheduled mail. | [#832](https://github.com/Coke1120/Morrow-Mail/pull/832), [#839](https://github.com/Coke1120/Morrow-Mail/pull/839) |
+| Preventing lost work | [#784](https://github.com/Coke1120/Morrow-Mail/issues/784), [#803](https://github.com/Coke1120/Morrow-Mail/issues/803) | Comparing a conflicting draft revision, and keeping the reading position when a message refreshes (reproduce first). | [#839](https://github.com/Coke1120/Morrow-Mail/pull/839), [#840](https://github.com/Coke1120/Morrow-Mail/pull/840) |
+| Calendar safety | [#805](https://github.com/Coke1120/Morrow-Mail/issues/805), [#806](https://github.com/Coke1120/Morrow-Mail/issues/806) | Overlap warnings before saving an event, and jumping to a date. | [#834](https://github.com/Coke1120/Morrow-Mail/pull/834) |
+| Reading comfort | [#792](https://github.com/Coke1120/Morrow-Mail/issues/792), [#793](https://github.com/Coke1120/Morrow-Mail/issues/793) | Readable line width and a high-contrast body option. | [#835](https://github.com/Coke1120/Morrow-Mail/pull/835) |
+| Local data and portability | [#739](https://github.com/Coke1120/Morrow-Mail/issues/739), [#769](https://github.com/Coke1120/Morrow-Mail/issues/769), [#770](https://github.com/Coke1120/Morrow-Mail/issues/770), [#771](https://github.com/Coke1120/Morrow-Mail/issues/771), [#772](https://github.com/Coke1120/Morrow-Mail/issues/772) | Saved searches, retrying failed attachment saves, EML import, MBOX export, and a disk-space check before MBOX import. MBOX export has the highest value for a local-first client. | [#831](https://github.com/Coke1120/Morrow-Mail/pull/831), [#836](https://github.com/Coke1120/Morrow-Mail/pull/836), [#838](https://github.com/Coke1120/Morrow-Mail/pull/838), [#840](https://github.com/Coke1120/Morrow-Mail/pull/840) |
 
 ## Partially delivered
 
@@ -71,9 +71,9 @@ These Issues have real value but either touch the recently optimized search and 
 
 ## Later
 
-Valid ideas without evidence of frequent use yet, or with costs that currently outweigh the benefit.
+These issues stay open while usage evidence, implementation cost, or an AI scope decision is pending.
 
-- AI-assisted features, pending the AI feature scope decision: [#671](https://github.com/Coke1120/Morrow-Mail/issues/671), [#679](https://github.com/Coke1120/Morrow-Mail/issues/679), [#680](https://github.com/Coke1120/Morrow-Mail/issues/680), [#681](https://github.com/Coke1120/Morrow-Mail/issues/681), [#690](https://github.com/Coke1120/Morrow-Mail/issues/690).
+- AI-assisted features, pending the AI feature scope decision: [#671](https://github.com/Coke1120/Morrow-Mail/issues/671), [#679](https://github.com/Coke1120/Morrow-Mail/issues/679), [#680](https://github.com/Coke1120/Morrow-Mail/issues/680), [#681](https://github.com/Coke1120/Morrow-Mail/issues/681), [#690](https://github.com/Coke1120/Morrow-Mail/issues/690) (manual renaming already exists in [#708](https://github.com/Coke1120/Morrow-Mail/pull/708)).
 - Occasional conveniences: [#735](https://github.com/Coke1120/Morrow-Mail/issues/735), [#736](https://github.com/Coke1120/Morrow-Mail/issues/736), [#738](https://github.com/Coke1120/Morrow-Mail/issues/738), [#745](https://github.com/Coke1120/Morrow-Mail/issues/745) (adds search hot-path cost), [#748](https://github.com/Coke1120/Morrow-Mail/issues/748), [#749](https://github.com/Coke1120/Morrow-Mail/issues/749), [#751](https://github.com/Coke1120/Morrow-Mail/issues/751), [#752](https://github.com/Coke1120/Morrow-Mail/issues/752), [#774](https://github.com/Coke1120/Morrow-Mail/issues/774), [#779](https://github.com/Coke1120/Morrow-Mail/issues/779), [#781](https://github.com/Coke1120/Morrow-Mail/issues/781), [#796](https://github.com/Coke1120/Morrow-Mail/issues/796), [#807](https://github.com/Coke1120/Morrow-Mail/issues/807), [#810](https://github.com/Coke1120/Morrow-Mail/issues/810), [#814](https://github.com/Coke1120/Morrow-Mail/issues/814).
 - Covered adequately by default apps for now: [#762](https://github.com/Coke1120/Morrow-Mail/issues/762) (CSV), [#763](https://github.com/Coke1120/Morrow-Mail/issues/763) (ZIP listing also has parsing risk).
 - Not needed by current users yet: [#794](https://github.com/Coke1120/Morrow-Mail/issues/794) (right-to-left plain text).
