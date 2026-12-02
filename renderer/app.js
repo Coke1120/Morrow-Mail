@@ -16177,7 +16177,8 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     const openForReader = !isReaderWindow() && api?.openEmailForReader;
     if (openForReader) shellLocalLinkBound = true;
     data = await call("mail:openEmail", { emailId, ...(expectedAccountId ? { accountId: expectedAccountId } : {}),
-      includeThread: state.prefs.conversation !== false, includeReplyParent: !isReaderWindow(),
+      includeThread: state.prefs.conversation !== false,
+      ...(readerHistory && !isReaderWindow() ? { includeReplyParent: true } : {}),
       ...(cacheOnly ? { cacheOnly: true } : {}), ...(full ? { full: true, retry: true } : {}) }, openForReader);
   } catch (error) {
     if (!currentOpen()) return;
