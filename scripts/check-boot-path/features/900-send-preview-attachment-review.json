@@ -2,5 +2,5 @@
   "send-preview-attachment-review",
   "Check for missing attachments before sending",
   "Mail",
-  "Preview Send and scheduled send previews flag explicit filenames promised as attached but missing from Files. The local check recognizes standalone English declarations such as “Attached: report.pdf” or “Please find attached copies.pdf”. It skips ambiguous, conditional or later promises, marked quotes and signatures, and saved or imported drafts with uncertain authorship. It does not inspect file contents, use AI, change the draft, or block confirmation. No warning does not mean the files are correct. Cancel to edit or confirm to continue."
+  "Send and scheduled send previews flag simple missing filename promises locally. In a Compose window, expand Check attachments with AI to review the eligible authored text and saved destination and model before running. A run shares that text with the saved AI connection. Files are compared on this device. The check skips marked history, signatures and drafts with uncertain authorship. It flags exact filenames missing now or staged despite being excluded, and asks for manual review when a reference is unclear. Select a finding to locate its evidence in the reviewed text. Cancel to edit. A request already sent to the AI provider cannot be recalled. Confirmation remains available."
 ]
