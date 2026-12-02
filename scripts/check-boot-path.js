@@ -4329,9 +4329,11 @@ assert.ok(macKeys.includes("Shift-click") && winKeys.includes("Shift-click"));
 assert.match(shortcuts.shortcutNote("MacIntel"), /⌘R stays View/);
 assert.match(shortcuts.shortcutNote("Win32"), /Ctrl\+R stays View/);
 assert.match(shortcuts.shortcutNote("Linux x86_64"), /Zoom stays on the View menu/);
-assert.strictEqual(shortcuts.shortcutCatalog("Win32").length, 18);
+assert.strictEqual(shortcuts.shortcutCatalog("Win32").length, 19);
 for (const [platform, find, replace] of [["MacIntel", "⌘F", "⌘H"], ["Win32", "Ctrl+F", "Ctrl+H"]]) {
-  const compose = shortcuts.shortcutCatalog(platform).filter(row => row.group === "Compose");
+  const rows = shortcuts.shortcutCatalog(platform);
+  assert.ok(rows.some(row => row.group === "Reading" && row.keys === find && row.action === "Find text in the open email"));
+  const compose = rows.filter(row => row.group === "Compose");
   assert.ok(compose.some(row => row.keys === find && /Find text in the message body/.test(row.action)));
   assert.ok(compose.some(row => row.keys === replace && /Find and replace text in the message body/.test(row.action)));
 }
