@@ -198,6 +198,7 @@ const syntax = [
   "renderer/app.js",
   "renderer/mail-html-sanitizer.js",
   "renderer/compose-format.js",
+  "renderer/compose-selection-format.js",
   "renderer/pdf-preview.js",
   "renderer/image-preview.js",
   "scripts/check-image-preview-electron.cjs",

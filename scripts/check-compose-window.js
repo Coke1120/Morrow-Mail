@@ -1,5 +1,5 @@
 // Compose opens in its own window. The mail shell stays usable.
-// xvfb-run -a npx electron --no-sandbox scripts/check-compose-window.js [--editing | --draft-window-labels | --find-replace | --translation-selection]
+// xvfb-run -a npx electron --no-sandbox scripts/check-compose-window.js [--editing | --draft-window-labels | --find-replace | --translation-selection | --selection-format]
 const { app, BrowserWindow, ipcMain, screen, Menu, session } = require("electron");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -424,6 +424,243 @@ async function checkEditing(host, network) {
   console.log("compose-editing-ok: paste Undo/Redo and quote, font and color, provider-reordered draft, Outbox byte parity, zero external requests");
 }
 
+async function checkClearFormatBoundaries(host) {
+  const { id } = host.open({ title: "Formatting boundaries", kind: "new", accountId: account.id,
+    to: message.from, subject: "Formatting boundaries" });
+  const win = host.records.get(id).win;
+  await waitFor(win, '!state.composeInitializing && $("compose").open', "formatting boundaries Compose ready");
+  const run = code => win.webContents.executeJavaScript(code);
+  win.focus();
+  win.webContents.focus();
+  await run(`writeComposeBody("", '<p style="background-color: yellow"><strong>Paragraph before</strong></p>'
+    + '<p style="background-color: pink"><strong>Selected paragraph</strong></p>'
+    + '<p style="background-color: cyan"><strong><em style="color: navy">Paragraph after</em></strong></p>');
+    $("compose-editor").focus();
+    getSelection().collapse($("compose-editor").querySelector("p:nth-child(2) strong").firstChild, 0);`);
+  const mousePositions = () => run(`(() => {
+    const editor = $("compose-editor");
+    editor.scrollTop = 0;
+    const nodes = [...editor.querySelectorAll("p")].map(p => (p.querySelector("em") || p.querySelector("strong")).firstChild);
+    const position = (node, offset, dx) => {
+      const range = document.createRange();
+      range.setStart(node, offset);
+      range.collapse(true);
+      const box = range.getBoundingClientRect();
+      return { x: Math.round(box.left) + dx, y: Math.round((box.top + box.bottom) / 2) };
+    };
+    const button = $("compose-clear-format").getBoundingClientRect();
+    return {
+      beforeEnd: position(nodes[0], nodes[0].length, 3),
+      afterStart: position(nodes[2], 0, 1),
+      toolbar: { x: Math.round(button.left + button.width / 2), y: Math.round(button.top + button.height / 2) },
+    };
+  })()`);
+  const backgrounds = () => run(`[...$("compose-editor").querySelectorAll("p")].map(node => getComputedStyle(node).backgroundColor)`);
+  const original = await backgrounds();
+  assert.deepEqual(original, ["rgb(255, 255, 0)", "rgb(255, 192, 203)", "rgb(0, 255, 255)"]);
+  const boundary = () => run(`(() => {
+    const selection = getSelection(), range = selection.getRangeAt(0);
+    const paragraphs = $("compose-editor").querySelectorAll("p");
+    return { text: selection.toString().trim(), before: paragraphs[0].contains(range.startContainer),
+      after: paragraphs[2].contains(range.endContainer), endOffset: range.endOffset };
+  })()`);
+  const cleared = [original[0], "rgba(0, 0, 0, 0)", original[2]];
+  for (const type of ["keyDown", "keyUp"]) win.webContents.sendInputEvent({ type, keyCode: "Down", modifiers: ["shift"] });
+  await waitFor(win, 'getSelection().toString().trim() === "Selected paragraph"', "keyboard selects up to the next paragraph");
+  assert.deepEqual(await boundary(), { text: "Selected paragraph", before: false, after: true, endOffset: 0 });
+  await run('$("compose-clear-format").focus()');
+  for (const type of ["keyDown", "keyUp"]) win.webContents.sendInputEvent({ type, keyCode: "Space" });
+  await waitFor(win, '!$("compose-editor").querySelectorAll("p")[1].style.backgroundColor', "keyboard clears the selected paragraph");
+  assert.deepEqual(await backgrounds(), cleared, "keyboard selection keeps the next paragraph background on the block");
+  win.webContents.undo();
+  await waitFor(win, '$("compose-editor").querySelectorAll("p")[1].style.backgroundColor === "pink"', "one Undo restores the selected paragraph");
+  assert.deepEqual(await backgrounds(), original);
+
+  const positions = await mousePositions();
+  const click = (point, modifiers = []) => {
+    for (const type of ["mouseDown", "mouseUp"]) {
+      win.webContents.sendInputEvent({ type, ...point, button: "left", clickCount: 1, modifiers });
+    }
+  };
+  click(positions.afterStart);
+  await waitFor(win, 'getSelection().isCollapsed && $("compose-editor").querySelector("p:nth-child(3)").contains(getSelection().anchorNode)',
+    "mouse places the caret at the next paragraph");
+  click(positions.beforeEnd, ["shift"]);
+  await waitFor(win, 'getSelection().toString().trim() === "Selected paragraph"', "reverse mouse selection includes only the middle paragraph");
+  assert.deepEqual(await boundary(), { text: "Selected paragraph", before: true, after: true, endOffset: 0 });
+  click(positions.toolbar);
+  await waitFor(win, '!$("compose-editor").querySelectorAll("p")[1].style.backgroundColor', "mouse clears the selected paragraph");
+  assert.deepEqual(await backgrounds(), cleared, "reverse mouse selection keeps both adjacent paragraph backgrounds on their blocks");
+  assert.equal(await run('$("compose-editor").querySelector("p:nth-child(2) strong").textContent'), "Selected paragraph");
+  await closeClean(win);
+}
+
+async function checkSelectionFormat(host, network) {
+  app.on("window-all-closed", () => {});
+  await checkClearFormatBoundaries(host);
+  const { id } = host.open({ title: "Formatting smoke", kind: "reply", quoteEmail: message,
+    accountId: account.id, to: message.from, subject: "Re: " + message.subject,
+    sourceMessageId: message.id, threadId: message.threadId });
+  const win = host.records.get(id).win;
+  const ready = '!state.composeInitializing && $("compose").open';
+  await waitFor(win, ready, "Compose selection tools ready");
+  const run = async (expression, target = win) => {
+    try { return await target.webContents.executeJavaScript(expression); }
+    catch (error) { throw new Error("Compose renderer check failed: " + expression, { cause: error }); }
+  };
+  const key = (keyCode, modifiers = []) => {
+    for (const type of ["keyDown", "keyUp"]) win.webContents.sendInputEvent({ type, keyCode, modifiers });
+  };
+  const fixture = '<p><span style="font-family: Georgia; font-size: 24px; color: red; background-color: yellow">Keep <b>Review the proposal</b></span></p>'
+    + '<ul><li><span style="background: navy; color: white"><a href="https://example.invalid/old"><i>Sign up</i></a></span></li>'
+    + '<li><font face="Courier" size="5" color="blue">Bring supplies</font></li></ul>'
+    + '<p><span style="color: green">Please reply by Friday</span></p>';
+  await run(`(() => {
+    const editor = $("compose-editor");
+    editor.prepend(document.createElement("p"));
+    const block = editor.firstChild;
+    block.innerHTML = "<br>";
+    const quote = composeReplyQuoteNode();
+    const signature = document.createElement("div");
+    signature.setAttribute("data-compose-signature", "1");
+    signature.textContent = "Synthetic signature";
+    editor.insertBefore(signature, quote);
+    editor.focus();
+    const range = document.createRange();
+    range.setStart(block, 0);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    const data = new DataTransfer();
+    data.setData("text/html", ${JSON.stringify(fixture)});
+    editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  })()`);
+  const protectedMarkup = () => run(`[$("compose-editor").querySelector("[data-compose-signature]").outerHTML,
+    composeReplyQuoteNode()?.textContent, composeReplyQuoteNode()?.querySelectorAll("blockquote").length]`);
+  const protectedBefore = await protectedMarkup();
+  const pick = (first, last = first, collapse = false) => run(`(() => {
+    const editor = $("compose-editor");
+    editor.focus();
+    const nodes = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    const matches = [];
+    while (nodes.nextNode()) matches.push(nodes.currentNode);
+    const first = matches.find(node => node.data === ${JSON.stringify(first)});
+    const last = matches.find(node => node.data === ${JSON.stringify(last)});
+    const range = document.createRange();
+    range.setStart(first, 0);
+    range.setEnd(last, ${collapse ? "1" : "last.length"});
+    if (${collapse}) range.collapse(false);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  })()`);
+  const toolbar = id => run(`$("${id}").focus(); $("${id}").click()`);
+  const proposal = "https://example.invalid/proposal";
+  const updated = "https://example.invalid/signup";
+  await pick("Review the proposal");
+  await run('$("compose-link-open").focus()');
+  key("Space");
+  await waitFor(win, '$("compose-link").open && document.activeElement === $("compose-link-address")', "keyboard opens labelled link modal");
+  assert.equal(await run('$("compose-link-label").value'), "Review the proposal");
+  await run('$("compose-link-address").value = "javascript:alert(1)"');
+  key("Enter");
+  await waitFor(win, '$("compose-link-address").getAttribute("aria-invalid") === "true"', "rejected unsafe address");
+  key("Escape");
+  await waitFor(win, '!$("compose-link").open && $("compose").open && document.activeElement === $("compose-editor")', "Escape restores editor focus");
+  assert.equal(await run('getSelection().toString()'), "Review the proposal");
+  await toolbar("compose-link-open");
+  await run(`$("compose-link-address").value = ${JSON.stringify(proposal)}`);
+  key("Enter");
+  await waitFor(win, `$("compose-editor").querySelector('a[href="${proposal}"]')?.textContent === "Review the proposal"`, "proposal link");
+  assert.equal(await run(`!!$("compose-editor").querySelector('b a[href="${proposal}"], a[href="${proposal}"] b')`), true);
+  await pick("Sign up", "Sign up", true);
+  await toolbar("compose-link-open");
+  assert.equal(await run('$("compose-link-label").value'), "Sign up");
+  assert.equal(await run('$("compose-link-address").value'), "https://example.invalid/old");
+  await run(`$("compose-link-address").value = ${JSON.stringify(updated)}; $("compose-link-label").value = "Register now"`);
+  key("Enter");
+  await waitFor(win, `$("compose-editor").querySelector('a[href="${updated}"]')?.textContent === "Register now"`, "updated event link");
+  win.webContents.undo();
+  await waitFor(win, `$("compose-editor").querySelector('a[href$="/old"]')?.textContent === "Sign up"`, "Undo both link fields together");
+  win.webContents.redo();
+  await waitFor(win, `$("compose-editor").querySelector('a[href="${updated}"]')?.textContent === "Register now"`, "Redo updated link");
+  assert.equal(await run('$("compose-editor").querySelector(\'a[href$="/signup"] i\')?.textContent'), "Register now");
+  await pick("Register now", "Register now", true);
+  await toolbar("compose-link-open");
+  await run('$("compose-link-remove").click()');
+  assert.equal(await run(`$("compose-editor").querySelector('a[href="${updated}"]')`), null);
+  assert.match(await run('$("compose-editor").textContent'), /Register now/);
+  win.webContents.undo();
+  await waitFor(win, `!!$("compose-editor").querySelector('a[href="${updated}"]')`, "Undo removal restores link");
+
+  const formatting = () => run(`(() => {
+    const editor = $("compose-editor");
+    const linked = [...editor.querySelectorAll("a")].find(link => link.textContent === "Review the proposal");
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    let first;
+    while (walker.nextNode()) {
+      if (walker.currentNode.data.startsWith("Keep")) { first = walker.currentNode.parentElement; break; }
+    }
+    const inspect = node => {
+      if (!node) return null;
+      const css = getComputedStyle(node);
+      return [css.fontFamily, css.fontSize, css.color, css.backgroundColor];
+    };
+    return { linkSize: getComputedStyle(linked).fontSize, defaultSize: getComputedStyle(editor).fontSize,
+      first: inspect(first), list: [...editor.querySelectorAll("ul:first-of-type > li")].map(node => node.textContent),
+      remaining: inspect([...editor.querySelectorAll("span")].find(node => node.textContent === "Please reply by Friday")),
+      styledList: Array.from(editor.querySelector("ul").querySelectorAll("[style],font[face],font[size],font[color]")).filter(node => node.style.cssText || node.matches("font[face],font[size],font[color]")).length };
+  })()`);
+  const before = await formatting();
+  assert.equal(before.linkSize, "24px", await run('$("compose-editor").innerHTML'));
+  assert.ok(before.first && before.remaining, await run('$("compose-editor").innerHTML'));
+  assert.ok(before.styledList > 0);
+  await pick("Review the proposal", "Bring supplies");
+  await toolbar("compose-clear-format");
+  const after = await formatting();
+  assert.equal(after.linkSize, after.defaultSize, await run('$("compose-editor").innerHTML'));
+  assert.deepEqual(after.list, ["Register now", "Bring supplies"]);
+  assert.equal(after.styledList, 0, await run('$("compose-editor").innerHTML'));
+  assert.deepEqual(after.first, before.first, "outside selection keeps its imported appearance");
+  assert.deepEqual(after.remaining, before.remaining, "unrelated paragraph keeps its appearance");
+  assert.deepEqual(await protectedMarkup(), protectedBefore, "signature and quoted history are preserved");
+  win.webContents.undo();
+  await waitFor(win, `getComputedStyle($("compose-editor").querySelector('a[href$="/proposal"]')).fontSize === "24px"`, "single Undo restores cleared appearance");
+  assert.deepEqual(await formatting(), before);
+  win.webContents.redo();
+  await waitFor(win, `getComputedStyle($("compose-editor").querySelector('a[href$="/proposal"]')).fontSize === getComputedStyle($("compose-editor")).fontSize`, "Redo clears selected appearance");
+  assert.deepEqual(await protectedMarkup(), protectedBefore);
+  await pick("Review the proposal", "Synthetic signature");
+  const beforeProtected = await run('$("compose-editor").innerHTML');
+  await toolbar("compose-clear-format");
+  assert.equal(await run('$("compose-editor").innerHTML'), beforeProtected, "crossing the signature does not edit the draft");
+
+  await run('$("compose-save").click()');
+  await waitFor(win, '$("compose-status").textContent.includes("Draft saved.")', "formatted draft saved");
+  const html = savedDraft.htmlBody;
+  assert.match(html, /Review the proposal/);
+  assert.match(html, /Register now/);
+  assert.match(html, /Synthetic signature/);
+  assert.match(html, /Earlier conversation/);
+  await run('resumeDraft({ id: "draft-1", accountId: "acct-ada" })');
+  const reopened = [...host.records.values()].find(record => record.win !== win)?.win;
+  assert.ok(reopened, "saved draft opens a new native Compose window");
+  await waitFor(reopened, ready, "reopened selection-formatted draft");
+  assert.equal(await run('composePayload(composeAccount()).body', reopened), html);
+  await run('$("compose-send").click()', reopened);
+  await waitFor(reopened, '$("compose-preview").open', "Preview Send after reopening");
+  assert.equal(await run('previewDraftState.payload.body', reopened), html);
+  assert.match(await run('$("compose-preview-body").textContent', reopened), /Review the proposal/);
+  await run('paintFeatureCatalog()', reopened);
+  assert.match(await run('$("features-catalog").textContent', reopened), /Insert and edit links in Compose/);
+  assert.match(await run('$("features-catalog").textContent', reopened), /Clear selected text styles in Compose/);
+  await closeClean(win);
+  await Promise.race([whenClosed(reopened), run('$("compose-preview-confirm").click()', reopened)]);
+  const started = Date.now();
+  while (!sentChannels.includes("mail:scheduleSend") && Date.now() - started < 5000) await sleep(50);
+  assert.equal(sentPayloads.find(item => item.channel === "mail:scheduleSend")?.payload.body, html);
+  assert.deepEqual(network, [], "No address is fetched, including the rejected destination");
+  console.log("compose-selection-format-electron-ok: proposal and event draft, keyboard, mouse, exclusive paragraph bounds, safe links, selected styles, Undo/Redo, live quote, save/reopen and outgoing HTML parity");
+}
+
 async function checkFindReplace(host, shell) {
   if (process.platform === "darwin") {
     Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "Morrow Mail", submenu: [{ role: "hide" }] }]));
@@ -646,9 +883,10 @@ const consoleNotes = [];
 app.whenReady().then(async () => {
   const translationTest = process.argv.includes("--translation-selection");
   const editingTest = process.argv.includes("--editing");
+  const selectionFormatTest = process.argv.includes("--selection-format");
   const network = translationTest ? translationFixture.network : [];
   if (translationTest) Menu.buildFromTemplate = items => ({ popup() { translationFixture.menus.push(items); } });
-  if (translationTest || editingTest) {
+  if (translationTest || editingTest || selectionFormatTest) {
     session.defaultSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*"] },
       (request, done) => { network.push(request.url); done({ cancel: true }); });
   }
@@ -670,8 +908,8 @@ app.whenReady().then(async () => {
     ipcMain.handle(channel, (_event, payload) => answer(channel, payload));
   }
 
-  if (editingTest) {
-    await checkEditing(host, network);
+  if (selectionFormatTest || editingTest) {
+    await (selectionFormatTest ? checkSelectionFormat : checkEditing)(host, network);
     app.exit(0);
     return;
   }

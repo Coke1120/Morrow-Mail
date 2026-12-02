@@ -532,6 +532,6 @@
 
   window.morrowMailSanitizer = Object.freeze({
     append, parse, serialize, parkStyles: parkMailStyleAttributes, inlineStyle: mailInlineStyle,
-    color: mailColor, applyEditorStyle: (element, css) => mailApplyCss(element, css, false, false),
+    color: mailColor, href: mailHref, applyEditorStyle: (element, css) => mailApplyCss(element, css, false, false),
   });
 })();

@@ -15653,8 +15653,12 @@ function paintComposeEditor(plain, html) {
 
 function composeReplyQuoteNode() {
   const quote = state.composeQuote;
-  if (!quote || !quote.inEditor || !quote.editorNode || !composeEditorLive()) return null;
-  return $("compose-editor").contains(quote.editorNode) ? quote.editorNode : null;
+  if (!quote?.inEditor || !composeEditorLive()) return null;
+  const editor = $("compose-editor");
+  if (editor.contains(quote.editorNode)) return quote.editorNode;
+  // Native editing transactions can rebuild the same quoted block on Undo.
+  quote.editorNode = editor.querySelector("[data-compose-reply-quote]");
+  return quote.editorNode;
 }
 
 function appendComposeReplyQuoteNode(node) {
@@ -30635,6 +30639,14 @@ function wire() {
   });
   wireRecipientSuggest();
   wireComposeFormat();
+  window.morrowComposeSelectionFormat?.mount({
+    compose: $("compose"), editor: $("compose-editor"), bar: $("compose-format"),
+    available: () => $("compose").open && ["compose", "compose-link"].includes(topOpenDialog()?.id)
+      && !state.composeInitializing && !state.composePending && !state.draftWrite?.pending
+      && $("compose-editor").isContentEditable,
+    session: () => state.composeSession,
+    notify: message => setComposeStatus(message, true),
+  });
   if (isComposeWindow()) window.morrowComposeTranslation?.mount({
     editor: $("compose-editor"), invoke: params => api.invoke("compose:translateSelection", params), sync: syncComposePlainFromEditor,
     notify: message => setComposeStatus(message, true),
@@ -30710,7 +30722,7 @@ function wire() {
         else closeDialog("quit-scheduled");
         return;
       }
-      if (dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
+      if (dialog.id === "compose-link" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
       if (dialog.id === "connect") {
         event.preventDefault();
         dismissConnect();
