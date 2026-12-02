@@ -285,7 +285,9 @@
         <div id="message-list" tabindex="0" aria-label="Downloaded messages" aria-describedby="mail-sort-help mail-view-help mail-selection-help"></div>
           <div id="list-paging" class="list-paging" role="group" aria-label="Message pages" hidden>
             <p id="list-page-status" class="list-filter-note" role="status"></p>
+            <p id="next-unread-status" class="list-filter-note" role="status" hidden></p>
             <div class="row">
+              <button type="button" id="next-unread" class="ghost" aria-controls="message-list">Next unread</button>
               <button type="button" class="ghost icon-label" id="list-prev" aria-label="Previous message page"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg><span class="sr">Previous</span></button>
               <button type="button" class="ghost icon-label" id="list-next" aria-label="Next message page"><span class="sr">Next</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg></button>
               <button type="button" class="ghost" id="list-sync-more" title="Continue downloading older messages within your Mail &amp; Sync history window" hidden>Load older messages</button>
@@ -1609,6 +1611,7 @@
                 <p id="local-folders-help" class="hint">Local Folders stores complete messages and attachments on this computer. The plus (New local folder) and Import MBOX icon buttons beside its account-list heading have tooltips and keyboard focus. Use the message menu to Copy or Move to Local Folders; Move verifies the copy before putting the server original in Trash. Gmail affects all labels. Offline reading and local folder management remain available after disconnecting an account. Local copies are excluded from All Account Mail and All connected accounts search; choose Local Folders in search scope. Back up local-folders.sqlite with Morrow closed. Import MBOX… reviews mailbox exports, format and destination; stopped Thunderbird extensionless files are supported. From a completed job, choose Open original destination to view the folder if it still exists. .msf indexes and .sbd trees are unsupported. In the selected-message menu, Export selected as MBOX… reviews the local originals before choosing a new archive filename. See Features → Local Folders, MBOX import and MBOX export for limits and recovery.</p>
                 <label class="check" for="pref-conversation"><input id="pref-conversation" type="checkbox" /> Conversation view</label>
                 <p id="conversation-copy-help" class="hint">Gmail label copies appear once per conversation within the same account. The selected folder copy stays selected; folder records remain stored. Different provider messages and messages without a reliable provider ID stay separate. A single message has no Earlier section.</p>
+                <label class="check" for="pref-keep-inbox-unread"><input id="pref-keep-inbox-unread" type="checkbox" /> Keep Inbox messages unread when opened from the list</label>
                 <label class="check" for="pref-images"><input id="pref-images" type="checkbox" checked aria-describedby="pref-images-help" /> Load remote images</label>
                 <p class="hint check-hint" id="pref-images-help">Remote images can include tracking pixels that report when and where you opened a message and may identify your device to the sender. This is on for new profiles. Turn it off to block remote images, including CSS and table backgrounds; Load remote content allows them for one message.</p>
                 <label class="check" for="pref-snooze"><input id="pref-snooze" type="checkbox" /> Snooze</label>
@@ -2150,6 +2153,7 @@
           </svg>
           <input id="move-picker-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by path" />
         </div>
+        <div id="move-picker-recent" role="group" aria-label="Recent destinations" hidden></div>
         <div id="move-picker-tree" role="tree" aria-label="Destinations"></div>
         <p id="move-picker-preview"></p>
         <div class="row">
@@ -2460,6 +2464,7 @@
     <script src="./compose-format.js"></script>
     <script src="./compose-selection-format.js"></script>
     <script src="./mail-retrieval.js"></script>
+    <script src="./mail-triage.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

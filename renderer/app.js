@@ -7370,6 +7370,7 @@ function applyListFilter(event) {
     return;
   }
   // Invalidate an older response immediately, including during the debounce gap.
+  cancelNextUnread();
   const edit = ++listGen;
   listFilterEditPending = true;
   state.listOffset = 0;
@@ -8541,16 +8542,17 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
       event.preventDefault();
       return;
     }
+    const keepUnread = keepUnreadFromMailList(row.mailMessage);
     if (effectiveMailViewLayout() === "window") {
-      if (event.detail === 0) openSenderReader(row.mailMessage);
+      if (event.detail === 0) openSenderReader(row.mailMessage, keepUnread);
       return;
     }
-    openMessage(email.id).catch((error) => showStatus(error.message, true));
+    openMessage(email.id, undefined, false, keepUnread).catch((error) => showStatus(error.message, true));
   });
   button.addEventListener("dblclick", (event) => {
     if (email.outbox || effectiveMailViewLayout() !== "window" || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
     event.preventDefault();
-    openSenderReader(row.mailMessage);
+    openSenderReader(row.mailMessage, keepUnreadFromMailList(row.mailMessage));
   });
   const actions = document.createElement("div");
   actions.className = "row-actions";
@@ -8612,6 +8614,15 @@ function paintRowStar(row, starred) {
     star.appendChild(starIcon(true, 13));
     sender.prepend(star);
   }
+}
+
+function keepUnreadFromMailList(email) {
+  if (!email?.unread || state.view !== "mail" || state.query || state.outbox
+    || typeof mailTriage === "undefined" || !mailTriage.keepInboxUnread()) return false;
+  if (state.allInbox) return aggregateMailView() === "unread";
+  const folder = selectedFolderNode();
+  return !!folder && !selectedAccount()?.isLocal && (folder.view?.unread === true
+    || canonicalFolderRole(folder.wellKnownName) === "inbox" || String(folder.id).toLowerCase() === "inbox");
 }
 
 function currentUnreadView() {
@@ -12546,6 +12557,10 @@ function applyActionSettlement(batch) {
   let moved = false;
   for (const outcome of outcomes) {
     if (!outcome || !outcome.id) continue;
+    if (outcome.status === "completed" && outcome.kind === "remove" && outcome.moveDestination
+      && typeof mailTriage !== "undefined") {
+      mailTriage.rememberMove(outcome.moveDestination.accountId, "imap", outcome.moveDestination.id);
+    }
     const entry = typeof agentPendingReads !== "undefined" && outcome.kind === "read"
       ? agentPendingReads.get(String(outcome.id)) : null;
     const matchingOwnedRead = !!entry?.uxReceipt && (!entry.receipt ||
@@ -12771,16 +12786,18 @@ async function confirmRelocation(channel, email, target) {
   return !!(answer && answer.ok);
 }
 
-async function moveOpen(email, targetFolderId) {
+async function moveOpen(email, targetFolderId, targetCurrent) {
   const account = state.accounts.find((item) => item.id === email.accountId) || selectedAccount();
   const target = folderTitle(foldersOf(account), targetFolderId);
   if (!(await confirmRelocation("mail:moveToFolder", email, target))) return;
+  if (targetCurrent && !targetCurrent()) throw new Error("The destination changed. Open the picker to review it again.");
   const epoch = beginRemovalRequest([email], "move", target);
   await finishRemoval(email, "Moved.", await call("mail:moveToFolder", {
     emailId: email.id,
     accountId: email.accountId,
     targetFolderId,
     folderId: email.folderId,
+    ...(targetCurrent ? { rememberMoveDestination: true } : {}),
   }), target, epoch);
 }
 
@@ -13102,6 +13119,12 @@ function paintListPaging() {
   if (!pager) return;
   pager.hidden = !!state.query || (state.outbox ? !(state.outboxCount > 200) : !state.allInbox && (!state.accountId || !state.folderId));
   const end = state.listOffset + state.emails.length;
+  const nextUnread = $("next-unread");
+  if (nextUnread) {
+    nextUnread.hidden = state.outbox;
+    nextUnread.disabled = state.listLoading || state.listFilterError;
+    nextUnread.setAttribute("aria-disabled", String(!!nextUnreadLookup));
+  }
   $("list-prev").disabled = state.listLoading || state.listFilterError || state.outbox || state.listOffset === 0;
   $("list-next").disabled = state.listLoading || state.listFilterError || end >= state.listTotal;
   $("list-sync-more").hidden = !!state.outbox || state.allInbox || state.listSyncDone || selectedFolderNode()?.syncs === false;
@@ -13110,6 +13133,87 @@ function paintListPaging() {
     : state.listLoading ? "Loading messages…"
     : (state.emails.length ? `${(state.listOffset + 1).toLocaleString()}–${end.toLocaleString()} / ${state.listTotal.toLocaleString()} downloaded`
       : "0 downloaded");
+}
+
+let nextUnreadLookup = null;
+let lastFocusedMailRow = null;
+
+function nextUnreadStatus(message) {
+  const status = $("next-unread-status");
+  if (!status) return;
+  status.hidden = !message;
+  status.textContent = message;
+}
+
+function cancelNextUnread() {
+  nextUnreadLookup = null;
+  nextUnreadStatus("");
+}
+
+function focusUnreadRow(email) {
+  const row = messageRows.get(email.accountId + "\0" + email.id)?.row;
+  const button = row?.querySelector("button.message");
+  if (!button?.isConnected || !row.mailMessage?.unread) return false;
+  button.focus();
+  return true;
+}
+
+async function jumpToNextUnread() {
+  if (nextUnreadLookup || state.listLoading || state.listFilterError || state.query || state.outbox) return;
+  if (!state.allInbox && (!state.accountId || !state.folderId)) return;
+  const generation = listGen;
+  const scope = currentMailListScope();
+  const offset = state.listOffset;
+  const filter = currentListFilter();
+  const rows = shownEmails();
+  const anchor = lastFocusedMailRow?.scope === scope && lastFocusedMailRow.offset === offset
+    ? rows.findIndex(row => row.id === lastFocusedMailRow.id && row.accountId === lastFocusedMailRow.accountId)
+    : -1;
+  const lookup = {};
+  nextUnreadLookup = lookup;
+  const current = () => nextUnreadLookup === lookup && generation === listGen && state.view === "mail"
+    && scope === currentMailListScope() && filter === currentListFilter() && offset === state.listOffset;
+  try {
+    const inPage = rows.slice(anchor + 1).find(email => email.unread);
+    if (inPage && focusUnreadRow(inPage)) {
+      nextUnreadStatus("");
+      return;
+    }
+    paintListPaging();
+    nextUnreadStatus("Looking for unread messages…");
+    let total = state.listTotal;
+    let cursor = state.listCursors.find(entry => entry.offset === offset + LIST_PAGE_SIZE)?.cursor;
+    for (let page = offset + LIST_PAGE_SIZE; page < total; page += LIST_PAGE_SIZE) {
+      const request = downloadedListRequest(filter, page, cursor, false, true);
+      const data = await call(request.channel, request.params);
+      if (!current()) return;
+      if (!Array.isArray(data?.emails)) throw new Error("Could not check downloaded messages.");
+      const pageSize = data.geometry?.pageSize ?? data.emails.length;
+      const next = data.emails.slice(0, pageSize).find(email => email.unread && !optimisticRemovals.has(email.id));
+      if (next) {
+        const loading = loadList(false, page, data);
+        const pageGeneration = listGen;
+        const loaded = await loading;
+        if (!loaded || pageGeneration !== listGen || state.view !== "mail" || scope !== currentMailListScope()) return;
+        state.selectedIds = [];
+        state.selectionAnchor = "";
+        renderList();
+        if (!focusUnreadRow(next)) nextUnreadStatus("No next unread message in this downloaded view.");
+        return;
+      }
+      if (Number.isFinite(data.total)) total = data.total;
+      else if (pageSize < LIST_PAGE_SIZE) break;
+      cursor = data.nextCursor?.offset === page + LIST_PAGE_SIZE ? data.nextCursor : undefined;
+    }
+    nextUnreadStatus("No next unread message in this downloaded view.");
+  } catch (error) {
+    if (current()) nextUnreadStatus(error.message || "Could not check downloaded messages.");
+  } finally {
+    if (nextUnreadLookup === lookup) {
+      nextUnreadLookup = null;
+      paintListPaging();
+    }
+  }
 }
 
 async function changeListPage(direction) {
@@ -13206,7 +13310,31 @@ function currentMailListScope() {
     state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), state.hasFilesOnly]]);
 }
 
+function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly) {
+  const account = selectedAccount();
+  return mailListRequest({
+    listFilter,
+    listSort: state.listSort,
+    toMeOnly: state.toMeOnly,
+    hasFilesOnly: state.hasFilesOnly,
+    cacheOnly,
+    recipientFilter: activeRecipientFilter(),
+    allInbox: state.allInbox,
+    aggregateView: aggregateMailView(),
+    unreadOnly: state.allInbox && state.allInboxUnreadOnly,
+    fromNetwork: !state.allInbox && fromNetwork && isLive(account),
+    accountId: account && account.id,
+    folderId: state.folderId,
+    accounts: state.accounts,
+    retainIds: unreadRetainIds(),
+    limit: LIST_PAGE_SIZE,
+    offset,
+    pageCursor,
+  });
+}
+
 async function loadList(fromNetwork, requestedOffset, options) {
+  if (nextUnreadLookup || $("next-unread-status")?.textContent) cancelNextUnread();
   const cacheOnly = options?.cacheOnly;
   const resolvedPage = options?.resolvedPage ?? (Array.isArray(options?.emails) ? options : undefined);
   clearTimeout(listFilterTimer);
@@ -13272,48 +13400,13 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     let offset = resolvedPage ? requestedOffset : scopeChanged || filterChanged ? 0 : requestedOffset == null ? state.listOffset : requestedOffset;
     const pageCursor = state.listCursors.find(entry => entry.offset === offset)?.cursor;
-    const retainIds = unreadRetainIds();
-    const request = mailListRequest({
-      listFilter,
-      listSort: state.listSort,
-      toMeOnly: state.toMeOnly,
-      hasFilesOnly: state.hasFilesOnly,
-      cacheOnly,
-      recipientFilter: activeRecipientFilter(),
-      allInbox: state.allInbox,
-      aggregateView: aggregateMailView(),
-      unreadOnly: state.allInbox && state.allInboxUnreadOnly,
-      fromNetwork: !state.allInbox && fromNetwork && isLive(account),
-      accountId: account && account.id,
-      folderId: state.folderId,
-      accounts: state.accounts,
-      retainIds,
-      limit: LIST_PAGE_SIZE,
-      offset,
-      pageCursor,
-    });
+    const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly);
     let data = resolvedPage || await call(request.channel, request.params);
     if (gen !== listGen) return null;
     // Deleting the last page or provider changes can shrink the cached list.
     if (offset > 0 && Number.isFinite(data?.total) && offset >= data.total) {
       offset = Math.max(0, Math.ceil(data.total / LIST_PAGE_SIZE) - 1) * LIST_PAGE_SIZE;
-      const again = mailListRequest({
-        listFilter,
-        listSort: state.listSort,
-        toMeOnly: state.toMeOnly,
-        hasFilesOnly: state.hasFilesOnly,
-        cacheOnly,
-        recipientFilter: activeRecipientFilter(),
-        allInbox: state.allInbox,
-        aggregateView: aggregateMailView(),
-        unreadOnly: state.allInbox && state.allInboxUnreadOnly,
-        accountId: account && account.id,
-        folderId: state.folderId,
-        accounts: state.accounts,
-        retainIds,
-        limit: LIST_PAGE_SIZE,
-        offset,
-      });
+      const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage);
       data = await call(again.channel, again.params);
       if (gen !== listGen) return null;
     }
@@ -13551,16 +13644,20 @@ async function changeLabels(email, addLabelIds, removeLabelIds, labels) {
   showStatus(text);
 }
 
-async function moveOutlook(email, destinationId) {
+async function moveOutlook(email, destinationId, targetCurrent) {
   const payload = state.providerFolders;
   const folders = payload && Array.isArray(payload.folders) ? payload.folders : [];
   const target = folderTitle(folders, destinationId);
   if (!(await confirmRelocation("mail:moveProviderMessage", email, target))) return;
-  await call("mail:moveProviderMessage", {
+  if (targetCurrent && !targetCurrent()) throw new Error("The destination changed. Open the picker to review it again.");
+  const result = await call("mail:moveProviderMessage", {
     accountId: email.accountId,
     emailId: email.id,
     destinationId,
   });
+  if (targetCurrent && result?.id && result.destinationId === destinationId) {
+    mailTriage.rememberMove(email.accountId, "outlook", destinationId);
+  }
   showStatus("Moved in Outlook.");
   if (isLive(selectedAccount())) await loadList(true);
 }
@@ -13766,6 +13863,23 @@ function openMessageMovePicker(email, kind) {
   });
 }
 
+function currentMoveFolder(session, id) {
+  const account = state.accounts.find(row => row.id === session.accountId);
+  if (!account) return null;
+  if (session.kind === "imap") {
+    return storableFolders(foldersOf(account)).find(folder => String(folder.id) === id);
+  }
+  const view = providerFolderState(providerPayloadFor(account));
+  return view.mode === "live" ? view.folders.find(folder => String(folder.id) === id) : null;
+}
+
+function currentMoveDestination(session, id) {
+  const folder = currentMoveFolder(session, id);
+  const messages = session.emails || [session.email];
+  return mailTriage.writableFolder(folder) && messages.some(email => email?.accountId === session.accountId
+    && String(email.folderId || "") !== id);
+}
+
 function moveRowsFor(session) {
   const filtering = !!String(session.query || "").trim();
   const flags = session.purpose === "message"
@@ -13815,9 +13929,18 @@ function moveRowsFor(session) {
   return rows;
 }
 
+function recentMoveRows(session) {
+  if (session.purpose !== "message" || String(session.query || "").trim() || typeof mailTriage === "undefined") return [];
+  const nodes = new Map(session.nodes.map(node => [node.id, node]));
+  return mailTriage.recentMoves(session.accountId, session.kind).flatMap(id => {
+    const node = nodes.get(id);
+    return node && currentMoveDestination(session, id) ? [{ ...node, key: "recent:" + id }] : [];
+  });
+}
+
 function activeMoveTarget(session) {
   if (!session) return null;
-  const rows = moveRowsFor(session);
+  const rows = [...recentMoveRows(session), ...moveRowsFor(session)];
   return rows.find((row) => row.key === session.activeKey) || null;
 }
 
@@ -13828,11 +13951,35 @@ function paintMoveTree() {
   const ok = $("move-picker-ok");
   if (!session || !tree) return;
   const rows = moveRowsFor(session);
-  if (!rows.some((row) => row.key === session.activeKey)) {
+  const recent = recentMoveRows(session);
+  const choices = [...recent, ...rows];
+  if (!choices.some((row) => row.key === session.activeKey)) {
     const enabled = rows.find((row) => !row.disabled);
     session.activeKey = enabled ? enabled.key : (rows[0] ? rows[0].key : "");
   }
-  const active = rows.find((row) => row.key === session.activeKey) || null;
+  const active = choices.find((row) => row.key === session.activeKey) || null;
+  const recentGroup = $("move-picker-recent");
+  if (recentGroup) {
+    const hadFocus = recentGroup.contains(document.activeElement);
+    const title = document.createElement("p");
+    title.textContent = "Recent destinations";
+    recentGroup.hidden = !recent.length;
+    recentGroup.replaceChildren(...(recent.length ? [title] : []));
+    for (const row of recent) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "ghost";
+      button.textContent = row.path || row.label;
+      button.setAttribute("aria-pressed", String(row.key === session.activeKey));
+      button.addEventListener("click", () => {
+        if (moveSession !== session) return;
+        session.activeKey = row.key;
+        paintMoveTree();
+      });
+      recentGroup.append(button);
+      if (hadFocus && row.key === session.activeKey) button.focus();
+    }
+  }
   tree.replaceChildren();
   if (!rows.length) {
     const empty = document.createElement("p");
@@ -14089,6 +14236,12 @@ function finishMovePick() {
   if (session.contextCurrent && !session.contextCurrent()) {
     showStatus("The mailbox changed. Close this dialog and review the messages again.", true); return;
   }
+  const targetCurrent = () => session.purpose !== "message"
+    || (currentMoveDestination(session, target.id) && (!session.contextCurrent || session.contextCurrent()));
+  if (!targetCurrent()) {
+    showStatus("That destination is no longer a writable folder. Review another destination.", true);
+    return;
+  }
   closeMovePicker();
   if (session.purpose === "message") {
     if (session.bulk && session.emails && session.emails.length) {
@@ -14096,12 +14249,12 @@ function finishMovePick() {
       const kind = session.kind;
       const id = target.id;
       const name = target.path || target.label || target.name;
-      guard(() => applyPickedMove(emails, kind, id, name, session.contextCurrent));
+      guard(() => applyPickedMove(emails, kind, id, name, targetCurrent));
       return;
     }
     guard(() => (session.kind === "outlook"
-      ? moveOutlook(session.email, target.id)
-      : moveOpen(session.email, target.id)));
+      ? moveOutlook(session.email, target.id, targetCurrent)
+      : moveOpen(session.email, target.id, targetCurrent)));
     return;
   }
   guard(() => commitFolderMove(session, target));
@@ -14560,6 +14713,10 @@ async function runBulk(calls, removalEpoch, strict = false) {
       if (removalEpoch != null) await new Promise((resolve) => afterPaint(resolve));
       const data = await call(spec.channel, spec.params);
       rememberRemovalReceipt(data, removalEpoch, snapshots);
+      if (spec.channel === "mail:moveProviderMessage" && spec.params.rememberMoveDestination
+        && data?.id && data.destinationId === spec.params.destinationId) {
+        mailTriage.rememberMove(spec.params.accountId, "outlook", data.destinationId);
+      }
       rows = receiptRows(data, spec, strict);
     } catch (error) {
       const message = error.message || String(error);
@@ -14772,7 +14929,11 @@ async function applyBulkMove(messages, target, targetName, current) {
   const gated = confirmedCalls(action, answer, planned, detail);
   if (!gated.length) return;
   if (current && !current()) throw new Error("The mailbox changed while confirmation was open. Review this move again.");
-  const outcome = await runBulk(contextOwnedCalls(gated, rows), action === "add-label" ? undefined : beginRemovalRequest(rows, "move", name));
+  const calls = contextOwnedCalls(gated, rows);
+  if (target.rememberMoveDestination) {
+    for (const spec of calls) spec.params = { ...spec.params, rememberMoveDestination: true };
+  }
+  const outcome = await runBulk(calls, action === "add-label" ? undefined : beginRemovalRequest(rows, "move", name));
   const acted = [];
   for (const spec of gated) {
     if (spec.params && Array.isArray(spec.params.items)) {
@@ -14797,7 +14958,7 @@ async function applyPickedMove(messages, kind, destinationId, name, current) {
   const target = kind === "outlook"
     ? { kind: "outlook", id: destinationId, accountId: accountId, api: true }
     : { kind: "imap", id: destinationId, accountId: accountId };
-  await applyBulkMove(messages, target, name, current);
+  await applyBulkMove(messages, { ...target, rememberMoveDestination: !!current }, name, current);
 }
 
 function openSelectionMove(kind, captured) {
@@ -15747,7 +15908,7 @@ function paintReaderPending(email) {
   pane.append(heading, readerFromLine(email), pending);
 }
 
-async function openMessage(emailId, focus, full = false) {
+async function openMessage(emailId, focus, full = false, keepUnread = false) {
   clearMessageSummary();
   paintMessageSummary(state.email);
   const known = listedMessage(emailId);
@@ -15833,7 +15994,7 @@ async function openMessage(emailId, focus, full = false) {
   renderReader(focus !== false);
   renderList();
   pumpBodyRefreshes();
-  if (!email.unread) return;
+  if (!email.unread || keepUnread) return;
   try {
     await setRead(email, true);
   } catch (error) {
@@ -19542,7 +19703,7 @@ async function bootReaderWindow() {
   loadSnoozed().then(() => loadProviderFolders(accountGen)).then(() => {
     if (state.email && state.email.id === openedId) renderReader(false);
   }).catch(() => {});
-  if (!email.unread) return;
+  if (!email.unread || seed.keepUnread === true) return;
   try {
     await setRead(email, true);
   } catch (error) {
@@ -22228,6 +22389,8 @@ async function loadSettings() {
   for (const [id, channel, , kind] of prefRows()) {
     applyPref(kind, $(id), state.prefs[keys[channel]]);
   }
+  const triagePreference = $("pref-keep-inbox-unread");
+  if (triagePreference && typeof mailTriage !== "undefined") triagePreference.checked = mailTriage.keepInboxUnread();
   syncAccentPicker(state.prefs.accent);
   paintScheduleDelay(state.prefs.scheduleDelay);
   if (!$("settings-prefs").hidden) await paintAgentLearned();
@@ -28496,7 +28659,10 @@ function showPrimary(view, id) {
   }
   if (view === "agent" || view === "brain") refreshAiSetupState();
   const swap = state.view !== view;
-  if (swap) cancelCrossMailboxMoveOnNavigation();
+  if (swap) {
+    cancelCrossMailboxMoveOnNavigation();
+    cancelNextUnread();
+  }
   if (view !== "agent") stopAgentPoll();
   markRail(view);
   if (view === "mail" && mailListDirty) { mailListDirty = false; scheduleReload(); }
@@ -30993,14 +31159,15 @@ function retrySenderAccount(accountId) {
   return requestSenderHistory(gen, true, accountId);
 }
 
-async function openSenderReader(row) {
+async function openSenderReader(row, keepUnread = false) {
   if (!row) return;
   if (!api || typeof api.openReaderWindow !== "function") {
     showStatus("That message could not be opened.", true);
     return;
   }
   try {
-    await api.openReaderWindow({ accountId: String(row.accountId), messageId: String(row.id) });
+    await api.openReaderWindow({ accountId: String(row.accountId), messageId: String(row.id),
+      ...(keepUnread ? { keepUnread: true } : {}) });
   } catch (error) {
     showStatus(error instanceof Error ? error.message : String(error), true);
   }
@@ -31659,6 +31826,12 @@ function wire() {
     syncProviderFilterClear();
   }
   $("refresh").addEventListener("click", () => guard(refresh));
+  $("next-unread")?.addEventListener("click", jumpToNextUnread);
+  $("message-list").addEventListener("focusin", event => {
+    if (!$("next-unread") || !event.target.matches("button.message")) return;
+    const email = event.target.closest(".message-row")?.mailMessage;
+    if (email) lastFocusedMailRow = { id: email.id, accountId: email.accountId, scope: state.listScope, offset: state.listOffset };
+  });
   $("list-prev").addEventListener("click", () => guard(() => changeListPage(-1)));
   $("list-next").addEventListener("click", () => guard(() => changeListPage(1)));
   $("list-sync-more").addEventListener("click", () => guard(() => loadList(true)));
@@ -31847,6 +32020,14 @@ function wire() {
       saveScheduleDelay().catch((error) => showStatus(error instanceof Error ? error.message : String(error), true));
     });
   }
+  $("pref-keep-inbox-unread")?.addEventListener("change", event => {
+    const control = event.currentTarget;
+    try { mailTriage.setKeepInboxUnread(control.checked); }
+    catch {
+      control.checked = mailTriage.keepInboxUnread();
+      showStatus("Could not save the Inbox reading preference.", true);
+    }
+  });
   for (const row of prefRows()) {
     $(row[0]).addEventListener("change", () => {
       savePref(row);

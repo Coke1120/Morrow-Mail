@@ -538,7 +538,9 @@ assert.strictEqual(allAccountMailEmptyCopy(true), "No unread messages in All Acc
 assert.strictEqual(allAccountMailSyncCopy(), "All Account Mail shows mail already downloaded. Open Gmail All Mail, or Inbox for another account, to sync that account.");
 assert.ok(functionSource(appJs, "mailListRequest").includes('folderKey: "primary"'));
 assert.ok(!functionSource(appJs, "mailListRequest").includes('folderKey: "inbox"'));
-assert.ok(functionSource(appJs, "loadList").includes("accounts: state.accounts"), "All Account Mail list does not pass connected accounts");
+assert.ok(functionSource(appJs, "loadList").includes("downloadedListRequest("), "Mail list does not use the shared downloaded-page request");
+const downloadedRequest = functionSource(appJs, "downloadedListRequest");
+assert.ok(downloadedRequest.includes("accounts: state.accounts"), "All Account Mail list does not pass connected accounts");
 assert.ok(!appJs.includes("All Inbox"), "sidebar still says All Inbox");
 const allAccountRow = functionSource(appJs, "allAccountMailRow");
 const allAccountInbox = functionSource(appJs, "allAccountInboxRow");
@@ -552,7 +554,7 @@ assert.strictEqual(inboxMatches(""), true);
 assert.strictEqual(inboxMatches("in"), true);
 assert.strictEqual(inboxMatches("outbox"), false);
 assert.ok(functionSource(appJs, "selectFolder").includes("allInboxUnreadOnly = false"), "leaving All Account Mail keeps the unread filter");
-assert.ok(functionSource(appJs, "loadList").includes("unreadOnly: state.allInbox && state.allInboxUnreadOnly"), "All Account Mail unread filter is not sent to the cache");
+assert.ok(downloadedRequest.includes("unreadOnly: state.allInbox && state.allInboxUnreadOnly"), "All Account Mail unread filter is not sent to the cache");
 assert.deepStrictEqual(mailListRequest({ query: "rent", searchAccountId: "a" }).params, { query: "rent", limit: 100, accountId: "a" });
 assert.strictEqual(preferredAccountId({ activeAccountId: "oauth-1", accountId: "other" }), "oauth-1");
 assert.strictEqual(preferredAccountId({ accountId: "other" }), "");
@@ -771,6 +773,8 @@ assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "
 assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "bad\n" }), /That message could not be opened/);
 assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m".repeat(201) }), /That message could not be opened/);
 assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", extra: "no" }), { accountId: "a", messageId: "m" });
+assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", keepUnread: true }), { accountId: "a", messageId: "m", keepUnread: true });
+assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", keepUnread: "true" }), { accountId: "a", messageId: "m" });
 const readerPlaced = readerHost.readerWindowBounds({ x: 0, y: 0 }, 1);
 assert.strictEqual(readerPlaced.x, 48 + 28);
 assert.strictEqual(readerPlaced.y, 48 + 28);

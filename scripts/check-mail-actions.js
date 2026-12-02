@@ -12,7 +12,7 @@ async function run() {
   const db = require("../host/mail/db");
   const secrets = require("../host/mail/secrets");
   const remote = require("../host/mail/remote");
-  const saved = { withClient: remote.withClient, changeFlags: remote.changeFlags };
+  const saved = { withClient: remote.withClient, changeFlags: remote.changeFlags, moveUid: remote.moveUid };
   const flagCalls = [];
   try {
     await engine.init();
@@ -105,6 +105,24 @@ async function run() {
     const replay = await engine.answer("mail:undoRemoval", [{ opIds: moved.data.opIds }]);
     assert.equal(replay.data.outcomes[0].status, "failed");
     assert.equal(db.messageById("act-local").folder_path, "INBOX");
+
+    for (const [id, status] of [["file-verified", "completed"], ["file-unconfirmed", "unknown"]]) {
+      db.insertMessage({ id, accountId: "act", folderPath: "INBOX", uid: id === "file-verified" ? 11 : 12,
+        uidValidity: 1, date: new Date().toISOString(), listSortTs: Date.now(), unread: true });
+      remote.moveUid = async (_client, source, _uid, destination) => {
+        assert.deepEqual([source, destination], ["INBOX", "Archive"]);
+        if (status === "unknown") throw new Error("connection lost after MOVE");
+        return { uid: 21, uidValidity: 2 };
+      };
+      const requested = await engine.answer("mail:moveToFolder", [
+        { emailId: id, accountId: "act", targetFolderId: "Archive", rememberMoveDestination: true },
+      ]);
+      assert.equal(requested.success, true);
+      assert.equal(requested.data.pending[0].moveDestination, undefined);
+      const settled = (await engine.settleActions()).outcomes.find(outcome => outcome.id === id);
+      assert.equal(settled.status, status);
+      assert.deepEqual(settled.moveDestination, status === "completed" ? { accountId: "act", id: "Archive" } : undefined);
+    }
   } finally {
     await engine.settleActions().catch(() => {});
     Object.assign(remote, saved);
