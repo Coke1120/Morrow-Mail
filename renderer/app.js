@@ -10703,7 +10703,7 @@ function renderBody(pane, email, refresh) {
         && (state.email.textBody ?? null) === (email.textBody ?? null);
       window.morrowReaderFind?.mount(pane, controls, wrapper, current);
       if (!choice.plain && email.htmlBody && !email.isDraft && !email.outbox) {
-        window.morrowReaderLinks?.mount(wrapper, current);
+        window.morrowReaderLinks?.mount(wrapper, current, window.morrowCompactMail && controls !== pane ? controls : null);
       }
     }
     presentBody?.(wrapper);

@@ -107,8 +107,8 @@
     submit.type = "submit";
     submit.classList.add("primary");
     form.append(submit);
-    search.popup.append(form, scope, searchDates);
     get("list-coverage").after(get("retrieval-status"), get("retrieval-cancel-reveal"));
+    search.popup.append(form, scope, searchDates);
     const conditions = document.createElement("div");
     conditions.className = "compact-conditions";
     conditions.setAttribute("aria-label", "Active list filters");
@@ -126,8 +126,8 @@
     });
     chip.addEventListener("click", () => quick.focus());
     conditions.append(chip, ...active);
-    row.insertBefore(filters.trigger, get("mail-columns-open"));
-    row.append(search.trigger);
+    get("list-refresh-slot").before(get("mail-columns-open"));
+    row.append(filters.trigger, search.trigger);
     row.after(conditions, filters.popup, search.popup);
 
     let submitted = false;
@@ -136,9 +136,12 @@
       if (event.target.id === "recipient-filter-form" && !get("recipient-filter-error").textContent) filters.close(true);
     });
     // Arm before the form handler can finish a synchronous validation path.
-    form.addEventListener("submit", () => { submitted = search.opened(); }, true);
+    const recordSubmit = () => { submitted = search.opened(); };
+    form.addEventListener("submit", recordSubmit, true);
+    get("saved-search-run").addEventListener("click", recordSubmit, true);
+    get("saved-search").addEventListener("keydown", event => { if (event.key === "Enter") recordSubmit(); }, true);
     inbox = { search, searchInput, submitted: () => submitted, resetSubmit: () => { submitted = false; },
-      conditions, chip, active };
+      conditions, chip, active, quick };
   }
 
   function paintInbox({ recipient, files, toMe }) {
@@ -150,6 +153,9 @@
       if (labels[index]) chip.setAttribute("aria-label", "Clear " + labels[index] + " filter");
     }
     inbox.conditions.hidden = inbox.chip.hidden && !labels.some(Boolean);
+    const placeholders = { "Filter downloaded view": "Filter this list…", "Filter returned results": "Filter results…",
+      "Filter drafts by To or text": "Filter drafts…", "Filter loaded Outbox": "Filter Outbox…" };
+    inbox.quick.placeholder = placeholders[inbox.quick.placeholder] || inbox.quick.placeholder;
   }
 
   function openSearch() {

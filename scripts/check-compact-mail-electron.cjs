@@ -116,6 +116,7 @@ app.whenReady().then(async () => {
       if (channel === "morrow:configGetOnboarding") return { status: "existing" };
       if (channel === "app:getVersion" || channel === "morrow:configGetChangelogSeen") return "1.0.0";
       if (channel === "morrow:configGetMailView") return { layout: "right" };
+      if (channel === "morrow:configGetMailHiddenColumns") return ["recipient", "date"];
       if (channel === "config:getTheme") return "light";
       if (channel === "mail:listAccounts") return ok(accounts);
       if (channel === "mail:localFolders") return ok(local);
@@ -131,13 +132,15 @@ app.whenReady().then(async () => {
   await win.loadFile(html);
   await wait(win, "notificationShellReady && state.accounts.length === 2");
   await js(win, 'showMail(); selectFolder("office", "INBOX")');
-  await wait(win, 'state.listTotal === 32');
+  await wait(win, 'state.listTotal === 32 && !state.listLoading');
+  await delay(150);
   await js(win, 'openMessage("box-0", false)');
-  await wait(win, 'document.querySelector("#reader .body p")');
+  await wait(win, 'state.email?.id === "box-0" && document.querySelector("#reader .body p")');
   const name = baseline ? "before" : "after";
   const defaultLayout = await measure(win);
   console.log(name + "-default", JSON.stringify(defaultLayout));
   await screenshot(win, name + "-default");
+  assert.equal(await js(win, "state.email?.id"), "box-0", "the screenshot still shows the measured message");
   if (baseline) {
     await js(win, 'for (const name of ["search-dates","search-scope","recipient-filter"]) $(name).open = true');
     console.log("before-expanded", JSON.stringify(await measure(win)));
@@ -146,6 +149,8 @@ app.whenReady().then(async () => {
   }
   assert(defaultLayout.rows >= 6 && defaultLayout.toolbarWidth >= defaultLayout.toolbarScroll);
   assert.equal(await js(win, 'document.querySelector(".compact-menu:popover-open")'), null);
+  assert.equal(await js(win, '["retrieval-status","retrieval-cancel-reveal"].every(name => $(name).parentElement.id === "list-head")'), true);
+  assert.equal(await js(win, '$("list-head").textContent.includes("nullnull")'), false);
   await js(win, '$("list-filter").value="venue"; $("list-filter").dispatchEvent(new Event("input"))');
   await wait(win, "state.listTotal === 1");
   await js(win, '$("filter-chip").click()');
@@ -169,6 +174,7 @@ app.whenReady().then(async () => {
   // Search controls use the original form and submit the existing scope/date fields.
   await activate(win, "#compact-search-open");
   await wait(win, '$("compact-search").matches(":popover-open") && document.activeElement.id === "search-query"');
+  await screenshot(win, "after-search-open");
   await js(win, `$("search-account").value="club"; $("search-account").dispatchEvent(new Event("change"));
     $("search-folder").value="Reports"; $("search-folder").dispatchEvent(new Event("change"));
     $("search-dates").open=true; $("search-date-from").value="2026-11-01"; $("search-date-through").value="2026-11-30";
