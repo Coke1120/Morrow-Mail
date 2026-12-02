@@ -19,6 +19,8 @@ const preload = path.resolve(__dirname, "../renderer/preload.js");
 const accounts = ["events", "residents"].map(id => ({ id, email: id + "@fixture.invalid", bodyEpoch: 0,
   platform: "imap", folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } }));
 const anchor = "Collection timetable: the shuttle leaves the east entrance at nine.";
+const decoy = "An invisible preview that disappears on refresh.";
+const clipped = text => `<div style="height:1px;overflow:hidden"><p style="margin:36px 0 0">${text}</p></div>`;
 const before = Array.from({ length: 18 }, (_row, index) => `Earlier instructions for checkpoint ${index}.`);
 const after = Array.from({ length: 35 }, (_row, index) => `Later instructions for checkpoint ${index}.`);
 const header = { folderId: "INBOX", bodyEpoch: 0, bodyVersion: 1, bodyComplete: true, unread: false,
@@ -26,7 +28,7 @@ const header = { folderId: "INBOX", bodyEpoch: 0, bodyVersion: 1, bodyComplete: 
 function message(accountId, id, printable, subject) {
   const paragraphs = [...before, anchor, ...after];
   return { ...header, accountId, id, subject, ...(printable ? { textBody: paragraphs.join("\n\n") }
-    : { htmlBody: paragraphs.map(value => `<p>${value}</p>`).join("") }) };
+    : { htmlBody: paragraphs.map(value => (value === anchor ? clipped(decoy) : "") + `<p>${value}</p>`).join("") }) };
 }
 const itinerary = message("events", "itinerary", false, "Event itinerary");
 const notice = message("events", "notice", true, "Collection notice");
@@ -48,7 +50,7 @@ async function wait(win, expression) {
 async function offset(win, move = false) {
   return run(win, `(() => {
     const reader = document.getElementById("reader");
-    const target = [...reader.querySelectorAll(".body p")].find(node => node.textContent === ${JSON.stringify(anchor)} && node.getClientRects().length);
+    const target = [...reader.querySelectorAll(".body > p")].find(node => node.textContent === ${JSON.stringify(anchor)} && node.getClientRects().length);
     const top = reader.getBoundingClientRect().top + reader.clientTop;
     if (${move}) reader.scrollTop += target.getBoundingClientRect().top - top - 4;
     return { expected: 4, offset: target.getBoundingClientRect().top - top, scroll: reader.scrollTop, height: reader.clientHeight };
@@ -56,10 +58,11 @@ async function offset(win, move = false) {
 }
 
 function edit(row, version, ambiguous = false) {
-  const added = Array.from({ length: 8 }, (_item, index) => "New background paragraph " + index + ".");
+  const added = Array.from({ length: row.htmlBody ? 40 : 8 }, (_item, index) => "New background paragraph " + index + ".");
   if (row.htmlBody) {
     const prefix = '<p style="display:none">' + anchor + '</p>' + added.map(text => `<p>${text}</p>`).join("");
-    return { ...row, bodyVersion: version, htmlBody: prefix + row.htmlBody + (ambiguous ? `<p>${anchor}</p>` : "") };
+    const withoutPreview = row.htmlBody.replace(clipped(decoy), "");
+    return { ...row, bodyVersion: version, htmlBody: prefix + clipped(anchor) + withoutPreview + (ambiguous ? `<p>${anchor}</p>` : "") };
   }
   return { ...row, bodyVersion: version, textBody: [...added, row.textBody, ...(ambiguous ? [anchor] : [])].join("\n\n") };
 }
@@ -68,12 +71,25 @@ async function positioned(win, label) {
   const measured = await offset(win);
   assert(measured.scroll > 0 && Math.abs(measured.offset - measured.expected) < 2,
     label + ": " + JSON.stringify(measured));
+  return measured;
 }
 
 async function exercise(win, row, useReload) {
   await wait(win, `state.email?.id === ${JSON.stringify(row.id)} && document.querySelector("#reader .body p")`);
   await offset(win, true);
-  await positioned(win, "fixture begins mid-message");
+  const initial = await positioned(win, "fixture begins mid-message");
+  if (row.htmlBody) {
+    const geometry = await run(win, `(() => {
+      const reader = $("reader");
+      const preview = [...reader.querySelectorAll(".body p")].find(node => node.textContent === ${JSON.stringify(decoy)});
+      const box = preview.getBoundingClientRect(), clip = preview.parentElement.getBoundingClientRect();
+      const viewport = reader.getBoundingClientRect();
+      return { textTop: box.top, clipBottom: clip.bottom, viewportTop: viewport.top, viewportBottom: viewport.bottom };
+    })()`);
+    assert(geometry.textTop >= geometry.clipBottom && geometry.textTop >= geometry.viewportTop
+      && geometry.textTop < geometry.viewportBottom, JSON.stringify(geometry));
+    console.log("clipped-preview-before", JSON.stringify({ ...geometry, ...initial }));
+  }
   const refreshed = edit(row, 2);
   if (useReload) {
     readers.set(`${row.accountId}:${row.id}`, refreshed);
@@ -83,7 +99,11 @@ async function exercise(win, row, useReload) {
   }
   await wait(win, "state.email?.bodyVersion === 2 && !pendingOpenId");
   await delay(50);
-  await positioned(win, useReload ? "explicit reload holds the anchor offset" : "bodyUpdated holds the anchor offset");
+  const restored = await positioned(win, useReload ? "explicit reload holds the anchor offset" : "bodyUpdated holds the anchor offset");
+  if (row.htmlBody) {
+    assert(restored.scroll - initial.scroll > initial.height, "the target was outside the old Reader viewport");
+    console.log("clipped-duplicate-after", JSON.stringify(restored));
+  }
   const ambiguous = edit(row, 3, true);
   win.webContents.send("mail:bodyUpdated", { email: ambiguous });
   await wait(win, "state.email?.bodyVersion === 3");

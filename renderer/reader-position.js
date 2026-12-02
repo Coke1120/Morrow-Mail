@@ -5,15 +5,32 @@
   const maxBlocks = 1500;
   const maxText = 1024;
 
-  function visible(element, body) {
-    const win = body.ownerDocument.defaultView;
-    for (let node = element; node && node !== body.parentElement; node = node.parentElement) {
+  function visible(element, reader, bounds = element.getBoundingClientRect()) {
+    const win = reader.ownerDocument.defaultView;
+    let { left, right, top, bottom } = bounds;
+    if (left >= right || top >= bottom) return false;
+    // Ignore the Reader's viewport here: a unique match can be brought into
+    // view by scrolling it. A clip inside the message moves with its content.
+    for (let node = element; node && node !== reader; node = node.parentElement) {
       if (node.hidden || node.matches("details:not([open]), .reader-quote-label")) return false;
       const style = win.getComputedStyle(node);
       if (style.display === "none" || style.visibility !== "visible"
           || style.opacity === "0" || style.contentVisibility === "hidden") return false;
-      if ((/^(clip|hidden)$/.test(style.overflowY) && node.clientHeight === 0)
-          || (/^(clip|hidden)$/.test(style.overflowX) && node.clientWidth === 0)) return false;
+      const clipX = style.overflowX !== "visible";
+      const clipY = style.overflowY !== "visible";
+      if (!clipX && !clipY) continue;
+      const box = node.getBoundingClientRect();
+      if (clipX) {
+        const edge = box.left + node.clientLeft;
+        left = Math.max(left, edge);
+        right = Math.min(right, edge + node.clientWidth);
+      }
+      if (clipY) {
+        const edge = box.top + node.clientTop;
+        top = Math.max(top, edge);
+        bottom = Math.min(bottom, edge + node.clientHeight);
+      }
+      if (left >= right || top >= bottom) return false;
     }
     return true;
   }
@@ -23,25 +40,25 @@
     if (!body) return null;
     const candidates = body.querySelectorAll(block);
     if (candidates.length > maxBlocks) return null;
-    return { body, candidates };
+    return candidates;
   }
 
-  function textOf(element, body) {
-    if (element.querySelector(block) || !visible(element, body)) return "";
+  function textOf(element, reader, bounds) {
+    if (element.querySelector(block) || !visible(element, reader, bounds)) return "";
     // Treat paragraphs with hidden descendants as unsafe rather than keeping
     // invisible text in an anchor (innerText includes zero-opacity text).
     for (const child of element.querySelectorAll("[style], [hidden], details, .reader-quote-label")) {
-      if (!visible(child, body)) return "";
+      if (!visible(child, reader)) return "";
     }
     const text = element.innerText;
     if (!text || text.length > maxText) return "";
     return text.replace(/\s+/gu, " ").trim();
   }
 
-  function unique(candidates, body, text) {
+  function unique(candidates, reader, text) {
     let match;
     for (const element of candidates) {
-      if (textOf(element, body) !== text) continue;
+      if (textOf(element, reader) !== text) continue;
       if (match) return null;
       match = element;
     }
@@ -54,26 +71,27 @@
 
   function capture(reader) {
     if (reader.scrollTop <= 1) return null;
-    const blocks = paragraphs(reader);
-    if (!blocks) return {};
-    const { body, candidates } = blocks;
+    const candidates = paragraphs(reader);
+    if (!candidates) return {};
     const readerBox = reader.getBoundingClientRect();
     const top = readerBox.top + reader.clientTop, bottom = top + reader.clientHeight;
     const left = readerBox.left + reader.clientLeft, right = left + reader.clientWidth;
     for (const element of candidates) {
       const box = element.getBoundingClientRect();
-      if (box.bottom <= top || box.top >= bottom || box.right <= left || box.left >= right || !box.width || !box.height) continue;
-      const text = textOf(element, body);
+      const bounds = { top: Math.max(top, box.top), bottom: Math.min(bottom, box.bottom),
+        left: Math.max(left, box.left), right: Math.min(right, box.right) };
+      if (bounds.left >= bounds.right || bounds.top >= bounds.bottom) continue;
+      const text = textOf(element, reader, bounds);
       if (!text) continue;
-      return unique(candidates, body, text) ? { text, offset: box.top - top } : {};
+      return unique(candidates, reader, text) ? { text, offset: box.top - top } : {};
     }
     return {};
   }
 
   function restore(reader, anchor) {
     if (!anchor) return;
-    const blocks = anchor.text && paragraphs(reader);
-    const match = blocks && unique(blocks.candidates, blocks.body, anchor.text);
+    const candidates = anchor.text && paragraphs(reader);
+    const match = candidates && unique(candidates, reader, anchor.text);
     if (match) {
       reader.scrollTop += match.getBoundingClientRect().top - topOf(reader) - anchor.offset;
       return;
