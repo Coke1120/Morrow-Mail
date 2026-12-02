@@ -344,6 +344,7 @@ function projectionFixture() {
   });
   let singles = 0;
   const db = { jsonList: value => JSON.parse(value || "[]"), maxActionGenerations: ids => new Map(ids.map(id => [id, 0])), gmailLabelMemberships,
+    hasListFileAttachments: require("../host/mail/db").hasListFileAttachments,
     gmailMap: (_accountId, providerId) => { singles++; return { labels_json: JSON.stringify(memberships.get(providerId)) }; } };
   const projected = functions("host/mail/engine.js", ["parseUnsubscribeMetadata", "listRow", "listRows", "detailOf"], { db, publicAttachment: value => value,
     dsn: require("../host/mail/dsn-report"),

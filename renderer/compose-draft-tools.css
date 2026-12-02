@@ -1,0 +1,22 @@
+.compose-draft-comparison {
+  width: min(64rem, 92vw);
+  max-height: 88vh;
+  overflow: auto;
+}
+
+.compose-draft-versions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.compose-draft-versions label,
+.compose-draft-versions textarea {
+  display: block;
+  width: 100%;
+}
+
+.compose-draft-versions textarea {
+  box-sizing: border-box;
+  resize: vertical;
+}

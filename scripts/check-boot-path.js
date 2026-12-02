@@ -198,7 +198,13 @@ const syntax = [
   "renderer/app.js",
   "renderer/mail-html-sanitizer.js",
   "renderer/compose-format.js",
+  "renderer/compose-selection-format.js",
   "renderer/pdf-preview.js",
+  "renderer/image-preview.js",
+  "shared/attached-message-preview.js",
+  "host/mail/attached-message-preview.js",
+  "scripts/check-attached-message-preview-electron.cjs",
+  "scripts/check-image-preview-electron.cjs",
   "scripts/check-pdf-preview.js",
   "scripts/bundle-pdf.js",
   "renderer/features-catalog.js",
@@ -532,7 +538,9 @@ assert.strictEqual(allAccountMailEmptyCopy(true), "No unread messages in All Acc
 assert.strictEqual(allAccountMailSyncCopy(), "All Account Mail shows mail already downloaded. Open Gmail All Mail, or Inbox for another account, to sync that account.");
 assert.ok(functionSource(appJs, "mailListRequest").includes('folderKey: "primary"'));
 assert.ok(!functionSource(appJs, "mailListRequest").includes('folderKey: "inbox"'));
-assert.ok(functionSource(appJs, "loadList").includes("accounts: state.accounts"), "All Account Mail list does not pass connected accounts");
+assert.ok(functionSource(appJs, "loadList").includes("downloadedListRequest("), "Mail list does not use the shared downloaded-page request");
+const downloadedRequest = functionSource(appJs, "downloadedListRequest");
+assert.ok(downloadedRequest.includes("accounts: state.accounts"), "All Account Mail list does not pass connected accounts");
 assert.ok(!appJs.includes("All Inbox"), "sidebar still says All Inbox");
 const allAccountRow = functionSource(appJs, "allAccountMailRow");
 const allAccountInbox = functionSource(appJs, "allAccountInboxRow");
@@ -546,7 +554,7 @@ assert.strictEqual(inboxMatches(""), true);
 assert.strictEqual(inboxMatches("in"), true);
 assert.strictEqual(inboxMatches("outbox"), false);
 assert.ok(functionSource(appJs, "selectFolder").includes("allInboxUnreadOnly = false"), "leaving All Account Mail keeps the unread filter");
-assert.ok(functionSource(appJs, "loadList").includes("unreadOnly: state.allInbox && state.allInboxUnreadOnly"), "All Account Mail unread filter is not sent to the cache");
+assert.ok(downloadedRequest.includes("unreadOnly: state.allInbox && state.allInboxUnreadOnly"), "All Account Mail unread filter is not sent to the cache");
 assert.deepStrictEqual(mailListRequest({ query: "rent", searchAccountId: "a" }).params, { query: "rent", limit: 100, accountId: "a" });
 assert.strictEqual(preferredAccountId({ activeAccountId: "oauth-1", accountId: "other" }), "oauth-1");
 assert.strictEqual(preferredAccountId({ accountId: "other" }), "");
@@ -768,6 +776,8 @@ assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "
 assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "bad\n" }), /That message could not be opened/);
 assert.throws(() => readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m".repeat(201) }), /That message could not be opened/);
 assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", extra: "no" }), { accountId: "a", messageId: "m" });
+assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", keepUnread: true }), { accountId: "a", messageId: "m", keepUnread: true });
+assert.deepEqual(readerHost.sanitizeReaderSeed({ accountId: "a", messageId: "m", keepUnread: "true" }), { accountId: "a", messageId: "m" });
 const readerPlaced = readerHost.readerWindowBounds({ x: 0, y: 0 }, 1);
 assert.strictEqual(readerPlaced.x, 48 + 28);
 assert.strictEqual(readerPlaced.y, 48 + 28);
@@ -1435,6 +1445,12 @@ assert.ok(html.includes("connect-src 'self'"), "PDF preview cannot load local fo
 assert.ok(!html.includes("unsafe-eval") && !html.includes("unsafe-inline") && !html.includes("unsafe-hashes"));
 assert.ok(!html.includes("img-src *"));
 assert.ok(html.includes('id="attachment-preview"') && html.includes('id="attachment-preview-pages"'));
+assert.ok(html.includes('href="./image-preview.css"'));
+assert.ok(html.indexOf('src="./image-preview.js"') >= 0 &&
+  html.indexOf('src="./image-preview.js"') < html.indexOf('src="./app.js"'));
+assert.ok(html.includes('id="attachment-preview-message"') &&
+  html.indexOf('src="../shared/attached-message-preview.js"') >= 0 &&
+  html.indexOf('src="../shared/attached-message-preview.js"') < html.indexOf('src="./app.js"'));
 assert.ok(!html.includes("attachment-preview-frame"), "PDF preview still embeds the Chromium viewer");
 assert.ok(css.includes(".attachment-preview-page") && css.includes("#attachment-preview-stage.is-pdf"));
 assert.ok(css.includes("#attachment-preview-stage.is-pdf::-webkit-scrollbar { width: 12px;"));
@@ -4331,9 +4347,11 @@ assert.ok(macKeys.includes("Shift-click") && winKeys.includes("Shift-click"));
 assert.match(shortcuts.shortcutNote("MacIntel"), /⌘R stays View/);
 assert.match(shortcuts.shortcutNote("Win32"), /Ctrl\+R stays View/);
 assert.match(shortcuts.shortcutNote("Linux x86_64"), /Zoom stays on the View menu/);
-assert.strictEqual(shortcuts.shortcutCatalog("Win32").length, 18);
+assert.strictEqual(shortcuts.shortcutCatalog("Win32").length, 19);
 for (const [platform, find, replace] of [["MacIntel", "⌘F", "⌘H"], ["Win32", "Ctrl+F", "Ctrl+H"]]) {
-  const compose = shortcuts.shortcutCatalog(platform).filter(row => row.group === "Compose");
+  const rows = shortcuts.shortcutCatalog(platform);
+  assert.ok(rows.some(row => row.group === "Reading" && row.keys === find && row.action === "Find text in the open email"));
+  const compose = rows.filter(row => row.group === "Compose");
   assert.ok(compose.some(row => row.keys === find && /Find text in the message body/.test(row.action)));
   assert.ok(compose.some(row => row.keys === replace && /Find and replace text in the message body/.test(row.action)));
 }

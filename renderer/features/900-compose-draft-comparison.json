@@ -1,0 +1,6 @@
+{
+  "id": "compose-draft-comparison",
+  "title": "Compare a newer saved draft",
+  "category": "Mail",
+  "blurb": "If a different window saves a newer revision, a guarded save opens a side-by-side comparison of the saved and unsaved subject, recipients and wording. Select and copy the wording you want, or close to return to your edits. The saved draft stays intact."
+}

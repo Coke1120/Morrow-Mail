@@ -81,10 +81,28 @@ async function shot(name) {
 app.whenReady().then(async () => {
   session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, cb) => cb({ cancel: true }));
   win = new BrowserWindow({ width: 1180, height: 820, show: true, webPreferences: { preload, contextIsolation: true, sandbox: true } });
-  await win.loadFile(path.join(__dirname, '../renderer/index.html'));
+  const triage = process.argv.includes('--mail-triage');
+  const baseline = triage && process.env.MORROW_TRIAGE_BASELINE;
+  await win.loadFile(baseline || path.join(__dirname, '../renderer/index.html'));
   await waitCalls('app:getVersion', 1);
   assert.equal(startupWaiters.length, 1, 'startup is held at the version barrier');
   assert.equal(count('host:updateGetState'), 0, 'startup must not advance past the barrier');
+  if (triage) {
+    await require('./check-mail-triage.cjs')({ accounts, routes, calls, ok, run, waitFor, key, baseline });
+    app.exit(0);
+    return;
+  }
+  if (process.argv.includes('--calendar-editor-navigation')) {
+    await require('./check-calendar-editor-navigation.cjs')({ accounts, calls, ok, routes, run, waitFor, key,
+      insertText: text => win.webContents.insertText(text) });
+    app.exit(0);
+    return;
+  }
+  if (process.argv.includes('--folder-reselect')) {
+    await require('./check-folder-reselect.cjs')({ accounts, routes, calls, ok, run, waitFor });
+    app.exit(0);
+    return;
+  }
   await waitFor(`document.querySelector('[aria-controls="sent-followups-dialog"]')?.textContent === 'Follow-ups (12)'`);
   const previousFolderWidth = await run(`document.documentElement.style.getPropertyValue('--folders')`);
   await run(`renderScheduled(Array.from({length: 12}, () => ({status: 'unknown'})))`);

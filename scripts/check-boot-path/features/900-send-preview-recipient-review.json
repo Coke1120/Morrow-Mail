@@ -1,0 +1,6 @@
+[
+  "send-preview-recipient-review",
+  "Review recipients before sending",
+  "Compose",
+  "Preview Send and scheduled previews show added, removed and moved To and Cc recipients for fresh Reply and Reply All when the original message matches the mailbox. Open Check recipient domains to compare To, Cc and Bcc on this device against exact domains you enter. Separate domains with spaces, commas, semicolons or line breaks. If recipients fall outside those domains or cannot be checked, select Keep these recipients and then confirm, or cancel to edit. Clear the field to skip the check. The domains stay with the open draft between previews and clear when you reopen the draft, open another draft or switch mailboxes."
+]

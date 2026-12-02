@@ -1,0 +1,6 @@
+[
+  "reader-find",
+  "Find text in the open email",
+  "Mail",
+  "In the main or detached Reader, press Ctrl+F or Command+F, or choose Find in this email. Find highlights matches in the displayed body, including visible quotes. Use Next or Previous, or press Enter or Shift+Enter. Escape closes Find and returns keyboard focus. Changing the message or mailbox clears the search. The search stays on this device."
+]

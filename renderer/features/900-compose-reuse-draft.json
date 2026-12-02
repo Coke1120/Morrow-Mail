@@ -1,0 +1,6 @@
+{
+  "id": "compose-reuse-draft",
+  "title": "Reuse a saved draft’s wording",
+  "category": "Mail",
+  "blurb": "Open an ordinary draft in the active mailbox, then choose New message from draft. The new message keeps its subject, formatting and saved signature. It starts with empty recipients and files, and saves separately. Drafts with unsupported embedded content require manual copying."
+}

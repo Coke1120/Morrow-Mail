@@ -14,10 +14,11 @@ view choice. Choosing a view does not open mail or perform a mailbox write.
 
 Separate window makes a plain mouse click select one message. Modifier selection,
 checkboxes, drag and row actions retain their existing behavior. Double-click and
-keyboard activation reuse `openReaderWindow` / `reader:open`, passing only account
-and message IDs to the existing host validation and reader bootstrap. No new
-navigation, HTML, URL, preload or window-security path is introduced. Reading and
-mark-as-read behavior belongs to the existing independent reader. Outbox retains
+keyboard activation reuse `openReaderWindow` / `reader:open`, passing account and
+message IDs to the existing host validation and reader bootstrap. The main list
+also passes an optional boolean when its Inbox reading preference keeps the row
+unread. The independent reader uses that flag for the initial open. Its explicit
+read actions and other entry points retain their usual behavior. Outbox retains
 its scheduled-message preview below the list, without changing the saved layout.
 
 Small windows stack previews below the list. List minimum height reserves space
