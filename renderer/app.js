@@ -9700,6 +9700,91 @@ function readerFromLine(email) {
   return row;
 }
 
+function readerHeaderDetails(email) {
+  const details = document.createElement("details");
+  details.className = "meta reader-header-details";
+  const summary = document.createElement("summary");
+  summary.textContent = "Message details";
+  details.appendChild(summary);
+
+  function paint() {
+    if (!details.open) return;
+    details.removeEventListener("toggle", paint);
+    const fields = document.createElement("dl");
+    const status = document.createElement("p");
+    status.setAttribute("role", "status");
+    function add(label, ...value) {
+      const term = document.createElement("dt");
+      term.textContent = label;
+      const description = document.createElement("dd");
+      description.append(...value);
+      fields.append(term, description);
+    }
+    function mailbox(value, field) {
+      const row = document.createElement("span");
+      row.className = "reader-header-mailbox";
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "ghost";
+      copy.textContent = "Copy";
+      copy.setAttribute("aria-label", "Copy " + field + " address " + value);
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(value);
+          status.textContent = field + " address copied.";
+        } catch { status.textContent = "The address could not be copied."; }
+      });
+      row.append(value, " ", copy);
+      return row;
+    }
+
+    // Only use retained bare mailboxes. The displayed From name may contain
+    // address-like text, and never establishes which mailbox sent the message.
+    const addresses = new Map();
+    const from = window.morrowComposePolicy.address(email.fromAddress);
+    for (const row of Array.isArray(email.replyTo) ? email.replyTo : []) {
+      const raw = typeof row?.address === "string" ? row.address.trim() : "";
+      const key = window.morrowComposePolicy.address(raw);
+      if (key && raw.toLowerCase() === key && !addresses.has(key)) addresses.set(key, raw);
+    }
+    add("From", from ? mailbox(from, "From") : "From address unavailable");
+    if (!from || !addresses.size) add("Reply routing", "Reply-To comparison unavailable");
+    else if (addresses.size !== 1 || !addresses.has(from)) {
+      add("Reply-To", ...Array.from(addresses.values(), value => mailbox(value, "Reply-To")));
+    }
+
+    const local = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric",
+      hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "longOffset" });
+    const zone = local.resolvedOptions().timeZone;
+    const times = email.headerTimes ?? {
+      sent: email.dateSource === "header" ? email.date : null,
+      received: email.dateSource === "received" ? email.date : null,
+    };
+    for (const [label, raw] of [["Sent time", times.sent], ["Received time", times.received]]) {
+      const exact = Number.isSafeInteger(raw) && raw > 0
+        || typeof raw === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(raw);
+      const date = exact ? new Date(raw) : null;
+      if (!date || !Number.isFinite(date.getTime())) {
+        add(label, label + " unavailable");
+        continue;
+      }
+      const utc = date.toISOString();
+      if (typeof raw === "string" && utc !== raw && utc.replace(".000Z", "Z") !== raw) {
+        add(label, label + " unavailable");
+        continue;
+      }
+      const when = document.createElement("time");
+      when.dateTime = utc;
+      when.textContent = local.format(date) + " (" + zone + ") · UTC " + utc;
+      add(label, when);
+    }
+    details.append(fields, status);
+  }
+
+  details.addEventListener("toggle", paint);
+  return details;
+}
+
 // These receipts belong to this window and the exact mailbox/message, never to
 // the current selection. URLs and unsubscribe tokens remain in the host.
 const unsubscribeRequests = new Map();
@@ -9975,6 +10060,7 @@ function renderReader(focus, onlyChanged = false) {
   const heading = document.createElement("h2");
   heading.textContent = email.subject || "(no subject)";
   pane.append(heading, readerFromLine(email));
+  if (!email.isDraft) pane.appendChild(readerHeaderDetails(email));
   const until = snoozedUntilOf(email);
   const untilDate = until ? new Date(until) : null;
   if (state.prefs.snooze !== false && untilDate && !Number.isNaN(untilDate.getTime())) {
@@ -14994,7 +15080,7 @@ function applyCachedBody(email) {
       || target.email.bodyWarning !== body.bodyWarning || target.email.encodingWarning !== body.encodingWarning || target.email.bodyComplete !== body.bodyComplete;
     const metadata = {};
     for (const field of ["attachments", "hasAttachments", "draftRevision", "draftPending", "from", "fromAddress", "fromDisplayName", "recipientHeaders", "replyTo",
-      "to", "cc", "bcc", "subject", "messageId", "inReplyTo", "threadId", "conversationId", "isDraft", "unsubscribe", "unsubscribeChecked", "dsnRedraftAvailable"]) {
+      "to", "cc", "bcc", "subject", "messageId", "inReplyTo", "threadId", "conversationId", "isDraft", "unsubscribe", "unsubscribeChecked", "dsnRedraftAvailable", "headerTimes"]) {
       if (Object.hasOwn(email, field)) metadata[field] = email[field];
     }
     changed ||= Object.entries(metadata).some(([field, value]) => JSON.stringify(target.email[field]) !== JSON.stringify(value));

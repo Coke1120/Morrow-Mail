@@ -1021,8 +1021,17 @@ function detailOf(row, generations, memberships) {
     htmlBody: row.html_body,
     textBody: row.text_body,
   }, { preserveDecoded: redraft?.kind === "draft" || Number(row.uid) > 0 && !row.draft_pending }));
+  // Older rows only retain the provider instant when used as the display date
+  // or recorded in the existing reply evidence. Do not send that evidence to UI.
+  const proof = JSON.parse(row.recipient_headers_json || "{}").followupReply;
+  const receivedAt = proof?.kind === "ordinary" && Number.isSafeInteger(proof.receivedAt) && proof.receivedAt > 0
+    ? proof.receivedAt : null;
   return {
     ...listRow(row, generations, memberships, includeDraftTo),
+    headerTimes: {
+      sent: row.date_source === "header" ? row.date_iso : null,
+      received: row.date_source === "received" ? row.date_iso : receivedAt,
+    },
     subject: presented.subject,
     htmlBody: presented.htmlBody,
     textBody: presented.textBody,
