@@ -191,6 +191,7 @@
     SUGGEST_LIMIT,
     rank,
     filter,
+    recipientRanges,
     recipientAt,
     activeQuery,
     usedAddresses,

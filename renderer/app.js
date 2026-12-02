@@ -18500,6 +18500,7 @@ async function initializeComposeIdentity(fields) {
   $("compose-from-note").textContent = "";
   if (!account) return;
   const session = state.composeSession;
+  const accountEpoch = account.bodyEpoch ?? 0;
   const edits = state.composeInputVersions;
   const versions = { ...edits };
   const context = await call("mail:getComposeContext", { accountId: account.id,
@@ -18510,8 +18511,9 @@ async function initializeComposeIdentity(fields) {
   state.composeMeta.fromAddress = context.fromAddress;
   state.composeMeta.fromDisplayName = typeof fields.fromDisplayName === "string"
     ? window.morrowComposePolicy.displayName(fields.fromDisplayName) : context.fromDisplayName || "";
+  let parties;
   if ((fields.kind === "reply" || fields.kind === "all") && fields.quoteEmail && !fields.draftId && !fields.botDraft) {
-    const parties = replyParties({ ...fields.quoteEmail, ...(Array.isArray(context.replyTo) ? { replyTo: context.replyTo } : {}) }, context.selfAddresses, fields.kind === "all");
+    parties = replyParties({ ...fields.quoteEmail, ...(Array.isArray(context.replyTo) ? { replyTo: context.replyTo } : {}) }, context.selfAddresses, fields.kind === "all");
     if (!edits || edits.to === versions.to) $("compose-to").value = parties.to;
     if (!edits || edits.cc === versions.cc) $("compose-cc").value = parties.cc;
   }
@@ -18522,6 +18524,17 @@ async function initializeComposeIdentity(fields) {
   for (const field of ["cc", "bcc"]) if (edits && edits[field] !== versions[field]) state.composeIdentity.seeds[field].locked = true;
   paintComposeFromPicker(state.composeIdentity);
   applyComposeRecipients();
+  // Reply-To in the context proves the host resolved the source in this mailbox.
+  if (parties && !savedRecipients && !fields.ordinaryDraftResume && Array.isArray(context.replyTo)) {
+    const source = fields.quoteEmail;
+    const current = composeAccount();
+    if (source.id && source.id === fields.sourceMessageId && source.id === state.composeMeta.sourceMessageId
+        && source.accountId === account.id && fields.accountId === account.id && current?.id === account.id
+        && (current.bodyEpoch ?? 0) === accountEpoch && (source.bodyEpoch == null || source.bodyEpoch === accountEpoch)) {
+      window.morrowComposeRecipientReview?.captureReply({ session, accountId: account.id, accountEpoch, sourceMessageId: source.id },
+        parties, context, fields.bcc);
+    }
+  }
   paintComposeIdentity();
 }
 
@@ -18653,6 +18666,7 @@ async function switchComposeMailbox(accountId, fromAddress) {
     paintComposeIdentity();
     paintComposeNote();
     switched = true;
+    window.morrowComposeRecipientReview?.reset();
     state.composeDraftPdf = null;
     state.composeInboxDraft = null;
     if (previous.draftId) setComposeStatus("The earlier draft stays in the original mailbox. Save draft stores a new copy here.");
@@ -19041,6 +19055,7 @@ async function openCompose(seed) {
   hideRecipientSuggest();
   const fields = seed || {};
   state.composeSession = (state.composeSession || 0) + 1;
+  window.morrowComposeRecipientReview?.reset();
   composeCalendarCaret = null;
   state.composePdfBytes?.clear();
   state.composeInputVersions = { to: 0, cc: 0, bcc: 0, subject: 0, body: 0 };
@@ -20052,7 +20067,8 @@ function openComposePreview(when) {
   window.morrowComposeBccRoster?.reset();
   const fields = composeFields();
   const quote = state.composeQuote;
-  const payload = JSON.parse(JSON.stringify(composePayload(composeAccount())));
+  const account = composeAccount();
+  const payload = JSON.parse(JSON.stringify(composePayload(account)));
   if (quote && quote.inEditor) fields.body = plainFromComposeHtml(payload.body);
   const draft = previewDraft(fields, quote && !quote.inEditor && quote.text, when, state.composeAttachments);
   const attachmentReview = window.morrowComposeAttachmentReview?.missing(composeAttachmentReviewText(), payload.attachments) || [];
@@ -20063,6 +20079,7 @@ function openComposePreview(when) {
     session: state.composeSession, snapshot: composeSnapshot() };
   if ($("compose-preview-attachment-ai")) $("compose-preview-attachment-ai").hidden = !attachmentPromiseText;
   paintPreview(previewDraftState);
+  window.morrowComposeRecipientReview?.open(previewDraftState, account.bodyEpoch ?? 0);
   openDialog("compose-preview");
   const focus = attachmentReview.length ? $("compose-preview-attachment-review") : $("compose-preview-confirm");
   if (focus && typeof focus.focus === "function") focus.focus();
@@ -20095,8 +20112,9 @@ function requestSchedulePreview() {
 
 async function confirmComposePreview() {
   const draft = previewDraftState;
-  if (!draft) return false;
+  if (!draft || window.morrowComposeRecipientReview?.canConfirm(draft) === false) return false;
   previewDraftState = null;
+  window.morrowComposeRecipientReview?.close();
   resetComposePreviewAttachmentPromise();
   paintComposeAttachmentReview();
   window.morrowComposeBccRoster?.reset();
@@ -20112,6 +20130,7 @@ async function confirmComposePreview() {
 
 function cancelComposePreview() {
   previewDraftState = null;
+  window.morrowComposeRecipientReview?.close();
   resetComposePreviewAttachmentPromise();
   paintComposeAttachmentReview();
   resetComposePreviewLinks();
@@ -31368,6 +31387,7 @@ function wire() {
     });
   }
   $("compose").addEventListener("close", () => {
+    if (!$("compose").open) window.morrowComposeRecipientReview?.reset();
     if (!$("compose").open && composeCalendarPicker) cancelComposeCalendarSlots();
     if (!$("compose").open && state.composeInboxPicker) closeComposeInboxPicker();
     if (!$("compose").open && $("compose-window-label-control")?.hidden === false) publishComposeTitle("Resume draft");
@@ -31440,6 +31460,7 @@ function wire() {
   $("compose-preview").addEventListener("close", (event) => {
     if (event.currentTarget.open) return;
     previewDraftState = null;
+    window.morrowComposeRecipientReview?.close();
     resetComposePreviewAttachmentPromise();
     paintComposeAttachmentReview();
     resetComposePreviewLinks();
