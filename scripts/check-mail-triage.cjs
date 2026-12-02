@@ -13,8 +13,10 @@ module.exports = async function checkMailTriage({ accounts, routes, calls, ok, r
   const mark = "mail:markRead";
   const move = "mail:moveToFolder";
   const emails = [];
+  const archivedFolder = "[Gmail]/All Mail";
   for (const account of accounts) {
     account.folders.more = ["Reconciled", "Events", "Events/Done", "Uncertain"].map(id => ({ id, name: id }));
+    if (account.id === "box-0") account.folders.more.push({ id: archivedFolder, name: "All Mail", wellKnownName: "all" });
     for (let index = 0; index < (account.id === "box-0" ? 405 : 8); index++) {
       const subject = (index < 204 || index >= 206 ? "Shift " : "Other ") + String(index).padStart(3, "0");
       emails.push({ id: account.id + "-" + index, subject, accountId: account.id, folderId: "Inbox",
@@ -27,6 +29,8 @@ module.exports = async function checkMailTriage({ accounts, routes, calls, ok, r
     const filtered = emails.filter(row => {
       if (params.accountId && row.accountId !== params.accountId) return false;
       if (params.folderId && row.folderId !== params.folderId) return false;
+      if (params.folderKey === "primary" && !params.mailboxes.some(mailbox =>
+        mailbox.accountId === row.accountId && mailbox.path === row.folderId)) return false;
       if (params.aggregateView === "unread" && !row.unread) return false;
       return !params.listFilter || row.subject.toLowerCase().includes(params.listFilter.toLowerCase());
     });
@@ -77,6 +81,7 @@ module.exports = async function checkMailTriage({ accounts, routes, calls, ok, r
 
   await run("await loadList(false, 0)");
   const first = "document.querySelector('button.message')";
+  const clearReader = () => run("invalidateReaderOpen(); state.email = null; state.thread = []; renderReader(false)");
   await click("settings-open");
   await click("settings-tab-mail");
   await waitFor("$('settings').open && !$('settings-mail').hidden");
@@ -90,20 +95,39 @@ module.exports = async function checkMailTriage({ accounts, routes, calls, ok, r
   assert.equal(await run("state.emails[0].unread"), true);
   await run("state.allInbox = true; state.allInboxUnreadOnly = true; await loadList(false, 0)");
   const unreadCount = await run("state.listTotal");
+  await clearReader();
   await activate(first);
   await waitFor(reader("box-0-0"));
   assert.equal(counts(mark), 0, "Enter opens the Unread row without a write");
+  assert.equal(await run("state.email.unread"), true);
   assert.equal(await run("state.listTotal"), unreadCount);
   await run("document.querySelector('.message-row button[data-action=read]').click()");
   await waitFor("!listedMessage('box-0-0')?.unread");
   assert.equal(counts(mark), 1, "the explicit Mark read action remains available");
+  const handover = emails[0];
+  const mouseOpen = () => run(first + ".dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))");
+  for (const open of [mouseOpen, () => activate(first)]) {
+    handover.folderId = archivedFolder;
+    handover.unread = true;
+    await clearReader();
+    await run("(async () => { await selectAggregateMail('inbox'); await loadList(false, 0); })()");
+    assert.equal(await run("shownEmails()[0]?.folderId"), archivedFolder);
+    const before = counts(mark);
+    await open();
+    await waitFor(reader(handover.id));
+    assert.equal(await run("state.email.unread"), false,
+      "opening the same archived unread message from ordinary All Account Mail marks it read");
+    assert.equal(counts(mark), before + 1);
+    assert.equal(calls.filter(row => row.channel === mark).at(-1).payload.emailId, handover.id);
+  }
   await click("pref-keep-inbox-unread");
+  handover.folderId = "Inbox";
+  handover.unread = true;
+  await clearReader();
   await run("state.allInbox = false; state.allInboxUnreadOnly = false; await loadList(false, 0)");
-  emails[0].unread = true;
-  await run("await loadList(false, 0)");
   await activate(first);
   await waitFor("state.email?.id === 'box-0-0' && !state.email.unread");
-  assert.equal(counts(mark), 2, "default open still marks an unread row read");
+  assert.equal(counts(mark), 4, "default open still marks the same unread Inbox row read");
 
   await run("(async () => { await changeMailListSort('subject'); })()");
   await setFilter("Shift");

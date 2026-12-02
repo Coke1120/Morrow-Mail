@@ -8531,7 +8531,7 @@ function paintRowStar(row, starred) {
 function keepUnreadFromMailList(email) {
   if (!email?.unread || state.view !== "mail" || state.query || state.outbox
     || typeof mailTriage === "undefined" || !mailTriage.keepInboxUnread()) return false;
-  if (state.allInbox) return ["inbox", "unread"].includes(aggregateMailView());
+  if (state.allInbox) return aggregateMailView() === "unread";
   const folder = selectedFolderNode();
   return !!folder && !selectedAccount()?.isLocal && (folder.view?.unread === true
     || canonicalFolderRole(folder.wellKnownName) === "inbox" || String(folder.id).toLowerCase() === "inbox");
