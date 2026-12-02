@@ -1,5 +1,6 @@
 // Compose opens in its own window. The mail shell stays usable.
 // xvfb-run -a npx electron --no-sandbox scripts/check-compose-window.js [--editing | --draft-window-labels | --find-replace | --translation-selection | --selection-format]
+// Recipient review modes: --recipient-review and --recipient-review-perf.
 const { app, BrowserWindow, ipcMain, screen, Menu, session } = require("electron");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -78,6 +79,14 @@ const composeContext = {
   settings: { ccByDomain: {}, bccByDomain: {}, accounts: {} },
 };
 
+const recipientReviewTest = process.argv.includes("--recipient-review");
+let recipientFixtureReplyTo = ["Desk <desk@venue.example.test>", "coordinator@venue.example.test"];
+const recipientPerfTest = process.argv.includes("--recipient-review-perf");
+const otherAccount = {
+  ...account, id: "acct-grace", email: "grace@other.example.test", name: "Grace Hopper",
+  sendAs: [{ email: "grace@other.example.test", source: "account" }],
+};
+
 const sentChannels = [];
 const sentPayloads = [];
 let savedDraft = null;
@@ -106,7 +115,7 @@ function answer(channel, payload) {
 }
 
 function mailData(channel, payload) {
-  if (channel === "mail:listAccounts") return [account];
+  if (channel === "mail:listAccounts") return recipientReviewTest ? [account, otherAccount] : [account];
   if (channel === "mail:listFromCache" || channel === "mail:listFromNetwork") return { emails: [message], total: 1, initialSyncDone: true };
   if (channel === "mail:openEmail") {
     if (savedDraft && payload?.emailId === savedDraft.id) return { email: savedDraft };
@@ -116,7 +125,17 @@ function mailData(channel, payload) {
   }
   if (channel === "mail:listThreadMessages") return [earlierMessage, message].map(({ textBody, htmlBody, ...row }) => ({ ...row, hasBody: true }));
   if (channel === "mail:readCachedBody") return { email: payload.emailId === earlierMessage.id ? earlierMessage : message };
-  if (channel === "mail:getComposeContext") return composeContext;
+  if (channel === "mail:getComposeContext") {
+    if (recipientReviewTest && payload?.accountId === otherAccount.id) {
+      return { ...composeContext, fromAddress: otherAccount.email, sendAs: otherAccount.sendAs,
+        selfAddresses: [otherAccount.email], receivedAddress: "", defaultCc: [] };
+    }
+    if (recipientReviewTest && payload?.sourceMessageId === message.id) {
+      return { ...composeContext, replyTo: recipientFixtureReplyTo,
+        defaultCc: payload.kind === "all" ? ["log@venue.example.test"] : [] };
+    }
+    return composeContext;
+  }
   if (channel === "mail:listSignatures") return { signatures: [], defaultSignatureId: null, defaultSignaturePerAccount: {} };
   if (channel === "mail:listScheduled" || channel === "mail:listImapSmtpPresets") return [];
   if (channel === "mail:listSnoozed") return { records: [] };
@@ -875,6 +894,266 @@ async function checkSelectionTranslation(host, shell) {
   console.log("compose-selection-translation-electron-ok:", process.platform, "reviewed scope, editable output, value hints, native Undo, stale guards, zero network or sends");
 }
 
+async function openRecipientReviewReply(host, shell, action) {
+  const before = new Set(host.records.keys());
+  const selector = `#reader [data-action="${action}"]`;
+  await waitFor(shell, `!!document.querySelector(${JSON.stringify(selector)})`, "reader actions");
+  await shell.webContents.executeJavaScript(`document.querySelector(${JSON.stringify(selector)}).click()`, true);
+  const started = Date.now();
+  while (Date.now() - started < 5000) {
+    const entry = [...host.records].find(([id]) => !before.has(id));
+    if (entry) {
+      await waitFor(entry[1].win, '!state.composeInitializing && $("compose").open', action + " ready");
+      return entry[1].win;
+    }
+    await sleep(40);
+  }
+  throw new Error(action + " did not open a Compose window");
+}
+
+async function checkRecipientReview(host, shell, network) {
+  const row = '[data-testid="mail-list-message-row"]';
+  const shellRun = js => shell.webContents.executeJavaScript(js, true);
+  await waitFor(shell, `!!document.querySelector(${JSON.stringify(row)})`, "mail list ready");
+  await shellRun(`document.querySelector(${JSON.stringify(row)}).click()`);
+  let win = await openRecipientReviewReply(host, shell, "reply-all");
+  const run = js => win.webContents.executeJavaScript(js, true);
+  const ready = '!state.composeInitializing && $("compose").open';
+  const preview = async () => {
+    await run('$("compose-send").click()');
+    await waitFor(win, '$("compose-preview").open', "preview ready");
+  };
+  const cancel = async () => {
+    await run('$("compose-preview-cancel").click()');
+    await waitFor(win, '!$("compose-preview").open && $("compose").open', "preview canceled");
+  };
+  const set = (id, value) => run(`(() => {
+    const input = $(${JSON.stringify(id)});
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  const textOf = id => run(`$(${JSON.stringify(id)}).textContent`);
+  const previewHidden = id => run(`$(${JSON.stringify(id)}).hidden`);
+  const changes = "compose-preview-recipient-changes";
+  const domainPanel = "compose-preview-recipient-domains";
+  const domains = domainPanel + "-input";
+  const findings = domainPanel + "-findings";
+  const status = domainPanel + "-status";
+  const check = domainPanel + "-check";
+  const keep = domainPanel + "-keep";
+
+  assert.match(await run('$("compose-to").value'), /desk@venue\.example\.test/);
+  const initialCc = await run('$("compose-cc").value');
+  assert.match(initialCc, /mary@example\.com/);
+  assert.match(initialCc, /log@venue\.example\.test/);
+  assert.doesNotMatch(initialCc, /ada\.lovelace@example\.com/);
+  await preview();
+  assert.equal(await previewHidden(changes), true, "unchanged Reply All has no comparison rows");
+  await cancel();
+
+  // Use the same parsed mailbox under a different display name and casing.
+  await set("compose-to", '"Named, Different" <DESK@VENUE.EXAMPLE.TEST>, coordinator@venue.example.test');
+  await set("compose-cc", "Grace <grace@example.com>, supplier@caterer.example.test, log@venue.example.test");
+  await set("compose-bcc", '"Public Desk <desk@venue.example.test>" <audit@venue.example.test.lookalike.test>, archive@other.example.test');
+  await preview();
+  const first = await textOf(changes);
+  assert.match(first, /Added.*supplier@caterer\.example\.test/s);
+  assert.match(first, /Removed.*mary@example\.com/s);
+  assert.doesNotMatch(first, /desk@|log@|ada\.lovelace@|audit@|archive@|Bcc/i);
+
+  const snapshot = await run('composeSnapshot()');
+  const confirm = '$("compose-preview-confirm").click()';
+  await run(`$("${domainPanel}").open = true`);
+  await set(domains, "VENUE.EXAMPLE.TEST,\ncaterer.example.test");
+  await run(confirm);
+  await waitFor(win, '$("compose-preview").open', "confirm cannot skip domain review");
+  await run(`$("${check}").click()`);
+  const results = await textOf(findings);
+  assert.match(results, /Cc.*grace@example\.com/);
+  assert.match(results, /Bcc.*audit@venue\.example\.test\.lookalike\.test/);
+  assert.match(results, /Bcc.*archive@other\.example\.test/);
+  assert.doesNotMatch(results, /desk@|coordinator@|supplier@|log@/i);
+  await run(`$("${keep}").querySelector("input").click()`);
+  assert.equal(await run('$("compose-preview").open'), true, "keep only acknowledges the findings");
+  assert.equal(await run("morrowComposeRecipientReview.canConfirm(previewDraftState)"), true);
+  assert.equal(await run(`$("${domains}").dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", metaKey: true, bubbles: true, cancelable: true
+  }))`), false, "domain input suppresses the confirm shortcut");
+  assert.equal(await run('$("compose-preview").open'), true);
+  assert.equal(await run('composeSnapshot()'), snapshot, "domain review leaves draft fields and Bcc unchanged");
+
+  await set(domains, "*.example.test");
+  await run(`$("${check}").click()`);
+  assert.match(await textOf(status), /domain/i);
+  assert.equal(await previewHidden(keep), true);
+  await run(confirm);
+  assert.equal(await run('$("compose-preview").open'), true, "changed/invalid domains invalidate previous acknowledgment");
+  await set(domains, "venue.example.test\ncaterer.example.test");
+  await cancel();
+  assert.equal(await run('composeSnapshot()'), snapshot);
+  await preview();
+  await run(`$("${domainPanel}").open = true`);
+  assert.match(await run(`$("${domains}").value`), /caterer\.example\.test/);
+  assert.equal(await previewHidden(keep), true, "acknowledgement does not survive a new preview");
+  assert.equal(await previewHidden("compose-preview-bcc-row"), false);
+  assert.match(await textOf("compose-preview-bcc"), /archive@other\.example\.test/);
+  await cancel();
+
+  // Saving then reopening has no original in-memory reply baseline or domain setting.
+  await run('$("compose-save").click()');
+  await waitFor(win, '$("compose-status").textContent.includes("Draft saved")', "save reply with edited recipients");
+  await closeClean(win);
+  const records = new Set(host.records.keys());
+  await shellRun('resumeDraft({ id: "draft-1", accountId: "acct-ada" })');
+  win = [...host.records].find(([id]) => !records.has(id))?.[1].win;
+  assert.ok(win, "saved reply reopened in a Compose window");
+  await waitFor(win, ready, "saved reply ready");
+  await preview();
+  assert.equal(await previewHidden(changes), true, "saved reply has no baseline");
+  assert.equal(await run(`$("${domains}").value`), "");
+  await cancel();
+  await closeClean(win);
+
+  win = await openRecipientReviewReply(host, shell, "reply-all");
+  await set("compose-to", "coordinator@venue.example.test");
+  await set("compose-cc", initialCc + ", Desk <desk@venue.example.test>");
+  await preview();
+  const moved = await textOf(changes);
+  assert.match(moved, /Moved.*desk@venue\.example\.test.*To.*Cc|Moved.*To.*Cc.*desk@venue\.example\.test/s);
+  assert.equal((moved.match(/desk@venue\.example\.test/g) || []).length, 1, "move is a single entry");
+  await run(`$("${domainPanel}").open = true`);
+  await set(domains, "venue.example.test");
+  await cancel();
+  await run(`(() => {
+    $("compose-from").value = "${otherAccount.email}";
+    $("compose-from").dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await waitFor(win, `${ready} && composeAccount()?.id === "${otherAccount.id}"`, "mailbox changed");
+  await preview();
+  assert.equal(await previewHidden(changes), true, "another mailbox cannot reuse the old reply baseline");
+  assert.equal(await run(`$("${domains}").value`), "");
+  await cancel();
+  await closeClean(win);
+
+  win = await openRecipientReviewReply(host, shell, "reply");
+  assert.equal(await run('$("compose-cc").value'), "");
+  await set("compose-cc", "Mary <mary@example.com>");
+  await preview();
+  assert.match(await textOf(changes), /Added.*mary@example\.com/s, "plain Reply baseline has no Reply All recipients");
+  await cancel();
+
+  await set("compose-to", "cast@theatre.example.test, vendor@outside.example.test");
+  await set("compose-cc", "crew@sub.theatre.example.test");
+  await preview();
+  await run(`$("${domainPanel}").open = true`);
+  await set(domains, "theatre.example.test");
+  await run(`$("${check}").click()`);
+  assert.match(await textOf(findings), /Cc.*crew@sub\.theatre\.example\.test/);
+  assert.match(await textOf(findings), /To.*vendor@outside\.example\.test/);
+  assert.doesNotMatch(await textOf(findings), /cast@theatre/);
+  await set(domains, "  ");
+  assert.equal(await previewHidden(keep), true, "clearing expected domains opts out");
+  await cancel();
+  await closeClean(win);
+  const bareCast = "cast@theatre.example.test";
+  const namedCast = "Cast <cast@theatre.example.test>";
+  recipientFixtureReplyTo = [bareCast];
+  win = await openRecipientReviewReply(host, shell, "reply");
+  assert.equal(await run('$("compose-to").value'), recipientFixtureReplyTo[0]);
+  const { buildRaw } = require("../host/mail/remote");
+  const { simpleParser } = require("mailparser");
+  const previewMimeTo = async () => {
+    const { fromAddress, to, cc, bcc, subject, body } = await run("previewDraftState.payload");
+    const addressList = field => field ? [field] : [];
+    const parsed = await simpleParser(await buildRaw({ from: fromAddress, to: addressList(to),
+      cc: addressList(cc), bcc: addressList(bcc), subject, html: body }));
+    return parsed.to?.value.map(entry => entry.address);
+  };
+  await preview();
+  const originalMimeTo = await previewMimeTo();
+  assert.deepEqual(originalMimeTo, ["cast@theatre.example.test"]);
+  await cancel();
+  const commentedRecipients = [
+    bareCast + " (Volunteer)",
+    namedCast + " (Volunteer)",
+    namedCast + " (Volunteer, Usher; Desk) (Shift \\) team)",
+    bareCast + " (Volunteer, Usher; Desk) (Shift \\) team)",
+  ];
+  for (const editedTo of commentedRecipients) {
+    await set("compose-to", editedTo);
+    await preview();
+    assert.equal(await run("previewDraftState.payload.to"), editedTo);
+    assert.deepEqual(await previewMimeTo(), originalMimeTo, "the sending layer keeps the same MIME recipient");
+    assert.equal(await previewHidden(changes), true, "an accepted trailing comment is not a To removal");
+    await run(`$("${domainPanel}").open = true`);
+    await set(domains, "theatre.example.test");
+    await run(`$("${check}").click()`);
+    assert.equal(await previewHidden(findings), true, "the address with a trailing comment is recognized");
+    assert.match(await textOf(status), /all recipient domains match/i);
+    assert.equal(await previewHidden(keep), true, "a matching domain does not require keeping recipients");
+    assert.equal(await run("morrowComposeRecipientReview.canConfirm(previewDraftState)"), true);
+    await cancel();
+  }
+  await set("compose-to", "usher@outside.example.test (Volunteer)");
+  await preview();
+  assert.deepEqual(await previewMimeTo(), ["usher@outside.example.test"]);
+  assert.match(await textOf(changes), /Removed.*cast@theatre\.example\.test/s, "a genuine To removal is still shown");
+  await run(`$("${check}").click()`);
+  assert.match(await textOf(findings), /To.*usher@outside\.example\.test/, "a genuine domain mismatch is still shown");
+  assert.equal(await run("morrowComposeRecipientReview.canConfirm(previewDraftState)"), false);
+  await cancel();
+  console.log("compose-recipient-comment-mime-ok: bare and named To preserve cast@theatre.example.test with trailing comments; no Preview changes, domain findings or acknowledgement");
+  await closeClean(win);
+  await shellRun("paintFeatureCatalog()");
+  assert.match(await shellRun('$("features-catalog").textContent'), /recipient.*before sending/i);
+  assert.deepEqual(network, [], "no network attempts");
+  assert.ok(!sentChannels.some(channel => channel === "mail:send" || channel === "mail:scheduleSend"), "no send or schedule");
+  console.log("compose-recipient-review-electron-ok: Reply, Reply All, add/remove/move, self and display names, exact domains and Bcc roles, cancel/reopen/switch, zero network and send");
+}
+
+async function checkRecipientReviewPerf(host, shell, network) {
+  await waitFor(shell, `!!document.querySelector('[data-testid="mail-list-message-row"]')`, "mail list ready");
+  const shellRun = js => shell.webContents.executeJavaScript(js, true);
+  await shellRun(`document.querySelector('[data-testid="mail-list-message-row"]').click()`);
+  const win = await openRecipientReviewReply(host, shell, "reply-all");
+  const shellStats = await shellRun(`(() => {
+    const samples = { list: [], reader: [] };
+    for (let i = 0; i < 60; i++) {
+      const start = performance.now();
+      renderList();
+      const listed = performance.now();
+      renderReader(false);
+      if (i < 10) continue;
+      samples.list.push(listed - start);
+      samples.reader.push(performance.now() - listed);
+    }
+    return Object.fromEntries(Object.entries(samples).map(([name, list]) => {
+      list.sort((a, b) => a - b);
+      return [name, { n: list.length, medianMs: list[25], p95Ms: list[47] }];
+    }));
+  })()`);
+  const stats = await win.webContents.executeJavaScript(`(async () => {
+    const cc = $("compose-cc");
+    cc.value += ", " + Array.from({ length: 20 }, (_, i) => "vendor" + i + "@example.test").join(", ");
+    cc.dispatchEvent(new Event("input", { bubbles: true }));
+    const samples = [];
+    for (let i = 0; i < 60; i++) {
+      const start = performance.now();
+      if (!openComposePreview(null)) throw new Error("Preview did not open");
+      const ms = performance.now() - start;
+      $("compose-preview").close();
+      await new Promise(requestAnimationFrame);
+      if (i >= 10) samples.push(ms);
+    }
+    samples.sort((a, b) => a - b);
+    return { n: samples.length, medianMs: samples[25], p95Ms: samples[47] };
+  })()`, true);
+  await closeClean(win);
+  assert.deepEqual(network, [], "no network attempts");
+  assert.ok(!sentChannels.some(channel => channel === "mail:send" || channel === "mail:scheduleSend"));
+  console.log("preview-recipient-performance", JSON.stringify({ ...shellStats, preview: stats }));
+}
+
 app.disableHardwareAcceleration();
 app.setPath("userData", fs.mkdtempSync(path.join(process.env.MORROW_SMOKE_TMP || os.tmpdir(), "morrow-compose-window-")));
 
@@ -886,7 +1165,7 @@ app.whenReady().then(async () => {
   const selectionFormatTest = process.argv.includes("--selection-format");
   const network = translationTest ? translationFixture.network : [];
   if (translationTest) Menu.buildFromTemplate = items => ({ popup() { translationFixture.menus.push(items); } });
-  if (translationTest || editingTest || selectionFormatTest) {
+  if (translationTest || editingTest || selectionFormatTest || recipientReviewTest || recipientPerfTest) {
     session.defaultSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*"] },
       (request, done) => { network.push(request.url); done({ cancel: true }); });
   }
@@ -940,6 +1219,11 @@ app.whenReady().then(async () => {
   const shellRole = await shellWin.webContents.executeJavaScript(`document.documentElement.dataset.window || ""`, true);
   assert.equal(shellRole, "");
 
+  if (recipientReviewTest || recipientPerfTest) {
+    await (recipientReviewTest ? checkRecipientReview : checkRecipientReviewPerf)(host, shellWin, network);
+    app.exit(0);
+    return;
+  }
   if (translationTest) {
     await checkSelectionTranslation(host, shellWin);
     app.exit(0);
