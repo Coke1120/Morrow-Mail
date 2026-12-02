@@ -247,8 +247,16 @@ async function main() {
 }
 
 const watchdog = setTimeout(() => { console.error("Spreadsheet clipboard smoke timed out."); app.exit(1); }, 45_000);
-app.whenReady().then(main).then(() => 0, error => { console.error(error); return 1; }).then(code => {
-  clearTimeout(watchdog);
-  app.exit(code);
+app.whenReady().then(main).then(() => 0, error => { console.error(error); return 1; }).then(async code => {
+  try {
+    engine.closeLocalArchiveForTest();
+    await db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  } catch (error) {
+    console.error(error);
+    code = 1;
+  } finally {
+    clearTimeout(watchdog);
+    app.exit(code);
+  }
 });
-app.on("will-quit", () => fs.rmSync(root, { recursive: true, force: true }));
