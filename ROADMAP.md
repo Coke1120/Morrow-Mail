@@ -44,7 +44,7 @@ Wave 1 PRs work in separate areas so they can be developed in parallel. Each PR 
 | W1-8 | [#765](https://github.com/Coke1120/Morrow-Mail/issues/765) | Messages forwarded as attachments currently need saving or importing before they can be read. Existing MIME parsing and sanitization can show them safely, with nested attachments listed but inert. | M |
 | W1-9 | [#766](https://github.com/Coke1120/Morrow-Mail/issues/766) | After saving an attachment, especially when the system renames it, users need a direct way to reveal the exact file that was written. | S |
 
-PR [#731](https://github.com/Coke1120/Morrow-Mail/pull/731) is in review for attachment checks in Preview Send. Its paired experiment missed the 20% target. The review will assess the evidence before a separate decision on shipping. Draft PR [#729](https://github.com/Coke1120/Morrow-Mail/pull/729) (questions about an open email) is a large AI feature and is on hold until the AI feature scope is decided.
+PR [#731](https://github.com/Coke1120/Morrow-Mail/pull/731) merged into `dev` on 2 December 2026 following maintainer approval. It adds attachment checks to Preview Send. Neither test scenario reached the 20% target. The handover scenario took 18.6% less time, and the data-pack check went from 2.3 ms to 32.6 ms. Draft PR [#729](https://github.com/Coke1120/Morrow-Mail/pull/729) (questions about an open email) is a large AI feature and is on hold until the AI feature scope is decided.
 
 ## Wave 2
 
