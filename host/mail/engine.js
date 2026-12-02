@@ -26,6 +26,7 @@ const attachmentRequests = require("./attachment-requests").createAttachmentRequ
 const { createAttachmentSaveSessions } = require("./attachment-save-list");
 const attachmentFilename = require("../../shared/attachment-filename");
 const attachedMessage = require("./attached-message-preview");
+const attachmentData = require("./attachment-data-preview");
 const localFolders = require("./local-folders");
 const forwardOriginals = require("./forward-originals");
 const mboxExport = require("./mbox-export");
@@ -495,7 +496,7 @@ function localAnswer(channel, params, event) {
     if (["mail:readEmail", "mail:readCachedBody"].includes(channel)) return ok(channel === "mail:readCachedBody" ? { email: store.verify(id) } : store.verify(id));
     if (["mail:listThreadMessages", "mail:getLocalThreadMembers"].includes(channel)) return ok([]);
     if (channel === "mail:prepareForward") return updateGate.run(() => prepareForward(params, event?.sender));
-    if (["mail:downloadAttachment", "mail:downloadAttachmentsZip", "mail:fetchAttachmentBytes", "mail:openAttachmentExternally", "mail:previewAttachedMessage"].includes(channel)) return attachmentOperation(channel, params, event?.sender, event?.senderFrame);
+    if (["mail:downloadAttachment", "mail:downloadAttachmentsZip", "mail:fetchAttachmentBytes", "mail:openAttachmentExternally", "mail:previewAttachedMessage", "mail:previewAttachmentData"].includes(channel)) return attachmentOperation(channel, params, event?.sender, event?.senderFrame);
     if (channel === "mail:moveLocalMessage") {
       if (!["copy", "move"].includes(params.mode)) return fail("invalid", "Choose Copy or Move locally.");
       if (params.accountId !== localFolders.ACCOUNT_ID) return fail("invalid", "Choose Local Folders.");
@@ -4394,12 +4395,16 @@ async function attachmentOperation(channel, params, owner, frame) {
     if (!selection || !selection.files.length) return fail("not-found", "That attachment is no longer available.");
     const { row, files } = selection;
     const previewMessage = channel === "mail:previewAttachedMessage";
-    if (previewMessage) {
+    const previewData = channel === "mail:previewAttachmentData";
+    const dataKind = previewData ? attachmentData.kind(files[0]) : "";
+    if (previewMessage || previewData) {
       const page = frame?.url?.split("#", 1)[0];
       if (!owner || owner.isDestroyed() || !frame || frame !== owner.mainFrame
           || (page !== attachmentReaderUrl && page !== attachmentReaderUrl + "?role=reader")
-          || !params.accountId || params.attachmentId == null || !attachedMessage.matches(files[0])) {
-        return fail("invalid", "Select an attached email in the message reader.");
+          || !params.accountId || params.attachmentId == null
+          || !(previewData ? dataKind : attachedMessage.matches(files[0]))) {
+        return fail("invalid", previewData ? "Select a CSV, TSV or ZIP attachment in the message reader."
+          : "Select an attached email in the message reader.");
       }
     }
     const rename = Object.hasOwn(params || {}, "renameStem");
@@ -4447,6 +4452,18 @@ async function attachmentOperation(channel, params, owner, frame) {
         return ok(result);
       } catch (error) {
         if (error?.code === "too-large") throw attachedMessage.tooLarge();
+        throw error;
+      }
+    }
+    if (previewData) {
+      try {
+        const [part] = await attachmentParts(row, files, { ...transfer, maxBytes: attachmentData.maxBytes(dataKind), useCompleted: true });
+        assertCurrent();
+        const result = await attachmentData.parse(part.data, dataKind, request.signal);
+        assertCurrent();
+        return ok(result);
+      } catch (error) {
+        if (error?.code === "too-large") throw attachmentData.tooLarge(dataKind);
         throw error;
       }
     }
@@ -6155,6 +6172,7 @@ function answer(channel, args, event) {
     case "mail:downloadAttachmentsZip":
     case "mail:fetchAttachmentBytes":
     case "mail:previewAttachedMessage":
+    case "mail:previewAttachmentData":
     case "mail:openAttachmentExternally":
       return attachmentOperation(channel, params || {}, event?.sender, event?.senderFrame);
     case "mail:listScheduled":
