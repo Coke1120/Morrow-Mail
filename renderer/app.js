@@ -11,6 +11,8 @@ const state = {
   allInboxStarredOnly: false,
   allInboxFolder: "inbox",
   toMeOnly: false,
+  recipientFilter: null,
+  searchDateRange: null,
   mailColumnOrder: ["star", "date", "recipient", "sender", "subject"],
   mailHiddenColumns: [],
   mailColumnWidths: {},
@@ -2232,26 +2234,27 @@ function mailListRequest(view) {
   const limit = source.limit || 200;
   const offset = Number.isFinite(source.offset) ? source.offset : 0;
   if (source.query) {
-    const params = { query: source.query, limit: 100, ...(source.listSort || {}) };
+    const params = { query: source.query, limit: 100, ...(source.listSort || {}), ...source.searchDateRange };
     if (source.searchAccountId) params.accountId = source.searchAccountId;
     if (source.toMeOnly) params.filterToMe = true;
     return { channel: "mail:searchLocal", params };
   }
   const listFilter = String(source.listFilter || "").trim();
   const filterParams = listFilter ? { listFilter } : {};
+  if (source.recipientFilter) filterParams.exactRecipient = source.recipientFilter;
   const retainSource = Array.isArray(source.retainIds) ? source.retainIds[0] : "";
   const retainId = typeof retainSource === "string" && retainSource && retainSource.length <= 200 ? retainSource : "";
   if (source.allInbox && ["starred", "unread", "sent", "drafts"].includes(source.aggregateView)) {
     const params = { aggregateView: source.aggregateView, limit, offset, ...filterParams, ...(source.listSort || {}) };
     if (source.toMeOnly) params.filterToMe = true;
     if (retainId && source.aggregateView === "unread") params.retainIds = [retainId];
-    if (source.pageCursor && !listFilter) params.pageCursor = source.pageCursor;
+    if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
     return { channel: "mail:listFromCache", params };
   }
   if (source.allInbox) {
     const params = { folderKey: "primary", limit, offset, ...filterParams, ...(source.listSort || {}) };
     if (source.toMeOnly) params.filterToMe = true;
-    if (source.pageCursor && !listFilter) params.pageCursor = source.pageCursor;
+    if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
     const helper = typeof morrowPrimaryMailboxes === "object" && morrowPrimaryMailboxes;
     if (helper && typeof helper.primaryMailboxes === "function") {
       const mailboxes = helper.primaryMailboxes(source.accounts, foldersOf);
@@ -2263,10 +2266,10 @@ function mailListRequest(view) {
   }
   const params = { accountId: source.accountId, folderId: source.folderId, limit, offset, ...filterParams, ...(source.listSort || {}) };
   if (source.toMeOnly) params.filterToMe = true;
-  if (source.pageCursor && !listFilter) params.pageCursor = source.pageCursor;
+  if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
   if (retainId) params.retainIds = [retainId];
   return {
-    channel: source.fromNetwork ? "mail:listFromNetwork" : "mail:listFromCache",
+    channel: source.fromNetwork && !source.recipientFilter ? "mail:listFromNetwork" : "mail:listFromCache",
     params,
   };
 }
@@ -7140,6 +7143,38 @@ function renderChips(account) {
   });
 }
 
+function recipientFilterAvailable() {
+  if (state.query || state.outbox) return false;
+  if (state.allInbox) return aggregateMailView() === "sent";
+  if (state.accountId === LOCAL_ACCOUNT_ID) return false;
+  const folder = selectedFolderNode();
+  return !isVirtualMailbox(folder) && (String(folder?.id).toUpperCase() === "INBOX"
+    || ["inbox", "sentitems"].includes(canonicalFolderRole(folder?.wellKnownName || folder?.wellKnown)));
+}
+
+function activeRecipientFilter() {
+  return state.recipientFilter && recipientFilterAvailable() ? state.recipientFilter : null;
+}
+
+async function applyRecipientFilter(clear = false) {
+  if (!recipientFilterAvailable()) return;
+  const input = $("recipient-filter-address");
+  const value = input.value.trim().toLowerCase();
+  const address = window.morrowComposePolicy.address(value);
+  const error = $("recipient-filter-error");
+  if (!clear && (!address || address !== value)) {
+    error.textContent = "Enter one full email address.";
+    input.focus();
+    return;
+  }
+  error.textContent = "";
+  if (clear) input.value = "";
+  state.recipientFilter = clear ? null : { address, field: $("recipient-filter-field").value };
+  state.selectedIds = [];
+  state.selectionAnchor = "";
+  await loadList(false, 0);
+}
+
 function paintToMeFilter() {
   const button = $("list-to-me");
   if (!button) return;
@@ -8669,6 +8704,16 @@ function paintSelectionBar(shownById) {
 function paintSearchCoverage(shown) {
   paintLocalFilterSearch();
   const filter = currentListFilter();
+  const recipientPanel = $("recipient-filter");
+  if (recipientPanel) {
+    recipientPanel.hidden = !recipientFilterAvailable();
+    const recipient = activeRecipientFilter();
+    const field = { to: "To", cc: "Cc", either: "To or Cc" };
+    $("recipient-filter-summary").textContent = recipient ? `${field[recipient.field]}: ${recipient.address}` : "Filter by recipient";
+  }
+  const dates = state.searchDateRange;
+  const dateLabel = $("search-dates-summary");
+  if (dateLabel) dateLabel.textContent = dates ? `Search dates: ${dates.dateFrom || "Any start"} to ${dates.dateThrough || "Any end"}` : "Search dates";
   const scope = $("search-scope");
   scope.hidden = !state.query;
   const picker = $("search-account");
@@ -8689,7 +8734,7 @@ function paintSearchCoverage(shown) {
   $("list-filter").placeholder = state.query ? "Filter returned results" : state.outbox ? "Filter loaded Outbox"
     : accountDraftsFolder() ? "Filter drafts by To or text" : "Filter downloaded view";
   $("list-filter").setAttribute("aria-label", $("list-filter").placeholder);
-  $("list-coverage").hidden = !state.query && !filter;
+  $("list-coverage").hidden = !state.query && !filter && !activeRecipientFilter();
   const chip = $("filter-chip");
   chip.hidden = !filter;
   chip.textContent = "Filter: " + filter + " × Clear filter";
@@ -12800,7 +12845,8 @@ function noteMailListLoaded(gen) {
 }
 
 function currentMailListScope() {
-  return JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly]);
+  return JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly,
+    state.query ? state.searchDateRange : activeRecipientFilter()]);
 }
 
 async function loadList(fromNetwork, requestedOffset) {
@@ -12847,7 +12893,8 @@ async function loadList(fromNetwork, requestedOffset) {
       return null;
     }
     if (state.query) {
-      const data = await call("mail:searchLocal", { query: state.query, limit: 100, ...state.listSort, ...(state.searchAccountId ? { accountId: state.searchAccountId } : {}), ...(state.toMeOnly ? { filterToMe: true } : {}) });
+      const request = mailListRequest(state);
+      const data = await call(request.channel, request.params);
       if (gen !== listGen) return null;
       state.emails = takeEmails(Array.isArray(data) ? data : []);
       state.listLoading = false;
@@ -12870,6 +12917,7 @@ async function loadList(fromNetwork, requestedOffset) {
       listFilter,
       listSort: state.listSort,
       toMeOnly: state.toMeOnly,
+      recipientFilter: activeRecipientFilter(),
       allInbox: state.allInbox,
       aggregateView: aggregateMailView(),
       unreadOnly: state.allInbox && state.allInboxUnreadOnly,
@@ -12891,6 +12939,7 @@ async function loadList(fromNetwork, requestedOffset) {
         listFilter,
         listSort: state.listSort,
         toMeOnly: state.toMeOnly,
+        recipientFilter: activeRecipientFilter(),
         allInbox: state.allInbox,
         aggregateView: aggregateMailView(),
         unreadOnly: state.allInbox && state.allInboxUnreadOnly,
@@ -14462,6 +14511,21 @@ function wireSelection() {
     applySearch();
   });
   $("list-to-me").addEventListener("click", () => guard(toggleToMeFilter));
+  $("recipient-filter-form")?.addEventListener("submit", event => {
+    event.preventDefault();
+    guard(applyRecipientFilter);
+  });
+  $("recipient-filter-clear")?.addEventListener("click", () => guard(() => applyRecipientFilter(true)));
+  $("search-dates-clear")?.addEventListener("click", () => {
+    $("search-date-from").value = "";
+    $("search-date-through").value = "";
+    $("search-dates-error").textContent = "";
+    state.searchDateRange = null;
+    state.selectedIds = [];
+    state.selectionAnchor = "";
+    if (state.query) guard(() => loadList(false, 0));
+    else paintSearchCoverage(state.emails);
+  });
   $("search-account").addEventListener("change", () => {
     state.searchAccountId = $("search-account").value;
     if (localFilterSearchOrigin) {
@@ -15413,10 +15477,20 @@ async function openMessage(emailId, focus, full = false) {
 }
 
 async function applySearch() {
+  const query = $("search-query").value.trim();
+  const dateFrom = $("search-date-from")?.value || "";
+  const dateThrough = $("search-date-through")?.value || "";
+  const error = $("search-dates-error");
+  if (error) error.textContent = "";
+  if (query && dateFrom && dateThrough && dateFrom > dateThrough) {
+    if (error) error.textContent = "Start date must be on or before end date.";
+    $("search-date-through").focus();
+    return;
+  }
+  state.searchDateRange = dateFrom || dateThrough ? { dateFrom, dateThrough } : null;
   const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
-  const query = $("search-query").value.trim();
   if (query) state.outbox = false;
   state.query = query;
   const origin = query ? null : endLocalFilterSearch();

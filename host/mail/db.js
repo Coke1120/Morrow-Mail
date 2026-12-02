@@ -1,6 +1,7 @@
 const { Persistence } = require("./persistence");
 const crypto = require("crypto");
 const listFilter = require("./list-filter");
+const { dateBounds, dateConditions } = require("./search-date-range");
 const primaryFolderLib = require("../../shared/primary-mailboxes");
 const senderHeader = require("./sender-header");
 const dsn = require("./dsn-report");
@@ -1300,13 +1301,16 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
       (SELECT 1 FROM message_fts WHERE term >= ? AND term < ? LIMIT ?)`, [seed.token, seed.upper, threshold + 1]).n;
     accountFirst = postings > threshold;
   }
-  const seedFrom = !query.accountId ? "message_fts f" : accountFirst
+  const dates = dateConditions(dateBounds(query), "scoped.date_iso", "scoped.date_source");
+  const seedFrom = !query.accountId && !dates.clauses.length ? "message_fts f" : accountFirst
     ? "messages scoped CROSS JOIN message_fts f ON f.message_id = scoped.id"
     : "message_fts f CROSS JOIN messages scoped ON scoped.id = f.message_id";
   params.push(seed.token, seed.upper);
   if (query.accountId) params.push(query.accountId);
+  params.push(...dates.params);
   const ctes = [`search_seed AS MATERIALIZED (SELECT f.message_id${weightColumn}
     FROM ${seedFrom} WHERE f.term >= ? AND f.term < ? ${query.accountId ? "AND scoped.account_id = ?" : ""}
+    ${dates.clauses.map(clause => "AND " + clause).join(" ")}
     GROUP BY f.message_id)`];
   const joins = [];
   terms.slice(1).forEach((term, index) => {
@@ -1957,6 +1961,14 @@ function whereFor(query, now = Date.now()) {
     clauses.push("m.starred = 1");
   }
   if (query.filterToMe === true) clauses.push(toMeClause());
+  if (query.exactRecipient) {
+    const { address, field } = query.exactRecipient;
+    const match = [];
+    if (field !== "cc") match.push("morrow_to_me(m.to_json, ?) = 1");
+    if (field !== "to") match.push("morrow_to_me(m.cc_json, ?) = 1");
+    clauses.push(`(${match.join(" OR ")})`);
+    params.push(...match.map(() => address));
+  }
   if (query.filterAttachments === true) clauses.push("m.has_attachments = 1");
   if (query.filterAttachments === false) clauses.push("m.has_attachments = 0");
   if (query.needsBody) {
@@ -2196,7 +2208,7 @@ function summaryVersion(scope, includeOldest) {
     versions.push(...all(`SELECT account_id, snoozed FROM mail_summary_revision
       WHERE folder_path = '' ${accounts.clauses.length ? `AND ${accounts.clauses.join(" AND ")}` : ""} ORDER BY account_id`, accounts.params));
   }
-  if (listFilter.normalize(scope.listFilter)) {
+  if (listFilter.normalize(scope.listFilter) || scope.exactRecipient) {
     // Content edits can change literal matches without changing membership.
     versions.push({ listFilterRevision: get("SELECT value FROM mail_list_revision WHERE id = 1").value });
   }
