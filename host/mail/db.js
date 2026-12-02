@@ -1666,7 +1666,7 @@ function messageByRfc(accountId, rfcMessageId, { headersOnly = false } = {}) {
 }
 
 function cachedParentCandidates(accountId, bareMessageId, limit) {
-  return all(`SELECT ${metadataColumns("messages")} FROM messages
+  return all(`SELECT id, account_id, thread_id, gmail_id, draft_pending FROM messages
     WHERE account_id = ? AND rfc_message_id IN (?, ?) AND is_draft = 0 AND draft_pending = 0
     ORDER BY body_complete DESC, list_sort_ts ASC, id ASC LIMIT ?`,
   [accountId, `<${bareMessageId}>`, bareMessageId, limit]);
