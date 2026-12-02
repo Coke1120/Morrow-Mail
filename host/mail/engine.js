@@ -25,6 +25,7 @@ const attachmentCache = attachmentTransfers.createAttachmentCache();
 const attachmentRequests = require("./attachment-requests").createAttachmentRequests();
 const { createAttachmentSaveSessions } = require("./attachment-save-list");
 const attachmentFilename = require("../../shared/attachment-filename");
+const attachedMessage = require("./attached-message-preview");
 const localFolders = require("./local-folders");
 const forwardOriginals = require("./forward-originals");
 const contextOwner = require("../../shared/mail-context-owner");
@@ -473,7 +474,7 @@ function localAnswer(channel, params, event) {
     if (["mail:readEmail", "mail:readCachedBody"].includes(channel)) return ok(channel === "mail:readCachedBody" ? { email: store.verify(id) } : store.verify(id));
     if (["mail:listThreadMessages", "mail:getLocalThreadMembers"].includes(channel)) return ok([]);
     if (channel === "mail:prepareForward") return updateGate.run(() => prepareForward(params, event?.sender));
-    if (["mail:downloadAttachment", "mail:downloadAttachmentsZip", "mail:fetchAttachmentBytes", "mail:openAttachmentExternally"].includes(channel)) return attachmentOperation(channel, params, event?.sender, event?.senderFrame);
+    if (["mail:downloadAttachment", "mail:downloadAttachmentsZip", "mail:fetchAttachmentBytes", "mail:openAttachmentExternally", "mail:previewAttachedMessage"].includes(channel)) return attachmentOperation(channel, params, event?.sender, event?.senderFrame);
     if (channel === "mail:moveLocalMessage") {
       if (!["copy", "move"].includes(params.mode)) return fail("invalid", "Choose Copy or Move locally.");
       if (params.accountId !== localFolders.ACCOUNT_ID) return fail("invalid", "Choose Local Folders.");
@@ -4211,7 +4212,7 @@ async function draftInboxAttachmentAnswer(channel, params, owner) {
   } finally { request?.finish(); }
 }
 
-async function attachmentParts(row, files, { signal, onProgress = () => {}, maxBytes } = {}) {
+async function attachmentParts(row, files, { signal, onProgress = () => {}, maxBytes, useCompleted = false } = {}) {
   signal?.throwIfAborted();
   const fileLimit = maxBytes ?? attachmentTransfers.LIMITS.fileBytes;
   if (row.local) {
@@ -4255,6 +4256,16 @@ async function attachmentParts(row, files, { signal, onProgress = () => {}, maxB
   if (remoteItems.length) {
     if (!(row.uid > 0)) throw new Error("That remote attachment is not available on this computer.");
     assertRemote();
+    if (useCompleted) {
+      // Message preview asks for one part. Reuse an already downloaded full
+      // part before starting a separate transfer with a smaller byte cap.
+      const item = remoteItems[0];
+      const keyForFullRead = attachmentPartKey(key, item.item.id);
+      const completed = attachmentCache.describeCompleted(account.id, keyForFullRead);
+      if (completed?.size > fileLimit) throw attachedMessage.tooLarge();
+      const data = completed && attachmentCache.readCompleted(account.id, keyForFullRead, completed.generation, fileLimit);
+      if (data) return [{ name: item.item.filename || "attachment", data }];
+    }
     // A large ZIP consumes bounded batches, rather than refusing valid selections
     // just because they contain more files than the pending-transfer budget.
     for (let start = 0; start < remoteItems.length; start += 8) {
@@ -4324,6 +4335,15 @@ async function attachmentOperation(channel, params, owner, frame) {
     const selection = attachmentSelection(params, zip);
     if (!selection || !selection.files.length) return fail("not-found", "That attachment is no longer available.");
     const { row, files } = selection;
+    const previewMessage = channel === "mail:previewAttachedMessage";
+    if (previewMessage) {
+      const page = frame?.url?.split("#", 1)[0];
+      if (!owner || owner.isDestroyed() || !frame || frame !== owner.mainFrame
+          || (page !== attachmentReaderUrl && page !== attachmentReaderUrl + "?role=reader")
+          || !params.accountId || params.attachmentId == null || !attachedMessage.matches(files[0])) {
+        return fail("invalid", "Select an attached email in the message reader.");
+      }
+    }
     const rename = Object.hasOwn(params || {}, "renameStem");
     let namedSource, proposed;
     if (rename) {
@@ -4360,6 +4380,18 @@ async function attachmentOperation(channel, params, owner, frame) {
     }
     assertCurrent();
     const transfer = { signal: request.signal, onProgress: value => request.report(value) };
+    if (previewMessage) {
+      try {
+        const [part] = await attachmentParts(row, files, { ...transfer, maxBytes: attachedMessage.MAX_BYTES, useCompleted: true });
+        assertCurrent();
+        const result = await attachedMessage.parse(part.data, request.signal);
+        assertCurrent();
+        return ok(result);
+      } catch (error) {
+        if (error?.code === "too-large") throw attachedMessage.tooLarge();
+        throw error;
+      }
+    }
     const parts = namedSource ? [{ data: await namedSource.read(transfer) }] : await attachmentParts(row, files, transfer);
     assertCurrent();
     if (zip) request.report({ phase: "packing" });
@@ -5998,6 +6030,7 @@ function answer(channel, args, event) {
     case "mail:downloadAttachment":
     case "mail:downloadAttachmentsZip":
     case "mail:fetchAttachmentBytes":
+    case "mail:previewAttachedMessage":
     case "mail:openAttachmentExternally":
       return attachmentOperation(channel, params || {}, event?.sender, event?.senderFrame);
     case "mail:listScheduled":
