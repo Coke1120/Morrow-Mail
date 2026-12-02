@@ -1,0 +1,6 @@
+[
+  "reader-quote-fold",
+  "Fold quoted history in the Reader",
+  "Mail",
+  "In the main or detached Reader, select Quoted text to fold an explicit HTML quote or a clearly marked plain-text quote. Press Enter or Space to open or close each block. New replies and signatures stay visible. Find searches the quote again when you reopen it. Folding only changes the reading view."
+]
