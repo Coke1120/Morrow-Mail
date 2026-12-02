@@ -164,6 +164,35 @@ app.whenReady().then(async () => {
     await start(intake);
     await done();
     assert.match(await run('$("mbox-status").textContent'), /0 imported · 2 duplicates skipped/);
+    const empty = Buffer.from("From: sender@fixture.invalid\r\nTo: archive@fixture.invalid\r\nSubject: Empty body original\r\n");
+    const emptyPath = file("header-only.eml", empty);
+    const damaged = file("damaged-header-only.eml", "From: sender@fixture.invalid\r\nBroken header\r\n");
+    const truncated = file("truncated-multipart.eml", mime("Truncated").subarray(0, -Buffer.byteLength("--fixture--\r\n")));
+    const emptyMultipart = file("header-only-multipart.eml",
+      'From: sender@fixture.invalid\r\nContent-Type: multipart/mixed; boundary="fixture"\r\n');
+    await pick([emptyPath, damaged, truncated, emptyMultipart]);
+    await start(intake);
+    await done();
+    assert.match(await run('$("mbox-status").textContent'), /1 imported · 0 duplicates skipped · 3 failed/,
+      "a complete CRLF-terminated header-only EML should import; damaged headers and truncated multipart should fail");
+    const emptyErrors = await run('$("mbox-errors").textContent');
+    assert.match(emptyErrors, /damaged-header-only\.eml: Invalid/);
+    assert.match(emptyErrors, /truncated-multipart\.eml: MIME could not be safely parsed/);
+    assert.match(emptyErrors, /header-only-multipart\.eml: MIME could not be safely parsed/);
+    const emptyRow = store.list({ folderId: intake }).emails.find(item => item.subject === "Empty body original");
+    assert(emptyRow);
+    await engine.stopLocalImports();
+    engine.closeLocalArchiveForTest();
+    const emptyParams = JSON.stringify({ emailId: emptyRow.id, accountId: local.ACCOUNT_ID });
+    const reopened = (await run(`morrow.invoke("mail:openEmail", ${emptyParams})`)).data.email;
+    assert.equal(reopened.subject, "Empty body original");
+    assert.equal(reopened.textBody, "");
+    assert.deepEqual(reopened.attachments, []);
+    exportFile = path.join(root, "header-only-export.eml");
+    assert((await run(`morrow.invoke("mail:exportLocalMessage", ${emptyParams})`)).success);
+    assert.deepEqual(fs.readFileSync(exportFile), empty);
+    assert.deepEqual(fs.readFileSync(emptyPath), empty);
+
     let release;
     await pick(cancellable);
     latch = { promise: new Promise(resolve => { release = resolve; }), release };
@@ -215,7 +244,7 @@ app.whenReady().then(async () => {
     assert.equal(store.list({ folderId: mboxFolder }).total, 2);
     assert.deepEqual(network, []);
     assert(!calls.some(channel => /:send|^ai:|^emailBrain:|^mail:sync|^mail:connect/.test(channel)));
-    console.log("local-import-electron-ok: two EML use cases, exact export/MIME, duplicate/cancellation/invalid/oversize, three capacities, recheck before copies, zero network");
+    console.log("local-import-electron-ok: two EML use cases, exact export/MIME, header-only reopen and byte export, duplicate/cancellation/invalid/oversize, three capacities, recheck before copies, zero network");
   } finally {
     latch?.release();
     await engine.stopLocalImports();

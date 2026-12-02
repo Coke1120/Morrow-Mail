@@ -25,9 +25,12 @@ async function readEml(source, limits, stamp, check) {
       if (!matches(await handle.stat()) || !matches(await fs.promises.lstat(source.source))) return changed;
       const preview = raw.subarray(0, limits.headers).toString("latin1");
       const separator = /\r?\n\r?\n/.exec(preview);
-      if (!separator) return invalid;
-      const headers = preview.slice(0, separator.index).replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/);
-      if (!headers.every(line => /^[!-9;-~]+:/.test(line) && !line.includes("\0"))
+      // An empty body may omit the separator. Only use EOF when the entire
+      // file fits in the header limit and its last header line is complete.
+      if (!separator && (raw.length > limits.headers || !preview.endsWith("\r\n"))) return invalid;
+      const headerEnd = separator ? separator.index : preview.length - 2;
+      const headers = preview.slice(0, headerEnd).replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/);
+      if (!headers.every(line => /^[!-9;-~]+:/.test(line) && !/[\0\r]/.test(line))
         || !headers.some(line => /^(?:from|date|subject|message-id|to):/i.test(line))) return invalid;
       return { raw };
     } finally { await handle.close(); }
