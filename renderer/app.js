@@ -8831,6 +8831,7 @@ function searchScopeAvailable(accountId, folderId) {
 }
 
 function paintSavedSearchControls() {
+  if (!$("saved-search")) return;
   const accountId = pendingSavedScope?.accountId ?? state.searchAccountId;
   const folderId = pendingSavedScope?.folderId ?? state.searchFolderId;
   const accounts = mailAccounts();
@@ -13160,7 +13161,9 @@ function currentMailListScope() {
     state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), state.hasFilesOnly]]);
 }
 
-async function loadList(fromNetwork, requestedOffset, { cacheOnly, resolvedPage } = {}) {
+async function loadList(fromNetwork, requestedOffset, options) {
+  const cacheOnly = options?.cacheOnly;
+  const resolvedPage = options?.resolvedPage;
   clearTimeout(listFilterTimer);
   listFilterTimer = null;
   state.listFilterError = false;
