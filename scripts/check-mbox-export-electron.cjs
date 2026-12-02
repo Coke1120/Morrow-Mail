@@ -106,14 +106,20 @@ app.whenReady().then(async () => {
   const messages = [...rows, unsupportedId].map(id => store.message(id));
   // Fixture setup sets the currently loaded local list. Selection and export
   // still run through the real renderer context menu, preload and engine.
-  await evaluate(`state.accountId = ${JSON.stringify(local.ACCOUNT_ID)};
-    state.folderId = ${JSON.stringify(local.ARCHIVE_ID)};
-    state.emails = ${JSON.stringify(messages)};`);
   async function begin(selected, subjects) {
-    await evaluate(`commitSelection({ ids: ${JSON.stringify(selected)}, anchor: "" }); openSelectionMenu(100, 100);`);
-    const clicked = await evaluate(`[...document.querySelectorAll("#organize-menu [role=menuitem]")]
-      .find(item => item.textContent === "Export selected as MBOX…")?.click(); true`);
-    assert(clicked);
+    const clicked = await evaluate(`(() => {
+      state.accountId = ${JSON.stringify(local.ACCOUNT_ID)};
+      state.folderId = ${JSON.stringify(local.ARCHIVE_ID)};
+      state.emails = ${JSON.stringify(messages)};
+      commitSelection({ ids: ${JSON.stringify(selected)}, anchor: "" });
+      openSelectionMenu(100, 100);
+      const item = [...document.querySelectorAll("#organize-menu [role=menuitem]")]
+        .find(button => button.textContent === "Export selected as MBOX…");
+      if (!item || item.disabled) return false;
+      item.click();
+      return true;
+    })()`);
+    assert(clicked, "the selected local rows have an enabled export action");
     await wait(evaluate, 'document.getElementById("confirm").open');
     const review = await evaluate('document.getElementById("confirm-body").textContent');
     assert.match(review, new RegExp(`^${selected.length} selected`));
