@@ -5254,6 +5254,11 @@ dialog h2 {
   background: var(--hover);
 }
 
+#attachment-preview-message { padding: 16px; overflow-wrap: anywhere; }
+#attachment-preview-message dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; }
+#attachment-preview-message dt { font-weight: 600; }
+#attachment-preview-message dd { margin: 0; min-width: 0; }
+
 #attachment-preview-stage.is-pdf {
   overflow-x: hidden;
   overflow-y: auto;
