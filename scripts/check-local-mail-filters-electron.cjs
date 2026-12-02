@@ -10,7 +10,9 @@ const { app, BrowserWindow, ipcMain, session } = require("electron");
 const fixture = require("./mail-performance-fixture");
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-mail-filters-"));
-Object.assign(process.env, { TZ: "America/New_York", MORROW_MAIL_DIR: temp, MORROW_USER_DATA: temp,
+// Run with MORROW_FILTERS_TZ=America/Santiago to exercise a midnight DST jump.
+const timeZone = process.env.MORROW_FILTERS_TZ || "America/New_York";
+Object.assign(process.env, { TZ: timeZone, MORROW_MAIL_DIR: temp, MORROW_USER_DATA: temp,
   MORROW_AI_CONFIG_DIR: temp, MORROW_MAIL_SECRETS: "memory" });
 app.setPath("userData", temp);
 app.disableHardwareAcceleration();
@@ -59,6 +61,8 @@ function seed() {
   db.applyFolderSync("club", "INBOX", fixture.report([
     make(1, "club gate code", localDay(2026, 3, 10)),
     make(2, "club older gate code", localDay(2026, 2, 25)),
+    make(3, "midnight dispatch same day", localDay(2026, 9, 6, 23, 59)),
+    make(4, "midnight dispatch next day", localDay(2026, 9, 7, 0, 30)),
   ]));
   db.applyFolderSync("office", "Sent", fixture.report([
     make(1, "sent exact", localDay(2026, 3, 1), { to: ["keys@fixture.invalid"] }),
@@ -152,6 +156,16 @@ async function run() {
   await ready(2);
   assert.equal(await runJs('$("search-query").value'), "gate code");
   await rows(["Credit note club gate code", "Credit note club older gate code"]);
+  if (timeZone === "America/Santiago") {
+    assert.equal(new Date(2026, 8, 6).getHours(), 1);
+    assert.equal(new Date(2026, 8, 7).getHours(), 0);
+  }
+  await search("midnight dispatch", "2026-09-06", "2026-09-06");
+  await ready(1);
+  await rows(["Credit note midnight dispatch same day"]);
+  await search("midnight dispatch", "2026-09-07", "2026-09-07");
+  await ready(1);
+  await rows(["Credit note midnight dispatch next day"]);
   const archived = await ask("mail:searchLocal", { accountId: local.ACCOUNT_ID, query: "credit note",
     dateFrom: "2026-03-01", dateThrough: "2026-03-31" });
   assert.deepEqual(archived.data.map(row => row.subject), ["Credit note archive inside"]);
@@ -201,7 +215,7 @@ async function run() {
   assert.ok(calls.some(call => call.channel === "mail:searchLocal" && call.params.dateFrom));
   assert.ok(calls.some(call => call.channel === "mail:listFromCache" && call.params.exactRecipient));
   assert.deepEqual(outbound, []);
-  console.log("local-mail-filters-electron-ok: date boundaries, DST, ranked limit, account scope, date clear; 201 Inbox rows, exact To/Cc counts, Sent, To Me/Drafts, no outbound calls");
+  console.log(`local-mail-filters-electron-ok (${timeZone}): date boundaries, DST, ranked limit, account scope, date clear; 201 Inbox rows, exact To/Cc counts, Sent, To Me/Drafts, no outbound calls`);
 }
 
 app.whenReady().then(run).catch(error => {

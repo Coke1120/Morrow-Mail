@@ -16,9 +16,15 @@ function dateBounds({ dateFrom, dateThrough }) {
   const from = dateFrom == null || dateFrom === "" ? null : calendarDay(dateFrom);
   const through = dateThrough == null || dateThrough === "" ? null : calendarDay(dateThrough);
   if (from && through && from > through) throw new Error("Start date must be on or before end date.");
-  // The next local midnight preserves inclusive calendar dates across DST changes.
-  if (through) through.setDate(through.getDate() + 1);
-  return { from: from?.toISOString(), before: through?.toISOString() };
+  let before;
+  if (through) {
+    // Advance the calendar date independently of the local clock. A midnight
+    // DST jump can shift the selected day's start to 01:00.
+    const nextDay = new Date(dateThrough + "T00:00:00Z");
+    nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+    before = new Date(nextDay.toISOString().slice(0, -1)).toISOString();
+  }
+  return { from: from?.toISOString(), before };
 }
 
 function dateConditions(bounds, date, source) {
