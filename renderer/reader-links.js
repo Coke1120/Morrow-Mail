@@ -1,0 +1,148 @@
+(function () {
+  "use strict";
+
+  let mounted;
+  const dialogId = "reader-links-dialog";
+  const clipped = /^(hidden|clip)$/;
+
+  function visibleLinks(root) {
+    const doc = root.ownerDocument;
+    const styles = new Map();
+    function styleOf(node) {
+      if (!styles.has(node)) styles.set(node, doc.defaultView.getComputedStyle(node));
+      return styles.get(node);
+    }
+
+    function hiddenBox(node) {
+      const style = styleOf(node);
+      return node.hidden || style.display === "none" || style.opacity === "0"
+        || style.contentVisibility === "hidden"
+        || (clipped.test(style.overflowX) && node.clientWidth === 0)
+        || (clipped.test(style.overflowY) && node.clientHeight === 0);
+    }
+
+    function labelOf(node) {
+      const style = styleOf(node);
+      if (hiddenBox(node) || style.visibility !== "visible") return "";
+      if (node.matches('img, [role="img"]')) return node.getAttribute("alt") || node.getAttribute("aria-label") || "Image link";
+      if (node.tagName === "BR") return " ";
+      return Array.from(node.childNodes, child => child.nodeType === 3 ? child.textContent
+        : child.nodeType === 1 ? labelOf(child) : "").join("");
+    }
+
+    const links = [];
+    // Read only the already-sanitized, rendered body, in its original DOM order.
+    for (const link of root.querySelectorAll('a[href][target="_blank"]')) {
+      if (styleOf(link).visibility !== "visible"
+        || !Array.from(link.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)) continue;
+      let visible = true;
+      for (let node = link; node; node = node.parentElement) {
+        if (hiddenBox(node)) { visible = false; break; }
+        if (node === root) break;
+      }
+      if (!visible) continue;
+      const address = link.getAttribute("href");
+      let target;
+      try { target = new URL(address); } catch { continue; }
+      const label = labelOf(link).replace(/\s+/g, " ").trim();
+      links.push({ link, label: label || "Unlabelled link", address,
+        host: target.protocol === "mailto:" ? "Email address" : target.hostname });
+    }
+    return links;
+  }
+
+  function clear() {
+    mounted?.dismiss(false);
+    mounted?.trigger.remove();
+    mounted = undefined;
+  }
+
+  function mount(root, current) {
+    clear();
+    const doc = root.ownerDocument;
+    function element(tag, text) {
+      const node = doc.createElement(tag);
+      node.textContent = text;
+      return node;
+    }
+
+    function button(label, run) {
+      const control = element("button", label);
+      control.type = "button";
+      control.className = "ghost";
+      control.addEventListener("click", run);
+      return control;
+    }
+
+    let dialog;
+    function dismiss(restore) {
+      if (!dialog) return;
+      dialog.close();
+      dialog.remove();
+      dialog = undefined;
+      if (restore && trigger.isConnected && current()) trigger.focus({ preventScroll: true });
+    }
+
+    function inspect() {
+      if (dialog || !isCurrent()) return;
+      const links = visibleLinks(root);
+      dialog = doc.createElement("dialog");
+      dialog.id = dialogId;
+      dialog.className = "reader-links-dialog";
+      dialog.setAttribute("aria-labelledby", "reader-links-heading");
+      const heading = element("h2", "Links in this email");
+      heading.id = "reader-links-heading";
+      const header = doc.createElement("header");
+      const close = button("Close", () => dismiss(true));
+      header.append(heading, close);
+      const status = element("p", links.length ? "" : "No links in the displayed message.");
+      status.setAttribute("role", "status");
+      const list = doc.createElement("ol");
+      for (const [index, { link, label, address, host }] of links.entries()) {
+        const row = doc.createElement("li");
+        const description = doc.createElement("div");
+        description.id = "reader-links-info-" + (index + 1);
+        description.dir = "auto";
+        const value = element("code", address);
+        value.dir = "ltr";
+        description.append(element("strong", label), element("span", host), value);
+        const copy = button("Copy", async () => {
+          if (!isCurrent() || !root.contains(link)) return;
+          try {
+            await doc.defaultView.navigator.clipboard.writeText(address);
+            status.textContent = "Copied link " + (index + 1) + ".";
+          } catch {
+            status.textContent = "Could not copy the address. You can select it above.";
+          }
+        });
+        const open = button("Open", () => {
+          if (!isCurrent() || !root.contains(link)) return;
+          // Send this exact sanitized anchor through the Reader's existing external-link handler.
+          link.click();
+        });
+        for (const control of [copy, open]) {
+          control.setAttribute("aria-label", control.textContent + " link " + (index + 1));
+          control.setAttribute("aria-describedby", description.id);
+        }
+        row.append(description, copy, open);
+        list.append(row);
+      }
+      dialog.append(header, list, status);
+      dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(true); });
+      doc.body.append(dialog);
+      dialog.showModal();
+      close.focus();
+    }
+
+    function isCurrent() {
+      return mounted?.trigger === trigger && root.isConnected && current();
+    }
+    const trigger = button("Links in this email", inspect);
+    trigger.classList.add("reader-links-trigger");
+    trigger.setAttribute("aria-haspopup", "dialog");
+    mounted = { trigger, dismiss };
+    root.before(trigger);
+  }
+
+  window.morrowReaderLinks = { mount, clear };
+})();
