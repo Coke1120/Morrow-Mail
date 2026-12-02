@@ -39,7 +39,7 @@
         if (visibility === "visible") addText(node);
         return;
       }
-      if (node.nodeType !== 1 || node.hidden || SKIP.has(node.tagName)) return;
+      if (node.nodeType !== 1 || node.hidden || SKIP.has(node.tagName) || node.matches(".reader-quote-label")) return;
       const style = win.getComputedStyle(node);
       if (style.display === "none" || style.contentVisibility === "hidden" || style.opacity === "0") return;
       // HTML mail often hides preheader text in a zero-height clipping box.

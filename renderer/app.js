@@ -10250,6 +10250,9 @@ function renderBody(pane, email, refresh) {
       wrapper.setAttribute("role", "region");
       wrapper.setAttribute("aria-label", "Message body");
       wrapper.setAttribute("aria-keyshortcuts", "Shift+F10");
+      if (!email.outbox) {
+        window.morrowReaderQuoteFold?.mount(wrapper, !choice.plain && email.htmlBody ? null : readable(email));
+      }
     }
     if (pane.id === "reader" && !choice.plain && email?.htmlBody && typeof window !== "undefined") {
       window.morrowReaderTableColumns?.mount(wrapper, email.htmlBody, window.morrowMailSanitizer.parkStyles);
