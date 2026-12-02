@@ -2,12 +2,14 @@
 
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
 const kind = require("../../shared/attachment-data-kind");
+const { crc32 } = require("./zip-bytes");
 const maxBytes = type => (type === "zip" ? 16 : 1) * 1024 * 1024;
 const ROWS = 100;
 const COLUMNS = 32;
 const CELL = 4096;
 const ENTRIES = 250;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
+const zipPathUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const invalidTable = "This file is not a supported UTF-8 table.";
 const invalidZip = "This ZIP directory is missing or malformed.";
 const unsupportedZip = "Encrypted, split and ZIP64 archives cannot be previewed.";
@@ -78,6 +80,27 @@ function table(raw, type) {
   return { type, rows, total, columns, shortened };
 }
 
+function unicodeZipPath(extra, nameBytes) {
+  let nameCrc;
+  for (let cursor = 0; cursor + 4 <= extra.length;) {
+    const id = extra.readUInt16LE(cursor);
+    const length = extra.readUInt16LE(cursor + 2);
+    const start = cursor + 4;
+    cursor = start + length;
+    if (cursor > extra.length) break;
+    if (id !== 0x7075 || length <= 5 || extra[start] !== 1) continue;
+    nameCrc ??= crc32(nameBytes);
+    if (extra.readUInt32LE(start + 1) !== nameCrc) continue;
+    try {
+      const path = zipPathUtf8.decode(extra.subarray(start + 5, cursor));
+      if (!path.startsWith("\uFEFF") && !path.includes("\0")) return path;
+    } catch {
+      // Invalid Unicode metadata does not invalidate the original entry name.
+    }
+  }
+  return null;
+}
+
 function directory(raw) {
   let end = raw.length - 22;
   const first = Math.max(0, end - 65535);
@@ -101,14 +124,17 @@ function directory(raw) {
     const disk = raw.readUInt16LE(cursor + 34);
     const local = raw.readUInt32LE(cursor + 42);
     const nameStart = cursor + 46;
-    const next = nameStart + nameLength + raw.readUInt16LE(cursor + 30) + raw.readUInt16LE(cursor + 32);
+    const extraStart = nameStart + nameLength;
+    const extraEnd = extraStart + raw.readUInt16LE(cursor + 30);
+    const next = extraEnd + raw.readUInt16LE(cursor + 32);
     if (flags & 0x2041 || disk || bytes === 0xffffffff || compressed === 0xffffffff || local === 0xffffffff) {
       throw invalid(unsupportedZip);
     }
     if (!nameLength || next > end || local + 30 + compressed > start) throw invalid(invalidZip);
-    const nameBytes = raw.subarray(nameStart, nameStart + nameLength);
+    const nameBytes = raw.subarray(nameStart, extraStart);
+    const unicodeName = unicodeZipPath(raw.subarray(extraStart, extraEnd), nameBytes);
     let name;
-    try { name = flags & 0x800 ? utf8.decode(nameBytes) : require("iconv-lite").decode(nameBytes, "cp437"); }
+    try { name = unicodeName ?? (flags & 0x800 ? utf8.decode(nameBytes) : require("iconv-lite").decode(nameBytes, "cp437")); }
     catch { throw invalid(invalidZip); }
     if (!name || name.includes("\0")) throw invalid(invalidZip);
     entries.push({ name, bytes });

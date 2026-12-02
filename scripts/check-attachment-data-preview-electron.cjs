@@ -34,7 +34,7 @@ const dialog = '$("attachment-preview")';
 function archive(entries, encrypted = false) {
   const local = [], directory = [];
   let offset = 0;
-  for (const [name, content] of entries) {
+  for (const [name, content, extra = Buffer.alloc(0)] of entries) {
     const original = zipFiles([{ name: "x", data: Buffer.from(content) }]);
     const end = original.length - 22;
     const centralAt = original.readUInt32LE(end + 16);
@@ -42,13 +42,19 @@ function archive(entries, encrypted = false) {
     const header = Buffer.from(original.subarray(0, 30));
     const bytes = Buffer.from(name);
     header.writeUInt16LE(bytes.length, 26);
+    header.writeUInt16LE(extra.length, 28);
     entry.writeUInt16LE(bytes.length, 28);
+    entry.writeUInt16LE(extra.length, 30);
     entry.writeUInt32LE(offset, 42);
+    if (extra.length) {
+      header.writeUInt16LE(header.readUInt16LE(6) & ~0x800, 6);
+      entry.writeUInt16LE(entry.readUInt16LE(8) & ~0x800, 8);
+    }
     if (encrypted) entry.writeUInt16LE(entry.readUInt16LE(8) | 1, 8);
-    const part = Buffer.concat([header, bytes, original.subarray(31, centralAt)]);
+    const part = Buffer.concat([header, bytes, extra, original.subarray(31, centralAt)]);
     offset += part.length;
     local.push(part);
-    directory.push(Buffer.concat([entry, bytes]));
+    directory.push(Buffer.concat([entry, bytes, extra]));
   }
   const central = Buffer.concat(directory);
   const end = Buffer.alloc(22);
@@ -59,6 +65,29 @@ function archive(entries, encrypted = false) {
   end.writeUInt32LE(offset, 16);
   return Buffer.concat([...local, central, end]);
 }
+
+function unicodePath(name, crc, version = 1) {
+  const value = Buffer.from(name);
+  const header = Buffer.alloc(9);
+  header.writeUInt16LE(0x7075, 0);
+  header.writeUInt16LE(5 + value.length, 2);
+  header[4] = version;
+  header.writeUInt32LE(crc, 5);
+  return Buffer.concat([header, value]);
+}
+
+// Fixed CRCs computed independently from the original filename bytes.
+const unicodeArchive = archive([
+  ["contacts/contacts.csv", "data", unicodePath("contacts/聯絡表.csv", 0x9c2478f1)],
+  [Buffer.from("contacts/caf\x82.csv", "latin1"), "data", unicodePath("contacts/咖啡.csv", 0x51f7250d)],
+  ["contacts/crc.csv", "data", unicodePath("contacts/wrong.csv", 0x2ebae6d5)],
+  ["contacts/version.csv", "data", unicodePath("contacts/wrong.csv", 0xbf5646a5, 2)],
+  ["contacts/utf8.csv", "data", unicodePath([0xff], 0x84b2be7d)],
+  ["contacts/truncated.csv", "data", unicodePath("contacts/wrong.csv", 0xe4ea9a08).subarray(0, -1)],
+]);
+const expectedPaths = ["contacts/聯絡表.csv", "contacts/咖啡.csv", "contacts/crc.csv", "contacts/version.csv",
+  "contacts/utf8.csv", "contacts/truncated.csv"];
+const contacts = ["unicode", "contacts.zip", "application/zip", unicodeArchive];
 
 const photo = [["finals/a.jpg", "one"], ["finals/b.jpg", "two!"], ["finals/c.jpg", "three"],
   ["review/a.jpg", "draft"], ["聯絡表.jpg", "contact sheet"]];
@@ -79,11 +108,12 @@ const files = [
   ["entry-cap", "many.zip", "application/zip", archive(Array.from({ length: 251 }, (_, i) => [i + ".txt", "x"]))],
   ["byte-cap", "over.csv", "text/csv", Buffer.alloc(1024 * 1024 + 1, 97)],
   ["ordinary", "ordinary.txt", "text/plain", Buffer.from("plain text")],
+  contacts,
 ];
 const part = ([id, filename, mimeType, bytes]) => ({ id, filename, mimeType, size: bytes.length, storageUrl: "local:" + id });
 const messages = [
   fixture.message(1, { subject: "Venue registration and photographer delivery", attachments: files.filter(file => file[0] !== "stock" && file[0] !== "tender").map(part) }),
-  fixture.message(2, { subject: "Supplier reorder and signed tender", attachments: [part(files[1]), part(files[3])] }),
+  fixture.message(2, { subject: "Supplier reorder and signed tender", attachments: [part(files[1]), part(files[3]), part(contacts)] }),
 ];
 const account = { id: accountId, email: fixture.account.email, platform: "imap", bodyEpoch: 0,
   folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } };
@@ -184,6 +214,8 @@ app.whenReady().then(async () => {
   const photoRows = await view(main, "portfolio.zip");
   assert.deepEqual(photoRows, photo.map(([name, bytes]) => [name, String(Buffer.byteLength(bytes))]));
   await close(main);
+  assert.deepEqual(await view(main, "contacts.zip"), expectedPaths.map(name => [name, "4"]));
+  await close(main);
   assert.equal((await view(main, "large.csv")).length, 100);
   assert.match(await run(main, status + ".textContent"), /Showing 100 of 137 rows/);
   await close(main);
@@ -209,6 +241,8 @@ app.whenReady().then(async () => {
   assert.deepEqual(await view(detached, "tender.zip"), tender.map(([name, bytes]) => [name, String(Buffer.byteLength(bytes))]));
   assert.equal(await run(detached, `${panel}.querySelectorAll("a, button, escape").length`), 0);
   await close(detached);
+  assert.deepEqual(await view(detached, "contacts.zip"), expectedPaths.map(name => [name, "4"]));
+  await close(detached);
 
   holdRegistration = true;
   await activate(main, "Preview registration.csv");
@@ -228,9 +262,10 @@ app.whenReady().then(async () => {
   assert.deepEqual([outbound, writes], [[], []]);
   assert.equal(fs.existsSync(path.join(root, "<escape>.txt")), false);
   assert.equal(fs.existsSync(path.join(root, "Drawings")), false);
+  assert.equal(fs.existsSync(path.join(root, "contacts")), false);
   const features = await run(main, 'window.morrowFeaturesCatalog.items.map(row => row.id)');
   assert(features.includes("tabular-attachment-preview") && features.includes("zip-directory-preview"));
-  console.log("attachment-data-preview-electron-ok: exact CSV/TSV cells, row/file/directory limits, two ZIP directories, inert paths, delayed-preview cancellation, originals unchanged, zero outbound or save/open calls");
+  console.log("attachment-data-preview-electron-ok: exact CSV/TSV cells, limits, ZIP directories and Unicode Path fallback in both Readers, inert paths, cancelled stale preview, originals unchanged, zero outbound or save/open calls");
 }).catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {
   for (const win of BrowserWindow.getAllWindows()) win.destroy();
   await db.close();
