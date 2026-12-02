@@ -482,6 +482,8 @@ test("unverified or invalid responses yield no slots and identify affected check
   assert.equal(legacyMissingStart.truncated, false);
   assert.equal(Object.hasOwn(legacyMissingStart, "incompleteCalendarIds"), false);
   assert.deepEqual(legacyMissingStart.events, complete.events);
+  const editorCoverage = (await list({ ...strict, availabilityOnly: false, includeCoverage: true })).data;
+  assert.deepEqual(editorCoverage, { ...legacyMissingStart, incompleteCalendarIds: ["work"] });
 
   const picker = composePickerFixture();
   picker.open();

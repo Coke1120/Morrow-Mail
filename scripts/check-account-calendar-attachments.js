@@ -168,18 +168,24 @@ async function attachmentChecks(engine,db,remote,secrets,dir){
   const readCount=partCalls.length;
   await assert.rejects(()=>engine.bytesFor({emailId:"missing-blob",attachmentId:"missing"}),/local attachment/);assert.equal(partCalls.length,readCount);
   const unknown=await engine.bytesFor({emailId:"remote-files",attachmentId:"unknown"});assert.equal(unknown,null);
+  // A warm ZIP populated this cache. Open a cold transfer to reach the race gates.
+  engine.attachmentCacheForTest.clear();
+  const waitForGate=(gate,result)=>Promise.race([
+   gate.active,
+   result.then(()=>assert.fail("Attachment transfer finished before reaching the expected gate")),
+  ]);
   // Validate after connection setup and again after each part read.
   const held=gate();remote.withClient=async(_a,_p,work)=>{await held.wait();return work({});};partCalls=[];
-  const pending=engine.bytesFor({emailId:"remote-files",attachmentId:"2"}).then(()=>null,e=>e);await held.active;
+  const pending=engine.bytesFor({emailId:"remote-files",attachmentId:"2"}).then(()=>null,e=>e);await waitForGate(held,pending);
   db.updateMessage("remote-files",{uid:99,rfc_message_id:"<replacement@example.test>"});held.release();
   assert.match((await pending).message,/changed/);assert.equal(partCalls.length,0);
   const partHeld=gate();remote.withClient=async(_a,_p,work)=>work({});
   remote.readPart=async()=>{await partHeld.wait();return Buffer.from("STALE");};
-  const during=engine.bytesFor({emailId:"remote-files",attachmentId:"2"}).then(()=>null,e=>e);await partHeld.active;
+  const during=engine.bytesFor({emailId:"remote-files",attachmentId:"2"}).then(()=>null,e=>e);await waitForGate(partHeld,during);
   db.updateMessage("remote-files",{attachments_json:JSON.stringify([{id:"4",filename:"new.txt"}])});partHeld.release();
   assert.match((await during).message,/changed/);
   const removedHeld=gate();remote.readPart=async()=>{await removedHeld.wait();return Buffer.from("REMOVED");};
-  const removed=engine.bytesFor({emailId:"remote-files",attachmentId:"4"}).then(()=>null,e=>e);await removedHeld.active;
+  const removed=engine.bytesFor({emailId:"remote-files",attachmentId:"4"}).then(()=>null,e=>e);await waitForGate(removedHeld,removed);
   await engine.answer("mail:removeAccount",[{accountId:"files"}]);removedHeld.release();assert.equal((await removed).code,"account_removed");
  }finally{Module._load=originalLoad;}
 }

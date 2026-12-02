@@ -33,7 +33,8 @@ function sanitizeReaderSeed(seed) {
   const accountId = cleanToken(seed.accountId);
   const messageId = cleanToken(seed.messageId);
   if (!accountId || !messageId) throw new Error(OPEN_FAILED);
-  return { accountId: accountId, messageId: messageId };
+  return { accountId: accountId, messageId: messageId,
+    ...(seed.keepUnread === true ? { keepUnread: true } : {}) };
 }
 
 function readerCascadeShift(index) {
@@ -483,7 +484,8 @@ function createReaderHost(options) {
       const record = records.get(event.sender.id);
       if (!record) return null;
       return { accountId: record.seed.accountId, messageId: record.seed.messageId,
-        ...(record.readLocalLink ? { openedFromLocalLink: true } : {}) };
+        ...(record.readLocalLink ? { openedFromLocalLink: true } : {}),
+        ...(record.seed.keepUnread ? { keepUnread: true } : {}) };
     });
     ipcMain.handle("reader:arrangePair", arrangePair);
     return { open: open, records: records };

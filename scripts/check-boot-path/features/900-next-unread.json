@@ -1,0 +1,6 @@
+[
+  "next-unread",
+  "Focus the next downloaded unread message",
+  "Mail",
+  "Use Next unread in the downloaded mail list. It focuses the next unread row after the last focused row on the current page, or starts at the top of the page if no row has been focused there. It continues across downloaded pages in the current sort and filters. Press Enter on the focused row to open it. The control does not open mail, mark it read, download older mail or wrap. Search results and Outbox are excluded."
+]

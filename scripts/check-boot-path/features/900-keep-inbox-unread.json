@@ -1,0 +1,6 @@
+[
+  "keep-inbox-unread",
+  "Keep Inbox messages unread when opened",
+  "Mail",
+  "In Settings → Mail & Sync, enable Keep Inbox messages unread when opened from the list. Opening an unread row in the main Inbox or Unread list leaves it unread, including when those rows open in a separate window. Explicit Mark as read and other Reader entry points keep their usual behavior. Off by default."
+]

@@ -66,6 +66,17 @@ function createComposeHost(options) {
   const { BrowserWindow, ipcMain, shell, Menu, screen } = require("electron");
   const opts = options || {};
   const records = new Map();
+  let attachmentPromises;
+  function getAttachmentPromises() {
+    if (!attachmentPromises) {
+      attachmentPromises = require("../renderer/compose-attachment-promises").createRequestHandler({
+        status: () => require("./ai-consent").getConsent().status(),
+        complete: (messages, options) => require("./update-quiescence").gate.run(() => require("./openai-client").complete(messages, options)),
+        token: require("node:crypto").randomUUID,
+      });
+    }
+    return attachmentPromises;
+  }
 
   function parentBounds(opener) {
     for (const parent of [opener, typeof opts.getParent === "function" ? opts.getParent() : null]) {
@@ -152,9 +163,13 @@ function createComposeHost(options) {
       win.close();
     };
     contents.once("destroyed", clearResumedDraftOwner);
-    contents.once("destroyed", () => opts.selectionTranslation?.dispose(contents));
+    const disposeReviews = () => {
+      opts.selectionTranslation?.dispose(contents);
+      attachmentPromises?.dispose(contents);
+    };
+    contents.once("destroyed", disposeReviews);
     contents.on("did-start-navigation", (_event, _url, _sameDocument, mainFrame) => {
-      if (mainFrame !== false) opts.selectionTranslation?.dispose(contents);
+      if (mainFrame !== false) disposeReviews();
     });
     win.on("closed", () => {
       clearResumedDraftOwner();
@@ -218,6 +233,16 @@ function createComposeHost(options) {
       const ownsFrame = () => record?.win.webContents === sender && !record.win.isDestroyed()
         && frame && frame === sender.mainFrame && !frame.detached && frame.url === sender.getURL()
         && require("./compose-editing-menu").composePage(frame.url, opts.htmlFile);
+      // The existing preload exposes this Compose-only IPC transport. The
+      // attachment action has its own review, callback and fixed instructions.
+      if (params && Object.hasOwn(params, "attachmentPromise")) {
+        if (!ownsFrame()) return { ok: false, message: "Open Preview Send in a Compose window to check attachments." };
+        return getAttachmentPromises().answer(sender, params.attachmentPromise, async token => {
+          if (!ownsFrame()) return false;
+          const current = await frame.executeJavaScript(`composePreviewAttachmentPromiseCurrent(${JSON.stringify(token)}) === true`);
+          return current === true && ownsFrame();
+        });
+      }
       if (!opts.selectionTranslation || !ownsFrame()) return { ok: false, message: "Open a first-party Compose window to translate a selection." };
       return opts.selectionTranslation.answer(sender, params, async (token, phase) => {
         if (!ownsFrame()) return false;

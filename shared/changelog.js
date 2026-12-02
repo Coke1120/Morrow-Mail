@@ -7,6 +7,14 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "1.0.7": [
+      "Search downloaded mail by date or folder, filter by an exact To or Cc address or by files, save a search, and jump to a result in its folder.",
+      "Move mail to a recent confirmed folder, jump to the next unread message, or keep Inbox and Unread messages unread when you open them from the list.",
+      "Find text in the Reader, fold quoted history, inspect links and reply routes, adjust reading width and contrast, and keep your place while a message refreshes.",
+      "Browse images with zoom, navigate PDFs, preview attached emails, and retry failed attachment saves after reviewing the destination.",
+      "Move recipients between To, Cc and Bcc, reuse or compare saved drafts, clean up pasted text, and verify recipients and named files in Preview Send. Schedule a send in a named time zone.",
+      "Go straight to a calendar date and check for overlapping appointments. Import EML files or export selected local messages to an MBOX archive.",
+    ],
     "1.0.6": [
       "Email bodies keep the same layout across Reader, Peek, Preview Send, Outbox, and other read-only views. Formatted messages and delivery reports use a white page with dark text in both themes.",
       "Reopening a Compose draft preserves its formatting, editable quotes, and signatures, even when a mail provider rearranges the saved HTML.",

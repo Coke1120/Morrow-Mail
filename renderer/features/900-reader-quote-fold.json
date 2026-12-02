@@ -1,0 +1,6 @@
+{
+  "id": "reader-quote-fold",
+  "title": "Fold quoted history in the Reader",
+  "category": "Mail",
+  "blurb": "Explicit HTML quotes and clearly marked plain-text quotes start folded in the main and detached Readers. Select Quoted text to expand or refold a block. Press Enter or Space when the control has focus. New replies and signatures stay visible. Find includes expanded quotes. Folding only changes the reading view."
+}

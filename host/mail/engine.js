@@ -25,8 +25,10 @@ const attachmentCache = attachmentTransfers.createAttachmentCache();
 const attachmentRequests = require("./attachment-requests").createAttachmentRequests();
 const { createAttachmentSaveSessions } = require("./attachment-save-list");
 const attachmentFilename = require("../../shared/attachment-filename");
+const attachedMessage = require("./attached-message-preview");
 const localFolders = require("./local-folders");
 const forwardOriginals = require("./forward-originals");
+const mboxExport = require("./mbox-export");
 const contextOwner = require("../../shared/mail-context-owner");
 const { createImporter } = require("./mbox-import");
 const { createJournal: createFolderJournal } = require("./folder-recovery");
@@ -339,13 +341,14 @@ function localImporter() {
 async function mboxAnswer(channel, params, event) {
   try {
     const importer = localImporter();
-    if (channel === "mail:mboxPick") {
+    if (channel === "mail:mboxPick" || channel === "mail:emlPick") {
+      const eml = channel === "mail:emlPick";
       const { dialog, BrowserWindow } = require("electron");
       const win = event?.sender && BrowserWindow.fromWebContents?.(event.sender);
-      const chosen = await dialog.showOpenDialog(win || undefined, { title: "Choose MBOX or Thunderbird mailbox exports",
-        properties: ["openFile", "multiSelections"], filters: [{ name: "Mailbox / extensionless files", extensions: ["*"] }] });
+      const chosen = await dialog.showOpenDialog(win || undefined, { title: eml ? "Choose EML originals" : "Choose MBOX or Thunderbird mailbox exports",
+        properties: ["openFile", "multiSelections"], filters: eml ? [{ name: "EML messages", extensions: ["eml"] }] : [{ name: "Mailbox / extensionless files", extensions: ["*"] }] });
       if (chosen.canceled || !chosen.filePaths?.length) return ok({ cancelled: true });
-      return ok(await importer.select(chosen.filePaths));
+      return ok(await importer.select(chosen.filePaths, eml ? "eml" : "mbox"));
     }
     if (channel === "mail:mboxJobs") return ok(importer.list());
     if (channel === "mail:mboxStatus") return ok(importer.status(params.jobId));
@@ -429,6 +432,25 @@ async function transferToLocal(params, assertContextCurrent = () => {}) {
   } catch (error) { return fail(error.code || "local_copy", error.message); }
 }
 
+async function mboxExportAnswer(params, event) {
+  if (params?.accountId !== localFolders.ACCOUNT_ID) return fail("invalid", "Choose messages from Local Folders.");
+  if (!db.isReady()) return fail("mail_not_ready", "Local mail is still opening. Try again when it is ready.");
+  try {
+    const store = localArchive();
+    if (params.action === "review") return ok(mboxExport.review(store, params.sources));
+    if (params.action !== "save") return fail("invalid", "Review the selection before saving.");
+    return ok(await mboxExport.save(store, params.sources, params.proof, async () => {
+      const { BrowserWindow, dialog } = require("electron");
+      const win = event?.sender && BrowserWindow.fromWebContents(event.sender);
+      const picked = await dialog.showSaveDialog(win || undefined, { title: "Save selected messages as MBOX",
+        defaultPath: "selected-messages.mbox", filters: [{ name: "MBOX archive", extensions: ["mbox"] }] });
+      return picked.canceled ? null : picked.filePath;
+    }));
+  } catch (error) {
+    return fail("local_mbox_export", error.code ? "The selected originals or destination could not be accessed." : error.message);
+  }
+}
+
 function localAnswer(channel, params, event) {
   try {
     if (channel === "mail:reviewForwardOriginals" || channel === "mail:stageForwardOriginals") {
@@ -473,7 +495,7 @@ function localAnswer(channel, params, event) {
     if (["mail:readEmail", "mail:readCachedBody"].includes(channel)) return ok(channel === "mail:readCachedBody" ? { email: store.verify(id) } : store.verify(id));
     if (["mail:listThreadMessages", "mail:getLocalThreadMembers"].includes(channel)) return ok([]);
     if (channel === "mail:prepareForward") return updateGate.run(() => prepareForward(params, event?.sender));
-    if (["mail:downloadAttachment", "mail:downloadAttachmentsZip", "mail:fetchAttachmentBytes", "mail:openAttachmentExternally"].includes(channel)) return attachmentOperation(channel, params, event?.sender, event?.senderFrame);
+    if (["mail:downloadAttachment", "mail:downloadAttachmentsZip", "mail:fetchAttachmentBytes", "mail:openAttachmentExternally", "mail:previewAttachedMessage"].includes(channel)) return attachmentOperation(channel, params, event?.sender, event?.senderFrame);
     if (channel === "mail:moveLocalMessage") {
       if (!["copy", "move"].includes(params.mode)) return fail("invalid", "Choose Copy or Move locally.");
       if (params.accountId !== localFolders.ACCOUNT_ID) return fail("invalid", "Choose Local Folders.");
@@ -705,11 +727,6 @@ function publicAttachment(item) {
 
 function listRow(row, generations, memberships, includeDraftTo = false) {
   const attachments = db.jsonList(row.attachments_json).map(publicAttachment);
-  // Older outgoing copies counted every MIME part. Local storage identifies
-  // our outgoing metadata, without reinterpreting a provider's attachment bit.
-  const inlineOutgoingOnly = row.has_attachments === 1 && attachments.length > 0
-    && attachments.every(file => file.storageUrl)
-    && !db.hasOutgoingFileAttachments(attachments);
   const recipientHeaders = JSON.parse(row.recipient_headers_json || "{}");
   delete recipientHeaders.followupReply;
   delete recipientHeaders.followupConfirmedRecipient;
@@ -750,7 +767,7 @@ function listRow(row, generations, memberships, includeDraftTo = false) {
     forwarded: row.forwarded == null ? null : row.forwarded === 1,
     actionGeneration: generations instanceof Map ? generations.get(row.id) || 0 : actions.generationOf(row.id),
     isDraft: row.is_draft === 1,
-    hasAttachments: row.has_attachments === 1 && !inlineOutgoingOnly,
+    hasAttachments: db.hasListFileAttachments(row.has_attachments, attachments),
     unifiedCategory: "primary",
     providerCategory: "primary",
     platform: "imap",
@@ -1021,8 +1038,17 @@ function detailOf(row, generations, memberships) {
     htmlBody: row.html_body,
     textBody: row.text_body,
   }, { preserveDecoded: redraft?.kind === "draft" || Number(row.uid) > 0 && !row.draft_pending }));
+  // Older rows only retain the provider instant when used as the display date
+  // or recorded in the existing reply evidence. Do not send that evidence to UI.
+  const proof = JSON.parse(row.recipient_headers_json || "{}").followupReply;
+  const receivedAt = proof?.kind === "ordinary" && Number.isSafeInteger(proof.receivedAt) && proof.receivedAt > 0
+    ? proof.receivedAt : null;
   return {
     ...listRow(row, generations, memberships, includeDraftTo),
+    headerTimes: {
+      sent: row.date_source === "header" ? row.date_iso : null,
+      received: row.date_source === "received" ? row.date_iso : receivedAt,
+    },
     subject: presented.subject,
     htmlBody: presented.htmlBody,
     textBody: presented.textBody,
@@ -1149,6 +1175,16 @@ function queryFrom(params) {
     out.folderId = null;
     out.mailboxes = null;
   }
+  const recipient = query.exactRecipient;
+  if (recipient && ["to", "cc", "either"].includes(recipient.field)) {
+    const { bareAddress } = require("./sender-header");
+    const address = bareAddress(recipient.address);
+    const folder = out.accountId && out.folderId && db.folderByPath(out.accountId, out.folderId);
+    if (address && (query.aggregateView === "sent"
+        || ["inbox", "sentitems"].includes(folder?.well_known) || folder?.path.toUpperCase() === "INBOX")) {
+      out.exactRecipient = { address, field: recipient.field };
+    }
+  }
   out = virtuals.apply(out);
   if (!out.folderKey && out.folderId && !out.accountId && KEY_TO_WELL[out.folderId]) {
     out.folderKey = out.folderId;
@@ -1208,7 +1244,7 @@ function listPayload(params) {
   // A named folder combined with explicit mailbox pairs can repeat a row
   // across SQL branches. Keep the database's independent count for that form.
   const namedFolder = query.folderId || (query.folderKey && query.folderKey !== "primary");
-  const firstFilterPage = query.listFilter && offset === 0 && query.limit === 200
+  const firstFilterPage = (query.listFilter || query.exactRecipient) && offset === 0 && query.limit === 200
     && !(namedFolder && query.mailboxes?.length)
     ? db.selectMessages(query, { headersOnly: true, now }) : null;
   const completePage = firstFilterPage !== null && firstFilterPage.length < query.limit;
@@ -1217,7 +1253,7 @@ function listPayload(params) {
     oldest: firstFilterPage.length ? Math.min(...firstFilterPage.map(row => row.list_sort_ts)) : null,
   } : db.messageSummary(query, { now });
   const cursor = query.pageCursor;
-  const cursorEligible = !query.listFilter && (!query.sortBy || query.sortBy === "date") && query.sortDirection !== "asc" && !query.filterUnread && !query.filterFlagged && typeof query.filterAttachments !== "boolean" && !query.beforeTs;
+  const cursorEligible = !query.listFilter && !query.exactRecipient && (!query.sortBy || query.sortBy === "date") && query.sortDirection !== "asc" && !query.filterUnread && !query.filterFlagged && typeof query.filterAttachments !== "boolean" && !query.beforeTs;
   const cursorValid = cursorEligible && cursor && cursor.version === summary.version && cursor.offset === offset
     && Number.isSafeInteger(cursor.ts) && typeof cursor.id === "string" && cursor.id.length > 0 && cursor.id.length <= 200;
   const pageQuery = cursorValid ? { ...query, offset: 0, beforeMessage: { ts: cursor.ts, id: cursor.id } } : query;
@@ -1262,7 +1298,7 @@ function listPayload(params) {
 
 function cachedList(params) {
   const payload = listPayload(params);
-  scheduleVisibleBodyPrefetch(payload.emails);
+  if (!params?.exactRecipient && !params?.cacheOnly && !params?.filterAttachments) scheduleVisibleBodyPrefetch(payload.emails);
   return { ...payload, sync: publicSync(params) };
 }
 
@@ -3471,9 +3507,12 @@ function searchLocal(params) {
   const query = params || {};
   return listRows(db.searchMessages({
     query: query.query,
+    dateFrom: query.dateFrom,
+    dateThrough: query.dateThrough,
     sortBy: query.sortBy,
     sortDirection: query.sortDirection,
     accountId: query.accountId || null,
+    folderId: query.folderId || null,
     limit: query.limit,
     filterToMe: query.filterToMe === true,
   }, { headersOnly: true }));
@@ -4202,7 +4241,7 @@ async function draftInboxAttachmentAnswer(channel, params, owner) {
   } finally { request?.finish(); }
 }
 
-async function attachmentParts(row, files, { signal, onProgress = () => {}, maxBytes } = {}) {
+async function attachmentParts(row, files, { signal, onProgress = () => {}, maxBytes, useCompleted = false } = {}) {
   signal?.throwIfAborted();
   const fileLimit = maxBytes ?? attachmentTransfers.LIMITS.fileBytes;
   if (row.local) {
@@ -4246,6 +4285,16 @@ async function attachmentParts(row, files, { signal, onProgress = () => {}, maxB
   if (remoteItems.length) {
     if (!(row.uid > 0)) throw new Error("That remote attachment is not available on this computer.");
     assertRemote();
+    if (useCompleted) {
+      // Message preview asks for one part. Reuse an already downloaded full
+      // part before starting a separate transfer with a smaller byte cap.
+      const item = remoteItems[0];
+      const keyForFullRead = attachmentPartKey(key, item.item.id);
+      const completed = attachmentCache.describeCompleted(account.id, keyForFullRead);
+      if (completed?.size > fileLimit) throw attachedMessage.tooLarge();
+      const data = completed && attachmentCache.readCompleted(account.id, keyForFullRead, completed.generation, fileLimit);
+      if (data) return [{ name: item.item.filename || "attachment", data }];
+    }
     // A large ZIP consumes bounded batches, rather than refusing valid selections
     // just because they contain more files than the pending-transfer budget.
     for (let start = 0; start < remoteItems.length; start += 8) {
@@ -4312,9 +4361,20 @@ async function attachmentOperation(channel, params, owner, frame) {
   try {
     request = attachmentRequests.begin(params, owner);
     const zip = channel === "mail:downloadAttachmentsZip";
+    const saveLocation = channel === "mail:downloadAttachment"
+      ? attachmentRequests.savedLocations.capture(owner, frame, attachmentReaderUrl) : null;
     const selection = attachmentSelection(params, zip);
     if (!selection || !selection.files.length) return fail("not-found", "That attachment is no longer available.");
     const { row, files } = selection;
+    const previewMessage = channel === "mail:previewAttachedMessage";
+    if (previewMessage) {
+      const page = frame?.url?.split("#", 1)[0];
+      if (!owner || owner.isDestroyed() || !frame || frame !== owner.mainFrame
+          || (page !== attachmentReaderUrl && page !== attachmentReaderUrl + "?role=reader")
+          || !params.accountId || params.attachmentId == null || !attachedMessage.matches(files[0])) {
+        return fail("invalid", "Select an attached email in the message reader.");
+      }
+    }
     const rename = Object.hasOwn(params || {}, "renameStem");
     let namedSource, proposed;
     if (rename) {
@@ -4351,6 +4411,18 @@ async function attachmentOperation(channel, params, owner, frame) {
     }
     assertCurrent();
     const transfer = { signal: request.signal, onProgress: value => request.report(value) };
+    if (previewMessage) {
+      try {
+        const [part] = await attachmentParts(row, files, { ...transfer, maxBytes: attachedMessage.MAX_BYTES, useCompleted: true });
+        assertCurrent();
+        const result = await attachedMessage.parse(part.data, request.signal);
+        assertCurrent();
+        return ok(result);
+      } catch (error) {
+        if (error?.code === "too-large") throw attachedMessage.tooLarge();
+        throw error;
+      }
+    }
     const parts = namedSource ? [{ data: await namedSource.read(transfer) }] : await attachmentParts(row, files, transfer);
     assertCurrent();
     if (zip) request.report({ phase: "packing" });
@@ -4366,9 +4438,10 @@ async function attachmentOperation(channel, params, owner, frame) {
     // A started write can finish after cancellation; never launch an external
     // application or report a stale request as current after this await.
     request.report({ phase: "waitingToSave" });
-    await queueAttachmentWrite(request.signal, () => {
+    const savedStat = await queueAttachmentWrite(request.signal, () => {
       assertCurrent();
       request.report({ phase: "writing" });
+      if (saveLocation) return saveLocation.write(target, data, !!namedSource);
       return fs.promises.writeFile(target, data, { mode: 0o600, ...(namedSource ? { flag: "wx" } : {}) });
     });
     assertCurrent();
@@ -4377,6 +4450,7 @@ async function attachmentOperation(channel, params, owner, frame) {
       const opened = await require("electron").shell.openPath(target);
       if (opened) return fail("open", opened);
     }
+    if (saveLocation) return ok({ savedLocation: saveLocation.finish(target, savedStat) });
     return ok({ path: target });
   } catch (error) {
     if (request?.signal.aborted || error?.code === "cancelled" || error?.name === "AbortError") return fail("cancelled", "cancelled");
@@ -4385,6 +4459,15 @@ async function attachmentOperation(channel, params, owner, frame) {
     }
     return fail(error?.code || "attachment", remote.explain(error));
   } finally { request?.finish(); }
+}
+
+async function revealSavedAttachment(params, event) {
+  try {
+    return ok(await attachmentRequests.savedLocations.reveal(event?.sender, event?.senderFrame, attachmentReaderUrl,
+      params, target => require("electron").shell.showItemInFolder(target)));
+  } catch {
+    return fail("saved-location-unavailable", "This save location is no longer available. The file may have moved or changed.");
+  }
 }
 
 async function prepareForward(params, owner) {
@@ -5366,12 +5449,14 @@ function answer(channel, args, event) {
   if (channel === "mail:crossMailboxCopy") return crossMailboxCopyAnswer(params || {});
   if (channel === "mail:crossMailboxMove") return crossMailboxMoveAnswer(params || {}, event);
   if (channel === "mail:attachmentSaveList") return attachmentSaveListAnswer(params, event);
+  if (channel === "mail:revealSavedAttachment") return revealSavedAttachment(params, event);
   let assertContextCurrent;
   try { assertContextCurrent = contextMessageAdmission(channel, params); }
   catch (error) { return fail(error.code || "invalid_context", error.message); }
-  if (["mail:mboxPick", "mail:mboxJobs", "mail:mboxStatus", "mail:mboxStart", "mail:mboxCancel", "mail:mboxDiscard"].includes(channel)) return mboxAnswer(channel, params || {}, event);
+  if (["mail:emlPick", "mail:mboxPick", "mail:mboxJobs", "mail:mboxStatus", "mail:mboxStart", "mail:mboxCancel", "mail:mboxDiscard"].includes(channel)) return mboxAnswer(channel, params || {}, event);
   if (channel === "mail:transferToLocal") return transferToLocal(params || {}, assertContextCurrent || undefined);
   if (channel === "mail:folderManagement") return folderManagementAnswer(params || {});
+  if (channel === "mail:exportLocalMbox") return updateGate.run(() => mboxExportAnswer(params, event));
   if (channel === "mail:unsubscribe") return updateGate.run(() => unsubscribeAnswer(params || {}, event));
   if (channel === "mail:reviewForwardOriginals" || channel === "mail:stageForwardOriginals") {
     return updateGate.run(() => localAnswer(channel, params, event));
@@ -5481,7 +5566,14 @@ function answer(channel, args, event) {
     case "mail:listFromCache":
     case "mail:listWindowRead":
     case "mail:loadMoreAggregate":
-      if (params && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
+      if (params?.revealId) {
+        const row = db.messageById(params.revealId, { headersOnly: true });
+        if (!row || row.account_id !== params.accountId || row.folder_path !== params.folderId
+            || !db.folderByPath(params.accountId, params.folderId)) {
+          return fail("email-gone", "This message or folder is no longer available in downloaded mail.");
+        }
+      }
+      if (params && !params.cacheOnly && !params.filterAttachments && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
         noteActive(params.accountId, params.folderId);
       }
       return ok(cachedList(params));
@@ -5563,6 +5655,10 @@ function answer(channel, args, event) {
     case "mail:ops:getNetworkState":
       return ok({ state: "connected" });
     case "mail:searchLocal":
+      if ((params?.accountId && !db.accountById(params.accountId))
+          || (params?.folderId && (!params.accountId || !db.folderByPath(params.accountId, params.folderId)))) {
+        return fail("search_scope", "The search account or folder is unavailable. Choose an available scope and search again.");
+      }
       return ok(searchLocal(params || {}));
     case "mail:search":
       return (async () => {
@@ -5620,6 +5716,42 @@ function answer(channel, args, event) {
       return updateGate.run(() => prepareForward(params || {}, event?.sender));
     case "mail:dsnRedraft":
       return dsnRedraftAnswer(params, event);
+    case "mail:readDraftWording": {
+      const row = db.messageById(params?.emailId);
+      if (!row?.is_draft || row.account_id !== params?.accountId || !db.accountById(row.account_id)
+          || !isSystemDraftFolder(row.account_id, row.folder_path) || db.messageHeld(row.id)) {
+        return fail("draft_unavailable", "That draft is no longer available in this mailbox.");
+      }
+      const bodyEpoch = accountEpochs.get(row.account_id) || 0;
+      if (params.bodyEpoch !== bodyEpoch) return fail("message_changed", "The mailbox connection changed. Reopen the draft.");
+      if (row.body_complete !== 1 || row.body_warning) return fail("draft_unavailable", "The complete wording is not available on this computer. Open the draft to finish downloading it.");
+      const revision = db.draftRevision(row);
+      if (params.purpose === "compare" && (!/^[a-f0-9]{64}$/.test(params.revision || "") || params.revision === revision)) {
+        return fail("draft_unavailable", "A newer saved draft is no longer available for comparison.");
+      }
+      if (params.purpose === "reuse") {
+        // Synced drafts use the RFC root as their thread key. The draft’s own
+        // Message-ID is the root of a new message; a reply uses an earlier ID.
+        const ownRoot = row.rfc_message_id?.replace(/[<>\s]/g, "").slice(0, 180);
+        const ordinaryThread = !row.thread_id || row.thread_id === row.id || (ownRoot && row.thread_id === "thr:" + ownRoot);
+        if (!ordinaryThread || row.in_reply_to || row.dsn_redraft_json || row.disposition_json) {
+          return fail("draft_unavailable", "Only ordinary new-message drafts can be reused. Copy the wording manually.");
+        }
+      }
+      if (params.purpose !== "compare" && params.purpose !== "reuse") return fail("invalid", "Choose how to read the draft.");
+      const stored = [row.subject, row.text_body, row.html_body, row.to_json, row.cc_json, row.bcc_json];
+      if (stored.reduce((length, field) => length + (field?.length || 0), 0) > 500_000) {
+        return fail("draft_unavailable", "This draft is too large for this action. Copy the wording manually.");
+      }
+      const draft = detailOf(row);
+      const wording = { id: row.id, accountId: row.account_id, bodyEpoch, revision,
+        subject: draft.subject || "", textBody: draft.textBody || "", htmlBody: draft.htmlBody || "" };
+      if (params.purpose === "compare") {
+        return ok({ ...wording, to: addrList(draft.to).join(", "), cc: addrList(draft.cc).join(", "),
+          bcc: addrList(draft.bcc).join(", ") });
+      }
+      return ok({ ...wording, hasEmbeddedContent: db.jsonList(row.attachments_json).some(file => file?.contentId || file?.inline === true) });
+    }
     case "mail:prepareDraft":
       return updateGate.run(() => prepareDraft(params || {}, event?.sender));
     case "mail:readEmail":
@@ -5989,6 +6121,7 @@ function answer(channel, args, event) {
     case "mail:downloadAttachment":
     case "mail:downloadAttachmentsZip":
     case "mail:fetchAttachmentBytes":
+    case "mail:previewAttachedMessage":
     case "mail:openAttachmentExternally":
       return attachmentOperation(channel, params || {}, event?.sender, event?.senderFrame);
     case "mail:listScheduled":
