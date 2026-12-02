@@ -218,6 +218,7 @@ async function electron() {
     assert.equal(await value(stale, 'textarea[aria-label="Newer saved draft · Subject"]'), "New headline");
     assert.equal(await value(stale, 'textarea[aria-label="Your unsaved edits · To"]'), "old@example.test");
     assert.equal(await value(stale, 'textarea[aria-label="Newer saved draft · To"]'), "correct@example.test");
+    assert.equal(await run(stale, `document.querySelector('textarea[aria-label="Your unsaved edits · Message"]').parentElement.firstChild.textContent`), "Message (changed)");
     const selected = await run(stale, `(() => {
       const field = document.querySelector('textarea[aria-label="Your unsaved edits · Message"]');
       field.focus(); field.setSelectionRange(5, 9); return field.value.slice(field.selectionStart, field.selectionEnd);
@@ -235,6 +236,42 @@ async function electron() {
     await until(stale, '!document.querySelector(".compose-draft-comparison")');
     assert.equal(await value(stale, "#compose-subject"), "Old headline");
     assert.deepEqual(await rpc("fixture:row", { id: originalId }), latest);
+
+    const rich = "<table><tbody><tr><td>Gate 7</td><td>09:00</td></tr></tbody></table><span>Before break<br><br><br>After break</span>";
+    const richDraft = await open({ accountId, subject: "Operations note", htmlBody: rich });
+    const richId = await save(richDraft);
+    const richSaved = await rpc("fixture:row", { id: richId });
+    const shared = { accountId, draftId: richId, draftRevision: await run(richDraft, "state.draftRevision"),
+      subject: richSaved.subject, body: richSaved.text_body, htmlBody: richSaved.html_body };
+    const richLocal = await open(shared);
+    const richNewer = await open(shared);
+    await run(richNewer, '$("compose-subject").value = "Operations note refreshed"');
+    await save(richNewer);
+    const exactNewer = await rpc("fixture:row", { id: richId });
+    await click(richLocal, "#compose-save");
+    await until(richLocal, 'document.querySelector(".compose-draft-comparison")?.open');
+    assert.equal(await value(richLocal, 'textarea[aria-label="Your unsaved edits · Subject"]'), "Operations note");
+    assert.equal(await value(richLocal, 'textarea[aria-label="Newer saved draft · Subject"]'), "Operations note refreshed");
+    const expectedWording = "Gate 7 09:00\nBefore break\n\n\nAfter break\n\nDifferent signature";
+    for (const heading of ["Your unsaved edits", "Newer saved draft"]) {
+      const selector = 'textarea[aria-label="' + heading + ' · Message"]';
+      assert.equal(await run(richLocal, `document.querySelector(${JSON.stringify(selector)}).parentElement.firstChild.textContent`), "Message");
+      assert.equal(await value(richLocal, selector), expectedWording);
+      await run(richLocal, `(() => {
+        const area = document.querySelector(${JSON.stringify(selector)});
+        area.focus(); area.select(); window.fixtureCopy = "";
+        document.addEventListener("copy", event => {
+          window.fixtureCopy = area.value.slice(area.selectionStart, area.selectionEnd);
+          event.preventDefault();
+        }, { once: true });
+      })()`);
+      richLocal.webContents.copy();
+      await until(richLocal, 'window.fixtureCopy === ' + JSON.stringify(expectedWording));
+    }
+    assert.deepEqual(await rpc("fixture:row", { id: richId }), exactNewer);
+    await click(richLocal, ".compose-draft-comparison button");
+    await until(richLocal, '!document.querySelector(".compose-draft-comparison")');
+    for (const win of [richDraft, richLocal, richNewer]) win.destroy();
 
     const scheduled = await open({ accountId, title: "London reminder", kind: "new", to: "interview@example.test", subject: "London reminder", body: "Interview" });
     scheduled.webContents.debugger.attach("1.3");
@@ -276,7 +313,7 @@ async function electron() {
       assert.ok((await text(shell, "#features-panel")).includes(name));
     }
     assert.deepEqual(outbound, []);
-    console.log(`compose-draft-tools-electron-ok: reuse ${reuseSteps} action vs manual subject/body copy ${manualSteps} (new + two copy/paste pairs); real SQLite conflicts/copy; London/DST/queue; zero outbound`);
+    console.log(`compose-draft-tools-electron-ok: reuse ${reuseSteps} action vs manual subject/body copy ${manualSteps} (new + two copy/paste pairs); real SQLite conflicts/copy, identical rich wording and true changes; London/DST/queue; zero outbound`);
     exit = 0;
   } catch (error) {
     console.error(error.stack);

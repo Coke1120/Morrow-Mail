@@ -5737,13 +5737,13 @@ function answer(channel, args, event) {
         return fail("draft_unavailable", "This draft is too large for this action. Copy the wording manually.");
       }
       const draft = detailOf(row);
-      const wording = { id: row.id, accountId: row.account_id, bodyEpoch, revision, subject: draft.subject || "" };
+      const wording = { id: row.id, accountId: row.account_id, bodyEpoch, revision,
+        subject: draft.subject || "", textBody: draft.textBody || "", htmlBody: draft.htmlBody || "" };
       if (params.purpose === "compare") {
         return ok({ ...wording, to: addrList(draft.to).join(", "), cc: addrList(draft.cc).join(", "),
-          bcc: addrList(draft.bcc).join(", "), body: draft.htmlBody ? plainFromHtml(draft.htmlBody) : draft.textBody || "" });
+          bcc: addrList(draft.bcc).join(", ") });
       }
-      return ok({ ...wording, textBody: draft.textBody || "", htmlBody: draft.htmlBody || "",
-        hasEmbeddedContent: db.jsonList(row.attachments_json).some(file => file?.contentId || file?.inline === true) });
+      return ok({ ...wording, hasEmbeddedContent: db.jsonList(row.attachments_json).some(file => file?.contentId || file?.inline === true) });
     }
     case "mail:prepareDraft":
       return updateGate.run(() => prepareDraft(params || {}, event?.sender));

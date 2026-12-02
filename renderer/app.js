@@ -20356,7 +20356,7 @@ async function saveDraft() {
           || newer.revision === payload.draftRevision || session !== state.composeSession || !$("compose").open
           || composeAccount()?.id !== account.id || (composeAccount()?.bodyEpoch ?? 0) !== bodyEpoch) throw error;
       const local = { subject: payload.subject, to: payload.to, cc: payload.cc || "", bcc: payload.bcc || "",
-        body: plainFromComposeHtml(payload.body) };
+        htmlBody: payload.body };
       window.morrowComposeDraftTools.compare(local, newer, () => {
         if (state.composeSession === session && $("compose").open) $("compose-save").focus();
       });

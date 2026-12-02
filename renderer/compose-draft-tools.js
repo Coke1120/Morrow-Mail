@@ -23,8 +23,26 @@
     if (comparison?.open) comparison.close();
   }
 
+  function comparisonText({ htmlBody, textBody }) {
+    if (!htmlBody) return (textBody || "").replace(/\r\n?/g, "\n");
+    // Parse off-document. Compare the same copyable wording on both sides,
+    // keeping table cells separate and retaining every explicit line break.
+    const template = document.createElement("template");
+    template.innerHTML = htmlBody;
+    const content = template.content;
+    for (const node of content.querySelectorAll("script, style, head, template")) node.remove();
+    for (const cell of content.querySelectorAll("td, th")) {
+      if (cell.nextElementSibling?.matches("td, th")) cell.after(" ");
+    }
+    for (const block of content.querySelectorAll("p, div, tr, li, h1, h2, h3, h4, h5, h6, blockquote")) block.after("\n");
+    for (const line of content.querySelectorAll("br")) line.replaceWith("\n");
+    return content.textContent.replace(/\u00a0/g, " ").trim();
+  }
+
   function compare(local, saved, restoreFocus) {
     close();
+    local = { ...local, body: comparisonText(local) };
+    saved = { ...saved, body: comparisonText(saved) };
     const dialog = document.createElement("dialog");
     dialog.className = "compose-draft-comparison";
     dialog.setAttribute("aria-label", "Compare draft versions");
