@@ -8802,10 +8802,14 @@ let completedSearchScope = "";
 let searchFolderKey = "";
 let savedSearchOptionsKey = "";
 let revealGeneration = 0;
+let revealTrigger = null;
 
 function retrievalFolderPaths(account) {
   const folders = storableFolders(foldersOf(account));
   const byId = new Map(folders.map(folder => [folder.id, folder]));
+  if (account?.isLocal) {
+    return new Map(folders.map(folder => [folder.id, joinedPath(folder, byId, " › ")]));
+  }
   const delimiter = accountDelimiter(account);
   return new Map(folders.map(folder => {
     const parts = String(folder.id).split(delimiter);
@@ -8929,16 +8933,21 @@ async function showSearchResultInFolder(email) {
   const navigation = mailboxNavigationGen;
   const gen = listGen;
   const current = () => reveal === revealGeneration && navigation === mailboxNavigationGen && gen === listGen && state.view === "mail";
+  const cancel = $("retrieval-cancel-reveal");
+  cancel.hidden = true;
+  revealTrigger = null;
   if (!email.accountId || !email.folderId || !searchScopeAvailable(email.accountId, email.folderId)) {
     retrievalNotice("This message’s folder is no longer available in downloaded mail.");
     return;
   }
+  revealTrigger = visibleMessageRows.get(email.id)?.row.querySelector('[data-action="show-in-folder"]');
+  cancel.hidden = false;
+  retrievalNotice("Looking in the downloaded folder…");
   try {
     const params = { accountId: email.accountId, folderId: email.folderId, revealId: email.id,
       cacheOnly: true, limit: LIST_PAGE_SIZE, ...state.listSort };
-    // Keep the search intact until the exact identity is present in a cached
-    // folder page. Bound the work for very deep folders.
-    for (let offset = 0; offset < LIST_PAGE_SIZE * 32; offset += LIST_PAGE_SIZE) {
+    // Keep the search intact and yield after each cached page so it can be cancelled.
+    for (let offset = 0; current(); offset += LIST_PAGE_SIZE) {
       const page = await call("mail:listFromCache", { ...params, offset });
       if (!current()) {
         if (reveal === revealGeneration && state.view === "mail" && state.query) {
@@ -8955,16 +8964,28 @@ async function showSearchResultInFolder(email) {
         await selected;
         return;
       }
-      if (!page.hasMoreInCache) break;
-      if (page.nextCursor) params.pageCursor = page.nextCursor;
+      if (!page.hasMoreInCache || !page.emails.length) break;
+      params.pageCursor = page.nextCursor?.offset === offset + LIST_PAGE_SIZE ? page.nextCursor : undefined;
     }
     retrievalNotice("This message could not be located in the downloaded folder pages. Search results are still open.");
   } catch (error) {
     if (current()) retrievalNotice(error.message || "This downloaded folder is unavailable.");
+  } finally {
+    if (reveal === revealGeneration) {
+      cancel.hidden = true;
+      revealTrigger = null;
+    }
   }
 }
 
 function wireSavedSearch() {
+  $("retrieval-cancel-reveal")?.addEventListener("click", () => {
+    ++revealGeneration;
+    $("retrieval-cancel-reveal").hidden = true;
+    revealTrigger?.focus();
+    revealTrigger = null;
+    retrievalNotice("Stopped looking. Search results are still open.");
+  });
   $("search-account").addEventListener("change", () => {
     const accountId = $("search-account").value;
     if (pendingSavedScope || !searchScopeAvailable(accountId, "")) {
@@ -13163,7 +13184,7 @@ function currentMailListScope() {
 
 async function loadList(fromNetwork, requestedOffset, options) {
   const cacheOnly = options?.cacheOnly;
-  const resolvedPage = options?.resolvedPage;
+  const resolvedPage = options?.resolvedPage ?? (Array.isArray(options?.emails) ? options : undefined);
   clearTimeout(listFilterTimer);
   listFilterTimer = null;
   state.listFilterError = false;
@@ -15433,7 +15454,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   const live = isLive(selectedAccount()) && selectedFolderNode()?.syncs !== false;
   if (!undoOpIds && !sendTimer) showStatus("");
   // Paint downloaded mail before waiting for IMAP or provider APIs.
-  await loadList(false, reveal?.offset, { resolvedPage: reveal?.page });
+  await loadList(false, reveal?.offset, reveal ? { resolvedPage: reveal.page, cacheOnly: true } : undefined);
   if (reveal) return;
   if (state.accountId !== accountId || state.folderId !== folderId) return;
   if (live) loadList(true).then(() => {

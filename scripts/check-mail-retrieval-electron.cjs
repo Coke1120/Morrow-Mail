@@ -26,6 +26,7 @@ app.commandLine.appendSwitch("disable-background-networking");
 
 const engine = require("../host/mail/engine");
 const db = require("../host/mail/db");
+const local = require("../host/mail/local-folders");
 const remote = require("../host/mail/remote");
 
 const calls = [], outbound = [];
@@ -36,6 +37,8 @@ const preload = path.resolve(__dirname, "../renderer/preload.js");
 const ask = (channel, params) => engine.answer(channel, [params]);
 const ok = data => ({ success: true, data });
 const nested = "Projects/Receipts";
+const connectedFolders = [...fixture.folders, { path: "Projects", name: "Client projects" },
+  { path: nested, name: "Receipts" }, { path: "Deep", name: "Deep" }];
 const realFile = { hasAttachments: true, attachments: [{ id: "file", filename: "receipt.pdf" }] };
 const inlineLogo = { attachments: [{ id: "logo", filename: "logo.png", isInlineFromApi: true, contentId: "logo" }] };
 const make = (id, uid, subject, props = {}) => fixture.message(uid, {
@@ -46,8 +49,7 @@ const make = (id, uid, subject, props = {}) => fixture.message(uid, {
 function seed() {
   for (const id of ["office", "club"]) {
     db.insertAccount({ ...fixture.account, id, email: id + "@fixture.invalid", displayName: id === "office" ? "Work Mail" : "Club Mail" });
-    db.replaceFolders(id, [...fixture.folders, { path: "Projects", name: "Client projects" },
-      { path: nested, name: "Receipts" }, { path: "Vanishing", name: "Vanishing" }]);
+    db.replaceFolders(id, [...connectedFolders, { path: "Vanishing", name: "Vanishing" }]);
     db.applyFolderSync(id, nested, fixture.report([make(id + "-receipt", 1, "Retrieval needle receipt")]));
   }
   db.applyFolderSync("office", "INBOX", fixture.report([
@@ -59,6 +61,31 @@ function seed() {
   ]));
   db.applyFolderSync("office", "Vanishing", fixture.report([make("gone", 1, "Retrieval needle disappeared")]));
   db.applyFolderSync("club", "INBOX", fixture.report([make("club-inbox", 300, "Club inbox")]));
+  for (let first = 1; first <= 6401; first += 200) {
+    const messages = Array.from({ length: Math.min(200, 6402 - first) }, (_, i) => {
+      const uid = first + i;
+      return uid === 6401 ? make("deep-target", uid, "Zulu pagination marker", { unread: true })
+        : make("deep-" + uid, uid, "Alpha cached message " + uid);
+    });
+    db.applyFolderSync("office", "Deep", fixture.report(messages));
+  }
+}
+
+async function seedLocalReceipts() {
+  const store = local.createLocalStore(path.join(temp, "local-folders.sqlite"));
+  try {
+    const receipts = {};
+    for (const name of ["Office", "Club"]) {
+      const parentId = store.manageFolder({ action: "create", name }).id;
+      const folderId = store.manageFolder({ action: "create", name: "Receipts", parentId }).id;
+      const raw = Buffer.from(`From: sender@fixture.invalid\r\nSubject: Local verification ${name}\r\n\r\nFixture message`);
+      const archive = await local.parseArchive(raw, {});
+      receipts[name] = { folderId, messageId: store.save(name, folderId, archive).message_id };
+    }
+    return receipts;
+  } finally {
+    store.close();
+  }
 }
 
 async function run() {
@@ -66,6 +93,7 @@ async function run() {
     (request, reply) => { outbound.push(request.url); reply({ cancel: true }); });
   await engine.init();
   if (phase !== "verify") seed();
+  const localReceipts = phase !== "verify" && await seedLocalReceipts();
   let delayedReveal;
   const settings = new Map();
   const names = new Set([...fs.readFileSync(preload, "utf8").matchAll(/"([a-zA-Z][\w-]*:[^"\n]{1,180})"/g)].map(match => match[1]));
@@ -191,7 +219,7 @@ async function run() {
   assert.match(await js('$("retrieval-status").textContent'), /search changed/);
   await search("retrieval needle");
   await ready(4);
-  db.replaceFolders("office", [...fixture.folders, { path: "Projects", name: "Client projects" }, { path: nested, name: "Receipts" }]);
+  db.replaceFolders("office", connectedFolders);
   await reveal("gone");
   await until('$("retrieval-status").textContent.includes("no longer available")');
   assert.equal(await js("state.query"), "retrieval needle");
@@ -217,10 +245,58 @@ async function run() {
   await click("saved-search-delete");
   await until('$("saved-search").options.length === 1');
 
+  await change("search-account", local.ACCOUNT_ID);
+  await search("local verification");
+  await ready(2);
+  for (const [name, { folderId, messageId }] of Object.entries(localReceipts)) {
+    const expected = name + " › Receipts";
+    assert.ok((await location(messageId)).endsWith(expected));
+    assert.equal(await js(`[...$("search-folder").options].find(option => option.value === ${JSON.stringify(folderId)}).textContent`), expected);
+  }
+  for (const { folderId, messageId } of Object.values(localReceipts)) {
+    await change("search-folder", folderId);
+    await ready(1);
+    assert.deepEqual(await ids(), [messageId]);
+  }
+
+  await change("search-account", "office");
+  await search("pagination marker");
+  await ready(1);
+  await js('changeMailListSort("subject")');
+  const revealStart = calls.length;
+  let releasePage;
+  delayedReveal = new Promise(resolve => { releasePage = resolve; });
+  const cancelled = js('showSearchResultInFolder(state.emails[0])');
+  await until('!$("retrieval-cancel-reveal").hidden');
+  await click("retrieval-cancel-reveal");
+  delayedReveal = null;
+  releasePage();
+  await cancelled;
+  assert.deepEqual(await ids(), ["deep-target"]);
+  assert.equal(await js("state.query"), "pagination marker");
+  assert.match(await js('$("retrieval-status").textContent'), /Stopped looking/);
+  assert.equal(calls.slice(revealStart).filter(({ params }) => params?.revealId === "deep-target").length, 1);
+
+  await reveal("deep-target");
+  await until('!state.query && state.listOffset === 6400 && document.activeElement.closest(".message-row")?.dataset.emailId === "deep-target"');
+  assert.equal(await js("state.listTotal"), 6401);
+  assert.equal(db.messageById("deep-target").unread, 1);
+  assert.equal(await js("state.email"), null);
+  assert.ok(calls.some(({ params }) => params?.revealId === "deep-target" && params.offset === 6400
+    && params.sortBy === "subject" && params.sortDirection === "asc" && params.cacheOnly));
+  const prepared = (await ask("mail:listFromCache", {
+    accountId: "office", folderId: "Deep", offset: 6400, limit: 200,
+    sortBy: "subject", sortDirection: "asc", cacheOnly: true,
+  })).data;
+  const beforePrepared = calls.length;
+  await js(`loadList(false, 6400, ${JSON.stringify(prepared)})`);
+  assert.deepEqual(await ids(), ["deep-target"]);
+  assert.equal(calls.length, beforePrepared);
+
   if (phase === "seed") {
     assert.deepEqual(outbound, []);
     session.defaultSession.flushStorageData();
-    console.log("mail-retrieval-electron-seeded: files, combined locations, cached reveal and saved definition");
+    console.log("mail-retrieval-electron-seeded: files, SQLite folder paths, page 33 reveal, cancellation, prepared page, saved definition");
     return;
   }
   win.destroy();
@@ -253,7 +329,7 @@ async function run() {
     await js("showFeatures()");
     assert.match(await js('$("features-catalog").textContent'), /Find downloaded mail and its folder/);
     assert.deepEqual(outbound, []);
-    console.log("mail-retrieval-electron-ok: canonical attachment counts, cached page reveal, stale and missing targets, Location, named searches across windows, missing scope and no outbound calls");
+    console.log("mail-retrieval-electron-ok: canonical file counts, folder paths, cached reveal, saved-search rerun and no outbound calls");
   }
 }
 
