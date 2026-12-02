@@ -4,7 +4,6 @@
   function disclosure(doc) {
     const fold = doc.createElement("details");
     fold.className = "reader-quote-fold";
-    fold.open = true;
     const label = doc.createElement("summary");
     label.className = "reader-quote-label";
     // Keep the control label out of message selections and quoted replies.

@@ -83,6 +83,8 @@ async function refreshWithoutRepaint(win) {
 
 async function exercise(win, email, term, matchTexts) {
   await until(win, `${body} && !document.querySelector("dialog[open]")`, email.subject);
+  // This probe exercises navigation between visible matches, including one in a quote.
+  await evaluate(win, `${body}.querySelectorAll(".reader-quote-fold").forEach(fold => { fold.open = true; })`);
   win.webContents.focus();
   await evaluate(win, `${body}.focus()`);
   assert.equal(await evaluate(win, `document.activeElement === ${body}`), true);

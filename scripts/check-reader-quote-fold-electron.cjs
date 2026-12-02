@@ -131,16 +131,24 @@ async function verifySelectedReply(win, email, composeSeeds, expanded) {
   const expected = [selected, ...(expanded ? quote : []), end].join(" ");
   await run(win, `(() => {
     const root = ${body};
-    root.focus();
+    root.focus({ preventScroll: true });
     const paragraphs = Array.from(root.querySelectorAll(":scope > p"));
     const start = paragraphs.find(node => node.textContent.startsWith(${JSON.stringify(start)})).firstChild;
     const end = paragraphs.find(node => node.textContent.startsWith(${JSON.stringify(end)})).firstChild;
     getSelection().setBaseAndExtent(start, 4, end, ${end.length});
+    // Flush queued scroll events before opening a menu that dismisses on scroll.
+    return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   })()`);
+  assert.equal(await run(win, `document.activeElement === ${body}`), true, "Message body owns the context-menu shortcut");
   await key(win, "F10", 8); // Shift+F10 opens the Reader's native keyboard context route.
   const item = `Array.from(document.querySelectorAll("#organize-menu [role=menuitem]"))
     .find(node => node.textContent === "Reply quoting selection")`;
-  await until(win, `${item} && !document.querySelector("#organize-menu").hidden`, "selected Reply action");
+  await until(win, `${item} && !document.querySelector("#organize-menu").hidden`, "selected Reply action").catch(async error => {
+    const evidence = await run(win, `({ selected: String(getSelection()), active: document.activeElement?.className,
+      menu: document.querySelector("#organize-menu")?.textContent, hidden: document.querySelector("#organize-menu")?.hidden,
+      focused: document.hasFocus(), dialogs: Array.from(document.querySelectorAll("dialog[open]"), item => item.id) })`);
+    throw new Error(error.message + " " + JSON.stringify(evidence));
+  });
   await run(win, `${item}.focus()`);
   await key(win, "Enter");
   const deadline = Date.now() + 1500;
@@ -157,6 +165,9 @@ async function verifySelectedReply(win, email, composeSeeds, expanded) {
 async function verify(win, email, openCalls, composeSeeds) {
   await until(win, body + " && state.email.id === " + JSON.stringify(email.id) + " && !document.querySelector('dialog[open]')", email.subject);
   assert.equal(await run(win, labels + ".length"), 2);
+  assert.equal(await run(win, "Array.from(" + labels + ").every(label => !label.parentElement.open)"), true, "Both quotes start folded");
+  await expectExpanded(win, 1, false);
+  await expectExpanded(win, 2, false);
   if (email.htmlBody) assert.equal(await run(win, query("blockquote[style*='none']") + ".parentElement.matches('details')"), false);
 
   await run(win, "Array.from(document.querySelectorAll('#reader button')).find(button => button.textContent === 'Find in this email').click()");
@@ -164,15 +175,8 @@ async function verify(win, email, openCalls, composeSeeds) {
   await search("Quoted text");
   assert.equal(await run(win, findStatus + ".textContent"), "No matches", "Find skips disclosure labels");
   await search("earlier promise");
-  assert.equal(await run(win, findStatus + ".textContent"), "1 of 2");
+  assert.equal(await run(win, findStatus + ".textContent"), "No matches", "Find excludes quotes on first open");
   const afterFold = expected => until(win, findStatus + ".textContent === " + JSON.stringify(expected), "Find shows " + expected);
-  await fold(win, 1, false, "Enter");
-  await afterFold("1 of 1");
-  assert.match(await run(win, "[...CSS.highlights.get('reader-find')][0].startContainer.textContent"), /second docket|set up the tables/);
-  if (email.htmlBody) await inspect(win, [visibleUrl], openCalls, false);
-
-  await fold(win, 2, false, "Space");
-  await afterFold("No matches");
   const text = await run(win, body + ".innerText");
   for (const reply of email.htmlBody ? ["New supplier note.", "New date agreed for Friday.", "Thanks, Supply Desk."]
     : ["Yes, I have the keys.", "I can set up at four.", ">20 chairs available", "Unmarked forwarded content.",
@@ -182,6 +186,7 @@ async function verify(win, email, openCalls, composeSeeds) {
   assert.match(await run(win, "replyBody(state.email)"), /Earlier promise: (first docket|open the hall)/);
   assert.match(await run(win, "composeReplyQuoteMessage(state.email).textContent"), /Earlier promise: (second docket|set up the tables)/);
   await verifySelectedReply(win, email, composeSeeds, false);
+  if (email.htmlBody) await inspect(win, [visibleUrl], openCalls, false);
   await fold(win, 1, true, "Space");
   await afterFold("1 of 1");
   assert.match(await run(win, "[...CSS.highlights.get('reader-find')][0].startContainer.textContent"), /first docket|open the hall/);
@@ -189,6 +194,11 @@ async function verify(win, email, openCalls, composeSeeds) {
   if (email.htmlBody) await inspect(win, [visibleUrl, quotedUrl], openCalls, true);
   await fold(win, 2, true, "Enter");
   await afterFold("1 of 2");
+  await fold(win, 1, false, "Enter");
+  await afterFold("1 of 1");
+  assert.match(await run(win, "[...CSS.highlights.get('reader-find')][0].startContainer.textContent"), /second docket|set up the tables/);
+  await fold(win, 2, false, "Space");
+  await afterFold("No matches");
 }
 
 async function measure(win) {
@@ -248,9 +258,11 @@ app.whenReady().then(async () => {
     await run(main, 'openMessage("row-0", false)');
     assert.equal(await run(main, labels + ".length"), 0);
     await run(main, "showFeatures()");
-    assert.match(await run(main, query("#features-catalog") + ".textContent"), /Fold quoted history in the Reader/);
+    const features = await run(main, query("#features-catalog") + ".textContent");
+    assert.match(features, /Fold quoted history in the Reader/);
+    assert.match(features, /quotes start folded in the main and detached Readers/);
     assert.deepEqual(opened, []);
-    console.log("reader-quote-fold-electron-ok: HTML and plain, main and detached, keyboard/AX, Find, Links, folded/expanded selected Reply and whole-message Reply");
+    console.log("reader-quote-fold-electron-ok: HTML and plain, main and detached, initially folded, keyboard/AX, Find, Links, folded/expanded selected Reply and whole-message Reply");
   }
   assert.deepEqual(requests, []);
 }).then(() => finish(0), error => {
