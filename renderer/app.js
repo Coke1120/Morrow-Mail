@@ -15722,11 +15722,17 @@ function checkpointReaderHistory(selection) {
 }
 
 function recordReaderHistory(email) {
-  if (window.morrowReaderNavigation.sameSource(readerHistory.current(), email)) return;
+  const previous = readerHistory.current();
+  const scope = currentMailListScope();
+  const listFilter = currentListFilter();
+  if (window.morrowReaderNavigation.sameSource(previous, email)
+      && previous.navigation === mailboxNavigationGen && previous.scope === scope
+      && previous.offset === state.listOffset && previous.listFilter === listFilter
+      && JSON.stringify(previous.listSort) === JSON.stringify(state.listSort)) return;
   readerHistory.record({
     id: email.id, accountId: email.accountId, bodyEpoch: email.bodyEpoch,
     navigation: mailboxNavigationGen,
-    scope: currentMailListScope(),
+    scope,
     mailboxId: state.accountId,
     folderId: state.folderId,
     aggregate: state.allInbox ? aggregateMailView() : "",
@@ -15737,7 +15743,7 @@ function recordReaderHistory(email) {
     toMeOnly: state.toMeOnly,
     hasFilesOnly: state.hasFilesOnly,
     recipientFilter: state.recipientFilter,
-    listFilter: currentListFilter(),
+    listFilter,
     listSort: { ...state.listSort },
     ...readerHistoryPosition(true),
     readerScroll: 0,

@@ -85,6 +85,8 @@ function seed() {
     from: "Caterer <caterer@fixture.invalid>", hasAttachments: true, attachments: [file("1", "menu.pdf")] });
   add("timetable", "Travel equipment timetable", { folderPath: "Sent", threadId: "travel-event",
     from: "Driver <driver@fixture.invalid>", hasAttachments: true, attachments: [file("1", "timetable.pdf")] });
+  add("invoice-a", "Supplier invoice details", { textBody: paragraphs });
+  add("invoice-b", "Supplier invoice approval", { folderPath: "Sent" });
 }
 
 let win, hold, release;
@@ -374,6 +376,29 @@ async function run() {
   await activate(action("conversation-files"));
   await until('document.querySelectorAll("[data-attachment-key]").length === 3');
   assert.equal(threadReads.length, lazy + 2);
+
+  await folder("office", "INBOX");
+  await openRow("invoice-a");
+  await js('$("search-query").value = "invoice"; $("search-query").focus()');
+  await key();
+  await until('state.query === "invoice" && !state.listLoading');
+  await openRow("invoice-a");
+  await selectRow("invoice-a");
+  await js('$("reader").scrollTop = 420');
+  const invoiceScroll = await js('$("reader").scrollTop');
+  assert(invoiceScroll > 0);
+  await folder("office", "Sent");
+  await openRow("invoice-b");
+  await selectRow("invoice-b");
+  await activate(action("back"));
+  await opened("invoice-a");
+  assert.deepEqual(await js('[state.folderId,state.query,$("search-query").value,state.selectedIds,$("reader").scrollTop]'),
+    ["INBOX", "invoice", "invoice", ["invoice-a"], invoiceScroll]);
+  await js('openMessage("invoice-a", false)');
+  assert.equal(await js('readerHistory.target(-1)?.id === "invoice-a"'), false, "same-view refresh creates no duplicate");
+  await activate(action("forward"));
+  await opened("invoice-b");
+  assert.deepEqual(await js('[state.folderId,state.query,state.selectedIds]'), ["Sent", "", ["invoice-b"]]);
 
   await js("showFeatures()");
   for (const title of ["Open the parent message", "Go back and forward between messages", "Find conversation attachments"]) {
