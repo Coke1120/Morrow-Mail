@@ -1,0 +1,6 @@
+{
+  "id": "calendar-go-to-date",
+  "title": "Go directly to a calendar date",
+  "category": "Calendar",
+  "blurb": "In Calendar, choose Go to date… and type a date as YYYY-MM-DD. Press Enter to open that month and focus the requested day. The mailbox and checked calendars stay selected. Escape closes the date dialog without changing the month."
+}

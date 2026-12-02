@@ -3355,7 +3355,7 @@ function monthCells(year, month) {
 }
 
 function dayKey(year, month, day) {
-  return `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  return `${String(year).padStart(4, "0")}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
 function eventDay(event) {
@@ -3496,7 +3496,7 @@ function localDateStamp(date) {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, "0");
   const d = String(date.getDate()).padStart(2, "0");
-  return y + "-" + m + "-" + d;
+  return String(y).padStart(4, "0") + "-" + m + "-" + d;
 }
 
 function plusDays(stamp, count) {
@@ -28160,6 +28160,7 @@ function checkedCalendarEvents(events) {
 }
 
 let calendarDetailKey = "";
+let calendarEditorAccountId = "";
 let calendarEditingId = "";
 let calendarEditingIdentity = null;
 let calendarReaderDraft = null;
@@ -28457,12 +28458,61 @@ function focusCalendarDay(year, month, day) {
   const stamp = dayKey(year, month, day);
   const cursor = state.calendarCursor || new Date();
   state.calendarFocusDay = stamp;
-  if (cursor.getFullYear() === year && cursor.getMonth() === month) {
+  if (cursor.getFullYear() === year && cursor.getMonth() === month &&
+      calendarGridKey === monthRange(year, month).timeMin && calendarMonthVisible()) {
     paintCalendarFocus(year, month);
     return;
   }
   state.calendarCursor = new Date(year, month, 1);
-  loadCalendar().catch((error) => showStatus(error.message, true));
+  return loadCalendar().catch((error) => showStatus(error.message, true));
+}
+
+async function goToCalendarDate(event) {
+  event.preventDefault();
+  const dialog = $("calendar-date-dialog");
+  if (!dialog.open || dialog.dataset.closing === "1") return;
+  const input = $("calendar-date-value");
+  const error = $("calendar-date-error");
+  const stamp = input.value.trim();
+  const date = new Date(stamp + "T00:00:00");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(stamp) || date.getFullYear() < 100 || localDateStamp(date) !== stamp) {
+    input.setAttribute("aria-invalid", "true");
+    error.textContent = "Enter a valid date in YYYY-MM-DD format (year 0100–9999).";
+    input.focus();
+    return;
+  }
+
+  const accountId = calendarAccount()?.id;
+  await closeDialog("calendar-date-dialog");
+  if (state.view !== "calendar" || calendarAccount()?.id !== accountId) return;
+  const year = date.getFullYear(), month = date.getMonth(), day = date.getDate();
+  const loaded = focusCalendarDay(year, month, day);
+  const generation = calendarGen;
+  await loaded;
+  if (generation !== calendarGen || state.view !== "calendar" || state.calendarFocusDay !== stamp ||
+      document.activeElement !== $("calendar-go-to-date") || !calendarMonthVisible() ||
+      calendarGridKey !== monthRange(year, month).timeMin) return;
+  $("calendar-body").querySelector(`[data-day="${day}"]`)?.focus();
+}
+
+function wireCalendarDate() {
+  const trigger = $("calendar-go-to-date");
+  const input = $("calendar-date-value");
+  const error = $("calendar-date-error");
+  const clearError = () => {
+    error.textContent = "";
+    input.removeAttribute("aria-invalid");
+  };
+  trigger.addEventListener("click", () => {
+    input.value = state.calendarFocusDay || localDateStamp(state.calendarCursor || new Date());
+    clearError();
+    openDialog("calendar-date-dialog");
+    input.focus();
+    input.select();
+  });
+  input.addEventListener("input", clearError);
+  $("calendar-date-form").addEventListener("submit", goToCalendarDate);
+  $("calendar-date-cancel").addEventListener("click", () => closeDialog("calendar-date-dialog"));
 }
 
 function paintMiniMonth(year, month) {
@@ -28638,7 +28688,7 @@ function readerCalendarDestination(accountId) {
   const connection = contextAccountProof(accountId);
   if (!account || account.id !== accountId || payload?.accountId !== accountId
       || payload.api !== true || calendarAuthFailures.has(accountId)
-      || !connection || calendarSourceConnections.get(payload) !== connection) return null;
+      || !connection || calendarSourceConnections.get(payload)?.connection !== connection) return null;
   const view = calendarView(payload);
   return view.showForm ? { account, calendars: view.calendars } : null;
 }
@@ -28681,6 +28731,7 @@ function openCalendarEditorFromSelection(email, text, current) {
   }
   $("calendar-start").value = start;
   $("calendar-end").value = end;
+  paintCalendarOverlaps();
   $("calendar-reader-mailbox").textContent = destination.account.email || email.accountId;
   $("calendar-reader-excerpt").textContent = text;
   $("calendar-reader-timing").textContent = start && end
@@ -28697,6 +28748,7 @@ function openCalendarEditor(event, dayStamp) {
     return;
   }
   calendarEditorGeneration += 1;
+  calendarEditorAccountId = account?.id || "";
   clearCalendarReaderDraft();
   calendarTimedSnapshot = null;
   calendarCreateAttempt = null;
@@ -28755,7 +28807,55 @@ function openCalendarEditor(event, dayStamp) {
   const wanted = editing && event.calendarId ? event.calendarId : (state.calendarId || state.calendarIds[0] || "");
   if (pick && wanted && Array.from(pick.options).some((item) => item.value === wanted)) pick.value = wanted;
   openDialog("calendar-event-dialog");
+  paintCalendarOverlaps();
   if (title) title.focus();
+}
+
+function calendarFormTimes(identity) {
+  const allDay = !!$("calendar-all-day")?.checked;
+  const start = $("calendar-start").value;
+  const end = $("calendar-end").value;
+  const originals = identity?.timeInputs;
+  const sameType = originals?.[2] === allDay;
+  const sameStart = sameType && start === originals[0];
+  const sameEnd = sameType && end === originals[1];
+  return {
+    allDay,
+    // Unchanged timed inputs keep their original provider instant, including the offset.
+    start: !allDay && sameStart ? identity.start : start,
+    end: !allDay && sameEnd ? identity.end : end,
+    unchanged: sameStart && sameEnd,
+  };
+}
+
+function paintCalendarOverlaps() {
+  const status = $("calendar-overlap-status");
+  const inspector = globalThis.morrowCalendarOverlaps;
+  if (!status || !inspector || !$("calendar-event-dialog")?.open) return;
+
+  const accountId = calendarAccount()?.id;
+  const payload = state.calendarPayload;
+  const source = calendarSourceConnections.get(payload);
+  const connection = contextAccountProof(accountId);
+  const verified = accountId === calendarEditorAccountId && payload?.accountId === accountId &&
+    payload.api === true && connection && source?.connection === connection &&
+    source.revision === (calendarRevisions.get(accountId) || 0) && !calendarAuthFailures.has(accountId);
+  const times = calendarFormTimes(calendarEditingIdentity);
+  const proposed = calendarDraft({ accountId: calendarEditorAccountId, calendarId: state.calendarId || "preview",
+    allDay: times.allDay, start: times.start, end: times.end }, true);
+  const result = proposed.error ? null : inspector.inspect(proposed, state.calendarIds,
+    verified ? payload : null, calendarEventKey(calendarEditingIdentity), calendarEventKey);
+  let message = "";
+  if (result) {
+    const conflicts = [...result.overlaps.values()].map(({ name, event, count }) => {
+      const example = `${event.title || "(no title)"} (${formatEventDetailWhen(event)})`;
+      return `${name}: ${example}${count > 1 ? ` and ${count - 1} more` : ""}`;
+    });
+    if (conflicts.length) message = "Overlaps in checked calendars: " + conflicts.join("; ") + ".";
+    else if (result.complete) message = "No overlaps in the loaded data for checked calendars.";
+    if (!result.complete) message += (message ? " " : "") + "Coverage is incomplete for the proposed time and checked calendars.";
+  }
+  if (status.textContent !== message) status.textContent = message;
 }
 
 async function deleteCalendarEvent(event) {
@@ -28827,6 +28927,7 @@ function invalidateCalendarAccount(accountId) {
   for (const entries of [calendarCache, calendarPending]) {
     for (const key of entries.keys()) if (key.startsWith(prefix)) entries.delete(key);
   }
+  paintCalendarOverlaps();
 }
 function calendarCacheKey(account, range, calendarIds) {
   const ids = Array.isArray(calendarIds) ? calendarIds : [];
@@ -28877,6 +28978,9 @@ function ensureCalendarGrid(year, month) {
     if (!day) cell.classList.add("pad");
     else {
       cell.dataset.day = String(day);
+      cell.tabIndex = -1;
+      cell.setAttribute("role", "gridcell");
+      cell.setAttribute("aria-label", displayStamp(new Date(year, month, day), "date", { weekday: true }));
       const num = document.createElement("span");
       num.className = "calendar-num";
       num.textContent = String(day);
@@ -28962,6 +29066,7 @@ function applyCalendarPayload(payload) {
   if (!(payload?.events || []).some((event) => calendarEventKey(event) === state.calendarEventId)) state.calendarEventId = "";
   state.calendarPayload = payload;
   if (state.view === "calendar") paintCalendar(payload);
+  paintCalendarOverlaps();
 }
 
 async function loadCalendar({ preferCache = false, fresh = false } = {}) {
@@ -28991,7 +29096,7 @@ async function loadCalendar({ preferCache = false, fresh = false } = {}) {
   }).catch(() => {});
   try {
     if (fresh || !calendarPending.has(key)) {
-      const body = { accountId: account.id, timeMin: range.timeMin, timeMax: range.timeMax };
+      const body = { accountId: account.id, timeMin: range.timeMin, timeMax: range.timeMax, includeCoverage: true };
       if (requestedIds.length) body.calendarIds = requestedIds;
       const pending = call("calendar:list", body).finally(() => {
         if (calendarPending.get(key) === pending) calendarPending.delete(key);
@@ -29005,7 +29110,7 @@ async function loadCalendar({ preferCache = false, fresh = false } = {}) {
     if (payload?.api) {
       calendarAuthFailures.delete(account.id);
       const proof = calendarSourceConnections.get(pending);
-      if (proof && contextAccountProof(account.id) === proof) calendarSourceConnections.set(payload, proof);
+      if (proof && contextAccountProof(account.id) === proof) calendarSourceConnections.set(payload, { connection: proof, revision });
     }
     applyCalendarPayload(payload);
     rememberCalendar(key, payload);
@@ -29104,13 +29209,7 @@ async function submitCalendarEvent(event) {
     throw new Error("The calendar account changed. Reopen the event before saving it.");
   }
   const title = $("calendar-event-title").value;
-  const allDay = !!$("calendar-all-day")?.checked;
-  const start = $("calendar-start").value;
-  const end = $("calendar-end").value;
-  const originalInputs = editing ? identity.timeInputs : null;
-  const sameTimeType = originalInputs?.[2] === allDay;
-  const sameStart = sameTimeType && start === originalInputs[0];
-  const sameEnd = sameTimeType && end === originalInputs[1];
+  const { allDay, start, end, unchanged } = calendarFormTimes(editing ? identity : null);
   if (editing && identity.titleTruncated && title !== identity.title) {
     throw new Error("This title is incomplete. Leave it unchanged or edit it with the calendar provider.");
   }
@@ -29121,11 +29220,10 @@ async function submitCalendarEvent(event) {
     location: $("calendar-location").value,
     description: $("calendar-description") ? $("calendar-description").value : "",
     allDay,
-    // The timed inputs show minutes, so reuse the provider instant for an unchanged endpoint.
-    start: !allDay && sameStart ? identity.start : start,
-    end: !allDay && sameEnd ? identity.end : end,
+    start,
+    end,
     eventId: editing,
-  }, !!editing && title === identity.title, sameStart && sameEnd);
+  }, !!editing && title === identity.title, unchanged);
   const status = $("calendar-form-status");
   if (draft.error) {
     if (status) {
@@ -30941,10 +31039,16 @@ function wire() {
   $("calendar-prev").addEventListener("click", () => shiftMonth(-1));
   $("calendar-next").addEventListener("click", () => shiftMonth(1));
   $("calendar-today").addEventListener("click", showCalendarToday);
+  wireCalendarDate();
   $("calendar-grant").addEventListener("click", () => guard(grantCalendar));
   $("calendar-add").addEventListener("click", () => openCalendarEditor(null, state.calendarFocusDay));
   $("calendar-create").addEventListener("submit", submitCalendarForm);
-  $("calendar-all-day").addEventListener("change", syncAllDayInputs);
+  $("calendar-all-day").addEventListener("change", () => {
+    syncAllDayInputs();
+    paintCalendarOverlaps();
+  });
+  $("calendar-start").addEventListener("input", paintCalendarOverlaps);
+  $("calendar-end").addEventListener("input", paintCalendarOverlaps);
   $("calendar-delete").addEventListener("click", () => guard(() => deleteCalendarEvent(calendarEditingIdentity)));
   $("calendar-cancel").addEventListener("click", () => {
     calendarEditingId = "";
