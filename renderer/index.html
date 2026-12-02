@@ -222,12 +222,31 @@
             <p id="search-dates-help" class="list-filter-note">Dates include both endpoints in your local time zone. Messages with an unknown date are excluded when either date is set.</p>
             <p id="search-dates-error" class="list-filter-note" role="alert"></p>
           </details>
-          <div id="search-scope" hidden>
+          <details id="search-scope">
+            <summary>Search scope and saved searches</summary>
             <label class="sr" for="search-account">Search account</label>
             <select id="search-account" aria-label="Search account"></select>
+            <label class="sr" for="search-folder">Search folder</label>
+            <select id="search-folder" aria-label="Search folder"></select>
+            <button type="submit" form="search-form" class="ghost">Search this scope</button>
+            <div class="retrieval-controls">
+              <label class="sr" for="saved-search">Saved search</label>
+              <select id="saved-search" aria-label="Saved search"></select>
+              <button type="button" id="saved-search-run" class="ghost">Run</button>
+              <button type="button" id="saved-search-rename" class="ghost">Rename</button>
+              <button type="button" id="saved-search-delete" class="ghost">Delete</button>
+            </div>
+            <form id="saved-search-form" class="retrieval-controls" hidden>
+              <label class="sr" for="saved-search-name">Search name</label>
+              <input id="saved-search-name" maxlength="80" placeholder="Search name" autocomplete="off" required />
+              <button type="submit" id="saved-search-confirm" class="ghost">Save search</button>
+              <button type="button" id="saved-search-cancel" class="ghost">Cancel</button>
+            </form>
+            <button type="button" id="saved-search-add" class="ghost" hidden>Save this search</button>
+            <p id="retrieval-status" class="list-filter-note" role="status"></p>
             <p id="local-search-help" class="list-filter-note">Entering Local Folders defaults to its separate search scope for saved subject, sender, To and plain text. An explicit connected-account scope stays selected until you enter a local folder again. It matches the entered phrase after Unicode normalization and lowercasing on both sides, preserving accents, and returns up to 100 results. The local reader Trash button follows all selected rows, including filter-hidden selections. All connected accounts and All Account Mail exclude local copies.</p>
             <details><summary>Search coverage</summary><p class="list-filter-note">Only downloaded mail is searched, across subject, sender, and available text. Older mail or complete bodies may not be downloaded. Sync history is set in Settings → Mail &amp; Sync (180 days, 365 days, or All); older cached mail may remain. All typed words must match word beginnings. Provider search syntax and attachment contents are not searched. Search ranks all matching candidates before its result limit; broad searches may still take time.</p><p id="search-rebuild-help" class="list-filter-note">Opening names local copy, journal recovery, schema, body metadata, search and final preparation phases, not an overall startup percentage. Body metadata work checks an 8 ms budget after each message, commits at most 64 rows before yielding and resumes remaining metadata on reopen. If the local index needs repair, the opening window shows preparation progress. Mail and search wait for verification; quitting keeps saved batches for the next open. Rebuilding uses downloaded mail and does not fetch mail. Work yields between batches, while a large message or disk call can still cause a pause.</p></details>
-          </div>
+          </details>
           <button type="button" class="ghost" id="filter-chip" hidden></button>
           <div id="selection-bar" class="selection-bar" hidden>
             <p id="selection-count">0 selected</p>
@@ -238,6 +257,7 @@
             <label class="sr" for="list-filter">Filter downloaded view</label>
             <input id="list-filter" data-testid="list-filter" type="search" aria-describedby="list-filter-help" placeholder="Filter downloaded view" autocomplete="off" spellcheck="false" />
             <button type="button" id="list-to-me" class="chip" data-filter="to-me" aria-pressed="false" aria-controls="message-list" aria-describedby="to-me-help" title="To includes this message's mailbox address. Cc, Bcc and aliases do not match." hidden>To Me</button>
+            <button type="button" id="list-has-files" class="chip" aria-pressed="false" aria-controls="message-list" hidden>Has files</button>
             <button type="button" class="ghost" id="mail-columns-open" aria-haspopup="dialog">Columns</button>
             <p class="sr" id="list-filter-help">Matches a case-insensitive literal phrase in sender, subject, and preview text across all downloaded messages in the selected folder or view, including Local Folders, before paging. In a local folder with zero matches, choose Search all Local Folders for this text to include saved plain-text bodies. Choose Back to filtered folder or clear the toolbar search to restore the folder filter. In an account’s Drafts folder, it also matches any saved To name or address, even when Recipient is hidden. Search and Outbox filter only their returned or loaded rows. Does not search the server or download older mail; Settings → Mail &amp; Sync controls sync history.</p>
           </div>
@@ -2411,6 +2431,7 @@
     <script src="./mail-html-sanitizer.js"></script>
     <script src="./compose-format.js"></script>
     <script src="./compose-selection-format.js"></script>
+    <script src="./mail-retrieval.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

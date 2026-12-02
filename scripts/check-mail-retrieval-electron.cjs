@@ -1,0 +1,268 @@
+"use strict";
+
+// Real Electron renderer/preload and the production SQLite handlers. Synthetic
+// mailbox data only; no live provider clients, accounts or credentials.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { app, BrowserWindow, ipcMain, session } = require("electron");
+app.on("window-all-closed", () => {});
+const fixture = require("./mail-performance-fixture");
+
+// Optional two-process smoke: run "seed" then "verify" with the same fresh fixture directory.
+const phase = process.env.MORROW_RETRIEVAL_PHASE;
+const prefix = path.join(os.tmpdir(), "morrow-mail-retrieval-");
+const temp = phase ? process.env.MORROW_RETRIEVAL_FIXTURE_DIR : fs.mkdtempSync(prefix);
+if (phase && (!["seed", "verify"].includes(phase) || !temp || !path.resolve(temp).startsWith(prefix)
+    || !fs.existsSync(temp) || fs.realpathSync(temp) !== path.join(fs.realpathSync(os.tmpdir()), path.basename(temp)))) {
+  throw new Error("Use a fresh morrow-mail-retrieval-* fixture directory under the system temp directory.");
+}
+Object.assign(process.env, { TZ: "UTC", MORROW_MAIL_DIR: temp, MORROW_USER_DATA: temp,
+  MORROW_AI_CONFIG_DIR: temp, MORROW_MAIL_SECRETS: "memory" });
+app.setPath("userData", temp);
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch("disable-background-networking");
+
+const engine = require("../host/mail/engine");
+const db = require("../host/mail/db");
+const remote = require("../host/mail/remote");
+
+const calls = [], outbound = [];
+remote.withClient = async () => { outbound.push("mail client"); throw new Error("Unexpected provider client"); };
+global.fetch = async () => { outbound.push("fetch"); throw new Error("Unexpected fetch"); };
+const html = path.resolve(__dirname, "../renderer/index.html");
+const preload = path.resolve(__dirname, "../renderer/preload.js");
+const ask = (channel, params) => engine.answer(channel, [params]);
+const ok = data => ({ success: true, data });
+const nested = "Projects/Receipts";
+const realFile = { hasAttachments: true, attachments: [{ id: "file", filename: "receipt.pdf" }] };
+const inlineLogo = { attachments: [{ id: "logo", filename: "logo.png", isInlineFromApi: true, contentId: "logo" }] };
+const make = (id, uid, subject, props = {}) => fixture.message(uid, {
+  id, rfcMessageId: `<${id}@fixture.invalid>`, threadId: id, subject,
+  date: "2026-10-26T12:00:00.000Z", dateSource: "header", ...props,
+});
+
+function seed() {
+  for (const id of ["office", "club"]) {
+    db.insertAccount({ ...fixture.account, id, email: id + "@fixture.invalid", displayName: id === "office" ? "Work Mail" : "Club Mail" });
+    db.replaceFolders(id, [...fixture.folders, { path: "Projects", name: "Client projects" },
+      { path: nested, name: "Receipts" }, { path: "Vanishing", name: "Vanishing" }]);
+    db.applyFolderSync(id, nested, fixture.report([make(id + "-receipt", 1, "Retrieval needle receipt")]));
+  }
+  db.applyFolderSync("office", "INBOX", fixture.report([
+    make("file", 1, "Retrieval needle target", { ...realFile, unread: true }),
+    make("incomplete", 2, "Cached header with file", { hasAttachments: true, bodyComplete: false, textBody: null }),
+    make("inline", 3, "Inline logo only", inlineLogo),
+    make("legacy-inline", 4, "Legacy inline only", { hasAttachments: true, attachments: [{ id: "logo", contentId: "logo", storageUrl: "local:logo" }] }),
+    ...Array.from({ length: 202 }, (_, i) => make("fill-" + i, 5 + i, "Filler " + i)),
+  ]));
+  db.applyFolderSync("office", "Vanishing", fixture.report([make("gone", 1, "Retrieval needle disappeared")]));
+  db.applyFolderSync("club", "INBOX", fixture.report([make("club-inbox", 300, "Club inbox")]));
+}
+
+async function run() {
+  session.defaultSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] },
+    (request, reply) => { outbound.push(request.url); reply({ cancel: true }); });
+  await engine.init();
+  if (phase !== "verify") seed();
+  let delayedReveal;
+  const settings = new Map();
+  const names = new Set([...fs.readFileSync(preload, "utf8").matchAll(/"([a-zA-Z][\w-]*:[^"\n]{1,180})"/g)].map(match => match[1]));
+  for (const channel of names) ipcMain.handle(channel, (_event, params) => {
+    switch (channel) {
+      case "app:getVersion": return "1.0.0";
+      case "config:getTheme": return "light";
+      case "morrow:configGetChangelogSeen": return "1.0.0";
+      case "morrow:configGetOnboarding": return { status: "existing" };
+      case "mail:listAccounts":
+      case "mail:localFolders": return ask(channel, params);
+      case "mail:listFromCache":
+      case "mail:searchLocal": {
+        calls.push({ channel, params });
+        if (params?.revealId && delayedReveal) return delayedReveal.then(() => ask(channel, params));
+        return ask(channel, params);
+      }
+      case "mail:listFromNetwork":
+        if (params?.filterAttachments || params?.cacheOnly || params?.revealId) outbound.push(channel);
+        return ask("mail:listFromCache", { ...params, cacheOnly: true });
+      default:
+        if (/^morrow:configSetMail(?:Column|Hidden)/.test(channel)) {
+          settings.set(channel.replace("configSet", "configGet"), params);
+          return true;
+        }
+        return settings.get(channel) ?? ok([]);
+    }
+  });
+  let win;
+  const js = code => win.webContents.executeJavaScript(code);
+  const click = id => js(`$(${JSON.stringify(id)}).click()`);
+  const change = (id, value) => js(`$(${JSON.stringify(id)}).value = ${JSON.stringify(value)}; $(${JSON.stringify(id)}).dispatchEvent(new Event("change"))`);
+  const search = (query, date = "") => js(`$("search-query").value = ${JSON.stringify(query)}; $("search-date-from").value = ${JSON.stringify(date)}; $("search-form").requestSubmit()`);
+  const reveal = id => js(`document.querySelector('[data-email-id="${id}"] [data-action="show-in-folder"]').click()`);
+  async function until(expr) {
+    for (let i = 0; i < 240; i++) {
+      if (await js(`Boolean(${expr})`)) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(`Timed out: ${expr}. View ${await js('JSON.stringify([state.accountId,state.folderId,state.query,state.listOffset,state.listTotal,$("status").textContent,$("retrieval-status").textContent])')}`);
+  }
+  const ready = n => until(`!state.listLoading && state.emails.length === ${n}`);
+  const ids = () => js("state.emails.map(row => row.id)");
+  const location = id => js(`document.querySelector('[data-email-id="${id}"] [data-mail-column="location"]')?.textContent`);
+  async function open() {
+    win = new BrowserWindow({ show: false, width: 950, height: 850, webPreferences: { preload,
+      contextIsolation: true, sandbox: true, backgroundThrottling: false } });
+    await win.loadFile(html);
+    await until("notificationShellReady && state.accounts.length === 2");
+  }
+
+  await open();
+  if (phase === "verify") {
+    await verifySavedSearches();
+    return;
+  }
+  await js('showMail(); selectFolder("office", "INBOX")');
+  await ready(200);
+  assert.equal(await js("state.listTotal"), 206);
+  assert.ok(!(await ids()).includes("file"));
+  await click("list-has-files");
+  await ready(2);
+  assert.deepEqual(await ids(), ["incomplete", "file"]);
+  assert.equal(await js("state.listTotal"), 2);
+  assert.equal(await js('document.querySelectorAll(".mail-attachment-prefix").length'), 2);
+  assert.ok(calls.some(({ params }) => params?.filterAttachments && params.cacheOnly));
+  await click("list-has-files");
+  await ready(200);
+  assert.equal(await js("state.listTotal"), 206);
+  assert.equal(calls.at(-1).params.cacheOnly, true);
+
+  await js('selectAllInbox(false)');
+  await until('!state.listLoading && state.allInbox && state.listTotal === 207');
+  await click("mail-columns-open");
+  await js('document.querySelector("[data-visibility=location]").click()');
+  assert.match(await location("club-inbox"), /Club Mail.*club@fixture.invalid.*Inbox/);
+  await js('document.querySelector("[data-visibility=location]").click()');
+  assert.equal(await location("club-inbox"), undefined);
+  await js('document.querySelector("[data-visibility=location]").click(); $("mail-columns").close()');
+  await click("list-next");
+  await until('!state.listLoading && state.listOffset === 200');
+  assert.match(await location("file"), /office@fixture.invalid.*Inbox/);
+  await js('loadList()');
+  assert.match(await location("file"), /office@fixture.invalid.*Inbox/);
+  await search("retrieval needle");
+  await ready(4);
+  assert.match(await location("office-receipt"), /office@fixture.invalid.*Client projects › Receipts/);
+  assert.match(await location("club-receipt"), /club@fixture.invalid.*Client projects › Receipts/);
+  win.setSize(650, 850);
+  assert.match(await js(`(() => {
+    const button = document.querySelector('[data-email-id="club-receipt"] button.message');
+    button.focus();
+    return document.activeElement.textContent;
+  })()`), /club@fixture.invalid.*Client projects › Receipts/);
+  assert.match(await js(`(() => {
+    const folderList = state.accounts.find(account => account.id === "club").folders;
+    const original = folderList.more;
+    folderList.more = original.filter(folder => folder.id !== "Projects/Receipts");
+    renderList();
+    const location = document.querySelector('[data-email-id="club-receipt"] [data-mail-column="location"]').textContent;
+    folderList.more = original;
+    renderList();
+    return location;
+  })()`), /Folder unavailable/);
+  await reveal("file");
+  await until('!state.query && state.listOffset === 200 && document.activeElement.closest(".message-row")?.dataset.emailId === "file"');
+  assert.equal(await js('state.emails.find(row => row.id === "file").unread'), true);
+  assert.equal(db.messageById("file").unread, 1);
+  assert.equal(await js("state.email"), null);
+  assert.ok(calls.some(({ params }) => params?.revealId === "file" && params.offset === 200));
+
+  await search("retrieval needle");
+  await ready(4);
+  let release;
+  delayedReveal = new Promise(resolve => { release = resolve; });
+  await reveal("file");
+  await search("filler");
+  await ready(100);
+  delayedReveal = null;
+  release();
+  await until('!state.busy');
+  assert.equal(await js("state.query"), "filler");
+  assert.match(await js('$("retrieval-status").textContent'), /search changed/);
+  await search("retrieval needle");
+  await ready(4);
+  db.replaceFolders("office", [...fixture.folders, { path: "Projects", name: "Client projects" }, { path: nested, name: "Receipts" }]);
+  await reveal("gone");
+  await until('$("retrieval-status").textContent.includes("no longer available")');
+  assert.equal(await js("state.query"), "retrieval needle");
+
+  await change("search-account", "office");
+  await ready(2);
+  await change("search-folder", nested);
+  await ready(1);
+  assert.deepEqual(await ids(), ["office-receipt"]);
+  await search("retrieval needle", "2026-10-26");
+  await ready(1);
+  await click("saved-search-add");
+  await js('$("saved-search-name").value = "Receipts today"; $("saved-search-form").requestSubmit()');
+  await until('$("saved-search").selectedOptions[0].text === "Receipts today"');
+  await click("saved-search-rename");
+  await js('$("saved-search-name").value = "October receipts"; $("saved-search-form").requestSubmit()');
+  await until('$("saved-search").selectedOptions[0].text === "October receipts"');
+  await search("nonsuch");
+  await ready(0);
+  await click("saved-search-add");
+  await js('$("saved-search-name").value = "Empty search"; $("saved-search-form").requestSubmit()');
+  await until('$("saved-search").selectedOptions[0].text === "Empty search"');
+  await click("saved-search-delete");
+  await until('$("saved-search").options.length === 1');
+
+  if (phase === "seed") {
+    assert.deepEqual(outbound, []);
+    session.defaultSession.flushStorageData();
+    console.log("mail-retrieval-electron-seeded: files, combined locations, cached reveal and saved definition");
+    return;
+  }
+  win.destroy();
+  await open();
+  await verifySavedSearches();
+
+  async function verifySavedSearches() {
+    db.applyFolderSync("office", nested, fixture.report([make("new-receipt", 2, "Retrieval needle new receipt")]));
+    await change("search-account", "office");
+    await until('$("saved-search").selectedOptions[0].text === "October receipts"');
+    await js('$("saved-search").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true}))');
+    await ready(2);
+    assert.deepEqual(await ids(), ["new-receipt", "office-receipt"]);
+    assert.match(await location("new-receipt"), /office@fixture.invalid.*Client projects › Receipts/);
+    assert.equal(calls.at(-1).params.folderId, nested);
+    assert.equal(calls.at(-1).params.dateFrom, "2026-10-26");
+
+    await js('state.accounts.find(row => row.id === "office").folders.more = state.accounts.find(row => row.id === "office").folders.more.filter(folder => folder.id !== "Projects/Receipts")');
+    const before = calls.length;
+    await click("saved-search-run");
+    await until('$("retrieval-status").textContent.includes("unavailable")');
+    assert.equal(calls.length, before);
+    assert.equal(await js('$("search-folder").value'), nested);
+    assert.equal(await js('$("search-folder").disabled'), false);
+    await change("search-folder", "");
+    await js('$("search-form").requestSubmit()');
+    await until('!state.listLoading && state.query === "retrieval needle" && !state.searchFolderId');
+    assert.equal(calls.at(-1).params.accountId, "office");
+    assert.equal(calls.at(-1).params.folderId, undefined);
+    await js("showFeatures()");
+    assert.match(await js('$("features-catalog").textContent'), /Find downloaded mail and its folder/);
+    assert.deepEqual(outbound, []);
+    console.log("mail-retrieval-electron-ok: canonical attachment counts, cached page reveal, stale and missing targets, Location, named searches across windows, missing scope and no outbound calls");
+  }
+}
+
+app.whenReady().then(run).catch(error => {
+  console.error(error.stack || error);
+  process.exitCode = 1;
+}).finally(async () => {
+  for (const win of BrowserWindow.getAllWindows()) win.destroy();
+  await db.close();
+  if (!phase) fs.rmSync(temp, { recursive: true, force: true });
+  app.exit(process.exitCode || 0);
+});

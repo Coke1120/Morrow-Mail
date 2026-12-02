@@ -11,6 +11,8 @@ const state = {
   allInboxStarredOnly: false,
   allInboxFolder: "inbox",
   toMeOnly: false,
+  hasFilesOnly: false,
+  searchFolderId: "",
   recipientFilter: null,
   searchDateRange: null,
   mailColumnOrder: ["star", "date", "recipient", "sender", "subject"],
@@ -475,8 +477,16 @@ function selectedAccount() {
 
 function defaultMailSearchScope(accountId) {
   endLocalFilterSearch();
-  if (accountId === LOCAL_ACCOUNT_ID) state.searchAccountId = LOCAL_ACCOUNT_ID;
-  else if (state.searchAccountId === LOCAL_ACCOUNT_ID) state.searchAccountId = "";
+  pendingSavedScope = null;
+  if (accountId === LOCAL_ACCOUNT_ID && state.searchAccountId !== LOCAL_ACCOUNT_ID) {
+    state.searchAccountId = LOCAL_ACCOUNT_ID;
+    state.searchFolderId = "";
+  } else if (accountId !== LOCAL_ACCOUNT_ID && state.searchAccountId === LOCAL_ACCOUNT_ID) {
+    state.searchAccountId = "";
+    state.searchFolderId = "";
+  }
+  const notice = typeof document.getElementById === "function" && $("retrieval-status");
+  if (notice) notice.textContent = "";
 }
 
 function mailAccounts() { return state.localAccount ? [...state.accounts, state.localAccount] : state.accounts; }
@@ -1721,13 +1731,21 @@ let mailColumnDrag = null;
 let mailColumnClickUntil = 0;
 let mailColumnSave = Promise.resolve();
 let mailColumnRevision = 0;
-const mailColumnLabels = { star: "Star", date: "Date", recipient: "Recipient", sender: "Sender", subject: "Subject" };
-function mailColumnOrder() {
-  return window.morrowMailColumns ? window.morrowMailColumns.normalize(state.mailColumnOrder) : Object.keys(mailColumnLabels);
+const mailColumnLabels = { star: "Star", date: "Date", recipient: "Recipient", sender: "Sender", subject: "Subject", location: "Location" };
+const locationColumnKey = "morrow.mail-location-column";
+let showLocationColumn = false;
+try { showLocationColumn = localStorage.getItem(locationColumnKey) === "true"; } catch {}
+function locationAvailable() { return !state.outbox && (state.allInbox || !!state.query); }
+function mailColumnShown(key) {
+  return key === "location" ? showLocationColumn : !state.mailHiddenColumns.includes(key);
+}
+function mailColumnOrder(includeLocation = showLocationColumn && locationAvailable()) {
+  const order = window.morrowMailColumns?.normalize(state.mailColumnOrder) || state.mailColumnOrder.slice();
+  if (includeLocation && !order.includes("location")) order.push("location");
+  return order;
 }
 function visibleMailColumns() {
-  return window.morrowMailColumns ? window.morrowMailColumns.visible(mailColumnOrder(), state.mailHiddenColumns)
-    : mailColumnOrder().filter(key => key === "subject" || !state.mailHiddenColumns.includes(key));
+  return mailColumnOrder().filter(key => key === "subject" || (mailColumnShown(key) && (key !== "location" || locationAvailable())));
 }
 function cancelMailColumnDrag() {
   cancelMailColumnResize();
@@ -1740,12 +1758,12 @@ let mailColumnResize = null;
 let mailColumnWidthSave = Promise.resolve();
 let mailColumnWidthRevision = 0;
 let mailColumnMeasureFrame = null;
-const mailColumnDefaultMinimum = { star: 40, date: 110, recipient: 130, sender: 130, subject: 180 };
+const mailColumnDefaultMinimum = { star: 40, date: 110, recipient: 130, sender: 130, subject: 180, location: 150 };
 function normalizedMailColumnWidths(value = state.mailColumnWidths) {
   return window.morrowMailColumns?.normalizeWidths ? window.morrowMailColumns.normalizeWidths(value) : {};
 }
 function mailColumnWidthBounds(key) {
-  return window.morrowMailColumns?.widthBounds?.[key] || ({ star: [32, 120], date: [80, 360], recipient: [100, 640], sender: [100, 640], subject: [140, 1200] })[key];
+  return window.morrowMailColumns?.widthBounds?.[key] || ({ star: [32, 120], date: [80, 360], recipient: [100, 640], sender: [100, 640], subject: [140, 1200], location: [100, 640] })[key];
 }
 function paintMailColumnWidthValues(handles, saved) {
   // Collect all automatic widths before updating any accessible values.
@@ -1769,7 +1787,7 @@ function applyMailColumnWidths(list = $("message-list"), deferMeasurements = fal
   }
   if (!list) return;
   const saved = normalizedMailColumnWidths();
-  const defaults = { star: "40px", date: "110px", recipient: "minmax(130px, 1fr)", sender: "minmax(130px, 1fr)", subject: "minmax(180px, 1.6fr)" };
+  const defaults = { star: "40px", date: "110px", recipient: "minmax(130px, 1fr)", sender: "minmax(130px, 1fr)", subject: "minmax(180px, 1.6fr)", location: "minmax(150px, 1fr)" };
   const visible = visibleMailColumns();
   list.style.setProperty("--mail-star-column", String(visible.indexOf("star") + 1));
   list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
@@ -1959,6 +1977,13 @@ function changeMailColumnOrder(order) {
   return mailColumnSave;
 }
 function changeMailColumnVisibility(key, show) {
+  if (key === "location") {
+    showLocationColumn = show;
+    renderList(); paintMailColumnEditor(); paintMailColumnMenu();
+    try { localStorage.setItem(locationColumnKey, String(show)); }
+    catch { showStatus("Could not save Location column visibility for the next launch.", true); }
+    return Promise.resolve();
+  }
   const hidden = new Set(state.mailHiddenColumns);
   if (show) hidden.delete(key); else hidden.add(key);
   state.mailHiddenColumns = window.morrowMailColumns.normalizeHidden([...hidden]);
@@ -1990,7 +2015,10 @@ function closeMailColumnMenu(restoreFocus = false) {
 function paintMailColumnMenu() {
   const menu = $("mail-column-menu");
   if (!menu) return;
-  for (const button of menu.querySelectorAll("[data-column]")) button.setAttribute("aria-checked", String(visibleMailColumns().includes(button.dataset.column)));
+  for (const button of menu.querySelectorAll("[data-column]")) {
+    button.setAttribute("aria-checked", String(mailColumnShown(button.dataset.column)));
+    if (button.dataset.column === "location") button.disabled = button.hidden = !locationAvailable();
+  }
 }
 function openMailColumnMenu(event, anchor) {
   event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag();
@@ -2001,7 +2029,7 @@ function openMailColumnMenu(event, anchor) {
   if (!menu) {
     menu = document.createElement("div"); menu.id = "mail-column-menu"; menu.className = "mail-column-menu";
     menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "Show mail columns");
-    for (const key of window.morrowMailColumns.defaults) {
+    for (const key of window.morrowMailColumns.available) {
       const button = document.createElement("button"); button.type = "button";
       button.setAttribute("role", "menuitemcheckbox"); button.dataset.column = key;
       button.textContent = mailColumnLabels[key] + (key === "subject" ? " (always shown)" : "");
@@ -2029,9 +2057,9 @@ function openMailColumnMenu(event, anchor) {
   menu.querySelector("button:not(:disabled)")?.focus();
 }
 function moveMailColumn(key, direction, includeHidden = false) {
-  const order = includeHidden ? mailColumnOrder() : visibleMailColumns(), index = order.indexOf(key), target = order[index + direction];
+  const order = includeHidden ? mailColumnOrder(locationAvailable()).filter(key => key !== "location" || locationAvailable()) : visibleMailColumns(), index = order.indexOf(key), target = order[index + direction];
   if (!target) return;
-  changeMailColumnOrder(window.morrowMailColumns.move(mailColumnOrder(), key, target, direction > 0)).catch(() => {});
+  changeMailColumnOrder(window.morrowMailColumns.move(mailColumnOrder(locationAvailable()), key, target, direction > 0)).catch(() => {});
 }
 function wireMailColumnHeader(cell, button, key) {
   button.draggable = true;
@@ -2054,7 +2082,7 @@ function wireMailColumnHeader(cell, button, key) {
     if (!source || event.dataTransfer.getData("application/x-morrow-mail-column") !== source) return;
     event.preventDefault(); event.stopPropagation();
     const rect = cell.getBoundingClientRect();
-    const next = window.morrowMailColumns.move(mailColumnOrder(), source, key, event.clientX > rect.left + rect.width / 2);
+    const next = window.morrowMailColumns.move(mailColumnOrder(locationAvailable()), source, key, event.clientX > rect.left + rect.width / 2);
     cancelMailColumnDrag();
     changeMailColumnOrder(next).catch(() => {});
   });
@@ -2071,10 +2099,10 @@ function paintMailColumnEditor() {
   const root = $("mail-columns-order");
   if (!root || !$("mail-columns").open) return;
   root.replaceChildren();
-  mailColumnOrder().forEach((key, index, order) => {
+  mailColumnOrder(locationAvailable()).filter(key => key !== "location" || locationAvailable()).forEach((key, index, order) => {
     const row = document.createElement("li"), label = document.createElement("label"), check = document.createElement("input");
     check.type = "checkbox"; check.dataset.visibility = key;
-    check.checked = visibleMailColumns().includes(key); check.disabled = key === "subject";
+    check.checked = mailColumnShown(key); check.disabled = key === "subject" || (key === "location" && !locationAvailable());
     check.addEventListener("change", () => {
       changeMailColumnVisibility(key, check.checked).catch(() => {});
       root.querySelector(`[data-visibility="${key}"]`)?.focus();
@@ -2107,6 +2135,7 @@ function wireMailColumnEditor() {
   $("mail-columns-reset").addEventListener("click", () => changeMailColumnOrder(window.morrowMailColumns.defaults).catch(() => {}));
   $("mail-columns-show-all").addEventListener("click", () => {
     state.mailHiddenColumns = [];
+    if (locationAvailable()) changeMailColumnVisibility("location", true);
     changeMailColumnVisibility("subject", true).catch(() => {});
   });
   document.addEventListener("pointerdown", event => { if (!event.target.closest?.("#mail-column-menu")) closeMailColumnMenu(); });
@@ -2125,7 +2154,7 @@ function readMailListSort() {
 }
 
 async function changeMailListSort(sortBy) {
-  if (state.outbox || sortBy === "star" || !Object.hasOwn(mailColumnLabels, sortBy)) return;
+  if (state.outbox || ["star", "location"].includes(sortBy) || !Object.hasOwn(mailColumnLabels, sortBy)) return;
   const sameColumn = state.listSort.sortBy === sortBy;
   const sortDirection = sameColumn
     ? (state.listSort.sortDirection === "asc" ? "desc" : "asc") : (sortBy === "date" ? "desc" : "asc");
@@ -2146,32 +2175,32 @@ function paintMailListColumns(list) {
     header.setAttribute("aria-label", "Mail column sorting");
     const row = document.createElement("div");
     row.setAttribute("role", "row");
-    for (const [key, label] of Object.entries(mailColumnLabels)) {
-      const cell = document.createElement("div");
-      cell.setAttribute("role", "columnheader");
-      cell.dataset.sortKey = key;
-      const button = document.createElement("button");
-      button.type = "button";
-      button.dataset.label = label;
-      button.addEventListener("click", () => { if (!mailColumnDrag && Date.now() >= mailColumnClickUntil) guard(() => changeMailListSort(key)); });
-      wireMailColumnHeader(cell, button, key);
-      cell.appendChild(button);
-      wireMailColumnResize(cell, key);
-      row.appendChild(cell);
-    }
     header.appendChild(row);
     header.addEventListener("contextmenu", event => openMailColumnMenu(event, event.target.closest("button") || header.querySelector("button:not(:disabled)")));
     list.prepend(header);
   }
   const visible = visibleMailColumns();
   const headerRow = header.querySelector('[role="row"]');
-  mailColumnOrder().forEach((key, index) => {
-    const cell = header.querySelector(`[data-sort-key="${key}"]`);
+  if (!visible.includes("location")) headerRow.querySelector('[data-sort-key="location"]')?.remove();
+  mailColumnOrder().filter(key => key !== "location" || visible.includes(key)).forEach((key, index) => {
+    let cell = headerRow.querySelector(`[data-sort-key="${key}"]`);
+    if (!cell) {
+      cell = document.createElement("div");
+      cell.setAttribute("role", "columnheader");
+      cell.dataset.sortKey = key;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.label = mailColumnLabels[key];
+      button.addEventListener("click", () => { if (!mailColumnDrag && Date.now() >= mailColumnClickUntil) guard(() => changeMailListSort(key)); });
+      wireMailColumnHeader(cell, button, key);
+      cell.appendChild(button);
+      wireMailColumnResize(cell, key);
+    }
     cell.hidden = !visible.includes(key);
     if (headerRow.children[index] !== cell) headerRow.insertBefore(cell, headerRow.children[index] || null);
   });
   for (const cell of header.querySelectorAll("[data-sort-key]")) {
-    const sortable = cell.dataset.sortKey !== "star";
+    const sortable = !["star", "location"].includes(cell.dataset.sortKey);
     const active = !state.outbox && cell.dataset.sortKey === state.listSort.sortBy;
     const ascending = state.listSort.sortDirection === "asc";
     if (sortable) cell.setAttribute("aria-sort", active ? (ascending ? "ascending" : "descending") : "none");
@@ -2180,7 +2209,7 @@ function paintMailListColumns(list) {
     button.textContent = button.dataset.label + (active ? (ascending ? " ↑" : " ↓") : "");
     if (!sortable) {
       button.title = "Drag to reorder, or press Alt + Left / Right.";
-      button.setAttribute("aria-label", "Star column. " + button.title);
+      button.setAttribute("aria-label", button.dataset.label + " column. " + button.title);
       continue;
     }
     const timestampColumn = cell.dataset.sortKey === "date";
@@ -2261,12 +2290,15 @@ function mailListRequest(view) {
   if (source.query) {
     const params = { query: source.query, limit: 100, ...(source.listSort || {}), ...source.searchDateRange };
     if (source.searchAccountId) params.accountId = source.searchAccountId;
+    if (source.searchFolderId) params.folderId = source.searchFolderId;
     if (source.toMeOnly) params.filterToMe = true;
     return { channel: "mail:searchLocal", params };
   }
   const listFilter = String(source.listFilter || "").trim();
   const filterParams = listFilter ? { listFilter } : {};
   if (source.recipientFilter) filterParams.exactRecipient = source.recipientFilter;
+  if (source.hasFilesOnly) filterParams.filterAttachments = true;
+  if (source.cacheOnly || (source.hasFilesOnly && !source.fromNetwork)) filterParams.cacheOnly = true;
   const retainSource = Array.isArray(source.retainIds) ? source.retainIds[0] : "";
   const retainId = typeof retainSource === "string" && retainSource && retainSource.length <= 200 ? retainSource : "";
   if (source.allInbox && ["starred", "unread", "sent", "drafts"].includes(source.aggregateView)) {
@@ -2294,7 +2326,7 @@ function mailListRequest(view) {
   if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
   if (retainId) params.retainIds = [retainId];
   return {
-    channel: source.fromNetwork && !source.recipientFilter ? "mail:listFromNetwork" : "mail:listFromCache",
+    channel: source.fromNetwork && !source.recipientFilter && !filterParams.cacheOnly ? "mail:listFromNetwork" : "mail:listFromCache",
     params,
   };
 }
@@ -7200,7 +7232,26 @@ async function applyRecipientFilter(clear = false) {
   await loadList(false, 0);
 }
 
+function hasFilesAvailable() {
+  return !state.query && !state.outbox && (state.allInbox || !!selectedFolderNode());
+}
+
+async function toggleHasFilesFilter() {
+  if (!hasFilesAvailable()) return;
+  state.hasFilesOnly = !state.hasFilesOnly;
+  state.selectedIds = [];
+  state.selectionAnchor = "";
+  await loadList(false, 0, { cacheOnly: true });
+}
+
 function paintToMeFilter() {
+  const files = $("list-has-files");
+  if (files) {
+    files.hidden = !hasFilesAvailable();
+    files.setAttribute("aria-pressed", String(state.hasFilesOnly));
+    files.textContent = state.hasFilesOnly ? "Has files ×" : "Has files";
+    files.setAttribute("aria-label", state.hasFilesOnly ? "Has files, clear filter" : "Has files");
+  }
   const button = $("list-to-me");
   if (!button) return;
   button.hidden = !state.accounts.length || (state.outbox && !state.query);
@@ -7263,8 +7314,10 @@ function startLocalFilterSearch() {
     folderId: state.folderId,
     filter: $("list-filter").value,
     searchAccountId: state.searchAccountId,
+    searchFolderId: state.searchFolderId,
   };
   state.searchAccountId = LOCAL_ACCOUNT_ID;
+  state.searchFolderId = "";
   clearListFilterInput();
   $("search-query").value = filter;
   focusMailSearch();
@@ -7273,7 +7326,10 @@ function startLocalFilterSearch() {
 
 function endLocalFilterSearch() {
   const origin = localFilterSearchOrigin;
-  if (origin) state.searchAccountId = origin.searchAccountId;
+  if (origin) {
+    state.searchAccountId = origin.searchAccountId;
+    state.searchFolderId = origin.searchFolderId;
+  }
   localFilterSearchOrigin = null;
   return origin;
 }
@@ -8366,7 +8422,7 @@ function watchMailListDates() {
   tick();
 }
 
-function messageRow(email) {
+function messageRow(email, mailbox = null, columns = visibleMailColumns(), location = "") {
   const row = document.createElement("div");
   row.className = "message-row" + (email.outbox ? " outbox-row" : "");
   row.mailMessage = email;
@@ -8432,17 +8488,24 @@ function messageRow(email) {
   subjectLine.append(subject);
   const snippet = document.createElement("span");
   snippet.className = "snippet";
-  const mailbox = state.accounts.find((row) => row.id === email.accountId);
   const prefix = (state.allInbox || state.outbox) && mailbox
     ? accountLabel(mailbox) + " · "
     : (state.query && mailbox ? (mailbox.email || accountLabel(mailbox)) + " · " : "");
   snippet.textContent = prefix + (email.snippet || "");
   const starSlot = document.createElement("span");
   starSlot.setAttribute("aria-hidden", "true");
-  const columns = visibleMailColumns();
+  const locationCell = location ? document.createElement("span") : null;
+  if (locationCell) {
+    locationCell.textContent = location;
+    locationCell.title = location;
+  }
   const hasStarColumn = columns.includes("star");
-  const cells = { star: starSlot, date: when, recipient, sender: from, subject: subjectLine };
-  for (const key of columns) { cells[key].dataset.mailColumn = key; main.append(cells[key]); }
+  const cells = { star: starSlot, date: when, recipient, sender: from, subject: subjectLine, location: locationCell };
+  for (const key of columns) {
+    const cell = cells[key];
+    if (!cell) continue;
+    cell.dataset.mailColumn = key; main.append(cell);
+  }
   main.append(snippet);
   button.append(gutter, avatar, main);
   button.addEventListener("click", (event) => {
@@ -8498,6 +8561,12 @@ function messageRow(email) {
     actions.replaceChildren(undo);
     row.append(button, actions);
     return row;
+  }
+  if (state.query) {
+    const reveal = rowAction("show-in-folder", "Show in folder", () => showSearchResultInFolder(row.mailMessage));
+    reveal.classList.add("show-in-folder");
+    reveal.textContent = "Show in folder";
+    actions.prepend(reveal);
   }
   paintRowStar(row, !!email.isStarred);
   return row;
@@ -8726,6 +8795,219 @@ function paintSelectionBar(shownById) {
   }
 }
 
+let savedSearches = window.morrowMailRetrieval?.read() || [];
+let savedSearchId = "";
+let pendingSavedScope = null;
+let completedSearchScope = "";
+let searchFolderKey = "";
+let savedSearchOptionsKey = "";
+let revealGeneration = 0;
+
+function retrievalFolderPaths(account) {
+  const folders = storableFolders(foldersOf(account));
+  const byId = new Map(folders.map(folder => [folder.id, folder]));
+  const delimiter = accountDelimiter(account);
+  return new Map(folders.map(folder => {
+    const parts = String(folder.id).split(delimiter);
+    const label = chipLabel(folder);
+    const names = parts.map((part, index) => {
+      const cached = byId.get(parts.slice(0, index + 1).join(delimiter));
+      const name = cached ? chipLabel(cached) : part;
+      return name.split(delimiter).at(-1) || name;
+    });
+    return [folder.id, parts.length > 1 ? names.join(" › ") : label];
+  }));
+}
+
+function retrievalNotice(message) {
+  $("search-scope").open = true;
+  $("retrieval-status").textContent = message;
+}
+
+function searchScopeAvailable(accountId, folderId) {
+  if (!accountId) return !folderId;
+  const account = mailAccounts().find(row => row.id === accountId);
+  return !!account && (!folderId || storableFolders(foldersOf(account)).some(folder => folder.id === folderId));
+}
+
+function paintSavedSearchControls() {
+  const accountId = pendingSavedScope?.accountId ?? state.searchAccountId;
+  const folderId = pendingSavedScope?.folderId ?? state.searchFolderId;
+  const accounts = mailAccounts();
+  const account = accounts.find(row => row.id === accountId);
+  const accountOptions = new Map(accounts.map(row => [row.id, accountLabel(row)]));
+  for (const id of [accountId, ...savedSearches.map(entry => entry.accountId)]) {
+    if (id && !accountOptions.has(id)) accountOptions.set(id, "Unavailable mailbox (" + id + ")");
+  }
+  function paintOptions(id, entries, value, oldKey) {
+    const key = JSON.stringify(entries);
+    const select = $(id);
+    if (key !== oldKey) select.replaceChildren(...entries.map(([id, label]) => option(id, label)));
+    if (select.value !== value) select.value = value;
+    return key;
+  }
+  searchAccountKey = paintOptions("search-account", [["", "All connected accounts"], ...accountOptions], accountId, searchAccountKey);
+  const folders = retrievalFolderPaths(account);
+  if (folderId && !folders.has(folderId)) folders.set(folderId, "Unavailable folder (" + folderId + ")");
+  searchFolderKey = paintOptions("search-folder", [["", "All folders"], ...folders], folderId, searchFolderKey);
+  $("search-folder").disabled = !account;
+  const entries = savedSearches.filter(entry => entry.accountId === accountId);
+  if (!entries.some(entry => entry.id === savedSearchId)) savedSearchId = entries[0]?.id || "";
+  savedSearchOptionsKey = paintOptions("saved-search", entries.length
+    ? entries.map(entry => [entry.id, entry.name]) : [["", "No saved searches"]], savedSearchId, savedSearchOptionsKey);
+  $("saved-search").disabled = !entries.length;
+  for (const id of ["saved-search-run", "saved-search-rename", "saved-search-delete"]) $(id).disabled = !savedSearchId;
+  $("saved-search-add").hidden = !state.query || !state.searchAccountId || !!pendingSavedScope
+    || state.listLoading || completedSearchScope !== currentMailListScope();
+}
+
+function setSavedSearches(entries, message) {
+  try {
+    window.morrowMailRetrieval.write(entries);
+    savedSearches = window.morrowMailRetrieval.read();
+    return true;
+  } catch {
+    retrievalNotice("Could not " + message + ". Check this profile’s storage and try again.");
+    return false;
+  }
+}
+
+function editSavedSearch(rename) {
+  const entry = rename ? savedSearches.find(item => item.id === savedSearchId) : null;
+  const form = $("saved-search-form");
+  form.dataset.rename = entry?.id || "";
+  form.hidden = false;
+  const input = $("saved-search-name");
+  input.value = entry?.name || "";
+  $("saved-search-confirm").textContent = entry ? "Rename search" : "Save search";
+  input.focus();
+  input.select();
+}
+
+function finishSavedSearchEdit() {
+  const form = $("saved-search-form");
+  const name = $("saved-search-name").value.trim().replace(/\s+/g, " ");
+  if (!name) { retrievalNotice("Enter a name for this search."); return; }
+  const existing = savedSearches.find(item => item.id === form.dataset.rename);
+  if (!existing && $("saved-search-add").hidden) return;
+  if (!existing && (savedSearches.length >= 200 || savedSearches.filter(item => item.accountId === state.searchAccountId).length >= 50)) {
+    retrievalNotice("Delete a saved search before adding another.");
+    return;
+  }
+  const entry = existing ? { ...existing, name } : {
+    id: crypto.randomUUID(), name, accountId: state.searchAccountId, folderId: state.searchFolderId,
+    query: state.query, ...state.searchDateRange, toMeOnly: state.toMeOnly,
+  };
+  if (!setSavedSearches(existing ? savedSearches.map(item => item.id === existing.id ? entry : item) : [...savedSearches, entry], "save the search")) return;
+  savedSearchId = entry.id;
+  form.hidden = true;
+  paintSavedSearchControls();
+  $("saved-search-run").focus();
+  retrievalNotice(existing ? "Search renamed." : "Search saved.");
+}
+
+function runSavedSearch() {
+  const entry = savedSearches.find(item => item.id === savedSearchId);
+  if (!entry) return;
+  $("search-query").value = entry.query;
+  $("search-date-from").value = entry.dateFrom;
+  $("search-date-through").value = entry.dateThrough;
+  pendingSavedScope = { accountId: entry.accountId, folderId: entry.folderId, toMeOnly: entry.toMeOnly };
+  if (!searchScopeAvailable(entry.accountId, entry.folderId)) {
+    paintSavedSearchControls();
+    retrievalNotice("This saved search’s mailbox or folder is unavailable. Choose a scope, then submit Search.");
+    $(mailAccounts().some(account => account.id === entry.accountId) ? "search-folder" : "search-account").focus();
+    return;
+  }
+  return applySearch();
+}
+
+async function showSearchResultInFolder(email) {
+  if (!state.query || !email?.id) return;
+  const reveal = ++revealGeneration;
+  const navigation = mailboxNavigationGen;
+  const gen = listGen;
+  const current = () => reveal === revealGeneration && navigation === mailboxNavigationGen && gen === listGen && state.view === "mail";
+  if (!email.accountId || !email.folderId || !searchScopeAvailable(email.accountId, email.folderId)) {
+    retrievalNotice("This message’s folder is no longer available in downloaded mail.");
+    return;
+  }
+  try {
+    const params = { accountId: email.accountId, folderId: email.folderId, revealId: email.id,
+      cacheOnly: true, limit: LIST_PAGE_SIZE, ...state.listSort };
+    // Keep the search intact until the exact identity is present in a cached
+    // folder page. Bound the work for very deep folders.
+    for (let offset = 0; offset < LIST_PAGE_SIZE * 32; offset += LIST_PAGE_SIZE) {
+      const page = await call("mail:listFromCache", { ...params, offset });
+      if (!current()) {
+        if (reveal === revealGeneration && state.view === "mail" && state.query) {
+          retrievalNotice("The search changed while locating this message. Try Show in folder again.");
+        }
+        return;
+      }
+      if (page.emails.some(row => row.id === email.id && row.accountId === email.accountId && row.folderId === email.folderId)
+          && searchScopeAvailable(email.accountId, email.folderId) && !optimisticRemovals.has(email.id)) {
+        const selected = selectFolder(email.accountId, email.folderId, { offset, page });
+        const row = visibleMessageRows.get(email.id)?.row;
+        row?.querySelector("button.message")?.focus({ preventScroll: true });
+        row?.scrollIntoView({ block: "nearest" });
+        await selected;
+        return;
+      }
+      if (!page.hasMoreInCache) break;
+      if (page.nextCursor) params.pageCursor = page.nextCursor;
+    }
+    retrievalNotice("This message could not be located in the downloaded folder pages. Search results are still open.");
+  } catch (error) {
+    if (current()) retrievalNotice(error.message || "This downloaded folder is unavailable.");
+  }
+}
+
+function wireSavedSearch() {
+  $("search-account").addEventListener("change", () => {
+    const accountId = $("search-account").value;
+    if (pendingSavedScope || !searchScopeAvailable(accountId, "")) {
+      pendingSavedScope = { ...pendingSavedScope, accountId, folderId: "" };
+      paintSavedSearchControls();
+      return;
+    }
+    state.searchAccountId = accountId;
+    state.searchFolderId = "";
+    $("saved-search-form").hidden = true;
+    if (localFilterSearchOrigin) {
+      localFilterSearchOrigin.searchAccountId = accountId;
+      localFilterSearchOrigin.searchFolderId = "";
+    }
+    if (state.query) applySearch();
+    else paintSearchCoverage(state.emails);
+  });
+  $("search-folder").addEventListener("change", () => {
+    const folderId = $("search-folder").value;
+    if (pendingSavedScope) pendingSavedScope = { ...pendingSavedScope, folderId };
+    else {
+      state.searchFolderId = folderId;
+      if (state.query) applySearch();
+    }
+  });
+  $("saved-search").addEventListener("change", () => { savedSearchId = $("saved-search").value; $("saved-search-form").hidden = true; });
+  $("saved-search").addEventListener("keydown", event => {
+    if (event.key === "Enter" && savedSearchId) { event.preventDefault(); runSavedSearch(); }
+  });
+  $("saved-search-run").addEventListener("click", runSavedSearch);
+  $("saved-search-add").addEventListener("click", () => editSavedSearch(false));
+  $("saved-search-rename").addEventListener("click", () => editSavedSearch(true));
+  $("saved-search-cancel").addEventListener("click", () => { $("saved-search-form").hidden = true; });
+  $("saved-search-form").addEventListener("submit", event => { event.preventDefault(); finishSavedSearchEdit(); });
+  $("saved-search-delete").addEventListener("click", () => {
+    if (setSavedSearches(savedSearches.filter(item => item.id !== savedSearchId), "delete the search")) {
+      $("saved-search-form").hidden = true;
+      paintSavedSearchControls();
+      ($("saved-search-run").disabled ? $("search-account") : $("saved-search-run")).focus();
+      retrievalNotice("Search deleted.");
+    }
+  });
+}
+
 function paintSearchCoverage(shown) {
   paintLocalFilterSearch();
   const filter = currentListFilter();
@@ -8739,19 +9021,12 @@ function paintSearchCoverage(shown) {
   const dates = state.searchDateRange;
   const dateLabel = $("search-dates-summary");
   if (dateLabel) dateLabel.textContent = dates ? `Search dates: ${dates.dateFrom || "Any start"} to ${dates.dateThrough || "Any end"}` : "Search dates";
-  const scope = $("search-scope");
-  scope.hidden = !state.query;
-  const picker = $("search-account");
-  const key = JSON.stringify(mailAccounts().map(account => [account.id, accountLabel(account)]));
-  if (key !== searchAccountKey) {
-    searchAccountKey = key;
-    picker.replaceChildren(option("", "All connected accounts"));
-    for (const account of mailAccounts()) picker.appendChild(option(account.id, accountLabel(account)));
-  }
-  picker.value = state.searchAccountId;
-  const account = mailAccounts().find((row) => row.id === state.searchAccountId);
+  paintSavedSearchControls();
+  const account = mailAccounts().find(row => row.id === state.searchAccountId);
+  const folder = state.searchFolderId
+    ? " · " + (retrievalFolderPaths(account).get(state.searchFolderId) || "Folder unavailable") : "";
   $("list-coverage").textContent = state.query
-    ? `Search downloaded mail · ${account ? accountLabel(account) : "All connected accounts"} · ${state.emails.length} returned (up to 100) · ${shown.length} shown`
+    ? `Search downloaded mail · ${account ? accountLabel(account) : state.searchAccountId ? "Mailbox unavailable" : "All connected accounts"}${folder} · ${state.emails.length} returned (up to 100) · ${shown.length} shown`
     : state.outbox ? `${shown.length} shown of ${state.emails.length} loaded Outbox messages`
     : state.listFilterError ? "Could not filter downloaded mail. Change the filter or refresh to retry."
     : state.listLoading ? "Filtering downloaded mail…"
@@ -8759,7 +9034,7 @@ function paintSearchCoverage(shown) {
   $("list-filter").placeholder = state.query ? "Filter returned results" : state.outbox ? "Filter loaded Outbox"
     : accountDraftsFolder() ? "Filter drafts by To or text" : "Filter downloaded view";
   $("list-filter").setAttribute("aria-label", $("list-filter").placeholder);
-  $("list-coverage").hidden = !state.query && !filter && !activeRecipientFilter();
+  $("list-coverage").hidden = !state.query && !filter && !activeRecipientFilter() && !state.hasFilesOnly;
   const chip = $("filter-chip");
   chip.hidden = !filter;
   chip.textContent = "Filter: " + filter + " × Clear filter";
@@ -8852,6 +9127,8 @@ function renderList() {
     const listQuery = currentListFilter();
     if (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) {
       empty.textContent = "Connect a mailbox to download messages here.";
+    } else if (!state.query && !state.outbox && state.hasFilesOnly && !listQuery) {
+      empty.textContent = state.listFilterError ? "Could not filter downloaded mail. Clear Has files to retry." : "No downloaded messages with files in this view.";
     } else if (listQuery) {
       empty.textContent = state.listFilterError ? "Could not filter downloaded mail. Change the filter or refresh to retry."
         : state.listLoading ? "Filtering downloaded mail…" : state.query || state.outbox
@@ -8877,19 +9154,28 @@ function renderList() {
   } else {
     let previous = columnHeader;
     const selected = new Set(state.selectedIds);
+    const columns = visibleMailColumns();
+    const columnKey = columns.join(",");
+    const mailboxes = new Map(mailAccounts().map(mailbox => [mailbox.id, mailbox]));
+    const locations = columns.includes("location") ? new Map([...mailboxes].map(([id, mailbox]) =>
+      [id, retrievalFolderPaths(mailbox)])) : null;
     for (const email of shown) {
       const key = email.accountId + "\0" + email.id;
       // Compare displayed fields only: bodies and attachments can be large.
       // Retained rows keep keyboard focus and read the latest message for actions.
-      const mailbox = state.accounts.find((item) => item.id === email.accountId);
+      const mailbox = mailboxes.get(email.accountId);
+      const location = locations
+        ? (mailbox ? accountLabel(mailbox) : "Mailbox unavailable") + " · "
+          + (locations.get(email.accountId)?.get(email.folderId) || "Folder unavailable")
+        : "";
       const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, email.date,
-        email.unread, !!state.query, state.allInbox, state.outbox, visibleMailColumns().join(","),
+        email.unread, !!state.query, state.allInbox, state.outbox, columnKey, location,
         state.allInbox && mailbox ? accountLabel(mailbox) : "",
         state.query && mailbox ? mailbox.email : "",
         state.prefs.timeFormat, state.prefs.dateFormat]);
       let cached = messageRows.get(key);
       if (!cached || cached.stamp !== stamp) {
-        const row = messageRow(email);
+        const row = messageRow(email, mailbox, columns, location);
         if (cached) cached.row.replaceWith(row);
         cached = { row, stamp, starred: !!email.isStarred, replied: email.replied, forwarded: email.forwarded, hasAttachments: email.hasAttachments === true,
           selected: selected.has(email.id), current: readerCurrentId() === email.id };
@@ -12871,10 +13157,10 @@ function noteMailListLoaded(gen) {
 
 function currentMailListScope() {
   return JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly,
-    state.query ? state.searchDateRange : activeRecipientFilter()]);
+    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), state.hasFilesOnly]]);
 }
 
-async function loadList(fromNetwork, requestedOffset) {
+async function loadList(fromNetwork, requestedOffset, { cacheOnly, resolvedPage } = {}) {
   clearTimeout(listFilterTimer);
   listFilterTimer = null;
   state.listFilterError = false;
@@ -12921,6 +13207,7 @@ async function loadList(fromNetwork, requestedOffset) {
       const request = mailListRequest(state);
       const data = await call(request.channel, request.params);
       if (gen !== listGen) return null;
+      completedSearchScope = currentMailListScope();
       state.emails = takeEmails(Array.isArray(data) ? data : []);
       state.listLoading = false;
       renderList();
@@ -12935,13 +13222,15 @@ async function loadList(fromNetwork, requestedOffset) {
       noteMailListLoaded(gen);
       return null;
     }
-    let offset = scopeChanged || filterChanged ? 0 : requestedOffset == null ? state.listOffset : requestedOffset;
+    let offset = resolvedPage ? requestedOffset : scopeChanged || filterChanged ? 0 : requestedOffset == null ? state.listOffset : requestedOffset;
     const pageCursor = state.listCursors.find(entry => entry.offset === offset)?.cursor;
     const retainIds = unreadRetainIds();
     const request = mailListRequest({
       listFilter,
       listSort: state.listSort,
       toMeOnly: state.toMeOnly,
+      hasFilesOnly: state.hasFilesOnly,
+      cacheOnly,
       recipientFilter: activeRecipientFilter(),
       allInbox: state.allInbox,
       aggregateView: aggregateMailView(),
@@ -12955,7 +13244,7 @@ async function loadList(fromNetwork, requestedOffset) {
       offset,
       pageCursor,
     });
-    let data = await call(request.channel, request.params);
+    let data = resolvedPage || await call(request.channel, request.params);
     if (gen !== listGen) return null;
     // Deleting the last page or provider changes can shrink the cached list.
     if (offset > 0 && Number.isFinite(data?.total) && offset >= data.total) {
@@ -12964,6 +13253,8 @@ async function loadList(fromNetwork, requestedOffset) {
         listFilter,
         listSort: state.listSort,
         toMeOnly: state.toMeOnly,
+        hasFilesOnly: state.hasFilesOnly,
+        cacheOnly,
         recipientFilter: activeRecipientFilter(),
         allInbox: state.allInbox,
         aggregateView: aggregateMailView(),
@@ -13015,7 +13306,7 @@ async function loadList(fromNetwork, requestedOffset) {
     return data;
   } catch (error) {
     if (gen === listGen && scopeChanged && state.allInbox) state.listScope = "";
-    if (gen === listGen && listFilter && !state.query && !state.outbox) {
+    if (gen === listGen && (listFilter || cacheOnly || state.hasFilesOnly) && !state.query && !state.outbox) {
       state.listFilterError = true;
       state.listLoading = false;
       renderList();
@@ -14536,6 +14827,7 @@ function wireSelection() {
     applySearch();
   });
   $("list-to-me").addEventListener("click", () => guard(toggleToMeFilter));
+  $("list-has-files").addEventListener("click", () => guard(toggleHasFilesFilter));
   $("recipient-filter-form")?.addEventListener("submit", event => {
     event.preventDefault();
     guard(applyRecipientFilter);
@@ -14551,13 +14843,7 @@ function wireSelection() {
     if (state.query) guard(() => loadList(false, 0));
     else paintSearchCoverage(state.emails);
   });
-  $("search-account").addEventListener("change", () => {
-    state.searchAccountId = $("search-account").value;
-    if (localFilterSearchOrigin) {
-      localFilterSearchOrigin.searchAccountId = state.searchAccountId;
-      applySearch();
-    } else guard(applySearch);
-  });
+  wireSavedSearch();
   const bar = $("selection-actions");
   if (!bar || bar.childElementCount) return;
   const mail = ["M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M22 6l-10 7L2 6"];
@@ -15111,7 +15397,7 @@ async function selectFolderFromControl(accountId, folderId) {
   return selectFolder(accountId, folderId);
 }
 
-async function selectFolder(accountId, folderId) {
+async function selectFolder(accountId, folderId, reveal = null) {
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
@@ -15125,6 +15411,11 @@ async function selectFolder(accountId, folderId) {
   state.accountId = accountId;
   defaultMailSearchScope(accountId);
   state.folderId = folderId;
+  if (reveal) {
+    state.hasFilesOnly = false;
+    state.toMeOnly = false;
+    state.recipientFilter = null;
+  }
   state.query = "";
   $("search-query").value = "";
   clearListFilterInput();
@@ -15139,7 +15430,8 @@ async function selectFolder(accountId, folderId) {
   const live = isLive(selectedAccount()) && selectedFolderNode()?.syncs !== false;
   if (!undoOpIds && !sendTimer) showStatus("");
   // Paint downloaded mail before waiting for IMAP or provider APIs.
-  await loadList();
+  await loadList(false, reveal?.offset, { resolvedPage: reveal?.page });
+  if (reveal) return;
   if (state.accountId !== accountId || state.folderId !== folderId) return;
   if (live) loadList(true).then(() => {
     if (state.accountId === accountId && state.folderId === folderId) paintSyncControl();
@@ -15512,6 +15804,20 @@ async function applySearch() {
     $("search-date-through").focus();
     return;
   }
+  const scope = pendingSavedScope || { accountId: state.searchAccountId, folderId: state.searchFolderId };
+  if (query && !searchScopeAvailable(scope.accountId, scope.folderId)) {
+    retrievalNotice("The search mailbox or folder is unavailable. Choose a scope, then submit Search.");
+    return;
+  }
+  if (query && pendingSavedScope) {
+    state.searchAccountId = scope.accountId;
+    state.searchFolderId = scope.folderId;
+    if (typeof scope.toMeOnly === "boolean") state.toMeOnly = scope.toMeOnly;
+  }
+  pendingSavedScope = null;
+  completedSearchScope = "";
+  $("retrieval-status").textContent = "";
+  $("saved-search-form").hidden = true;
   state.searchDateRange = dateFrom || dateThrough ? { dateFrom, dateThrough } : null;
   const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
@@ -15553,7 +15859,7 @@ function onEmailsUpdated(payload) {
   if (state.outbox) return;
   const request = mailListRequest({
       listSort: state.listSort, allInbox: state.allInbox, aggregateView: aggregateMailView(), accountId: state.accountId, folderId: state.folderId,
-    accounts: state.accounts, query: state.query, searchAccountId: state.searchAccountId });
+    accounts: state.accounts, query: state.query, searchAccountId: state.searchAccountId, searchFolderId: state.searchFolderId });
   const params = request.params || {};
   if (payload?.accountId) {
     if (params.accountId && params.accountId !== payload.accountId) return;
