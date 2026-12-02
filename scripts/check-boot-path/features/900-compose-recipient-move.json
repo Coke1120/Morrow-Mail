@@ -2,5 +2,5 @@
   "compose-recipient-move",
   "Move recipients between fields",
   "Mail",
-  "In Compose, choose Move recipient, then select the source field, a complete address, and To, Cc, or Bcc as the destination. Confirm the move to keep the display name and other recipients. If the destination already contains that address, explicitly replace its entry or cancel. Use Undo recipient move to reverse the latest move before editing either affected field."
+  "In Compose, choose Move recipient, then select the source field, a complete address, and To, Cc, or Bcc as the destination. Confirm the move to keep the display name, address comments, and other recipients. If the destination already contains that address, explicitly replace its entry or cancel. Use Undo recipient move to reverse the latest move before editing either affected field."
 ]

@@ -8,6 +8,8 @@ const path = require("node:path");
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 const { createComposeHost, CHANNELS } = require("../host/compose-window");
 const parseAddress = require("nodemailer/lib/addressparser");
+const { simpleParser } = require("mailparser");
+const { buildRaw } = require("../host/mail/remote");
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-compose-move-"));
 app.setPath("userData", temp);
@@ -74,6 +76,12 @@ async function receipt(win, expected) {
   assert.deepEqual(fields.map(id => payload[id] || ""), expected);
   await activate(win, "compose-preview-cancel");
   await until(win, '!document.getElementById("compose-preview").open');
+  return payload;
+}
+
+async function mimeRecipients(payload) {
+  const message = await simpleParser(await buildRaw({ ...payload, keepBcc: true }));
+  return fields.map(field => (message[field]?.value || []).map(row => row.address));
 }
 
 async function main() {
@@ -155,13 +163,44 @@ async function main() {
   assert.deepEqual(parseAddress((await values(second))[2])[0], { address: "guest@example.test", name: "Guest Name" });
   await activate(second, move("undo"));
   await receipt(second, group);
-  await run(second, '$("compose").close(); showFeatures()');
-  assert.match(await run(second, '$("features-panel").textContent'), /Move recipients between fields/);
+  second.destroy();
+
+  const prefixComment = "(Sales)alex@example.test";
+  const namedComment = "Alex (Sales) <alex@example.test>";
+  const neighbor = "next@example.test (Sales, Q2)";
+  for (const [destination, source] of [
+    [prefixComment, "alex@example.test"],
+    ["alex@example.test", namedComment],
+  ]) {
+    const original = [destination + ", keep@example.test", source + ", " + neighbor, ""];
+    const win = await draft("Recipient comments", original);
+    assert.deepEqual(await mimeRecipients({ to: original[0], cc: original[1] }),
+      [["alex@example.test", "keep@example.test"], ["alex@example.test", "next@example.test"], []]);
+    await start(win, "C", "cc", "A", "0", "T", "to");
+    assert.equal(await run(win, `${get(move("confirm"))}.textContent`), "Replace in To");
+    assert.match(await run(win, `${get(move("status"))}.textContent`), /already contains this address/);
+    await key(win, "Escape");
+    await until(win, `!${get("compose-recipient-move")}.open`);
+    assert.deepEqual(await values(win), original);
+    await start(win, "C", "cc", "A", "0", "T", "to");
+    await activate(win, move("confirm"));
+    const moved = [source + ", keep@example.test", neighbor, ""];
+    assert.deepEqual(await values(win), moved, "retain the selected recipient spelling and adjacent addresses");
+    const payload = await receipt(win, moved);
+    assert.deepEqual(await mimeRecipients(payload),
+      [["alex@example.test", "keep@example.test"], ["next@example.test"], []]);
+    await activate(win, move("undo"));
+    assert.deepEqual(await values(win), original, "undo restores comments and spacing");
+    await receipt(win, original);
+    await run(win, '$("compose").close(); showFeatures()');
+    assert.match(await run(win, '$("features-panel").textContent'), /Move recipients between fields/);
+    win.destroy();
+  }
   assert.deepEqual(ipc.filter(channel => channel !== "host:aiGetConfig"
     && /^(mail:.*(send|draft|schedule)|host:ai|aiDraftWrite:)/i.test(channel)), []);
   assert.deepEqual(network, []);
   console.log("compose-recipient-move-electron-ok", process.platform, process.versions.electron,
-    "keyboard Cc→To and To→Bcc, named addresses, neighbors, duplicate cancel/replace, undo, Preview Send, Features, zero sends/outbound");
+    "keyboard Cc→To and To→Bcc, named and commented addresses, MIME identity, neighbors, duplicate cancel/replace, undo, Preview Send, Features, zero sends/outbound");
 }
 
 const deadline = setTimeout(() => { console.error("Electron acceptance test timed out."); finish(1); }, 20000);

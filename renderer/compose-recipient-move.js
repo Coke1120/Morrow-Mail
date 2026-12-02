@@ -6,11 +6,20 @@
   let refresh = () => {};
 
   function mailboxes(value) {
+    // MIME treats comments as whitespace. Mask them without moving any offsets
+    // so edits still use the exact original text, including display names.
+    let malformed = false;
+    const header = value.replace(/"(?:[^"\\]|\\.)*"|\((?:[^()\\]|\\.)*\)|["()\\]/g, token => {
+      if (token.length === 1) malformed = true;
+      return token.startsWith("(") ? " ".repeat(token.length) : token;
+    });
+    if (malformed) return null;
+
     const rows = [];
-    for (const range of window.morrowRecipientSuggest.recipientRanges(value, { trailingComments: true })) {
+    for (const range of window.morrowRecipientSuggest.recipientRanges(header)) {
       const text = value.slice(range.start, range.end).trim();
       if (!text) continue;
-      const prefix = range.mailboxEnd === undefined ? text : value.slice(range.start, range.mailboxEnd).trim();
+      const prefix = header.slice(range.start, range.end).trim();
       const named = /^(?:[^"<>()@:;]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(prefix);
       const mailbox = named ? named[1] : prefix;
       const email = /[<>\p{Cc}\p{Cf}]/u.test(mailbox) ? "" : window.morrowComposePolicy.address(mailbox);
