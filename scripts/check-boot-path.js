@@ -1483,7 +1483,10 @@ assert.strictEqual(pdfPreviewError({ name: "AbortError" }), "");
 assert.ok(functionSource(appJs, "loadPdfPreview").includes("./pdf-preview.bundle.js"));
 assert.ok(functionSource(appJs, "clearAttachmentPreview").includes("attachmentPreviewAbort"));
 assert.ok(!appJs.includes("attachment-preview-frame"));
-const attachmentPreviewKind = extractFunction(appJs, "attachmentPreviewKind");
+const attachmentPreviewKind = new Function("window",
+  `${functionSource(appJs, "attachmentPreviewKind")}; return attachmentPreviewKind;`)({
+  morrowAttachmentDataKind: require("../shared/attachment-data-kind"),
+});
 assert.strictEqual(attachmentPreviewKind({ mimeType: "image/png", filename: "a.png" }), "image");
 assert.strictEqual(attachmentPreviewKind({ mimeType: "image/jpeg", filename: "a.jpg" }), "image");
 assert.strictEqual(attachmentPreviewKind({ mimeType: "application/pdf", filename: "a.pdf" }), "pdf");
@@ -1491,7 +1494,9 @@ assert.strictEqual(attachmentPreviewKind({ mimeType: "application/octet-stream",
 assert.strictEqual(attachmentPreviewKind({ filename: "photo.jpeg" }), "image");
 assert.strictEqual(attachmentPreviewKind({ mimeType: "text/plain", filename: "notes.pdf" }), "");
 assert.strictEqual(attachmentPreviewKind({ mimeType: "image/svg+xml", filename: "mark.svg" }), "");
-assert.strictEqual(attachmentPreviewKind({ mimeType: "application/zip", filename: "files.zip" }), "");
+assert.strictEqual(attachmentPreviewKind({ mimeType: "application/zip", filename: "files.zip" }), "zip");
+assert.strictEqual(attachmentPreviewKind({ mimeType: "text/csv", filename: "rows.csv" }), "csv");
+assert.strictEqual(attachmentPreviewKind({ mimeType: "application/octet-stream", filename: "rows.tsv" }), "tsv");
 const attachmentBytes = extractFunction(appJs, "attachmentBytes");
 assert.deepStrictEqual(Array.from(attachmentBytes(null)), []);
 assert.deepStrictEqual(Array.from(attachmentBytes(Uint8Array.from([1, 2]))), [1, 2]);
