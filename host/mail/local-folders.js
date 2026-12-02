@@ -10,6 +10,7 @@ const { simpleParser } = require("mailparser");
 const { recipientHeaders } = require("./recipient-headers");
 const composePolicy = require("../../shared/compose-policy");
 const decoding = require("./mime-decoding");
+const { dateBounds, dateConditions } = require("./search-date-range");
 const listFilter = require("./list-filter");
 
 const ACCOUNT_ID = "__morrow_local__";
@@ -225,13 +226,15 @@ function createLocalStore(file, { database = Database } = {}) {
     return save(digest(JSON.stringify([id, existing.raw_sha])), destination, { raw: existing.raw, info, body, files }, message(id));
   }
   function search(params = {}) {
+    const dates = dateConditions(dateBounds(params), "json_extract(info,'$.date')", "json_extract(info,'$.dateSource')");
     const query = searchText(params.query).trim();
     if (!query) return [];
     const rows = sql.prepare(`SELECT id FROM messages WHERE
-      (instr(morrow_local_search_text(json_extract(info,'$.subject')),@query)>0 OR instr(morrow_local_search_text(json_extract(info,'$.from')),@query)>0
-      OR instr(morrow_local_search_text(json_extract(info,'$.to')),@query)>0 OR instr(morrow_local_search_text(json_extract(body,'$.textBody')),@query)>0)
+      (instr(morrow_local_search_text(json_extract(info,'$.subject')),?)>0 OR instr(morrow_local_search_text(json_extract(info,'$.from')),?)>0
+      OR instr(morrow_local_search_text(json_extract(info,'$.to')),?)>0 OR instr(morrow_local_search_text(json_extract(body,'$.textBody')),?)>0)
       ${params.filterToMe ? "AND json_extract(info,'$.toMe')=1" : ""}
-      ORDER BY ${ordering(params)} LIMIT 100`).all({ query });
+      ${dates.clauses.length ? "AND " + dates.clauses.join(" AND ") : ""}
+      ORDER BY ${ordering(params)} LIMIT 100`).all(query, query, query, query, ...dates.params);
     return rows.map(row => message(row.id, false));
   }
   function ordering(params) {

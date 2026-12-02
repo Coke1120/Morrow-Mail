@@ -1179,6 +1179,16 @@ function queryFrom(params) {
     out.folderId = null;
     out.mailboxes = null;
   }
+  const recipient = query.exactRecipient;
+  if (recipient && ["to", "cc", "either"].includes(recipient.field)) {
+    const { bareAddress } = require("./sender-header");
+    const address = bareAddress(recipient.address);
+    const folder = out.accountId && out.folderId && db.folderByPath(out.accountId, out.folderId);
+    if (address && (query.aggregateView === "sent"
+        || ["inbox", "sentitems"].includes(folder?.well_known) || folder?.path.toUpperCase() === "INBOX")) {
+      out.exactRecipient = { address, field: recipient.field };
+    }
+  }
   out = virtuals.apply(out);
   if (!out.folderKey && out.folderId && !out.accountId && KEY_TO_WELL[out.folderId]) {
     out.folderKey = out.folderId;
@@ -1238,7 +1248,7 @@ function listPayload(params) {
   // A named folder combined with explicit mailbox pairs can repeat a row
   // across SQL branches. Keep the database's independent count for that form.
   const namedFolder = query.folderId || (query.folderKey && query.folderKey !== "primary");
-  const firstFilterPage = query.listFilter && offset === 0 && query.limit === 200
+  const firstFilterPage = (query.listFilter || query.exactRecipient) && offset === 0 && query.limit === 200
     && !(namedFolder && query.mailboxes?.length)
     ? db.selectMessages(query, { headersOnly: true, now }) : null;
   const completePage = firstFilterPage !== null && firstFilterPage.length < query.limit;
@@ -1247,7 +1257,7 @@ function listPayload(params) {
     oldest: firstFilterPage.length ? Math.min(...firstFilterPage.map(row => row.list_sort_ts)) : null,
   } : db.messageSummary(query, { now });
   const cursor = query.pageCursor;
-  const cursorEligible = !query.listFilter && (!query.sortBy || query.sortBy === "date") && query.sortDirection !== "asc" && !query.filterUnread && !query.filterFlagged && typeof query.filterAttachments !== "boolean" && !query.beforeTs;
+  const cursorEligible = !query.listFilter && !query.exactRecipient && (!query.sortBy || query.sortBy === "date") && query.sortDirection !== "asc" && !query.filterUnread && !query.filterFlagged && typeof query.filterAttachments !== "boolean" && !query.beforeTs;
   const cursorValid = cursorEligible && cursor && cursor.version === summary.version && cursor.offset === offset
     && Number.isSafeInteger(cursor.ts) && typeof cursor.id === "string" && cursor.id.length > 0 && cursor.id.length <= 200;
   const pageQuery = cursorValid ? { ...query, offset: 0, beforeMessage: { ts: cursor.ts, id: cursor.id } } : query;
@@ -1292,7 +1302,7 @@ function listPayload(params) {
 
 function cachedList(params) {
   const payload = listPayload(params);
-  scheduleVisibleBodyPrefetch(payload.emails);
+  if (!params?.exactRecipient) scheduleVisibleBodyPrefetch(payload.emails);
   return { ...payload, sync: publicSync(params) };
 }
 
@@ -3501,6 +3511,8 @@ function searchLocal(params) {
   const query = params || {};
   return listRows(db.searchMessages({
     query: query.query,
+    dateFrom: query.dateFrom,
+    dateThrough: query.dateThrough,
     sortBy: query.sortBy,
     sortDirection: query.sortDirection,
     accountId: query.accountId || null,

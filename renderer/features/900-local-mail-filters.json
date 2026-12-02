@@ -1,0 +1,6 @@
+{
+  "id": "local-mail-filters",
+  "title": "Search by date and filter by recipient",
+  "category": "Mail",
+  "blurb": "Set optional Search dates before submitting toolbar search. The dates include both endpoints in your local time zone and exclude unknown message dates. Clear dates without changing the search text. The selected downloaded-mail scope, including Local Folders, applies the range before returning results. In a connected Inbox or Sent view, Filter by recipient matches one full saved address in To, Cc or either, ignoring case and filtering before paging. Bcc and delivery headers are excluded. Clear recipient restores the view with its other filters, including To Me."
+}
