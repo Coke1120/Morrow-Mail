@@ -1,0 +1,237 @@
+"use strict";
+
+(() => {
+  const focusable = "button:not(:disabled), select:not(:disabled), input:not(:disabled), summary, [tabindex='0']";
+  const available = element => element && !element.closest("[hidden]") && element.getClientRects().length > 0;
+  let inbox, readerObserver;
+
+  function button(label, id) {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.className = "ghost compact-trigger";
+    node.textContent = label;
+    if (id) node.id = id;
+    return node;
+  }
+
+  function panel(id, label, actionKeys = false) {
+    const trigger = button(label, id + "-open");
+    const popup = document.createElement("div");
+    popup.id = id;
+    popup.className = "compact-menu";
+    popup.setAttribute("popover", "auto");
+    popup.setAttribute("role", "group");
+    popup.setAttribute("aria-labelledby", trigger.id);
+    trigger.setAttribute("aria-controls", popup.id);
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("popovertarget", popup.id);
+    popup.compactOpener = trigger;
+
+    const opened = () => popup.matches(":popover-open");
+    function position() {
+      const anchor = trigger.getBoundingClientRect();
+      const width = popup.offsetWidth;
+      popup.style.left = Math.max(8, Math.min(anchor.left, innerWidth - width - 8)) + "px";
+      const above = anchor.top - popup.offsetHeight - 4;
+      popup.style.top = (anchor.bottom + 4 + popup.offsetHeight <= innerHeight - 8
+        ? anchor.bottom + 4 : Math.max(8, above)) + "px";
+    }
+    function focusFirst() {
+      (popup.querySelector("[autofocus]") || [...popup.querySelectorAll(focusable)].find(available))?.focus();
+    }
+    function close(restore = false) {
+      if (opened()) popup.hidePopover();
+      if (restore && available(trigger)) trigger.focus({ preventScroll: true });
+    }
+    popup.addEventListener("toggle", () => {
+      trigger.setAttribute("aria-expanded", String(opened()));
+      if (opened()) position();
+    });
+    trigger.addEventListener("click", () => queueMicrotask(() => {
+      if (!opened()) return;
+      position();
+      focusFirst();
+    }));
+    trigger.addEventListener("keydown", event => {
+      if (event.key !== "ArrowDown") return;
+      event.preventDefault();
+      if (!opened()) trigger.click();
+      else focusFirst();
+    });
+    popup.addEventListener("keydown", event => {
+      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        close(true);
+        return;
+      }
+      if (!actionKeys || event.target.matches("input, select, textarea")) return;
+      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+        const actions = [...popup.querySelectorAll(focusable)].filter(available);
+        if (!actions.length) return;
+        event.preventDefault();
+        const index = actions.indexOf(document.activeElement);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? actions.length - 1
+          : (index + (event.key === "ArrowUp" ? -1 : 1) + actions.length) % actions.length;
+        actions[next].focus();
+      }
+      if (event.key !== "Tab") event.stopPropagation();
+    });
+    if (actionKeys) popup.addEventListener("click", event => {
+      const action = event.target.closest("button");
+      if (!action || action.disabled) return;
+      const focus = document.activeElement;
+      close(popup.contains(focus) || focus === document.body);
+    });
+    return { trigger, popup, opened, close, position };
+  }
+
+  function mountInbox() {
+    if (inbox || !HTMLElement.prototype.showPopover) return;
+    const get = id => document.getElementById(id);
+    const quick = get("list-filter");
+    const row = quick?.parentElement;
+    const form = get("search-form");
+    if (!row || !form) return;
+
+    const filters = panel("compact-filters", "Filters");
+    const search = panel("compact-search", "Search mail");
+    const searchInput = get("search-query");
+    searchInput.setAttribute("autofocus", "");
+    const recipient = get("recipient-filter");
+    const searchDates = get("search-dates");
+    const scope = get("search-scope");
+    for (const details of [recipient, scope]) details.open = true;
+    const filtersActions = document.createElement("div");
+    filtersActions.className = "compact-filter-options";
+    filtersActions.append(get("list-to-me"), get("list-has-files"));
+    filters.popup.append(filtersActions, recipient);
+    const submit = button("Search");
+    submit.type = "submit";
+    submit.classList.add("primary");
+    form.append(submit);
+    search.popup.append(form, scope, searchDates);
+    get("list-coverage").after(get("retrieval-status"), get("retrieval-cancel-reveal"));
+    const conditions = document.createElement("div");
+    conditions.className = "compact-conditions";
+    conditions.setAttribute("aria-label", "Active list filters");
+    conditions.hidden = true;
+    const chip = get("filter-chip");
+    const active = [
+      ["recipient", () => get("recipient-filter-clear").click()],
+      ["files", () => get("list-has-files").click()],
+      ["to-me", () => get("list-to-me").click()],
+    ].map(([key, clear]) => {
+      const node = button("", "compact-clear-" + key);
+      node.hidden = true;
+      node.addEventListener("click", () => { clear(); quick.focus(); });
+      return node;
+    });
+    chip.addEventListener("click", () => quick.focus());
+    conditions.append(chip, ...active);
+    row.insertBefore(filters.trigger, get("mail-columns-open"));
+    row.append(search.trigger);
+    row.after(conditions, filters.popup, search.popup);
+
+    let submitted = false;
+    document.addEventListener("submit", event => {
+      if (!event.defaultPrevented) return;
+      if (event.target.id === "recipient-filter-form" && !get("recipient-filter-error").textContent) filters.close(true);
+    });
+    // Arm before the form handler can finish a synchronous validation path.
+    form.addEventListener("submit", () => { submitted = search.opened(); }, true);
+    inbox = { search, searchInput, submitted: () => submitted, resetSubmit: () => { submitted = false; },
+      conditions, chip, active };
+  }
+
+  function paintInbox({ recipient, files, toMe }) {
+    if (!inbox) return;
+    const labels = [recipient, files ? "Has files" : "", toMe ? "To Me" : ""];
+    for (const [index, chip] of inbox.active.entries()) {
+      chip.hidden = !labels[index];
+      chip.textContent = labels[index] ? labels[index] + " ×" : "";
+      if (labels[index]) chip.setAttribute("aria-label", "Clear " + labels[index] + " filter");
+    }
+    inbox.conditions.hidden = inbox.chip.hidden && !labels.some(Boolean);
+  }
+
+  function openSearch() {
+    if (!inbox) return;
+    const { search, searchInput } = inbox;
+    if (!search.opened()) search.trigger.click();
+    searchInput.focus();
+  }
+
+  function searchFinished() {
+    if (!inbox?.submitted()) return;
+    inbox.resetSubmit();
+    inbox.search.close(true);
+  }
+
+  function focusTarget(element) {
+    const popup = element?.closest?.(".compact-menu");
+    return popup && !popup.matches(":popover-open") ? popup.compactOpener : element;
+  }
+
+  function mountReader(pane) {
+    if (!HTMLElement.prototype.showPopover) return;
+    readerObserver?.disconnect();
+    const bar = pane.querySelector(":scope > .reader-actions");
+    if (!bar || bar.classList.contains("compact-reader")) return;
+    const find = action => bar.querySelector('[data-action="' + action + '"]');
+    const reply = find("reply"), replyAll = find("reply-all"), forward = find("forward");
+    const archive = find("archive"), move = find("move"), trash = find("trash"), close = find("close-reader");
+    const summary = bar.querySelector(".reader-summary-actions");
+    const view = panel("compact-reader-view", "View", true);
+    const more = panel("compact-reader-more", "More", true);
+    const replies = panel("compact-reader-replies", "Reply options", true);
+    replies.trigger.textContent = "▾";
+    replies.trigger.setAttribute("aria-label", "Reply options");
+    if (replyAll) replies.popup.append(replyAll);
+    if (summary) {
+      more.popup.append(...[...summary.children].filter(node => ["summary", "retry-body"].includes(node.dataset.action)));
+      view.popup.append(summary);
+    }
+    for (const node of [find("timeline"), find("open-in-new-window")]) if (node) view.popup.append(node);
+    for (const node of [reply, forward, archive, move, trash, close]) node?.remove();
+    const actions = [...bar.children];
+    more.popup.append(...actions);
+    if (trash) {
+      const danger = document.createElement("div");
+      danger.className = "compact-delete";
+      danger.append(trash);
+      more.popup.append(danger);
+    }
+    const space = document.createElement("span");
+    space.className = "compact-reader-space";
+    const secondary = document.createElement("div");
+    secondary.className = "compact-reader-secondary";
+    const overflow = document.createElement("div");
+    overflow.className = "compact-reader-secondary";
+    more.popup.prepend(overflow);
+    if (reply) bar.append(reply, replies.trigger, replies.popup);
+    bar.append(secondary, space, view.trigger, view.popup, more.trigger, more.popup);
+    if (close) bar.append(close);
+    bar.classList.add("compact-reader");
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Message actions");
+    function layout() {
+      if (!bar.isConnected) { readerObserver?.disconnect(); return; }
+      const width = bar.clientWidth;
+      for (const [action, minimum] of [[forward, 340], [archive, 520], [move, 520]]) {
+        if (!action) continue;
+        const target = width < minimum ? overflow : secondary;
+        if (action.parentNode !== target) {
+          if (document.activeElement === action && target === overflow && !more.opened()) more.trigger.focus();
+          target.append(action);
+        }
+      }
+    }
+    layout();
+    readerObserver = new ResizeObserver(layout);
+    readerObserver.observe(bar);
+  }
+
+  const hasOpenPanel = () => !!document.querySelector(".compact-menu[popover]:popover-open");
+  window.morrowCompactMail = { mountInbox, paintInbox, openSearch, searchFinished, focusTarget, mountReader, hasOpenPanel };
+})();

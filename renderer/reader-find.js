@@ -188,7 +188,9 @@
       root = null;
       highlights.delete(ALL_MARKS);
       paint(false);
-      if (restoreFocus && savedFocus?.isConnected) savedFocus.focus({ preventScroll: true });
+      if (restoreFocus && savedFocus?.isConnected) {
+        (win.morrowCompactMail?.focusTarget(savedFocus) || savedFocus).focus({ preventScroll: true });
+      }
       savedFocus = null;
     }
     input.addEventListener("input", () => search());

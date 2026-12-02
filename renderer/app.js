@@ -9090,6 +9090,11 @@ function paintSearchCoverage(shown) {
   const chip = $("filter-chip");
   chip.hidden = !filter;
   chip.textContent = "Filter: " + filter + " × Clear filter";
+  const recipient = activeRecipientFilter();
+  window.morrowCompactMail?.paintInbox({
+    recipient: recipient ? ({ to: "To", cc: "Cc", either: "To or Cc" })[recipient.field] + ": " + recipient.address : "",
+    files: state.hasFilesOnly && hasFilesAvailable(), toMe: state.toMeOnly && !$("list-to-me").hidden,
+  });
 }
 
 function selectionScopeCopy(messages, source) {
@@ -9409,6 +9414,11 @@ function renderActions(pane, email) {
       readerButton("export-local", "Save EML", () => exportLocalMessage(email), strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"])));
     if (!isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
     bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email)));
+    if (window.morrowCompactMail) {
+      const reading = document.createElement("div");
+      reading.className = "reader-summary-actions";
+      bar.appendChild(reading);
+    }
     pane.appendChild(bar);
     const note = document.createElement("p"); note.className = "hint local-reader-note";
     note.textContent = "Stored on this computer · Available offline. Reply and AI actions are unavailable for local copies. Use Move / Copy to other mailbox to make a verified Copy in a supported connected destination. Connected Move is unavailable for Local Folders sources.";
@@ -10507,6 +10517,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   renderAttachments(pane, email);
   renderRemoteGate(pane, email);
   renderBody(pane, email);
+  window.morrowCompactMail?.mountReader(pane);
   window.morrowReaderPosition?.restore(pane, position);
   if (focus) {
     heading.tabIndex = -1;
@@ -13704,7 +13715,7 @@ function closeOrganizeMenu(restoreFocus = false) {
   menu.replaceChildren();
   const origin = organizeMenuOrigin;
   organizeMenuOrigin = null;
-  if (restoreFocus && origin?.isConnected) origin.focus();
+  if (restoreFocus && origin?.isConnected) (window.morrowCompactMail?.focusTarget(origin) || origin).focus();
 }
 
 function placeMenu(menu, x, y, origin = document.activeElement) {
@@ -16072,6 +16083,7 @@ async function applySearch() {
   }
   if (navigation !== mailboxNavigationGen || state.query !== query) return;
   showStatus("");
+  window.morrowCompactMail?.searchFinished();
 }
 
 let reloadAccounts = false;
@@ -21295,7 +21307,8 @@ function mailShortcutContext(event) {
   return {
     typing: !!editableField(event && event.target),
     dialog: !!top || undoPopoverOpen() || !!event?.target?.closest?.("#body-sync"),
-    menu: !!(menu && menu.hidden === false) || $("mail-view-menu")?.hidden === false,
+    menu: !!(menu && menu.hidden === false) || $("mail-view-menu")?.hidden === false
+      || window.morrowCompactMail?.hasOpenPanel() === true,
     topDialog: top && top.id ? top.id : "",
     mailOpen: !!mailShortcutTarget(),
     deleteAvailable: selection === null ? !!mailShortcutTarget() : selection.length > 0,
@@ -21360,6 +21373,7 @@ function openReaderCompose(kind, email = mailShortcutTarget(), selectedReplyQuot
 
 function focusMailSearch() {
   if (state.view !== "mail") showMail();
+  window.morrowCompactMail?.openSearch();
   const input = $("search-query");
   if (!input || typeof input.focus !== "function") return;
   input.focus();
@@ -31518,6 +31532,7 @@ function wireRecipientSuggest() {
 }
 
 function wire() {
+  if (!isReaderWindow() && !isComposeWindow() && !isTranslateWindow()) window.morrowCompactMail?.mountInbox();
   if (window.morrowBrainCompose) window.morrowBrainCompose.wire();
   readerAttachmentSaveList = window.morrowAttachmentSaveList?.mount({
     call, notify: showStatus, formatDate: value => shownWhen(new Date(value), true),
@@ -31647,7 +31662,7 @@ function wire() {
     showMail();
     const row = $("messages").querySelector(".message");
     if (row) row.focus();
-    else $("search-query").focus();
+    else focusMailSearch();
   });
   $("rail-agent").addEventListener("click", showAgent);
   $("rail-brain").addEventListener("click", () => openBrain("profile"));
