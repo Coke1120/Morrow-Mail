@@ -253,11 +253,11 @@ async function electron() {
     assert.equal(await value(richLocal, 'textarea[aria-label="Your unsaved edits · Subject"]'), "Operations note");
     assert.equal(await value(richLocal, 'textarea[aria-label="Newer saved draft · Subject"]'), "Operations note refreshed");
     const expectedWording = "Gate 7 09:00\nBefore break\n\n\nAfter break\n\nDifferent signature";
-    for (const heading of ["Your unsaved edits", "Newer saved draft"]) {
+    async function assertCopiedWording(win, heading, label, expected) {
       const selector = 'textarea[aria-label="' + heading + ' · Message"]';
-      assert.equal(await run(richLocal, `document.querySelector(${JSON.stringify(selector)}).parentElement.firstChild.textContent`), "Message");
-      assert.equal(await value(richLocal, selector), expectedWording);
-      await run(richLocal, `(() => {
+      assert.equal(await run(win, `document.querySelector(${JSON.stringify(selector)}).parentElement.firstChild.textContent`), label);
+      assert.equal(await value(win, selector), expected);
+      await run(win, `(() => {
         const area = document.querySelector(${JSON.stringify(selector)});
         area.focus(); area.select(); window.fixtureCopy = "";
         document.addEventListener("copy", event => {
@@ -265,13 +265,55 @@ async function electron() {
           event.preventDefault();
         }, { once: true });
       })()`);
-      richLocal.webContents.copy();
-      await until(richLocal, 'window.fixtureCopy === ' + JSON.stringify(expectedWording));
+      win.webContents.copy();
+      await until(win, 'window.fixtureCopy === ' + JSON.stringify(expected));
+    }
+    for (const heading of ["Your unsaved edits", "Newer saved draft"]) {
+      await assertCopiedWording(richLocal, heading, "Message", expectedWording);
     }
     assert.deepEqual(await rpc("fixture:row", { id: richId }), exactNewer);
     await click(richLocal, ".compose-draft-comparison button");
     await until(richLocal, '!document.querySelector(".compose-draft-comparison")');
     for (const win of [richDraft, richLocal, richNewer]) win.destroy();
+
+    const lineDraft = await open({ accountId, subject: "Gate notice", body: "Temporary wording" });
+    const lineId = await save(lineDraft);
+    const lineSaved = await rpc("fixture:row", { id: lineId });
+    const lineSeed = { accountId, draftId: lineId, draftRevision: await run(lineDraft, "state.draftRevision"),
+      subject: lineSaved.subject, body: lineSaved.text_body, htmlBody: lineSaved.html_body };
+    const split = await open(lineSeed);
+    const joined = await open(lineSeed);
+    async function replaceWithNativeInput(win, first, second) {
+      win.webContents.debugger.attach("1.3");
+      const command = (method, params) => win.webContents.debugger.sendCommand(method, params);
+      await run(win, `(() => {
+        const editor = $("compose-editor");
+        editor.focus();
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      })()`);
+      await command("Input.insertText", { text: first });
+      if (second === undefined) return;
+      const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+      await command("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r" });
+      await command("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
+      await command("Input.insertText", { text: second });
+    }
+    await replaceWithNativeInput(split, "Gate 7", "09:00");
+    assert.match(await run(split, '$("compose-editor").innerHTML'), /Gate 7<[^>]+>09:00/, "Native Enter creates a block boundary");
+    await replaceWithNativeInput(joined, "Gate 709:00");
+    await save(joined);
+    const exactJoined = await rpc("fixture:row", { id: lineId });
+    await click(split, "#compose-save");
+    await until(split, 'document.querySelector(".compose-draft-comparison")?.open');
+    await assertCopiedWording(split, "Your unsaved edits", "Message (changed)", "Gate 7\n09:00");
+    await assertCopiedWording(split, "Newer saved draft", "Message (changed)", "Gate 709:00");
+    assert.deepEqual(await rpc("fixture:row", { id: lineId }), exactJoined);
+    await click(split, ".compose-draft-comparison button");
+    await until(split, '!document.querySelector(".compose-draft-comparison")');
+    for (const win of [lineDraft, split, joined]) win.destroy();
 
     const scheduled = await open({ accountId, title: "London reminder", kind: "new", to: "interview@example.test", subject: "London reminder", body: "Interview" });
     scheduled.webContents.debugger.attach("1.3");
@@ -313,7 +355,7 @@ async function electron() {
       assert.ok((await text(shell, "#features-panel")).includes(name));
     }
     assert.deepEqual(outbound, []);
-    console.log(`compose-draft-tools-electron-ok: reuse ${reuseSteps} action vs manual subject/body copy ${manualSteps} (new + two copy/paste pairs); real SQLite conflicts/copy, identical rich wording and true changes; London/DST/queue; zero outbound`);
+    console.log(`compose-draft-tools-electron-ok: reuse ${reuseSteps} action vs manual subject/body copy ${manualSteps} (new + two copy/paste pairs); real SQLite conflicts/copy, identical rich wording, native Enter difference and exact copy; London/DST/queue; zero outbound`);
     exit = 0;
   } catch (error) {
     console.error(error.stack);

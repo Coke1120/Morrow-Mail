@@ -29,14 +29,36 @@
     // keeping table cells separate and retaining every explicit line break.
     const template = document.createElement("template");
     template.innerHTML = htmlBody;
-    const content = template.content;
-    for (const node of content.querySelectorAll("script, style, head, template")) node.remove();
-    for (const cell of content.querySelectorAll("td, th")) {
-      if (cell.nextElementSibling?.matches("td, th")) cell.after(" ");
+    const chunks = [];
+    let blockBreak = false;
+
+    function append(text) {
+      if (!text) return;
+      if (blockBreak && chunks.length && !chunks.at(-1).endsWith("\n")) chunks.push("\n");
+      blockBreak = false;
+      chunks.push(text);
     }
-    for (const block of content.querySelectorAll("p, div, tr, li, h1, h2, h3, h4, h5, h6, blockquote")) block.after("\n");
-    for (const line of content.querySelectorAll("br")) line.replaceWith("\n");
-    return content.textContent.replace(/\u00a0/g, " ").trim();
+
+    function visit(node) {
+      if (node.nodeType === 3) {
+        append(node.data);
+        return;
+      }
+      if (node.nodeType !== 1 || node.matches("script, style, head, template")) return;
+      if (node.matches("br")) {
+        append("\n");
+        return;
+      }
+      // Enter can put the next line in a div after an inline text node.
+      const block = node.matches("p, div, tr, li, h1, h2, h3, h4, h5, h6, blockquote");
+      if (block) blockBreak = true;
+      for (const child of node.childNodes) visit(child);
+      if (block) blockBreak = true;
+      if (node.matches("td, th") && node.nextElementSibling?.matches("td, th")) append(" ");
+    }
+
+    for (const child of template.content.childNodes) visit(child);
+    return chunks.join("").replace(/\u00a0/g, " ").trim();
   }
 
   function compare(local, saved, restoreFocus) {
