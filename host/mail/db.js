@@ -342,6 +342,14 @@ function migrate() {
     account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, due_at INTEGER NOT NULL, source_json TEXT NOT NULL,
     PRIMARY KEY (account_id, rfc_id)
   )`);
+  run(`CREATE TABLE IF NOT EXISTS personal_followups (
+    account_id TEXT NOT NULL, message_id TEXT NOT NULL, due_at INTEGER NOT NULL, label TEXT NOT NULL, source_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+  )`);
+  run(`CREATE TABLE IF NOT EXISTS sent_followup_history (
+    account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, cleared_at INTEGER NOT NULL, subject TEXT NOT NULL, reply_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, rfc_id)
+  )`);
   run(`CREATE TABLE IF NOT EXISTS reader_private_checklist (
     account_id TEXT NOT NULL, message_id TEXT NOT NULL, source_identity TEXT NOT NULL,
     item_id TEXT NOT NULL, excerpt TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
@@ -753,7 +761,7 @@ function removeAccount(id) {
     run("DELETE FROM scheduled_sends WHERE account_id = ?", [id]);
     run("DELETE FROM inbox_rules WHERE account_id = ?", [id]);
     run("DELETE FROM mail_actions WHERE account_id = ?", [id]);
-    for (const table of ["gmail_messages", "gmail_aliases", "gmail_sync", "mail_notification_state", "gmail_dispositions", "imap_dispositions", "sent_followups", "reader_private_checklist"]) run(`DELETE FROM ${table} WHERE account_id = ?`, [id]);
+    for (const table of ["gmail_messages", "gmail_aliases", "gmail_sync", "mail_notification_state", "gmail_dispositions", "imap_dispositions", "sent_followups", "personal_followups", "sent_followup_history", "reader_private_checklist"]) run(`DELETE FROM ${table} WHERE account_id = ?`, [id]);
     run("DELETE FROM accounts WHERE id = ?", [id]);
   });
 }
@@ -1682,7 +1690,7 @@ function sentFollowupSources(accountId, rfcId, bareId) {
 
 function sentFollowupReplies(accountId, rfcId, bareId) {
   return all(`SELECT id, account_id, folder_path, uid, uid_validity, gmail_id, is_draft, draft_pending,
-    from_addr, from_address, in_reply_to, recipient_headers_json, dsn_redraft_json
+    from_addr, from_address, rfc_message_id, in_reply_to, recipient_headers_json, dsn_redraft_json
     FROM messages WHERE account_id = ? AND in_reply_to IN (?, ?) AND is_draft = 0 LIMIT 201`, [accountId, rfcId, bareId]);
 }
 
@@ -1725,6 +1733,45 @@ function saveSentFollowup(accountId, rfcId, dueAt, source) {
 
 function deleteSentFollowup(accountId, rfcId) {
   transaction(() => run("DELETE FROM sent_followups WHERE account_id = ? AND rfc_id = ?", [accountId, rfcId]));
+}
+
+function allPersonalFollowups() {
+  return all("SELECT * FROM personal_followups ORDER BY due_at, account_id, message_id");
+}
+
+function personalFollowupById(accountId, id) {
+  return get("SELECT * FROM personal_followups WHERE account_id = ? AND message_id = ?", [accountId, id]);
+}
+
+function savePersonalFollowup(accountId, id, dueAt, label, source) {
+  transaction(() => run(`INSERT INTO personal_followups (account_id, message_id, due_at, label, source_json) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (account_id, message_id) DO UPDATE SET due_at = excluded.due_at, label = excluded.label`, [accountId, id, dueAt, label, source]));
+}
+
+function deletePersonalFollowup(accountId, id) {
+  transaction(() => run("DELETE FROM personal_followups WHERE account_id = ? AND message_id = ?", [accountId, id]));
+}
+
+function clearFollowupWithReply(saved, { clearedAt, subject, reply }, since, limit) {
+  transaction(() => {
+    run("DELETE FROM sent_followups WHERE account_id = ? AND rfc_id = ?", [saved.account_id, saved.rfc_id]);
+    run(`INSERT INTO sent_followup_history (account_id, rfc_id, cleared_at, subject, reply_json) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (account_id, rfc_id) DO UPDATE SET cleared_at = excluded.cleared_at, subject = excluded.subject, reply_json = excluded.reply_json`,
+      [saved.account_id, saved.rfc_id, clearedAt, subject, reply]);
+    run(`DELETE FROM sent_followup_history WHERE cleared_at < ? OR rowid IN
+      (SELECT rowid FROM sent_followup_history ORDER BY cleared_at DESC, rowid DESC LIMIT -1 OFFSET ?)`, [since, limit]);
+  });
+}
+
+function followupHistory(since) {
+  if (get("SELECT 1 FROM sent_followup_history WHERE cleared_at < ? LIMIT 1", [since])) {
+    transaction(() => run("DELETE FROM sent_followup_history WHERE cleared_at < ?", [since]));
+  }
+  return all("SELECT * FROM sent_followup_history ORDER BY cleared_at DESC, rowid DESC");
+}
+
+function followupReceiptById(accountId, id) {
+  return get("SELECT * FROM sent_followup_history WHERE account_id = ? AND rfc_id = ?", [accountId, id]);
 }
 
 function dsnForRetainedBody(prior, incoming) {
@@ -3266,6 +3313,13 @@ module.exports = {
   hasDueSentFollowup,
   saveSentFollowup,
   deleteSentFollowup,
+  allPersonalFollowups,
+  personalFollowupById,
+  savePersonalFollowup,
+  deletePersonalFollowup,
+  clearFollowupWithReply,
+  followupHistory,
+  followupReceiptById,
   pruneMissing,
   insertMessage,
   searchMessages,

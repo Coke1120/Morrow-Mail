@@ -9479,10 +9479,11 @@ function renderActions(pane, email) {
   menus.appendChild(localCopy);
   if (snooze) menus.append(snooze);
   const account = state.accounts.find(item => item.id === email.accountId);
-  const inSent = foldersOf(account).some(folder => folder.id === email.folderId
-    && canonicalFolderRole(folder.wellKnownName) === "sentitems");
-  if (!email.isDraft && inSent && email.to?.length === 1 && !email.cc?.length && !email.bcc?.length) {
+  const role = canonicalFolderRole(foldersOf(account).find(folder => folder.id === email.folderId)?.wellKnownName);
+  if (!email.isDraft && role === "sentitems" && email.to?.length === 1 && !email.cc?.length && !email.bcc?.length) {
     sentFollowups?.addReaderAction(menus, email);
+  } else if (isLive(account) && !email.isDraft && !email.outbox && !["sentitems", "drafts", "deleteditems", "junkemail"].includes(role)) {
+    sentFollowups?.addReaderAction(menus, email, true);
   }
   if (email.isDraft) {
     const resume = document.createElement("button");
@@ -32560,6 +32561,7 @@ async function boot() {
   setNavCollapsed(readNavCollapsed());
   watchNetwork();
   api.on("mail:accountsUpdated", onAccountsUpdated);
+  api.on("mail:accountsUpdated", () => sentFollowups?.refresh());
   api.on("mail:localFoldersUpdated", payload => {
     if (!payload?.account) return;
     state.localAccount = payload.account; rememberSelection(); renderAccounts();
