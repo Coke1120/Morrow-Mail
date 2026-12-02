@@ -1,0 +1,6 @@
+[
+  "reader-conversation-attachments",
+  "Find conversation attachments",
+  "Mail",
+  "Open Conversation attachments in the main Reader to see filenames, senders and message dates from that mailbox’s downloaded conversation. The list identifies incomplete metadata and omits inline parts. Open a file’s source message to use its attachment controls, then choose Return to attachment list. Listing and jumping use downloaded mail."
+]
