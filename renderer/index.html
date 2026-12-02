@@ -1081,6 +1081,10 @@
             <label for="compose-bcc">Bcc</label>
             <input id="compose-bcc" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
           </div>
+          <div class="row">
+            <button type="button" class="ghost field-toggle" id="compose-recipient-move-open" aria-haspopup="dialog" aria-controls="compose-recipient-move">Move recipient…</button>
+            <button type="button" class="ghost field-toggle" id="compose-recipient-move-undo" hidden>Undo recipient move</button>
+          </div>
           <div class="field-row">
             <label for="compose-subject">Subject</label>
             <input id="compose-subject" type="text" />
@@ -1235,6 +1239,22 @@
           <button type="button" class="ghost" id="compose-send-now" hidden>Send now</button>
           <button type="button" class="ghost" id="compose-save" aria-keyshortcuts="Control+S Meta+S">Save draft</button>
           <button type="button" class="ghost" id="compose-close">Close</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="compose-recipient-move" aria-labelledby="compose-recipient-move-title">
+      <form id="compose-recipient-move-form">
+        <h2 id="compose-recipient-move-title">Move recipient</h2>
+        <label for="compose-recipient-move-source">Source field</label>
+        <select id="compose-recipient-move-source" autofocus></select>
+        <label for="compose-recipient-move-address">Recipient</label>
+        <select id="compose-recipient-move-address" disabled></select>
+        <label for="compose-recipient-move-destination">Destination field</label>
+        <select id="compose-recipient-move-destination" disabled></select>
+        <p id="compose-recipient-move-status" class="hint" role="status"></p>
+        <div class="row">
+          <button type="button" class="ghost" id="compose-recipient-move-cancel">Cancel</button>
+          <button type="submit" class="primary" id="compose-recipient-move-confirm" disabled>Move recipient</button>
         </div>
       </form>
     </dialog>
@@ -2400,6 +2420,7 @@
     <script src="./reader-calendar-selection.js"></script>
     <script src="./compose-bcc-roster.js"></script>
     <script src="./compose-recipient-review.js"></script>
+    <script src="./compose-recipient-move.js"></script>
     <script src="./compose-attachment-review.js"></script>
     <script src="./compose-attachment-promises.js"></script>
     <script src="./sent-followup.js"></script>

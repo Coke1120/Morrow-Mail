@@ -16443,6 +16443,7 @@ function syncComposeRecipientRows() {
     bccBtn.hidden = showBcc;
     bccBtn.setAttribute?.("aria-expanded", String(showBcc));
   }
+  window.morrowComposeRecipientMove?.refresh();
 }
 
 function syncComposeActions() {
@@ -30962,6 +30963,12 @@ function wire() {
     call, notify: showStatus, formatDate: value => shownWhen(new Date(value), true),
   });
   wireRecipientSuggest();
+  window.morrowComposeRecipientMove?.mount({
+    owner: () => $("compose").open && !composeActionsLocked() && !state.composePartialReceipt
+      ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
+    update: syncComposeRecipientRows,
+    notify: setComposeStatus,
+  });
   wireComposeFormat();
   window.morrowComposeSelectionFormat?.mount({
     compose: $("compose"), editor: $("compose-editor"), bar: $("compose-format"),
