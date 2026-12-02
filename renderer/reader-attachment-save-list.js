@@ -15,7 +15,7 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
     "too-large": "Download limit exceeded.",
     "write-failed": "File could not be written.",
   };
-  let items = [], review = null, results = null, busy = false, saveRequest = null;
+  let items = [], review = null, results = null, busy = false, saveRequest = null, retrying = false;
   let adding = 0, addTail = Promise.resolve();
 
   function text(tag, value, className) {
@@ -32,15 +32,15 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
     const directory = (review || results)?.directory;
     folder.hidden = !directory;
     folder.textContent = directory ? `Destination: ${directory}` : "";
-    title.textContent = results ? "Attachment save results" : "Attachment save list";
-    next.hidden = !!results;
-    next.disabled = busy || items.length === 0;
-    next.textContent = review ? "Save selected files" : "Choose folder…";
-    back.hidden = !!results || !!saveRequest;
+    title.textContent = results ? "Attachment save results" : retrying ? "Review failed attachments" : "Attachment save list";
+    next.hidden = results ? !results.files.some(file => file.retryable) : false;
+    next.disabled = busy || (!results && items.length === 0);
+    next.textContent = results ? "Retry failed files…" : review ? "Save selected files" : "Choose folder…";
+    back.hidden = !!results || !!saveRequest || (retrying && !review);
     back.textContent = review ? "Back to list" : "Continue selecting";
     back.disabled = busy;
     close.disabled = busy;
-    close.textContent = results ? "Done" : "Dismiss list";
+    close.textContent = results ? "Done" : retrying ? "Cancel retry" : "Dismiss list";
     cancel.hidden = !saveRequest;
     cancel.disabled = !!saveRequest?.cancelled;
     list.replaceChildren();
@@ -56,9 +56,11 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
       }
       if (results) {
         let outcome = item.status === "saved" ? "Saved." : reasons[item.status] || "File could not be saved.";
-        if (item.verification === "destination-changed") outcome = "File was written. The destination changed. Check the folder.";
+        if (item.verification === "write-unconfirmed") outcome = "Write completion could not be confirmed. Check the folder.";
+        else if (item.verification === "destination-changed") outcome = "File was written. The destination changed. Check the folder.";
         else if (item.verification) outcome += " The source or operation changed after writing.";
         if (item.cleanupFailed) outcome += " Check the folder for an incomplete file.";
+        if (item.retryable) outcome += " Available for retry.";
         detail.appendChild(text("span", outcome, "hint"));
       }
       content.appendChild(detail);
@@ -99,11 +101,25 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
     dialog.showModal();
     title.focus();
   });
+  function paintRetryAvailability(selection) {
+    items = selection.items;
+    status.textContent = selection.unavailable
+      ? `${selection.unavailable} source attachment(s) changed or are unavailable. ${items.length ? "Review the remaining files." : "There are no files to retry."}`
+      : "Review the failed files, then choose a destination folder.";
+  }
+
   next.addEventListener("click", () => {
+    if (results) return run(async () => {
+      const selection = await request("retry");
+      retrying = true;
+      results = null;
+      paintRetryAvailability(selection);
+    }, title);
     if (!review) return run(async () => {
       status.textContent = "Choose a folder to see the final filenames.";
       const prepared = await request("prepare");
       if (prepared.cancelled) { status.textContent = "No folder chosen. Your selection is still here."; return; }
+      if (prepared.items) { paintRetryAvailability(prepared); return; }
       review = prepared;
       status.textContent = "Check the filenames before saving. Existing files are kept.";
     }, title);
@@ -135,8 +151,9 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
 
   function dismiss() {
     return run(async () => {
-      if (!results) await request("clear");
+      await request("clear");
       items = [];
+      retrying = false;
       review = results = null;
       dialog.close();
       document.getElementById("reader")?.focus();

@@ -1,0 +1,203 @@
+(function () {
+  "use strict";
+
+  const ZOOM_MIN = 0.01;
+  const ZOOM_MAX = 4;
+  const ZOOM_STEP = 1.25;
+  const VIEW_PADDING = 12;
+  const messageKey = email => JSON.stringify([email?.accountId, email?.id, email?.folderId, email?.bodyEpoch]);
+
+  function create(dialog, kindOf, selectFile) {
+    const find = selector => dialog.querySelector(selector);
+    const controls = find(".image-preview-controls");
+    const stage = find("#attachment-preview-stage");
+    const image = find("#attachment-preview-image");
+    const previous = find("[data-image-previous]");
+    const next = find("[data-image-next]");
+    const count = find("[data-image-count]");
+    const zoom = find("[data-image-zoom]");
+    const zoomIn = find("[data-image-zoom-in]");
+    const zoomOut = find("[data-image-zoom-out]");
+    const actual = find("[data-image-actual]");
+    const fit = find("[data-image-fit]");
+    const zoomButtons = [zoomIn, zoomOut, actual, fit];
+    let files = [];
+    let index = -1;
+    let key = "";
+    let signature = "";
+    let owner;
+    let checkedEmail;
+    let mode = "fit";
+    let scale = 1;
+    let drag;
+    const resize = new ResizeObserver(sizeImage);
+
+    function imagesOf(email) {
+      return (email?.attachments || []).filter(file => file?.id && kindOf(file) === "image");
+    }
+
+    function fileSignature(list) {
+      return JSON.stringify(list.map(file => [file.id, file.filename, file.size, file.mimeType, file.contentType, file.storageUrl]));
+    }
+
+    function matches(email) {
+      return !!email && messageKey(email) === key && fileSignature(imagesOf(email)) === signature;
+    }
+
+    function isCurrent(recheckFiles = false) {
+      if (index < 0 || !dialog.open) return false;
+      const email = owner();
+      if (!recheckFiles && email && email === checkedEmail) return true;
+      if (!matches(email)) return false;
+      checkedEmail = email;
+      return true;
+    }
+
+    function navigate(offset) {
+      const file = files[index + offset];
+      if (file && isCurrent()) selectFile(owner(), file, owner);
+    }
+
+    function endDrag() {
+      if (!drag) return;
+      if (stage.hasPointerCapture(drag.id)) stage.releasePointerCapture(drag.id);
+      drag = undefined;
+      stage.classList.remove("is-dragging-image");
+    }
+
+    function resetImage() {
+      resize.disconnect();
+      endDrag();
+      mode = "fit";
+      scale = 1;
+      stage.scrollLeft = stage.scrollTop = 0;
+      image.style.removeProperty("width");
+      image.style.removeProperty("height");
+      stage.classList.remove("can-pan-image");
+      zoom.textContent = "";
+      zoomButtons.forEach(button => button.setAttribute("aria-disabled", "true"));
+      actual.setAttribute("aria-pressed", "false");
+      fit.setAttribute("aria-pressed", "false");
+    }
+
+    function clear() {
+      resetImage();
+      index = -1;
+      files = [];
+      key = signature = "";
+      owner = checkedEmail = undefined;
+      controls.hidden = true;
+      count.textContent = "";
+      stage.setAttribute("aria-label", "Attachment preview");
+    }
+
+    function show(email, file, getOwner) {
+      resetImage();
+      key = messageKey(email);
+      files = imagesOf(email);
+      index = files.findIndex(candidate => candidate.id === file.id);
+      if (index === -1) index = files.push(file) - 1;
+      signature = fileSignature(files);
+      owner = getOwner;
+      checkedEmail = email;
+      controls.hidden = false;
+      stage.setAttribute("aria-label", "Image preview. Arrow keys pan when zoomed. Plus or minus zoom, 1 shows actual size, and 0 fits.");
+      count.textContent = `Image ${index + 1} of ${files.length} · ${file.filename || "Attachment"}`;
+      previous.setAttribute("aria-disabled", String(index === 0));
+      next.setAttribute("aria-disabled", String(index === files.length - 1));
+    }
+
+    function fitScale(pixelRatio) {
+      return Math.min(1, Math.max(1, stage.clientWidth - 2 * VIEW_PADDING) * pixelRatio / image.naturalWidth,
+        Math.max(1, stage.clientHeight - 2 * VIEW_PADDING) * pixelRatio / image.naturalHeight);
+    }
+
+    function sizeImage() {
+      if (image.hidden || !image.naturalWidth) return;
+      const pixelRatio = window.devicePixelRatio || 1;
+      if (mode === "fit") scale = fitScale(pixelRatio);
+      image.style.width = `${image.naturalWidth * scale / pixelRatio}px`;
+      image.style.height = `${image.naturalHeight * scale / pixelRatio}px`;
+      stage.classList.toggle("can-pan-image", stage.scrollWidth > stage.clientWidth || stage.scrollHeight > stage.clientHeight);
+      const percent = `${Math.max(1, Math.round(scale * 100))}%`;
+      const label = mode === "fit" ? `Fit · ${percent}` : percent;
+      if (zoom.textContent !== label) zoom.textContent = label;
+      zoomOut.setAttribute("aria-disabled", String(scale <= ZOOM_MIN));
+      zoomIn.setAttribute("aria-disabled", String(scale >= ZOOM_MAX));
+      actual.setAttribute("aria-pressed", String(mode !== "fit" && scale === 1));
+      fit.setAttribute("aria-pressed", String(mode === "fit"));
+    }
+
+    function ready() {
+      zoomButtons.forEach(button => button.setAttribute("aria-disabled", "false"));
+      sizeImage();
+      resize.observe(stage);
+    }
+
+    function setZoom(value) {
+      if (image.hidden || !image.naturalWidth) return;
+      const before = image.getBoundingClientRect();
+      const view = stage.getBoundingClientRect();
+      const x = view.left + stage.clientWidth / 2;
+      const y = view.top + stage.clientHeight / 2;
+      mode = value === "fit" ? "fit" : "manual";
+      if (mode === "manual") scale = Math.min(ZOOM_MAX, Math.max(Math.min(ZOOM_MIN, scale), value));
+      sizeImage();
+      if (mode === "fit") {
+        stage.scrollLeft = stage.scrollTop = 0;
+        return;
+      }
+      const after = image.getBoundingClientRect();
+      stage.scrollLeft += after.left + after.width * (x - before.left) / before.width - x;
+      stage.scrollTop += after.top + after.height * (y - before.top) / before.height - y;
+    }
+
+    previous.addEventListener("click", () => navigate(-1));
+    next.addEventListener("click", () => navigate(1));
+    zoomOut.addEventListener("click", () => setZoom(scale / ZOOM_STEP));
+    zoomIn.addEventListener("click", () => setZoom(scale * ZOOM_STEP));
+    actual.addEventListener("click", () => setZoom(1));
+    fit.addEventListener("click", () => setZoom("fit"));
+
+    const stageKeys = {
+      "+": () => setZoom(scale * ZOOM_STEP),
+      "=": () => setZoom(scale * ZOOM_STEP),
+      "-": () => setZoom(scale / ZOOM_STEP),
+      "0": () => setZoom("fit"),
+      "1": () => setZoom(1),
+      ArrowLeft: () => { stage.scrollLeft -= 48; },
+      ArrowRight: () => { stage.scrollLeft += 48; },
+      ArrowUp: () => { stage.scrollTop -= 48; },
+      ArrowDown: () => { stage.scrollTop += 48; },
+    };
+    dialog.addEventListener("keydown", event => {
+      if (index < 0 || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      if (event.key === "PageUp") navigate(-1);
+      else if (event.key === "PageDown") navigate(1);
+      else if (event.target === stage && Object.hasOwn(stageKeys, event.key)) stageKeys[event.key]();
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    stage.addEventListener("pointerdown", event => {
+      if (event.target !== image || event.button !== 0 || event.pointerType === "touch" ||
+          !stage.classList.contains("can-pan-image")) return;
+      stage.focus({ preventScroll: true });
+      stage.setPointerCapture(event.pointerId);
+      stage.classList.add("is-dragging-image");
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: stage.scrollLeft, top: stage.scrollTop };
+    });
+    stage.addEventListener("pointermove", event => {
+      if (event.pointerId !== drag?.id) return;
+      stage.scrollLeft = drag.left + drag.x - event.clientX;
+      stage.scrollTop = drag.top + drag.y - event.clientY;
+    });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      stage.addEventListener(type, event => { if (event.pointerId === drag?.id) endDrag(); });
+    }
+
+    return { show, clear, ready, isCurrent, matches, active: () => index >= 0 };
+  }
+
+  window.morrowImagePreview = { create };
+})();

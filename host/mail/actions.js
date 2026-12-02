@@ -85,7 +85,7 @@ function displayOf(row) {
   };
 }
 
-function outcomeOf(action, status, error, opId) {
+function outcomeOf(action, status, error, opId, destination) {
   const row = db.messageById(action.message_id);
   const intent = parse(action.intent_json, {});
   return {
@@ -95,6 +95,9 @@ function outcomeOf(action, status, error, opId) {
     status,
     kind: intent.kind || "",
     ...(intent.kind === "read" ? { readUndoable: status === "completed" && changesUnreadToRead(action, intent) } : {}),
+    ...(status === "completed" && destination && intent.rememberMoveDestination === true
+      && parse(action.source_json, {}).folderPath !== destination.folderPath
+      ? { moveDestination: { accountId: action.account_id, id: destination.folderPath } } : {}),
     error: error || undefined,
     opId: opId || undefined,
     retryOpId: intent.kind === "undo" && (status === "failed" || status === "not_attempted")
@@ -275,7 +278,7 @@ function applyClose(action, receipt, error, dest, skipWrite) {
     }
   }
   const stored = db.mailActionById(action.id);
-  return outcomeOf(stored, receipt, error, opId);
+  return outcomeOf(stored, receipt, error, opId, dest);
 }
 
 function emit(outcomes) {
@@ -777,7 +780,11 @@ function handle(channel, params) {
     if (channel === "mail:markSpam") well = "junkemail";
     if (channel === "mail:markNotSpam") well = "inbox";
   }
-  const data = acceptAll(ids.map((messageId) => removeCommand(messageId, well, targetPath, permanent)), params?.contextOwners);
+  const commands = ids.map((messageId) => removeCommand(messageId, well, targetPath, permanent));
+  if (targetPath && params?.rememberMoveDestination === true) {
+    for (const command of commands) if (!command.error) command.intent.rememberMoveDestination = true;
+  }
+  const data = acceptAll(commands, params?.contextOwners);
   return ok(data);
 }
 

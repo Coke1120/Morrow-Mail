@@ -54,6 +54,201 @@ function placeholderSize(base) {
   return { width: size.bitmapWidth, height: size.bitmapHeight };
 }
 
+function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, queuePaint, rotate, isClosed }) {
+  const control = (tag, text, label) => {
+    const node = document.createElement(tag);
+    if (text) node.textContent = text;
+    if (label) node.setAttribute("aria-label", label);
+    return node;
+  };
+  const button = (text, label, type = "button") => {
+    const node = control("button", text, label);
+    node.type = type;
+    node.className = "ghost";
+    return node;
+  };
+  const toolbar = control("div", "", "PDF preview controls");
+  toolbar.className = "pdf-preview-controls";
+  toolbar.setAttribute("role", "group");
+  toolbar.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    stage.closest("dialog")?.close();
+  });
+  const navigation = control("form");
+  const pageInput = control("input", "", "PDF page number");
+  pageInput.inputMode = "numeric";
+  pageInput.value = "1";
+  pageInput.size = 3;
+  const previous = button("‹", "Previous PDF match");
+  const next = button("›", "Next PDF match");
+  const left = button("↶", "Rotate current PDF page counterclockwise");
+  const right = button("↷", "Rotate current PDF page clockwise");
+  for (const action of [previous, next, left, right]) action.title = action.getAttribute("aria-label");
+  navigation.append(pageInput, control("span", "of " + total), button("Go", "Go to PDF page", "submit"), left, right);
+  const search = control("form", "", "Find in PDF");
+  const query = control("input", "", "Find embedded PDF text");
+  query.type = "search";
+  query.placeholder = "Find in PDF";
+  query.maxLength = 200;
+  query.size = 16;
+  search.append(query, button("Find", "Find in PDF", "submit"), previous, next);
+  const notice = control("p");
+  notice.className = "sr";
+  notice.setAttribute("role", "status");
+  const result = control("p");
+  result.className = "hint pdf-preview-result";
+  result.setAttribute("role", "status");
+  result.hidden = true;
+  const excerpt = control("p");
+  excerpt.className = "hint pdf-preview-result";
+  excerpt.hidden = true;
+  toolbar.append(navigation, search, notice, result, excerpt);
+  stage.before(toolbar);
+
+  let navigationId = 0;
+  let findId = 0;
+  let scrollFrame = 0;
+  let matches = [];
+  let currentMatch = -1;
+  let progress = "";
+  let selectedEntry;
+  previous.disabled = next.disabled = true;
+  const currentPage = () => {
+    if (selectedEntry && selectedEntry.slot.offsetTop < stage.scrollTop + stage.clientHeight
+        && selectedEntry.slot.offsetTop + selectedEntry.slot.offsetHeight > stage.scrollTop) return selectedEntry;
+    selectedEntry = null;
+    // The page slots are ordered even when a jump loads one early.
+    let low = 0, high = entries.length - 1;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (entries[mid].slot.offsetTop <= stage.scrollTop + 16) low = mid;
+      else high = mid - 1;
+    }
+    return entries[low];
+  };
+  const updatePage = () => {
+    const entry = currentPage();
+    left.disabled = right.disabled = !entry.page;
+    if (document.activeElement !== pageInput) pageInput.value = String(entry.pageNumber);
+  };
+  const scrolled = () => {
+    if (scrollFrame) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0;
+      if (!isClosed()) updatePage();
+    });
+  };
+  stage.addEventListener("scroll", scrolled, { passive: true });
+  const align = entry => { stage.scrollTop = entry.slot.offsetTop; };
+  async function go(pageNumber, delta = 0) {
+    const id = ++navigationId;
+    const entry = await getEntry(pageNumber);
+    if (!entry || isClosed() || id !== navigationId) return;
+    selectedEntry = entry;
+    if (delta && entry.page) rotate(entry, delta);
+    align(entry);
+    if (entry.page) {
+      entry.visible = true;
+      entry.dropped = false;
+      await queuePaint(entry);
+    }
+    if (isClosed() || id !== navigationId) return;
+    align(entry);
+    pageInput.value = String(pageNumber);
+    updatePage();
+    notice.textContent = !entry.page || entry.error
+      ? "Page " + pageNumber + " could not be previewed."
+      : "Page " + pageNumber + " of " + total + (delta ? " rotated." : ".");
+  }
+  navigation.addEventListener("submit", event => {
+    event.preventDefault();
+    const value = pageInput.value.trim();
+    const pageNumber = Number(value);
+    if (!/^[0-9]+$/u.test(value) || !Number.isSafeInteger(pageNumber) || pageNumber < 1 || pageNumber > total) {
+      pageInput.setAttribute("aria-invalid", "true");
+      result.hidden = false;
+      result.textContent = "Enter a page number from 1 to " + total + ".";
+      return;
+    }
+    pageInput.removeAttribute("aria-invalid");
+    if (result.textContent.startsWith("Enter a page number")) {
+      result.textContent = progress;
+      result.hidden = !progress;
+    }
+    void go(pageNumber);
+  });
+  left.addEventListener("click", () => { void go(currentPage().pageNumber, -90); });
+  right.addEventListener("click", () => { void go(currentPage().pageNumber, 90); });
+
+  function showMatch(index) {
+    currentMatch = (index + matches.length) % matches.length;
+    const { pageNumber, before, match, after } = matches[currentMatch];
+    result.textContent = "Match " + (currentMatch + 1) + " of " + matches.length + " on page " + pageNumber + ". " + progress;
+    excerpt.replaceChildren(before, control("mark", match), after);
+    excerpt.hidden = false;
+    void go(pageNumber);
+  }
+  previous.addEventListener("click", () => showMatch(currentMatch - 1));
+  next.addEventListener("click", () => showMatch(currentMatch + 1));
+  query.addEventListener("input", () => {
+    ++findId;
+    ++navigationId;
+    progress = "";
+    result.hidden = excerpt.hidden = true;
+    previous.disabled = next.disabled = true;
+  });
+  search.addEventListener("submit", async event => {
+    event.preventDefault();
+    const id = ++findId;
+    matches = [];
+    currentMatch = -1;
+    previous.disabled = next.disabled = true;
+    result.hidden = false;
+    excerpt.hidden = true;
+    const value = query.value.normalize("NFC").trim().replace(/\s+/gu, " ");
+    if (!value) {
+      result.textContent = "Enter text to find in this PDF.";
+      return;
+    }
+    const pattern = new RegExp(value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "giu");
+    const limit = 500;
+    let checked = 0, empty = 0, failed = 0;
+    result.textContent = "Checking embedded PDF text…";
+    for (let number = 1; number <= total && matches.length < limit; number++) {
+      if (number % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+      if (isClosed() || id !== findId) return;
+      const entry = await getEntry(number);
+      const text = await readText(entry);
+      if (isClosed() || id !== findId) return;
+      checked++;
+      if (text === null) failed++;
+      else if (!text) empty++;
+      else {
+        const flat = text.normalize("NFC").replace(/\s+/gu, " ");
+        for (const match of flat.matchAll(pattern)) {
+          const start = match.index, end = start + match[0].length;
+          matches.push({ pageNumber: number, before: flat.slice(Math.max(0, start - 36), start),
+            match: match[0], after: flat.slice(end, end + 36) });
+          if (matches.length === limit) break;
+        }
+      }
+    }
+    progress = "Checked " + checked + " of " + total + " pages."
+      + (empty ? " No embedded text on " + empty + " page(s)." : "")
+      + (failed ? " Text unavailable on " + failed + " page(s)." : "")
+      + (matches.length === limit ? " Showing up to " + limit + " matches." : "");
+    previous.disabled = next.disabled = matches.length < 2;
+    if (matches.length) showMatch(0);
+    else result.textContent = "No matches. " + progress;
+  });
+  return () => {
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    stage.removeEventListener("scroll", scrolled);
+    toolbar.remove();
+  };
+}
+
 async function renderPdfPages(options) {
   const pages = options && options.pages;
   const stage = options && options.stage;
@@ -68,6 +263,7 @@ async function renderPdfPages(options) {
   let task = null;
   let observer = null;
   let resize = null;
+  let disposeControls;
   let settled = false;
   let armed = false;
   const entries = [];
@@ -77,6 +273,7 @@ async function renderPdfPages(options) {
     settled = true;
     if (observer) observer.disconnect();
     if (resize) resize.disconnect();
+    disposeControls?.();
     pages.removeAttribute("aria-busy");
     for (const entry of entries) {
       entry.dropped = true;
@@ -124,7 +321,8 @@ async function renderPdfPages(options) {
     const bySlot = new WeakMap();
 
     const makeEntry = (page, pageNumber) => {
-      const base = page.getViewport({ scale: 1 });
+      const rotation = page?.rotate || 0;
+      const base = page?.getViewport({ scale: 1, rotation }) || { width: 595, height: 842 };
       const slot = document.createElement("div");
       slot.className = "attachment-preview-page-slot";
       slot.setAttribute("role", "group");
@@ -143,6 +341,7 @@ async function renderPdfPages(options) {
         page,
         pageNumber,
         base,
+        rotation,
         slot,
         canvas,
         text,
@@ -155,22 +354,31 @@ async function renderPdfPages(options) {
         visible: false,
       };
       bySlot.set(slot, entry);
-      entries.push(entry);
-      pages.appendChild(slot);
+      if (entries.at(-1)?.pageNumber > pageNumber) {
+        const index = entries.findIndex(row => row.pageNumber > pageNumber);
+        pages.insertBefore(slot, entries[index].slot);
+        entries.splice(index, 0, entry);
+      } else {
+        entries.push(entry);
+        pages.appendChild(slot);
+      }
       return entry;
     };
 
-    const readText = async (entry) => {
-      let text;
-      try {
-        const content = await entry.page.getTextContent();
-        text = content.items.map((item) => item.str + (item.hasEOL ? "\n" : " ")).join("").trim();
-        if (!text) text = "No extractable text on this page. Save or Open it instead.";
-      } catch {
-        text = "Text could not be extracted from this page. Save or Open it instead.";
-      }
-      if (settled || (signal && signal.aborted)) return;
-      entry.text.textContent = text;
+    const readText = (entry) => {
+      if (!entry?.page || settled) return Promise.resolve(null);
+      entry.textPromise ??= (async () => {
+        let text = null;
+        let hint = "Text could not be extracted from this page. Save or Open it instead.";
+        try {
+          const content = await entry.page.getTextContent();
+          text = content.items.map((item) => item.str + (item.hasEOL ? "\n" : " ")).join("").trim();
+          hint = "No extractable text on this page. Save or Open it instead.";
+        } catch { /* A failed extraction is distinct from an empty page. */ }
+        if (!settled) entry.text.textContent = text || hint;
+        return text;
+      })();
+      return entry.textPromise;
     };
 
     const paint = async (entry) => {
@@ -192,7 +400,10 @@ async function renderPdfPages(options) {
       }
       if (settled || token !== entry.token || entry.dropped || (signal && signal.aborted)) return;
       const size = pdfPreviewBitmap(entry.base.width, entry.base.height, cssWidth, window.devicePixelRatio || 1);
-      const viewport = entry.page.getViewport({ scale: Math.min(size.bitmapWidth / entry.base.width, size.bitmapHeight / entry.base.height) });
+      const viewport = entry.page.getViewport({
+        scale: Math.min(size.bitmapWidth / entry.base.width, size.bitmapHeight / entry.base.height),
+        rotation: entry.rotation,
+      });
       entry.painted = false;
       entry.atWidth = 0;
       entry.canvas.width = Math.max(1, Math.floor(viewport.width));
@@ -246,15 +457,35 @@ async function renderPdfPages(options) {
     const firstPage = await pdf.getPage(1);
     if (settled || (signal && signal.aborted)) return;
     const first = makeEntry(firstPage, 1);
+    const requests = new Map([[1, Promise.resolve(first)]]);
+    const getEntry = (pageNumber) => {
+      if (settled) return Promise.resolve(null);
+      if (!requests.has(pageNumber)) requests.set(pageNumber, (async () => {
+        let entry;
+        try {
+          const page = await pdf.getPage(pageNumber);
+          if (settled) return null;
+          entry = makeEntry(page, pageNumber);
+        } catch (error) {
+          if (settled || isCancelled(error)) return null;
+          entry = makeEntry(null, pageNumber);
+          const note = document.createElement("p");
+          note.className = "attachment-preview-page-error";
+          note.textContent = "This page could not be previewed.";
+          entry.canvas.hidden = true;
+          entry.slot.appendChild(note);
+        }
+        if (entry.page) observer?.observe(entry.slot);
+        return entry;
+      })());
+      return requests.get(pageNumber);
+    };
     first.visible = true;
     await enqueue(() => paint(first));
     if (settled || (signal && signal.aborted)) return;
     if (options.onFirstPage) options.onFirstPage();
     if (settled || (signal && signal.aborted)) return;
     pages.removeAttribute("aria-busy");
-    await readText(first);
-    if (settled || (signal && signal.aborted)) return;
-
     observer = new IntersectionObserver((records) => {
       for (const record of records) {
         const entry = bySlot.get(record.target);
@@ -294,28 +525,27 @@ async function renderPdfPages(options) {
     });
     resize.observe(stage);
 
+    if (stage.parentElement) {
+      disposeControls = mountPdfPreviewControls({
+        stage, total, entries, getEntry, readText, queuePaint, isClosed: () => settled,
+        rotate(entry, delta) {
+          entry.rotation = (entry.rotation + delta + 360) % 360;
+          entry.base = entry.page.getViewport({ scale: 1, rotation: entry.rotation });
+          entry.painted = false;
+          entry.token += 1;
+          entry.renderTask?.cancel();
+        },
+      });
+    }
+    await readText(first);
+    if (settled) return;
+
     // Fake-worker promises can settle in microtasks; yield to input between batches.
     void (async () => {
       for (let pageNumber = 2; pageNumber <= total; pageNumber += 1) {
         if (pageNumber % 8 === 2) await new Promise((resolve) => setTimeout(resolve, 0));
         if (settled || (signal && signal.aborted)) return;
-        try {
-          const page = await pdf.getPage(pageNumber);
-          if (settled || (signal && signal.aborted)) return;
-          const entry = makeEntry(page, pageNumber);
-          await readText(entry);
-          if (settled || (signal && signal.aborted)) return;
-          observer.observe(entry.slot);
-        } catch (error) {
-          if (settled || (signal && signal.aborted) || isCancelled(error)) return;
-          const slot = document.createElement("div");
-          slot.className = "attachment-preview-page-slot";
-          const note = document.createElement("p");
-          note.className = "attachment-preview-page-error";
-          note.textContent = "This page could not be previewed.";
-          slot.appendChild(note);
-          pages.appendChild(slot);
-        }
+        await readText(await getEntry(pageNumber));
       }
     })();
   } catch (error) {

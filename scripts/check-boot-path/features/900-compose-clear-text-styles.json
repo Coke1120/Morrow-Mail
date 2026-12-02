@@ -1,0 +1,6 @@
+[
+  "compose-clear-text-styles",
+  "Clear selected text styles in Compose",
+  "Compose",
+  "Select message text and choose Clear text styles in the Formatting toolbar. This removes font family, size, text color and background while keeping emphasis, links, lists and paragraphs. Selections that include a signature or quote must be narrowed to the message text. For example, normalize paragraphs pasted from a document or clear a copied website background."
+]
