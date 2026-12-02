@@ -40,7 +40,7 @@ function createCopyMailListTable({ allowed, mint, canOpenLinks, writeText }) {
       mintLink(target) {
         if (!Number.isSafeInteger(target.bodyEpoch) || target.bodyEpoch < 0) return "";
         try {
-          const url = mint(target);
+          const url = mint(target, { metadataProof: true });
           if (url && (linksReady ??= canOpenLinks())) return url;
         } catch { /* A local link can be unavailable even when the headers are usable. */ }
         return "";

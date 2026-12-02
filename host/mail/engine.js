@@ -1094,7 +1094,7 @@ function localLinkSource({ accountId, messageId, bodyEpoch }, proofOnly = false)
     return { email, identity: [accountId, messageId, email.folderId, email.textBody, email.htmlBody] };
   }
   const account = db.accountById(accountId);
-  const row = account && db.messageById(messageId, { headersOnly: proofOnly });
+  const row = account && (proofOnly ? db.messageIdentityMetadata(messageId) : db.messageById(messageId));
   if (!row || row.account_id !== accountId || account.auth_error || row.is_draft || row.draft_pending ||
       !Number.isSafeInteger(row.uid) || row.uid <= 0 || !Number.isSafeInteger(row.uid_validity) || row.uid_validity <= 0) return null;
   const folder = db.folderByPath(accountId, row.folder_path);
@@ -1117,9 +1117,20 @@ function localLinkSource({ accountId, messageId, bodyEpoch }, proofOnly = false)
   return { email, identity };
 }
 
-function localMessageLinkProof(target) {
-  const source = localLinkSource(target, true);
-  return source && crypto.createHash("sha256").update(JSON.stringify(source.identity)).digest("hex");
+function localMessageLinkProof(target, { metadataProof = false, verify = false } = {}) {
+  let identity;
+  const { accountId, messageId, bodyEpoch } = target;
+  if (metadataProof && accountId === localFolders.ACCOUNT_ID && localFolders.isMessage(messageId)) {
+    if (bodyEpoch !== undefined && bodyEpoch !== (accountEpochs.get(accountId) || 0)) return null;
+    const archive = localArchive();
+    const metadata = archive.originalMetadata(messageId);
+    if (!metadata || metadata.folderId === localFolders.TRASH_ID) return null;
+    if (verify) archive.verify(messageId);
+    identity = [accountId, messageId, metadata.folderId, metadata.rawSha];
+  } else {
+    identity = localLinkSource(target, true)?.identity;
+  }
+  return identity ? crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex") : null;
 }
 
 function readLocalMessageLink(target) {

@@ -2407,6 +2407,10 @@ function mailActionsForMessage(messageId) {
   return all("SELECT * FROM mail_actions WHERE message_id = ? ORDER BY generation DESC", [messageId]);
 }
 
+function mailActionIdentityStates(messageId) {
+  return all("SELECT intent_json, phase, receipt FROM mail_actions WHERE message_id = ? ORDER BY generation DESC", [messageId]);
+}
+
 function openMailAction(messageId) {
   return get(
     "SELECT * FROM mail_actions WHERE message_id = ? AND phase IN ('accepted', 'publishing') ORDER BY generation DESC LIMIT 1",
@@ -3122,6 +3126,12 @@ function refreshGmailDisposition(accountId, rfc, providerId) {
   }
 }
 
+function gmailIdentityCopies(accountId, { gmail_id: providerId, rfc_message_id: rfcMessageId }) {
+  if (providerId) return all("SELECT id FROM messages WHERE account_id = ? AND gmail_id = ?", [accountId, providerId]);
+  if (!rfcMessageId) return [];
+  return all("SELECT id FROM messages WHERE account_id = ? AND rfc_message_id = ? AND gmail_id IS NULL", [accountId, rfcMessageId]);
+}
+
 function gmailCopies(accountId, providerId, { headersOnly = false } = {}) {
   return all(`SELECT ${headersOnly ? metadataColumns("messages") : "*"} FROM messages WHERE account_id = ? AND gmail_id = ?`, [accountId, providerId]);
 }
@@ -3256,7 +3266,9 @@ module.exports = {
   timelineThread: (accountId, threadId) => all(`SELECT ${metadataColumns("messages")} FROM messages WHERE account_id = ? AND thread_id = ? ORDER BY list_sort_ts ASC, id ASC LIMIT 1001`, [accountId, threadId]),
   notificationState,
   enableGmail, setMailTransport, gmailMigrationBlockers, folderWriteBlockers, gmailMap, gmailLabelMemberships, rememberGmail, gmailAlias, bindGmailAlias,
-  gmailLegacy, applyGmailMessage, gmailCopies, pruneGmailCopies, gmailSyncState, gmailVerifyPage, gmailReplyBackfillPage,
+  messageIdentityMetadata: id => get(`SELECT id, account_id, folder_path, uid, uid_validity, is_draft, draft_pending,
+    gmail_id, rfc_message_id, body_complete, body_warning FROM messages WHERE id = ?`, [id]),
+  gmailIdentityCopies, gmailLegacy, applyGmailMessage, gmailCopies, pruneGmailCopies, gmailSyncState, gmailVerifyPage, gmailReplyBackfillPage,
   open,
   close,
   indexProgress: () => ({ ...indexState }),
@@ -3354,7 +3366,7 @@ module.exports = {
   insertMailAction,
   updateMailAction,
   mailActionById,
-  mailActionsForMessage,
+  mailActionsForMessage, mailActionIdentityStates,
   openMailAction,
   acceptedMailActions,
   publishingMailActions,

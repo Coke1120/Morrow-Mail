@@ -1085,7 +1085,7 @@ app.whenReady().then(async () => {
       event.senderFrame.url === require("node:url").pathToFileURL(FIRST_PARTY_HTML).href;
     ipcMain.handle(COPY_MAIL_LIST_TABLE, createCopyMailListTable({
       allowed: event => isBundledShellFrame(event) && !updateGate.closed,
-      mint: target => messageLinks?.mint(target),
+      mint: (target, options) => messageLinks?.mint(target, options),
       canOpenLinks: () => !app.isPackaged || process.platform !== "win32" || registerWindowsMessageLink(),
       writeText: value => clipboard.writeText(value),
     }));

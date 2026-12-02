@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const Database = require("better-sqlite3");
 const { app, BrowserWindow, clipboard, ipcMain, session } = require("electron");
 const { createComposeHost, CHANNELS } = require("../host/compose-window");
 const { COPY_CHANNEL, createCopyMailListTable } = require("../host/mail-list-table");
@@ -20,6 +21,13 @@ app.on("window-all-closed", () => {});
 const engine = require("../host/mail/engine");
 const db = require("../host/mail/db");
 const remote = require("../host/mail/remote");
+const local = require("../host/mail/local-folders");
+const gmail = { ...fixture.account, id: "spreadsheet-gmail", email: "gmail@fixture.invalid", profile: "gmail", authKind: "oauth2" };
+const proofBody = "Synthetic proof body";
+const payload = Buffer.from("Synthetic file");
+const attachment = { id: "proof-attachment", filename: "proof.txt", mimeType: "text/plain",
+  size: payload.length, storageUrl: "local:proof-attachment" };
+const archiveFile = path.join(root, "local-folders.sqlite");
 const account = fixture.account;
 const account2 = { ...account, id: "handover", email: "handover@fixture.invalid" };
 const htmlFile = path.resolve(__dirname, "../renderer/index.html");
@@ -38,7 +46,7 @@ async function until(win, expr) {
   throw Error("Timed out waiting for " + expr + ": " + await js(win, 'JSON.stringify([$("status").textContent,$("compose-status").textContent,document.activeElement?.id])'));
 }
 
-function seed() {
+async function seed() {
   for (const item of [account, account2]) {
     db.insertAccount(item);
     db.replaceFolders(item.id, fixture.folders);
@@ -48,7 +56,8 @@ function seed() {
     fromDisplayName: "", ...details,
   });
   db.applyFolderSync(account.id, "INBOX", fixture.report([
-    invoice(5, { id: "invoice-a", from: "財務\tTeam\nDesk" }),
+    invoice(5, { id: "invoice-a", from: "財務\tTeam\nDesk", textBody: proofBody,
+      htmlBody: `<p>${proofBody}</p>`, attachments: [attachment], hasAttachments: true }),
     fixture.message(4, { id: "skip", subject: "Invoice register excluded" }),
     invoice(3, { id: "invoice-b", from: "Other desk", bodyComplete: false, textBody: null, dateSource: "header" }),
     invoice(2, { id: "invoice-c", subject: 'Invoice register "資材"', from: "Supplier desk" }),
@@ -57,6 +66,44 @@ function seed() {
     fixture.message(2, { id: "handover-a", subject: " =1+1\t明細", fromDisplayName: "", from: "+Supplier Desk" }),
     fixture.message(1, { id: "handover-b", subject: "  Handover\r\nsummary  ", fromDisplayName: "", from: "Alex" }),
   ]));
+  db.saveBlob(attachment.id, attachment.filename, attachment.mimeType, payload);
+  db.insertAccount(gmail);
+  db.replaceFolders(gmail.id, fixture.folders.map(folder => ({
+    ...folder, providerId: folder.path === "INBOX" ? "INBOX" : "SENT",
+  })));
+  db.enableGmail(gmail.id);
+  db.applyGmailMessage(gmail.id, ["INBOX", "Sent"], fixture.message(1, {
+    id: undefined, subject: "Gmail proof", providerId: "gmail-proof", labelIds: ["INBOX", "SENT"],
+    textBody: proofBody, attachments: [attachment], hasAttachments: true,
+  }));
+  const raw = await remote.buildRaw({ from: "sender@fixture.invalid", to: "owner@fixture.invalid",
+    subject: "Archive proof", text: proofBody, attachments: [{ filename: attachment.filename, content: payload }] });
+  const store = local.createLocalStore(archiveFile);
+  try {
+    return store.save("archive-proof", local.ARCHIVE_ID, await local.parseArchive(raw)).message_id;
+  } finally {
+    store.close();
+  }
+}
+
+function captureCopySql(copy) {
+  const reads = [];
+  const prepare = Database.prototype.prepare;
+  Database.prototype.prepare = function (sql) {
+    reads.push({ file: path.basename(this.name), sql });
+    return prepare.call(this, sql);
+  };
+  try { return { result: copy(), reads }; }
+  finally { Database.prototype.prepare = prepare; }
+}
+
+function assertMetadataQueries(reads) {
+  assert.ok(reads.length > 0, "Expected real SQLite proof queries");
+  for (const { sql } of reads) {
+    assert.match(sql, /^SELECT\s/i);
+    assert.doesNotMatch(sql, /\b(?:raw|body|text_body|html_body|attachments_json|prior_row_json|data|blobs|attachments)\b/i);
+    if (/\bFROM (?:messages|mail_actions)\b/i.test(sql)) assert.doesNotMatch(sql, /\*/);
+  }
 }
 
 async function main() {
@@ -65,8 +112,8 @@ async function main() {
   session.defaultSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] },
     (request, reply) => { outbound.push(request.url); reply({ cancel: true }); });
   await engine.init();
-  seed();
-  let shell;
+  const archiveId = await seed();
+  let shell, copyReads;
   const links = createLocalMessageLinks({ profileDir: root, readProof: engine.localMessageLinkProof });
   const composeHost = createComposeHost({ htmlFile, preloadFile, mode: "bundled" }).register();
   const clipboardFormats = clipboard.availableFormats();
@@ -92,7 +139,11 @@ async function main() {
       if (CHANNELS.includes(channel)) continue;
       ipcMain.handle(channel, (event, params) => {
         calls.push(channel);
-        if (channel === COPY_CHANNEL) return copyTable(event, params);
+        if (channel === COPY_CHANNEL) {
+          const { result, reads } = captureCopySql(() => copyTable(event, params));
+          copyReads = reads;
+          return result;
+        }
         if (channel === "app:getVersion") return "1.0.0";
         if (channel === "config:getTheme") return "light";
         if (channel === "morrow:configGetChangelogSeen") return "1.0.0";
@@ -110,7 +161,7 @@ async function main() {
     }
     shell = new BrowserWindow({ show: false, webPreferences: { preload: preloadFile, contextIsolation: true, sandbox: true, backgroundThrottling: false } });
     await shell.loadFile(htmlFile);
-    await until(shell, "notificationShellReady && state.accounts.length === 2");
+    await until(shell, "notificationShellReady && state.accounts.filter(account => !account.isLocal).length === 3");
     await js(shell, `showMail(); selectFolder(${JSON.stringify(account.id)}, "INBOX")`);
     await until(shell, '!state.listLoading && state.emails.length === 4 && $("selection-bar").hidden');
     await js(shell, '$("search-query").value = "Invoice register"; $("search-form").requestSubmit()');
@@ -120,8 +171,9 @@ async function main() {
       assert.deepEqual(await js(shell, "shownEmails().filter(row => state.selectedIds.includes(row.id)).map(row => row.id)"), order);
       const start = calls.length;
       await click(shell, "#selection-copy-table");
-      await until(shell, `$("status").textContent === "Copied ${count} rows as a table."`);
+      await until(shell, `$("status").textContent === "Copied ${count} ${count === 1 ? "row" : "rows"} as a table."`);
       assert.deepEqual(calls.slice(start).filter(name => name.startsWith("mail")), [COPY_CHANNEL]);
+      assertMetadataQueries(copyReads);
       const text = clipboard.readText();
       assert.ok(clipboard.availableFormats().includes("text/plain"));
       assert.ok(!clipboard.availableFormats().includes("text/html"));
@@ -140,6 +192,10 @@ async function main() {
       ["Supplier desk", '"Invoice register ""資材"""', "2026-10-26T12:00:00.000Z"],
     ]);
     assert.deepEqual(invoiceRows.map(row => links.resolve(row[3])?.messageId), ["invoice-a", undefined, "invoice-c"]);
+    assert.equal(invoiceRows[1][3], "");
+    const connected = engine.readLocalMessageLink(links.resolve(invoiceRows[0][3])).data.email;
+    assert.equal(connected.textBody, proofBody);
+    assert.equal(connected.attachments[0].filename, attachment.filename);
     await js(shell, `$("search-query").value = ""; applySearch(); selectFolder(${JSON.stringify(account.id)}, "Sent")`);
     await until(shell, '!state.listLoading && !state.query && state.folderId === "Sent" && $("selection-bar").hidden');
     await js(shell, 'selectFolder("handover", "Sent")');
@@ -160,6 +216,59 @@ async function main() {
       fs.writeFileSync(path.join(evidence, "invoice.tsv"), invoiceCopy, { mode: 0o600 });
       fs.writeFileSync(path.join(evidence, "handover.tsv"), handoverCopy, { mode: 0o600 });
     }
+
+    const gmailCopies = db.gmailCopies(gmail.id, "gmail-proof");
+    const gmailInbox = gmailCopies.find(row => row.folder_path === "INBOX");
+    const gmailSent = gmailCopies.find(row => row.folder_path === "Sent");
+    await js(shell, `selectFolder(${JSON.stringify(gmail.id)}, "INBOX")`);
+    await until(shell, `!state.listLoading && state.emails[0]?.id === ${JSON.stringify(gmailInbox.id)}`);
+    await select(gmailInbox.id);
+    const gmailUrl = (await copy(1, [gmailInbox.id])).split("\t").at(-1);
+    assert.ok(copyReads.some(({ sql }) => /SELECT id FROM messages WHERE account_id = \? AND gmail_id/.test(sql)));
+    const gmailOpened = engine.readLocalMessageLink(links.resolve(gmailUrl)).data.email;
+    assert.equal(gmailOpened.textBody, proofBody);
+    assert.equal(gmailOpened.attachments[0].filename, attachment.filename);
+
+    db.insertMailAction({ id: "other-label-move", batchId: "gmail-test", messageId: gmailSent.id, accountId: gmail.id,
+      generation: 1, intentJson: '{"kind":"remove"}', priorJson: "{}", priorRowJson: JSON.stringify(gmailSent),
+      sourceJson: "{}", phase: "accepted", createdAt: Date.now() });
+    assert.equal((await copy(1, [gmailInbox.id])).split("\t").at(-1), "");
+    assert.equal(links.resolve(gmailUrl), null);
+
+    await js(shell, `loadLocalFolders().then(() => selectFolder(${JSON.stringify(local.ACCOUNT_ID)}, ${JSON.stringify(local.ARCHIVE_ID)}))`);
+    await until(shell, `!state.listLoading && state.emails[0]?.id === ${JSON.stringify(archiveId)}`);
+    await select(archiveId);
+    const archiveUrl = (await copy(1, [archiveId])).split("\t").at(-1);
+    assert.ok(copyReads.some(({ file, sql }) => file === "local-folders.sqlite" && /raw_sha/.test(sql)));
+    const archiveTarget = { accountId: local.ACCOUNT_ID, messageId: archiveId };
+    assert.deepEqual(links.resolve(archiveUrl), archiveTarget);
+    const legacyUrl = links.mint(archiveTarget);
+    assert.deepEqual(links.resolve(legacyUrl), archiveTarget);
+    const archived = engine.readLocalMessageLink(links.resolve(archiveUrl)).data.email;
+    assert.equal(archived.textBody.trim(), proofBody);
+    assert.equal(archived.attachments[0].filename, attachment.filename);
+    const archiveDb = new Database(archiveFile);
+    try {
+      // A stale list row still offers the link input. The host must blank it.
+      archiveDb.prepare("UPDATE messages SET folder_id=? WHERE id=?").run(local.TRASH_ID, archiveId);
+      assert.equal((await copy(1, [archiveId])).split("\t").at(-1), "");
+      assert.equal(links.resolve(archiveUrl), null);
+      archiveDb.prepare("UPDATE messages SET folder_id=? WHERE id=?").run(local.ARCHIVE_ID, archiveId);
+      for (const [sql, original] of [
+        ["UPDATE attachments SET data=? WHERE message_id=?", payload],
+        ["UPDATE messages SET raw=? WHERE id=?", archiveDb.prepare("SELECT raw FROM messages WHERE id=?").get(archiveId).raw],
+        ["UPDATE messages SET body=? WHERE id=?", archiveDb.prepare("SELECT body FROM messages WHERE id=?").get(archiveId).body],
+      ]) {
+        archiveDb.prepare(sql).run("changed", archiveId);
+        assert.equal(links.resolve(archiveUrl), null);
+        assert.equal(links.resolve(legacyUrl), null);
+        archiveDb.prepare(sql).run(original, archiveId);
+        assert.deepEqual(links.resolve(archiveUrl), archiveTarget);
+      }
+    } finally {
+      archiveDb.close();
+    }
+    console.log("PASS: SQLite copy projects metadata only for connected, Gmail label copies, and Local Folders; valid links open, stale sources are blank, corrupt archive bytes fail on open");
 
     const compose = composeHost.records.get(composeHost.open({
       accountId: account.id, kind: "new", subject: "Fixture table", body: "Before after",
