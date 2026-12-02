@@ -9911,6 +9911,7 @@ function renderReader(focus, onlyChanged = false) {
     stopTranslate();
     state.translate = null;
   }
+  window.morrowReaderFind?.clear();
   pane.replaceChildren();
   syncAttachmentPreview(email);
   if (!email) {
@@ -10164,6 +10165,10 @@ function renderBody(pane, email, refresh) {
     }
     if (pane.id === "reader" && !choice.plain && email?.htmlBody && typeof window !== "undefined") {
       window.morrowReaderTableColumns?.mount(wrapper, email.htmlBody, window.morrowMailSanitizer.parkStyles);
+    }
+    if (pane.id === "reader") {
+      window.morrowReaderFind?.mount(pane, controls, wrapper, () =>
+        state.view === "mail" && !pendingOpenId && state.email === email);
     }
   };
   if (email?.htmlBody && email?.textBody?.trim()) {
@@ -15089,6 +15094,7 @@ function applyBodyUpdate(payload) {
 function paintReaderPending(email) {
   syncReaderLocalTime(null);
   const pane = $("reader");
+  window.morrowReaderFind?.clear();
   pane.replaceChildren();
   if (isReaderWindow()) pane.appendChild(readerCloseBar());
   pane.setAttribute("aria-busy", "true");
@@ -15130,6 +15136,7 @@ async function openMessage(emailId, focus, full = false) {
   const showing = state.email && String(state.email.id) === String(emailId)
     && (state.email.htmlBody || state.email.textBody);
   const waitForBody = !showing && !listedHasBody(known) && !!(known && known.bodyComplete === false);
+  if (state.email?.id !== emailId) window.morrowReaderFind?.clear();
   pendingOpenId = emailId;
   pendingOpenBody = waitForBody;
   if (waitForBody) paintReaderPending(known);
@@ -20132,8 +20139,9 @@ function shortcutCatalog(platform) {
     { group: "Reading", keys: "R", action: "Reply to the open message" },
     { group: "Reading", keys: "A", action: "Reply all" },
     { group: "Reading", keys: "F", action: "Forward the open message" },
+    { group: "Reading", keys: chord("F"), action: "Find text in the open email" },
     { group: "Mail", keys: chord("N"), action: "New Mail" },
-    { group: "Mail", keys: chord("F") + " or /", action: "Focus mail search" },
+    { group: "Mail", keys: chord("F") + " or /", action: "Focus mail search. Use / when the Reader has an open email." },
     { group: "Compose", keys: chord("Enter"), action: "Send" },
     { group: "Compose", keys: chord("S"), action: "Save draft" },
     { group: "Compose", keys: chord("F"), action: "Find text in the message body" },
