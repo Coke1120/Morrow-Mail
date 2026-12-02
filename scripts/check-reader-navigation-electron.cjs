@@ -276,7 +276,9 @@ async function run() {
   await until('$("reader-conversation-files").textContent.includes("No attachments")');
   await activate(action("conversation-files"));
   await js('$("reader").scrollTop = ' + scroll);
-  await js('$("search-query").value = "equipment receipt"; $("search-query").focus()');
+  await activate("#compact-search-open");
+  await until('document.activeElement.id === "search-query"');
+  await js('$("search-query").value = "equipment receipt"');
   await key();
   await until('state.query === "equipment receipt" && !state.listLoading');
   await openRow("receipt");
@@ -379,7 +381,9 @@ async function run() {
 
   await folder("office", "INBOX");
   await openRow("invoice-a");
-  await js('$("search-query").value = "invoice"; $("search-query").focus()');
+  await activate("#compact-search-open");
+  await until('document.activeElement.id === "search-query"');
+  await js('$("search-query").value = "invoice"');
   await key();
   await until('state.query === "invoice" && !state.listLoading');
   await openRow("invoice-a");

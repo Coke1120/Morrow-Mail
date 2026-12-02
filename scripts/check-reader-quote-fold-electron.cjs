@@ -97,6 +97,10 @@ async function fold(win, index, expanded, by) {
 }
 
 async function inspect(win, addresses, openCalls, checkActions) {
+  if (await run(win, '!!document.getElementById("compact-reader-view-open")')) {
+    await run(win, 'document.getElementById("compact-reader-view-open").click()');
+    await until(win, 'document.getElementById("compact-reader-view-open").getAttribute("aria-expanded") === "true"', "open View");
+  }
   await run(win, linkTrigger + ".focus()");
   await key(win, "Enter");
   await until(win, links + "?.open", "open link inspection");
@@ -115,7 +119,8 @@ async function inspect(win, addresses, openCalls, checkActions) {
     assert.deepEqual(openCalls.splice(0), [quotedUrl]);
   }
   await key(win, "Escape");
-  await until(win, "!" + links + " && document.activeElement === " + linkTrigger, "link inspection restores focus");
+  await until(win, "!" + links + ' && document.activeElement === (document.getElementById("compact-reader-view-open") || '
+    + linkTrigger + ")", "link inspection restores focus");
 }
 
 async function verifySelectedReply(win, email, composeSeeds, expanded) {

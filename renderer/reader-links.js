@@ -57,7 +57,7 @@
     mounted = undefined;
   }
 
-  function mount(root, current) {
+  function mount(root, current, controls) {
     clear();
     const doc = root.ownerDocument;
     function element(tag, text) {
@@ -80,7 +80,9 @@
       dialog.close();
       dialog.remove();
       dialog = undefined;
-      if (restore && trigger.isConnected && current()) trigger.focus({ preventScroll: true });
+      if (restore && trigger.isConnected && current()) {
+        (doc.defaultView.morrowCompactMail?.focusTarget(trigger) || trigger).focus({ preventScroll: true });
+      }
     }
 
     function inspect() {
@@ -141,7 +143,8 @@
     trigger.classList.add("reader-links-trigger");
     trigger.setAttribute("aria-haspopup", "dialog");
     mounted = { trigger, dismiss };
-    root.before(trigger);
+    if (controls) controls.append(trigger);
+    else root.before(trigger);
   }
 
   window.morrowReaderLinks = { mount, clear };
