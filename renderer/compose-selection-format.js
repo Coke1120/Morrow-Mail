@@ -306,5 +306,5 @@
     });
   }
 
-  window.morrowComposeSelectionFormat = Object.freeze({ mount });
+  window.morrowComposeSelectionFormat = Object.freeze({ mount, authored });
 })();

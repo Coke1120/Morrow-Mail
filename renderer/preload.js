@@ -274,6 +274,7 @@ const INVOKE = [
   "reader:open",
   "reader:pullSeed",
   "reader:copyLocalMessageLink",
+  "mail-list:copyAsTable",
   "reader:privateChecklist",
   "reader:clearLocalMessageLink",
   "translate:open",
