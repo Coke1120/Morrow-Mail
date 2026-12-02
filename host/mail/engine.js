@@ -341,13 +341,14 @@ function localImporter() {
 async function mboxAnswer(channel, params, event) {
   try {
     const importer = localImporter();
-    if (channel === "mail:mboxPick") {
+    if (channel === "mail:mboxPick" || channel === "mail:emlPick") {
+      const eml = channel === "mail:emlPick";
       const { dialog, BrowserWindow } = require("electron");
       const win = event?.sender && BrowserWindow.fromWebContents?.(event.sender);
-      const chosen = await dialog.showOpenDialog(win || undefined, { title: "Choose MBOX or Thunderbird mailbox exports",
-        properties: ["openFile", "multiSelections"], filters: [{ name: "Mailbox / extensionless files", extensions: ["*"] }] });
+      const chosen = await dialog.showOpenDialog(win || undefined, { title: eml ? "Choose EML originals" : "Choose MBOX or Thunderbird mailbox exports",
+        properties: ["openFile", "multiSelections"], filters: eml ? [{ name: "EML messages", extensions: ["eml"] }] : [{ name: "Mailbox / extensionless files", extensions: ["*"] }] });
       if (chosen.canceled || !chosen.filePaths?.length) return ok({ cancelled: true });
-      return ok(await importer.select(chosen.filePaths));
+      return ok(await importer.select(chosen.filePaths, eml ? "eml" : "mbox"));
     }
     if (channel === "mail:mboxJobs") return ok(importer.list());
     if (channel === "mail:mboxStatus") return ok(importer.status(params.jobId));
@@ -726,11 +727,6 @@ function publicAttachment(item) {
 
 function listRow(row, generations, memberships, includeDraftTo = false) {
   const attachments = db.jsonList(row.attachments_json).map(publicAttachment);
-  // Older outgoing copies counted every MIME part. Local storage identifies
-  // our outgoing metadata, without reinterpreting a provider's attachment bit.
-  const inlineOutgoingOnly = row.has_attachments === 1 && attachments.length > 0
-    && attachments.every(file => file.storageUrl)
-    && !db.hasOutgoingFileAttachments(attachments);
   const recipientHeaders = JSON.parse(row.recipient_headers_json || "{}");
   delete recipientHeaders.followupReply;
   delete recipientHeaders.followupConfirmedRecipient;
@@ -771,7 +767,7 @@ function listRow(row, generations, memberships, includeDraftTo = false) {
     forwarded: row.forwarded == null ? null : row.forwarded === 1,
     actionGeneration: generations instanceof Map ? generations.get(row.id) || 0 : actions.generationOf(row.id),
     isDraft: row.is_draft === 1,
-    hasAttachments: row.has_attachments === 1 && !inlineOutgoingOnly,
+    hasAttachments: db.hasListFileAttachments(row.has_attachments, attachments),
     unifiedCategory: "primary",
     providerCategory: "primary",
     platform: "imap",
@@ -1302,7 +1298,7 @@ function listPayload(params) {
 
 function cachedList(params) {
   const payload = listPayload(params);
-  if (!params?.exactRecipient) scheduleVisibleBodyPrefetch(payload.emails);
+  if (!params?.exactRecipient && !params?.cacheOnly && !params?.filterAttachments) scheduleVisibleBodyPrefetch(payload.emails);
   return { ...payload, sync: publicSync(params) };
 }
 
@@ -3516,6 +3512,7 @@ function searchLocal(params) {
     sortBy: query.sortBy,
     sortDirection: query.sortDirection,
     accountId: query.accountId || null,
+    folderId: query.folderId || null,
     limit: query.limit,
     filterToMe: query.filterToMe === true,
   }, { headersOnly: true }));
@@ -5456,7 +5453,7 @@ function answer(channel, args, event) {
   let assertContextCurrent;
   try { assertContextCurrent = contextMessageAdmission(channel, params); }
   catch (error) { return fail(error.code || "invalid_context", error.message); }
-  if (["mail:mboxPick", "mail:mboxJobs", "mail:mboxStatus", "mail:mboxStart", "mail:mboxCancel", "mail:mboxDiscard"].includes(channel)) return mboxAnswer(channel, params || {}, event);
+  if (["mail:emlPick", "mail:mboxPick", "mail:mboxJobs", "mail:mboxStatus", "mail:mboxStart", "mail:mboxCancel", "mail:mboxDiscard"].includes(channel)) return mboxAnswer(channel, params || {}, event);
   if (channel === "mail:transferToLocal") return transferToLocal(params || {}, assertContextCurrent || undefined);
   if (channel === "mail:folderManagement") return folderManagementAnswer(params || {});
   if (channel === "mail:exportLocalMbox") return updateGate.run(() => mboxExportAnswer(params, event));
@@ -5569,7 +5566,14 @@ function answer(channel, args, event) {
     case "mail:listFromCache":
     case "mail:listWindowRead":
     case "mail:loadMoreAggregate":
-      if (params && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
+      if (params?.revealId) {
+        const row = db.messageById(params.revealId, { headersOnly: true });
+        if (!row || row.account_id !== params.accountId || row.folder_path !== params.folderId
+            || !db.folderByPath(params.accountId, params.folderId)) {
+          return fail("email-gone", "This message or folder is no longer available in downloaded mail.");
+        }
+      }
+      if (params && !params.cacheOnly && !params.filterAttachments && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
         noteActive(params.accountId, params.folderId);
       }
       return ok(cachedList(params));
@@ -5651,6 +5655,10 @@ function answer(channel, args, event) {
     case "mail:ops:getNetworkState":
       return ok({ state: "connected" });
     case "mail:searchLocal":
+      if ((params?.accountId && !db.accountById(params.accountId))
+          || (params?.folderId && (!params.accountId || !db.folderByPath(params.accountId, params.folderId)))) {
+        return fail("search_scope", "The search account or folder is unavailable. Choose an available scope and search again.");
+      }
       return ok(searchLocal(params || {}));
     case "mail:search":
       return (async () => {

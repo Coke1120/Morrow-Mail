@@ -180,7 +180,8 @@ test('address-first identity is shared by every provider and Local Folders; refr
   const local = f.heading('__morrow_local__');
   assert.equal(local.querySelector('.account-address').textContent, 'Local Folders');
   assert.equal(local.querySelector('.account-detail').textContent, 'On this computer');
-  assert.equal(f.window.document.querySelectorAll('.local-folder-actions button').length, 2);
+  assert.deepEqual([...f.window.document.querySelectorAll('.local-folder-actions button')].map(button => button.getAttribute("aria-label")),
+    ["New local folder…", "Import MBOX…", "Import EML…"]);
   f.accounts[0].name = 'Changed 名称';
   f.ui.run('renderAccounts()');
   assert.equal(f.heading('box-0').querySelector('.account-detail').textContent, 'Changed 名称 · IMAP');

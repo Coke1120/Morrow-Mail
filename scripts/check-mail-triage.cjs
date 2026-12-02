@@ -139,7 +139,7 @@ module.exports = async function checkMailTriage({ accounts, routes, calls, ok, r
   assert.equal(counts(cache) - beforeJump, 1, "one cached page read, with no duplicate read to display it");
   assert.equal(await run("state.loadedListFilter"), "Shift");
   const pageRequest = calls.filter(row => row.channel === cache).at(-1).payload;
-  assert.deepEqual([pageRequest.listFilter, pageRequest.sortBy, pageRequest.sortDirection], ["Shift", "subject", "asc"]);
+  assert.deepEqual([pageRequest.listFilter, pageRequest.sortBy, pageRequest.sortDirection, pageRequest.cacheOnly], ["Shift", "subject", "asc", true]);
   assert.equal(counts(mark, "mail:openEmail", network), beforeWritesOrOpens, "focus never opens, marks read or syncs mail");
   await activate('$("next-unread")');
   await waitFor("$('next-unread-status').textContent.includes('No next unread')");

@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="./compose-recipient-review.css" />
     <link rel="stylesheet" href="./reader-find.css" />
     <link rel="stylesheet" href="./reader-quote-fold.css" />
+    <link rel="stylesheet" href="./reader-presentation.css" />
     <link rel="stylesheet" href="./reader-links.css" />
     <link rel="stylesheet" href="./image-preview.css" />
     <link rel="stylesheet" href="./ai-consent.css" />
@@ -222,12 +223,32 @@
             <p id="search-dates-help" class="list-filter-note">Dates include both endpoints in your local time zone. Messages with an unknown date are excluded when either date is set.</p>
             <p id="search-dates-error" class="list-filter-note" role="alert"></p>
           </details>
-          <div id="search-scope" hidden>
+          <details id="search-scope">
+            <summary>Search scope and saved searches</summary>
             <label class="sr" for="search-account">Search account</label>
             <select id="search-account" aria-label="Search account"></select>
+            <label class="sr" for="search-folder">Search folder</label>
+            <select id="search-folder" aria-label="Search folder"></select>
+            <button type="submit" form="search-form" class="ghost">Search this scope</button>
+            <div class="retrieval-controls">
+              <label class="sr" for="saved-search">Saved search</label>
+              <select id="saved-search" aria-label="Saved search"></select>
+              <button type="button" id="saved-search-run" class="ghost">Run</button>
+              <button type="button" id="saved-search-rename" class="ghost">Rename</button>
+              <button type="button" id="saved-search-delete" class="ghost">Delete</button>
+            </div>
+            <form id="saved-search-form" class="retrieval-controls" hidden>
+              <label class="sr" for="saved-search-name">Search name</label>
+              <input id="saved-search-name" maxlength="80" placeholder="Search name" autocomplete="off" required />
+              <button type="submit" id="saved-search-confirm" class="ghost">Save search</button>
+              <button type="button" id="saved-search-cancel" class="ghost">Cancel</button>
+            </form>
+            <button type="button" id="saved-search-add" class="ghost" hidden>Save this search</button>
+            <p id="retrieval-status" class="list-filter-note" role="status"></p>
+            <button type="button" id="retrieval-cancel-reveal" class="ghost" hidden>Cancel locating message</button>
             <p id="local-search-help" class="list-filter-note">Entering Local Folders defaults to its separate search scope for saved subject, sender, To and plain text. An explicit connected-account scope stays selected until you enter a local folder again. It matches the entered phrase after Unicode normalization and lowercasing on both sides, preserving accents, and returns up to 100 results. The local reader Trash button follows all selected rows, including filter-hidden selections. All connected accounts and All Account Mail exclude local copies.</p>
             <details><summary>Search coverage</summary><p class="list-filter-note">Only downloaded mail is searched, across subject, sender, and available text. Older mail or complete bodies may not be downloaded. Sync history is set in Settings → Mail &amp; Sync (180 days, 365 days, or All); older cached mail may remain. All typed words must match word beginnings. Provider search syntax and attachment contents are not searched. Search ranks all matching candidates before its result limit; broad searches may still take time.</p><p id="search-rebuild-help" class="list-filter-note">Opening names local copy, journal recovery, schema, body metadata, search and final preparation phases, not an overall startup percentage. Body metadata work checks an 8 ms budget after each message, commits at most 64 rows before yielding and resumes remaining metadata on reopen. If the local index needs repair, the opening window shows preparation progress. Mail and search wait for verification; quitting keeps saved batches for the next open. Rebuilding uses downloaded mail and does not fetch mail. Work yields between batches, while a large message or disk call can still cause a pause.</p></details>
-          </div>
+          </details>
           <button type="button" class="ghost" id="filter-chip" hidden></button>
           <div id="selection-bar" class="selection-bar" hidden>
             <p id="selection-count">0 selected</p>
@@ -238,6 +259,7 @@
             <label class="sr" for="list-filter">Filter downloaded view</label>
             <input id="list-filter" data-testid="list-filter" type="search" aria-describedby="list-filter-help" placeholder="Filter downloaded view" autocomplete="off" spellcheck="false" />
             <button type="button" id="list-to-me" class="chip" data-filter="to-me" aria-pressed="false" aria-controls="message-list" aria-describedby="to-me-help" title="To includes this message's mailbox address. Cc, Bcc and aliases do not match." hidden>To Me</button>
+            <button type="button" id="list-has-files" class="chip" aria-pressed="false" aria-controls="message-list" hidden>Has files</button>
             <button type="button" class="ghost" id="mail-columns-open" aria-haspopup="dialog">Columns</button>
             <p class="sr" id="list-filter-help">Matches a case-insensitive literal phrase in sender, subject, and preview text across all downloaded messages in the selected folder or view, including Local Folders, before paging. In a local folder with zero matches, choose Search all Local Folders for this text to include saved plain-text bodies. Choose Back to filtered folder or clear the toolbar search to restore the folder filter. In an account’s Drafts folder, it also matches any saved To name or address, even when Recipient is hidden. Search and Outbox filter only their returned or loaded rows. Does not search the server or download older mail; Settings → Mail &amp; Sync controls sync history.</p>
           </div>
@@ -723,7 +745,7 @@
           </div>
         </div>
         <p class="hint" id="cli-note"></p>
-        <p class="hint" id="cli-mbox-help">MBOX import is available through the Import MBOX icon button beside Local Folders in the account list. It has no CLI command or bot operation; use the file, format and destination review in the app.</p>
+        <p class="hint" id="cli-mbox-help">MBOX import is available through the Import MBOX icon button beside Local Folders in the account list. It has no CLI command or bot operation; use the file, format and destination review in the app. Individual EML originals have a separate Import EML action in Local Folders.</p>
         <p class="hint" id="cli-timeline">Timelines are explicit desktop actions from Timeline beside Summary in an opened message's action bar, not bot operations, CLI commands or scheduled skills. This downloaded thread retains the lightweight mode. Case / client mode searches only the current account's downloaded mail; accumulate selected messages across token-prefix search rounds, classify Main / Background, Review selected mail and confirm before Generate. If the opened thread exceeds its capture limits, Case mode still supports a smaller explicit selection. Every search word must match subject, sender or indexed body (first 200,000 characters); Gmail query syntax and To/Cc search are unavailable. At most 100 results per query; limited queries and all coverage gaps are disclosed. Search never proves completeness. Independent To/Cc stay local evidence; addresses may still occur in body or focus. AI sends reviewed bodies/quoted history, subjects, sender names/addresses, mail timestamps/provenance, attachment names, optional focus and Main/Background selections to the saved destination when you choose Generate after reviewing the selected mail. Case overviews cite sources for status, follow-ups, gaps and mentioned dates; mail dates remain distinct. No task is automatically checked off. Cached source reading does not download or mark read. Unsupported/incomplete mail needs explicit omission acceptance. No automatic older-mail download. 1,000 messages / 200 threads are ceilings; lower run budgets apply. Preflight includes the complete request and optional focus. Failed runs show attempted AI request counts. An explicit retry revalidates the same source and sends the reviewed mail again. Case synthesis/retries share existing limits; the estimate covers initial extraction only. Closing cancels later requests; delivered data cannot be recalled. Opening the sheet, local search, source evidence, saved history and exports use no AI. HTML, Markdown, isolated PDF and public JSON require fresh export review. Thread schema 1.0.0 and Case schema 1.1.0 are both readable. No URL/webhook export. Run <code>npm run test:timeline</code> for synthetic privacy, selection, schema, source, extraction, export, persistence, consent and rendered-sheet checks; no real mail, credentials, AI requests or Electron GUI are used.</p>
         <p class="hint" id="cli-page-recovery">Compose attachment preparation, inert Undo recovery and Calendar retry identities are desktop operations; bot capabilities and permissions are unchanged. Calendar reauthorization uses the existing provider grant, separately from Google mail. These fixes do not expose calendar writes through the Node bot client.</p>
         <p class="hint" id="cli-folder-labels">Folders &amp; labels and Open in Mail are desktop actions. Label edits and Outlook moves use the selected message identity; ambiguous legacy Message-ID matches are refused. These fixes add no bot operations, command-line options or provider scopes.</p>
@@ -1083,6 +1105,10 @@
             <label for="compose-bcc">Bcc</label>
             <input id="compose-bcc" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
           </div>
+          <div class="row">
+            <button type="button" class="ghost field-toggle" id="compose-recipient-move-open" aria-haspopup="dialog" aria-controls="compose-recipient-move">Move recipient…</button>
+            <button type="button" class="ghost field-toggle" id="compose-recipient-move-undo" hidden>Undo recipient move</button>
+          </div>
           <div class="field-row">
             <label for="compose-subject">Subject</label>
             <input id="compose-subject" type="text" />
@@ -1237,6 +1263,22 @@
           <button type="button" class="ghost" id="compose-send-now" hidden>Send now</button>
           <button type="button" class="ghost" id="compose-save" aria-keyshortcuts="Control+S Meta+S">Save draft</button>
           <button type="button" class="ghost" id="compose-close">Close</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="compose-recipient-move" aria-labelledby="compose-recipient-move-title">
+      <form id="compose-recipient-move-form">
+        <h2 id="compose-recipient-move-title">Move recipient</h2>
+        <label for="compose-recipient-move-source">Source field</label>
+        <select id="compose-recipient-move-source" autofocus></select>
+        <label for="compose-recipient-move-address">Recipient</label>
+        <select id="compose-recipient-move-address" disabled></select>
+        <label for="compose-recipient-move-destination">Destination field</label>
+        <select id="compose-recipient-move-destination" disabled></select>
+        <p id="compose-recipient-move-status" class="hint" role="status"></p>
+        <div class="row">
+          <button type="button" class="ghost" id="compose-recipient-move-cancel">Cancel</button>
+          <button type="submit" class="primary" id="compose-recipient-move-confirm" disabled>Move recipient</button>
         </div>
       </form>
     </dialog>
@@ -2061,15 +2103,19 @@
       <form id="mbox-form">
         <h2 id="mbox-title">Import MBOX to Local Folders</h2>
         <p class="hint" id="mbox-help">Copy exported or stopped Thunderbird mailbox files, including files without extensions. .msf indexes, .sbd trees, profiles and Maildir are unsupported. Source files stay unchanged. No provider upload or automatic mail actions run.</p>
+        <p class="hint" id="eml-help" hidden>Choose up to 20 individual .eml files, each up to 32 MiB. Originals and attachments stay in Local Folders. Source files stay unchanged and no automatic mail actions run.</p>
         <label for="mbox-history">Saved import jobs (latest 100)</label><select id="mbox-history"></select>
         <button type="button" class="ghost" id="mbox-pick">Choose files…</button><ul id="mbox-files" aria-label="Selected source files"></ul>
+        <p id="mbox-space" class="hint" role="status" hidden></p>
         <label for="mbox-folder">Local destination</label><select id="mbox-folder"></select>
         <details><summary>Create a destination folder</summary><label for="mbox-folder-name">New destination name</label><input id="mbox-folder-name" maxlength="200" autocomplete="off" /><button type="button" class="ghost" id="mbox-new-folder">Create folder</button></details>
-        <label for="mbox-variant">Source format</label><select id="mbox-variant" aria-describedby="mbox-format-help"><option value="mboxrd">mboxrd · Thunderbird / recursive From quoting</option><option value="mboxo">mboxo · single From quote (lossy legacy convention)</option></select>
-        <p class="hint" id="mbox-format-help">Choose the export's actual format; it cannot be inferred reliably. Ctime-style From separators required. mboxo uses a lossy legacy quoting convention; review the format details if unsure.</p>
-        <p class="hint" id="mbox-duplicate-help">Skip identical de-framed MIME bytes already imported to this destination, including receipts for mail later moved locally. Message-ID alone never merges mail. Other destinations keep independent copies. Line ending or header changes count as different content. Thunderbird read/star/reply/forward flags are mapped; deleted entries are skipped and Partial entries fail as incomplete. Other tags and profile settings are not imported.</p>
-        <p class="hint">A private source copy needs additional disk space. Stop/Escape retains saved mail. Continue resumes interrupted work after verification; restart never starts it automatically.</p>
-        <details><summary>Format details, limits and recovery</summary><p class="hint">mboxrd removes one quote from &gt;From and &gt;&gt;From body lines; mboxo removes one from &gt;From only. Content-Length variants are rejected. Ordinary From text stays intact.</p><p class="hint" id="mbox-limits">Up to 20 files / 100 GiB per job; 32 MiB per original message, 256 KiB per line/header block, 256 attachments. Jobs pause after 512 MiB or 10 minutes per run. Private snapshots remain until Remove snapshots, which ends recovery for failed input while preserving saved mail and your original files. Back up local-folders.sqlite with Morrow closed, plus mbox-imports for recovery. See Features → MBOX import for all limits.</p></details>
+        <div id="mbox-format">
+          <label for="mbox-variant">Source format</label><select id="mbox-variant" aria-describedby="mbox-format-help"><option value="mboxrd">mboxrd · Thunderbird / recursive From quoting</option><option value="mboxo">mboxo · single From quote (lossy legacy convention)</option></select>
+          <p class="hint" id="mbox-format-help">Choose the export's actual format; it cannot be inferred reliably. Ctime-style From separators required. mboxo uses a lossy legacy quoting convention; review the format details if unsure.</p>
+          <p class="hint" id="mbox-duplicate-help">Skip identical de-framed MIME bytes already imported to this destination, including receipts for mail later moved locally. Message-ID alone never merges mail. Other destinations keep independent copies. Line ending or header changes count as different content. Thunderbird read/star/reply/forward flags are mapped; deleted entries are skipped and Partial entries fail as incomplete. Other tags and profile settings are not imported.</p>
+          <p class="hint">A private source copy needs additional disk space. Stop/Escape retains saved mail. Continue resumes interrupted work after verification; restart never starts it automatically.</p>
+          <details><summary>Format details, limits and recovery</summary><p class="hint">mboxrd removes one quote from &gt;From and &gt;&gt;From body lines; mboxo removes one from &gt;From only. Content-Length variants are rejected. Ordinary From text stays intact.</p><p class="hint" id="mbox-limits">Up to 20 files / 100 GiB per job; 32 MiB per original message, 256 KiB per line/header block, 256 attachments. Jobs pause after 512 MiB or 10 minutes per run. Private snapshots remain until Remove snapshots, which ends recovery for failed input while preserving saved mail and your original files. Back up local-folders.sqlite with Morrow closed, plus mbox-imports for recovery. See Features → MBOX import for all limits.</p></details>
+        </div>
         <progress id="mbox-progress" aria-label="Committed input bytes" hidden></progress><p id="mbox-bytes" class="hint"></p>
         <p id="mbox-status" role="status" aria-live="polite"></p><ul id="mbox-errors" aria-label="Failed entry offsets"></ul>
         <p class="hint" id="mbox-result-hint" hidden>Moved originals stay in their current folders. Search Local Folders by subject or message text to find them.</p>
@@ -2400,12 +2446,14 @@
     <script src="./reader-calendar-selection.js"></script>
     <script src="./compose-bcc-roster.js"></script>
     <script src="./compose-recipient-review.js"></script>
+    <script src="./compose-recipient-move.js"></script>
     <script src="./compose-attachment-review.js"></script>
     <script src="./compose-attachment-promises.js"></script>
     <script src="./sent-followup.js"></script>
     <script src="./compose-find.js"></script>
     <script src="./reader-checklist.js"></script>
     <script src="./reader-quote-fold.js"></script>
+    <script src="./reader-presentation.js"></script>
     <script src="./reader-find.js"></script>
     <script src="./reader-links.js"></script>
     <script src="./image-preview.js"></script>
@@ -2415,6 +2463,7 @@
     <script src="./mail-html-sanitizer.js"></script>
     <script src="./compose-format.js"></script>
     <script src="./compose-selection-format.js"></script>
+    <script src="./mail-retrieval.js"></script>
     <script src="./mail-triage.js"></script>
     <script src="./app.js"></script>
   </body>
