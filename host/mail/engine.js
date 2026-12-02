@@ -5582,7 +5582,7 @@ function answer(channel, args, event) {
     case "mail:sentFollowups":
       try {
         const result = followups.answer(params);
-        if (params?.action !== "open") return ok(result);
+        if (!["open", "openPersonal", "openReceipt"].includes(params?.action)) return ok(result);
         const row = db.messageById(result.emailId);
         return ok({ email: detailOf(row) });
       } catch (error) {
