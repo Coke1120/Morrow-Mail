@@ -45,13 +45,10 @@
     }
     popup.addEventListener("toggle", () => {
       trigger.setAttribute("aria-expanded", String(opened()));
-      if (opened()) position();
-    });
-    trigger.addEventListener("click", () => queueMicrotask(() => {
       if (!opened()) return;
       position();
       focusFirst();
-    }));
+    });
     trigger.addEventListener("keydown", event => {
       if (event.key !== "ArrowDown") return;
       event.preventDefault();

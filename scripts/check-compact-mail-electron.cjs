@@ -54,11 +54,11 @@ async function wait(win, expression) {
     `JSON.stringify([state.query,state.accountId,state.folderId,state.listTotal,document.activeElement?.outerHTML.slice(0,180)])`));
 }
 async function key(win, name, modifiers = []) {
-  const codes = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, Tab: 9, F: 70, A: 65 };
+  const codes = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, Tab: 9, F: 70, A: 65, a: 65 };
   const mask = modifiers.reduce((result, modifier) => result | ({ alt: 1, control: 2, meta: 4, shift: 8 })[modifier], 0);
   const client = win.webContents.debugger;
   if (!client.isAttached()) client.attach("1.3");
-  const input = { key: name, code: name.length === 1 ? "Key" + name : name, windowsVirtualKeyCode: codes[name], modifiers: mask };
+  const input = { key: name, code: name.length === 1 ? "Key" + name.toUpperCase() : name, windowsVirtualKeyCode: codes[name], modifiers: mask };
   await client.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", ...input, ...(name === "Enter" ? { text: "\r" } : {}) });
   await client.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", ...input });
 }
@@ -189,7 +189,10 @@ app.whenReady().then(async () => {
     await wait(reader, '!$("compact-reader-replies").matches(":popover-open")');
     await activate(reader, "#compact-reader-view-open");
     await wait(reader, '$("compact-reader-view").matches(":popover-open")');
-    await js(reader, '[...$("compact-reader-view").querySelectorAll("button")].find(node => node.textContent==="Find in this email").focus()');
+    for (let i = 0; i < 8 && !(await js(reader, 'document.activeElement.textContent === "Find in this email"')); i++) {
+      await key(reader, "ArrowDown");
+    }
+    await wait(reader, 'document.activeElement.textContent === "Find in this email"');
     await key(reader, "Enter");
     await wait(reader, 'document.activeElement === document.querySelector(".reader-find input")');
     await key(reader, "Escape");
@@ -204,18 +207,32 @@ app.whenReady().then(async () => {
   const detached = host.records.get(host.open({ accountId: "office", messageId: "box-0" }).id).win;
   await testReader(detached);
   assert.equal(compose.length, 2);
-  assert(compose.every(seed => seed.to?.includes("events@fixture.invalid") && seed.cc?.includes("reviewer@fixture.invalid")));
+  assert(compose.every(seed => seed.kind === "all" && seed.to?.includes("alex@fixture.invalid")
+    && seed.cc?.includes("events@fixture.invalid") && seed.cc?.includes("reviewer@fixture.invalid")));
+  await js(win, '$("reader").querySelector(".body").focus()');
+  await key(win, "a");
+  for (let i = 0; i < 80 && compose.length < 3; i++) await delay(25);
+  assert.equal(compose.length, 3);
+  assert.equal(compose[2].kind, "all");
+  await js(win, 'state.suggestions = { emailId: state.email.id, pending: true }; renderReader(false)');
+  await activate(win, "#compact-reader-more-open");
+  await wait(win, '$("compact-reader-more").matches(":popover-open")');
+  assert.equal(await js(win, '$("compact-reader-more").querySelector("[data-action=suggest]").disabled'), true);
+  assert.equal(await js(win, 'document.activeElement.dataset.action !== "suggest"'), true);
+  await key(win, "Escape");
+  await wait(win, 'document.activeElement.id === "compact-reader-more-open"');
   assert.equal(await js(detached, '$("reader").querySelector("[data-action=close-reader]").getClientRects().length > 0'), true);
 
+  detached.setMinimumSize(320, 420);
   detached.setContentSize(390, 700);
   await delay(100);
   const narrow = await js(detached, `(() => {
     const bar = $("reader").querySelector(".compact-reader");
-    return { width: bar.clientWidth, scroll: bar.scrollWidth,
+    return { viewport: innerWidth, width: bar.clientWidth, scroll: bar.scrollWidth,
       overflow: !!$("compact-reader-more").querySelector("[data-action=move]"),
       direct: !!bar.querySelector(":scope > [data-action=reply]") };
   })()`);
-  assert(narrow.scroll <= narrow.width && narrow.direct, JSON.stringify(narrow));
+  assert(narrow.viewport === 390 && narrow.scroll <= narrow.width && narrow.direct && narrow.overflow, JSON.stringify(narrow));
   console.log("narrow", JSON.stringify(narrow));
   await screenshot(detached, "after-narrow-reader");
   assert.deepEqual(outbound, []);

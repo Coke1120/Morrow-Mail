@@ -16082,8 +16082,8 @@ async function applySearch() {
     return;
   }
   if (navigation !== mailboxNavigationGen || state.query !== query) return;
-  showStatus("");
   window.morrowCompactMail?.searchFinished();
+  showStatus("");
 }
 
 let reloadAccounts = false;
