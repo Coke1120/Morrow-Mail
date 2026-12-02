@@ -86,7 +86,16 @@ async function driver(win) {
 async function key(win, target, name) {
   const codes = { Enter: 13, Space: 32, Tab: 9 };
   const key = name === "Space" ? " " : name;
-  if (target) await run(win, target + ".focus()");
+  if (target) {
+    const opener = await run(win, `(() => {
+      const panel = (${target}).closest(".compact-menu");
+      if (!panel || panel.matches(":popover-open")) return null;
+      panel.compactOpener.click();
+      return panel.compactOpener.id;
+    })()`);
+    if (opener) await until(win, `document.getElementById(${JSON.stringify(opener)}).getAttribute("aria-expanded") === "true"`);
+    await run(win, target + ".focus()");
+  }
   const client = await driver(win);
   const input = { key, code: name, windowsVirtualKeyCode: codes[name] };
   const text = name === "Enter" ? "\r" : name === "Space" ? " " : "";
@@ -127,7 +136,7 @@ async function checkWidth(win, email) {
   await until(win, `${width}.textContent === "Original width"`);
   const comfortableSize = await size();
   assert(comfortableSize < original * 0.85);
-  assert.equal(await run(win, `document.activeElement === ${width}`), true);
+  assert.equal(await run(win, `document.activeElement === (document.getElementById("compact-reader-view-open") || ${width})`), true);
   const blocks = email.htmlBody ? "table,pre" : ".reader-command";
   const content = await run(win, `Array.from(${body}.querySelectorAll("${blocks}"), node => node.textContent)`);
   assert(content.some(text => text.includes(command)));
@@ -180,7 +189,7 @@ async function checkContrast(win, theme) {
   assert.equal(await run(win, `${contrast}.getAttribute("aria-pressed")`), "false");
   await key(win, contrast, "Space");
   await until(win, `${contrast}.getAttribute("aria-pressed") === "true"`);
-  assert.equal(await run(win, `document.activeElement === ${contrast}`), true);
+  assert.equal(await run(win, `document.activeElement === (document.getElementById("compact-reader-view-open") || ${contrast})`), true);
   const [inkColor, background, linkInk, inkOpacity] = await run(win, `[getComputedStyle(${ink}).color,
     getComputedStyle(${body}).backgroundColor, getComputedStyle(${link}.firstElementChild).color, (${opacity})(${ink})]`);
   const foreground = composite(inkColor, background, inkOpacity);
