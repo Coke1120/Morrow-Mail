@@ -1,0 +1,6 @@
+[
+  "reader-position",
+  "Keep reading position on refresh",
+  "Mail",
+  "When a body update or Reload message changes the message already open in the main or detached Reader, Morrow keeps the first identifiable visible paragraph at the same offset when it can match the text uniquely. If that position is unavailable, the Reader shows the start of the message and a short notice. Changing messages or mailboxes starts at the top. Reading positions are not saved or shared between windows."
+]

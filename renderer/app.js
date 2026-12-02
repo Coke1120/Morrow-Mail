@@ -10059,7 +10059,7 @@ function renderUnsubscribe(pane, email) {
   paintUnsubscribeStatus(key);
 }
 
-function renderReader(focus, onlyChanged = false) {
+function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   if (messageSummary && !summaryMatches(state.email)) {
     clearMessageSummary();
     paintMessageSummary(state.email);
@@ -10077,6 +10077,14 @@ function renderReader(focus, onlyChanged = false) {
     state.thread, state.translate, state.prefs.images, state.prefs.snooze,
     state.remoteAllowed?.[emailView?.id], snoozedUntilOf(emailView), state.accounts.length, state.providerFolders];
   if (onlyChanged && pane.morrowReaderSignature?.every((value, index) => value === signature[index])) return;
+  const previous = pane.morrowReaderSignature?.[0];
+  const sameMessage = previous && emailView && String(previous.id) === String(emailView.id)
+    && previous.accountId === emailView.accountId && previous.bodyEpoch === emailView.bodyEpoch
+    && previous.folderId === emailView.folderId;
+  const position = refreshPosition && sameMessage && state.view === "mail" && bodyIdentity(emailView)
+    && !emailView.isDraft && !emailView.outbox && !emailView.bodyError
+    ? window.morrowReaderPosition?.capture(pane) : null;
+  if (!sameMessage) pane.scrollTop = 0;
   pane.morrowReaderSignature = signature;
   pane.removeAttribute("aria-busy");
   const email = state.email;
@@ -10172,9 +10180,10 @@ function renderReader(focus, onlyChanged = false) {
   renderAttachments(pane, email);
   renderRemoteGate(pane, email);
   renderBody(pane, email);
+  window.morrowReaderPosition?.restore(pane, position);
   if (focus) {
     heading.tabIndex = -1;
-    heading.focus();
+    heading.focus({ preventScroll: !!position });
   }
 }
 
@@ -15313,7 +15322,7 @@ function applyCachedBody(email) {
     // Optimistic action flags stay with their own action-generation guards.
     const next = { ...target.email, ...metadata, ...body, bodyMetadataVersion: body.bodyVersion };
     if (target.peek) { peekEmail = next; if (changed) paintPeek(next); }
-    else { state.email = next; if (changed) renderReader(false); }
+    else { state.email = next; if (changed) renderReader(false, false, true); }
   }
 }
 
@@ -15514,7 +15523,7 @@ async function openMessage(emailId, focus, full = false) {
     accountId: email.accountId,
     unread: openedUnread,
   });
-  renderReader(focus !== false);
+  renderReader(focus !== false, false, full);
   renderList();
   pumpBodyRefreshes();
   if (!email.unread) return;
