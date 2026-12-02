@@ -22,11 +22,12 @@ const quotedUrl = "https://supplier.example.invalid/earlier";
 const defaults = { accountId: "office", folderId: "INBOX", bodyEpoch: 0, bodyVersion: 1,
   date: "2026-12-01T05:00:00Z", from: "Coordinator <sender@example.invalid>", unread: false,
   bodyComplete: true, bodyWarning: "", encodingWarning: "", textBody: null, htmlBody: null };
+const previousMessages = Array.from({ length: 6 }, (_, n) => "Previous message " + (n + 1) + ". ".repeat(30).trimEnd());
 const supplier = { ...defaults, id: "supplier", subject: "Supplier update",
   htmlBody: '<p>New supplier note. <a href="' + visibleUrl + '">Confirmation</a></p>'
     + '<blockquote style="display:none"><p>Invisible preheader</p></blockquote>'
     + '<blockquote><p>Earlier promise: first docket.</p>'
-    + Array.from({ length: 6 }, (_, n) => '<p>Previous message ' + (n + 1) + '. '.repeat(30) + '</p>').join("")
+    + previousMessages.map(text => "<p>" + text + "</p>").join("")
     + '<p><a href="' + quotedUrl + '">Earlier details</a></p></blockquote>'
     + '<p>New date agreed for Friday.</p>'
     + '<blockquote><p>Earlier promise: second docket.</p></blockquote><p>Thanks, Supply Desk.</p>' };
@@ -117,10 +118,17 @@ async function inspect(win, addresses, openCalls, checkActions) {
   await until(win, "!" + links + " && document.activeElement === " + linkTrigger, "link inspection restores focus");
 }
 
-async function verifySelectedReply(win, email, composeSeeds) {
-  const [start, end, expected] = email.htmlBody
-    ? ["New supplier note.", "New date agreed", "supplier note. Confirmation New date agreed"]
-    : ["New run sheet.", "Yes, I have", "run sheet. Yes, I have"];
+async function verifySelectedReply(win, email, composeSeeds, expanded) {
+  const { start, end, selected, quote } = email.htmlBody
+    ? {
+      start: "New supplier note.", end: "New date agreed", selected: "supplier note. Confirmation",
+      quote: ["Earlier promise: first docket.", ...previousMessages, "Earlier details"],
+    }
+    : {
+      start: "New run sheet.", end: "Yes, I have", selected: "run sheet.",
+      quote: ["> Earlier promise: open the hall?", ">> Bring spare keys?"],
+    };
+  const expected = [selected, ...(expanded ? quote : []), end].join(" ");
   await run(win, `(() => {
     const root = ${body};
     root.focus();
@@ -140,7 +148,8 @@ async function verifySelectedReply(win, email, composeSeeds) {
   assert.equal(composeSeeds.length, 1, "Reply opens exactly one compose window");
   const [seed] = composeSeeds.splice(0);
   assert.equal(seed.sourceMessageId, email.id);
-  assert.equal(seed.selectedReplyQuote.replace(/\s+/g, " ").trim(), expected, "Reply quotes only the selected visible mail text");
+  assert.equal(seed.selectedReplyQuote.replace(/\s+/g, " ").trim(), expected,
+    "Reply quotes only the selected visible mail text with the quote " + (expanded ? "expanded" : "folded"));
   assert.equal(seed.quote, seed.selectedReplyQuote);
   await run(win, "getSelection().removeAllRanges()");
 }
@@ -172,10 +181,11 @@ async function verify(win, email, openCalls, composeSeeds) {
   assert.deepEqual(await run(win, "[state.email.textBody, state.email.htmlBody]"), [email.textBody, email.htmlBody]);
   assert.match(await run(win, "replyBody(state.email)"), /Earlier promise: (first docket|open the hall)/);
   assert.match(await run(win, "composeReplyQuoteMessage(state.email).textContent"), /Earlier promise: (second docket|set up the tables)/);
-  await verifySelectedReply(win, email, composeSeeds);
+  await verifySelectedReply(win, email, composeSeeds, false);
   await fold(win, 1, true, "Space");
   await afterFold("1 of 1");
   assert.match(await run(win, "[...CSS.highlights.get('reader-find')][0].startContainer.textContent"), /first docket|open the hall/);
+  await verifySelectedReply(win, email, composeSeeds, true);
   if (email.htmlBody) await inspect(win, [visibleUrl, quotedUrl], openCalls, true);
   await fold(win, 2, true, "Enter");
   await afterFold("1 of 2");
@@ -240,7 +250,7 @@ app.whenReady().then(async () => {
     await run(main, "showFeatures()");
     assert.match(await run(main, query("#features-catalog") + ".textContent"), /Fold quoted history in the Reader/);
     assert.deepEqual(opened, []);
-    console.log("reader-quote-fold-electron-ok: HTML and plain, main and detached, keyboard/AX, Find, Links, selected and whole-message Reply");
+    console.log("reader-quote-fold-electron-ok: HTML and plain, main and detached, keyboard/AX, Find, Links, folded/expanded selected Reply and whole-message Reply");
   }
   assert.deepEqual(requests, []);
 }).then(() => finish(0), error => {
