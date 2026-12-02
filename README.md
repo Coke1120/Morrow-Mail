@@ -99,6 +99,22 @@ Mail passwords/OAuth tokens use macOS Keychain service `morrow-mail` or Windows 
 - **Bot/CLI limits:** no mailbox draft create/edit/delete, attachment upload/download or file bytes, full-thread/reply-all/forward commands, arbitrary folder moves, permanent deletion, mailbox administration, or calendar API. Draft CRUD with revision checks, scoped attachment access, and standalone CLI packaging/help remain proposed work.
 - **Cache/provider limits:** local views and search cover downloaded mail, not an entire remote mailbox. Rules stored locally need the app to process new Inbox mail. Sending aliases, calendar writes, server rules, and Out of Office depend on provider support and granted permissions. Remote images are enabled for new profiles; turn them off in Settings to block them until explicitly allowed per message.
 
+## Roadmap and contribution priorities
+
+> Planned work is tracked in the [roadmap](ROADMAP.md). It lists which open Issues are scheduled for the next pull requests, which are deferred, and why. Roadmap items are proposals, not shipped behavior.
+
+### How Issues and PRs are selected
+
+Morrow Mail is a lightweight, local-first desktop mail client. Issues and PRs are reviewed against these principles:
+
+1. **Everyday value:** prefer tasks people do routinely while reading, finding, writing, or sending mail over occasional conveniences.
+2. **Safety:** prefer changes that help prevent phishing, misdirected mail, or lost work, by making a risk visible before the user acts.
+3. **Weight and performance:** do not bundle or download heavy OCR or LLM models or add resident background processes. Changes that add persistent schema, slow the mail list, search, or message-open paths, or grow `renderer/app.js` significantly need a clear benefit and before/after measurements.
+4. **Reuse:** extend existing capabilities, such as the bundled PDF viewer, MIME parsing, or Preview Send checks, before adding a new subsystem.
+5. **No duplication or fragmentation:** close Issues that are already implemented, with a link to the existing feature, and combine closely related Issues into one PR.
+
+Contact-manager features, calendar planning beyond safe event editing, developer-only inspection tools, and features that duplicate what the operating system already does well are out of scope unless the product direction changes.
+
 ## Screenshots
 
 ![Morrow Mail demo inbox](docs/images/01-mailbox.png)
