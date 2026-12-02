@@ -16,6 +16,7 @@
     <link rel="stylesheet" href="./reader-links.css" />
     <link rel="stylesheet" href="./compact-mail.css" />
     <link rel="stylesheet" href="./image-preview.css" />
+    <link rel="stylesheet" href="./attachment-data-preview.css" />
     <link rel="stylesheet" href="./ai-consent.css" />
     <link rel="stylesheet" href="./timeline.css" />
     <script src="./compose-role.js"></script>
@@ -2278,6 +2279,7 @@
           <div class="image-preview-content"><img id="attachment-preview-image" alt="" draggable="false" hidden /></div>
           <div id="attachment-preview-pages" hidden role="document" aria-label="PDF pages"></div>
           <article id="attachment-preview-message" aria-label="Attached message" hidden></article>
+          <div id="attachment-preview-data" hidden></div>
         </div>
       </div>
     </dialog>
@@ -2490,6 +2492,8 @@
     <script src="./reader-links.js"></script>
     <script src="./image-preview.js"></script>
     <script src="../shared/attached-message-preview.js"></script>
+    <script src="../shared/attachment-data-kind.js"></script>
+    <script src="./attachment-data-preview.js"></script>
     <script src="./compose-translation.js"></script>
     <script src="./mail-chips.js"></script>
     <script src="./mail-html-sanitizer.js"></script>

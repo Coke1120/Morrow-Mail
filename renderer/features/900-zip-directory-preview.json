@@ -1,0 +1,6 @@
+{
+  "id": "zip-directory-preview",
+  "title": "Inspect ZIP attachment contents",
+  "category": "Mail",
+  "blurb": "Choose Preview to see ZIP entry paths and reported uncompressed sizes in bytes. Preview handles up to 250 entries, 1 MiB of directory metadata and a 16 MiB ZIP. Encrypted, split and ZIP64 archives are unsupported. No member is opened, extracted or written. Close Preview to Save or Open the original ZIP."
+}
