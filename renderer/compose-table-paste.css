@@ -1,0 +1,15 @@
+#compose-paste-table { width: min(640px, calc(100% - 32px)); }
+#compose-paste-table-text { min-height: 64px; }
+#compose-paste-table-preview {
+  overflow: auto;
+  max-height: 220px;
+  margin-block: 8px;
+}
+#compose-paste-table-preview table { border-collapse: collapse; }
+#compose-paste-table-preview td {
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 2ch;
+}

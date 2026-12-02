@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="./app.css" />
     <link rel="stylesheet" href="./compose-recipient-review.css" />
     <link rel="stylesheet" href="./compose-draft-tools.css" />
+    <link rel="stylesheet" href="./compose-table-paste.css" />
     <link rel="stylesheet" href="./reader-find.css" />
     <link rel="stylesheet" href="./reader-quote-fold.css" />
     <link rel="stylesheet" href="./reader-presentation.css" />
@@ -1159,6 +1160,9 @@
           <button type="button" id="compose-link-open" aria-label="Insert or edit link" title="Insert or edit link" aria-haspopup="dialog" aria-controls="compose-link">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"></path></svg>
           </button>
+          <button type="button" id="compose-paste-table-open" aria-label="Paste as table" title="Paste as table" aria-haspopup="dialog" aria-controls="compose-paste-table">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18v15H3zM3 12h18M10 6v15M9 3h6"></path></svg>
+          </button>
           <button type="button" id="compose-clear-format" aria-label="Clear text styles" title="Clear text styles">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h15M11 6 8 17m6-2 6 6m0-6-6 6M5 17h6"></path></svg>
           </button>
@@ -1305,6 +1309,19 @@
           <button type="submit" class="primary">Apply link</button>
           <button type="button" class="ghost" id="compose-link-remove" hidden>Remove link</button>
           <button type="button" class="ghost" id="compose-link-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="compose-paste-table" aria-labelledby="compose-paste-table-title">
+      <form id="compose-paste-table-form">
+        <h2 id="compose-paste-table-title">Paste as table</h2>
+        <label for="compose-paste-table-text">Tab-separated text</label>
+        <textarea id="compose-paste-table-text" rows="3" spellcheck="false" aria-describedby="compose-paste-table-status"></textarea>
+        <p class="hint" id="compose-paste-table-status" role="status"></p>
+        <div id="compose-paste-table-preview" role="region" aria-label="Table preview" tabindex="0" hidden></div>
+        <div class="row">
+          <button type="submit" class="primary" id="compose-paste-table-insert" disabled>Insert table</button>
+          <button type="button" class="ghost" id="compose-paste-table-cancel">Cancel</button>
         </div>
       </form>
     </dialog>
@@ -2478,6 +2495,7 @@
     <script src="./mail-html-sanitizer.js"></script>
     <script src="./compose-format.js"></script>
     <script src="./compose-selection-format.js"></script>
+    <script src="./compose-table-paste.js"></script>
     <script src="./mail-retrieval.js"></script>
     <script src="./mail-triage.js"></script>
     <script src="./compact-mail.js"></script>
