@@ -9491,6 +9491,14 @@ function renderActions(pane, email) {
     resume.textContent = "Resume draft";
     resume.addEventListener("click", () => attachmentAction(() => resumeDraft(email)));
     bar.appendChild(resume);
+    if (window.morrowComposeDraftTools) {
+      const reuse = document.createElement("button");
+      reuse.type = "button";
+      reuse.className = "ghost";
+      reuse.textContent = "New message from draft…";
+      reuse.addEventListener("click", () => attachmentAction(() => reuseDraftWording(email)));
+      bar.appendChild(reuse);
+    }
   }
   const besideStar = document.createElement("div");
   besideStar.className = "reader-star-group";
@@ -16967,7 +16975,7 @@ function composeActionsLocked() {
 function syncCompose() {
   const locked = state.composePending || state.composeQueued;
   $("compose-close").disabled = state.composePending;
-  for (const id of ["compose-from", "compose-to", "compose-cc", "compose-bcc", "compose-show-cc", "compose-show-bcc", "compose-subject", "compose-body", "signature", "signatures-from-compose", "ai-mode", "ai-prompt", "ai-generate", "schedule-preset", "schedule-at", "compose-attach", "compose-file"]) {
+  for (const id of ["compose-from", "compose-to", "compose-cc", "compose-bcc", "compose-show-cc", "compose-show-bcc", "compose-subject", "compose-body", "signature", "signatures-from-compose", "ai-mode", "ai-prompt", "ai-generate", "schedule-preset", "schedule-at", "schedule-zone", "schedule-offset", "compose-attach", "compose-file"]) {
     const control = $(id);
     if (control) control.disabled = locked;
   }
@@ -17839,8 +17847,12 @@ function syncScheduleFields() {
   const custom = $("schedule-preset").value === "custom";
   $("schedule-at").hidden = !custom;
   $("schedule-at-label").hidden = !custom;
-  const when = scheduleAt($("schedule-preset").value, $("schedule-at").value, new Date());
-  $("schedule-note").textContent = (when ? "Scheduled time: " + shownWhen(when, true) + ". " : "Choose a future local time. ") + "Sends while the app is open. If Morrow Mail is closed at that time, it sends the next time you open it.";
+  const now = new Date();
+  const zoned = window.morrowComposeScheduleZone?.sync(custom, $("schedule-at").value, now);
+  const when = zoned ? zoned.when : scheduleAt($("schedule-preset").value, $("schedule-at").value, now);
+  const timing = zoned ? zoned.description || zoned.error : when ? "Scheduled time: " + shownWhen(when, true) + "." : "Choose a future time.";
+  $("schedule-note").textContent = timing + " Sends while the app is open. If Morrow Mail is closed at that time, it sends the next time you open it.";
+  return { when, description: zoned?.description, error: zoned?.error, focus: zoned?.focus };
 }
 
 function renderScheduled(rows) {
@@ -19718,6 +19730,7 @@ async function openCompose(seed) {
   }
   if ($("compose").open && !(await requestComposeClose())) return;
   hideRecipientSuggest();
+  window.morrowComposeDraftTools?.close();
   const fields = seed || {};
   state.composeSession = (state.composeSession || 0) + 1;
   window.morrowComposeRecipientReview?.reset();
@@ -19777,6 +19790,7 @@ async function openCompose(seed) {
   paintComposeEditor(fields.body || "", fields.htmlBody || "");
   seedComposeReplyQuote(fields);
   $("ai-prompt").value = "";
+  window.morrowComposeScheduleZone?.reset();
   $("schedule-preset").value = fields.schedulePreset || "1h";
   $("schedule-at").value = typeof fields.scheduleAt === "string" ? fields.scheduleAt : "";
   const fileInput = $("compose-file");
@@ -19810,7 +19824,8 @@ async function openCompose(seed) {
   await history;
   if (replySession !== state.composeSession) return;
   const initial = composeSnapshot();
-  if (!fields.partialReceipt) await fillSignatures(!!fields.draftId || !!fields.recoveredSnapshot || fields.unsubscribeDraft === true || state.composeInputVersions.body > 0);
+  if (!fields.partialReceipt) await fillSignatures(!!fields.draftId || !!fields.recoveredSnapshot || fields.preserveDraftWording === true
+    || fields.unsubscribeDraft === true || state.composeInputVersions.body > 0);
   if (replySession !== state.composeSession) return;
   if (replySession === state.composeSession && !state.agentReplyTodo && freshReplyTodoSeed(fields)) {
     try {
@@ -19833,7 +19848,8 @@ async function openCompose(seed) {
   }
   // A supplied proposal is unsaved work; an untouched new message is not.
   const baseline = JSON.parse(initial);
-  baseline.body = fields.draftId || fields.recoveredSnapshot || fields.unsubscribeDraft === true ? baseline.body : applySignature(baseline.body, "", state.signatureText);
+  baseline.body = fields.draftId || fields.recoveredSnapshot || fields.preserveDraftWording === true || fields.unsubscribeDraft === true
+    ? baseline.body : applySignature(baseline.body, "", state.signatureText);
   baseline.html = composeEditorSnapshot();
   if (!Object.values(state.composeInputVersions).some(Boolean)) state.composeBaseline = fields.body && !fields.draftId ? "" : JSON.stringify(baseline);
   syncCompose();
@@ -19902,6 +19918,19 @@ async function requestComposeClose() {
   signatureGen += 1;
   await closeDialog("compose");
   return true;
+}
+
+async function reuseDraftWording(email) {
+  const source = bodyIdentity(email);
+  if (!source || state.accountId !== source.accountId || state.email?.id !== source.id) {
+    throw new Error("Open the draft in the active mailbox before reusing its wording.");
+  }
+  const draft = await call("mail:readDraftWording", { emailId: source.id, accountId: source.accountId, bodyEpoch: source.bodyEpoch, purpose: "reuse" });
+  if (state.accountId !== source.accountId || bodyIdentity(email)?.bodyEpoch !== source.bodyEpoch || state.email?.id !== source.id
+      || draft?.id !== source.id || draft.accountId !== source.accountId || draft.bodyEpoch !== source.bodyEpoch) {
+    throw new Error("The open draft changed. Select it again before reusing its wording.");
+  }
+  await presentCompose(window.morrowComposeDraftTools.reuseSeed(draft));
 }
 
 const draftResumes = new Map();
@@ -20697,7 +20726,7 @@ function paintPreview(draft) {
   const date = schedule && draft.sendAt ? new Date(draft.sendAt) : null;
   if (date && !Number.isNaN(date.getTime())) {
     when.hidden = false;
-    when.textContent = "Scheduled for " + shownWhen(date, true) + ".";
+    when.textContent = draft.scheduleDescription || "Scheduled for " + shownWhen(date, true) + ".";
   } else {
     when.hidden = true;
     when.textContent = "";
@@ -20726,7 +20755,7 @@ function paintPreview(draft) {
   $("compose-preview-confirm").textContent = schedule ? "Confirm schedule" : "Confirm send";
 }
 
-function openComposePreview(when) {
+function openComposePreview(when, scheduleDescription) {
   if (!composeReady()) return false;
   resetComposePreviewAttachmentPromise();
   window.morrowComposeBccRoster?.reset();
@@ -20740,7 +20769,7 @@ function openComposePreview(when) {
   const attachmentPromiseText = isComposeWindow()
     ? window.morrowComposeAttachmentPromises?.authoredText(splitComposeSignature(composeAttachmentReviewText(true), state.signatureText?.trim()).message) || ""
     : "";
-  previewDraftState = { ...draft, payload, attachmentReview, attachmentPromiseText, attachmentPromiseOwner: composePreviewAttachmentOwner(),
+  previewDraftState = { ...draft, scheduleDescription, payload, attachmentReview, attachmentPromiseText, attachmentPromiseOwner: composePreviewAttachmentOwner(),
     session: state.composeSession, snapshot: composeSnapshot() };
   if ($("compose-preview-attachment-ai")) $("compose-preview-attachment-ai").hidden = !attachmentPromiseText;
   paintPreview(previewDraftState);
@@ -20766,13 +20795,13 @@ function requestSchedulePreview() {
     return false;
   }
   if (!composeReady()) return false;
-  const when = scheduleAt($("schedule-preset").value, $("schedule-at").value, new Date());
+  const { when, description, error, focus } = syncScheduleFields();
   if (!when) {
-    setComposeStatus("Pick a time in the future.", true);
-    $("schedule-at").focus();
+    setComposeStatus(error || "Pick a time in the future.", true);
+    (focus || $("schedule-at")).focus();
     return false;
   }
-  return openComposePreview(when);
+  return openComposePreview(when, description);
 }
 
 async function confirmComposePreview() {
@@ -20810,7 +20839,27 @@ async function saveDraft() {
     setComposeStatus("Saving draft…");
     const snapshot = composeSnapshot();
     const draftPdf = state.composeDraftPdf;
-    const saved = await call("mail:upsertDraft", composePayload(account));
+    const payload = composePayload(account);
+    let saved;
+    try {
+      saved = await call("mail:upsertDraft", payload);
+    } catch (error) {
+      if (error.code !== "draft_conflict" || !payload.emailId || !payload.draftRevision || !window.morrowComposeDraftTools) throw error;
+      const session = state.composeSession;
+      const bodyEpoch = account.bodyEpoch ?? 0;
+      const newer = await call("mail:readDraftWording", { emailId: payload.emailId, accountId: account.id, bodyEpoch,
+        revision: payload.draftRevision, purpose: "compare" });
+      if (!newer || newer.id !== payload.emailId || newer.accountId !== account.id || newer.bodyEpoch !== bodyEpoch
+          || newer.revision === payload.draftRevision || session !== state.composeSession || !$("compose").open
+          || composeAccount()?.id !== account.id || (composeAccount()?.bodyEpoch ?? 0) !== bodyEpoch) throw error;
+      const local = { subject: payload.subject, to: payload.to, cc: payload.cc || "", bcc: payload.bcc || "",
+        htmlBody: payload.body };
+      window.morrowComposeDraftTools.compare(local, newer, () => {
+        if (state.composeSession === session && $("compose").open) $("compose-save").focus();
+      });
+      setComposeStatus("The newer draft was kept. Your unsaved edits are still here.", true);
+      return;
+    }
     const savedId = saved && (saved.emailId || saved.draftId);
     state.draftId = savedId || state.draftId;
     state.draftRevision = saved?.draftRevision || null;
@@ -32171,6 +32220,8 @@ function wire() {
   $("signatures-from-compose").addEventListener("click", openSignatures);
   $("schedule-preset").addEventListener("change", syncScheduleFields);
   $("schedule-at").addEventListener("change", syncScheduleFields);
+  $("schedule-zone")?.addEventListener("change", syncScheduleFields);
+  $("schedule-offset")?.addEventListener("change", syncScheduleFields);
   const windowLabel = $("compose-window-label");
   if (windowLabel && typeof windowLabel.addEventListener === "function") {
     windowLabel.addEventListener("input", updateComposeWindowLabel);

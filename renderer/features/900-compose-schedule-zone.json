@@ -1,0 +1,6 @@
+{
+  "id": "compose-schedule-zone",
+  "title": "Schedule in a named time zone",
+  "category": "Mail",
+  "blurb": "In Send later, choose Pick a time and a named time zone. Review both the chosen time and the computer time. Choose an offset when a clock time occurs twice, or choose another time if the clock skips it. The queue keeps the confirmed instant."
+}
