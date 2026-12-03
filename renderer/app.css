@@ -6855,6 +6855,15 @@ html[data-window="translate"] #reader .translate-column h2 {
 }
 #template-form > label, #template-body-label, #compose-template-form > label { margin-top: 8px; }
 #template-edit-status, #compose-template-status { margin: 8px 0; }
+#compose-template-preview {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+#compose-template-preview p { margin: 0; }
+#compose-template-preview p + p { margin-top: 4px; }
 #template-body { min-height: 8rem; max-height: 40vh; }
 #compose-template-open {
   align-self: flex-start;

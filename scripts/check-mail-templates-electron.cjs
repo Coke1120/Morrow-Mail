@@ -18,6 +18,7 @@ const accounts = [mailbox, { ...mailbox, id: "club", email: "club@example.test" 
 const title = "Workshop reminder";
 const subject = "A reminder about tomorrow’s workshop";
 const secondTitle = "Venue booking enquiry";
+const theme = process.env.MORROW_TEMPLATE_THEME === "dark" ? "dark" : "light";
 const draftId = "unrelated-draft";
 const templateChannels = ["mail:listTemplates", "mail:saveTemplate", "mail:deleteTemplate"];
 const feature = require("../renderer/features/900-mail-templates.json");
@@ -130,7 +131,7 @@ async function shell({ app, BrowserWindow, ipcMain, session }, rpc) {
       if (templateChannels.includes(channel)) return rpc(channel, params);
       switch (channel) {
         case "app:getVersion": return "1.0.0";
-        case "config:getTheme": return "light";
+        case "config:getTheme": return theme;
         case "morrow:configGetChangelogSeen": return "1.0.0";
         case "morrow:configGetOnboarding": return { status: "existing" };
         case "mail:listAccounts": return ok(accounts);
@@ -185,6 +186,30 @@ async function makeTemplate(win, name, emailSubject, body) {
   await until(win, `!${select("template-edit")}.open && (${row(name)})`);
 }
 
+async function checkHeadingContrast(win) {
+  const ratios = await run(win, `(() => {
+    const luminance = rgb => {
+      const channels = rgb.match(/[\\d.]+/g).slice(0, 3).map(channel => Number(channel) / 255);
+      return channels.reduce((sum, channel, i) => sum + [0.2126, 0.7152, 0.0722][i]
+        * (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4), 0);
+    };
+    const panel = ${select("templates-panel")};
+    const heading = panel.querySelector(".space-head");
+    const background = getComputedStyle(heading).backgroundColor;
+    const surface = background === "rgba(0, 0, 0, 0)" ? getComputedStyle(panel).backgroundColor : background;
+    return [${select("templates-title")}, ${select("templates-mailbox")}].map(element => {
+      const values = [luminance(surface), luminance(getComputedStyle(element).color)];
+      return (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05);
+    });
+  })()`);
+  assert.ok(ratios.every(ratio => ratio >= 4.5), `Heading and mailbox contrast in ${theme}: ${ratios.join(", ")}`);
+}
+
+async function chooseTemplate(win, id) {
+  await run(win, `${select("compose-template-select")}.value = ${JSON.stringify(id)};
+    ${select("compose-template-select")}.dispatchEvent(new Event("change", { bubbles: true }));`);
+}
+
 async function exercise(stage, { win, host, unexpected }, rpc) {
   const unrelated = await rpc("fixture:draft", {});
   assert.equal(unrelated.subject, "Keep my other draft");
@@ -192,7 +217,9 @@ async function exercise(stage, { win, host, unexpected }, rpc) {
   await openMailbox(win, "office");
   await activate(win, select("rail-templates"));
   await until(win, visible("templates-panel"));
-  await until(win, `${select("templates-mailbox")}.textContent.includes("office@example.test") || document.body.innerText.includes("office@example.test")`);
+  await until(win, `document.documentElement.dataset.theme === ${JSON.stringify(theme)}
+    && ${select("templates-mailbox")}.textContent.includes("office@example.test")`);
+  await checkHeadingContrast(win);
   if (stage === "save") {
     await makeTemplate(win, title, subject, originalBody);
     await makeTemplate(win, secondTitle, "Is the hall available on Saturday?", "<p>Please share the hourly rates and step-free access details.</p>");
@@ -224,10 +251,15 @@ async function exercise(stage, { win, host, unexpected }, rpc) {
   await until(win, "innerWidth <= 650");
   if (await run(win, visible("templates-back"))) await activate(win, select("templates-back"));
   await until(win, visible("templates-list"));
+  await checkHeadingContrast(win);
+  assert.ok(await run(win, `(${row(title)})?.getClientRects().length`));
   assert.equal(await run(win, `Boolean(${visible("template-preview")})`), false);
   await shot(win, "templates-narrow-list");
   await activate(win, row(title));
-  await until(win, visible("templates-back"));
+  await until(win, `(${visible("templates-back")}) && (${visible("template-write")})
+    && ${select("template-title")}.textContent === ${JSON.stringify(title)}
+    && ${select("template-subject")}.textContent === ${JSON.stringify(saved.subject)}
+    && ${select("template-preview")}.querySelector("strong")?.textContent === "9:30"`);
   assert.equal(await run(win, `Boolean(${visible("templates-list")})`), false);
   await shot(win, "templates-narrow-preview");
   await activate(win, select("templates-back"));
@@ -270,16 +302,25 @@ async function exercise(stage, { win, host, unexpected }, rpc) {
   await activate(fresh, select("compose-template-open"));
   await until(fresh, `${select("compose-template-picker")}.open`);
   assert.match(await run(fresh, `${select("compose-template-explain")}.textContent`), /replaces the subject and body/i);
-  await until(fresh, `!${select("compose-template-apply")}.disabled`);
+  await until(fresh, `!${select("compose-template-select")}.disabled`);
+  assert.equal(await run(fresh, `${select("compose-template-apply")}.disabled`), true);
+  assert.equal(await run(fresh, `${select("compose-template-preview")}.hidden`), true);
+  const { id: otherId } = (await rpc("mail:listTemplates", { accountId: "office" })).data.find(row => row.name === secondTitle);
+  await chooseTemplate(fresh, otherId);
+  assert.equal(await run(fresh, `${select("compose-template-subject")}.textContent`), "Is the hall available on Saturday?");
+  assert.match(await run(fresh, `${select("compose-template-excerpt")}.textContent`), /step-free access/);
+  await chooseTemplate(fresh, saved.id);
+  assert.equal(await run(fresh, `${select("compose-template-subject")}.textContent`), saved.subject);
+  assert.match(await run(fresh, `${select("compose-template-excerpt")}.textContent`), /9:30.*side entrance/);
   await shot(fresh, "compose-template-picker");
   await key(fresh, "Escape", 27);
   await until(fresh, `!${select("compose-template-picker")}.open && document.activeElement.id === "compose-template-open"`);
   assert.equal(await value(fresh, "compose-subject"), "Unsaved headline");
   assert.match(await run(fresh, `${select("compose-editor")}.textContent`), /Unsaved wording/);
   await click(fresh, "compose-template-open");
-  await until(fresh, `${select("compose-template-picker")}.open && !${select("compose-template-apply")}.disabled
+  await until(fresh, `${select("compose-template-picker")}.open && !${select("compose-template-select")}.disabled
     && [...${select("compose-template-select")}.options].some(option => option.value === ${JSON.stringify(saved.id)})`);
-  await run(fresh, `${select("compose-template-select")}.value = ${JSON.stringify(saved.id)};`);
+  await chooseTemplate(fresh, saved.id);
   assert.equal(await value(fresh, "compose-template-select"), saved.id);
   await click(fresh, "compose-template-apply");
   await until(fresh, `!${select("compose-template-picker")}.open && ${select("compose-subject")}.value === ${JSON.stringify(saved.subject)}`);

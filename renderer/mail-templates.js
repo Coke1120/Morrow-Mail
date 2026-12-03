@@ -240,6 +240,17 @@
     button.disabled = !composeTemplateOwner();
   }
 
+  function previewPickerSelection() {
+    const row = picker?.rows.find(item => item.id === $("compose-template-select").value);
+    $("compose-template-apply").disabled = !row;
+    $("compose-template-preview").hidden = !row;
+    if (!row) return;
+    const body = [...plainFromComposeHtml(row.htmlBody).replace(/\s+/g, " ")];
+    const excerpt = body.slice(0, 240).join("");
+    $("compose-template-subject").textContent = row.subject || "(no subject)";
+    $("compose-template-excerpt").textContent = excerpt ? excerpt + (body.length > 240 ? "…" : "") : "(no body)";
+  }
+
   async function openPicker() {
     const owner = composeTemplateOwner();
     if (!owner || $("compose-template-picker").open) return;
@@ -248,9 +259,9 @@
     picker = current;
     $("compose-template-mailbox").textContent = mailboxLabel(account);
     const select = $("compose-template-select");
-    select.replaceChildren();
+    select.replaceChildren(option("", "Choose a template"));
     select.disabled = true;
-    $("compose-template-apply").disabled = true;
+    previewPickerSelection();
     status("compose-template-status", "Loading templates…");
     openDialog("compose-template-picker");
     try {
@@ -259,7 +270,7 @@
       if (composeTemplateOwner() !== owner) throw new Error("The sender changed. Close this picker and choose a template again.");
       current.rows = rows;
       for (const row of rows) select.append(option(row.id, row.name));
-      select.disabled = $("compose-template-apply").disabled = !rows.length;
+      select.disabled = !rows.length;
       status("compose-template-status", rows.length ? "" : "No saved templates for this mailbox.");
     } catch (error) {
       if (picker === current) status("compose-template-status", error.message, true);
@@ -295,6 +306,7 @@
 
   function wireCompose() {
     $("compose-template-open").onclick = openPicker;
+    $("compose-template-select").onchange = previewPickerSelection;
     $("compose-template-apply").onclick = applyPicker;
     $("compose-template-cancel").onclick = closePicker;
     $("compose-template-picker").addEventListener("cancel", event => {

@@ -4,7 +4,7 @@
 
 A recurring message needs a recognizable name even when its outgoing subject changes. Give the active mailbox a **Templates** page. Its list shows template names, and selecting one previews its subject and formatted message. **New template** and **Edit** open the same editor with fields for the name, subject and body. Saving returns to the selected entry. Deleting asks for confirmation and identifies the template by name.
 
-**Write email** opens a fresh Compose window in the template's mailbox with empty recipient and attachment fields. New-message Compose offers **Use template** for the current sender's mailbox. Its picker names both fields that will change and requires **Replace subject and body**. Cancel and Escape preserve the current message. Editing a composed copy leaves the saved template available for the next message.
+**Write email** opens a fresh Compose window in the template's mailbox with empty recipient and attachment fields. New-message Compose offers **Use template** for the current sender's mailbox. Select a template to see its actual subject and a short body excerpt before choosing **Replace subject and body**. Cancel and Escape preserve the current message. Editing a composed copy leaves the saved template available for the next message.
 
 ## Storage and composition
 

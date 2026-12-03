@@ -2476,6 +2476,10 @@
         <p id="compose-template-explain">Applying a template replaces the subject and body. Recipients and attachments stay in this message.</p>
         <label for="compose-template-select">Template</label>
         <select id="compose-template-select"></select>
+        <div id="compose-template-preview" aria-live="polite" aria-atomic="true" hidden>
+          <p><strong>Email subject</strong> <span id="compose-template-subject"></span></p>
+          <p><strong>Body preview</strong> <span id="compose-template-excerpt"></span></p>
+        </div>
         <p id="compose-template-status" role="status"></p>
         <div class="row">
           <button type="button" class="primary" id="compose-template-apply" disabled>Replace subject and body</button>
