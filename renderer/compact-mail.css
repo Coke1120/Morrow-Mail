@@ -58,6 +58,7 @@
   max-width: none;
 }
 #reader .compact-menu button { width: 100%; text-align: start; justify-content: flex-start; }
+#reader button[data-action="reader-conversation-files"][hidden] { display: none; }
 #reader .compact-menu select { width: 100%; }
 .compact-delete { padding-top: 6px; border-top: 1px solid var(--line); }
 #reader .compact-delete button { color: var(--danger, var(--ink)); }
