@@ -7,6 +7,9 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "1.0.11": [
+      "Save reusable email content on the Templates page and insert it when composing a message.",
+    ],
     "1.0.10": [
       "Reply to everyone in one click with Reply All beside Reply in the Reader.",
       "Open Reader View to find files from the downloaded conversation.",

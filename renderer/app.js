@@ -6116,6 +6116,7 @@ function onFolderNavKey(event) {
 }
 
 function renderAccounts() {
+  if (state.view === "templates") window.morrowMailTemplates?.refresh();
   paintDraftRecipients();
   observeCrossMailboxMoveContext();
   renderSettingsAccounts();
@@ -17149,16 +17150,18 @@ function steppedComposeFontSize(editor, direction) {
   return next + 1;
 }
 
-function bindRichEditor(bar, editor, onInput) {
+function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
   if (!bar && !editor) return;
   let saved = null;
   let savedSession = null;
   const steps = bar?.querySelectorAll?.("[data-font-step]");
-  if (steps?.length && editor) {
+  if ((steps?.length || pastePolicy === "mail-template") && editor) {
     editor.addEventListener("focusout", () => {
       saved = rememberEditorRange(editor);
       savedSession = state.composeSession;
     });
+  }
+  if (steps?.length && editor) {
     function applyFormat(command, value) {
       if (steps[0].disabled) return;
       if (document.activeElement !== editor && saved && savedSession === state.composeSession
@@ -17188,6 +17191,8 @@ function bindRichEditor(bar, editor, onInput) {
     bar.addEventListener("click", (event) => {
       const button = event.target && event.target.closest && event.target.closest("button[data-command]");
       if (!button || button.disabled) return;
+      if (pastePolicy === "mail-template" && document.activeElement !== editor
+          && saved && editor.contains(saved.commonAncestorContainer)) restoreEditorRange(editor, saved);
       applyComposeCommand(button.getAttribute("data-command"), editor);
       if (onInput) onInput();
       paintFormatState(bar);
@@ -17212,7 +17217,9 @@ function bindRichEditor(bar, editor, onInput) {
     const text = event.clipboardData.getData("text/plain");
     if (!html && !text) return;
     event.preventDefault();
-    const markup = html ? window.morrowMailSanitizer.serialize(html, "editor-input") : toHtml(text);
+    let markup;
+    try { markup = html ? window.morrowMailSanitizer.serialize(html, pastePolicy) : toHtml(text); }
+    catch { markup = toHtml(text); }
     if (!markup) return;
     insertComposeMarkup(markup, editor);
     revealEditorStyles(editor);
@@ -17302,6 +17309,7 @@ function syncComposeActions() {
   }
   syncComposeInboxButton();
   syncComposeCalendarSlots();
+  window.morrowMailTemplates?.syncComposeButton();
 }
 
 function composeActionsLocked() {
@@ -20138,7 +20146,8 @@ async function openCompose(seed) {
   syncCompose();
   paintComposeChrome();
   paintQuoteBody();
-  state.composeBaseline = fields.body && !fields.draftId ? "" : composeSnapshot();
+  const seededWording = !fields.draftId && (fields.body || (fields.fromMailTemplate && (fields.subject || fields.htmlBody)));
+  state.composeBaseline = seededWording ? "" : composeSnapshot();
   openDialog("compose");
   if (fields.ordinaryDraftResume === true && fields.draftId && isComposeWindow()) {
     // Keep the dialog's initial focus on its existing compose controls.
@@ -20187,7 +20196,7 @@ async function openCompose(seed) {
   baseline.body = fields.draftId || fields.recoveredSnapshot || fields.preserveDraftWording === true || fields.unsubscribeDraft === true
     ? baseline.body : applySignature(baseline.body, "", state.signatureText);
   baseline.html = composeEditorSnapshot();
-  if (!Object.values(state.composeInputVersions).some(Boolean)) state.composeBaseline = fields.body && !fields.draftId ? "" : JSON.stringify(baseline);
+  if (!Object.values(state.composeInputVersions).some(Boolean)) state.composeBaseline = seededWording ? "" : JSON.stringify(baseline);
   syncCompose();
   paintComposeNote();
   if (!$("compose").open) {
@@ -20230,6 +20239,10 @@ function composeSnapshot() {
 async function requestComposeClose() {
   const preview = $("compose-preview");
   if (preview && preview.open) return false;
+  if ($("compose-template-picker")?.open) {
+    window.morrowMailTemplates?.closePicker();
+    return false;
+  }
   if (state.composePending) return false;
   if (composeCalendarPicker) await cancelComposeCalendarSlots();
   if (state.composeInboxPicker) await closeComposeInboxPicker();
@@ -21409,6 +21422,7 @@ async function removeAccount() {
 }
 
 async function refresh() {
+  if (state.view === "templates") return window.morrowMailTemplates?.reload();
   const pages = { calendar: [loadCalendar, "Calendar refreshed."], agent: [() => loadAgent({ overlay: true }), "Agent refreshed."],
     brain: [loadBrain, "Profile reloaded."], log: [refreshLog, "Log refreshed."],
     shortcuts: [paintShortcuts, "Shortcuts refreshed."],
@@ -29026,13 +29040,14 @@ function markRail(view) {
     mail: "rail-mail",
     agent: "rail-agent",
     calendar: "rail-calendar",
+    templates: "rail-templates",
     brain: "rail-brain",
     log: "rail-log",
     features: "rail-shortcuts",
     folders: "rail-folders",
   }[view];
   paintDraftRecipients($(current));
-  for (const id of ["rail-mail", "rail-agent", "rail-calendar", "rail-brain", "rail-shortcuts", "rail-log", "rail-folders"]) {
+  for (const id of ["rail-mail", "rail-agent", "rail-calendar", "rail-templates", "rail-brain", "rail-shortcuts", "rail-log", "rail-folders"]) {
     const node = $(id);
     if (node) node.setAttribute("aria-current", id === current ? "page" : "false");
   }
@@ -29054,7 +29069,7 @@ function showPrimary(view, id) {
   markRail(view);
   if (view === "mail" && mailListDirty) { mailListDirty = false; scheduleReload(); }
   paintBodySyncStatus();
-  for (const pane of ["shell", "calendar-panel", "agent-panel", "brain", "provider-panel", "log-panel", "features-panel"]) {
+  for (const pane of ["shell", "calendar-panel", "agent-panel", "brain", "provider-panel", "log-panel", "features-panel", "templates-panel"]) {
     if (pane === id) continue;
     hidePane(pane);
   }
@@ -31860,6 +31875,7 @@ function wire() {
     notify: setComposeStatus,
   });
   wireComposeFormat();
+  window.morrowMailTemplates?.wireCompose();
   window.morrowComposeSelectionFormat?.mount({
     compose: $("compose"), editor: $("compose-editor"), bar: $("compose-format"),
     available: () => $("compose").open && ["compose", "compose-link"].includes(topOpenDialog()?.id)
@@ -31932,6 +31948,7 @@ function wire() {
   wireAgentTodoView();
   for (const dialog of document.querySelectorAll("dialog")) {
     dialog.addEventListener("cancel", (event) => {
+      if (dialog.id === "template-edit" || dialog.id === "compose-template-picker") return;
       if (dialog.id === "compose-preview") {
         event.preventDefault();
         cancelComposePreview();
@@ -32017,6 +32034,7 @@ function wire() {
     });
   });
   $("rail-calendar").addEventListener("click", showCalendar);
+  window.morrowMailTemplates?.wirePage();
   $("rail-folders").addEventListener("click", showProviderPage);
   $("provider-account").addEventListener("change", () => guard(async () => {
     await switchFolderManagementMailbox($("provider-account").value);

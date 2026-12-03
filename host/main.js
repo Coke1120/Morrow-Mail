@@ -257,7 +257,17 @@ function externalAsarPath() {
   return (process.env.MORROW_ASAR || "").trim();
 }
 
-function attachIpc(preloadFile) {
+function attachIpc(preloadFile, composeRecords) {
+  const templateChannels = new Set(["mail:listTemplates", "mail:saveTemplate", "mail:deleteTemplate"]);
+  const shellTemplateUrl = require("node:url").pathToFileURL(FIRST_PARTY_HTML).href;
+  function allowTemplateRequest(event, channel) {
+    const { sender, senderFrame: frame } = event;
+    if (!frame || frame.detached || sender.isDestroyed() || frame !== sender.mainFrame) return false;
+    if (shellWindow?.webContents === sender && frame.url === shellTemplateUrl) return true;
+    const compose = composeRecords.get(sender.id)?.win;
+    return channel === "mail:listTemplates" && compose && !compose.isDestroyed() && compose.webContents === sender
+      && frame.url.startsWith("file:") && require("./compose-editing-menu").composePage(frame.url, FIRST_PARTY_HTML);
+  }
   if (!fs.existsSync(preloadFile)) {
     throw new Error(`Renderer preload missing at ${preloadFile}`);
   }
@@ -284,6 +294,9 @@ function attachIpc(preloadFile) {
   for (const channel of channels) {
     if (directHost.has(channel)) continue;
     ipcMain.handle(channel, (event, ...args) => updateGate.run(() => {
+      if (templateChannels.has(channel) && !allowTemplateRequest(event, channel)) {
+        throw new Error("Open Templates or a first-party Compose window.");
+      }
       const observe = channel === "mail:openEmail" ? readerHost?.observeOpen(event, args[0]) : null;
       const linked = channel === "mail:openEmail" || channel === "mail:readCachedBody"
         ? readerHost?.readLink(event, args[0], channel === "mail:readCachedBody") : undefined;
@@ -293,6 +306,7 @@ function attachIpc(preloadFile) {
         return result;
       }) : reply;
     }));
+    if (templateChannels.has(channel)) continue;
     ipcMain.on(channel, (event, ...args) => {
       if (updateGate.closed) { event.returnValue = null; return; }
       if (channel === "mail:openEmail" || channel === "mail:readCachedBody") {
@@ -1069,7 +1083,7 @@ app.whenReady().then(async () => {
       callback({ responseHeaders: details.responseHeaders });
     });
     shellSession = { preloadFile, mode };
-    composeWindows.createComposeHost({
+    const composeHost = composeWindows.createComposeHost({
       getParent: () => shellWindow,
       resolveResumedDraftOwner,
       selectionTranslation: require("./compose-translation").createComposeTranslation({
@@ -1118,7 +1132,7 @@ app.whenReady().then(async () => {
       icon: APP_ICON,
       backgroundColor: () => (shellSession && shellSession.mode === "asar" ? "#193c34" : "#e7f0e4"),
     }).register();
-    attachIpc(preloadFile);
+    attachIpc(preloadFile, composeHost.records);
     const win = await openShellWindow();
     if (!win) throw new Error("Morrow Mail could not open its window.");
     dismissBootWindow();

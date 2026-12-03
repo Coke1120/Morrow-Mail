@@ -5481,8 +5481,60 @@ async function importGoogleOauthClientAdmitted(event) {
   return ok(oauthConfig.googleOauthStatus());
 }
 
+const templateChannels = new Set(["mail:listTemplates", "mail:saveTemplate", "mail:deleteTemplate"]);
+
+const templateBodyTags = new Set("p div span br hr b strong i em u s small sub sup blockquote pre code ul ol li table tbody thead tfoot tr td th col colgroup caption center font h1 h2 h3 h4 h5 h6 a".split(" "));
+const templateBodyAttributes = new Set("width height align valign border cellpadding cellspacing bgcolor nowrap color face size colspan rowspan span type class id style href target rel title".split(" "));
+
+function hasCleanTemplateMarkup(html) {
+  const { Parser } = require("htmlparser2");
+  let clean = true;
+  // Compose performs canonical formatting. Reject active markup at the storage boundary, too.
+  const parser = new Parser({
+    onopentag(tag, attributes) {
+      if (!templateBodyTags.has(tag)) clean = false;
+      for (const [name, value] of Object.entries(attributes)) {
+        if (!templateBodyAttributes.has(name)
+            || (name === "href" && (tag !== "a" || !/^(https?:\/\/|mailto:)[^\s"'<>]+$/i.test(value)))
+            || (name === "style" && /\\|\/\*|url\s*\(|image-set\s*\(|@/i.test(value))) clean = false;
+      }
+    },
+  });
+  parser.end(html);
+  return clean;
+}
+
+function mailTemplateAnswer(channel, params) {
+  if (!ready || !db.isReady()) return fail("mail_not_ready", "Local mail is still opening. Try again when the mailbox is ready.");
+  const { accountId, id = "", name, subject, htmlBody } = params || {};
+  if (typeof accountId !== "string" || accountId.length > 256 || !db.accountById(accountId)) {
+    return fail("template_mailbox", "Choose a connected mailbox for templates.");
+  }
+  if (channel === "mail:listTemplates") return ok(db.mailTemplates(accountId));
+  if (typeof id !== "string" || (id && !/^[0-9a-f-]{36}$/.test(id))) {
+    return fail("template_id", "Invalid template ID.");
+  }
+  try {
+    if (channel === "mail:deleteTemplate") {
+      if (!id) return fail("template_id", "Choose a template to delete.");
+      db.deleteMailTemplate(accountId, id);
+      return ok(true);
+    }
+    if (typeof name !== "string" || !name.trim() || name.length > 120 || /[\r\n\0]/.test(name)
+        || typeof subject !== "string" || subject.length > 998 || /[\r\n\0]/.test(subject)
+        || typeof htmlBody !== "string" || htmlBody.length > 100000) {
+      return fail("template_fields", "Enter a template name and keep the formatted message under 100,000 characters.");
+    }
+    if (!hasCleanTemplateMarkup(htmlBody)) return fail("template_markup", "Remove unsupported formatting and try saving again.");
+    return ok(db.saveMailTemplate(accountId, { id, name: name.trim(), subject, htmlBody }));
+  } catch (error) {
+    return fail("template_write", error.message);
+  }
+}
+
 function answer(channel, args, event) {
   const params = args && args.length ? args[0] : undefined;
+  if (templateChannels.has(channel)) return mailTemplateAnswer(channel, params);
   if (params && (Object.hasOwn(params, "strictLocal") || Object.hasOwn(params, "inboxAttachmentReview"))) {
     if (!ready || !db.isReady()) return fail("mail_not_ready", "Local mail is still opening. Try again when the mailbox is ready.");
     return draftInboxAttachmentAnswer(channel, params, event?.sender);
