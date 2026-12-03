@@ -70,20 +70,6 @@
     return node;
   }
 
-  function renderHistory(pane, history, go) {
-    if (!history.target(-1) && !history.target(1)) return;
-    const nav = document.createElement("div");
-    nav.className = "reader-navigation";
-    nav.setAttribute("role", "navigation");
-    nav.setAttribute("aria-label", "Message history");
-    for (const [direction, action, label] of [[-1, "reader-back", "Back"], [1, "reader-forward", "Forward"]]) {
-      const control = button(action, label, () => go(direction));
-      control.disabled = !history.target(direction);
-      nav.appendChild(control);
-    }
-    pane.appendChild(nav);
-  }
-
   function renderConversation(pane, { email, rows, lookup, jump, current, returning, shownDate }) {
     const nav = document.createElement("section");
     nav.className = "reader-navigation";
@@ -147,7 +133,7 @@
     pane.appendChild(nav);
   }
 
-  const api = { sameSource, history, attachments, renderHistory, renderConversation };
+  const api = { sameSource, history, attachments, renderConversation };
   if (typeof module === "object" && module.exports) module.exports = api;
   if (typeof window === "object") window.morrowReaderNavigation = api;
 })();
