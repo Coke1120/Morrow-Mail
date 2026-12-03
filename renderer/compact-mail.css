@@ -45,6 +45,7 @@
 #list-head:has(#compact-search-open) .list-filter > input { min-width: 78px; }
 
 #reader .compact-reader { flex-wrap: nowrap; gap: 4px; }
+#reader .compact-reader-wrap { flex-wrap: wrap; }
 .compact-reader > button, .compact-reader-secondary > button { flex: none; white-space: nowrap; }
 .compact-reader-secondary { display: flex; gap: 4px; align-items: center; }
 .compact-reader-space { flex: 1; min-width: 0; }
