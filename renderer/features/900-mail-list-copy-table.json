@@ -1,0 +1,6 @@
+{
+  "id": "mail-list-copy-table",
+  "title": "Copy selected mail as a table",
+  "category": "Mail",
+  "blurb": "Select visible messages, then choose Copy as table to copy From, Subject, Received (UTC) and Morrow link in list order. Unknown received times and unavailable same-profile links leave empty cells. The clipboard contains plain tab-separated text and the app reports the copied row count."
+}

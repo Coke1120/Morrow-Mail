@@ -7,6 +7,14 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "1.0.8": [
+      "Set private reminders on incoming mail and review locally downloaded replies to a sent message.",
+      "Jump to an earlier message in a downloaded conversation and browse attachments across that conversation from the Reader.",
+      "Use compact Inbox filters and a shorter Reader toolbar to leave more space for mail.",
+      "Copy selected mail rows as a table and review spreadsheet cells before inserting them as a table in Compose.",
+      "See which subject, address or message passage matched a local search.",
+      "Preview downloaded CSV and TSV files as tables and browse a ZIP attachment’s directory in the Reader.",
+    ],
     "1.0.7": [
       "Search downloaded mail by date or folder, filter by an exact To or Cc address or by files, save a search, and jump to a result in its folder.",
       "Move mail to a recent confirmed folder, jump to the next unread message, or keep Inbox and Unread messages unread when you open them from the list.",

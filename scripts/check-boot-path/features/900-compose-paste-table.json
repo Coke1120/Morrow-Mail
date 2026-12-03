@@ -1,0 +1,6 @@
+[
+  "compose-paste-table",
+  "Paste spreadsheet cells as an email table",
+  "Compose",
+  "Place the cursor in the message and choose Paste as table. Review the tab-separated cells, then insert the table or cancel to return to the message. Blank cells stay in place, formulas are text and uneven rows need correcting. Paste normally to keep the usual rich-text or plain-text behavior."
+]

@@ -4464,6 +4464,20 @@ button.attachment-name:hover { text-decoration: underline; }
 
 .reader-actions select { width: auto; height: 28px; padding: 0 8px; }
 
+.reader-navigation {
+  margin: 8px 12px;
+}
+
+.reader-navigation > button {
+  margin: 0 6px 4px 0;
+}
+
+.reader-navigation li button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 #reader button.ghost,
 .suggest-list button {
   height: 28px;
@@ -6566,6 +6580,8 @@ html[data-window="translate"] #reader .translate-column h2 {
 #messages #message-list .recipient, #messages #message-list .from { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 #messages #message-list .snippet { grid-column: 1 / -1; }
 #messages.compact-list #message-list button.message { padding-top: 3px; padding-bottom: 3px; }
+#messages.compact-list #message-list .search-match-preview { display: block; }
+#messages.compact-list #message-list button.message:has(.search-match-preview) { height: auto; }
 #messages #message-list .row-actions { top: auto; bottom: 0; transform: none; }
 
 #draft-recipients { margin-top: 6px; }

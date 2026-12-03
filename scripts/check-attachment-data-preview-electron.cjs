@@ -1,0 +1,274 @@
+"use strict";
+
+// Real sandboxed renderer, preload, attachment handler, local SQLite and parser worker.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { setTimeout: delay } = require("node:timers/promises");
+const { app, BrowserWindow, ipcMain, session } = require("electron");
+const { createReaderHost, CHANNELS } = require("../host/reader-window");
+const { zipFiles } = require("../host/mail/zip-bytes");
+const fixture = require("./mail-performance-fixture");
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-attachment-data-"));
+Object.assign(process.env, { MORROW_MAIL_DIR: root, MORROW_USER_DATA: root, MORROW_AI_CONFIG_DIR: root, MORROW_MAIL_SECRETS: "memory" });
+app.setPath("userData", root);
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch("disable-background-networking");
+app.on("window-all-closed", () => {});
+const engine = require("../host/mail/engine");
+const db = require("../host/mail/db");
+const parser = require("../host/mail/attachment-data-preview");
+const html = path.resolve(__dirname, "../renderer/index.html");
+const preload = path.resolve(__dirname, "../renderer/preload.js");
+const accountId = fixture.account.id;
+const previewChannel = "mail:previewAttachmentData";
+const ok = data => ({ success: true, data });
+const panel = '$("attachment-preview-data")';
+const status = '$("attachment-preview-status")';
+const dialog = '$("attachment-preview")';
+
+// Use the production ZIP writer for compression/CRC fields, then substitute
+// fixture-specific path names and offsets to exercise nested/duplicate entries.
+function archive(entries, encrypted = false) {
+  const local = [], directory = [];
+  let offset = 0;
+  for (const [name, content, extra = Buffer.alloc(0)] of entries) {
+    const original = zipFiles([{ name: "x", data: Buffer.from(content) }]);
+    const end = original.length - 22;
+    const centralAt = original.readUInt32LE(end + 16);
+    const entry = Buffer.from(original.subarray(centralAt, centralAt + 46));
+    const header = Buffer.from(original.subarray(0, 30));
+    const bytes = Buffer.from(name);
+    header.writeUInt16LE(bytes.length, 26);
+    header.writeUInt16LE(extra.length, 28);
+    entry.writeUInt16LE(bytes.length, 28);
+    entry.writeUInt16LE(extra.length, 30);
+    entry.writeUInt32LE(offset, 42);
+    if (extra.length) {
+      header.writeUInt16LE(header.readUInt16LE(6) & ~0x800, 6);
+      entry.writeUInt16LE(entry.readUInt16LE(8) & ~0x800, 8);
+    }
+    if (encrypted) entry.writeUInt16LE(entry.readUInt16LE(8) | 1, 8);
+    const part = Buffer.concat([header, bytes, extra, original.subarray(31, centralAt)]);
+    offset += part.length;
+    local.push(part);
+    directory.push(Buffer.concat([entry, bytes, extra]));
+  }
+  const central = Buffer.concat(directory);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...local, central, end]);
+}
+
+function unicodePath(name, crc, version = 1) {
+  const value = Buffer.from(name);
+  const header = Buffer.alloc(9);
+  header.writeUInt16LE(0x7075, 0);
+  header.writeUInt16LE(5 + value.length, 2);
+  header[4] = version;
+  header.writeUInt32LE(crc, 5);
+  return Buffer.concat([header, value]);
+}
+
+// Fixed CRCs computed independently from the original filename bytes.
+const unicodeArchive = archive([
+  ["contacts/contacts.csv", "data", unicodePath("contacts/聯絡表.csv", 0x9c2478f1)],
+  [Buffer.from("contacts/caf\x82.csv", "latin1"), "data", unicodePath("contacts/咖啡.csv", 0x51f7250d)],
+  ["contacts/crc.csv", "data", unicodePath("contacts/wrong.csv", 0x2ebae6d5)],
+  ["contacts/version.csv", "data", unicodePath("contacts/wrong.csv", 0xbf5646a5, 2)],
+  ["contacts/utf8.csv", "data", unicodePath([0xff], 0x84b2be7d)],
+  ["contacts/truncated.csv", "data", unicodePath("contacts/wrong.csv", 0xe4ea9a08).subarray(0, -1)],
+]);
+const expectedPaths = ["contacts/聯絡表.csv", "contacts/咖啡.csv", "contacts/crc.csv", "contacts/version.csv",
+  "contacts/utf8.csv", "contacts/truncated.csv"];
+const contacts = ["unicode", "contacts.zip", "application/zip", unicodeArchive];
+
+const photo = [["finals/a.jpg", "one"], ["finals/b.jpg", "two!"], ["finals/c.jpg", "three"],
+  ["review/a.jpg", "draft"], ["聯絡表.jpg", "contact sheet"]];
+const tender = [["Drawings/", ""], ["Drawings/Rev B.pdf", "revision"], ["Signed/Schedule.pdf", "signed"],
+  ["Other/Schedule.pdf", "draft"], ["../<escape>.txt", "inert"]];
+const registrations = '\uFEFFName,Contact,Notes\r\n"Chan, Kei",,"午飯\n後到"\r\nLau,,"He said ""yes"""\r\nNg,team@example.test,=SUM(1+2)\r\n';
+const stock = "Code\tCount\tNotes\n00072\t6\t=1+1\n00027\t3\t<img src=https://fixture.invalid/test>\n";
+const files = [
+  ["registration", "registration.csv", "text/csv", Buffer.from(registrations)],
+  ["stock", "supplier.TSV", "application/octet-stream", Buffer.from(stock)],
+  ["photos", "portfolio.zip", "application/zip", archive(photo)],
+  ["tender", "tender.zip", "application/x-zip-compressed", archive(tender)],
+  ["long", "large.csv", "text/csv", Buffer.from(Array.from({ length: 137 }, (_, index) => index + ",data").join("\n"))],
+  ["malformed-csv", "malformed.csv", "text/csv", Buffer.from('a,b\n"unfinished')],
+  ["encoding", "legacy.tsv", "text/tab-separated-values", Buffer.from([0xff, 0xfe, 0x41, 0])],
+  ["encrypted", "encrypted.zip", "application/zip", archive(tender, true)],
+  ["malformed-zip", "broken.zip", "application/zip", archive(photo).subarray(0, -1)],
+  ["entry-cap", "many.zip", "application/zip", archive(Array.from({ length: 251 }, (_, i) => [i + ".txt", "x"]))],
+  ["byte-cap", "over.csv", "text/csv", Buffer.alloc(1024 * 1024 + 1, 97)],
+  ["ordinary", "ordinary.txt", "text/plain", Buffer.from("plain text")],
+  contacts,
+];
+const part = ([id, filename, mimeType, bytes]) => ({ id, filename, mimeType, size: bytes.length, storageUrl: "local:" + id });
+const messages = [
+  fixture.message(1, { subject: "Venue registration and photographer delivery", attachments: files.filter(file => file[0] !== "stock" && file[0] !== "tender").map(part) }),
+  fixture.message(2, { subject: "Supplier reorder and signed tender", attachments: [part(files[1]), part(files[3]), part(contacts)] }),
+];
+const account = { id: accountId, email: fixture.account.email, platform: "imap", bodyEpoch: 0,
+  folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } };
+const mail = row => ({ ...row, accountId, folderId: "INBOX", unread: false, bodyEpoch: 0 });
+const run = (win, code) => win.webContents.executeJavaScript(code);
+async function wait(win, expression) {
+  for (let i = 0; i < 180; i++) {
+    if (await run(win, `Boolean(${expression})`)) return;
+    await delay(25);
+  }
+  throw new Error("Timed out: " + expression + " // " + await run(win, status + ".textContent"));
+}
+const activate = (win, label) => run(win, `document.querySelector(${JSON.stringify('.attachment-actions button[aria-label="' + label + '"]')}).click()`);
+const expand = win => run(win, 'document.querySelector(".attachment-toggle[aria-expanded=false]")?.click()');
+async function view(win, name) {
+  await activate(win, "Preview " + name);
+  await wait(win, `!${panel}.hidden`);
+  return run(win, `[...${panel}.querySelectorAll("tbody tr")].map(row => [...row.cells].map(cell => cell.textContent))`);
+}
+async function close(win) {
+  await run(win, '$("attachment-preview-close").click()');
+  await wait(win, `!${dialog}.open && !${panel}.childNodes.length`);
+}
+
+app.whenReady().then(async () => {
+  const outbound = [], writes = [], previews = [], cancellations = [];
+  const deny = () => { outbound.push("provider"); throw new Error("Unexpected provider request"); };
+  global.fetch = deny;
+  require("../host/mail/remote").withClient = deny;
+  session.defaultSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] },
+    (request, reply) => { outbound.push(request.url); reply({ cancel: true }); });
+  await engine.init();
+  db.insertAccount(fixture.account);
+  db.replaceFolders(accountId, fixture.folders);
+  for (const [id, filename, mime, bytes] of files) db.saveBlob(id, filename, mime, bytes);
+  db.applyFolderSync(accountId, "INBOX", fixture.report(messages));
+  const readers = createReaderHost({ htmlFile: html, preloadFile: preload, mode: "bundled" });
+  readers.register();
+
+  let holdRegistration = false, releaseRegistration, pendingSignal, cancelledPreview;
+  const parse = parser.parse;
+  parser.parse = async (bytes, type, signal) => {
+    const result = parse(bytes, type, signal);
+    if (holdRegistration && type === "csv") {
+      holdRegistration = false;
+      pendingSignal = signal;
+      const gate = new Promise(resolve => { releaseRegistration = resolve; });
+      const parsed = await result;
+      await gate;
+      return parsed;
+    }
+    return result;
+  };
+  const channels = new Set([...fs.readFileSync(preload, "utf8").matchAll(/"([a-zA-Z][\w-]*:[^"\n]{1,180})"/g)].map(match => match[1]));
+  for (const channel of channels) {
+    if (CHANNELS.includes(channel)) continue;
+    ipcMain.handle(channel, (event, params) => {
+      if (channel === previewChannel) {
+        previews.push(params.attachmentId);
+        const reply = engine.answer(channel, [params], event);
+        if (holdRegistration && params.attachmentId === "registration") cancelledPreview = reply;
+        return reply;
+      }
+      if (channel === "mail:cancelAttachmentRequest") {
+        cancellations.push(params.requestId);
+        return engine.answer(channel, [params], event);
+      }
+      if (/^mail:(?:send|scheduleSend|downloadAttachment|openAttachmentExternally)/.test(channel)) writes.push(channel);
+      if (channel === "app:getVersion" || channel === "morrow:configGetChangelogSeen") return "1.0.0";
+      if (channel === "morrow:configGetOnboarding") return { status: "existing" };
+      if (channel === "morrow:configGetMailView") return { layout: "right" };
+      if (channel === "mail:listAccounts") return ok([account]);
+      if (channel === "mail:openEmail") return ok({ email: mail(messages.find(row => row.id === params.emailId)) });
+      if (channel === "mail:listFromCache" || channel === "mail:listFromNetwork") return ok({ emails: messages.map(mail), total: 2, initialSyncDone: true });
+      if (channel === "mail:listSnoozed") return ok({ records: [] });
+      return ok([]);
+    });
+  }
+
+  const main = new BrowserWindow({ show: false, width: 1080, height: 820,
+    webPreferences: { preload, sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+  await main.loadFile(html);
+  await wait(main, "notificationShellReady");
+  await run(main, `showMail(); state.accounts = [${JSON.stringify(account)}]; state.accountId = ${JSON.stringify(accountId)}; openMessage(${JSON.stringify(messages[0].id)}, true);`);
+  await wait(main, '!!document.querySelector(".attachment-toggle")');
+  await expand(main);
+  assert.deepEqual(previews, []);
+
+  assert.deepEqual(await view(main, "registration.csv"), [
+    ["Name", "Contact", "Notes"], ["Chan, Kei", "", "午飯\n後到"], ["Lau", "", 'He said "yes"'],
+    ["Ng", "team@example.test", "=SUM(1+2)"],
+  ]);
+  assert.match(await run(main, `${panel}.querySelector("caption").textContent`), /Delimiter: comma/);
+  await close(main);
+  for (const verb of ["Save", "Open"]) {
+    assert.equal(await run(main, `!!document.querySelector('[aria-label="${verb} registration.csv"]')`), true);
+  }
+  const photoRows = await view(main, "portfolio.zip");
+  assert.deepEqual(photoRows, photo.map(([name, bytes]) => [name, String(Buffer.byteLength(bytes))]));
+  await close(main);
+  assert.deepEqual(await view(main, "contacts.zip"), expectedPaths.map(name => [name, "4"]));
+  await close(main);
+  assert.equal((await view(main, "large.csv")).length, 100);
+  assert.match(await run(main, status + ".textContent"), /Showing 100 of 137 rows/);
+  await close(main);
+  for (const [file, error] of [["malformed.csv", "not a supported UTF-8"], ["legacy.tsv", "not a supported UTF-8"],
+    ["encrypted.zip", "Encrypted, split and ZIP64"], ["broken.zip", "missing or malformed"],
+    ["many.zip", "250 entries"], ["over.csv", "1 MiB preview limit"]]) {
+    await activate(main, "Preview " + file);
+    await wait(main, `${status}.textContent.includes(${JSON.stringify(error)})`);
+    assert.equal(await run(main, panel + ".hidden"), true);
+    await close(main);
+  }
+
+  const { id } = readers.open({ accountId, messageId: messages[1].id });
+  const detached = readers.records.get(id).win;
+  await wait(detached, '!!document.querySelector(".attachment-toggle")');
+  await expand(detached);
+  assert.deepEqual(await view(detached, "supplier.TSV"), [
+    ["Code", "Count", "Notes"], ["00072", "6", "=1+1"], ["00027", "3", "<img src=https://fixture.invalid/test>"],
+  ]);
+  assert.match(await run(detached, `${panel}.querySelector("caption").textContent`), /Delimiter: tab/);
+  assert.equal(await run(detached, `${panel}.querySelectorAll("img").length`), 0);
+  await close(detached);
+  assert.deepEqual(await view(detached, "tender.zip"), tender.map(([name, bytes]) => [name, String(Buffer.byteLength(bytes))]));
+  assert.equal(await run(detached, `${panel}.querySelectorAll("a, button, escape").length`), 0);
+  await close(detached);
+  assert.deepEqual(await view(detached, "contacts.zip"), expectedPaths.map(name => [name, "4"]));
+  await close(detached);
+
+  holdRegistration = true;
+  await activate(main, "Preview registration.csv");
+  for (let i = 0; !pendingSignal && i < 180; i++) await delay(25);
+  assert.ok(pendingSignal);
+  await close(main);
+  const current = await view(main, "portfolio.zip");
+  releaseRegistration();
+  assert.equal(pendingSignal.aborted, true);
+  assert.equal((await cancelledPreview).error.code, "cancelled");
+  assert.equal(cancellations.length, 1);
+  assert.match(await run(main, `${panel}.textContent`), /聯絡表/);
+  assert.doesNotMatch(await run(main, `${panel}.textContent`), /Chan, Kei/);
+  assert.deepEqual(current, photoRows);
+  assert.deepEqual(Buffer.from(db.readBlob("registration").data), files[0][3]);
+  assert.deepEqual(Buffer.from(db.readBlob("tender").data), files[3][3]);
+  assert.deepEqual([outbound, writes], [[], []]);
+  assert.equal(fs.existsSync(path.join(root, "<escape>.txt")), false);
+  assert.equal(fs.existsSync(path.join(root, "Drawings")), false);
+  assert.equal(fs.existsSync(path.join(root, "contacts")), false);
+  const features = await run(main, 'window.morrowFeaturesCatalog.items.map(row => row.id)');
+  assert(features.includes("tabular-attachment-preview") && features.includes("zip-directory-preview"));
+  console.log("attachment-data-preview-electron-ok: exact CSV/TSV cells, limits, ZIP directories and Unicode Path fallback in both Readers, inert paths, cancelled stale preview, originals unchanged, zero outbound or save/open calls");
+}).catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {
+  for (const win of BrowserWindow.getAllWindows()) win.destroy();
+  await db.close();
+  fs.rmSync(root, { recursive: true, force: true });
+  app.exit(process.exitCode || 0);
+});
