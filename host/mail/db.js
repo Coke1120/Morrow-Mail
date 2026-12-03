@@ -342,6 +342,14 @@ function migrate() {
     account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, due_at INTEGER NOT NULL, source_json TEXT NOT NULL,
     PRIMARY KEY (account_id, rfc_id)
   )`);
+  run(`CREATE TABLE IF NOT EXISTS personal_followups (
+    account_id TEXT NOT NULL, message_id TEXT NOT NULL, due_at INTEGER NOT NULL, label TEXT NOT NULL, source_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+  )`);
+  run(`CREATE TABLE IF NOT EXISTS sent_followup_history (
+    account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, cleared_at INTEGER NOT NULL, subject TEXT NOT NULL, reply_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, rfc_id)
+  )`);
   run(`CREATE TABLE IF NOT EXISTS reader_private_checklist (
     account_id TEXT NOT NULL, message_id TEXT NOT NULL, source_identity TEXT NOT NULL,
     item_id TEXT NOT NULL, excerpt TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
@@ -598,6 +606,7 @@ async function openDatabase(target, operation) {
     ownedDb.raw.function("morrow_has_file", { deterministic: true }, (raw) => Number(hasListFileAttachments(1, jsonList(raw))));
     ownedDb.raw.function("morrow_to_me", { deterministic: true }, require("./to-me").matches);
     ownedDb.raw.function("morrow_scheduled_header", { deterministic: true }, scheduledHeader);
+    ownedDb.raw.function("morrow_search_excerpt", { deterministic: true }, searchExcerpt);
     db = ownedDb;
     storage = ownedStorage;
     await startupPhase(operation, "migrate", "startup.migrate", () => internal(() => transaction(migrate)));
@@ -753,7 +762,7 @@ function removeAccount(id) {
     run("DELETE FROM scheduled_sends WHERE account_id = ?", [id]);
     run("DELETE FROM inbox_rules WHERE account_id = ?", [id]);
     run("DELETE FROM mail_actions WHERE account_id = ?", [id]);
-    for (const table of ["gmail_messages", "gmail_aliases", "gmail_sync", "mail_notification_state", "gmail_dispositions", "imap_dispositions", "sent_followups", "reader_private_checklist"]) run(`DELETE FROM ${table} WHERE account_id = ?`, [id]);
+    for (const table of ["gmail_messages", "gmail_aliases", "gmail_sync", "mail_notification_state", "gmail_dispositions", "imap_dispositions", "sent_followups", "personal_followups", "sent_followup_history", "reader_private_checklist"]) run(`DELETE FROM ${table} WHERE account_id = ?`, [id]);
     run("DELETE FROM accounts WHERE id = ?", [id]);
   });
 }
@@ -1061,6 +1070,79 @@ function termUpper(term) {
   return `${term}\u{10FFFD}`;
 }
 
+const searchGraphemes = new Intl.Segmenter();
+const SEARCH_PREVIEW_LENGTH = 144;
+
+function searchExcerpt(text, tokenPattern) {
+  const ascii = !/[^\x00-\x7f]/.test(text);
+  const folded = ascii ? text.toLowerCase() : foldTerm(text);
+  const matches = new RegExp(String.raw`(?:${tokenPattern})[\p{L}\p{N}]*`, "gu");
+  for (const match of folded.matchAll(matches)) {
+    const before = folded.slice(Math.max(0, match.index - 2), match.index);
+    if (match[0].length > 80 || /[\p{L}\p{N}]$/u.test(before)) continue;
+    // Find the anchor in the original text. Folding can expand a ligature,
+    // remove accents or change case, so folded offsets are not source offsets.
+    const segments = searchGraphemes.segment(text);
+    let anchor = match.index;
+    if (!ascii) {
+      let offset = 0;
+      for (let start = 0; start < text.length;) {
+        // Count complete graphemes in chunks. Only the chunk containing the
+        // anchor needs individual grapheme offsets.
+        const end = segments.containing(Math.min(start + 1023, text.length - 1));
+        const next = end.index + end.segment.length;
+        const chunk = text.slice(start, next);
+        const length = foldTerm(chunk).length;
+        if (offset + length > match.index) {
+          for (const { segment, index } of searchGraphemes.segment(chunk)) {
+            offset += foldTerm(segment).length;
+            if (offset > match.index) { anchor = start + index; break; }
+          }
+          break;
+        }
+        offset += length;
+        start = next;
+      }
+      if (offset <= match.index) return "";
+    }
+    // Put the hit near the start so it is visible in a narrow result row.
+    const start = Math.max(0, anchor - 12);
+    const end = Math.min(text.length, start + SEARCH_PREVIEW_LENGTH);
+    const first = segments.containing(start);
+    const last = segments.containing(end - 1);
+    // Trim at grapheme boundaries without exceeding the output budget.
+    const left = first.index === start ? start : first.index + first.segment.length;
+    const right = last.index + last.segment.length === end ? end : last.index;
+    if (left >= right || anchor < left || anchor >= right) return "";
+    const excerpt = text.slice(left, right).replace(/\s+/g, " ").trim();
+    return (left ? "…" : "") + excerpt + (right < text.length ? "…" : "");
+  }
+  return "";
+}
+
+function addSearchPreviews(rows, terms) {
+  if (!rows.length) return rows;
+  const ids = rows.map(row => row.id);
+  const tokenPattern = terms.map(({ token }) => token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  // Probe postings only by IDs from the ordered, limited result page.
+  const matches = all(`WITH fields AS (
+    SELECT message_id, MAX(CASE field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight
+    FROM message_fts WHERE message_id IN (${ids.map(() => "?").join(", ")})
+      AND (${terms.map(() => "(term >= ? AND term < ?)").join(" OR ")})
+    GROUP BY message_id
+  )
+  SELECT d.message_id, CASE f.weight WHEN 6 THEN 'subject' WHEN 4 THEN 'sender' ELSE 'body' END AS field,
+    morrow_search_excerpt(CASE f.weight WHEN 6 THEN d.subject WHEN 4 THEN d.sender ELSE d.body END, ?) AS excerpt
+  FROM fields f JOIN message_fts_doc d ON d.message_id = f.message_id`,
+  [...ids, ...terms.flatMap(({ token, upper }) => [token, upper]), tokenPattern]);
+  const previews = new Map(matches.map(match => [match.message_id, match]));
+  for (const row of rows) {
+    const preview = previews.get(row.id);
+    if (preview?.excerpt) row.searchPreview = { field: preview.field, text: preview.excerpt };
+  }
+  return rows;
+}
+
 function forgetIndex(messageId) {
   if (!messageId) return;
   run("DELETE FROM message_fts WHERE message_id = ?", [messageId]);
@@ -1257,11 +1339,11 @@ function inspectSearchTokens(value) {
   return { tokens, overlong };
 }
 
-function searchMessages(options, { headersOnly = false, timelineLimit = false } = {}) {
-  return perf.sync("db.search", () => searchMessageRows(options, { headersOnly, timelineLimit }));
+function searchMessages(options, { headersOnly = false, timelineLimit = false, includeSearchPreview = false } = {}) {
+  return perf.sync("db.search", () => searchMessageRows(options, { headersOnly, timelineLimit, includeSearchPreview }));
 }
 
-function searchMessageRows(options, { headersOnly = false, timelineLimit = false } = {}) {
+function searchMessageRows(options, { headersOnly, timelineLimit, includeSearchPreview }) {
   if (!db) return [];
   const query = options || {};
   if (query.accountRequired && !query.accountId) return [];
@@ -1342,7 +1424,7 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
   const outerOrder = (query.sortBy ? "" : "page.relevance DESC, ") + pageKeyOrder(sort, "page");
   params.push(timelineLimit ? 1001 : searchResultLimit(query.limit));
   // Limit the materialized ordering keys before reading the wide result rows.
-  return all(
+  const rows = all(
     `WITH ${ctes.join(",\n")},
      search_page AS MATERIALIZED (
        SELECT m.id AS message_key, ${sort.expression} AS sort_key${rankColumn} FROM search_seed t0
@@ -1357,6 +1439,7 @@ function searchMessageRows(options, { headersOnly = false, timelineLimit = false
      ORDER BY ${outerOrder}`,
     params
   );
+  return headersOnly && !timelineLimit && includeSearchPreview ? addSearchPreviews(rows, terms) : rows;
 }
 
 function localOutgoingAttachments(json) {
@@ -1665,6 +1748,13 @@ function messageByRfc(accountId, rfcMessageId, { headersOnly = false } = {}) {
   );
 }
 
+function cachedParentCandidates(accountId, bareMessageId, limit) {
+  return all(`SELECT id, account_id, thread_id, gmail_id, draft_pending FROM messages
+    WHERE account_id = ? AND rfc_message_id IN (?, ?) AND is_draft = 0 AND draft_pending = 0
+    ORDER BY body_complete DESC, list_sort_ts ASC, id ASC LIMIT ?`,
+  [accountId, `<${bareMessageId}>`, bareMessageId, limit]);
+}
+
 function uniqueSentByRfc(accountId, folderPath, rfcMessageId) {
   const rows = all(`SELECT id FROM messages WHERE account_id = ? AND folder_path = ? AND rfc_message_id = ? LIMIT 2`,
     [accountId, folderPath, rfcMessageId]);
@@ -1682,7 +1772,7 @@ function sentFollowupSources(accountId, rfcId, bareId) {
 
 function sentFollowupReplies(accountId, rfcId, bareId) {
   return all(`SELECT id, account_id, folder_path, uid, uid_validity, gmail_id, is_draft, draft_pending,
-    from_addr, from_address, in_reply_to, recipient_headers_json, dsn_redraft_json
+    from_addr, from_address, rfc_message_id, in_reply_to, recipient_headers_json, dsn_redraft_json
     FROM messages WHERE account_id = ? AND in_reply_to IN (?, ?) AND is_draft = 0 LIMIT 201`, [accountId, rfcId, bareId]);
 }
 
@@ -1725,6 +1815,45 @@ function saveSentFollowup(accountId, rfcId, dueAt, source) {
 
 function deleteSentFollowup(accountId, rfcId) {
   transaction(() => run("DELETE FROM sent_followups WHERE account_id = ? AND rfc_id = ?", [accountId, rfcId]));
+}
+
+function allPersonalFollowups() {
+  return all("SELECT * FROM personal_followups ORDER BY due_at, account_id, message_id");
+}
+
+function personalFollowupById(accountId, id) {
+  return get("SELECT * FROM personal_followups WHERE account_id = ? AND message_id = ?", [accountId, id]);
+}
+
+function savePersonalFollowup(accountId, id, dueAt, label, source) {
+  transaction(() => run(`INSERT INTO personal_followups (account_id, message_id, due_at, label, source_json) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (account_id, message_id) DO UPDATE SET due_at = excluded.due_at, label = excluded.label`, [accountId, id, dueAt, label, source]));
+}
+
+function deletePersonalFollowup(accountId, id) {
+  transaction(() => run("DELETE FROM personal_followups WHERE account_id = ? AND message_id = ?", [accountId, id]));
+}
+
+function clearFollowupWithReply(saved, { clearedAt, subject, reply }, since, limit) {
+  transaction(() => {
+    run("DELETE FROM sent_followups WHERE account_id = ? AND rfc_id = ?", [saved.account_id, saved.rfc_id]);
+    run(`INSERT INTO sent_followup_history (account_id, rfc_id, cleared_at, subject, reply_json) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (account_id, rfc_id) DO UPDATE SET cleared_at = excluded.cleared_at, subject = excluded.subject, reply_json = excluded.reply_json`,
+      [saved.account_id, saved.rfc_id, clearedAt, subject, reply]);
+    run(`DELETE FROM sent_followup_history WHERE cleared_at < ? OR rowid IN
+      (SELECT rowid FROM sent_followup_history ORDER BY cleared_at DESC, rowid DESC LIMIT -1 OFFSET ?)`, [since, limit]);
+  });
+}
+
+function followupHistory(since) {
+  if (get("SELECT 1 FROM sent_followup_history WHERE cleared_at < ? LIMIT 1", [since])) {
+    transaction(() => run("DELETE FROM sent_followup_history WHERE cleared_at < ?", [since]));
+  }
+  return all("SELECT * FROM sent_followup_history ORDER BY cleared_at DESC, rowid DESC");
+}
+
+function followupReceiptById(accountId, id) {
+  return get("SELECT * FROM sent_followup_history WHERE account_id = ? AND rfc_id = ?", [accountId, id]);
 }
 
 function dsnForRetainedBody(prior, incoming) {
@@ -2358,6 +2487,10 @@ function mailActionById(id) {
 
 function mailActionsForMessage(messageId) {
   return all("SELECT * FROM mail_actions WHERE message_id = ? ORDER BY generation DESC", [messageId]);
+}
+
+function mailActionIdentityStates(messageId) {
+  return all("SELECT intent_json, phase, receipt FROM mail_actions WHERE message_id = ? ORDER BY generation DESC", [messageId]);
 }
 
 function openMailAction(messageId) {
@@ -3075,6 +3208,12 @@ function refreshGmailDisposition(accountId, rfc, providerId) {
   }
 }
 
+function gmailIdentityCopies(accountId, { gmail_id: providerId, rfc_message_id: rfcMessageId }) {
+  if (providerId) return all("SELECT id FROM messages WHERE account_id = ? AND gmail_id = ?", [accountId, providerId]);
+  if (!rfcMessageId) return [];
+  return all("SELECT id FROM messages WHERE account_id = ? AND rfc_message_id = ? AND gmail_id IS NULL", [accountId, rfcMessageId]);
+}
+
 function gmailCopies(accountId, providerId, { headersOnly = false } = {}) {
   return all(`SELECT ${headersOnly ? metadataColumns("messages") : "*"} FROM messages WHERE account_id = ? AND gmail_id = ?`, [accountId, providerId]);
 }
@@ -3209,7 +3348,9 @@ module.exports = {
   timelineThread: (accountId, threadId) => all(`SELECT ${metadataColumns("messages")} FROM messages WHERE account_id = ? AND thread_id = ? ORDER BY list_sort_ts ASC, id ASC LIMIT 1001`, [accountId, threadId]),
   notificationState,
   enableGmail, setMailTransport, gmailMigrationBlockers, folderWriteBlockers, gmailMap, gmailLabelMemberships, rememberGmail, gmailAlias, bindGmailAlias,
-  gmailLegacy, applyGmailMessage, gmailCopies, pruneGmailCopies, gmailSyncState, gmailVerifyPage, gmailReplyBackfillPage,
+  messageIdentityMetadata: id => get(`SELECT id, account_id, folder_path, uid, uid_validity, is_draft, draft_pending,
+    gmail_id, rfc_message_id, body_complete, body_warning FROM messages WHERE id = ?`, [id]),
+  gmailIdentityCopies, gmailLegacy, applyGmailMessage, gmailCopies, pruneGmailCopies, gmailSyncState, gmailVerifyPage, gmailReplyBackfillPage,
   open,
   close,
   indexProgress: () => ({ ...indexState }),
@@ -3254,6 +3395,7 @@ module.exports = {
   flagUidsFor,
   messageByUid,
   messageByRfc,
+  cachedParentCandidates,
   uniqueSentByRfc,
   readerChecklistItems,
   addReaderChecklistItem,
@@ -3266,6 +3408,13 @@ module.exports = {
   hasDueSentFollowup,
   saveSentFollowup,
   deleteSentFollowup,
+  allPersonalFollowups,
+  personalFollowupById,
+  savePersonalFollowup,
+  deletePersonalFollowup,
+  clearFollowupWithReply,
+  followupHistory,
+  followupReceiptById,
   pruneMissing,
   insertMessage,
   searchMessages,
@@ -3300,7 +3449,7 @@ module.exports = {
   insertMailAction,
   updateMailAction,
   mailActionById,
-  mailActionsForMessage,
+  mailActionsForMessage, mailActionIdentityStates,
   openMailAction,
   acceptedMailActions,
   publishingMailActions,

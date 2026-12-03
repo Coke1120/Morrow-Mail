@@ -1,0 +1,6 @@
+[
+  "tabular-attachment-preview",
+  "Preview CSV and TSV attachments",
+  "Mail",
+  "Choose Preview to inspect a UTF-8 spreadsheet attachment as text. Preview shows the comma or tab delimiter and up to 100 rows and 32 columns. Leading zeros and formula-looking text stay as written. Preview supports files up to 1 MiB. Close Preview to Save or Open the original."
+]

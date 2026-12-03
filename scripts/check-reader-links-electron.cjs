@@ -74,6 +74,10 @@ async function key(win, key) {
 
 async function activate(win, selector, label) {
   win.webContents.focus();
+  if (await run(win, '!!document.getElementById("compact-reader-view-open")')) {
+    await run(win, 'document.getElementById("compact-reader-view-open").click()');
+    await until(win, 'document.getElementById("compact-reader-view-open").getAttribute("aria-expanded") === "true"', "open View");
+  }
   await run(win, `${selector}.focus()`);
   await key(win, "Enter");
   await until(win, `${dialog}?.open`, label);
@@ -104,7 +108,7 @@ async function inspect(win, expected, clipboardIndex, opened) {
   while (!opened.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 15));
   assert.deepEqual(opened.splice(0), [expected[clipboardIndex][2]]);
   await key(win, "Escape");
-  await until(win, `!${dialog} && document.activeElement === ${trigger}`, "Escape returns focus to trigger");
+  await until(win, `!${dialog} && document.activeElement === (document.getElementById("compact-reader-view-open") || ${trigger})`, "Escape returns focus to trigger");
 }
 
 async function measure(win) {

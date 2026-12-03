@@ -1,0 +1,62 @@
+.compact-trigger { white-space: nowrap; }
+.compact-menu {
+  position: fixed;
+  inset: auto;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  max-height: min(70vh, calc(100vh - 16px));
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: var(--shadow-card);
+}
+.compact-menu:popover-open { display: grid; gap: 6px; }
+.compact-menu :is(button, summary, input, select):focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+#compact-search { width: min(415px, calc(100vw - 16px)); }
+#compact-search #search-form { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+#compact-search #search-query {
+  flex: 1 1 175px;
+  width: auto;
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+}
+#compact-search select { margin-block: 4px; }
+#compact-search :is(#search-date-from, #search-date-through) { width: 100%; }
+#compact-filters { width: min(350px, calc(100vw - 16px)); }
+#compact-filters #recipient-filter-form { display: grid; gap: 5px; }
+.compact-filter-options { display: flex; gap: 6px; flex-wrap: wrap; }
+.compact-conditions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.compact-conditions button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+#list-head:has(#compact-search-open) .list-filter { flex-wrap: wrap; gap: 4px; }
+#list-head:has(#compact-search-open) .list-filter > input { min-width: 78px; }
+
+#reader .compact-reader { flex-wrap: nowrap; gap: 4px; }
+.compact-reader > button, .compact-reader-secondary > button { flex: none; white-space: nowrap; }
+.compact-reader-secondary { display: flex; gap: 4px; align-items: center; }
+.compact-reader-space { flex: 1; min-width: 0; }
+#reader .compact-reader [data-action="reply"] { background: var(--selected); color: var(--accent-ink); }
+#reader .compact-reader .compact-menu { min-width: min(174px, calc(100vw - 16px)); }
+#reader .compact-menu :is(.reader-summary-actions, .reader-menus, .reader-star-group, .compact-reader-secondary, .translate) {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  max-width: none;
+}
+#reader .compact-menu button { width: 100%; text-align: start; justify-content: flex-start; }
+#reader .compact-menu select { width: 100%; }
+.compact-delete { padding-top: 6px; border-top: 1px solid var(--line); }
+#reader .compact-delete button { color: var(--danger, var(--ink)); }
