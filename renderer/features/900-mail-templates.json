@@ -1,0 +1,6 @@
+{
+  "id": "mail-templates",
+  "title": "Mail templates",
+  "category": "Mail",
+  "blurb": "Open Templates for the active connected mailbox to create, preview, edit or delete reusable email wording stored on this computer. Each mailbox can hold up to 50 templates. Each template saves its name, email subject and formatted body. Write email opens an independent Compose window with no recipients or attachments. In a new message, choose Use template to preview a template’s email subject and a body excerpt from the current sender mailbox. Replace subject and body keeps the current recipients and attachments and uses the message’s signature. Cancel or Escape keeps your edits. Applying a template opens or edits a message for review and never sends it."
+}
