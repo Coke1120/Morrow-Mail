@@ -27,6 +27,8 @@
     "publish:github": "electron-builder --publish always"
   },
   "dependencies": {
+    "@ui-sdk/core": "0.1.0-beta.23",
+    "@ui-sdk/web": "0.1.0-beta.23",
     "@zone-eu/mailsplit": "5.4.21",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
