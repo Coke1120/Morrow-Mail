@@ -269,7 +269,7 @@ function attachIpc(preloadFile) {
     channels.add(match[1]);
   }
   fs.appendFileSync(LOG, `# channels ${channels.size}\n`);
-  // registerHostAi and updater.registerIpc already own these. A second ipcMain.handle throws.
+  // These channels already have dedicated host owners. Electron rejects a second ipcMain.handle.
   const directHost = new Set([...updater.CHANNELS, ...AI_CHANNELS]);
   for (const name of ["host:updatePrepared", "host:updatePrepareForInstall", "host:updateResume", "host:updateStartupReady"]) directHost.add(name);
   for (const name of ["app:confirmQuitScheduled", "app:dismissQuitScheduled", "app:quitScheduledChoice", "app:quitScheduledShown"]) directHost.add(name);
@@ -277,6 +277,7 @@ function attachIpc(preloadFile) {
   for (const name of readerWindows.CHANNELS) directHost.add(name);
   directHost.add("reader:openFailed");
   directHost.add(COPY_LOCAL_MESSAGE_LINK);
+  directHost.add(COPY_MAIL_LIST_TABLE);
   directHost.add(PRIVATE_READER_CHECKLIST);
   directHost.add(CLEAR_LOCAL_MESSAGE_LINK);
   for (const name of translateWindows.CHANNELS) directHost.add(name);
