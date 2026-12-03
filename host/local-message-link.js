@@ -96,8 +96,9 @@ function createLocalMessageLinks({ profileDir, readProof }) {
   const context = Buffer.from(PREFIX + profile, "utf8");
   const proofPattern = /^[a-f0-9]{64}$/;
 
-  function currentProof(accountId, messageId) {
-    const proof = readProof({ accountId, messageId });
+  function currentProof(accountId, messageId, bodyEpoch, options) {
+    const target = bodyEpoch === undefined ? { accountId, messageId } : { accountId, messageId, bodyEpoch };
+    const proof = readProof(target, options);
     if (isPromise(proof)) {
       // Resolution must stay synchronous through the final identity check.
       proof.catch(() => {});
@@ -106,13 +107,16 @@ function createLocalMessageLinks({ profileDir, readProof }) {
     return typeof proof === "string" && proofPattern.test(proof) ? proof : null;
   }
 
-  function mint(target) {
+  function mint(target, { metadataProof = false } = {}) {
     try {
-      const { accountId, messageId } = target ?? {};
+      const { accountId, messageId, bodyEpoch } = target ?? {};
       if (!identifier(accountId) || !identifier(messageId)) return null;
-      const proof = currentProof(accountId, messageId);
+      const proof = currentProof(accountId, messageId, bodyEpoch, { metadataProof });
       if (!proof) return null;
-      const plaintext = Buffer.from(JSON.stringify([accountId, messageId, proof]), "utf8");
+      const fields = [accountId, messageId, proof];
+      // Keep existing links readable and select the matching proof at open time.
+      if (metadataProof) fields.push("metadata");
+      const plaintext = Buffer.from(JSON.stringify(fields), "utf8");
       if (plaintext.length + IV_BYTES + TAG_BYTES > MAX_ENVELOPE_BYTES) return null;
       const nonce = crypto.randomBytes(IV_BYTES);
       const cipher = crypto.createCipheriv("aes-256-gcm", mintKey(filename), nonce, { authTagLength: TAG_BYTES });
@@ -136,10 +140,11 @@ function createLocalMessageLinks({ profileDir, readProof }) {
       cipher.setAAD(context);
       cipher.setAuthTag(tag);
       const decoded = JSON.parse(Buffer.concat([cipher.update(encrypted), cipher.final()]).toString("utf8"));
-      if (!Array.isArray(decoded) || decoded.length !== 3) return null;
-      const [accountId, messageId, proof] = decoded;
+      if (!Array.isArray(decoded) || (decoded.length !== 3 && (decoded.length !== 4 || decoded[3] !== "metadata"))) return null;
+      const [accountId, messageId, proof, proofType] = decoded;
       if (!identifier(accountId) || !identifier(messageId) || typeof proof !== "string" || !proofPattern.test(proof)) return null;
-      return currentProof(accountId, messageId) === proof ? { accountId, messageId } : null;
+      const current = currentProof(accountId, messageId, undefined, { metadataProof: proofType === "metadata", verify: true });
+      return current === proof ? { accountId, messageId } : null;
     } catch {
       return null;
     }

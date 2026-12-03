@@ -214,12 +214,11 @@ function newerPending(action) {
 }
 
 function assertIdentityReady(messageId) {
-  const target = db.messageById(messageId);
+  const target = db.messageIdentityMetadata(messageId);
   const account = target && db.accountById(target.account_id);
-  const related = account?.mail_transport === "gmail_api" && target.gmail_id ? db.gmailCopies(account.id, target.gmail_id)
-    : account?.mail_transport === "gmail_api" && target.rfc_message_id ? db.gmailLegacy(account.id, target.rfc_message_id) : [];
+  const related = account?.mail_transport === "gmail_api" ? db.gmailIdentityCopies(account.id, target) : [];
   const ids = [...new Set([messageId, ...related.map(row => row.id)])];
-  const pending = ids.flatMap(id => db.mailActionsForMessage(id)).find((row) => {
+  const pending = ids.flatMap(id => db.mailActionIdentityStates(id)).find((row) => {
     const kind = parse(row.intent_json, {}).kind;
     return (kind === "remove" || kind === "undo") &&
       (row.phase === "accepted" || row.phase === "publishing" || row.receipt === "unknown" || row.receipt === "superseded");

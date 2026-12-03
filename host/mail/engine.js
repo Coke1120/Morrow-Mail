@@ -26,6 +26,7 @@ const attachmentRequests = require("./attachment-requests").createAttachmentRequ
 const { createAttachmentSaveSessions } = require("./attachment-save-list");
 const attachmentFilename = require("../../shared/attachment-filename");
 const attachedMessage = require("./attached-message-preview");
+const attachmentData = require("./attachment-data-preview");
 const localFolders = require("./local-folders");
 const forwardOriginals = require("./forward-originals");
 const mboxExport = require("./mbox-export");
@@ -495,7 +496,7 @@ function localAnswer(channel, params, event) {
     if (["mail:readEmail", "mail:readCachedBody"].includes(channel)) return ok(channel === "mail:readCachedBody" ? { email: store.verify(id) } : store.verify(id));
     if (["mail:listThreadMessages", "mail:getLocalThreadMembers"].includes(channel)) return ok([]);
     if (channel === "mail:prepareForward") return updateGate.run(() => prepareForward(params, event?.sender));
-    if (["mail:downloadAttachment", "mail:downloadAttachmentsZip", "mail:fetchAttachmentBytes", "mail:openAttachmentExternally", "mail:previewAttachedMessage"].includes(channel)) return attachmentOperation(channel, params, event?.sender, event?.senderFrame);
+    if (["mail:downloadAttachment", "mail:downloadAttachmentsZip", "mail:fetchAttachmentBytes", "mail:openAttachmentExternally", "mail:previewAttachedMessage", "mail:previewAttachmentData"].includes(channel)) return attachmentOperation(channel, params, event?.sender, event?.senderFrame);
     if (channel === "mail:moveLocalMessage") {
       if (!["copy", "move"].includes(params.mode)) return fail("invalid", "Choose Copy or Move locally.");
       if (params.accountId !== localFolders.ACCOUNT_ID) return fail("invalid", "Choose Local Folders.");
@@ -728,6 +729,10 @@ function publicAttachment(item) {
 function listRow(row, generations, memberships, includeDraftTo = false) {
   const attachments = db.jsonList(row.attachments_json).map(publicAttachment);
   const recipientHeaders = JSON.parse(row.recipient_headers_json || "{}");
+  const proof = recipientHeaders.followupReply;
+  const received = row.date_source === "received" ? row.date_iso
+    : proof?.kind === "ordinary" && Number.isSafeInteger(proof.receivedAt) && proof.receivedAt > 0
+      ? proof.receivedAt : null;
   delete recipientHeaders.followupReply;
   delete recipientHeaders.followupConfirmedRecipient;
   delete recipientHeaders.followupUnprovenAdoption;
@@ -754,11 +759,13 @@ function listRow(row, generations, memberships, includeDraftTo = false) {
     ...(membership ? { labelIds: db.jsonList(membership.labels_json) } : {}),
     subject: listText(row.subject),
     snippet: listText(row.snippet),
+    ...(row.searchPreview ? { searchPreview: row.searchPreview } : {}),
     from: row.from_display_name && bareSender ? composePolicy.senderPreview(bareSender, row.from_display_name) : row.from_addr || "",
     to: includeDraftTo ? listFilter.savedTo(row.to_json) : db.jsonList(row.to_json),
     cc: db.jsonList(row.cc_json),
     bcc: db.jsonList(row.bcc_json),
     date: row.date_iso,
+    received,
     listSortTs: row.list_sort_ts,
     unread: row.unread === 1,
     isRead: row.unread !== 1,
@@ -809,6 +816,19 @@ function conversationRows(rows, selectedId) {
     else if (row.id === selectedId) unique[index] = row;
   }
   return unique;
+}
+
+function cachedReplyParent(row) {
+  const value = typeof row.in_reply_to === "string" ? row.in_reply_to.trim() : "";
+  const messageId = value.startsWith("<") && value.endsWith(">") ? value.slice(1, -1) : value;
+  if (!/^[^<>\s\x00-\x1f@]+@[^<>\s\x00-\x1f@]+$/.test(messageId)) return null;
+  const rows = db.cachedParentCandidates(row.account_id, messageId, 101);
+  if (rows.length > 100) return null;
+  const matches = conversationRows(rows, row.id);
+  const parent = matches[0];
+  return matches.length === 1 && parent.id !== row.id
+    ? { id: parent.id, accountId: parent.account_id, threadId: parent.thread_id }
+    : null;
 }
 
 function parseUnsubscribeMetadata(row) {
@@ -1038,16 +1058,12 @@ function detailOf(row, generations, memberships) {
     htmlBody: row.html_body,
     textBody: row.text_body,
   }, { preserveDecoded: redraft?.kind === "draft" || Number(row.uid) > 0 && !row.draft_pending }));
-  // Older rows only retain the provider instant when used as the display date
-  // or recorded in the existing reply evidence. Do not send that evidence to UI.
-  const proof = JSON.parse(row.recipient_headers_json || "{}").followupReply;
-  const receivedAt = proof?.kind === "ordinary" && Number.isSafeInteger(proof.receivedAt) && proof.receivedAt > 0
-    ? proof.receivedAt : null;
+  const metadata = listRow(row, generations, memberships, includeDraftTo);
   return {
-    ...listRow(row, generations, memberships, includeDraftTo),
+    ...metadata,
     headerTimes: {
       sent: row.date_source === "header" ? row.date_iso : null,
-      received: row.date_source === "received" ? row.date_iso : receivedAt,
+      received: metadata.received,
     },
     subject: presented.subject,
     htmlBody: presented.htmlBody,
@@ -1085,14 +1101,15 @@ function summaryMessage(params) {
   return cachedBody(row);
 }
 
-function localLinkSource({ accountId, messageId }) {
+function localLinkSource({ accountId, messageId, bodyEpoch }, proofOnly = false) {
+  if (bodyEpoch !== undefined && bodyEpoch !== (accountEpochs.get(accountId) || 0)) return null;
   if (accountId === localFolders.ACCOUNT_ID && localFolders.isMessage(messageId)) {
     const email = localArchive().verify(messageId);
     if (email.folderId === localFolders.TRASH_ID) return null;
     return { email, identity: [accountId, messageId, email.folderId, email.textBody, email.htmlBody] };
   }
   const account = db.accountById(accountId);
-  const row = account && db.messageById(messageId);
+  const row = account && (proofOnly ? db.messageIdentityMetadata(messageId) : db.messageById(messageId));
   if (!row || row.account_id !== accountId || account.auth_error || row.is_draft || row.draft_pending ||
       !Number.isSafeInteger(row.uid) || row.uid <= 0 || !Number.isSafeInteger(row.uid_validity) || row.uid_validity <= 0) return null;
   const folder = db.folderByPath(accountId, row.folder_path);
@@ -1107,17 +1124,28 @@ function localLinkSource({ accountId, messageId }) {
         labels.some(label => ["TRASH", "SPAM", "DRAFT"].includes(label)) ||
         (!remote.isAllMail(folder) && (!folder.provider_id || !labels.includes(folder.provider_id)))) return null;
   } else if (row.uid_validity !== folder.uid_validity) return null;
-  const email = detailOf(row);
-  if (email.bodyComplete !== true || email.bodyWarning) return null;
+  if (row.body_complete !== 1 || row.body_warning) return null;
+  const email = proofOnly ? null : detailOf(row);
   const identity = [accountId, account.created_at, account.auth_kind, account.profile, account.username, account.imap_host,
     account.imap_port, account.imap_tls, account.mail_transport, messageId, row.folder_path, row.uid, row.uid_validity,
     row.gmail_id, row.rfc_message_id];
   return { email, identity };
 }
 
-function localMessageLinkProof(target) {
-  const source = localLinkSource(target);
-  return source && crypto.createHash("sha256").update(JSON.stringify(source.identity)).digest("hex");
+function localMessageLinkProof(target, { metadataProof = false, verify = false } = {}) {
+  let identity;
+  const { accountId, messageId, bodyEpoch } = target;
+  if (metadataProof && accountId === localFolders.ACCOUNT_ID && localFolders.isMessage(messageId)) {
+    if (bodyEpoch !== undefined && bodyEpoch !== (accountEpochs.get(accountId) || 0)) return null;
+    const archive = localArchive();
+    const metadata = archive.originalMetadata(messageId);
+    if (!metadata || metadata.folderId === localFolders.TRASH_ID) return null;
+    if (verify) archive.verify(messageId);
+    identity = [accountId, messageId, metadata.folderId, metadata.rawSha];
+  } else {
+    identity = localLinkSource(target, true)?.identity;
+  }
+  return identity ? crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex") : null;
 }
 
 function readLocalMessageLink(target) {
@@ -3515,7 +3543,7 @@ function searchLocal(params) {
     folderId: query.folderId || null,
     limit: query.limit,
     filterToMe: query.filterToMe === true,
-  }, { headersOnly: true }));
+  }, { headersOnly: true, includeSearchPreview: query.includeSearchPreview === true }));
 }
 
 async function searchRemote(params) {
@@ -4367,12 +4395,16 @@ async function attachmentOperation(channel, params, owner, frame) {
     if (!selection || !selection.files.length) return fail("not-found", "That attachment is no longer available.");
     const { row, files } = selection;
     const previewMessage = channel === "mail:previewAttachedMessage";
-    if (previewMessage) {
+    const previewData = channel === "mail:previewAttachmentData";
+    const dataKind = previewData ? attachmentData.kind(files[0]) : "";
+    if (previewMessage || previewData) {
       const page = frame?.url?.split("#", 1)[0];
       if (!owner || owner.isDestroyed() || !frame || frame !== owner.mainFrame
           || (page !== attachmentReaderUrl && page !== attachmentReaderUrl + "?role=reader")
-          || !params.accountId || params.attachmentId == null || !attachedMessage.matches(files[0])) {
-        return fail("invalid", "Select an attached email in the message reader.");
+          || !params.accountId || params.attachmentId == null
+          || !(previewData ? dataKind : attachedMessage.matches(files[0]))) {
+        return fail("invalid", previewData ? "Select a CSV, TSV or ZIP attachment in the message reader."
+          : "Select an attached email in the message reader.");
       }
     }
     const rename = Object.hasOwn(params || {}, "renameStem");
@@ -4420,6 +4452,18 @@ async function attachmentOperation(channel, params, owner, frame) {
         return ok(result);
       } catch (error) {
         if (error?.code === "too-large") throw attachedMessage.tooLarge();
+        throw error;
+      }
+    }
+    if (previewData) {
+      try {
+        const [part] = await attachmentParts(row, files, { ...transfer, maxBytes: attachmentData.maxBytes(dataKind), useCompleted: true });
+        assertCurrent();
+        const result = await attachmentData.parse(part.data, dataKind, request.signal);
+        assertCurrent();
+        return ok(result);
+      } catch (error) {
+        if (error?.code === "too-large") throw attachmentData.tooLarge(dataKind);
         throw error;
       }
     }
@@ -5582,7 +5626,7 @@ function answer(channel, args, event) {
     case "mail:sentFollowups":
       try {
         const result = followups.answer(params);
-        if (params?.action !== "open") return ok(result);
+        if (!["open", "openPersonal", "openReceipt"].includes(params?.action)) return ok(result);
         const row = db.messageById(result.emailId);
         return ok({ email: detailOf(row) });
       } catch (error) {
@@ -5681,11 +5725,12 @@ function answer(channel, args, event) {
         if (!stored) return fail("email-gone", "That message is no longer in the mailbox.");
         if (params?.accountId && params.accountId !== stored.account_id) return fail("email-gone", "That message is no longer in this mailbox.");
         const generation = accountEpochs.get(stored.account_id) || 0;
-        const paintFirst = !(params && (params.full === true || params.retry === true))
+        const cacheOnly = params?.cacheOnly === true;
+        const paintFirst = !cacheOnly && !(params && (params.full === true || params.retry === true))
           && stored.body_complete !== 1
           && usableStoredBody(stored);
         let row;
-        try { row = assertReadableBody(paintFirst ? stored : await ensureBody(stored, { retry: params?.full === true || params?.retry === true, reload: params?.retry === true })); }
+        try { row = cacheOnly ? stored : assertReadableBody(paintFirst ? stored : await ensureBody(stored, { retry: params?.full === true || params?.retry === true, reload: params?.retry === true })); }
         catch (error) { return fail(error.code || "read", error.message); }
         if (!row) return fail("email-gone", "That message is no longer in the mailbox.");
         if (generation !== (accountEpochs.get(stored.account_id) || 0)) return fail("message_changed", "The mailbox connection changed. Reopen the message.");
@@ -5694,8 +5739,13 @@ function answer(channel, args, event) {
         if (paintFirst) queueOpenFill(stored);
         const members = params?.includeThread === false ? []
           : listRows(conversationRows(db.messagesByThread(row.account_id, row.thread_id, { headersOnly: true }), row.id));
+        const email = detailOf(row);
+        if (params?.includeReplyParent === true && row.in_reply_to) email.replyParent = cachedReplyParent(row);
+        if (cacheOnly && !email.bodyComplete && !email.bodyWarning) {
+          email.bodyWarning = "Only downloaded content is shown. Use Retry download for the complete message.";
+        }
         return ok({
-          email: detailOf(row),
+          email,
           isThread: members.length > 1,
           threadMessages: members,
         });
@@ -6122,6 +6172,7 @@ function answer(channel, args, event) {
     case "mail:downloadAttachmentsZip":
     case "mail:fetchAttachmentBytes":
     case "mail:previewAttachedMessage":
+    case "mail:previewAttachmentData":
     case "mail:openAttachmentExternally":
       return attachmentOperation(channel, params || {}, event?.sender, event?.senderFrame);
     case "mail:listScheduled":

@@ -9,11 +9,14 @@
     <link rel="stylesheet" href="./app.css" />
     <link rel="stylesheet" href="./compose-recipient-review.css" />
     <link rel="stylesheet" href="./compose-draft-tools.css" />
+    <link rel="stylesheet" href="./compose-table-paste.css" />
     <link rel="stylesheet" href="./reader-find.css" />
     <link rel="stylesheet" href="./reader-quote-fold.css" />
     <link rel="stylesheet" href="./reader-presentation.css" />
     <link rel="stylesheet" href="./reader-links.css" />
+    <link rel="stylesheet" href="./compact-mail.css" />
     <link rel="stylesheet" href="./image-preview.css" />
+    <link rel="stylesheet" href="./attachment-data-preview.css" />
     <link rel="stylesheet" href="./ai-consent.css" />
     <link rel="stylesheet" href="./timeline.css" />
     <script src="./compose-role.js"></script>
@@ -213,6 +216,7 @@
           </div>
           <p class="sr" id="to-me-help">To Me shows downloaded messages whose To field includes the primary email address of that message's mailbox. Cc, Bcc, aliases and delivery headers do not match. It keeps the current folder, other filters and sort. It also applies to search before its 100-result limit. Sent mail to yourself can match. Outbox is excluded.</p>
           <p id="list-coverage" class="list-filter-note" role="status"></p>
+          <label class="list-filter-note" id="search-match-control" hidden><input id="search-match-previews" type="checkbox" aria-controls="message-list" checked /> Show match previews</label>
           <details id="search-dates">
             <summary id="search-dates-summary">Search dates</summary>
             <label for="search-date-from">Start date</label>
@@ -248,7 +252,7 @@
             <p id="retrieval-status" class="list-filter-note" role="status"></p>
             <button type="button" id="retrieval-cancel-reveal" class="ghost" hidden>Cancel locating message</button>
             <p id="local-search-help" class="list-filter-note">Entering Local Folders defaults to its separate search scope for saved subject, sender, To and plain text. An explicit connected-account scope stays selected until you enter a local folder again. It matches the entered phrase after Unicode normalization and lowercasing on both sides, preserving accents, and returns up to 100 results. The local reader Trash button follows all selected rows, including filter-hidden selections. All connected accounts and All Account Mail exclude local copies.</p>
-            <details><summary>Search coverage</summary><p class="list-filter-note">Only downloaded mail is searched, across subject, sender, and available text. Older mail or complete bodies may not be downloaded. Sync history is set in Settings → Mail &amp; Sync (180 days, 365 days, or All); older cached mail may remain. All typed words must match word beginnings. Provider search syntax and attachment contents are not searched. Search ranks all matching candidates before its result limit; broad searches may still take time.</p><p id="search-rebuild-help" class="list-filter-note">Opening names local copy, journal recovery, schema, body metadata, search and final preparation phases, not an overall startup percentage. Body metadata work checks an 8 ms budget after each message, commits at most 64 rows before yielding and resumes remaining metadata on reopen. If the local index needs repair, the opening window shows preparation progress. Mail and search wait for verification; quitting keeps saved batches for the next open. Rebuilding uses downloaded mail and does not fetch mail. Work yields between batches, while a large message or disk call can still cause a pause.</p></details>
+            <details><summary>Search coverage</summary><p class="list-filter-note">Only downloaded mail is searched, across subject, sender, and available text. Older mail or complete bodies may not be downloaded. Sync history is set in Settings → Mail &amp; Sync (180 days, 365 days, or All); older cached mail may remain. All typed words must match word beginnings. Provider search syntax and attachment contents are not searched. Search ranks all matching candidates before its result limit; broad searches may still take time. Indexed results can show a short subject, sender, or cached body match. The body may be incomplete. Clear Show match previews to use regular snippets. Local Folders archive search uses its regular snippets.</p><p id="search-rebuild-help" class="list-filter-note">Opening names local copy, journal recovery, schema, body metadata, search and final preparation phases, not an overall startup percentage. Body metadata work checks an 8 ms budget after each message, commits at most 64 rows before yielding and resumes remaining metadata on reopen. If the local index needs repair, the opening window shows preparation progress. Mail and search wait for verification; quitting keeps saved batches for the next open. Rebuilding uses downloaded mail and does not fetch mail. Work yields between batches, while a large message or disk call can still cause a pause.</p></details>
           </details>
           <button type="button" class="ghost" id="filter-chip" hidden></button>
           <div id="selection-bar" class="selection-bar" hidden>
@@ -1158,6 +1162,9 @@
           <button type="button" id="compose-link-open" aria-label="Insert or edit link" title="Insert or edit link" aria-haspopup="dialog" aria-controls="compose-link">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"></path></svg>
           </button>
+          <button type="button" id="compose-paste-table-open" aria-label="Paste as table" title="Paste as table" aria-haspopup="dialog" aria-controls="compose-paste-table">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18v15H3zM3 12h18M10 6v15M9 3h6"></path></svg>
+          </button>
           <button type="button" id="compose-clear-format" aria-label="Clear text styles" title="Clear text styles">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h15M11 6 8 17m6-2 6 6m0-6-6 6M5 17h6"></path></svg>
           </button>
@@ -1304,6 +1311,19 @@
           <button type="submit" class="primary">Apply link</button>
           <button type="button" class="ghost" id="compose-link-remove" hidden>Remove link</button>
           <button type="button" class="ghost" id="compose-link-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="compose-paste-table" aria-labelledby="compose-paste-table-title">
+      <form id="compose-paste-table-form">
+        <h2 id="compose-paste-table-title">Paste as table</h2>
+        <label for="compose-paste-table-text">Tab-separated text</label>
+        <textarea id="compose-paste-table-text" rows="3" spellcheck="false" aria-describedby="compose-paste-table-status"></textarea>
+        <p class="hint" id="compose-paste-table-status" role="status"></p>
+        <div id="compose-paste-table-preview" role="region" aria-label="Table preview" tabindex="0" hidden></div>
+        <div class="row">
+          <button type="submit" class="primary" id="compose-paste-table-insert" disabled>Insert table</button>
+          <button type="button" class="ghost" id="compose-paste-table-cancel">Cancel</button>
         </div>
       </form>
     </dialog>
@@ -2260,6 +2280,7 @@
           <div class="image-preview-content"><img id="attachment-preview-image" alt="" draggable="false" hidden /></div>
           <div id="attachment-preview-pages" hidden role="document" aria-label="PDF pages"></div>
           <article id="attachment-preview-message" aria-label="Attached message" hidden></article>
+          <div id="attachment-preview-data" hidden></div>
         </div>
       </div>
     </dialog>
@@ -2468,16 +2489,21 @@
     <script src="./reader-presentation.js"></script>
     <script src="./reader-find.js"></script>
     <script src="./reader-position.js"></script>
+    <script src="./reader-navigation.js"></script>
     <script src="./reader-links.js"></script>
     <script src="./image-preview.js"></script>
     <script src="../shared/attached-message-preview.js"></script>
+    <script src="../shared/attachment-data-kind.js"></script>
+    <script src="./attachment-data-preview.js"></script>
     <script src="./compose-translation.js"></script>
     <script src="./mail-chips.js"></script>
     <script src="./mail-html-sanitizer.js"></script>
     <script src="./compose-format.js"></script>
     <script src="./compose-selection-format.js"></script>
+    <script src="./compose-table-paste.js"></script>
     <script src="./mail-retrieval.js"></script>
     <script src="./mail-triage.js"></script>
+    <script src="./compact-mail.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

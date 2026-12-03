@@ -136,6 +136,8 @@ let mailboxNavigationGen = 0;
 const LIST_PAGE_SIZE = 200;
 let openGen = 0;
 let pendingOpenId = "";
+const readerHistory = window.morrowReaderNavigation?.history();
+let readerAttachmentReturn = null;
 let pendingOpenBody = false;
 let shellLocalLinkBound = false;
 const latestBodies = new Map();
@@ -2296,7 +2298,7 @@ function paintDraftRecipients(focusFallback = $("mail-columns-open")) {
   }
 }
 
-function mailListRequest(view) {
+function mailListRequest(view, includeSearchPreview = false) {
   const source = view || {};
   const limit = source.limit || 200;
   const offset = Number.isFinite(source.offset) ? source.offset : 0;
@@ -2305,6 +2307,7 @@ function mailListRequest(view) {
     if (source.searchAccountId) params.accountId = source.searchAccountId;
     if (source.searchFolderId) params.folderId = source.searchFolderId;
     if (source.toMeOnly) params.filterToMe = true;
+    if (includeSearchPreview) params.includeSearchPreview = true;
     return { channel: "mail:searchLocal", params };
   }
   const listFilter = String(source.listFilter || "").trim();
@@ -8442,6 +8445,18 @@ function watchMailListDates() {
   tick();
 }
 
+function searchPreviewLine(email) {
+  const preview = state.query && email.searchPreview;
+  if (!preview?.text) return "";
+  const fullBodyAvailable = email.bodyComplete === true && !email.bodyWarning;
+  if (preview.field === "body") {
+    const label = fullBodyAvailable ? "Body match (cached excerpt)" : "Body match (partial cache)";
+    return label + ": " + preview.text;
+  }
+  const label = preview.field === "subject" ? "Subject match" : "Sender match";
+  return label + (fullBodyAvailable ? "" : " (full body unavailable)") + ": " + preview.text;
+}
+
 function messageRow(email, mailbox = null, columns = visibleMailColumns(), location = "") {
   const row = document.createElement("div");
   row.className = "message-row" + (email.outbox ? " outbox-row" : "");
@@ -8508,10 +8523,17 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   subjectLine.append(subject);
   const snippet = document.createElement("span");
   snippet.className = "snippet";
-  const prefix = (state.allInbox || state.outbox) && mailbox
-    ? accountLabel(mailbox) + " · "
-    : (state.query && mailbox ? (mailbox.email || accountLabel(mailbox)) + " · " : "");
-  snippet.textContent = prefix + (email.snippet || "");
+  const mailboxLabel = (state.allInbox || state.outbox) && mailbox
+    ? accountLabel(mailbox)
+    : (state.query && mailbox ? (mailbox.email || accountLabel(mailbox)) : "");
+  const preview = searchPreviewLine(email);
+  if (preview) {
+    snippet.classList.add("search-match-preview");
+    snippet.textContent = preview + (mailboxLabel ? " · " + mailboxLabel : "");
+    snippet.title = snippet.textContent;
+  } else {
+    snippet.textContent = (mailboxLabel ? mailboxLabel + " · " : "") + (email.snippet || "");
+  }
   const starSlot = document.createElement("span");
   starSlot.setAttribute("aria-hidden", "true");
   const locationCell = location ? document.createElement("span") : null;
@@ -8536,6 +8558,7 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     const mods = { shift: event.shiftKey, meta: event.metaKey, ctrl: event.ctrlKey };
     const visible = shownEmails().map((item) => item && item.id);
     const selecting = effectiveMailViewLayout() === "window" && !mods.shift && !mods.meta && !mods.ctrl;
+    if (!mods.shift && !mods.meta && !mods.ctrl) checkpointReaderHistory(true);
     commitSelection(selecting ? { ids: [String(email.id)], anchor: String(email.id) }
       : listClickSelection(state.selectedIds, state.selectionAnchor, visible, email.id, mods));
     if (mods.shift || mods.meta || mods.ctrl) {
@@ -8816,6 +8839,8 @@ function paintSelectionBar(shownById) {
   const outlook = $("selection-outlook");
   if (labels) labels.hidden = provider !== "gmail" || !model.add.length;
   if (outlook) outlook.hidden = !model.outlook.length;
+  const copy = $("selection-copy-table");
+  if (copy) copy.disabled = !selected;
   if (wasHidden) {
     const motion = motionApi();
     if (motion) {
@@ -9062,6 +9087,8 @@ function wireSavedSearch() {
 
 function paintSearchCoverage(shown) {
   paintLocalFilterSearch();
+  const matchControl = $("search-match-control");
+  if (matchControl) matchControl.hidden = !state.query || state.searchAccountId === LOCAL_ACCOUNT_ID;
   const filter = currentListFilter();
   const recipientPanel = $("recipient-filter");
   if (recipientPanel) {
@@ -9090,6 +9117,11 @@ function paintSearchCoverage(shown) {
   const chip = $("filter-chip");
   chip.hidden = !filter;
   chip.textContent = "Filter: " + filter + " × Clear filter";
+  const recipient = activeRecipientFilter();
+  window.morrowCompactMail?.paintInbox({
+    recipient: recipient ? ({ to: "To", cc: "Cc", either: "To or Cc" })[recipient.field] + ": " + recipient.address : "",
+    files: state.hasFilesOnly && hasFilesAvailable(), toMe: state.toMeOnly && !$("list-to-me").hidden,
+  });
 }
 
 function selectionScopeCopy(messages, source) {
@@ -9220,7 +9252,7 @@ function renderList() {
         ? (mailbox ? accountLabel(mailbox) : "Mailbox unavailable") + " · "
           + (locations.get(email.accountId)?.get(email.folderId) || "Folder unavailable")
         : "";
-      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, email.date,
+      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, searchPreviewLine(email), email.date,
         email.unread, !!state.query, state.allInbox, state.outbox, columnKey, location,
         state.allInbox && mailbox ? accountLabel(mailbox) : "",
         state.query && mailbox ? mailbox.email : "",
@@ -9409,6 +9441,11 @@ function renderActions(pane, email) {
       readerButton("export-local", "Save EML", () => exportLocalMessage(email), strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"])));
     if (!isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
     bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email)));
+    if (window.morrowCompactMail) {
+      const reading = document.createElement("div");
+      reading.className = "reader-summary-actions";
+      bar.appendChild(reading);
+    }
     pane.appendChild(bar);
     const note = document.createElement("p"); note.className = "hint local-reader-note";
     note.textContent = "Stored on this computer · Available offline. Reply and AI actions are unavailable for local copies. Use Move / Copy to other mailbox to make a verified Copy in a supported connected destination. Connected Move is unavailable for Local Folders sources.";
@@ -9479,10 +9516,11 @@ function renderActions(pane, email) {
   menus.appendChild(localCopy);
   if (snooze) menus.append(snooze);
   const account = state.accounts.find(item => item.id === email.accountId);
-  const inSent = foldersOf(account).some(folder => folder.id === email.folderId
-    && canonicalFolderRole(folder.wellKnownName) === "sentitems");
-  if (!email.isDraft && inSent && email.to?.length === 1 && !email.cc?.length && !email.bcc?.length) {
+  const role = canonicalFolderRole(foldersOf(account).find(folder => folder.id === email.folderId)?.wellKnownName);
+  if (!email.isDraft && role === "sentitems" && email.to?.length === 1 && !email.cc?.length && !email.bcc?.length) {
     sentFollowups?.addReaderAction(menus, email);
+  } else if (isLive(account) && !email.isDraft && !email.outbox && !["sentitems", "drafts", "deleteditems", "junkemail"].includes(role)) {
+    sentFollowups?.addReaderAction(menus, email, true);
   }
   if (email.isDraft) {
     const resume = document.createElement("button");
@@ -10424,6 +10462,9 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   window.morrowReaderLinks?.clear();
   pane.replaceChildren();
   syncAttachmentPreview(email);
+  if (readerHistory && !isReaderWindow() && !state.outbox) {
+    window.morrowReaderNavigation.renderHistory(pane, readerHistory, navigateReaderHistory);
+  }
   if (!email) {
     resetThreadStrip();
     const wrap = document.createElement("div");
@@ -10503,10 +10544,14 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     pane.appendChild(line);
   }
   if (!isReaderWindow()) renderThread(pane, email);
+  if (!isReaderWindow() && window.morrowReaderNavigation && !email.isDraft && !pendingOpenId) {
+    renderReaderConversation(pane, email);
+  }
   renderUnsubscribe(pane, email);
   renderAttachments(pane, email);
   renderRemoteGate(pane, email);
   renderBody(pane, email);
+  window.morrowCompactMail?.mountReader(pane);
   window.morrowReaderPosition?.restore(pane, position);
   if (focus) {
     heading.tabIndex = -1;
@@ -10692,7 +10737,7 @@ function renderBody(pane, email, refresh) {
         && (state.email.textBody ?? null) === (email.textBody ?? null);
       window.morrowReaderFind?.mount(pane, controls, wrapper, current);
       if (!choice.plain && email.htmlBody && !email.isDraft && !email.outbox) {
-        window.morrowReaderLinks?.mount(wrapper, current);
+        window.morrowReaderLinks?.mount(wrapper, current, window.morrowCompactMail && controls !== pane ? controls : null);
       }
     }
     presentBody?.(wrapper);
@@ -11191,6 +11236,8 @@ function attachmentPreviewKind(file) {
   const generic = !mime || mime === "application/octet-stream";
   if (mime === "application/pdf" || mime === "application/x-pdf") return "pdf";
   if (mime.startsWith("image/") && mime !== "image/svg+xml" && !mime.includes("tiff") && !mime.includes("heic") && !mime.includes("heif")) return "image";
+  const dataKind = window.morrowAttachmentDataKind?.(file);
+  if (dataKind) return dataKind;
   if (!generic) return "";
   if (name.endsWith(".pdf")) return "pdf";
   if (/\.(png|jpe?g|gif|webp|bmp|avif|apng|ico)$/.test(name)) return "image";
@@ -11224,6 +11271,7 @@ let attachmentPreviewToken = 0;
 let attachmentPreviewUrl = "";
 let attachmentPreviewEmailId = "";
 let attachedMessagePreviewSource = null;
+let dataAttachmentPreviewSource = null;
 let attachmentPreviewAbort = null;
 let attachmentPreviewRequest = null;
 let attachmentPreviewFileId = "";
@@ -11461,7 +11509,9 @@ function clearAttachmentPreview() {
   attachmentPreviewToken += 1;
   attachmentPreviewEmailId = "";
   attachedMessagePreviewSource = null;
+  dataAttachmentPreviewSource = null;
   clearAttachedMessagePanel();
+  window.morrowAttachmentDataPreview?.clear();
   attachmentPreviewFileId = "";
   state.composePdfPreview = null;
   cancelAttachmentTask(attachmentPreviewRequest);
@@ -11495,7 +11545,7 @@ function clearAttachmentPreview() {
 function closeAttachmentPreview() {
   const dialog = $("attachment-preview");
   if (!dialog || !dialog.open) return;
-  if (imageAttachmentPreview?.active() || attachedMessagePreviewSource) cancelAttachmentTask(attachmentPreviewRequest);
+  if (imageAttachmentPreview?.active() || attachedMessagePreviewSource || dataAttachmentPreviewSource) cancelAttachmentTask(attachmentPreviewRequest);
   dialog.close();
 }
 
@@ -11515,6 +11565,10 @@ function syncAttachmentPreview(email) {
   if (!dialog || !dialog.open || state.composePdfPreview) return;
   if (attachedMessagePreviewSource) {
     if (!attachedMessagePreviewSource()) closeAttachmentPreview();
+    return;
+  }
+  if (dataAttachmentPreviewSource) {
+    if (!dataAttachmentPreviewSource()) closeAttachmentPreview();
     return;
   }
   if (imageAttachmentPreview?.active()) {
@@ -11539,6 +11593,7 @@ function clearAttachedMessagePanel() {
 
 function showAttachmentPreviewShell(file, kind, email) {
   clearAttachedMessagePanel();
+  window.morrowAttachmentDataPreview?.clear();
   updatePdfPreviewHeader(kind === "pdf" ? email : null);
   const dialog = $("attachment-preview");
   const title = $("attachment-preview-title");
@@ -11611,9 +11666,12 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (!kind || !file || !file.id) return;
   const isImage = kind === "image";
   const isMessage = kind === "message";
+  const isData = kind === "csv" || kind === "tsv" || kind === "zip";
   if (isMessage && !source.messageOwner()) return;
+  if (isData && !source?.dataOwner?.()) return;
   const sameOwner = isImage ? imageAttachmentPreview?.matches(email)
-    : isMessage ? attachedMessagePreviewSource?.() : !imageAttachmentPreview?.active() && !attachedMessagePreviewSource;
+    : isMessage ? attachedMessagePreviewSource?.() : isData ? dataAttachmentPreviewSource?.()
+      : !imageAttachmentPreview?.active() && !attachedMessagePreviewSource && !dataAttachmentPreviewSource;
   if (email && attachmentPreviewEmailId === email.id && attachmentPreviewFileId === file.id && $("attachment-preview")?.open
       && sameOwner) return;
   const gen = ++attachmentPreviewToken;
@@ -11627,10 +11685,11 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   attachmentPreviewAbort = controller;
   attachmentPreviewEmailId = email && email.id ? email.id : "";
   attachedMessagePreviewSource = isMessage ? source.messageOwner : null;
+  dataAttachmentPreviewSource = isData ? source.dataOwner : null;
   attachmentPreviewFileId = file.id;
   const inCompose = !!(composeBytes || draftPdf);
   state.composePdfPreview = inCompose ? { session: state.composeSession, storageUrl: file.storageUrl } : null;
-  if (isImage) rememberPreviewUrl("");
+  if (isImage || isData) rememberPreviewUrl("");
   else if (imageAttachmentPreview?.active()) imageAttachmentPreview.clear();
   showAttachmentPreviewShell(file, kind, inCompose ? null : email);
   if (isImage) {
@@ -11641,6 +11700,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   }
   const current = () => gen === attachmentPreviewToken
     && (!isMessage || ($("attachment-preview").open && source.messageOwner()))
+    && (!isData || ($("attachment-preview").open && source.dataOwner()))
     && (!isImage || ($("attachment-preview").open && (!imageAttachmentPreview || imageAttachmentPreview.isCurrent())))
     && (!draftPdf || ($("attachment-preview").open && $("compose").open && currentComposeDraftPdf() === draftPdf));
   const changed = "The saved draft or attachment changed. Reopen the draft to preview it.";
@@ -11657,8 +11717,9 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
         if (!savedId) throw new Error(changed);
         selected = { id: savedId, filename: file.filename };
       }
-      task = startAttachmentTask(isMessage ? "mail:previewAttachedMessage" : "mail:fetchAttachmentBytes", draftPdf || email, [selected], "Preview",
-        draftPdf?.accountId || ((isImage || isMessage) ? email.accountId : undefined));
+      const channel = isMessage ? "mail:previewAttachedMessage" : isData ? "mail:previewAttachmentData" : "mail:fetchAttachmentBytes";
+      task = startAttachmentTask(channel, draftPdf || email, [selected], "Preview",
+        draftPdf?.accountId || ((isImage || isMessage || isData) ? email.accountId : undefined));
       attachmentPreviewRequest = task;
       data = await task.promise;
     }
@@ -11683,6 +11744,11 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
     if (task?.cancelRequested) return;
     window.morrowAttachedMessage.render($("attachment-preview-message"), data, date => shownWhen(date, true));
     if (status) status.hidden = true;
+    return;
+  }
+  if (isData) {
+    if (task?.cancelRequested) return;
+    window.morrowAttachmentDataPreview.render(data, status);
     return;
   }
   const bytes = composeBytes || attachmentBytes(data);
@@ -11901,6 +11967,13 @@ function renderAttachments(pane, email) {
     } : kind === "message" ? {
       messageOwner: () => {
         const current = state.email;
+        return current?.id === email.id && current.accountId === email.accountId
+          && current.folderId === email.folderId && current.bodyEpoch === email.bodyEpoch
+          && current.attachments?.some(part => part.id === file.id && part.filename === file.filename);
+      },
+    } : kind ? {
+      dataOwner: () => {
+        const current = pane === $("reader") ? state.email : peekEmail;
         return current?.id === email.id && current.accountId === email.accountId
           && current.folderId === email.folderId && current.bodyEpoch === email.bodyEpoch
           && current.attachments?.some(part => part.id === file.id && part.filename === file.filename);
@@ -13093,6 +13166,17 @@ async function loadSnoozed() {
 
 function rememberSelection(preferredId) {
   const previous = state.accountId;
+  const wasAggregate = state.allInbox;
+  const forgetChangedAccount = () => {
+    const source = readerHistory?.current();
+    const unavailable = source && !accounts.some(account => account.id === source.accountId);
+    if (previous === state.accountId && wasAggregate === state.allInbox && !unavailable) return;
+    readerHistory?.reset();
+    invalidateReaderOpen();
+    state.email = null;
+    state.thread = [];
+    if (state.view === "mail") renderReader(false);
+  };
   const accounts = mailAccounts();
   if (!state.accounts.length) {
     state.allInbox = false;
@@ -13120,6 +13204,7 @@ function rememberSelection(preferredId) {
     state.email = null;
     state.thread = [];
     if (state.accountId !== previous) defaultMailSearchScope(state.accountId);
+    forgetChangedAccount();
     return;
   }
   if (!foldersOf(selectedAccount()).some((folder) => folder.id === state.folderId)) {
@@ -13129,6 +13214,7 @@ function rememberSelection(preferredId) {
     state.thread = [];
   }
   if (state.accountId !== previous) defaultMailSearchScope(state.accountId);
+  forgetChangedAccount();
 }
 
 function paintListPaging() {
@@ -13397,7 +13483,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
       return null;
     }
     if (state.query) {
-      const request = mailListRequest(state);
+      const request = mailListRequest(state, state.searchAccountId !== LOCAL_ACCOUNT_ID && $("search-match-previews")?.checked === true);
       const data = await call(request.channel, request.params);
       if (gen !== listGen) return null;
       completedSearchScope = currentMailListScope();
@@ -13415,7 +13501,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
       noteMailListLoaded(gen);
       return null;
     }
-    let offset = resolvedPage ? requestedOffset : scopeChanged || filterChanged ? 0 : requestedOffset == null ? state.listOffset : requestedOffset;
+    let offset = resolvedPage || options?.restoreOffset ? requestedOffset : scopeChanged || filterChanged ? 0 : requestedOffset == null ? state.listOffset : requestedOffset;
     const pageCursor = state.listCursors.find(entry => entry.offset === offset)?.cursor;
     const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly);
     let data = resolvedPage || await call(request.channel, request.params);
@@ -13704,7 +13790,7 @@ function closeOrganizeMenu(restoreFocus = false) {
   menu.replaceChildren();
   const origin = organizeMenuOrigin;
   organizeMenuOrigin = null;
-  if (restoreFocus && origin?.isConnected) origin.focus();
+  if (restoreFocus && origin?.isConnected) (window.morrowCompactMail?.focusTarget(origin) || origin).focus();
 }
 
 function placeMenu(menu, x, y, origin = document.activeElement) {
@@ -15043,6 +15129,21 @@ function selectionButton(id, label, paths, run) {
   return button;
 }
 
+async function copySelectionAsTable() {
+  const selected = new Set(state.selectedIds);
+  const rows = state.view === "mail" && !state.outbox ? shownEmails().filter(row => selected.has(String(row.id))) : [];
+  if (!rows.length) return showStatus("Select messages visible in this list to copy as a table.", true);
+  const result = await api.invoke("mail-list:copyAsTable", rows.map(email => ({
+    from: email.from || email.fromAddress || "",
+    subject: email.subject || "",
+    received: email.received ?? (email.dateSource === "received" ? email.date : null),
+    link: localMessageLinkUnavailable(email) ? null
+      : { accountId: email.accountId, messageId: email.id, bodyEpoch: email.bodyEpoch },
+  })));
+  if (!result?.ok) throw new Error(result?.message || "Could not copy the selected messages.");
+  showStatus(`Copied ${result.count} ${result.count === 1 ? "row" : "rows"} as a table.`);
+}
+
 function wireSelection() {
   $("filter-chip").addEventListener("click", () => { clearListFilterInput(); applyListFilter(); });
   $("local-filter-search")?.addEventListener("click", startLocalFilterSearch);
@@ -15095,7 +15196,9 @@ function wireSelection() {
   labels.hidden = true;
   labels.setAttribute("aria-haspopup", "dialog");
   labels.title = "Edit Gmail labels";
-  bar.append(labels, selectionButton("selection-clear", "Clear", clear, () => commitSelection(clearListSelection())));
+  const table = ["M3 4h18v16H3z", "M3 10h18", "M11 4v16"];
+  bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable),
+    selectionButton("selection-clear", "Clear", clear, () => commitSelection(clearListSelection())));
   const selectAll = $("select-visible");
   if (selectAll) {
     selectAll.addEventListener("change", () => {
@@ -15536,6 +15639,8 @@ function wireOrganize() {
 
 async function selectOutbox() {
   if (!state.accounts.length) return;
+  checkpointReaderHistory(true);
+  if (state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
@@ -15572,7 +15677,7 @@ function selectAllInbox(unreadOnly, starredOnly = false) {
   return selectAggregateMail(starredOnly ? "starred" : unreadOnly ? "unread" : "inbox");
 }
 
-async function selectAggregateMail(view) {
+async function selectAggregateMail(view, historyContext = null) {
   if (!state.accounts.length) return;
   const nextUnread = view === "unread";
   const starredOnly = view === "starred";
@@ -15580,12 +15685,14 @@ async function selectAggregateMail(view) {
   const staying = state.allInbox && !state.outbox && !state.query
     && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
   if (staying && state.allInboxUnreadOnly === nextUnread && state.searchAccountId !== LOCAL_ACCOUNT_ID
-      && !state.listFilterError && state.listScope === currentMailListScope()) return;
+      && !historyContext && !state.listFilterError && state.listScope === currentMailListScope()) return;
+  checkpointReaderHistory(true);
+  if (!state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
+  invalidateReaderOpen();
   if (!staying) {
-    invalidateReaderOpen();
     state.email = null;
     state.thread = [];
     state.selectedIds = [];
@@ -15606,9 +15713,10 @@ async function selectAggregateMail(view) {
   renderAccounts();
   if (state.view === "folders") paintProviderPage();
   syncRemove();
-  if (!staying) renderReader(false);
+  if (historyContext) restoreReaderHistoryFilters(historyContext);
+  if (!staying || state.email) renderReader(false);
   if (!undoOpIds && !sendTimer) showStatus("");
-  await loadList();
+  await loadList(false, historyContext?.offset, historyContext ? { cacheOnly: true, restoreOffset: true } : undefined);
 }
 
 async function selectFolderFromControl(accountId, folderId) {
@@ -15624,6 +15732,8 @@ async function selectFolderFromControl(accountId, folderId) {
 }
 
 async function selectFolder(accountId, folderId, reveal = null) {
+  checkpointReaderHistory(true);
+  if (state.allInbox || state.accountId !== accountId) readerHistory?.reset();
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
@@ -15649,6 +15759,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.thread = [];
   state.selectedIds = [];
   state.selectionAnchor = "";
+  if (reveal?.historyContext) restoreReaderHistoryFilters(reveal.historyContext);
   renderAccounts();
   if (state.view === "folders") paintProviderPage();
   syncRemove();
@@ -15656,7 +15767,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   const live = isLive(selectedAccount()) && selectedFolderNode()?.syncs !== false;
   if (!undoOpIds && !sendTimer) showStatus("");
   // Paint downloaded mail before waiting for IMAP or provider APIs.
-  await loadList(false, reveal?.offset, reveal ? { resolvedPage: reveal.page, cacheOnly: true } : undefined);
+  await loadList(false, reveal?.offset, reveal ? { resolvedPage: reveal.page, cacheOnly: true, restoreOffset: !!reveal.historyContext } : undefined);
   if (reveal) return;
   if (state.accountId !== accountId || state.folderId !== folderId) return;
   if (live) loadList(true).then(() => {
@@ -15671,6 +15782,184 @@ async function selectFolder(accountId, folderId, reveal = null) {
   refreshMailVacation();
 }
 
+function readerHistoryPosition(selection) {
+  return {
+    readerScroll: $("reader").scrollTop,
+    ...(selection ? {
+      selectedIds: state.selectedIds.slice(),
+      anchor: state.selectionAnchor,
+      listScroll: $("message-list").scrollTop,
+      offset: state.listOffset,
+    } : {}),
+  };
+}
+
+function checkpointReaderHistory(selection) {
+  const entry = readerHistory?.current();
+  if (entry && !pendingOpenId && entry.scope === currentMailListScope()) {
+    const samePage = entry.offset === state.listOffset && entry.listFilter === currentListFilter();
+    readerHistory.checkpoint(state.email, mailboxNavigationGen, readerHistoryPosition(selection && samePage));
+  }
+}
+
+function recordReaderHistory(email) {
+  const previous = readerHistory.current();
+  const scope = currentMailListScope();
+  const listFilter = currentListFilter();
+  if (window.morrowReaderNavigation.sameSource(previous, email)
+      && previous.navigation === mailboxNavigationGen && previous.scope === scope
+      && previous.offset === state.listOffset && previous.listFilter === listFilter
+      && JSON.stringify(previous.listSort) === JSON.stringify(state.listSort)) return;
+  readerHistory.record({
+    id: email.id, accountId: email.accountId, bodyEpoch: email.bodyEpoch,
+    navigation: mailboxNavigationGen,
+    scope,
+    mailboxId: state.accountId,
+    folderId: state.folderId,
+    aggregate: state.allInbox ? aggregateMailView() : "",
+    query: state.query,
+    searchAccountId: state.searchAccountId,
+    searchFolderId: state.searchFolderId,
+    searchDateRange: state.searchDateRange,
+    toMeOnly: state.toMeOnly,
+    hasFilesOnly: state.hasFilesOnly,
+    recipientFilter: state.recipientFilter,
+    listFilter,
+    listSort: { ...state.listSort },
+    ...readerHistoryPosition(true),
+    readerScroll: 0,
+  });
+}
+
+function restoreReaderHistoryFilters(entry) {
+  state.toMeOnly = entry.toMeOnly;
+  state.hasFilesOnly = entry.hasFilesOnly;
+  state.recipientFilter = entry.recipientFilter;
+  state.listSort = { ...entry.listSort };
+  $("list-filter").value = entry.listFilter;
+}
+
+function navigateReaderHistory(direction) {
+  const entry = readerHistory.target(direction);
+  if (entry) return restoreReaderHistoryEntry(entry);
+}
+
+async function restoreReaderHistoryEntry(entry, notice = "") {
+  const account = mailAccounts().find(row => row.id === entry.accountId);
+  if (!account || (entry.bodyEpoch != null && entry.bodyEpoch !== (account.bodyEpoch || 0))) {
+    readerHistory.remove(entry);
+    renderReader(false);
+    showStatus("That message is no longer in this mailbox.", true);
+    return;
+  }
+  checkpointReaderHistory(true);
+  const ownsView = () => state.view === "mail" && !state.outbox && state.accountId === entry.mailboxId
+    && (state.allInbox ? aggregateMailView() : "") === entry.aggregate;
+  const sameView = ownsView() && entry.scope === currentMailListScope() && state.listOffset === entry.offset
+    && currentListFilter() === entry.listFilter && JSON.stringify(state.listSort) === JSON.stringify(entry.listSort);
+  invalidateReaderOpen();
+  let navigation = mailboxNavigationGen, generation = openGen, listGeneration = listGen;
+  const current = () => navigation === mailboxNavigationGen && generation === openGen && listGeneration === listGen && ownsView();
+  try {
+    if (!sameView) {
+      if (!entry.aggregate && !foldersOf(selectedAccount()).some(folder => folder.id === entry.folderId)) {
+        throw Object.assign(new Error("That message’s original folder is no longer available."), { code: "email-gone" });
+      }
+      const restoring = entry.aggregate
+        ? selectAggregateMail(entry.aggregate, entry)
+        : selectFolder(entry.mailboxId, entry.folderId, { offset: entry.offset, historyContext: entry });
+      navigation = mailboxNavigationGen;
+      generation = openGen;
+      listGeneration = listGen;
+      await restoring;
+      if (!current()) return;
+      if (entry.query) {
+        if (!searchScopeAvailable(entry.searchAccountId, entry.searchFolderId)) {
+          throw Object.assign(new Error("That message’s original search scope is no longer available."), { code: "email-gone" });
+        }
+        $("search-query").value = entry.query;
+        $("search-date-from").value = entry.searchDateRange?.dateFrom || "";
+        $("search-date-through").value = entry.searchDateRange?.dateThrough || "";
+        pendingSavedScope = { accountId: entry.searchAccountId, folderId: entry.searchFolderId, toMeOnly: entry.toMeOnly };
+        const searching = applySearch();
+        navigation = mailboxNavigationGen;
+        generation = openGen;
+        listGeneration = listGen;
+        const restored = await searching;
+        if (!restored || !current() || state.query !== entry.query) return;
+      }
+    }
+    if (!current()) return;
+    const opening = openMessage(entry.id, true, false, true, { source: entry, entry, isCurrent: current });
+    generation = openGen;
+    await opening;
+    if (!current() || readerHistory.current() !== entry) return;
+    const available = new Set(state.emails.map(row => String(row.id)));
+    const ids = entry.selectedIds.filter(id => available.has(id));
+    commitSelection({ ids, anchor: available.has(entry.anchor) ? entry.anchor : ids.at(-1) });
+    $("message-list").scrollTop = entry.listScroll;
+    $("reader").scrollTop = entry.readerScroll;
+    if (notice) showStatus(notice, true);
+  } catch (error) {
+    if (!current()) return;
+    if (error.code === "email-gone") readerHistory.remove(entry);
+    const previous = readerHistory.current();
+    if (!notice && !state.email && previous && previous !== entry) {
+      return restoreReaderHistoryEntry(previous, error.message);
+    }
+    renderReader(false);
+    showStatus(notice || error.message, true);
+  }
+}
+
+function renderReaderConversation(pane, email) {
+  const generation = openGen;
+  const navigation = mailboxNavigationGen;
+  const current = () => generation === openGen && navigation === mailboxNavigationGen
+    && state.view === "mail" && window.morrowReaderNavigation.sameSource(state.email, email)
+    && !!bodyIdentity(email);
+  let lookup;
+  window.morrowReaderNavigation.renderConversation(pane, {
+    email,
+    rows: state.thread.length ? state.thread : null,
+    current,
+    shownDate: shownWhen,
+    returning: readerAttachmentReturn?.accountId === email.accountId && readerAttachmentReturn.threadId === email.threadId
+      ? readerAttachmentReturn.key : "",
+    lookup: async () => {
+      if (!email.threadId) return [];
+      lookup ||= call("mail:listThreadMessages", {
+        threadId: email.threadId, accountId: email.accountId, emailId: email.id, headersOnly: true,
+      }).catch(error => { lookup = null; throw error; });
+      return lookup;
+    },
+    jump: async (source, attachment) => {
+      if (!current() || source.accountId !== email.accountId) return;
+      if (window.morrowReaderNavigation.sameSource(email, source)) {
+        focusReaderAttachment(pane);
+        return;
+      }
+      const opening = openMessage(source.id, true, false, true, { source, attachment });
+      const openingGeneration = openGen;
+      try {
+        await opening;
+        if (attachment && openingGeneration === openGen && navigation === mailboxNavigationGen
+            && window.morrowReaderNavigation.sameSource(state.email, source)) focusReaderAttachment(pane);
+      } catch (error) {
+        if (openingGeneration !== openGen || navigation !== mailboxNavigationGen) return;
+        renderReader(false);
+        showStatus(error.message, true);
+      }
+    },
+  });
+}
+
+function focusReaderAttachment(pane) {
+  const control = pane.querySelector(".attachment-toggle");
+  if (control?.getAttribute("aria-expanded") === "false") control.click();
+  control?.focus();
+}
+
 function readerCurrentId() {
   return pendingOpenId || (state.email && state.email.id) || "";
 }
@@ -15682,6 +15971,7 @@ function clearShellReaderLocalLink() {
 }
 
 function invalidateReaderOpen() {
+  readerAttachmentReturn = null;
   clearMessageSummary();
   clearShellReaderLocalLink();
   openGen += 1;
@@ -15925,12 +16215,15 @@ function paintReaderPending(email) {
   pane.append(heading, readerFromLine(email), pending);
 }
 
-async function openMessage(emailId, focus, full = false, keepUnread = false) {
+async function openMessage(emailId, focus, full = false, keepUnread = false, navigation = null) {
+  checkpointReaderHistory(false);
+  const cacheOnly = !!navigation;
   clearMessageSummary();
   paintMessageSummary(state.email);
-  const known = listedMessage(emailId);
+  const known = navigation?.source || listedMessage(emailId);
   const expectedAccountId = known?.accountId || (state.email?.id === emailId ? state.email.accountId : "");
-  if (attachedMessagePreviewSource && (state.email?.id !== emailId || state.email?.accountId !== expectedAccountId)) {
+  if ((attachedMessagePreviewSource || dataAttachmentPreviewSource)
+      && (state.email?.id !== emailId || state.email?.accountId !== expectedAccountId)) {
     closeAttachmentPreview();
   }
   const openedUnread = !!(known && known.unread);
@@ -15948,9 +16241,17 @@ async function openMessage(emailId, focus, full = false, keepUnread = false) {
     return;
   }
   const gen = ++openGen;
+  const currentOpen = () => {
+    if (gen !== openGen) return false;
+    if (!navigation?.isCurrent || navigation.isCurrent()) return true;
+    pendingOpenId = "";
+    renderReader(false);
+    renderList();
+    return false;
+  };
   const showing = state.email && String(state.email.id) === String(emailId)
     && (state.email.htmlBody || state.email.textBody);
-  const waitForBody = !showing && !listedHasBody(known) && !!(known && known.bodyComplete === false);
+  const waitForBody = !cacheOnly && !showing && !listedHasBody(known) && !!(known && known.bodyComplete === false);
   if (state.email?.id !== emailId) {
     window.morrowReaderFind?.clear();
     window.morrowReaderLinks?.clear();
@@ -15964,18 +16265,22 @@ async function openMessage(emailId, focus, full = false, keepUnread = false) {
     const openForReader = !isReaderWindow() && api?.openEmailForReader;
     if (openForReader) shellLocalLinkBound = true;
     data = await call("mail:openEmail", { emailId, ...(expectedAccountId ? { accountId: expectedAccountId } : {}),
-      includeThread: state.prefs.conversation !== false, ...(full ? { full: true, retry: true } : {}) }, openForReader);
+      includeThread: state.prefs.conversation !== false,
+      ...(readerHistory && !isReaderWindow() ? { includeReplyParent: true } : {}),
+      ...(cacheOnly ? { cacheOnly: true } : {}), ...(full ? { full: true, retry: true } : {}) }, openForReader);
   } catch (error) {
-    if (gen !== openGen) return;
-    abandonOpen(emailId, error instanceof Error ? error.message : String(error));
+    if (!currentOpen()) return;
+    if (cacheOnly) pendingOpenId = "";
+    else abandonOpen(emailId, error instanceof Error ? error.message : String(error));
     throw error;
   }
-  if (gen !== openGen) return;
+  if (!currentOpen()) return;
   const email = data && data.email;
   if (!email || String(email.id) !== String(emailId) || (expectedAccountId && email.accountId !== expectedAccountId)) {
     const message = email ? "That message could not be loaded." : "That message is no longer in the mailbox.";
-    abandonOpen(emailId, message);
-    throw new Error(message);
+    if (cacheOnly) pendingOpenId = "";
+    else abandonOpen(emailId, message);
+    throw Object.assign(new Error(message), { code: "email-gone" });
   }
   let listed = null;
   const fromOpen = data && data.threadMessages;
@@ -15990,11 +16295,13 @@ async function openMessage(emailId, focus, full = false, keepUnread = false) {
     } catch {
       // The opened message still renders when the thread list fails.
     }
-    if (gen !== openGen) return;
+    if (!currentOpen()) return;
   }
   if (email.bodyEpoch != null && !bodyIdentity(email)) {
     const message = "The mailbox connection changed. Reopen the message.";
-    abandonOpen(emailId, message); throw new Error(message);
+    if (cacheOnly) pendingOpenId = "";
+    else abandonOpen(emailId, message);
+    throw new Error(message);
   }
   pendingOpenId = "";
   pendingOpenBody = false;
@@ -16008,10 +16315,26 @@ async function openMessage(emailId, focus, full = false, keepUnread = false) {
     accountId: email.accountId,
     unread: openedUnread,
   });
+  if (readerHistory && !isReaderWindow() && !email.isDraft) {
+    if (navigation?.entry) {
+      readerHistory.arrive(navigation.entry);
+      navigation.entry.navigation = mailboxNavigationGen;
+    } else {
+      if (readerHistory.current()?.accountId !== email.accountId) readerHistory.reset();
+      recordReaderHistory(email);
+    }
+  }
+  if (navigation?.attachment) readerAttachmentReturn = {
+    accountId: email.accountId, threadId: email.threadId,
+    key: JSON.stringify([email.accountId, email.id, navigation.attachment.id]),
+  };
+  else if (readerAttachmentReturn?.accountId !== email.accountId || readerAttachmentReturn?.threadId !== email.threadId) {
+    readerAttachmentReturn = null;
+  }
   renderReader(focus !== false, false, full);
   renderList();
   pumpBodyRefreshes();
-  if (!email.unread || keepUnread) return;
+  if (!email.unread || keepUnread || cacheOnly) return;
   try {
     await setRead(email, true);
   } catch (error) {
@@ -16035,6 +16358,7 @@ async function applySearch() {
     retrievalNotice("The search mailbox or folder is unavailable. Choose a scope, then submit Search.");
     return;
   }
+  checkpointReaderHistory(true);
   if (query && pendingSavedScope) {
     state.searchAccountId = scope.accountId;
     state.searchFolderId = scope.folderId;
@@ -16071,7 +16395,9 @@ async function applySearch() {
     return;
   }
   if (navigation !== mailboxNavigationGen || state.query !== query) return;
+  window.morrowCompactMail?.searchFinished();
   showStatus("");
+  return true;
 }
 
 let reloadAccounts = false;
@@ -21295,7 +21621,8 @@ function mailShortcutContext(event) {
   return {
     typing: !!editableField(event && event.target),
     dialog: !!top || undoPopoverOpen() || !!event?.target?.closest?.("#body-sync"),
-    menu: !!(menu && menu.hidden === false) || $("mail-view-menu")?.hidden === false,
+    menu: !!(menu && menu.hidden === false) || $("mail-view-menu")?.hidden === false
+      || window.morrowCompactMail?.hasOpenPanel() === true,
     topDialog: top && top.id ? top.id : "",
     mailOpen: !!mailShortcutTarget(),
     deleteAvailable: selection === null ? !!mailShortcutTarget() : selection.length > 0,
@@ -21360,6 +21687,7 @@ function openReaderCompose(kind, email = mailShortcutTarget(), selectedReplyQuot
 
 function focusMailSearch() {
   if (state.view !== "mail") showMail();
+  window.morrowCompactMail?.openSearch();
   const input = $("search-query");
   if (!input || typeof input.focus !== "function") return;
   input.focus();
@@ -31518,6 +31846,7 @@ function wireRecipientSuggest() {
 }
 
 function wire() {
+  if (!isReaderWindow() && !isComposeWindow() && !isTranslateWindow()) window.morrowCompactMail?.mountInbox();
   if (window.morrowBrainCompose) window.morrowBrainCompose.wire();
   readerAttachmentSaveList = window.morrowAttachmentSaveList?.mount({
     call, notify: showStatus, formatDate: value => shownWhen(new Date(value), true),
@@ -31536,6 +31865,15 @@ function wire() {
       && !state.composeInitializing && !state.composePending && !state.draftWrite?.pending
       && $("compose-editor").isContentEditable,
     session: () => state.composeSession,
+    notify: message => setComposeStatus(message, true),
+  });
+  window.morrowComposeTablePaste?.mount({
+    compose: $("compose"), editor: $("compose-editor"), toolbar: $("compose-format"),
+    available: () => $("compose").open && ["compose", "compose-paste-table"].includes(topOpenDialog()?.id)
+      && !composeActionsLocked() && !state.composePartialReceipt && $("compose-editor").isContentEditable,
+    owner: () => $("compose").open ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
+    authored: window.morrowComposeSelectionFormat.authored,
+    rememberRange: rememberEditorRange, restoreRange: restoreEditorRange,
     notify: message => setComposeStatus(message, true),
   });
   if (isComposeWindow()) window.morrowComposeTranslation?.mount({
@@ -31613,7 +31951,7 @@ function wire() {
         else closeDialog("quit-scheduled");
         return;
       }
-      if (dialog.id === "compose-link" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
+      if (dialog.id === "compose-link" || dialog.id === "compose-paste-table" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
       if (dialog.id === "connect") {
         event.preventDefault();
         dismissConnect();
@@ -31647,7 +31985,7 @@ function wire() {
     showMail();
     const row = $("messages").querySelector(".message");
     if (row) row.focus();
-    else $("search-query").focus();
+    else focusMailSearch();
   });
   $("rail-agent").addEventListener("click", showAgent);
   $("rail-brain").addEventListener("click", () => openBrain("profile"));
@@ -31795,6 +32133,9 @@ function wire() {
   });
   searchQuery.addEventListener("input", restoreListIfCleared);
   searchQuery.addEventListener("search", restoreListIfCleared);
+  $("search-match-previews")?.addEventListener("change", () => {
+    if (state.query && state.searchAccountId !== LOCAL_ACCOUNT_ID) guard(() => loadList());
+  });
   const listFilter = $("list-filter");
   if (listFilter) {
     listFilter.addEventListener("compositionstart", () => {
@@ -32560,6 +32901,7 @@ async function boot() {
   setNavCollapsed(readNavCollapsed());
   watchNetwork();
   api.on("mail:accountsUpdated", onAccountsUpdated);
+  api.on("mail:accountsUpdated", () => sentFollowups?.refresh());
   api.on("mail:localFoldersUpdated", payload => {
     if (!payload?.account) return;
     state.localAccount = payload.account; rememberSelection(); renderAccounts();

@@ -78,7 +78,7 @@ async function refreshWithoutRepaint(win) {
   assert.equal(await evaluate(win, `document.activeElement === ${input} && !!${input}`), true,
     "Find button still works after an identical-body cache refresh");
   await evaluate(win, `${query(".reader-find button:last-of-type")}.click()`);
-  assert.equal(await evaluate(win, `document.activeElement === ${trigger}`), true);
+  assert.equal(await evaluate(win, `document.activeElement === (document.getElementById("compact-reader-view-open") || ${trigger})`), true);
 }
 
 async function exercise(win, email, term, matchTexts) {
@@ -121,8 +121,8 @@ async function exercise(win, email, term, matchTexts) {
     const trigger = Array.from(document.querySelectorAll("#reader button")).find(button => button.textContent === "Find in this email");
     trigger.click();
     document.querySelector(".reader-find button:last-of-type").click();
-    return document.activeElement === trigger;
-  })()`).then(result => assert.equal(result, true, "Close restores focus to the Find button"));
+    return document.activeElement === (document.getElementById("compact-reader-view-open") || trigger);
+  })()`).then(result => assert.equal(result, true, "Close restores focus to the visible Find entry point"));
 }
 
 app.whenReady().then(async () => {
