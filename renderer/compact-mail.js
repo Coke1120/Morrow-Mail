@@ -191,7 +191,9 @@
       more.popup.append(...[...summary.children].filter(node => ["summary", "retry-body"].includes(node.dataset.action)));
       view.popup.append(summary);
     }
-    for (const node of [find("timeline"), find("open-in-new-window")]) if (node) view.popup.append(node);
+    for (const node of [find("timeline"), find("open-in-new-window"), find("reader-conversation-files")]) {
+      if (node) view.popup.append(node);
+    }
     for (const node of [reply, replyAll, forward, archive, move, trash, close]) node?.remove();
     const actions = [...bar.children];
     more.popup.append(...actions);

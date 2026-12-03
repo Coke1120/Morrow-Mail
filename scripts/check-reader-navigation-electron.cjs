@@ -111,6 +111,10 @@ async function key() {
 }
 
 async function activate(selector, index = 0) {
+  if (selector === action("conversation-files")) {
+    await activate("#compact-reader-view-open");
+    await until('$("compact-reader-view").matches(":popover-open")');
+  }
   await js(`(() => {
     const node = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
     if (!node || node.disabled || !node.getClientRects().length) throw new Error("Unavailable: " + ${JSON.stringify(selector)});
@@ -241,6 +245,11 @@ async function run() {
   await openRow("confirmation");
   const listStart = bodyCalls().length;
   const threadStart = threadReads.length;
+  const filesLabel = "Attachments in this conversation";
+  const viewEntry = `#compact-reader-view ${action("conversation-files")}`;
+  assert.equal(await js(`document.querySelector('${viewEntry}').textContent`), filesLabel);
+  assert.equal(await js(`document.querySelector('${viewEntry} svg').getAttribute("aria-hidden")`), "true");
+  assert.equal(await js(`document.querySelector('.reader-navigation ${action("conversation-files")}')`), null);
   await activate(action("conversation-files"));
   await until('document.querySelectorAll("[data-attachment-key]").length === 3');
   const rows = await js('Array.from(document.querySelectorAll("[data-attachment-key]"), b => [b.dataset.attachmentKey,b.textContent])');
@@ -248,6 +257,7 @@ async function run() {
   assert.match(rows[1][1], /estimate\.pdf.*Bea Friday/);
   assert(rows[1][1].endsWith(await js('shownWhen(new Date("2026-11-03T12:00:00.000Z"))')));
   assert.match(await js('$("reader-conversation-files").textContent'), /metadata is incomplete/);
+  await until('!$("compact-reader-view").matches(":popover-open") && !!document.activeElement.dataset.attachmentKey');
   assert.equal(bodyCalls().length, listStart);
   assert.equal(threadReads.length, threadStart);
   await activate(action("attachment-source"), 2);
@@ -255,11 +265,13 @@ async function run() {
   await until('document.activeElement.classList.contains("attachment-toggle")');
   assert.equal(await js('document.activeElement.getAttribute("aria-expanded")'), "true");
   assert.deepEqual(bodyCalls().slice(listStart), ["friday"]);
-  assert.equal(await js(`document.querySelector('${action("conversation-files")}').textContent`), "Return to attachment list");
+  assert.equal(await js(`document.querySelector('${viewEntry}').textContent`), filesLabel);
   await activate(action("conversation-files"));
   await until('document.querySelectorAll("[data-attachment-key]").length === 3');
   assert.equal(await js("document.activeElement.dataset.attachmentKey"), JSON.stringify(["office", "friday", "2"]));
   assert.deepEqual(bodyCalls().slice(listStart), ["friday"]);
+  await activate(action("close-conversation-files"));
+  assert.equal(await js('$("reader-conversation-files").hidden && document.activeElement.id === "compact-reader-view-open"'), true);
 
   await openRow("confirmation");
   const scan = bodyCalls().length;
@@ -272,10 +284,11 @@ async function run() {
   await js('$("reader").scrollTop = 440');
   const scroll = await js('$("reader").scrollTop');
   assert(scroll > 0);
-  await activate(action("conversation-files"));
-  await until('$("reader-conversation-files").textContent.includes("No attachments")');
-  await activate(action("conversation-files"));
-  await js('$("reader").scrollTop = ' + scroll);
+  await activate("#compact-reader-view-open");
+  await until('$("compact-reader-view").matches(":popover-open")');
+  assert.equal(await js(`document.querySelector('${viewEntry}')`), null);
+  assert.equal(await js('$("reader-conversation-files")'), null);
+  await js('$("compact-reader-view").hidePopover(); $("reader").scrollTop = ' + scroll);
   await activate("#compact-search-open");
   await until('document.activeElement.id === "search-query"');
   await js('$("search-query").value = "equipment receipt"');
@@ -335,6 +348,7 @@ async function run() {
   await folder("office", "Sent");
   await openRow("timetable");
   const travel = bodyCalls().length;
+  assert.equal(await js(`document.querySelector('${viewEntry}').textContent`), filesLabel + " (3)");
   await activate(action("conversation-files"));
   await until('document.querySelectorAll("[data-attachment-key]").length === 3');
   assert.equal(bodyCalls().length, travel);
@@ -363,8 +377,10 @@ async function run() {
   // With thread rendering off, the first explicit list action reads headers
   // once. A late result must never paint itself in a different Reader.
   await js('state.prefs.conversation = false');
-  await openRow("timetable");
   const lazy = threadReads.length;
+  await openRow("timetable");
+  assert.equal(threadReads.length, lazy);
+  assert.equal(await js(`document.querySelector('${viewEntry}').textContent`), filesLabel);
   hold = (channel, params) => channel === "mail:listThreadMessages" && params.emailId === "timetable";
   release = null;
   await activate(action("conversation-files"));
@@ -378,6 +394,21 @@ async function run() {
   await activate(action("conversation-files"));
   await until('document.querySelectorAll("[data-attachment-key]").length === 3');
   assert.equal(threadReads.length, lazy + 2);
+  assert.equal(await js(`document.querySelector('${viewEntry}').textContent`), filesLabel + " (3)");
+
+  const fallbackEntry = `#reader > .reader-actions > ${action("conversation-files")}`;
+  await js(`(() => {
+    const showPopover = HTMLElement.prototype.showPopover;
+    try {
+      HTMLElement.prototype.showPopover = undefined;
+      renderReader(false);
+    } finally { HTMLElement.prototype.showPopover = showPopover; }
+  })()`);
+  assert.equal(await js(`document.querySelector('${fallbackEntry}').textContent`), filesLabel);
+  await activate(fallbackEntry);
+  await until('document.querySelectorAll("[data-attachment-key]").length === 3');
+  await activate(action("close-conversation-files"));
+  assert.equal(await js(`document.activeElement.matches('${fallbackEntry}')`), true);
 
   await folder("office", "INBOX");
   await openRow("invoice-a");
