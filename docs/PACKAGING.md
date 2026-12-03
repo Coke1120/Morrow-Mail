@@ -92,6 +92,17 @@ codesign -dv --verbose=4 "dist/mac-arm64/Morrow Mail.app"
 
 Before approving the fix, also extract the generated ZIP into a fresh temporary directory using `ditto -x -k`, and run both commands on that extracted `.app`. Require successful strict verification for both copies and `Signature=adhoc` with no Developer ID/TeamIdentifier. Compare the extracted app's files and symlinks with the packaged app. `spctl --assess --type execute --verbose=4` may still reject an ad hoc app; this is not the integrity test. Linux hook tests mock signing and cannot establish native signature validity. Do not launch the app as part of this check.
 
+To smoke-test startup separately on a graphical macOS session, launch the locally
+built application against a temporary profile. The check restarts with synthetic
+data, invokes Copy as Table through the production preload and checks the text
+sent to the clipboard API while preserving the system pasteboard.
+
+```bash
+node --experimental-websocket scripts/check-electron-startup.cjs "dist/mac-arm64/Morrow Mail.app"
+```
+
+This uses Node 20+. With Node 22+ the flag is optional.
+
 ## Updater reads
 
 The current macOS source uses the authenticated manifest/installer described in

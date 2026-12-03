@@ -2391,6 +2391,7 @@ for (const channel of ["host:updateGetState", "host:updateCheck", "host:updateIn
   assert.ok(used.has(channel), `renderer does not call ${channel}`);
 }
 assert.ok(main.includes("directHost.has(channel)"), "attachIpc would register updater channels twice");
+assert.ok(main.includes("directHost.add(COPY_MAIL_LIST_TABLE)"), "attachIpc must leave copy-as-table to its dedicated host handler");
 const updaterSrc = fs.readFileSync(path.join(root, "host/updater.js"), "utf8");
 assert.ok(updaterSrc.includes("CHANNELS"));
 assert.ok(updaterSrc.includes("setFeedURL"));

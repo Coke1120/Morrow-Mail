@@ -7,6 +7,9 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "1.0.9": [
+      "Fixed a startup error in 1.0.8. The Inbox opens again and Copy as Table remains available.",
+    ],
     "1.0.8": [
       "Set private reminders on incoming mail and review locally downloaded replies to a sent message.",
       "Jump to an earlier message in a downloaded conversation and browse attachments across that conversation from the Reader.",
