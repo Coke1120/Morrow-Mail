@@ -1,7 +1,7 @@
 "use strict";
 
-// Uses the real renderer, preload and detached Reader host. Mailbox data,
-// responses and compose capture are synthetic; outbound requests are blocked.
+// Uses the real renderer, preload, and detached Reader and Compose hosts.
+// Mailbox data and responses are synthetic; outbound requests are blocked.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -12,6 +12,7 @@ const repo = process.env.MORROW_COMPACT_FIXTURE_REPO || path.resolve(__dirname, 
 const output = process.env.MORROW_COMPACT_OUTPUT;
 const baseline = process.env.MORROW_COMPACT_BASELINE === "1";
 const { createReaderHost, CHANNELS } = require(path.join(repo, "host/reader-window"));
+const { createComposeHost, CHANNELS: COMPOSE_CHANNELS } = require(path.join(repo, "host/compose-window"));
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-compact-mail-"));
 app.setPath("userData", profile);
 app.disableHardwareAcceleration();
@@ -40,7 +41,7 @@ const rows = [
 rows[0].to.push("events@fixture.invalid");
 const local = { id: "__morrow_local__", email: "", displayName: "Local Folders", isLocal: true,
   folders: { primary: [{ id: "local-folder:archive", name: "Archive" }], more: [] } };
-const calls = [], compose = [], outbound = [];
+const calls = [], outbound = [];
 const ok = data => ({ success: true, data });
 const js = (win, code) => win.webContents.executeJavaScript(code);
 const id = name => `document.getElementById(${JSON.stringify(name)})`;
@@ -107,12 +108,12 @@ app.whenReady().then(async () => {
     (request, reply) => { outbound.push(request.url); reply({ cancel: true }); });
   const host = createReaderHost({ htmlFile: html, preloadFile: preload, mode: "bundled" });
   host.register();
+  const compose = createComposeHost({ htmlFile: html, preloadFile: preload, mode: "bundled" }).register();
   const channels = new Set([...fs.readFileSync(preload, "utf8").matchAll(/"([a-zA-Z][\w-]*:[^"\n]{1,180})"/g)].map(match => match[1]));
   for (const channel of channels) {
-    if (CHANNELS.includes(channel)) continue;
+    if (CHANNELS.includes(channel) || COMPOSE_CHANNELS.includes(channel)) continue;
     ipcMain.handle(channel, (_event, params = {}) => {
       calls.push({ channel, params });
-      if (channel === "compose:open") { compose.push(params); return ok(true); }
       if (channel === "morrow:configGetOnboarding") return { status: "existing" };
       if (channel === "app:getVersion" || channel === "morrow:configGetChangelogSeen") return "1.0.0";
       if (channel === "morrow:configGetMailView") return { layout: "right" };
@@ -187,12 +188,49 @@ app.whenReady().then(async () => {
   await js(win, 'selectFolder("office","INBOX")');
   await wait(win, "state.listTotal === 32");
   await js(win, 'openMessage("box-0", false)');
-  const testReader = async reader => {
-    await wait(reader, 'document.querySelector("#reader .compact-reader")');
-    await activate(reader, "#compact-reader-replies-open");
-    await wait(reader, 'document.activeElement.dataset.action === "reply-all"');
-    await key(reader, "Enter");
-    await wait(reader, '!$("compact-reader-replies").matches(":popover-open")');
+  const checkDraft = async (kind, activateAction) => {
+    const existing = new Set(compose.records.keys());
+    await activateAction();
+    for (let i = 0; i < 80 && compose.records.size === existing.size; i++) await delay(25);
+    const opened = [...compose.records].filter(([id]) => !existing.has(id));
+    assert.equal(opened.length, 1, "one Compose window opens");
+    const { win: draft, seed } = opened[0][1];
+    assert.equal(seed.kind, kind);
+    assert.equal(seed.sourceMessageId, "box-0");
+    await wait(draft, '$("compose-to")?.value.includes("alex@fixture.invalid")');
+    const addresses = field => js(draft, `$(${JSON.stringify(field)}).value.match(/[^\\s<>,]+@[^\\s<>,]+/g) || []`);
+    assert.deepEqual(await addresses("compose-to"), ["alex@fixture.invalid"]);
+    assert.deepEqual(await addresses("compose-cc"), kind === "all"
+      ? ["events@fixture.invalid", "reviewer@fixture.invalid"] : []);
+    draft.destroy();
+  };
+  const reply = '#reader .compact-reader > [data-action="reply"]';
+  const replyAll = '#reader .compact-reader > [data-action="reply-all"]';
+  const testReplies = async (reader, label, narrow = false) => {
+    await wait(reader, `document.querySelector(${JSON.stringify(replyAll)})`);
+    await wait(reader, `document.querySelector("#reader .compact-reader").clientWidth ${narrow ? "<" : ">="} 375`);
+    if (narrow) await wait(reader, '["forward", "move"].every(action => $("compact-reader-more").querySelector("[data-action=" + action + "]"))');
+    const layout = await measure(reader);
+    assert(layout.toolbarScroll <= layout.toolbarWidth, label + " " + JSON.stringify(layout));
+    assert.equal(await js(reader, `(() => {
+      const first = document.querySelector(${JSON.stringify(reply)});
+      const next = document.querySelector(${JSON.stringify(replyAll)});
+      const a = first.getBoundingClientRect(), b = next.getBoundingClientRect();
+      return first.nextElementSibling === next && a.width > 0 && b.width > 0 && a.right <= b.left
+        && a.top === b.top && b.right <= innerWidth
+        && document.querySelectorAll("#reader [data-action=reply-all]").length === 1
+        && !document.querySelector("#compact-reader-replies, #compact-reader-replies-open");
+    })()`), true);
+    await checkDraft("reply", () => activate(reader, reply));
+    await checkDraft("all", async () => {
+      await js(reader, `document.querySelector(${JSON.stringify(reply)}).focus()`);
+      await key(reader, "Tab");
+      await wait(reader, 'document.activeElement.dataset.action === "reply-all"');
+      await key(reader, "Enter");
+    });
+    console.log(label, JSON.stringify(await measure(reader)));
+  };
+  const testReaderMenus = async reader => {
     await activate(reader, "#compact-reader-view-open");
     await wait(reader, '$("compact-reader-view").matches(":popover-open")');
     for (let i = 0; i < 8 && !(await js(reader, 'document.activeElement.textContent === "Find in this email"')); i++) {
@@ -209,17 +247,15 @@ app.whenReady().then(async () => {
     await key(reader, "Escape");
     await wait(reader, '!$("compact-reader-more").matches(":popover-open") && document.activeElement.id === "compact-reader-more-open"');
   };
-  await testReader(win);
+  await testReplies(win, "main-wide");
+  await testReaderMenus(win);
   const detached = host.records.get(host.open({ accountId: "office", messageId: "box-0" }).id).win;
-  await testReader(detached);
-  assert.equal(compose.length, 2);
-  assert(compose.every(seed => seed.kind === "all" && seed.to?.includes("alex@fixture.invalid")
-    && seed.cc?.includes("events@fixture.invalid") && seed.cc?.includes("reviewer@fixture.invalid")));
-  await js(win, '$("reader").querySelector(".body").focus()');
-  await key(win, "a");
-  for (let i = 0; i < 80 && compose.length < 3; i++) await delay(25);
-  assert.equal(compose.length, 3);
-  assert.equal(compose[2].kind, "all");
+  await testReplies(detached, "detached-wide");
+  await testReaderMenus(detached);
+  await checkDraft("all", async () => {
+    await js(win, '$("reader").querySelector(".body").focus()');
+    await key(win, "a");
+  });
   await js(win, 'state.suggestions = { emailId: state.email.id, pending: true }; renderReader(false)');
   await activate(win, "#compact-reader-more-open");
   await wait(win, '$("compact-reader-more").matches(":popover-open")');
@@ -229,18 +265,22 @@ app.whenReady().then(async () => {
   await wait(win, 'document.activeElement.id === "compact-reader-more-open"');
   assert.equal(await js(detached, '$("reader").querySelector("[data-action=close-reader]").getClientRects().length > 0'), true);
 
+  win.setContentSize(1000, 880);
+  await wait(win, "innerWidth === 1000");
+  await testReplies(win, "main-narrow", true);
+  detached.setContentSize(640, 700);
+  await testReplies(detached, "detached-minimum");
   detached.setMinimumSize(320, 420);
   detached.setContentSize(390, 700);
-  await delay(100);
-  const narrow = await js(detached, `(() => {
-    const bar = $("reader").querySelector(".compact-reader");
-    return { viewport: innerWidth, width: bar.clientWidth, scroll: bar.scrollWidth,
-      overflow: !!$("compact-reader-more").querySelector("[data-action=move]"),
-      direct: !!bar.querySelector(":scope > [data-action=reply]") };
-  })()`);
-  assert(narrow.viewport === 390 && narrow.scroll <= narrow.width && narrow.direct && narrow.overflow, JSON.stringify(narrow));
-  console.log("narrow", JSON.stringify(narrow));
+  await wait(detached, "innerWidth === 390");
+  await testReplies(detached, "detached-390", true);
   await screenshot(detached, "after-narrow-reader");
+  await js(win, `state.email = { ...state.email, accountId: ${JSON.stringify(local.id)}, folderId: "local-folder:archive" }; renderReader(false)`);
+  await wait(win, 'document.querySelector("#reader .local-reader-note")');
+  assert.equal(await js(win, 'document.querySelector("#reader [data-action=reply], #reader [data-action=reply-all]")'), null);
+  await js(win, 'document.getElementById("rail-shortcuts").click()');
+  await wait(win, '!$("features-panel").hidden && [...$("features-catalog").querySelectorAll(".feature-card-blurb")].some(node => node.textContent.includes("Reply All sits next to Reply"))');
+  assert.equal(calls.some(({ channel }) => /mail:send|mail:scheduleSend/.test(channel)), false);
   assert.deepEqual(outbound, []);
 }).finally(() => {
   for (const win of BrowserWindow.getAllWindows()) win.destroy();
