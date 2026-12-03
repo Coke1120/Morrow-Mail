@@ -11,6 +11,7 @@
     ["editor-readback", { scopedNames: true }],
     ["saved-compose", { scopedNames: true }],
     ["send-preview", {}],
+    ["mail-template", { scopedNames: true, maxStyleChars: 100000 }],
   ]);
 
   // Layout attributes and a filtered CSS subset. Handlers, embedded documents, and
@@ -464,6 +465,7 @@
       if (!source) return;
       if (source.nodeType === 3) { target.appendChild(document.createTextNode(source.textContent)); return; }
       if (source.nodeType !== 1) return;
+      if (policy === "mail-template" && source.matches("img, [data-compose-signature], [data-compose-reply-quote]")) return;
       const tag = String(source.localName || "").toLowerCase();
       if (!tag) return;
       if (tag === "style") { styles.push(source.textContent || ""); return; }

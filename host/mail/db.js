@@ -393,6 +393,14 @@ function migrate() {
   )`);
   run(`CREATE INDEX IF NOT EXISTS mail_actions_message ON mail_actions(message_id, generation)`);
   run(`CREATE INDEX IF NOT EXISTS mail_actions_account ON mail_actions(account_id, phase, created_at)`);
+  run(`CREATE TABLE IF NOT EXISTS mail_templates (
+    account_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    html_body TEXT NOT NULL,
+    PRIMARY KEY (account_id, id)
+  )`);
   run(`CREATE TABLE IF NOT EXISTS signatures (
     id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL,
@@ -759,6 +767,7 @@ function removeAccount(id) {
     run("DELETE FROM snooze WHERE account_id = ?", [id]);
     run("DELETE FROM signature_domains WHERE account_id = ?", [id]);
     run("DELETE FROM signatures WHERE account_id = ?", [id]);
+    run("DELETE FROM mail_templates WHERE account_id = ?", [id]);
     run("DELETE FROM scheduled_sends WHERE account_id = ?", [id]);
     run("DELETE FROM inbox_rules WHERE account_id = ?", [id]);
     run("DELETE FROM mail_actions WHERE account_id = ?", [id]);
@@ -3346,6 +3355,32 @@ module.exports = {
   timelineSearch: query => searchMessages(query, { headersOnly: true, timelineLimit: true }),
   timelineMessage: id => get(`SELECT ${metadataColumns("messages")} FROM messages WHERE id = ?`, [id]),
   timelineThread: (accountId, threadId) => all(`SELECT ${metadataColumns("messages")} FROM messages WHERE account_id = ? AND thread_id = ? ORDER BY list_sort_ts ASC, id ASC LIMIT 1001`, [accountId, threadId]),
+  mailTemplates(accountId) {
+    return all("SELECT id, name, subject, html_body AS htmlBody FROM mail_templates WHERE account_id = ? ORDER BY name COLLATE NOCASE, id", [accountId]);
+  },
+  saveMailTemplate(accountId, { id, name, subject, htmlBody }) {
+    return transaction(() => {
+      assertAccountPresent(accountId);
+      if (id) {
+        if (!get("SELECT 1 FROM mail_templates WHERE account_id = ? AND id = ?", [accountId, id])) {
+          throw new Error("This template is no longer available in this mailbox.");
+        }
+        run("UPDATE mail_templates SET name = ?, subject = ?, html_body = ? WHERE account_id = ? AND id = ?",
+          [name, subject, htmlBody, accountId, id]);
+      } else {
+        if (get("SELECT COUNT(*) AS n FROM mail_templates WHERE account_id = ?", [accountId]).n >= 50) {
+          throw new Error("This mailbox has reached its limit of 50 templates.");
+        }
+        id = crypto.randomUUID();
+        run("INSERT INTO mail_templates (account_id, id, name, subject, html_body) VALUES (?, ?, ?, ?, ?)",
+          [accountId, id, name, subject, htmlBody]);
+      }
+      return { id, name, subject, htmlBody };
+    });
+  },
+  deleteMailTemplate(accountId, id) {
+    transaction(() => run("DELETE FROM mail_templates WHERE account_id = ? AND id = ?", [accountId, id]));
+  },
   notificationState,
   enableGmail, setMailTransport, gmailMigrationBlockers, folderWriteBlockers, gmailMap, gmailLabelMemberships, rememberGmail, gmailAlias, bindGmailAlias,
   messageIdentityMetadata: id => get(`SELECT id, account_id, folder_path, uid, uid_validity, is_draft, draft_pending,

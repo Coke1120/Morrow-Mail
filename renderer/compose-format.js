@@ -104,7 +104,7 @@
     }
   }
 
-  function capture(editor) {
+  function capture(editor, policy = "editor-readback") {
     if (!editor || editor.nodeType !== 1 || isBlank(editor.innerHTML)) return "";
     try {
       // The clone keeps the live editor, caret, and Chromium Undo history intact.
@@ -112,8 +112,11 @@
       for (const node of copy.querySelectorAll("[data-mail-style]")) node.removeAttribute("data-mail-style");
       preserveComposeWhitespace(copy);
       applyComposeSendLayout(copy);
-      return window.morrowMailSanitizer.serialize(copy.innerHTML, "editor-readback");
-    } catch { return ""; }
+      return window.morrowMailSanitizer.serialize(copy.innerHTML, policy);
+    } catch (error) {
+      if (policy !== "editor-readback") throw error;
+      return "";
+    }
   }
 
   function serialize(rich, plainQuote) {
