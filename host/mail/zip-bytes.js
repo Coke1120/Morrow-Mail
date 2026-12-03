@@ -174,6 +174,7 @@ function unzipFiles(buffer) {
 }
 
 module.exports = {
+  crc32,
   zipFiles,
   zipFilesAsync(files, options) { return require("./zip-worker").zipFilesAsync(files, options); },
   unzipFiles,

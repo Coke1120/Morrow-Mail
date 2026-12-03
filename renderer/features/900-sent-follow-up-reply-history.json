@@ -1,0 +1,6 @@
+{
+  "id": "sent-follow-up-reply-history",
+  "title": "See which reply cleared a Sent reminder",
+  "category": "Mail",
+  "blurb": "Follow-ups shows the original subject and when a confirmed same-mailbox reply cleared the reminder. Open reply shows the exact downloaded reply when its mailbox and source can still be verified. The local history keeps up to 100 entries from the last 30 days without storing reply bodies."
+}
