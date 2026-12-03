@@ -310,7 +310,10 @@ async function run() {
   await js('state.prefs.mailView = { layout: "right" }; applyMailView()');
   await historyMouse("back");
   await opened("confirmation");
-  await activate('#reader [data-action="forward"]');
+  await js('$("reader").focus()');
+  const forwardKey = { key: "f", code: "KeyF", windowsVirtualKeyCode: 70 };
+  await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", ...forwardKey });
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...forwardKey });
   await delay(75);
   const forward = calls.find(call => call.channel === "compose:open")?.params;
   assert.deepEqual([forward?.kind, forward?.sourceMessageId, forward?.subject], ["forward", "confirmation", "Fwd: Project estimate"]);
