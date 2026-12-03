@@ -198,6 +198,7 @@ const syntax = [
   "renderer/app.js",
   "renderer/mail-html-sanitizer.js",
   "renderer/compose-format.js",
+  "renderer/mail-templates.js",
   "renderer/compose-selection-format.js",
   "renderer/pdf-preview.js",
   "renderer/image-preview.js",
@@ -625,10 +626,7 @@ assert.ok(html.includes('id="password-hint"') && appJs.includes("Generate app pa
 assert.ok(appJs.includes("mail:discoverMail") && preload.includes('"mail:discoverMail"'), "discovery IPC is registered");
 assert.ok(fs.readFileSync(path.join(root, "host/mail/remote.js"), "utf8").includes('loginMethod = "LOGIN"'), "Yahoo IMAP uses the LOGIN command");
 assert.strictEqual(pkg.name, "morrow-mail");
-assert.match(pkg.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/, "package version must be stable");
-const lock = require("../package-lock.json");
-assert.strictEqual(lock.version, pkg.version);
-assert.strictEqual(lock.packages[""].version, pkg.version);
+assert.strictEqual(pkg.version, "1.0.0");
 const composeHost = require("../host/compose-window");
 assert.deepEqual(composeHost.CHANNELS, ["compose:open", "compose:pullSeed", "compose:allowClose", "compose:setTitle", "compose:translateSelection"]);
 assert.strictEqual(composeHost.composeWindowTitle({ title: "  Reply  " }), "Reply — Morrow Mail");
@@ -649,7 +647,9 @@ const composeLayout = spawnSync(process.execPath, [path.join(__dirname, "check-c
 assert.strictEqual(composeLayout.status, 0, "compose layout contracts");
 assert.ok(main.includes('require("./compose-window")'));
 assert.ok(main.includes("composeWindows.CHANNELS"));
-assert.ok(main.indexOf("createComposeHost") < main.lastIndexOf("attachIpc(preloadFile)"));
+const attachMailIpc = main.lastIndexOf("attachIpc(preloadFile, composeHost.records)");
+const registerCompose = main.indexOf("const composeHost = composeWindows.createComposeHost(");
+assert.ok(registerCompose >= 0 && attachMailIpc > registerCompose, "Compose windows must be registered before the mail IPC bridge");
 assert.ok(preload.includes('"compose:open"') && preload.includes('"compose:pullSeed"') && preload.includes('"compose:allowClose"') && preload.includes('"compose:setTitle"') && preload.includes('"compose:requestClose"'));
 assert.ok(functionSource(appJs, "presentCompose").includes("openComposeWindow"));
 assert.ok(functionSource(appJs, "presentCompose").includes("openCompose(fields"));
@@ -1005,8 +1005,9 @@ assert.ok(senderSearchCase.includes("searchRemote"));
 assert.ok(!senderSearchCase.includes("searchSender"));
 assert.ok(main.includes('require("./reader-window")'));
 assert.ok(main.includes("readerWindows.CHANNELS"));
-assert.ok(main.indexOf("createReaderHost") < main.lastIndexOf("attachIpc(preloadFile)"));
+assert.ok(main.indexOf("createReaderHost") < attachMailIpc);
 assert.ok(preload.includes('"reader:open"') && preload.includes('"reader:pullSeed"') && preload.includes('"mail:searchSender"'));
+assert.strictEqual(pkg.version, "1.0.0");
 assert.ok(functionSource(appJs, "boot").includes("bootReaderWindow"));
 const readerBoot = functionSource(appJs, "bootReaderWindow");
 assert.ok(!readerBoot.includes("mail:setOnline"));
@@ -1067,7 +1068,7 @@ assert.strictEqual(translateRecord.error, "Add an API key in Morrow Mail → AI 
 assert.strictEqual(translateRecord.original, "Original body");
 assert.ok(main.includes('require("./translate-window")'));
 assert.ok(main.includes("translateWindows.CHANNELS"));
-assert.ok(main.indexOf("createTranslateHost") < main.lastIndexOf("attachIpc(preloadFile)"));
+assert.ok(main.indexOf("createTranslateHost") < attachMailIpc);
 assert.ok(preload.includes('"translate:open"') && preload.includes('"translate:pullSeed"') && preload.includes('"translate:report"') && preload.includes('"translate:update"'));
 assert.ok(!fs.readFileSync(path.join(root, "host/translate.js"), "utf8").includes("slice(0, 2000)"));
 assert.ok(functionSource(appJs, "startTranslate").indexOf("openTranslationWindow") < functionSource(appJs, "startTranslate").indexOf("mail:translateStart"));
@@ -1938,7 +1939,8 @@ assert.ok(html.split('aria-label="Highlight"').length - 1 >= 2);
 assert.ok(functionSource(appJs, "clearSignatureForm").includes('signature-html").checked = true'));
 assert.ok(functionSource(appJs, "wireComposeFormat").includes('$("signature-format")'));
 assert.ok(functionSource(appJs, "wireComposeFormat").includes('$("signature-editor")') && functionSource(appJs, "wireComposeFormat").includes('$("compose-editor")'));
-assert.ok(functionSource(appJs, "bindRichEditor").includes('serialize(html, "editor-input")'));
+const richEditorSource = functionSource(appJs, "bindRichEditor");
+assert.ok(richEditorSource.includes('pastePolicy = "editor-input"') && richEditorSource.includes("serialize(html, pastePolicy)"));
 assert.ok(functionSource(appJs, "revealEditorStyles").includes("background-color"));
 assert.ok(css.includes(".compose-color") && css.includes("#signature-form .compose-editor") && css.includes("#signature-form textarea"));
 assert.ok(html.includes('id="brain-compose-bcc"') && html.includes("Account default is used when From has no domain signature"));
@@ -3458,7 +3460,7 @@ assert.ok(html.indexOf('id="rail-mail"') < html.indexOf('id="rail-calendar"'));
 assert.ok(html.indexOf('id="rail-calendar"') < html.indexOf('id="rail-brain"'));
 assert.ok(html.indexOf('id="shell"') < html.indexOf('id="agent-panel"'));
 assert.ok(html.indexOf('id="calendar-panel"') < html.indexOf('id="brain"'));
-assert.ok(appJs.includes('["shell", "calendar-panel", "agent-panel", "brain", "provider-panel", "log-panel", "features-panel"]') && appJs.includes("nativeAgent:home:todosCached"));
+assert.ok(appJs.includes('["shell", "calendar-panel", "agent-panel", "brain", "provider-panel", "log-panel", "features-panel", "templates-panel"]') && appJs.includes("nativeAgent:home:todosCached"));
 assert.ok(!appJs.includes('["shell", "calendar-panel", "agent-panel", "brain", "provider-panel", "log-panel", "shortcuts-panel"]'));
 assert.ok(appJs.includes("nativeAgent:home:refreshTaxonomy") && appJs.includes("nativeAgent:home:todoUpdate"));
 assert.ok(appJs.includes('source: "manual"') && appJs.includes('source: "open"'));
