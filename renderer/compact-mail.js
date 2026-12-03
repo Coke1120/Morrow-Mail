@@ -187,16 +187,14 @@
     const summary = bar.querySelector(".reader-summary-actions");
     const view = panel("compact-reader-view", "View", true);
     const more = panel("compact-reader-more", "More", true);
-    const replies = panel("compact-reader-replies", "Reply options", true);
-    replies.trigger.textContent = "▾";
-    replies.trigger.setAttribute("aria-label", "Reply options");
-    if (replyAll) replies.popup.append(replyAll);
     if (summary) {
       more.popup.append(...[...summary.children].filter(node => ["summary", "retry-body"].includes(node.dataset.action)));
       view.popup.append(summary);
     }
-    for (const node of [find("timeline"), find("open-in-new-window")]) if (node) view.popup.append(node);
-    for (const node of [reply, forward, archive, move, trash, close]) node?.remove();
+    for (const node of [find("timeline"), find("open-in-new-window"), find("reader-conversation-files")]) {
+      if (node) view.popup.append(node);
+    }
+    for (const node of [reply, replyAll, forward, archive, move, trash, close]) node?.remove();
     const actions = [...bar.children];
     more.popup.append(...actions);
     if (trash) {
@@ -212,7 +210,8 @@
     const overflow = document.createElement("div");
     overflow.className = "compact-reader-secondary";
     more.popup.prepend(overflow);
-    if (reply) bar.append(reply, replies.trigger, replies.popup);
+    if (reply) bar.append(reply);
+    if (replyAll) bar.append(replyAll);
     bar.append(secondary, space, view.trigger, view.popup, more.trigger, more.popup);
     if (close) bar.append(close);
     bar.classList.add("compact-reader");
@@ -220,6 +219,7 @@
     bar.setAttribute("aria-label", "Message actions");
     function layout() {
       if (!bar.isConnected) { observer.disconnect(); return; }
+      bar.classList.remove("compact-reader-wrap");
       const width = bar.clientWidth;
       const place = (action, target) => {
         if (!action || action.parentNode === target) return;
@@ -233,6 +233,7 @@
         if (bar.scrollWidth <= width) break;
         if (action?.parentNode === secondary) place(action, overflow);
       }
+      bar.classList.toggle("compact-reader-wrap", bar.scrollWidth > width);
     }
     const observer = new ResizeObserver(layout);
     readerObserver = observer;
