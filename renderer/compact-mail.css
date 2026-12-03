@@ -45,6 +45,7 @@
 #list-head:has(#compact-search-open) .list-filter > input { min-width: 78px; }
 
 #reader .compact-reader { flex-wrap: nowrap; gap: 4px; }
+#reader .compact-reader-wrap { flex-wrap: wrap; }
 .compact-reader > button, .compact-reader-secondary > button { flex: none; white-space: nowrap; }
 .compact-reader-secondary { display: flex; gap: 4px; align-items: center; }
 .compact-reader-space { flex: 1; min-width: 0; }
@@ -57,6 +58,7 @@
   max-width: none;
 }
 #reader .compact-menu button { width: 100%; text-align: start; justify-content: flex-start; }
+#reader button[data-action="reader-conversation-files"][hidden] { display: none; }
 #reader .compact-menu select { width: 100%; }
 .compact-delete { padding-top: 6px; border-top: 1px solid var(--line); }
 #reader .compact-delete button { color: var(--danger, var(--ink)); }
