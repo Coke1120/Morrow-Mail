@@ -2,5 +2,5 @@
   "id": "reader-conversation-attachments",
   "title": "Find conversation attachments",
   "category": "Mail",
-  "blurb": "Open Conversation attachments in the main Reader to see filenames, senders and message dates from that mailbox’s downloaded conversation. The list identifies incomplete metadata and omits inline parts. Open a file’s source message to use its attachment controls, then choose Return to attachment list. Listing and jumping use downloaded mail."
+  "blurb": "In the main Reader, choose View → Attachments in this conversation to see filenames, senders and dates from that mailbox’s downloaded messages. View shows the count when metadata is complete and hides the item when there are no files. An unnumbered entry checks local mail as needed and shows known files and any coverage gaps. The list excludes inline parts. Open a file’s source message to use its attachment controls, then reopen the list from View to return to that file."
 }
