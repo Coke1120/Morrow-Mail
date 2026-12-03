@@ -15919,9 +15919,9 @@ function renderReaderConversation(pane, email) {
     && state.view === "mail" && window.morrowReaderNavigation.sameSource(state.email, email)
     && !!bodyIdentity(email);
   let lookup;
-  window.morrowReaderNavigation.renderConversation(pane, {
+  const filesAction = window.morrowReaderNavigation.renderConversation(pane, {
     email,
-    rows: state.thread.length ? state.thread : null,
+    rows: state.thread.length || !email.threadId ? state.thread : null,
     current,
     shownDate: shownWhen,
     returning: readerAttachmentReturn?.accountId === email.accountId && readerAttachmentReturn.threadId === email.threadId
@@ -15952,6 +15952,7 @@ function renderReaderConversation(pane, email) {
       }
     },
   });
+  filesAction?.prepend(attachmentIcon("paperclip"));
 }
 
 function focusReaderAttachment(pane) {
