@@ -99,15 +99,37 @@ async function until(expr) {
   throw new Error(`Timed out: ${expr}. View ${await js('JSON.stringify([state.accountId,state.folderId,state.query,state.email?.id,pendingOpenId,$("status").textContent])')}`);
 }
 
-async function key() {
+async function cdp(method, params) {
   const client = win.webContents.debugger;
   if (!client.isAttached()) {
     client.attach("1.3");
     await client.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
   }
+  return client.sendCommand(method, params);
+}
+
+async function key() {
   const input = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
-  await client.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", ...input, text: "\r" });
-  await client.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", ...input });
+  await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...input, text: "\r" });
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...input });
+}
+
+// CDP exercises Chromium's mouse events without physical hardware.
+async function historyMouse(button) {
+  const input = { x: 850, y: 280, button, clickCount: 1 };
+  await cdp("Input.dispatchMouseEvent", { type: "mousePressed", ...input, buttons: button === "back" ? 8 : 16 });
+  await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", ...input, buttons: 0 });
+}
+
+async function historyKey(direction, whileHeld) {
+  const key = direction === "back" ? "ArrowLeft" : "ArrowRight";
+  const input = { key, code: key, modifiers: 1, windowsVirtualKeyCode: direction === "back" ? 37 : 39 };
+  await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", ...input });
+  if (whileHeld) {
+    await whileHeld();
+    await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", ...input, autoRepeat: true });
+  }
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...input });
 }
 
 async function activate(selector, index = 0) {
@@ -129,6 +151,19 @@ async function selectRow(id) {
 }
 const opened = id => until(`state.email?.id === ${JSON.stringify(id)} && !pendingOpenId`);
 const bodyCalls = () => calls.filter(call => call.channel === "mail:openEmail").map(call => call.params.emailId);
+
+async function waitForHold() {
+  for (let i = 0; !release && i < 240; i++) await delay(25);
+  assert.equal(typeof release, "function");
+}
+
+async function historyStays(id, input) {
+  const before = bodyCalls();
+  await input();
+  await delay(75);
+  assert.deepEqual(await js("[state.email?.id ?? null, pendingOpenId]"), [id, ""]);
+  assert.deepEqual(bodyCalls(), before);
+}
 
 async function openRow(id) {
   await activate(row(id));
@@ -194,6 +229,9 @@ async function run() {
       case "morrow:configGetMailView": return { layout: "right" };
       case "app:getVersion":
       case "morrow:configGetChangelogSeen": return "1.0.0";
+      case "compose:open":
+        calls.push({ channel, params });
+        return ok(null);
       case "mail:listAccounts":
       case "mail:localFolders":
       case "mail:listSnoozed":
@@ -226,10 +264,56 @@ async function run() {
   await js("showMail()");
   win.webContents.focus();
   await folder("office", "INBOX");
+  await historyStays(null, () => historyMouse("back"));
 
   await openRow("confirmation");
   assert.equal(threadReads.length, 1);
   assert.deepEqual(threadReads[0], { accountId: "office", threadId: "estimates", headersOnly: true });
+  await openRow("request");
+  await openRow("monday");
+  assert.equal(await js(`document.querySelector('[aria-label="Message history"], ${action("back")}, ${action("forward")}')`), null);
+  assert.equal(await js(`document.querySelector('#reader [data-action="forward"]').getAttribute("aria-keyshortcuts")`), "F");
+  await historyStays("monday", () => historyMouse("forward"));
+  const steps = bodyCalls().length;
+  await historyMouse("back");
+  await opened("request");
+  await historyMouse("back");
+  await opened("confirmation");
+  await historyStays("confirmation", () => historyMouse("back"));
+  await historyMouse("forward");
+  await opened("request");
+  await historyMouse("forward");
+  await opened("monday");
+  assert.deepEqual(bodyCalls().slice(steps), ["request", "confirmation", "request", "monday"]);
+
+  await historyKey("back", () => opened("request"));
+  await delay(75);
+  await opened("request");
+  assert.deepEqual(bodyCalls().slice(steps + 4), ["request"]);
+  await historyKey("forward");
+  await opened("monday");
+  await js('$("list-filter").focus()');
+  await until('document.activeElement.id === "list-filter"');
+  await historyStays("monday", () => historyKey("back"));
+  await js('openDialog("about-dialog")');
+  await until('$("about-dialog").matches(":modal")');
+  await historyStays("monday", async () => {
+    await historyMouse("back");
+    await historyKey("back");
+  });
+  await js('$("about-dialog").close()');
+  await js('state.prefs.mailView = { layout: "window" }; applyMailView()');
+  await historyStays("monday", () => historyMouse("back"));
+  await js('state.prefs.mailView = { layout: "bottom" }; applyMailView()');
+  await historyMouse("back");
+  await opened("request");
+  await js('state.prefs.mailView = { layout: "right" }; applyMailView()');
+  await historyMouse("back");
+  await opened("confirmation");
+  await activate('#reader [data-action="forward"]');
+  await delay(75);
+  const forward = calls.find(call => call.channel === "compose:open")?.params;
+  assert.deepEqual([forward?.kind, forward?.sourceMessageId, forward?.subject], ["forward", "confirmation", "Fwd: Project estimate"]);
   await activate(action("parent"));
   await opened("friday");
   assert.equal(await js("state.email.accountId"), "office");
@@ -283,54 +367,68 @@ async function run() {
   await until('state.query === "equipment receipt" && !state.listLoading');
   await openRow("receipt");
   await selectRow("receipt");
-  await activate(action("back"));
+  hold = channel => channel === "mail:listFromCache";
+  await historyMouse("back");
+  await waitForHold();
+  assert.deepEqual(await js("[state.email, pendingOpenId, state.listLoading]"), [null, "", true]);
+  const restoring = calls.length;
+  await historyMouse("back");
+  await delay(75);
+  assert.equal(calls.length, restoring);
+  release();
+  release = null;
   await opened("handover");
   assert.deepEqual(await js('[state.folderId,state.query,state.selectedIds,$("reader").scrollTop]'), ["INBOX", "", ["handover"], scroll]);
-  await activate(action("forward"));
+  await historyMouse("forward");
   await opened("receipt");
   assert.deepEqual(await js('[state.folderId,state.query,$("search-query").value,state.selectedIds]'),
     ["INBOX", "equipment receipt", "equipment receipt", ["receipt"]]);
   await activate(action("conversation-files"));
   await until('document.querySelectorAll("[data-attachment-key]").length === 3');
   assert.match(await js('$("reader-conversation-files").textContent'), /floor-plan\.pdf.*menu\.pdf.*timetable\.pdf/);
-  await activate(action("back"));
+  await historyMouse("back");
   await opened("handover");
   await folder("office", "Sent");
   await openRow("confirmation-sent");
   await selectRow("confirmation-sent");
-  assert.equal(await js(`document.querySelector('${action("forward")}').disabled`), true);
+  await historyStays("confirmation-sent", () => historyMouse("forward"));
   await js('openMessage("confirmation-sent", false)');
-  await activate(action("back"));
+  await folder("office", "Sent");
+  assert.equal(await js("state.email"), null);
+  await historyMouse("back");
   await opened("handover");
-  await activate(action("forward"));
+  await historyMouse("forward");
   await opened("confirmation-sent");
   assert.deepEqual(await js("[state.folderId,state.selectedIds]"), ["Sent", ["confirmation-sent"]]);
   db.deleteMessage("handover");
-  await activate(action("back"));
+  await historyMouse("back");
   await until('$("status").textContent.includes("no longer in the mailbox")');
-  await activate(action("back"));
+  await historyMouse("back");
   await opened("friday");
 
   hold = (channel, params) => channel === "mail:openEmail" && params.emailId === "confirmation-sent";
-  await activate(action("forward"));
-  for (let i = 0; !release && i < 240; i++) await delay(25);
-  assert.equal(typeof release, "function");
+  await historyMouse("forward");
+  await waitForHold();
+  const pending = bodyCalls();
+  await historyMouse("forward");
+  await historyKey("back");
+  assert.deepEqual(bodyCalls(), pending);
   await folder("club", "INBOX");
   await openRow("other-account");
   release();
   await delay(75);
-  assert.deepEqual(await js('[state.accountId,state.email.id,!!document.querySelector(\'[data-action="reader-back"]\')]'),
-    ["club", "other-account", false]);
+  assert.equal(await js("state.accountId"), "club");
+  await historyStays("other-account", () => historyMouse("back"));
 
   await js('selectAggregateMail("inbox")');
   await openRow("other-account");
   await openRow("confirmation");
-  assert.equal(await js(`!!document.querySelector('${action("back")}')`), false);
+  await historyStays("confirmation", () => historyMouse("back"));
   await openRow("monday");
-  await activate(action("back"));
+  await historyMouse("back");
   await opened("confirmation");
   await folder("office", "INBOX");
-  assert.equal(await js(`!!document.querySelector('${action("forward")}')`), false);
+  await historyStays(null, () => historyMouse("forward"));
 
   await folder("office", "Sent");
   await openRow("timetable");
@@ -350,15 +448,18 @@ async function run() {
   assert.deepEqual(bodyCalls().slice(travelScan), ["menu", "receipt"]);
   console.log("travel body opens: attachment list 0, exact source 1, return 0, sequential scan 2");
 
-  // Keep live draft fields while navigation changes the main Reader.
-  await js(`state.draftId = "synthetic-open-draft"; $("compose").open = true;
+  await js(`state.draftId = "synthetic-open-draft";
     $("compose-subject").value = "Unsent travel notes";
-    $("compose-editor").textContent = "Keep my draft text";`);
-  await js('navigateReaderHistory(-1)');
-  await opened("menu");
+    $("compose-editor").textContent = "Keep my draft text";
+    openDialog("compose"); $("compose-close").focus();`);
+  await until('$("compose").matches(":modal") && document.activeElement.id === "compose-close"');
+  await historyStays("receipt", async () => {
+    await historyMouse("back");
+    await historyKey("back");
+  });
   assert.deepEqual(await js('[state.draftId,$("compose").open,$("compose-subject").value,$("compose-editor").textContent]'),
     ["synthetic-open-draft", true, "Unsent travel notes", "Keep my draft text"]);
-  await js('$("compose").open = false; state.draftId = null');
+  await js('$("compose").close(); state.draftId = null');
 
   // With thread rendering off, the first explicit list action reads headers
   // once. A late result must never paint itself in a different Reader.
@@ -368,8 +469,7 @@ async function run() {
   hold = (channel, params) => channel === "mail:listThreadMessages" && params.emailId === "timetable";
   release = null;
   await activate(action("conversation-files"));
-  for (let i = 0; !release && i < 240; i++) await delay(25);
-  assert.equal(typeof release, "function");
+  await waitForHold();
   await openRow("menu");
   release();
   await delay(75);
@@ -394,13 +494,13 @@ async function run() {
   await folder("office", "Sent");
   await openRow("invoice-b");
   await selectRow("invoice-b");
-  await activate(action("back"));
+  await historyMouse("back");
   await opened("invoice-a");
   assert.deepEqual(await js('[state.folderId,state.query,$("search-query").value,state.selectedIds,$("reader").scrollTop]'),
     ["INBOX", "invoice", "invoice", ["invoice-a"], invoiceScroll]);
   await js('openMessage("invoice-a", false)');
   assert.equal(await js('readerHistory.target(-1)?.id === "invoice-a"'), false, "same-view refresh creates no duplicate");
-  await activate(action("forward"));
+  await historyMouse("forward");
   await opened("invoice-b");
   assert.deepEqual(await js('[state.folderId,state.query,state.selectedIds]'), ["Sent", "", ["invoice-b"]]);
 
@@ -408,10 +508,19 @@ async function run() {
   for (const title of ["Open the parent message", "Go back and forward between messages", "Find conversation attachments"]) {
     assert.equal(await js(`[...document.querySelectorAll("#features-catalog h4")].some(node => node.textContent === ${JSON.stringify(title)} && node.getClientRects().length)`), true);
   }
+  assert.match(await js('$("features-catalog").textContent'), /mouse Back and Forward buttons or Alt\+Left and Alt\+Right/);
+  await activate("#features-tab-shortcuts");
+  await until('$("shortcuts-note").getClientRects().length && $("shortcuts-note").textContent.includes("Alt+Left") && $("shortcuts-note").textContent.includes("Alt+Right")');
+  await historyStays("invoice-b", () => historyKey("back"));
+  await js("showMail(); selectOutbox()");
+  await historyStays(null, async () => {
+    await historyMouse("back");
+    await historyKey("back");
+  });
   assert(calls.some(call => call.channel === "mail:searchLocal" && call.params.query === "equipment receipt"));
   assert(threadReads.every(read => read.headersOnly && ["office", "club"].includes(read.accountId)));
   assert.deepEqual(blocked, []);
-  console.log("reader-navigation-electron-ok: parent and attachments, branching history, search/folder/selection/position, missing/ambiguous, account race, rendered Features, zero outbound");
+  console.log("reader-navigation-electron-ok: CDP mouse and keys, dialog and draft protection, parent and attachments, branching history, search/folder/selection/position, missing/ambiguous, account race, rendered Features and Shortcuts, zero outbound");
 }
 
 const ready = hostOnly ? verifyHost() : app.whenReady().then(run);

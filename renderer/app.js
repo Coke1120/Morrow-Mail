@@ -137,6 +137,7 @@ const LIST_PAGE_SIZE = 200;
 let openGen = 0;
 let pendingOpenId = "";
 const readerHistory = window.morrowReaderNavigation?.history();
+let readerHistoryPending;
 let readerAttachmentReturn = null;
 let pendingOpenBody = false;
 let shellLocalLinkBound = false;
@@ -10462,9 +10463,6 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   window.morrowReaderLinks?.clear();
   pane.replaceChildren();
   syncAttachmentPreview(email);
-  if (readerHistory && !isReaderWindow() && !state.outbox) {
-    window.morrowReaderNavigation.renderHistory(pane, readerHistory, navigateReaderHistory);
-  }
   if (!email) {
     resetThreadStrip();
     const wrap = document.createElement("div");
@@ -15839,8 +15837,24 @@ function restoreReaderHistoryFilters(entry) {
   $("list-filter").value = entry.listFilter;
 }
 
-function navigateReaderHistory(direction) {
-  const entry = readerHistory.target(direction);
+function onReaderHistoryInput(event) {
+  if (!event.isTrusted || event.defaultPrevented) return;
+  let direction;
+  if (event.type === "auxclick") {
+    if (event.button !== 3 && event.button !== 4) return;
+    direction = event.button === 3 ? -1 : 1;
+  } else {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing
+        || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
+        || event.target?.isContentEditable || editableField(event.target)) return;
+    direction = event.key === "ArrowLeft" ? -1 : 1;
+  }
+  const layout = effectiveMailViewLayout();
+  if (state.view !== "mail" || state.outbox || (layout !== "right" && layout !== "bottom")
+      || document.querySelector("dialog[open]") || undoPopoverOpen()) return;
+  event.preventDefault();
+  if (event.repeat || pendingOpenId || readerHistoryPending?.()) return;
+  const entry = readerHistory?.target(direction);
   if (entry) return restoreReaderHistoryEntry(entry);
 }
 
@@ -15860,6 +15874,7 @@ async function restoreReaderHistoryEntry(entry, notice = "") {
   invalidateReaderOpen();
   let navigation = mailboxNavigationGen, generation = openGen, listGeneration = listGen;
   const current = () => navigation === mailboxNavigationGen && generation === openGen && listGeneration === listGen && ownsView();
+  readerHistoryPending = current;
   try {
     if (!sameView) {
       if (!entry.aggregate && !foldersOf(selectedAccount()).some(folder => folder.id === entry.folderId)) {
@@ -15909,6 +15924,8 @@ async function restoreReaderHistoryEntry(entry, notice = "") {
     }
     renderReader(false);
     showStatus(notice || error.message, true);
+  } finally {
+    if (readerHistoryPending === current) readerHistoryPending = undefined;
   }
 }
 
@@ -21503,7 +21520,7 @@ function shortcutChord(platform, key) {
 
 function shortcutNote(platform) {
   const reload = shortcutPlatform(platform) === "mac" ? "⌘R stays View → Reload." : "Ctrl+R stays View → Reload.";
-  return "Single letters work while a message is open and you are not typing in a field. Shift-click a message or its checkbox to select every visible row between the last clicked message and the new one, including both ends. Repeated Shift-clicks keep the same starting message. Ctrl/Cmd + Shift-click adds the range to the selection. Delete and Backspace in the main Mail window review the selected messages for Trash, including selected rows hidden by a filter. The reader Delete button shows the selected count. With no selection, Delete acts on the open preview; Separate window requires a selection. R, A and F in Separate window require exactly one visible message. Independent readers keep their own message target. Preview reply shortcuts and Delete without a selection wait until loading succeeds. Message list arrows and Enter work only on the Mail page. Focused buttons and links keep their own keys, including pagination, Sync, and Scheduled. " + reload + " Zoom stays on the View menu.";
+  return "Single letters work while a message is open and you are not typing in a field. Shift-click a message or its checkbox to select every visible row between the last clicked message and the new one, including both ends. Repeated Shift-clicks keep the same starting message. Ctrl/Cmd + Shift-click adds the range to the selection. Delete and Backspace in the main Mail window review the selected messages for Trash, including selected rows hidden by a filter. The reader Delete button shows the selected count. With no selection, Delete acts on the open preview; Separate window requires a selection. R, A and F in Separate window require exactly one visible message. Independent readers keep their own message target. Preview reply shortcuts and Delete without a selection wait until loading succeeds. Use Alt+Left to go back and Alt+Right to go forward through opened messages (Option on Mac). These shortcuts work in Right preview or Bottom preview in the main Mail window, outside Outbox, dialogs and editable fields. Message list arrows and Enter work only on the Mail page. Focused buttons and links keep their own keys, including pagination, Sync, and Scheduled. " + reload + " Zoom stays on the View menu.";
 }
 
 function shortcutCatalog(platform) {
@@ -32897,6 +32914,8 @@ async function boot() {
   api.on("app:confirmQuitScheduled", acceptQuitScheduled);
   api.on("app:dismissQuitScheduled", dismissQuitScheduled);
   wire();
+  document.addEventListener("auxclick", onReaderHistoryInput);
+  document.addEventListener("keydown", onReaderHistoryInput);
   watchMailListDates();
   setNavCollapsed(readNavCollapsed());
   watchNetwork();

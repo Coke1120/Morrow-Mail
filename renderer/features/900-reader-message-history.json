@@ -2,5 +2,5 @@
   "id": "reader-message-history",
   "title": "Go back and forward between messages",
   "category": "Mail",
-  "blurb": "Back and Forward in the main Reader restore the original downloaded folder or search, selection and reading position for up to 24 opened messages during this session. Opening a different message after Back clears Forward. Changing mailboxes clears history."
+  "blurb": "In the main Mail window’s Right preview or Bottom preview, use the mouse Back and Forward buttons or Alt+Left and Alt+Right (Option on Mac). History navigation is available outside Outbox and dialogs. History restores the original downloaded folder or search, selection and reading position for up to 24 opened messages during this session. Opening a different message after going back clears forward history. Changing mailboxes clears history."
 }
