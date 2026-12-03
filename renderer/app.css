@@ -310,6 +310,7 @@ html[data-nav="collapsed"] #rail-about .update-attention {
 .workspace[data-view="brain"] .leading,
 .workspace[data-view="folders"] .leading,
 .workspace[data-view="features"] .leading,
+.workspace[data-view="templates"] .leading,
 .workspace[data-view="log"] .leading {
   flex-basis: auto;
   width: auto;
@@ -320,6 +321,7 @@ html[data-nav="collapsed"] #rail-about .update-attention {
 .workspace[data-view="brain"] #search-form,
 .workspace[data-view="folders"] #search-form,
 .workspace[data-view="features"] #search-form,
+.workspace[data-view="templates"] #search-form,
 .workspace[data-view="log"] #search-form {
   display: none;
 }
@@ -6804,3 +6806,62 @@ html[data-window="translate"] #reader .translate-column h2 {
   color: var(--muted);
 }
 #messages #message-list .row-actions .show-in-folder { width: auto; padding-inline: 6px; white-space: nowrap; }
+
+
+#templates-panel {
+  padding: 18px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.templates-layout {
+  display: grid;
+  grid-template-columns: minmax(10rem, 1fr) minmax(0, 2fr);
+  gap: 16px;
+  margin-top: 12px;
+}
+#templates-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+#templates-list button {
+  width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 6px 10px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#templates-list button[aria-current="true"] { border-color: var(--accent-ink); }
+#template-detail { min-width: 0; }
+#templates-new, #template-detail button {
+  min-height: 32px;
+  padding: 4px 10px;
+}
+#template-title { margin: 0 0 8px; }
+#template-preview {
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 10px 0;
+  padding: 10px;
+  min-height: 4rem;
+}
+#templates-back { display: none; }
+#template-form > :is(input, label), #template-body-label, #compose-template-select {
+  display: block;
+  width: 100%;
+}
+#template-form > label, #template-body-label, #compose-template-form > label { margin-top: 8px; }
+#template-edit-status, #compose-template-status { margin: 8px 0; }
+#template-body { min-height: 8rem; max-height: 40vh; }
+#compose-template-open {
+  align-self: flex-start;
+  margin: 4px 8px;
+}
+@media (max-width: 760px) {
+  .templates-layout { display: block; }
+  #templates-panel.template-detail-open #templates-list { display: none; }
+  #templates-back { display: inline-flex; margin-bottom: 8px; }
+}

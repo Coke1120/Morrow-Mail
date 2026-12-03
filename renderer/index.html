@@ -55,6 +55,10 @@
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
         <span class="nav-label">Folders &amp; labels</span>
       </button>
+      <button type="button" class="rail-btn nav-item" id="rail-templates" aria-current="false" aria-label="Templates" data-label="Templates" title="Templates">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"></rect><path d="M9 8h6m-6 4h6m-6 4h4"></path></svg>
+        <span class="nav-label">Templates</span>
+      </button>
       <button type="button" class="rail-btn nav-item" id="rail-calendar" aria-current="false" aria-label="Calendar" data-label="Calendar" title="Calendar">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
           <path fill="currentColor" d="M7 2h2v2h6V2h2v2h3v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4h3V2Zm11 8H6v10h12V10Z" />
@@ -717,6 +721,30 @@
         </div>
       </section>
     </section>
+    <section id="templates-panel" class="primary-space" aria-labelledby="templates-title" hidden>
+      <div class="space-head">
+        <div>
+          <h2 id="templates-title">Templates</h2>
+          <p id="templates-mailbox" class="hint"></p>
+        </div>
+        <button type="button" class="primary" id="templates-new" aria-haspopup="dialog" aria-controls="template-edit">New template</button>
+      </div>
+      <p id="templates-status" role="status"></p>
+      <div class="templates-layout">
+        <ul id="templates-list" aria-label="Saved templates"></ul>
+        <section id="template-detail" aria-labelledby="template-title" hidden>
+          <button type="button" class="ghost" id="templates-back">Back to templates</button>
+          <h3 id="template-title" tabindex="-1"></h3>
+          <p><strong>Email subject</strong> <span id="template-subject"></span></p>
+          <div id="template-preview" aria-label="Message preview" role="region"></div>
+          <div class="row">
+            <button type="button" class="primary" id="template-write">Write email</button>
+            <button type="button" class="ghost" id="template-edit-open" aria-haspopup="dialog" aria-controls="template-edit">Edit</button>
+            <button type="button" class="ghost" id="template-delete" aria-haspopup="dialog">Delete</button>
+          </div>
+        </section>
+      </div>
+    </section>
     <section id="features-panel" class="primary-space" hidden aria-label="Features">
       <div class="space-head">
         <div>
@@ -1118,6 +1146,7 @@
             <label for="compose-subject">Subject</label>
             <input id="compose-subject" type="text" />
           </div>
+          <button type="button" class="ghost field-toggle" id="compose-template-open" aria-haspopup="dialog" aria-controls="compose-template-picker" hidden>Use template…</button>
         </div>
         <ul id="recipient-suggest" class="recipient-suggest" role="listbox" hidden></ul>
         <div class="compose-format-wrap">
@@ -2422,6 +2451,38 @@
         </div>
       </div>
     </dialog>
+    <dialog id="template-edit" aria-labelledby="template-edit-title" aria-describedby="template-edit-mailbox">
+      <form id="template-form">
+        <h2 id="template-edit-title">New template</h2>
+        <p id="template-edit-mailbox" class="hint"></p>
+        <label for="template-name">Template name</label>
+        <input id="template-name" type="text" maxlength="120" required autofocus />
+        <label for="template-email-subject">Email subject</label>
+        <input id="template-email-subject" type="text" maxlength="998" />
+        <span id="template-body-label">Body</span>
+        <div id="template-format" class="compose-format" role="toolbar" aria-label="Formatting" aria-controls="template-body"></div>
+        <div id="template-body" class="compose-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-labelledby="template-body-label" spellcheck="true"></div>
+        <p id="template-edit-status" role="status"></p>
+        <div class="row">
+          <button type="submit" class="primary" id="template-save">Save template</button>
+          <button type="button" class="ghost" id="template-edit-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="compose-template-picker" aria-labelledby="compose-template-title" aria-describedby="compose-template-explain">
+      <div class="dialog-body" id="compose-template-form">
+        <h2 id="compose-template-title">Use template</h2>
+        <p id="compose-template-mailbox" class="hint"></p>
+        <p id="compose-template-explain">Applying a template replaces the subject and body. Recipients and attachments stay in this message.</p>
+        <label for="compose-template-select">Template</label>
+        <select id="compose-template-select"></select>
+        <p id="compose-template-status" role="status"></p>
+        <div class="row">
+          <button type="button" class="primary" id="compose-template-apply" disabled>Replace subject and body</button>
+          <button type="button" class="ghost" id="compose-template-cancel" autofocus>Cancel</button>
+        </div>
+      </div>
+    </dialog>
     <dialog id="confirm" aria-labelledby="confirm-title">
       <form id="confirm-form">
         <h2 id="confirm-title">Confirm</h2>
@@ -2504,6 +2565,7 @@
     <script src="./mail-retrieval.js"></script>
     <script src="./mail-triage.js"></script>
     <script src="./compact-mail.js"></script>
+    <script src="./mail-templates.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

@@ -1,0 +1,307 @@
+(() => {
+  "use strict";
+
+  let pageMailbox;
+  let pageRequest = 0;
+  let selected = null;
+  let edit = null;
+  let picker = null;
+
+  const activeMailbox = () => {
+    const account = selectedAccount();
+    return account && !account.isLocal && !state.allInbox && !state.outbox ? account : null;
+  };
+  const mailboxLabel = account => account.displayEmail || account.email;
+  const status = (id, message = "", error = false) => {
+    const node = $(id);
+    node.textContent = message;
+    node.classList.toggle("error", error);
+  };
+
+  function renderTemplateBody(target, html, preview = false) {
+    const body = document.createDocumentFragment();
+    window.morrowMailSanitizer.append(body, html, "mail-template");
+    if (preview) for (const link of body.querySelectorAll("a[href]")) link.removeAttribute("href");
+    target.replaceChildren(body);
+  }
+
+  function selectTemplate(row, focus = true) {
+    selected = row;
+    $("template-detail").hidden = !row;
+    $("templates-panel").classList.toggle("template-detail-open", !!row);
+    for (const button of $("templates-list").querySelectorAll("button")) {
+      button.setAttribute("aria-current", String(button.dataset.templateId === row?.id));
+    }
+    if (!row) return;
+    $("template-title").textContent = row.name;
+    $("template-subject").textContent = row.subject || "(no subject)";
+    renderTemplateBody($("template-preview"), row.htmlBody, true);
+    if (focus) $("template-title").focus();
+  }
+
+  async function refresh(force = false, selectId = "", focus = false) {
+    const account = activeMailbox();
+    const accountId = account?.id || "";
+    if (!force && accountId === pageMailbox) return;
+    pageMailbox = accountId;
+    const request = ++pageRequest;
+    $("templates-new").disabled = !account;
+    $("templates-mailbox").textContent = account ? mailboxLabel(account) : "Choose a connected mailbox in Mail.";
+    $("templates-list").replaceChildren();
+    selectTemplate(null);
+    status("templates-status", account ? "Loading templates…" : "");
+    if (!account) return;
+    const current = () => request === pageRequest && state.view === "templates" && activeMailbox()?.id === accountId;
+    try {
+      const rows = await call("mail:listTemplates", { accountId });
+      if (!current()) return;
+      const list = $("templates-list");
+      for (const row of rows) {
+        const item = document.createElement("li");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ghost";
+        button.dataset.templateId = row.id;
+        button.textContent = row.name;
+        button.setAttribute("aria-current", "false");
+        button.onclick = () => selectTemplate(row);
+        item.append(button);
+        list.append(item);
+      }
+      status("templates-status", rows.length ? "" : "No saved templates yet.");
+      const row = rows.find(item => item.id === selectId);
+      if (row) selectTemplate(row, focus);
+      else if (focus) (list.querySelector("button") || $("templates-new")).focus();
+    } catch (error) {
+      if (current()) status("templates-status", error.message, true);
+    }
+  }
+
+  function editSnapshot() {
+    return JSON.stringify([$("template-name").value, $("template-email-subject").value, $("template-body").innerHTML]);
+  }
+
+  function openEditor(row, opener) {
+    const account = activeMailbox();
+    if (!account || account.id !== pageMailbox || $("template-edit").open || edit?.busy) return;
+    $("template-edit-title").textContent = row ? "Edit template" : "New template";
+    $("template-edit-mailbox").textContent = mailboxLabel(account);
+    $("template-name").value = row?.name || "";
+    $("template-email-subject").value = row?.subject || "";
+    renderTemplateBody($("template-body"), row?.htmlBody || "");
+    status("template-edit-status");
+    // The modal keeps the edit bound to the mailbox where it was opened.
+    edit = { accountId: account.id, id: row?.id, opener, baseline: editSnapshot() };
+    openDialog("template-edit");
+  }
+
+  async function cancelEditor() {
+    const current = edit;
+    if (!current || current.busy || current.confirming) return;
+    if (editSnapshot() !== current.baseline) {
+      current.confirming = true;
+      const confirmation = askConfirm({
+        title: "Discard template changes?",
+        body: "Your unsaved template changes will be lost.",
+        confirm: "Discard changes", cancel: "Keep editing",
+      });
+      $("confirm-cancel").focus();
+      const result = await confirmation;
+      current.confirming = false;
+      if (!result.ok || edit !== current) return;
+    }
+    current.busy = true;
+    await confirmSettled();
+    await closeDialog("template-edit");
+    if (edit === current) {
+      edit = null;
+      current.opener.focus();
+    }
+  }
+
+  async function saveEditor(event) {
+    event.preventDefault();
+    const current = edit;
+    if (!current || current.busy || current.confirming) return;
+    const save = $("template-save");
+    const editor = $("template-body");
+    current.busy = true;
+    save.disabled = true;
+    $("template-edit-cancel").disabled = true;
+    $("template-name").readOnly = $("template-email-subject").readOnly = true;
+    editor.contentEditable = "false";
+    try {
+      if (editor.innerHTML.length > 100000) throw new Error("Keep the formatted message under 100,000 characters.");
+      const saved = await call("mail:saveTemplate", {
+        accountId: current.accountId, id: current.id,
+        name: $("template-name").value.trim(), subject: $("template-email-subject").value,
+        htmlBody: window.morrowComposeFormat.capture(editor, "mail-template"),
+      });
+      await closeDialog("template-edit");
+      if (edit === current) edit = null;
+      if (state.view === "templates" && activeMailbox()?.id === current.accountId) await refresh(true, saved.id, true);
+    } catch (error) {
+      status("template-edit-status", error.message, true);
+    } finally {
+      current.busy = false;
+      save.disabled = false;
+      $("template-edit-cancel").disabled = false;
+      $("template-name").readOnly = $("template-email-subject").readOnly = false;
+      editor.contentEditable = "true";
+    }
+  }
+
+  async function deleteTemplate() {
+    const row = selected;
+    const accountId = pageMailbox;
+    if (!row || activeMailbox()?.id !== accountId) return;
+    const confirmation = askConfirm({
+      title: "Delete template?",
+      body: `Delete “${row.name}” from ${$("templates-mailbox").textContent}?`,
+      confirm: "Delete template", cancel: "Cancel",
+    });
+    $("confirm-cancel").focus();
+    const answer = await confirmation;
+    await confirmSettled();
+    if (!answer.ok) {
+      if (selected === row) $("template-delete").focus();
+      return;
+    }
+    try {
+      await call("mail:deleteTemplate", { accountId, id: row.id });
+      if (state.view === "templates" && activeMailbox()?.id === accountId) await refresh(true, "", true);
+    } catch (error) {
+      if (state.view === "templates" && activeMailbox()?.id === accountId) status("templates-status", error.message, true);
+    }
+  }
+
+  async function writeEmail() {
+    const row = selected;
+    const accountId = pageMailbox;
+    if (!row || activeMailbox()?.id !== accountId) return;
+    const holder = document.createElement("div");
+    renderTemplateBody(holder, row.htmlBody);
+    try {
+      await presentCompose({
+        kind: "new", accountId, subject: row.subject,
+        body: plainFromComposeHtml(holder.innerHTML), htmlBody: holder.innerHTML,
+        skipRecipientDefaults: true, fromMailTemplate: true,
+      });
+    } catch (error) {
+      status("templates-status", error.message, true);
+    }
+  }
+
+  const reload = () => refresh(true, selected?.id);
+
+  function wirePage() {
+    $("rail-templates").onclick = () => {
+      showPrimary("templates", "templates-panel");
+      reload();
+    };
+    $("templates-new").onclick = event => openEditor(null, event.currentTarget);
+    $("template-edit-open").onclick = event => openEditor(selected, event.currentTarget);
+    $("template-delete").onclick = deleteTemplate;
+    $("template-write").onclick = writeEmail;
+    $("templates-back").onclick = () => {
+      const id = selected?.id;
+      selectTemplate(null);
+      ([...$("templates-list").querySelectorAll("button")].find(button => button.dataset.templateId === id) || $("templates-new")).focus();
+    };
+    const toolbar = $("template-format");
+    for (const command of ["bold", "italic", "underline", "insertUnorderedList", "insertOrderedList"]) {
+      const button = $("compose-format").querySelector(`button[data-command="${command}"]`);
+      if (button) toolbar.append(button.cloneNode(true));
+    }
+    const editor = $("template-body");
+    bindRichEditor(toolbar, editor, null, "mail-template");
+    editor.addEventListener("drop", event => event.preventDefault());
+    $("template-form").onsubmit = saveEditor;
+    $("template-edit-cancel").onclick = cancelEditor;
+    $("template-edit").oncancel = event => {
+      event.preventDefault();
+      cancelEditor();
+    };
+  }
+
+  function composeTemplateOwner() {
+    const account = composeAccount();
+    const meta = state.composeMeta;
+    if (!$("compose").open || !account || meta.kind !== "new" || state.draftId || state.botDraftReview
+        || state.composeInitializing || state.composeIdentityError || !state.composeIdentity
+        || state.composePending || state.composeQueued || state.draftWrite?.pending) return "";
+    return JSON.stringify([state.composeSession, account.id, account.bodyEpoch, meta.fromAddress]);
+  }
+
+  function syncComposeButton() {
+    const button = $("compose-template-open");
+    if (!button) return;
+    button.hidden = state.composeMeta?.kind !== "new" || !!state.draftId || !!state.botDraftReview;
+    button.disabled = !composeTemplateOwner();
+  }
+
+  async function openPicker() {
+    const owner = composeTemplateOwner();
+    if (!owner || $("compose-template-picker").open) return;
+    const account = composeAccount();
+    const current = { owner, rows: [] };
+    picker = current;
+    $("compose-template-mailbox").textContent = mailboxLabel(account);
+    const select = $("compose-template-select");
+    select.replaceChildren();
+    select.disabled = true;
+    $("compose-template-apply").disabled = true;
+    status("compose-template-status", "Loading templates…");
+    openDialog("compose-template-picker");
+    try {
+      const rows = await call("mail:listTemplates", { accountId: account.id });
+      if (picker !== current || !$("compose-template-picker").open) return;
+      if (composeTemplateOwner() !== owner) throw new Error("The sender changed. Close this picker and choose a template again.");
+      current.rows = rows;
+      for (const row of rows) select.append(option(row.id, row.name));
+      select.disabled = $("compose-template-apply").disabled = !rows.length;
+      status("compose-template-status", rows.length ? "" : "No saved templates for this mailbox.");
+    } catch (error) {
+      if (picker === current) status("compose-template-status", error.message, true);
+    }
+  }
+
+  function closePicker() {
+    picker = null;
+    releaseClosingDialog($("compose-template-picker"));
+    $("compose-template-open").focus();
+  }
+
+  function applyPicker() {
+    if (!picker || !$("compose-template-picker").open) return;
+    if (composeTemplateOwner() !== picker.owner) {
+      status("compose-template-status", "The sender changed. Close this picker and choose a template again.", true);
+      return;
+    }
+    const row = picker.rows.find(item => item.id === $("compose-template-select").value);
+    if (!row) return;
+    renderTemplateBody($("compose-editor"), row.htmlBody);
+    $("compose-subject").value = row.subject;
+    const signature = $("signature");
+    const chosen = !signature.hidden && state.signatures.find(item => String(item.id) === signature.value);
+    state.signatureText = signaturePlain(chosen);
+    state.signatureHtml = signatureMarkup(chosen);
+    updateComposeSignatureNode(state.signatureText, state.signatureHtml);
+    state.composeInputVersions.subject += 1;
+    state.composeInputVersions.body += 1;
+    syncComposePlainFromEditor();
+    closePicker();
+  }
+
+  function wireCompose() {
+    $("compose-template-open").onclick = openPicker;
+    $("compose-template-apply").onclick = applyPicker;
+    $("compose-template-cancel").onclick = closePicker;
+    $("compose-template-picker").addEventListener("cancel", event => {
+      event.preventDefault();
+      closePicker();
+    });
+  }
+
+  window.morrowMailTemplates = { refresh, reload, wirePage, wireCompose, syncComposeButton, closePicker };
+})();
