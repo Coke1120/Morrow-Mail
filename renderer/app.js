@@ -11743,7 +11743,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (!current() || (draftPdf && task?.cancelRequested)) return;
   if (isMessage) {
     if (task?.cancelRequested) return;
-    window.morrowAttachedMessage.render($("attachment-preview-message"), data, date => shownWhen(date, true));
+    window.morrowAttachedMessage.render($("attachment-preview-message"), data, date => shownWhen(new Date(date), true));
     if (status) status.hidden = true;
     return;
   }
