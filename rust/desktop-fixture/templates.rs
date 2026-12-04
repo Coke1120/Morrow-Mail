@@ -14,6 +14,10 @@ const ROWS: &str = r#"[
   {"id":"alpha","name":"alpha","subject":"多語 🌱","htmlBody":"<p><strong>Two &amp; 三</strong></p>"},
   {"id":"zulu","name":"Zulu","subject":"Plain","htmlBody":"<p>One</p>"}
 ]"#;
+const ACCOUNT_ID: &str = "populated";
+const INBOX_ID: &str = "fixture-inbox";
+const ARCHIVE_ID: &str = "fixture-archive";
+const MESSAGE_ID: &str = "fixture-message";
 
 pub struct Desktop {
     templates: PathBuf,
@@ -127,6 +131,14 @@ impl Desktop {
 
     fn invoke(&mut self, request: Request) -> Result<Value, &'static str> {
         let success = |data| json!({ "success": true, "data": data });
+        let summary = || {
+            json!({
+                "id": MESSAGE_ID, "accountId": ACCOUNT_ID, "folderId": ARCHIVE_ID,
+                "subject": "Native fixture message", "from": "sender@example.test",
+                "date": "2026-01-01T12:00:00Z", "unread": false, "hasBody": true
+            })
+        };
+        let payload = request.payload.as_ref().unwrap_or(&Value::Null);
         let fixture = match request.channel.as_str() {
             "mail:listTemplates" => {
                 let mailbox = serde_json::from_value(request.payload.unwrap_or(Value::Null)).ok();
@@ -135,8 +147,31 @@ impl Desktop {
                     .ok_or("Templates helper failed");
             }
             "mail:listAccounts" => success(json!([{
-                "id": "populated", "email": "populated@example.test", "profile": "custom", "folders": []
+                "id": ACCOUNT_ID, "email": "populated@example.test", "profile": "custom",
+                "folders": { "primary": [
+                    { "id": INBOX_ID, "name": "Fixture Inbox", "wellKnownName": "inbox" },
+                    { "id": ARCHIVE_ID, "name": "Fixture Archive", "wellKnownName": "archive" }
+                ] }
             }])),
+            "mail:listFromCache" => {
+                let emails = match (payload["accountId"].as_str(), payload["folderId"].as_str()) {
+                    (Some(ACCOUNT_ID), Some(INBOX_ID)) => vec![],
+                    (Some(ACCOUNT_ID), Some(ARCHIVE_ID)) => vec![summary()],
+                    _ => return Err("Unknown fixture folder"),
+                };
+                success(json!({ "emails": emails, "total": emails.len(), "initialSyncDone": true }))
+            }
+            "mail:openEmail" => {
+                if payload["accountId"].as_str() != Some(ACCOUNT_ID)
+                    || payload["emailId"].as_str() != Some(MESSAGE_ID)
+                {
+                    return Err("Unknown fixture message");
+                }
+                let mut email = summary();
+                email["textBody"] = json!("Synthetic Reader body — 多語 🌱");
+                email["bodyComplete"] = json!(true);
+                success(json!({ "email": email, "isThread": false, "threadMessages": [] }))
+            }
             "mail:listImapSmtpPresets" => success(json!([])),
             "mail:localFolders" if self.dev_profile.is_some() => {
                 let profile = self

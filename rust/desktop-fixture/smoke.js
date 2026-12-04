@@ -47,6 +47,41 @@ await syncRead();
 await wait(() => state.sync !== secondSync, "Renderer's listener was removed");
 assert(delivered.length === 3, "Removed listener received a sync event");
 
+const mailRow = '#message-list [data-account-id="populated"][data-folder-id="fixture-archive"][data-email-id="fixture-message"] button.message';
+const folder = document.querySelector('#folders button[data-account-id="populated"][data-folder-id="fixture-archive"]');
+assert(visible(folder) && !folder.hasAttribute("aria-current") && !document.querySelector(mailRow),
+  "Expected the fixture Archive to be visible and unopened");
+folder.click();
+const row = await wait(() => {
+  const button = document.querySelector(mailRow);
+  return visible(button) && button;
+}, "Fixture mail row did not render");
+assert(!row.classList.contains("unread"), "Fixture mail row is unread");
+assert(!document.querySelector('#reader [aria-label="Message body"]'), "Reader opened before the row click");
+row.click();
+const body = await wait(() => {
+  const element = document.querySelector('#reader .body.is-plain[aria-label="Message body"]');
+  return visible(element) && element;
+}, "Fixture Reader body did not render");
+assert(body.innerText === "Synthetic Reader body — 多語 🌱", "Fixture Reader body mismatch");
+
+assert(document.querySelector('#folders button[aria-current="true"]')?.dataset.folderId === "fixture-archive",
+  "Fixture Archive was not selected");
+const listPayload = { accountId: "populated", folderId: "fixture-archive" };
+const openPayload = { accountId: "populated", emailId: "fixture-message" };
+const page = await morrow.invoke("mail:listFromCache", listPayload);
+const summary = page.data?.emails?.[0];
+assert(page.success && summary?.id === openPayload.emailId && summary.unread === false &&
+  !("textBody" in summary) && !("htmlBody" in summary), "Fixture list summary mismatch");
+assert(await rejection("mail:listFromCache", { ...listPayload, accountId: "other" }) === "Unknown fixture folder" &&
+  await rejection("mail:listFromCache", { ...listPayload, folderId: "other" }) === "Unknown fixture folder",
+  "Unexpected fixture folder admitted");
+assert(await rejection("mail:openEmail", { ...openPayload, accountId: "other" }) === "Unknown fixture message" &&
+  await rejection("mail:openEmail", { ...openPayload, emailId: "other" }) === "Unknown fixture message",
+  "Unexpected fixture message admitted");
+assert(await rejection("mail:listFromNetwork", listPayload) === "Unsupported channel", "Network list admitted");
+assert(await rejection("mail:markRead", { ...openPayload, isRead: true }) === "Unsupported channel", "Read-state write admitted");
+
 const rail = document.querySelector("#rail-templates");
 assert(visible(rail), "Templates control is hidden");
 rail.click();
@@ -75,4 +110,4 @@ assert(await rejection("mail:listTemplates", { accountId: "x".repeat(4096) }) ==
   "Oversized bridge request admitted");
 assert(await rejection("mail:saveTemplate", {}) === "Unsupported channel", "Write admitted");
 assert(await rejection("morrow:configGetUnknown", {}) === "Unsupported channel", "Unknown read admitted");
-return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels";
+return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (sidebar folder, selected mail, exact body)";
