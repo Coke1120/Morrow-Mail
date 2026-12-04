@@ -140,6 +140,11 @@
         return;
     }
     reply(result[@"value"], result[@"error"]);
+    if (result[@"syncStatus"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowFixtureSyncStatus(data)"
+            arguments:@{@"data": result[@"syncStatus"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(__unused WKNavigation *)navigation {
@@ -178,16 +183,19 @@ int main(int argc, const char *argv[]) {
         host.root = [NSFileManager.defaultManager stringWithFileSystemRepresentation:argv[1]
             length:strlen(argv[1])];
         NSString *scripts = [host.root stringByAppendingPathComponent:@"rust/desktop-macos/src"];
-        host.preload = [NSString stringWithContentsOfFile:[scripts stringByAppendingPathComponent:@"preload.js"]
+        NSString *preload = [NSString stringWithContentsOfFile:[scripts stringByAppendingPathComponent:@"preload.js"]
+            encoding:NSUTF8StringEncoding error:nil];
+        NSString *events = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:@"rust/desktop-fixture/events.js"]
             encoding:NSUTF8StringEncoding error:nil];
         if (argc == 3) {
             host.smoke = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:@"rust/desktop-fixture/smoke.js"]
                 encoding:NSUTF8StringEncoding error:nil];
         }
-        if (!host.preload.length || (argc == 3 && !host.smoke.length)) {
+        if (!preload.length || !events.length || (argc == 3 && !host.smoke.length)) {
             fprintf(stderr, "Unable to read WKWebView fixture scripts\n");
             return 1;
         }
+        host.preload = [NSString stringWithFormat:@"(() => {\n%@\n%@\n})();", events, preload];
         host.status = argc == 3 ? 1 : 0;
         app.delegate = host;
         [app run];

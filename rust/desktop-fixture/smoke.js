@@ -15,6 +15,35 @@ const rejection = (channel, payload) => morrow.invoke(channel, payload).then(
 assert(document.title === "Morrow Mail" && typeof boot === "function", "Expected the real renderer");
 await wait(() => typeof notificationShellReady !== "undefined" && notificationShellReady, "Renderer did not boot");
 assert(!document.querySelector("dialog[open]"), "A dialog is covering the renderer");
+
+const delivered = [];
+const listener = data => delivered.push(data);
+const unsubscribe = morrow.on("mail:syncStatus", listener);
+const unsubscribeOther = morrow.on("mail:syncStatus", listener);
+let unsupportedEvents = 0;
+const unsubscribeUnsupported = morrow.on("mail:emailsUpdated", () => unsupportedEvents++);
+const syncRead = () => morrow.invoke("mail:getSyncStatus");
+const previousSync = state.sync;
+const syncReply = await syncRead();
+assert(syncReply.success && syncReply.data === null, "Sync status read reply changed");
+await wait(() => state.sync !== previousSync && delivered.length > 0, "Sync event did not reach the renderer");
+assert(delivered.length === 2 && delivered.every(data => data.accountId === "populated" &&
+  data.state === "done" && data.message === "Fixture folder checked"), "Sync event delivery mismatch");
+assert(state.sync !== previousSync && state.sync.message === "Fixture folder checked",
+  "Renderer did not apply the sync event");
+unsubscribe();
+unsubscribe();
+const firstSync = state.sync;
+await syncRead();
+await wait(() => state.sync !== firstSync, "Sync event stopped after one unsubscribe");
+assert(delivered.length === 3 && unsupportedEvents === 0, "Unsubscribe or event allowlist mismatch");
+unsubscribeOther();
+unsubscribeUnsupported();
+const secondSync = state.sync;
+await syncRead();
+await wait(() => state.sync !== secondSync, "Renderer's listener was removed");
+assert(delivered.length === 3, "Removed listener received a sync event");
+
 const rail = document.querySelector("#rail-templates");
 assert(visible(rail), "Templates control is hidden");
 rail.click();
@@ -43,4 +72,4 @@ assert(await rejection("mail:listTemplates", { accountId: "x".repeat(4096) }) ==
   "Oversized bridge request admitted");
 assert(await rejection("mail:saveTemplate", {}) === "Unsupported channel", "Write admitted");
 assert(await rejection("morrow:configGetUnknown", {}) === "Unsupported channel", "Unknown read admitted");
-return "Templates: visible rows, Unicode/HTML preview, empty list, mailbox error, invalid mailbox and rejected unsupported channels";
+return "Sync status: renderer delivery and unsubscribe; Templates: visible rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels";
