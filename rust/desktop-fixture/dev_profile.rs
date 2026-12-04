@@ -98,6 +98,10 @@ pub fn open_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
             | "local-folders.sqlite-journal"
             | "local-folders.sqlite-wal"
             | "local-folders.sqlite-shm"
+            | "templates.sqlite"
+            | "templates.sqlite-journal"
+            | "templates.sqlite-wal"
+            | "templates.sqlite-shm"
     ) {
         return Err(invalid_file(filename));
     }
