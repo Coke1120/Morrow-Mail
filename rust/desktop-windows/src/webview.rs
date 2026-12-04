@@ -1,4 +1,4 @@
-use crate::templates::Desktop;
+use crate::{dev_profile::LaunchMode, templates::Desktop};
 use std::{
     borrow::Cow,
     env, fs,
@@ -79,18 +79,15 @@ fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'stati
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let usage = "usage: morrow-desktop-windows REPO_ROOT [--smoke]";
+    let usage = "usage: morrow-desktop-windows REPO_ROOT [--smoke | --dev-profile DIRECTORY]";
     let mut args = env::args_os().skip(1);
     let root = args
         .next()
         .map(PathBuf::from)
         .ok_or(usage)?
         .canonicalize()?;
-    let smoke = match args.next().as_deref() {
-        None => false,
-        Some(flag) if flag == "--smoke" && args.next().is_none() => true,
-        _ => return Err(usage.into()),
-    };
+    let mode = LaunchMode::parse(args).ok_or(usage)?;
+    let smoke = matches!(mode, LaunchMode::Smoke);
     if !root.join("renderer/features-catalog.js").is_file() {
         return Err("Generate the features catalog before opening the renderer".into());
     }
@@ -99,7 +96,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Build both binaries in rust/desktop-windows".into());
     }
 
-    let mut desktop = Desktop::new(templates, smoke.then_some(root.as_path()));
+    let mut desktop = Desktop::new(templates, &root, mode)?;
     let mut event_loop = EventLoopBuilder::<(u64, String)>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Morrow Mail — native fixture")
