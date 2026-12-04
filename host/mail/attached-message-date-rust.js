@@ -1,16 +1,32 @@
 "use strict";
 
 const { execFile } = require("node:child_process");
-const { isAbsolute } = require("node:path");
+const { statSync } = require("node:fs");
+const { isAbsolute, join } = require("node:path");
 const { pipeline } = require("node:stream/promises");
 
 const MAX_BYTES = 256 * 1024;
 const MARKER = Buffer.from("EMD1");
 
+function attachedMessageDateExecutable() {
+  const configured = process.env.MORROW_RUST_ATTACHED_MESSAGE_DATE;
+  if (configured !== undefined) return isAbsolute(configured) ? configured : undefined;
+  if (!process.versions.electron || !isAbsolute(process.resourcesPath || "") || !require("electron").app.isPackaged) return;
+
+  const name = process.platform === "win32" ? "morrow-attached-message-date.exe" : "morrow-attached-message-date";
+  const bundled = join(process.resourcesPath, "morrow-rust", name);
+  try {
+    if (statSync(bundled, { throwIfNoEntry: false })?.isFile()) return bundled;
+  } catch {
+    // An inaccessible bundled helper leaves the JavaScript fallback in charge.
+  }
+}
+
 async function unfoldAttachedMessageDate(value, deadline, signal) {
   signal.throwIfAborted();
-  const executable = process.env.MORROW_RUST_ATTACHED_MESSAGE_DATE;
-  if (!executable || !isAbsolute(executable) || executable.includes("\0") || value.length * 2 > MAX_BYTES) return;
+  if (value.length * 2 > MAX_BYTES) return;
+  const executable = attachedMessageDateExecutable();
+  if (!executable || executable.includes("\0")) return;
 
   const input = Buffer.from(value, "utf16le");
   const timeout = Math.min(250, Math.floor(deadline - performance.now()));
