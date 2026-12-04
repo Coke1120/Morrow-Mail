@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+#[path = "../../desktop-fixture/dev_profile.rs"]
+mod dev_profile;
 #[path = "../../desktop-fixture/templates.rs"]
 mod templates;
 
+use dev_profile::LaunchMode;
 use std::{
     env,
     io::{self, BufRead, BufReader, Write},
@@ -21,23 +24,22 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> 
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str =
-        "usage: morrow-desktop-macos [REPO_ROOT] [--smoke] (REPO_ROOT required outside a bundle)";
+    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY] (REPO_ROOT required outside a bundle)";
     let executable = env::current_exe()?;
     let bundle_dir = executable
         .parent()
         .filter(|dir| dir.ends_with("Contents/MacOS"));
     let mut args = env::args_os().skip(1).peekable();
-    let root = if args.peek().is_some_and(|arg| arg != "--smoke") {
+    let root = if args
+        .peek()
+        .is_some_and(|arg| arg != "--smoke" && arg != "--dev-profile")
+    {
         args.next().map(PathBuf::from)
     } else {
         bundle_dir.map(|dir| dir.join("../Resources"))
     };
-    let smoke = match args.next().as_deref() {
-        None => false,
-        Some(flag) if flag == "--smoke" && args.next().is_none() => true,
-        _ => return Err(USAGE.into()),
-    };
+    let mode = LaunchMode::parse(args).ok_or(USAGE)?;
+    let smoke = matches!(mode, LaunchMode::Smoke);
     let root = root.ok_or(USAGE)?.canonicalize()?;
     if !root.join("renderer/features-catalog.js").is_file() {
         return Err("Generate the features catalog before opening the renderer".into());
@@ -46,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !templates.is_file() {
         return Err("Build both binaries in rust/desktop-macos".into());
     }
-    let mut desktop = Desktop::new(templates, smoke.then_some(root.as_path()));
+    let mut desktop = Desktop::new(templates, &root, mode)?;
     let adapter = match bundle_dir {
         Some(dir) => dir.join("morrow-webview"),
         None => PathBuf::from(concat!(env!("OUT_DIR"), "/morrow-webview")),

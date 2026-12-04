@@ -1,8 +1,9 @@
+use crate::dev_profile::{self, LaunchMode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -32,22 +33,28 @@ struct TemplateMailbox {
 }
 
 impl Desktop {
-    pub fn new(templates: PathBuf, smoke_root: Option<&Path>) -> Self {
-        let theme = smoke_root.map(|root| {
-            let settings = fs::read(root.join("rust/desktop-fixture/profile/settings.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            match settings.as_ref().and_then(|value| value["theme"].as_str()) {
-                Some(theme) if theme.trim().eq_ignore_ascii_case("dark") => "dark",
-                _ => "light",
+    pub fn new(templates: PathBuf, root: &Path, mode: LaunchMode) -> io::Result<Self> {
+        let theme = match mode {
+            LaunchMode::Default => None,
+            LaunchMode::Smoke => {
+                let settings = fs::read(root.join("rust/desktop-fixture/profile/settings.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                Some(
+                    match settings.as_ref().and_then(|value| value["theme"].as_str()) {
+                        Some(theme) if theme.trim().eq_ignore_ascii_case("dark") => "dark",
+                        _ => "light",
+                    },
+                )
             }
-        });
-        Self {
+            LaunchMode::DevProfile(path) => Some(dev_profile::read_theme(&path)?),
+        };
+        Ok(Self {
             templates,
             theme,
             fixture_reads: 0,
             rust_reads: 0,
-        }
+        })
     }
 
     pub fn reply(&mut self, request: &str) -> Value {
