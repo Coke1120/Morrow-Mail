@@ -1,0 +1,283 @@
+{
+  "sourceSha": "ef95b46f4353f8edffcf179a2a896c0d144d994f",
+  "measuredOn": "2026-12-04",
+  "host": {
+    "model": "Mac16,10",
+    "cpu": "Apple M4",
+    "memoryGiB": 32,
+    "os": "macOS 27.0.1 (26A434)",
+    "arch": "arm64"
+  },
+  "startup": [
+    [
+      {
+        "profile": "fresh",
+        "loadMs": 10867,
+        "mainRssBytes": 217972736,
+        "processes": [
+          {
+            "type": "Browser",
+            "workingSetKiB": 212864
+          },
+          {
+            "type": "GPU",
+            "workingSetKiB": 78928
+          },
+          {
+            "type": "Utility",
+            "workingSetKiB": 44880
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 93824
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 131200
+          }
+        ],
+        "versions": {
+          "electron": "33.4.11",
+          "node": "20.18.3",
+          "chrome": "130.0.6723.191"
+        }
+      },
+      {
+        "profile": "restart",
+        "loadMs": 780,
+        "mainRssBytes": 217759744,
+        "processes": [
+          {
+            "type": "Browser",
+            "workingSetKiB": 212656
+          },
+          {
+            "type": "GPU",
+            "workingSetKiB": 79456
+          },
+          {
+            "type": "Utility",
+            "workingSetKiB": 44672
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 93360
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 130832
+          }
+        ],
+        "versions": {
+          "electron": "33.4.11",
+          "node": "20.18.3",
+          "chrome": "130.0.6723.191"
+        }
+      }
+    ],
+    [
+      {
+        "profile": "fresh",
+        "loadMs": 1866,
+        "mainRssBytes": 219774976,
+        "processes": [
+          {
+            "type": "Browser",
+            "workingSetKiB": 214640
+          },
+          {
+            "type": "GPU",
+            "workingSetKiB": 83200
+          },
+          {
+            "type": "Utility",
+            "workingSetKiB": 44752
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 93232
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 130864
+          }
+        ],
+        "versions": {
+          "electron": "33.4.11",
+          "node": "20.18.3",
+          "chrome": "130.0.6723.191"
+        }
+      },
+      {
+        "profile": "restart",
+        "loadMs": 671,
+        "mainRssBytes": 217694208,
+        "processes": [
+          {
+            "type": "Browser",
+            "workingSetKiB": 212592
+          },
+          {
+            "type": "GPU",
+            "workingSetKiB": 83040
+          },
+          {
+            "type": "Utility",
+            "workingSetKiB": 44592
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 93344
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 130976
+          }
+        ],
+        "versions": {
+          "electron": "33.4.11",
+          "node": "20.18.3",
+          "chrome": "130.0.6723.191"
+        }
+      }
+    ],
+    [
+      {
+        "profile": "fresh",
+        "loadMs": 706,
+        "mainRssBytes": 220381184,
+        "processes": [
+          {
+            "type": "Browser",
+            "workingSetKiB": 215216
+          },
+          {
+            "type": "GPU",
+            "workingSetKiB": 83248
+          },
+          {
+            "type": "Utility",
+            "workingSetKiB": 44768
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 93376
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 130976
+          }
+        ],
+        "versions": {
+          "electron": "33.4.11",
+          "node": "20.18.3",
+          "chrome": "130.0.6723.191"
+        }
+      },
+      {
+        "profile": "restart",
+        "loadMs": 663,
+        "mainRssBytes": 216825856,
+        "processes": [
+          {
+            "type": "Browser",
+            "workingSetKiB": 211744
+          },
+          {
+            "type": "GPU",
+            "workingSetKiB": 82896
+          },
+          {
+            "type": "Utility",
+            "workingSetKiB": 44656
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 93440
+          },
+          {
+            "type": "Tab",
+            "workingSetKiB": 130896
+          }
+        ],
+        "versions": {
+          "electron": "33.4.11",
+          "node": "20.18.3",
+          "chrome": "130.0.6723.191"
+        }
+      }
+    ]
+  ],
+  "retrieval": [
+    {
+      "inboxListMs": 56.76,
+      "attachmentFilterMs": 6.69,
+      "pageTwoMs": 33.18,
+      "localSearchMs": 4.66,
+      "page33RevealMs": 402.63
+    },
+    {
+      "inboxListMs": 53.01,
+      "attachmentFilterMs": 5.92,
+      "pageTwoMs": 50.67,
+      "localSearchMs": 5.51,
+      "page33RevealMs": 320.32
+    }
+  ],
+  "mail": {
+    "node": "v26.13.1",
+    "platform": "darwin",
+    "arch": "arm64",
+    "profile": {
+      "count": 10000,
+      "threadCount": 256,
+      "bodyBytes": 4096,
+      "threadBytes": 65536,
+      "openId": "performance-10000"
+    },
+    "iterations": 12,
+    "materializedBodyBytes": {
+      "list200": 0,
+      "threadHeaders": 0
+    },
+    "maxSampledRssMiB": 493.5,
+    "samples": [
+      {
+        "name": "cached-list-200",
+        "rounds": 12,
+        "p50Ms": 6.85,
+        "p95Ms": 7.74,
+        "maxMs": 7.74
+      },
+      {
+        "name": "thread-headers",
+        "rounds": 12,
+        "p50Ms": 8.43,
+        "p95Ms": 8.9,
+        "maxMs": 8.9
+      },
+      {
+        "name": "cached-message-open",
+        "rounds": 12,
+        "p50Ms": 8.83,
+        "p95Ms": 9.33,
+        "maxMs": 9.33
+      },
+      {
+        "name": "reopen-and-first-list",
+        "rounds": 3,
+        "p50Ms": 1818.12,
+        "p95Ms": 6277.92,
+        "maxMs": 6277.92
+      },
+      {
+        "name": "unchanged-sync-40",
+        "rounds": 12,
+        "p50Ms": 72.76,
+        "p95Ms": 1040.24,
+        "maxMs": 1040.24
+      }
+    ],
+    "limits": "Synthetic host/SQLite calls on this machine; no Electron rendering, actual Mac profiling, Keychain or provider timing. Sampled RSS is not a peak-memory measurement. Reopen uses a warm OS cache."
+  }
+}
