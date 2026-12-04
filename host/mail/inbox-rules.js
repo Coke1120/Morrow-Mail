@@ -1,4 +1,5 @@
 const { apiJson, safeNext, isRateLimit } = require("./provider-http");
+const { matchBatch } = require("./inbox-rules-rust");
 
 const GMAIL_FILTERS = "https://gmail.googleapis.com/gmail/v1/users/me/settings/filters";
 const GRAPH_RULES = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messageRules";
@@ -528,25 +529,47 @@ function contains(value, needle) {
   return textOf(value).toLowerCase().includes(String(needle).toLowerCase());
 }
 
-function messageHasAttachment(message) {
-  const row = message || {};
+const sender = (row) => row.from || row.from_addr;
+const recipients = (row) =>
+  `${textOf(row.to != null ? row.to : row.to_json)} ${textOf(row.cc != null ? row.cc : row.cc_json)}`;
+const searchableText = (row) => `${row.subject || ""} ${row.snippet || ""} ${row.textBody || row.text_body || ""}`;
+const matchFields = [
+  ["from", sender],
+  ["to", recipients],
+  ["subject", (row) => row.subject],
+  ["text", searchableText],
+];
+
+function messageHasAttachment(row) {
   return row.hasAttachments === true || row.hasAttachments === 1 || row.has_attachments === 1;
 }
 
 function matches(rule, message) {
   const row = message || {};
   const match = rule && rule.match ? rule.match : {};
-  if (match.from && !contains(row.from || row.from_addr, match.from)) return false;
-  if (match.to && !contains(`${textOf(row.to != null ? row.to : row.to_json)} ${textOf(row.cc != null ? row.cc : row.cc_json)}`, match.to)) {
-    return false;
-  }
+  if (match.from && !contains(sender(row), match.from)) return false;
+  if (match.to && !contains(recipients(row), match.to)) return false;
   if (match.subject && !contains(row.subject, match.subject)) return false;
-  if (match.text && !contains(`${row.subject || ""} ${row.snippet || ""} ${row.textBody || row.text_body || ""}`, match.text)) {
-    return false;
-  }
+  if (match.text && !contains(searchableText(row), match.text)) return false;
   if (match.hasAttachment === true && !messageHasAttachment(row)) return false;
   if (match.hasAttachment === false && messageHasAttachment(row)) return false;
   return true;
+}
+
+function encodeRule(rule) {
+  const match = rule.match || {};
+  return [
+    matchFields.map(([key]) => match[key] ? String(match[key]).toLowerCase() : ""),
+    typeof match.hasAttachment === "boolean" ? match.hasAttachment : null,
+  ];
+}
+
+function encodeMessage(message, fields) {
+  const row = message || {};
+  return [
+    matchFields.map(([, read], index) => fields.has(index) ? textOf(read(row)).toLowerCase() : ""),
+    messageHasAttachment(row),
+  ];
 }
 
 function ruleEnabled(rule) {
@@ -558,14 +581,21 @@ function planImap(rules, messages) {
     .filter(ruleEnabled)
     .slice()
     .sort((a, b) => (Number(a.position) || 0) - (Number(b.position) || 0));
+  const rows = Array.isArray(messages) ? messages : [];
+  const batch = matchBatch(ordered, rows, encodeRule, encodeMessage);
   const steps = [];
-  for (const message of Array.isArray(messages) ? messages : []) {
+  for (let messageIndex = 0; messageIndex < rows.length; messageIndex += 1) {
+    const message = rows[messageIndex];
     const uid = Number(message && message.uid) || 0;
     if (uid <= 0) continue;
-    for (const rule of ordered) {
+    for (let ruleIndex = 0; ruleIndex < ordered.length; ruleIndex += 1) {
+      const rule = ordered[ruleIndex];
       const since = Number(rule.sinceUid) || 0;
       if (uid <= since) continue;
-      if (!matches(rule, message)) continue;
+      const matched = batch
+        ? batch[messageIndex * ordered.length + ruleIndex] === "1"
+        : matches(rule, message);
+      if (!matched) continue;
       const actions = rule.actions || {};
       steps.push({
         uid,
