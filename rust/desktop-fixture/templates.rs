@@ -1,4 +1,4 @@
-use crate::dev_profile::{self, LaunchMode};
+use crate::dev_profile::{self, LaunchMode, MailView};
 #[path = "cached_mail.rs"]
 mod cached_mail;
 #[path = "local_folders.rs"]
@@ -39,6 +39,7 @@ pub struct Desktop {
     conversation_view: Option<bool>,
     date_format: Option<&'static str>,
     time_format: Option<&'static str>,
+    mail_view: Option<MailView>,
     reader_seed: Option<Value>,
     fixture_reads: usize,
     rust_reads: usize,
@@ -63,6 +64,7 @@ impl Desktop {
         let mut conversation_view = None;
         let mut date_format = None;
         let mut time_format = None;
+        let mut mail_view = None;
         let theme = match mode {
             LaunchMode::Default => None,
             LaunchMode::Smoke => {
@@ -77,19 +79,14 @@ impl Desktop {
                 )
             }
             LaunchMode::DevProfile(path) => {
-                let (
-                    theme,
-                    snooze_enabled,
-                    conversation_enabled,
-                    saved_date_format,
-                    saved_time_format,
-                ) = dev_profile::read_settings(&path)?;
-                snooze = Some(snooze_enabled);
-                conversation_view = Some(conversation_enabled);
-                date_format = Some(saved_date_format);
-                time_format = Some(saved_time_format);
+                let settings = dev_profile::read_settings(&path)?;
+                snooze = Some(settings.snooze);
+                conversation_view = Some(settings.conversation_view);
+                date_format = Some(settings.date_format);
+                time_format = Some(settings.time_format);
+                mail_view = Some(settings.mail_view);
                 dev_profile = Some(path);
-                Some(theme)
+                Some(settings.theme)
             }
         };
         Ok(Self {
@@ -100,6 +97,7 @@ impl Desktop {
             conversation_view,
             date_format,
             time_format,
+            mail_view,
             reader_seed: None,
             fixture_reads: 0,
             rust_reads: 0,
@@ -347,6 +345,7 @@ impl Desktop {
             "morrow:configGetConversationViewEnabled" => json!(self.conversation_view),
             "morrow:configGetDateFormat" => json!(self.date_format),
             "morrow:configGetTimeFormat" => json!(self.time_format),
+            "morrow:configGetMailView" => json!(self.mail_view),
             "host:updateGetState"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
@@ -360,7 +359,6 @@ impl Desktop {
             | "morrow:configGetMailHiddenColumns"
             | "morrow:configGetMailNotificationPreview"
             | "morrow:configGetMailNotificationsEnabled"
-            | "morrow:configGetMailView"
             | "morrow:configGetMarkReadCompletesAgentTodos"
             | "morrow:configGetShowFolderChips"
             | "morrow:configGetSidebarAccountFoldersExpanded"

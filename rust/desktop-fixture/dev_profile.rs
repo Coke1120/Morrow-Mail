@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     ffi::OsString,
@@ -41,6 +41,25 @@ struct Settings {
     date_format: serde_json::Value,
     #[serde(default, rename = "timeFormat")]
     time_format: serde_json::Value,
+    #[serde(default, rename = "mailView")]
+    mail_view: serde_json::Value,
+}
+
+#[derive(Debug)]
+pub struct ProfileSettings {
+    pub theme: &'static str,
+    pub snooze: bool,
+    pub conversation_view: bool,
+    pub date_format: &'static str,
+    pub time_format: &'static str,
+    pub mail_view: MailView,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailView {
+    layout: &'static str,
+    list_height: u16,
 }
 
 #[derive(Deserialize)]
@@ -57,9 +76,7 @@ fn display_format_token(value: &serde_json::Value) -> Option<&str> {
     })
 }
 
-pub fn read_settings(
-    directory: &Path,
-) -> io::Result<(&'static str, bool, bool, &'static str, &'static str)> {
+pub fn read_settings(directory: &Path) -> io::Result<ProfileSettings> {
     let mut bytes = Vec::new();
     open_profile_file(directory, SETTINGS)?
         .take(MAX_SETTINGS_BYTES + 1)
@@ -93,13 +110,34 @@ pub fn read_settings(
         Some("24h") => "24h",
         _ => "system",
     };
-    Ok((
+    let layout = match settings.mail_view["layout"].as_str() {
+        Some("right") => Some("right"),
+        Some("bottom") => Some("bottom"),
+        Some("window") => Some("window"),
+        _ => None,
+    };
+    let mail_view = match (layout, settings.mail_view["listHeight"].as_f64()) {
+        (Some(layout), Some(height))
+            if (200.0..=1600.0).contains(&height) && height.fract() == 0.0 =>
+        {
+            MailView {
+                layout,
+                list_height: height as u16,
+            }
+        }
+        _ => MailView {
+            layout: "right",
+            list_height: 320,
+        },
+    };
+    Ok(ProfileSettings {
         theme,
-        settings.snooze.as_bool().unwrap_or(false),
-        settings.conversation_view.as_bool().unwrap_or(true),
+        snooze: settings.snooze.as_bool().unwrap_or(false),
+        conversation_view: settings.conversation_view.as_bool().unwrap_or(true),
         date_format,
         time_format,
-    ))
+        mail_view,
+    })
 }
 
 pub fn read_sqlite_snapshot(directory: &Path, filename: &str) -> io::Result<Option<Vec<u8>>> {
@@ -348,10 +386,10 @@ mod tests {
                 json!({"theme": "dark", "dateFormat": value}).to_string(),
             )
             .unwrap();
-            assert_eq!(read_settings(dir.path()).unwrap().3, expected);
+            assert_eq!(read_settings(dir.path()).unwrap().date_format, expected);
         }
         fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
-        assert_eq!(read_settings(dir.path()).unwrap().3, "system");
+        assert_eq!(read_settings(dir.path()).unwrap().date_format, "system");
     }
 
     #[test]
@@ -371,10 +409,10 @@ mod tests {
                 json!({"theme": "dark", "timeFormat": value}).to_string(),
             )
             .unwrap();
-            assert_eq!(read_settings(dir.path()).unwrap().4, expected);
+            assert_eq!(read_settings(dir.path()).unwrap().time_format, expected);
         }
         fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
-        assert_eq!(read_settings(dir.path()).unwrap().4, "system");
+        assert_eq!(read_settings(dir.path()).unwrap().time_format, "system");
         let mut desktop = Desktop::new(PathBuf::new(), dir.path(), LaunchMode::Default).unwrap();
         assert_eq!(
             desktop.reply(r#"{"channel":"morrow:configGetTimeFormat"}"#),
