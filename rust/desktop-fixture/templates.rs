@@ -36,6 +36,7 @@ pub struct Desktop {
     dev_profile: Option<PathBuf>,
     theme: Option<&'static str>,
     snooze: Option<bool>,
+    conversation_view: Option<bool>,
     reader_seed: Option<Value>,
     fixture_reads: usize,
     rust_reads: usize,
@@ -57,6 +58,7 @@ impl Desktop {
     pub fn new(templates: PathBuf, root: &Path, mode: LaunchMode) -> io::Result<Self> {
         let mut dev_profile = None;
         let mut snooze = None;
+        let mut conversation_view = None;
         let theme = match mode {
             LaunchMode::Default => None,
             LaunchMode::Smoke => {
@@ -71,8 +73,10 @@ impl Desktop {
                 )
             }
             LaunchMode::DevProfile(path) => {
-                let (theme, enabled) = dev_profile::read_settings(&path)?;
-                snooze = Some(enabled);
+                let (theme, snooze_enabled, conversation_enabled) =
+                    dev_profile::read_settings(&path)?;
+                snooze = Some(snooze_enabled);
+                conversation_view = Some(conversation_enabled);
                 dev_profile = Some(path);
                 Some(theme)
             }
@@ -82,6 +86,7 @@ impl Desktop {
             dev_profile,
             theme,
             snooze,
+            conversation_view,
             reader_seed: None,
             fixture_reads: 0,
             rust_reads: 0,
@@ -146,6 +151,7 @@ impl Desktop {
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
         match request.channel.as_str() {
             "reader:pullSeed" => Ok(seed.clone()),
+            "morrow:configGetConversationViewEnabled" => Ok(Value::Null),
             "morrow:configGetSnoozeEffective" => Ok(Value::Null),
             // Account-wide reads stay in the main window, even with --dev-profile.
             "mail:localFolders" | "mail:listSnoozed" => {
@@ -165,7 +171,6 @@ impl Desktop {
             | "morrow:configGetAutoLoadRemoteImages"
             | "morrow:configGetCompactMessageList"
             | "morrow:configGetComposeQuoteWidth"
-            | "morrow:configGetConversationViewEnabled"
             | "morrow:configGetDateFormat"
             | "morrow:configGetDefaultScheduleDelayMinutes"
             | "morrow:configGetLayoutPanes"
@@ -270,6 +275,7 @@ impl Desktop {
                 let email = self.message(&payload["accountId"], &payload["emailId"])?;
                 success(json!({ "email": email, "isThread": false, "threadMessages": [] }))
             }
+            "mail:listThreadMessages" => self.thread(Self::thread_request(payload)?)?,
             "mail:listSnoozed" => {
                 if let Some(profile) = &self.dev_profile {
                     let mut records = vec![];
@@ -314,13 +320,13 @@ impl Desktop {
             "morrow:configGetChangelogSeen" | "app:getVersion" => json!("1.0.0"),
             "config:getTheme" => json!(self.theme),
             "morrow:configGetSnoozeEffective" => json!(self.snooze),
+            "morrow:configGetConversationViewEnabled" => json!(self.conversation_view),
             "host:updateGetState"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
             | "morrow:configGetAutoLoadRemoteImages"
             | "morrow:configGetCompactMessageList"
             | "morrow:configGetComposeQuoteWidth"
-            | "morrow:configGetConversationViewEnabled"
             | "morrow:configGetDateFormat"
             | "morrow:configGetDefaultScheduleDelayMinutes"
             | "morrow:configGetLayoutPanes"
@@ -368,5 +374,28 @@ impl Desktop {
         email["textBody"] = json!("Synthetic Reader body — 多語 🌱");
         email["bodyComplete"] = json!(true);
         Ok(email)
+    }
+
+    fn thread_request(payload: &Value) -> Result<cached_mail::Thread, &'static str> {
+        if payload.is_null() {
+            return Ok(cached_mail::Thread::default());
+        }
+        cached_mail::Thread::deserialize(payload)
+            .map_err(|_| "Unsupported cached mail conversation")
+    }
+
+    fn thread(&self, query: cached_mail::Thread) -> Result<Value, &'static str> {
+        let mut members = vec![];
+        if query.account_id == ACCOUNT_ID && !query.thread_id.is_empty() {
+            if let Some(profile) = &self.dev_profile {
+                let snapshot = dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
+                    .map_err(|_| "Invalid cached mail snapshot")?;
+                if let Some(snapshot) = snapshot {
+                    members = cached_mail::thread(&snapshot, query)
+                        .map_err(|_| "Invalid cached mail snapshot")?;
+                }
+            }
+        }
+        Ok(json!({ "success": true, "data": members }))
     }
 }
