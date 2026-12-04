@@ -55,6 +55,37 @@ fn open_snapshot(snapshot: &[u8]) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+pub(super) fn active_snoozes(snapshot: &[u8], account_id: &str) -> rusqlite::Result<Vec<Value>> {
+    let db = open_snapshot(snapshot)?;
+    let ordinary_table: Option<bool> = db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_list('snooze')
+                            WHERE schema = 'main' AND type = 'table')
+             FROM main.sqlite_schema WHERE name = 'snooze' COLLATE NOCASE LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match ordinary_table {
+        None => return Ok(vec![]),
+        Some(false) => return Err(rusqlite::Error::InvalidQuery),
+        Some(true) => {}
+    }
+    let mut statement = db.prepare(
+        "SELECT thread_id, until_iso FROM main.snooze
+         WHERE account_id COLLATE BINARY = ?1
+           AND until_iso COLLATE BINARY > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         ORDER BY until_iso COLLATE BINARY ASC",
+    )?;
+    let rows = statement.query_map([account_id], |row| {
+        Ok(json!({
+            "threadId": row.get::<_, String>(0)?, "accountId": account_id,
+            "state": "snoozed", "snoozedUntil": row.get::<_, String>(1)?,
+        }))
+    })?;
+    rows.collect()
+}
+
 pub(super) fn body(
     snapshot: &[u8],
     account_id: &str,
@@ -123,4 +154,49 @@ fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
         "hasMore": has_more, "hasMoreBelow": has_more, "hasMoreInCache": has_more,
         "geometry": { "total": total, "aboveTop": page.offset, "pageSize": emails.len() }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_snoozes_use_exact_account_and_ascending_expiry() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE snooze (account_id TEXT COLLATE NOCASE, thread_id TEXT, until_iso TEXT);
+             INSERT INTO snooze VALUES
+                ('populated', 'archive', '2099-01-02T00:00:00.000Z'),
+                ('populated', 'inbox', '2099-01-01T00:00:00.000Z'),
+                ('populated', 'expired', '2000-01-01T00:00:00.000Z'),
+                ('Populated', 'other', '2099-01-01T00:00:00.001Z');",
+        )?;
+        assert_eq!(
+            json!(active_snoozes(&db.serialize(MAIN_DB)?, "populated")?),
+            json!([
+                {"threadId": "inbox", "accountId": "populated", "state": "snoozed", "snoozedUntil": "2099-01-01T00:00:00.000Z"},
+                {"threadId": "archive", "accountId": "populated", "state": "snoozed", "snoozedUntil": "2099-01-02T00:00:00.000Z"}
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_snooze_table_is_compatible_but_invalid_schema_fails_closed() -> rusqlite::Result<()>
+    {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE messages (id TEXT)")?;
+        assert!(active_snoozes(&db.serialize(MAIN_DB)?, "populated")?.is_empty());
+        for (create, drop) in [
+            ("CREATE VIEW snooze AS SELECT 'populated' AS account_id, 'a' AS thread_id, '2099-01-01T00:00:00.000Z' AS until_iso", "DROP VIEW snooze"),
+            ("CREATE VIRTUAL TABLE snooze USING fts5(account_id, thread_id, until_iso)", "DROP TABLE snooze"),
+            ("CREATE INDEX snooze ON messages(id)", "DROP INDEX snooze"),
+            ("CREATE TABLE snooze (account_id TEXT)", "DROP TABLE snooze"),
+        ] {
+            db.execute_batch(create)?;
+            assert!(active_snoozes(&db.serialize(MAIN_DB)?, "populated").is_err(), "{create}");
+            db.execute_batch(drop)?;
+        }
+        Ok(())
+    }
 }

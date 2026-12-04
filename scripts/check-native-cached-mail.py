@@ -32,6 +32,16 @@ def seed(profile):
                 ("wrong-inbox-case", "populated", "Fixture-Inbox", "Other Inbox case", "2026-01-04T00:00:00Z", 1767484800000, 0),
             ]
         ])
+        db.execute("""CREATE TABLE snooze (
+            account_id TEXT COLLATE NOCASE NOT NULL, thread_id TEXT NOT NULL, until_iso TEXT NOT NULL,
+            PRIMARY KEY (account_id, thread_id)
+        )""")
+        db.executemany("INSERT INTO snooze VALUES (?, ?, ?)", [
+            ("populated", "a", "2099-01-02T00:00:00.000Z"),
+            ("populated", "inbox-message", "2099-01-01T00:00:00.000Z"),
+            ("populated", "c", "2000-01-01T00:00:00.000Z"),
+            ("Populated", "b", "2099-01-01T00:00:00.001Z"),
+        ])
 
 
 def fingerprint(profile):

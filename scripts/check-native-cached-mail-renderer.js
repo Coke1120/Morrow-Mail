@@ -22,6 +22,26 @@
   const bodyText = () => document.querySelector('#reader .body.is-plain[aria-label="Message body"]')?.innerText;
   const reject = (channel, payload) => invoke(channel, payload).then(() => "", error => error.message);
   const firstBody = "First archived body — 歸檔 📬";
+  const inboxUntil = "2099-01-01T00:00:00.000Z";
+  const archiveUntil = "2099-01-02T00:00:00.000Z";
+  const exactKeys = (value, keys) => Object.keys(value ?? {}).sort().join() === keys;
+  const checkSnoozes = async (payload, expected) => {
+    const reply = await morrow.invoke("mail:listSnoozed", payload);
+    const records = reply?.data?.records;
+    assert(exactKeys(reply, "data,success") && reply.success === true && exactKeys(reply.data, "records") &&
+      Array.isArray(records) && records.length === expected.length && records.every((record, index) =>
+        exactKeys(record, "accountId,snoozedUntil,state,threadId") && record.accountId === scope.accountId &&
+        record.state === "snoozed" && record.threadId === expected[index][0] &&
+        record.snoozedUntil === expected[index][1]), "Unexpected mail:listSnoozed payload");
+  };
+  const checkInlineSnooze = (until) => {
+    const menu = document.querySelector('#reader [data-action="snooze"]');
+    const label = [...document.querySelectorAll("#reader p.meta")]
+      .find(node => node.textContent.startsWith("Snoozed until "));
+    assert(snoozedUntilOf(state.email) === until && menu?.options[0]?.textContent === (until ? "Snoozed" : "Snooze") &&
+      (until ? label?.textContent === `Snoozed until ${shownWhen(new Date(until))}` : !label),
+    `Inline Snooze indicator mismatch for ${state.email?.id}`);
+  };
   try {
     if (location.search === "?role=reader") {
       await wait(() => bodyText() === firstBody, "Standalone Reader did not paint the selected SQLite body");
@@ -32,10 +52,15 @@
         await reject("mail:openEmail", { accountId: "Populated", emailId: "a" }) === "Unknown fixture message" &&
         await reject("mail:markRead", { emailId: "a" }) === "Unsupported channel",
       "Standalone Reader allowed another identity or a write");
+      const snoozes = await invoke("mail:listSnoozed", {});
+      assert(snoozes?.success === true && snoozes.data === null && snoozedUntilOf(state.email) === "",
+        "Standalone Reader received account snoozes");
       report.textContent = "Native SQLite Reader PASS: standalone Archive body and seed isolation";
       return;
     }
     await wait(() => notificationShellReady, "Renderer startup timed out");
+    // Enable the existing Snooze UI for the staged acceptance only.
+    state.prefs.snooze = true;
     // Give the column header the full list pane while keeping the inline Reader.
     state.prefs.mailView.layout = "bottom";
     applyMailView();
@@ -50,6 +75,11 @@
     assert(rows.map(row => row.closest("[data-email-id]").dataset.emailId).join() === "c,b,a" &&
       rows[1].textContent.includes("次序 📬") &&
       rows.every(row => row.getBoundingClientRect().width > 0), "Visible order or Unicode did not match");
+    await checkSnoozes({ accountId: scope.accountId }, [["inbox-message", inboxUntil], ["a", archiveUntil]]);
+    await checkSnoozes({ accountId: "Populated" }, []);
+    await checkSnoozes({}, []);
+    await wait(() => snoozedUntilOf({ id: "inbox-message" }) === inboxUntil &&
+      snoozedUntilOf({ id: "a" }) === archiveUntil, "Renderer did not load the active snoozes");
 
     const checkSort = async (column, direction, order) => {
       const header = document.querySelector(`#message-list .mail-list-columns [data-sort-key="${column}"]`);
@@ -119,6 +149,8 @@
       ["mail:listFromCache", { cacheOnly: null }, "Unsupported cached mail page"],
       ["mail:listFromNetwork", {}, "Unsupported channel"],
       ["mail:markRead", {}, "Unsupported channel"],
+      ["mail:snoozeThread", { threadId: "a", snoozedUntil: archiveUntil }, "Unsupported channel"],
+      ["mail:unsnoozeThread", { threadId: "a" }, "Unsupported channel"],
       ["mail:openEmail", { emailId: "fixture-message" }, "Unknown fixture message"],
       ["mail:openEmail", { emailId: "foreign" }, "Unknown fixture message"],
       ["mail:openEmail", { emailId: "other-folder" }, "Unknown fixture message"],
@@ -139,6 +171,7 @@
     await wait(() => bodyText() === "Inbox body — 收件匣 🌱", "Inbox body mismatch");
     assert(state.email?.id === inboxRow.id && state.email.accountId === inboxRow.accountId &&
       state.email.folderId === inboxRow.folderId, "Inbox Reader identity mismatch");
+    checkInlineSnooze(inboxUntil);
     folder.click();
     await wait(() => [...document.querySelectorAll("#message-list [data-email-id]")]
       .map(row => row.dataset.emailId).join() === "c,b,a", "Returning to Archive did not restore its rows");
@@ -146,13 +179,15 @@
     const select = id => document.querySelector(`#message-list [data-email-id="${id}"] button.message`).click();
     select("c");
     await wait(() => bodyText() === "Latest archived body — 最近", "Latest Archive body mismatch");
+    checkInlineSnooze("");
     select("a");
     await wait(() => bodyText() === firstBody, "Selected Archive body mismatch");
+    checkInlineSnooze(archiveUntil);
     const openReader = document.querySelector('#reader [data-action="open-in-new-window"]');
     if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();
     assert(openReader?.checkVisibility(), "Reader toolbar open control unavailable");
     openReader.click();
-    report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only";
+    report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only. Native SQLite Snooze PASS: exact active records and inline indicators";
   } catch (error) {
     report.textContent = `Native SQLite Cache FAIL: ${error.message}`;
   }

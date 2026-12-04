@@ -142,8 +142,10 @@ impl Desktop {
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
         match request.channel.as_str() {
             "reader:pullSeed" => Ok(seed.clone()),
-            // Reader initialization has no Local Folders access, even with --dev-profile.
-            "mail:localFolders" => Ok(json!({ "success": true, "data": null })),
+            // Account-wide reads stay in the main window, even with --dev-profile.
+            "mail:localFolders" | "mail:listSnoozed" => {
+                Ok(json!({ "success": true, "data": null }))
+            }
             "mail:openEmail"
                 if payload["accountId"] != seed["accountId"]
                     || payload["emailId"] != seed["messageId"] =>
@@ -152,7 +154,6 @@ impl Desktop {
             }
             "mail:openEmail"
             | "mail:listAccounts"
-            | "mail:listSnoozed"
             | "config:getTheme"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
@@ -265,6 +266,23 @@ impl Desktop {
                 let email = self.message(&payload["accountId"], &payload["emailId"])?;
                 success(json!({ "email": email, "isThread": false, "threadMessages": [] }))
             }
+            "mail:listSnoozed" => {
+                if let Some(profile) = &self.dev_profile {
+                    let mut records = vec![];
+                    if payload["accountId"].as_str() == Some(ACCOUNT_ID) {
+                        let snapshot =
+                            dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
+                                .map_err(|_| "Invalid cached mail snapshot")?;
+                        if let Some(snapshot) = snapshot {
+                            records = cached_mail::active_snoozes(&snapshot, ACCOUNT_ID)
+                                .map_err(|_| "Invalid cached mail snapshot")?;
+                        }
+                    }
+                    success(json!({ "records": records }))
+                } else {
+                    success(Value::Null)
+                }
+            }
             "mail:listImapSmtpPresets" => success(json!([])),
             "mail:localFolders" if self.dev_profile.is_some() => {
                 let profile = self
@@ -286,7 +304,6 @@ impl Desktop {
             | "mail:getSyncStatus"
             | "mail:oauthStatus"
             | "mail:localFolders"
-            | "mail:listSnoozed"
             | "mail:takeNotificationTarget"
             | "mail:listScheduled" => success(Value::Null),
             "morrow:configGetOnboarding" => json!({ "status": "existing" }),
