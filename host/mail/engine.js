@@ -5609,7 +5609,10 @@ function answer(channel, args, event) {
   }
   if (sidecar.handles(channel)) return sidecar.answer(channel, args, { assertContextCurrent });
   if (channel === "mail:cancelAttachmentRequest") return ok(attachmentRequests.cancel(params?.requestId, event?.sender));
-  if (channel === "mail:listImapSmtpPresets") return ok(presets.CARDS);
+  if (channel === "mail:listImapSmtpPresets") {
+    const reply = ok(presets.CARDS);
+    return event ? require("./imap-smtp-presets-rust").listWithRust(reply) : reply;
+  }
   if (channel === "mail:discoverMail") return discoverMail(params || {});
   if (channel === "mail:connectImapSmtp") return connectAccount(params || {});
   if (channel === "mail:uploadAttachment" || channel === "mail:uploadInlineImage" || channel === "mail:uploadAgentFile") {
