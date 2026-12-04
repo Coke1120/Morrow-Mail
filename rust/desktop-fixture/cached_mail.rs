@@ -11,6 +11,8 @@ struct Page {
     limit: u32,
     #[serde(default)]
     offset: u32,
+    #[serde(default, rename = "cacheOnly")]
+    _cache_only: bool,
     #[serde(rename = "sortBy")]
     _sort_by: Option<SortBy>,
     sort_direction: Option<Direction>,
