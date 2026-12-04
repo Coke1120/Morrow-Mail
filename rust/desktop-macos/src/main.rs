@@ -23,9 +23,25 @@ const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
 const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "source", content = "request", rename_all = "camelCase")]
+enum HostRequest {
+    Main(serde_json::Value),
+    Reader(serde_json::Value),
+    ReaderClosed,
+}
+
 fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     for request in input.lines() {
-        let response = desktop.reply(&request?);
+        let response = match serde_json::from_str(&request?) {
+            Ok(HostRequest::Main(body)) => desktop.reply(&body.to_string()),
+            Ok(HostRequest::Reader(body)) => desktop.reply_reader(&body.to_string()),
+            Ok(HostRequest::ReaderClosed) => {
+                desktop.close_reader();
+                serde_json::json!({ "value": null })
+            }
+            Err(_) => serde_json::json!({ "error": "Invalid bridge request" }),
+        };
         writeln!(output, "{response}")?;
         output.flush()?;
     }

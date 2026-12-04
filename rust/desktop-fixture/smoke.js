@@ -12,6 +12,37 @@ const rejection = (channel, payload) => morrow.invoke(channel, payload).then(
   () => "", error => error.message,
 );
 
+const readerBody = '#reader .body.is-plain[aria-label="Message body"]';
+const expectedBody = "Synthetic Reader body — 多語 🌱";
+const openPayload = { accountId: "populated", emailId: "fixture-message" };
+const readerSeed = { accountId: openPayload.accountId, messageId: openPayload.emailId };
+
+if (location.search === "?role=reader") {
+  const body = await wait(() => {
+    const element = document.querySelector(readerBody);
+    return visible(element) && element;
+  }, "Standalone Reader body did not render");
+  assert(window === window.top && document.documentElement.dataset.window === "reader" &&
+    !location.hash, "Expected the standalone Reader document");
+  assert(body.innerText === expectedBody, "Standalone Reader Unicode body mismatch");
+  const seed = await morrow.pullReaderSeed();
+  assert(seed.accountId === readerSeed.accountId && seed.messageId === readerSeed.messageId,
+    "Standalone Reader seed mismatch");
+  assert(document.title === "Native fixture message — Morrow Mail", "Standalone Reader title mismatch");
+  assert(!document.querySelector('#reader [data-action="open-in-new-window"]'), "Reader exposed its own open control");
+  assert(await rejection("mail:openEmail", { ...openPayload, accountId: "other" }) === "Unknown fixture message" &&
+    await rejection("mail:openEmail", { ...openPayload, emailId: "other" }) === "Unknown fixture message",
+    "Reader admitted a mismatched account or message");
+  assert(await rejection("mail:markRead", { ...openPayload, isRead: true }) === "Unsupported channel",
+    "Reader admitted a write");
+  assert(await rejection("mail:listFromCache", { accountId: "populated", folderId: "fixture-archive" }) === "Unsupported channel" &&
+    await rejection("mail:listTemplates", { accountId: "populated" }) === "Unsupported channel" &&
+    await rejection("mail:getSyncStatus") === "Unsupported channel", "Reader admitted shell-only reads");
+  assert(await morrow.openReaderWindow(readerSeed).then(() => "", error => error.message) === "Unsupported channel",
+    "Reader opened another window");
+  return "Standalone Reader passed";
+}
+
 assert(document.title === "Morrow Mail" && typeof boot === "function", "Expected the real renderer");
 await wait(() => typeof notificationShellReady !== "undefined" && notificationShellReady, "Renderer did not boot");
 assert(!document.querySelector("dialog[open]"), "A dialog is covering the renderer");
@@ -60,15 +91,14 @@ assert(!row.classList.contains("unread"), "Fixture mail row is unread");
 assert(!document.querySelector('#reader [aria-label="Message body"]'), "Reader opened before the row click");
 row.click();
 const body = await wait(() => {
-  const element = document.querySelector('#reader .body.is-plain[aria-label="Message body"]');
+  const element = document.querySelector(readerBody);
   return visible(element) && element;
 }, "Fixture Reader body did not render");
-assert(body.innerText === "Synthetic Reader body — 多語 🌱", "Fixture Reader body mismatch");
+assert(body.innerText === expectedBody, "Fixture Reader body mismatch");
 
 assert(document.querySelector('#folders button[aria-current="true"]')?.dataset.folderId === "fixture-archive",
   "Fixture Archive was not selected");
 const listPayload = { accountId: "populated", folderId: "fixture-archive" };
-const openPayload = { accountId: "populated", emailId: "fixture-message" };
 const page = await morrow.invoke("mail:listFromCache", listPayload);
 const summary = page.data?.emails?.[0];
 assert(page.success && summary?.id === openPayload.emailId && summary.unread === false &&
@@ -81,6 +111,31 @@ assert(await rejection("mail:openEmail", { ...openPayload, accountId: "other" })
   "Unexpected fixture message admitted");
 assert(await rejection("mail:listFromNetwork", listPayload) === "Unsupported channel", "Network list admitted");
 assert(await rejection("mail:markRead", { ...openPayload, isRead: true }) === "Unsupported channel", "Read-state write admitted");
+
+assert(await rejection("reader:pullSeed") === "Unsupported channel", "Shell received a Reader seed");
+assert(await rejection("reader:open", { ...readerSeed, accountId: "other" }) === "Unknown fixture message" &&
+  await rejection("reader:open", { ...readerSeed, messageId: "other" }) === "Unknown fixture message",
+  "Shell admitted an invalid Reader seed");
+const waitForReaderClose = async count => {
+  for (let i = 0; i < 160; i++) {
+    if (await morrow.invoke("reader:smokeStatus") === count) return;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new Error("Native Reader did not close after smoke " + count);
+};
+const openReader = document.querySelector('#reader [data-action="open-in-new-window"]');
+if (!visible(openReader)) document.querySelector("#compact-reader-view-open")?.click();
+assert(visible(openReader), "Reader toolbar open control is hidden");
+openReader.click();
+await waitForReaderClose(1);
+assert(location.search === "" && document.title === "Morrow Mail" &&
+  document.querySelector(readerBody)?.innerText === expectedBody, "Main window changed after closing the Reader");
+
+const previousMailView = state.prefs.mailView;
+state.prefs.mailView = { ...previousMailView, layout: "window" };
+document.querySelector(mailRow).dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+await waitForReaderClose(2);
+state.prefs.mailView = previousMailView;
 
 const rail = document.querySelector("#rail-templates");
 assert(visible(rail), "Templates control is hidden");
@@ -110,4 +165,4 @@ assert(await rejection("mail:listTemplates", { accountId: "x".repeat(4096) }) ==
   "Oversized bridge request admitted");
 assert(await rejection("mail:saveTemplate", {}) === "Unsupported channel", "Write admitted");
 assert(await rejection("morrow:configGetUnknown", {}) === "Unsupported channel", "Unknown read admitted");
-return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (sidebar folder, selected mail, exact body)";
+return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (inline and two native windows, exact Unicode body, rejected child requests, main remained interactive)";
