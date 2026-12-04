@@ -23,6 +23,14 @@ const INBOX_ID: &str = "fixture-inbox";
 const ARCHIVE_ID: &str = "fixture-archive";
 const MESSAGE_ID: &str = "fixture-message";
 
+fn summary() -> Value {
+    json!({
+        "id": MESSAGE_ID, "accountId": ACCOUNT_ID, "folderId": ARCHIVE_ID,
+        "subject": "Native fixture message", "from": "sender@example.test",
+        "date": "2026-01-01T12:00:00Z", "unread": false, "hasBody": true
+    })
+}
+
 pub struct Desktop {
     templates: PathBuf,
     dev_profile: Option<PathBuf>,
@@ -98,16 +106,14 @@ impl Desktop {
                 }
                 if request.channel == "reader:open" {
                     let payload = request.payload.unwrap_or(Value::Null);
-                    if payload["accountId"].as_str() != Some(ACCOUNT_ID)
-                        || payload["messageId"].as_str() != Some(MESSAGE_ID)
-                    {
-                        return json!({ "error": "Unknown fixture message" });
+                    if let Err(error) = self.message(&payload["accountId"], &payload["messageId"]) {
+                        return json!({ "error": error });
                     }
                     if self.reader_seed.is_some() {
                         return json!({ "error": "Fixture Reader is already open" });
                     }
                     self.reader_seed = Some(json!({
-                        "accountId": ACCOUNT_ID, "messageId": MESSAGE_ID,
+                        "accountId": ACCOUNT_ID, "messageId": payload["messageId"],
                         "keepUnread": payload["keepUnread"].as_bool().unwrap_or(false),
                     }));
                     return json!({ "value": { "ok": true }, "openReader": true });
@@ -225,13 +231,6 @@ impl Desktop {
 
     fn invoke(&mut self, request: Request) -> Result<Value, &'static str> {
         let success = |data| json!({ "success": true, "data": data });
-        let summary = || {
-            json!({
-                "id": MESSAGE_ID, "accountId": ACCOUNT_ID, "folderId": ARCHIVE_ID,
-                "subject": "Native fixture message", "from": "sender@example.test",
-                "date": "2026-01-01T12:00:00Z", "unread": false, "hasBody": true
-            })
-        };
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
         let fixture = match request.channel.as_str() {
             "mail:listTemplates" => {
@@ -263,14 +262,7 @@ impl Desktop {
                 success(json!({ "emails": emails, "total": emails.len(), "initialSyncDone": true }))
             }
             "mail:openEmail" => {
-                if payload["accountId"].as_str() != Some(ACCOUNT_ID)
-                    || payload["emailId"].as_str() != Some(MESSAGE_ID)
-                {
-                    return Err("Unknown fixture message");
-                }
-                let mut email = summary();
-                email["textBody"] = json!("Synthetic Reader body — 多語 🌱");
-                email["bodyComplete"] = json!(true);
+                let email = self.message(&payload["accountId"], &payload["emailId"])?;
                 success(json!({ "email": email, "isThread": false, "threadMessages": [] }))
             }
             "mail:listImapSmtpPresets" => success(json!([])),
@@ -331,5 +323,29 @@ impl Desktop {
         };
         self.fixture_reads += 1;
         Ok(fixture)
+    }
+
+    fn message(&self, account: &Value, id: &Value) -> Result<Value, &'static str> {
+        const UNKNOWN: &str = "Unknown fixture message";
+        let id = id.as_str().filter(|id| !id.is_empty()).ok_or(UNKNOWN)?;
+        if account.as_str() != Some(ACCOUNT_ID) {
+            return Err(UNKNOWN);
+        }
+        if let Some(profile) = &self.dev_profile {
+            let snapshot = dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
+                .map_err(|_| "Invalid cached mail snapshot")?;
+            if let Some(snapshot) = snapshot {
+                return cached_mail::body(&snapshot, ACCOUNT_ID, ARCHIVE_ID, id)
+                    .map_err(|_| "Invalid cached mail snapshot")?
+                    .ok_or(UNKNOWN);
+            }
+        }
+        if id != MESSAGE_ID {
+            return Err(UNKNOWN);
+        }
+        let mut email = summary();
+        email["textBody"] = json!("Synthetic Reader body — 多語 🌱");
+        email["bodyComplete"] = json!(true);
+        Ok(email)
     }
 }
