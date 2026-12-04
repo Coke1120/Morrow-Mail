@@ -1,13 +1,21 @@
 "use strict";
 
-// Run with Electron and its matching better-sqlite3 binding. Native picker
-// responses are injected so the export never touches a user's files.
+// Run with Electron and its matching better-sqlite3 binding, or pass "resolver"
+// to Node for the synthetic host check. Native picker responses are injected.
 const assert = require("node:assert/strict");
 const childProcess = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
+const { createRequire } = require("node:module");
 const os = require("node:os");
 const path = require("node:path");
+const { runInNewContext } = require("node:vm");
+
+if (process.argv[2] === "resolver") {
+  checkResolver().catch(error => { console.error(error); process.exitCode = 1; });
+  return;
+}
+
 const { app, BrowserWindow, dialog, ipcMain, session } = require("electron");
 const { simpleParser } = require("mailparser");
 
@@ -86,6 +94,70 @@ function independentRead(file) {
     const body = head.index + head[0].length;
     return Buffer.from(entry.slice(0, body) + entry.slice(body).replace(/^>(>*From )/gm, "$1"), "latin1");
   });
+}
+
+async function checkResolver() {
+  const resources = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-mbox-resolver-"));
+  const filename = require.resolve("../host/mail/mbox-export");
+  const requireHost = createRequire(filename);
+  const fixture = { env: {}, versions: { electron: "fixture" }, platform: process.platform, resourcesPath: resources };
+  const fixtureApp = { isPackaged: true };
+  const helperName = process.platform === "win32" ? "morrow-mboxrd-frame.exe" : "morrow-mboxrd-frame";
+  const bundled = path.join(resources, "morrow-rust", helperName);
+  const lookups = [], launches = [];
+  const sandbox = {
+    module: { exports: {} }, Buffer, process: fixture,
+    require(name) {
+      if (name === "electron") return { app: fixtureApp };
+      if (name === "node:fs") return { statSync(file, options) {
+        lookups.push(file);
+        return fs.statSync(file, options);
+      } };
+      if (name === "node:child_process") return { execFile(file, _args, _options, callback) {
+        launches.push(file);
+        callback(new Error("Simulated helper launch failure"));
+      } };
+      return requireHost(name);
+    },
+  };
+  try {
+    runInNewContext(fs.readFileSync(filename, "utf8"), sandbox, { filename });
+    const { review, save } = sandbox.module.exports;
+    const raw = message("Resolver fixture");
+    const folderId = "local-folder:archive";
+    const original = { folderId, size: raw.length, rawSha: createHash("sha256").update(raw).digest("hex") };
+    const archive = { originalMetadata: () => original, raw: () => raw };
+    const sources = [{ id: "local-message:resolver", folderId }];
+    const { proof } = review(archive, sources);
+    let fallbackBytes;
+    async function check(name, stats, attempts) {
+      const destination = path.join(resources, name + ".mbox");
+      await save(archive, sources, proof, () => destination);
+      assert.deepEqual(lookups.splice(0), stats, name);
+      assert.deepEqual(launches.splice(0), attempts, name);
+      const bytes = fs.readFileSync(destination);
+      if (fallbackBytes) assert.deepEqual(bytes, fallbackBytes, name);
+      else {
+        assert.deepEqual(independentRead(destination), [raw], name);
+        fallbackBytes = bytes;
+      }
+    }
+    fs.mkdirSync(path.dirname(bundled));
+    await check("unstaged", [bundled], []);
+    fs.mkdirSync(bundled);
+    await check("directory", [bundled], []);
+    fs.rmdirSync(bundled);
+    fs.writeFileSync(bundled, "");
+    await check("packaged", [bundled], [bundled]);
+    fixture.env.MORROW_RUST_MBOXRD_FRAME = "";
+    await check("empty-override", [], []);
+    delete fixture.env.MORROW_RUST_MBOXRD_FRAME;
+    fixtureApp.isPackaged = false;
+    await check("unpackaged", [], []);
+    console.log("mbox-export-resolver-ok");
+  } finally {
+    fs.rmSync(resources, { recursive: true, force: true });
+  }
 }
 
 async function wait(evaluate, expression) {
@@ -175,6 +247,7 @@ app.whenReady().then(async () => {
   const hashes = {};
   const archivePids = {};
   try {
+    if (mode === "default") await checkResolver();
     for (const [name, indices] of [["volunteer", [1, 0]], ["consultant", [2, 3]]]) {
       destination = path.join(temp, name + ".mbox");
       await begin(indices.map(index => rows[index]), indices.map(index => subjects[index]));
