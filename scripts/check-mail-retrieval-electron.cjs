@@ -26,7 +26,28 @@ app.setPath("userData", temp);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-background-networking");
 
+const rustOptIn = "MORROW_CACHED_MAIL_PAGE_RUST";
+const rustBinary = process.env[rustOptIn];
+delete process.env[rustOptIn];
+const rustReads = [];
+let afterRustRead;
+if (rustBinary) {
+  assert.ok(path.isAbsolute(rustBinary) && fs.existsSync(rustBinary));
+  const childProcess = require("node:child_process");
+  const execFile = childProcess.execFile;
+  childProcess.execFile = (file, args, options, callback) => {
+    if (file !== rustBinary && file !== rustBinary + ".missing") return execFile(file, args, options, callback);
+    return execFile(file, args, options, (error, stdout, stderr) => {
+      assert.equal(path.dirname(fs.realpathSync(args[0])), fs.realpathSync(temp));
+      assert.ok(args[0].endsWith(".sqlite.live"), "Read the live working database");
+      rustReads.push(error ? error.code : JSON.parse(stdout).length);
+      afterRustRead?.();
+      callback(error, stdout, stderr);
+    });
+  };
+}
 const engine = require("../host/mail/engine");
+const ipc = require("../host/ipc").createIpc(path.join(temp, "retrieval-ipc.log"));
 const db = require("../host/mail/db");
 const local = require("../host/mail/local-folders");
 const remote = require("../host/mail/remote");
@@ -63,7 +84,8 @@ function seed() {
     make("incomplete", 2, "Cached header with file", { hasAttachments: true, bodyComplete: false, textBody: null }),
     make("inline", 3, "Inline logo only", inlineLogo),
     make("legacy-inline", 4, "Legacy inline only", { hasAttachments: true, attachments: [{ id: "logo", contentId: "logo", storageUrl: "local:logo" }] }),
-    ...Array.from({ length: 202 }, (_, i) => make("fill-" + i, 5 + i, "Filler " + i)),
+    ...Array.from({ length: 202 }, (_, i) => make("fill-" + i, 5 + i, "Filler " + i,
+      i === 2 ? { listSortTs: 6 } : {})),
   ]));
   db.applyFolderSync("office", "Vanishing", fixture.report([make("gone", 1, "Retrieval needle disappeared")]));
   db.applyFolderSync("club", "INBOX", fixture.report([make("club-inbox", 300, "Club inbox")]));
@@ -111,7 +133,7 @@ async function run() {
   let delayedReveal;
   const settings = new Map();
   const names = new Set([...fs.readFileSync(preload, "utf8").matchAll(/"([a-zA-Z][\w-]*:[^"\n]{1,180})"/g)].map(match => match[1]));
-  for (const channel of names) ipcMain.handle(channel, (_event, params) => {
+  for (const channel of names) ipcMain.handle(channel, (event, params) => {
     switch (channel) {
       case "app:getVersion": return "1.0.0";
       case "config:getTheme": return "light";
@@ -124,8 +146,9 @@ async function run() {
       case "mail:listFromCache":
       case "mail:searchLocal": {
         calls.push({ channel, params });
-        if (params?.revealId && delayedReveal) return delayedReveal.then(() => ask(channel, params));
-        return ask(channel, params);
+        const handle = () => ipc.handle(event, channel, params);
+        if (params?.revealId && delayedReveal) return delayedReveal.then(handle);
+        return handle();
       }
       case "mail:listFromNetwork":
         if (params?.filterAttachments || params?.cacheOnly || params?.revealId) outbound.push(channel);
@@ -168,14 +191,106 @@ async function run() {
     await until("notificationShellReady && state.accounts.length === 2");
   }
 
+  async function verifyRustCachedPages() {
+    const inbox = { accountId: "office", folderId: "INBOX", limit: 200, cacheOnly: true };
+    const invoke = query => js(`window.morrow.invoke("mail:listFromCache", ${JSON.stringify(query)})`);
+    async function read(query, executable) {
+      const before = rustReads.length;
+      if (executable) process.env[rustOptIn] = executable;
+      try {
+        const start = performance.now();
+        const reply = await invoke(query);
+        return { reply, ms: performance.now() - start, reads: rustReads.slice(before) };
+      } finally {
+        delete process.env[rustOptIn];
+      }
+    }
+    async function parity(query, expectedReads, executable = rustBinary) {
+      const legacy = await read(query);
+      assert.deepEqual(legacy.reads, []);
+      const native = await read(query, executable);
+      assert.deepEqual(native.reads, expectedReads);
+      assert.deepEqual(native.reply, legacy.reply);
+      return native.reply;
+    }
+
+    const first = await parity(inbox, [200]);
+    assert.equal(first.success, true);
+    assert.equal(first.data.total, 206);
+    assert.ok(first.data.nextCursor);
+    const pageTwo = { ...inbox, offset: 200 };
+    const offsetPage = await parity(pageTwo, [6]);
+    const cursorPage = await parity({ ...pageTwo, pageCursor: first.data.nextCursor }, [6]);
+    assert.deepEqual(cursorPage, offsetPage);
+    assert.equal(first.data.emails.at(-1).id, "fill-2");
+    assert.equal(cursorPage.data.emails[0].id, "fill-1");
+    assert.equal(new Set([...first.data.emails, ...cursorPage.data.emails].map(email => email.id)).size, 206);
+    assert.equal((await parity({ ...pageTwo, pageCursor: { ...first.data.nextCursor, offset: 0 } }, [6])).data.cursorReset, true);
+    const ascending = await parity({ ...inbox, sortDirection: "asc" }, [200]);
+    const descending = [...first.data.emails, ...cursorPage.data.emails].map(email => email.id);
+    assert.deepEqual(ascending.data.emails.map(email => email.id), descending.reverse().slice(0, 200));
+    const empty = await parity({ ...inbox, folderId: "Sent" }, [0]);
+    assert.deepEqual(empty.data.emails, []);
+    const invalid = await parity({ ...inbox, revealId: "missing" }, []);
+    assert.equal(invalid.error.code, "email-gone");
+    await parity({ ...inbox, filterAttachments: true }, []);
+    await parity(inbox, ["ENOENT"], rustBinary + ".missing");
+    db.setSnooze("office", "fill-201", "2099-01-01T00:00:00.000Z");
+    try {
+      const snoozed = await parity(inbox, [200]);
+      assert.equal(snoozed.data.total, 205);
+      assert.ok(!snoozed.data.emails.some(email => email.id === "fill-201"));
+    } finally {
+      db.clearSnooze("office", "fill-201");
+    }
+
+    const race = { ...inbox, folderId: "Sent" };
+    afterRustRead = () => db.applyFolderSync("office", "Sent", fixture.report([make("new-sent", 1, "Fresh fixture")]));
+    try {
+      const native = await read(race, rustBinary);
+      assert.deepEqual(native.reads, [0]);
+      assert.equal(native.reply.data.total, 1);
+      assert.equal(native.reply.data.emails[0].id, "new-sent");
+      assert.deepEqual(native.reply, (await read(race)).reply);
+    } finally {
+      afterRustRead = undefined;
+    }
+
+    const expected = (await read(inbox)).reply;
+    const samples = { js: [], rust: [] };
+    for (let i = 0; i < 20; i++) {
+      const order = i % 2 ? ["rust", "js"] : ["js", "rust"];
+      for (const name of order) {
+        const sample = await read(inbox, name === "rust" ? rustBinary : undefined);
+        assert.deepEqual(sample.reads, name === "rust" ? [200] : []);
+        assert.deepEqual(sample.reply, expected);
+        samples[name].push(sample.ms);
+      }
+    }
+    const latency = values => {
+      values.sort((a, b) => a - b);
+      return { p50Ms: Number(values[9].toFixed(2)), p95Ms: Number(values[18].toFixed(2)) };
+    };
+    console.log(JSON.stringify({ cachedPageParity: "passed", rounds: 20, rows: 200,
+      js: latency(samples.js), rust: latency(samples.rust) }));
+  }
+
   await open();
   if (phase === "verify") {
     await verifySavedSearches();
     return;
   }
+  if (rustBinary) await verifyRustCachedPages();
   await verifySearchPreviews();
-  await measure("inboxListMs", () => js('showMail(); selectFolder("office", "INBOX")'), () => ready(200));
-  assert.equal(await js("state.listTotal"), 206);
+  const beforeInbox = rustReads.length;
+  if (rustBinary) process.env[rustOptIn] = rustBinary;
+  try {
+    await measure("inboxListMs", () => js('showMail(); selectFolder("office", "INBOX")'), () => ready(200));
+    if (rustBinary) assert.ok(rustReads.slice(beforeInbox).includes(200), "Inbox renderer used the Rust page");
+    assert.equal(await js("state.listTotal"), 206);
+  } finally {
+    delete process.env[rustOptIn];
+  }
   assert.ok(!(await ids()).includes("file"));
   await measure("attachmentFilterMs", () => click("list-has-files"), () => ready(2));
   assert.deepEqual(await ids(), ["incomplete", "file"]);

@@ -1280,7 +1280,7 @@ function synced(query, days) {
   return folders.every((folder) => windowOpen(folder, days));
 }
 
-function listPayload(params) {
+function listPayload(params, allowRust) {
   const now = Date.now();
   const query = queryFrom(params);
   const offset = Number.isFinite(Number(query.offset)) ? Math.max(Math.floor(Number(query.offset)), 0) : 0;
@@ -1300,49 +1300,62 @@ function listPayload(params) {
   const cursorValid = cursorEligible && cursor && cursor.version === summary.version && cursor.offset === offset
     && Number.isSafeInteger(cursor.ts) && typeof cursor.id === "string" && cursor.id.length > 0 && cursor.id.length <= 200;
   const pageQuery = cursorValid ? { ...query, offset: 0, beforeMessage: { ts: cursor.ts, id: cursor.id } } : query;
-  let stored = firstFilterPage ?? db.selectMessages(pageQuery, { headersOnly: true, now });
-  const pageSize = stored.length;
-  const retainId = query.retainIds && query.retainIds[0];
-  // A read row can fall outside this page and still belong in the Unread list.
-  if (!completePage && retainId && query.filterUnread === true && !stored.some((row) => row.id === retainId)) {
-    const extra = db.selectMessages({
-      ...query,
-      offset: 0,
-      limit: 1,
-      filterUnread: false,
-      retainIds: null,
-      retainOnly: retainId,
-    }, { headersOnly: true, now });
-    if (extra.length) stored = stored.concat(extra);
+  function finish(stored) {
+    const pageSize = stored.length;
+    const retainId = query.retainIds && query.retainIds[0];
+    // A read row can fall outside this page and still belong in the Unread list.
+    if (!completePage && retainId && query.filterUnread === true && !stored.some((row) => row.id === retainId)) {
+      const extra = db.selectMessages({
+        ...query,
+        offset: 0,
+        limit: 1,
+        filterUnread: false,
+        retainIds: null,
+        retainOnly: retainId,
+      }, { headersOnly: true, now });
+      if (extra.length) stored = stored.concat(extra);
+    }
+    const rows = listRows(stored, false, query.includeDraftTo);
+    const total = summary.total;
+    const days = syncHorizonDays();
+    const oldest = summary.oldest;
+    const moreInCache = offset + pageSize < total;
+    const more = moreInCache || serverHasMore(query, days);
+    return {
+      emails: rows,
+      threads: threadMeta(rows),
+      hasMore: more,
+      hasMoreBelow: more,
+      hasMoreInCache: moreInCache,
+      truncated: false,
+      total,
+      nextCursor: cursorEligible && moreInCache && stored.length ? { version: summary.version, offset: offset + stored.length,
+        ts: stored.at(-1).list_sort_ts, id: stored.at(-1).id } : null,
+      cursorReset: !!cursor && !cursorValid,
+      syncedOldestDateTs: oldest,
+      initialSyncDone: synced(query, days),
+      pageToken: more ? String(oldest || offset) : null,
+      geometry: { total, aboveTop: offset, pageSize },
+    };
   }
-  const rows = listRows(stored, false, query.includeDraftTo);
-  const total = summary.total;
-  const days = syncHorizonDays();
-  const oldest = summary.oldest;
-  const moreInCache = offset + pageSize < total;
-  const more = moreInCache || serverHasMore(query, days);
-  return {
-    emails: rows,
-    threads: threadMeta(rows),
-    hasMore: more,
-    hasMoreBelow: more,
-    hasMoreInCache: moreInCache,
-    truncated: false,
-    total,
-    nextCursor: cursorEligible && moreInCache && stored.length ? { version: summary.version, offset: offset + stored.length,
-      ts: stored.at(-1).list_sort_ts, id: stored.at(-1).id } : null,
-    cursorReset: !!cursor && !cursorValid,
-    syncedOldestDateTs: oldest,
-    initialSyncDone: synced(query, days),
-    pageToken: more ? String(oldest || offset) : null,
-    geometry: { total, aboveTop: offset, pageSize },
-  };
+  const useRust = allowRust && typeof query.accountId === "string" && typeof query.folderId === "string"
+    && query.accountId && query.folderId && !query.folderKey && !query.mailboxes?.length && !query.aggregateView
+    && !query.listFilter && !query.exactRecipient && !query.filterUnread && !query.filterFlagged && !query.filterToMe
+    && typeof query.filterAttachments !== "boolean" && (!query.sortBy || query.sortBy === "date");
+  const stored = firstFilterPage ?? db.selectMessages(pageQuery, {
+    headersOnly: true, now,
+    finishRustPage: useRust ? rows => rows ? finish(rows) : listPayload(params) : undefined,
+  });
+  return stored instanceof Promise ? stored : finish(stored);
 }
 
-function cachedList(params) {
-  const payload = listPayload(params);
-  if (!params?.exactRecipient && !params?.cacheOnly && !params?.filterAttachments) scheduleVisibleBodyPrefetch(payload.emails);
-  return { ...payload, sync: publicSync(params) };
+function cachedList(params, allowRust) {
+  const payload = listPayload(params, allowRust);
+  function finish(result) {
+    if (!params?.exactRecipient && !params?.cacheOnly && !params?.filterAttachments) scheduleVisibleBodyPrefetch(result.emails);
+    return { ...result, sync: publicSync(params) };
+  }
+  return payload instanceof Promise ? payload.then(finish) : finish(payload);
 }
 
 async function secretFor(account, { forceRefresh = false, snapshot = false } = {}) {
@@ -5691,7 +5704,7 @@ function answer(channel, args, event) {
     case "mail:listFromCacheAggregate":
     case "mail:listFromCache":
     case "mail:listWindowRead":
-    case "mail:loadMoreAggregate":
+    case "mail:loadMoreAggregate": {
       if (params?.revealId) {
         const row = db.messageById(params.revealId, { headersOnly: true });
         if (!row || row.account_id !== params.accountId || row.folder_path !== params.folderId
@@ -5702,7 +5715,10 @@ function answer(channel, args, event) {
       if (params && !params.cacheOnly && !params.filterAttachments && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
         noteActive(params.accountId, params.folderId);
       }
-      return ok(cachedList(params));
+      const payload = cachedList(params, channel === "mail:listFromCache" && !params?.revealId
+        && !!process.env.MORROW_CACHED_MAIL_PAGE_RUST);
+      return payload instanceof Promise ? payload.then(ok) : ok(payload);
+    }
     case "mail:getSyncStatus":
       return ok(publicSync(params));
     case "mail:sentFollowups":
