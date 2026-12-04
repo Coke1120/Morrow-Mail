@@ -5916,10 +5916,11 @@ function answer(channel, args, event) {
       const accountId = params && params.accountId;
       if (!threadId) return ok([]);
       const headersOnly = params && params.headersOnly === true;
+      const reply = items => ok(listRows(conversationRows(items, params?.emailId), !headersOnly));
       const rows = accountId
-        ? db.messagesByThread(accountId, threadId, { headersOnly })
+        ? db.messagesByThread(accountId, threadId, { headersOnly, finishRustThread: reply })
         : db.selectMessages({ tokens: [], limit: 50 }, { headersOnly }).filter((row) => row.thread_id === threadId);
-      return ok(listRows(conversationRows(rows, params?.emailId), !headersOnly));
+      return Array.isArray(rows) ? reply(rows) : rows;
     }
     case "mail:markRead":
     case "mail:markReadBatch":
