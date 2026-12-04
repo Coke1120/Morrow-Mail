@@ -84,16 +84,28 @@ function checkCensus(load) {
 
   const native = read("rust/desktop-fixture/templates.rs");
   const development = section(adr, "### Native development bridge", "\n### ");
-  const nativeInvokes = quoted(section(native, "match request.channel.as_str() {", '_ => return Err("Unsupported channel")'));
-  const nativeCount = equalNames("Native invokes", nativeInvokes,
-    ticked(section(development, "| Channel |", "\n\n")));
+  const main = section(development, "#### Main window", "\n#### ");
+  const reader = section(development, "#### Standalone Reader window", "\n#### ");
+  const mainInvokes = [
+    ...extract(section(native, "fn reply_from(", "pub fn close_reader("),
+      new RegExp(`request.channel == "(${channel})"`, "g")),
+    ...quoted(section(section(native, "fn invoke(", "\n    }"),
+      "match request.channel.as_str() {", '_ => return Err("Unsupported channel")')),
+  ];
+  const readerInvokes = quoted(section(section(native, "fn reader_reply(", "\n    }"),
+    "match request.channel.as_str() {", '_ => Err("Unsupported channel")'));
+  const mainCount = equalNames("Native main invokes", mainInvokes,
+    ticked(section(main, "| Channel |", "\n\n")));
+  const readerCount = equalNames("Native Reader invokes", readerInvokes,
+    ticked(section(reader, "| Reader channel |", "\n\n")));
   const nativeEventCount = equalNames("Native events", quoted(read("rust/desktop-fixture/events.js")),
     ticked(section(development, "| Event |", "\n\n")));
-  assert.ok(nativeInvokes.every(name => invokes.includes(name)), "Native invoke outside bundled ABI");
+  assert.ok([...mainInvokes, ...readerInvokes].every(name => invokes.includes(name)),
+    "Native invoke outside bundled ABI");
 
   return `Desktop bridge census matches: ${invokeCount} invokes, ${eventCount} events, ` +
     `${helperCount}/${childCounts.join("/")} dedicated methods (shell/setup/PDF), ` +
-    `${nativeCount} native invokes, ${nativeEventCount} native event.`;
+    `${mainCount}/${readerCount} native invokes (main/Reader), ${nativeEventCount} native event.`;
 }
 
 // Feed mutations in memory so the source and ADR are never edited by the check.
@@ -114,4 +126,12 @@ const extra = withPreload(text => text.replace(notification, "$& 'mail:undocumen
 assert.equal(listItems(normalize(extra(preloadPath)), "INVOKE").length, invokeCount + 1);
 assert.throws(() => checkCensus(extra),
   /Bundled invokes: missing from ADR \[mail:undocumented-fixture\], absent in source \[\]/);
+const nativePath = "rust/desktop-fixture/templates.rs";
+const withNative = mutate => file => file === nativePath ? mutate(readFile(file)) : readFile(file);
+assert.throws(() => checkCensus(withNative(text =>
+  text.replace('request.channel == "reader:open"', 'request.channel == "reader:pullSeed"'))),
+/Native main invokes: missing from ADR \[reader:pullSeed\], absent in source \[reader:open\]/);
+assert.throws(() => checkCensus(withNative(text =>
+  text.replace('"reader:pullSeed" =>', '"mail:listFromCache" =>'))),
+/Native Reader invokes: missing from ADR \[mail:listFromCache\], absent in source \[reader:pullSeed\]/);
 console.log(result);
