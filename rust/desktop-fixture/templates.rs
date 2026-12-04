@@ -37,6 +37,7 @@ pub struct Desktop {
     theme: Option<&'static str>,
     snooze: Option<bool>,
     conversation_view: Option<bool>,
+    date_format: Option<&'static str>,
     reader_seed: Option<Value>,
     fixture_reads: usize,
     rust_reads: usize,
@@ -59,6 +60,7 @@ impl Desktop {
         let mut dev_profile = None;
         let mut snooze = None;
         let mut conversation_view = None;
+        let mut date_format = None;
         let theme = match mode {
             LaunchMode::Default => None,
             LaunchMode::Smoke => {
@@ -73,10 +75,11 @@ impl Desktop {
                 )
             }
             LaunchMode::DevProfile(path) => {
-                let (theme, snooze_enabled, conversation_enabled) =
+                let (theme, snooze_enabled, conversation_enabled, saved_date_format) =
                     dev_profile::read_settings(&path)?;
                 snooze = Some(snooze_enabled);
                 conversation_view = Some(conversation_enabled);
+                date_format = Some(saved_date_format);
                 dev_profile = Some(path);
                 Some(theme)
             }
@@ -87,6 +90,7 @@ impl Desktop {
             theme,
             snooze,
             conversation_view,
+            date_format,
             reader_seed: None,
             fixture_reads: 0,
             rust_reads: 0,
@@ -324,13 +328,13 @@ impl Desktop {
             "config:getTheme" => json!(self.theme),
             "morrow:configGetSnoozeEffective" => json!(self.snooze),
             "morrow:configGetConversationViewEnabled" => json!(self.conversation_view),
+            "morrow:configGetDateFormat" => json!(self.date_format),
             "host:updateGetState"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
             | "morrow:configGetAutoLoadRemoteImages"
             | "morrow:configGetCompactMessageList"
             | "morrow:configGetComposeQuoteWidth"
-            | "morrow:configGetDateFormat"
             | "morrow:configGetDefaultScheduleDelayMinutes"
             | "morrow:configGetLayoutPanes"
             | "morrow:configGetMailColumnOrder"
