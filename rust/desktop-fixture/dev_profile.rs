@@ -39,6 +39,8 @@ struct Settings {
     conversation_view: serde_json::Value,
     #[serde(default, rename = "compactMessageList")]
     compact_message_list: serde_json::Value,
+    #[serde(default, rename = "showFolderChips")]
+    show_folder_chips: serde_json::Value,
     #[serde(default, rename = "dateFormat")]
     date_format: serde_json::Value,
     #[serde(default, rename = "timeFormat")]
@@ -53,6 +55,7 @@ pub struct ProfileSettings {
     pub snooze: bool,
     pub conversation_view: bool,
     pub compact_message_list: bool,
+    pub show_folder_chips: bool,
     pub date_format: &'static str,
     pub time_format: &'static str,
     pub mail_view: MailView,
@@ -138,6 +141,7 @@ pub fn read_settings(directory: &Path) -> io::Result<ProfileSettings> {
         snooze: settings.snooze.as_bool().unwrap_or(false),
         conversation_view: settings.conversation_view.as_bool().unwrap_or(true),
         compact_message_list: settings.compact_message_list.as_bool().unwrap_or(true),
+        show_folder_chips: settings.show_folder_chips.as_bool().unwrap_or(true),
         date_format,
         time_format,
         mail_view,

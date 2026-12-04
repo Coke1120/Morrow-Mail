@@ -38,6 +38,7 @@ pub struct Desktop {
     snooze: Option<bool>,
     conversation_view: Option<bool>,
     compact_message_list: Option<bool>,
+    show_folder_chips: Option<bool>,
     date_format: Option<&'static str>,
     time_format: Option<&'static str>,
     mail_view: Option<MailView>,
@@ -64,6 +65,7 @@ impl Desktop {
         let mut snooze = None;
         let mut conversation_view = None;
         let mut compact_message_list = None;
+        let mut show_folder_chips = None;
         let mut date_format = None;
         let mut time_format = None;
         let mut mail_view = None;
@@ -85,6 +87,7 @@ impl Desktop {
                 snooze = Some(settings.snooze);
                 conversation_view = Some(settings.conversation_view);
                 compact_message_list = Some(settings.compact_message_list);
+                show_folder_chips = Some(settings.show_folder_chips);
                 date_format = Some(settings.date_format);
                 time_format = Some(settings.time_format);
                 mail_view = Some(settings.mail_view);
@@ -99,6 +102,7 @@ impl Desktop {
             snooze,
             conversation_view,
             compact_message_list,
+            show_folder_chips,
             date_format,
             time_format,
             mail_view,
@@ -275,13 +279,21 @@ impl Desktop {
                     .list_templates(mailbox)
                     .ok_or("Templates helper failed");
             }
-            "mail:listAccounts" => success(json!([{
-                "id": ACCOUNT_ID, "email": "populated@example.test", "profile": "custom",
-                "folders": { "primary": [
-                    { "id": INBOX_ID, "name": "Fixture Inbox", "wellKnownName": "inbox" },
-                    { "id": ARCHIVE_ID, "name": "Fixture Archive", "wellKnownName": "archive" }
-                ] }
-            }])),
+            "mail:listAccounts" => {
+                let mut folders = [
+                    json!({ "id": INBOX_ID, "name": "Fixture Inbox", "wellKnownName": "inbox" }),
+                    json!({ "id": ARCHIVE_ID, "name": "Fixture Archive", "wellKnownName": "archive" }),
+                ];
+                if self.dev_profile.is_some() {
+                    for folder in &mut folders {
+                        folder["chip"] = json!(true);
+                    }
+                }
+                success(json!([{
+                    "id": ACCOUNT_ID, "email": "populated@example.test", "profile": "custom",
+                    "folders": { "primary": folders }
+                }]))
+            }
             "mail:listFromCache" => {
                 let emails = match (payload["accountId"].as_str(), payload["folderId"].as_str()) {
                     (Some(ACCOUNT_ID), Some(INBOX_ID)) => vec![],
@@ -351,6 +363,7 @@ impl Desktop {
             "morrow:configGetTimeFormat" => json!(self.time_format),
             "morrow:configGetMailView" => json!(self.mail_view),
             "morrow:configGetCompactMessageList" => json!(self.compact_message_list),
+            "morrow:configGetShowFolderChips" => json!(self.show_folder_chips),
             "host:updateGetState"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
@@ -364,7 +377,6 @@ impl Desktop {
             | "morrow:configGetMailNotificationPreview"
             | "morrow:configGetMailNotificationsEnabled"
             | "morrow:configGetMarkReadCompletesAgentTodos"
-            | "morrow:configGetShowFolderChips"
             | "morrow:configGetSidebarAccountFoldersExpanded"
             | "morrow:configGetSidebarCollapsedFolders"
             | "morrow:configGetSidebarGmailFoldersExpanded"

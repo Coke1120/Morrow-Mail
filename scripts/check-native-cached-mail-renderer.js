@@ -54,6 +54,14 @@
   const readingLayout = nativeCacheElectronCases.find(test => test.channel === layoutChannel).reply;
   const compactChannel = "morrow:configGetCompactMessageList";
   const compact = nativeCacheElectronCases.find(test => test.channel === compactChannel).reply;
+  const chipsChannel = "morrow:configGetShowFolderChips";
+  const showChips = nativeCacheElectronCases.find(test => test.channel === chipsChannel).reply;
+  const chipStrip = document.querySelector("#list-chips");
+  const chip = label => [...chipStrip.querySelectorAll("button.chip")].find(button => button.textContent === label);
+  const checkCurrentChip = label => {
+    const current = chipStrip.querySelectorAll('button[aria-current="true"]');
+    assert(current.length === 1 && current[0] === chip(label), `Expected only the ${label} chip to be current`);
+  };
   const savedTime = date => date.toLocaleTimeString([], {
     hour: "numeric", minute: "2-digit", hour12: timeFormat === "system" ? undefined : timeFormat === "12h",
   });
@@ -84,6 +92,7 @@
       checkReaderStamp();
       await rejectTimeWrite();
       assert(await morrow.invoke(compactChannel) === compact, "Standalone Reader density reply differs from Electron");
+      assert(await morrow.invoke(chipsChannel) === showChips, "Standalone Reader folder chips reply differs from Electron");
       assert(await reject(layoutChannel) === "Unsupported channel",
         "Standalone Reader accepted the Mail layout channel");
       const seed = await morrow.pullReaderSeed();
@@ -146,6 +155,13 @@
     assert(rows.map(row => row.closest("[data-email-id]").dataset.emailId).join() === "c,b,a" &&
       rows[1].textContent.includes("次序 📬") &&
       rows.every(row => row.getBoundingClientRect().width > 0), "Visible order or Unicode did not match");
+    assert(typeof showChips === "boolean" && chipStrip.checkVisibility() === showChips,
+      "Mail did not restore folder chip visibility");
+    if (showChips) {
+      assert(chipStrip.querySelectorAll("button").length === 2 &&
+        chip("Inbox")?.checkVisibility() && chip("Archived")?.checkVisibility(), "Fixture folder chips did not render");
+      checkCurrentChip("Archived");
+    }
     const snippet = rows[0].querySelector(".snippet");
     assert(typeof compact === "boolean" && document.querySelector("#messages").classList.contains("compact-list") === compact &&
       snippet?.checkVisibility() === !compact, "Mail rows did not restore the saved list density");
@@ -173,6 +189,13 @@
       return timePreference?.checkVisibility() && timePreference.value === timeFormat;
     }, "Settings did not display the saved time format");
     await rejectTimeWrite();
+    await wait(() => {
+      const preference = document.querySelector('#settings-prefs #pref-folder-chips');
+      return preference?.checkVisibility() && preference.checked === showChips;
+    }, "General did not display the saved folder chips preference");
+    const setChips = await morrow.invoke("morrow:configSetShowFolderChips", !showChips)
+      .then(() => "", failure => failure.message);
+    assert(setChips === "Unsupported channel", "Native folder chips preference accepted a write");
     document.querySelector("#settings-tab-mail").click();
     await wait(() => {
       const preference = document.querySelector("#pref-compact-list");
@@ -272,10 +295,12 @@
     const inboxFolder = await wait(() => document.querySelector(
       '#folders button[data-account-id="populated"][data-folder-id="fixture-inbox"]'
     ), "Inbox did not render");
-    inboxFolder.click();
+    (showChips ? chip("Inbox") : inboxFolder).click();
     const inboxButton = await wait(() => document.querySelector(
       '#message-list [data-account-id="populated"][data-folder-id="fixture-inbox"][data-email-id="inbox-message"] button.message'
     ), "Inbox row did not render");
+    assert(document.querySelectorAll("#message-list [data-email-id]").length === 1, "Inbox showed rows outside its cache");
+    if (showChips) checkCurrentChip("Inbox");
     const rowTime = inboxButton.querySelector("time.when");
     assert(rowTime?.checkVisibility() && rowTime.textContent === savedTime(new Date(inboxRow.date)),
       "Mail list did not display the saved time format for today's message");
@@ -294,9 +319,10 @@
       assert(state.thread.length === 0 && !document.querySelector("#reader .thread-item"),
         "Disabled Inbox conversation showed an unselected reply");
     }
-    folder.click();
+    (showChips ? chip("Archived") : folder).click();
     await wait(() => [...document.querySelectorAll("#message-list [data-email-id]")]
       .map(row => row.dataset.emailId).join() === "c,b,a", "Returning to Archive did not restore its rows");
+    if (showChips) checkCurrentChip("Archived");
 
     const select = id => document.querySelector(`#message-list [data-email-id="${id}"] button.message`).click();
     select("c");

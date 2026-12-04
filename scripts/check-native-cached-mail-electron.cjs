@@ -80,6 +80,8 @@ async function run() {
     cases.push({ channel: layoutChannel, reply: settings.answer(layoutChannel) });
     const compactChannel = "morrow:configGetCompactMessageList";
     cases.push({ channel: compactChannel, reply: settings.answer(compactChannel) });
+    const chipsChannel = "morrow:configGetShowFolderChips";
+    cases.push({ channel: chipsChannel, reply: settings.answer(chipsChannel) });
     const conversation = process.env.MORROW_NATIVE_CACHE_CONVERSATION || "default";
     fs.writeFileSync(path.resolve(process.env.MORROW_NATIVE_CACHE_EXPECTED),
       `const nativeCacheElectronCases = ${JSON.stringify(cases)};\nconst nativeCacheConversation = ${JSON.stringify(conversation)};\n` +
