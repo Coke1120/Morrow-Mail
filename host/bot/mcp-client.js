@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const http = require("node:http");
 const crypto = require("node:crypto");
+const { spawnSync } = require("node:child_process");
 const catalog = require("./catalog");
 const mcp = require("./mcp-catalog");
 const { parseStrict } = require("./json");
@@ -20,6 +21,19 @@ function failure(code, message) { return Object.assign(new Error(message), { cod
 function object(value) { return !!value && typeof value === "object" && !Array.isArray(value); }
 function keys(value, allowed) { return object(value) && Object.keys(value).every(key => allowed.includes(key)); }
 function requestId(value) { return typeof value === "string" && value.length <= 128 || Number.isSafeInteger(value); }
+
+function negotiateProtocol(requested) {
+  const executable = process.env.MORROW_RUST_MCP_INITIALIZE;
+  if (executable && path.isAbsolute(executable)) {
+    const { status, stdout, error } = spawnSync(executable, PROTOCOLS, {
+      input: requested, encoding: "utf8", env: {}, timeout: 250, maxBuffer: 1024,
+      killSignal: "SIGKILL", windowsHide: true,
+    });
+    if (!error && status === 0 && (stdout === requested ? PROTOCOLS.includes(stdout)
+      : stdout === PROTOCOLS[0] && !PROTOCOLS.includes(requested))) return stdout;
+  }
+  return PROTOCOLS.includes(requested) ? requested : PROTOCOLS[0];
+}
 
 function configuration(argv) {
   const values = {};
@@ -225,7 +239,7 @@ function start({ input, output, config, invoke = callBridge, onClose = () => {} 
         || typeof params.clientInfo.name !== "string" || typeof params.clientInfo.version !== "string") {
         error(id, -32602, "Invalid or repeated initialization."); return;
       }
-      protocol = PROTOCOLS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOLS[0];
+      protocol = negotiateProtocol(params.protocolVersion);
       phase = "initializing";
       result(id, { protocolVersion: protocol, capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "morrow-mail", version: VERSION }, instructions: INSTRUCTIONS }); return;
