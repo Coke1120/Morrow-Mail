@@ -14,7 +14,7 @@ import tempfile
 
 
 def seed(profile, conversation="default", time_format="default", reading_layout="default",
-         compact_list="default", folder_chips="default"):
+         compact_list="default", folder_chips="default", hidden_columns="default"):
     settings = {"theme": "dark", "snooze": True, "dateFormat": " dd/mm/yyyy "}
     if time_format != "default":
         settings["timeFormat"] = f" {time_format} "
@@ -31,6 +31,11 @@ def seed(profile, conversation="default", time_format="default", reading_layout=
         settings["compactMessageList"] = {"true": True, "false": False, "invalid": "false"}[compact_list]
     if folder_chips != "default":
         settings["showFolderChips"] = {"true": True, "false": False, "invalid": "false"}[folder_chips]
+    if hidden_columns != "default":
+        settings["mailHiddenColumns"] = {
+            "hidden": ["location", "subject", "sender", "sender", "unknown", "Date", " recipient ", ["star"], 1, None],
+            "invalid": "sender",
+        }[hidden_columns]
     (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     # The mail list shows a clock time for today's messages.
     inbox_time = datetime.now().replace(hour=13, minute=37, second=0, microsecond=0).astimezone(timezone.utc)
@@ -87,20 +92,22 @@ def main():
     reading_layout = sys.argv[4] if len(sys.argv) >= 5 else "default"
     compact_list = sys.argv[5] if len(sys.argv) >= 6 else "default"
     folder_chips = sys.argv[6] if len(sys.argv) >= 7 else "default"
-    if (len(sys.argv) not in (2, 3, 4, 5, 6, 7) or conversation not in ("default", "true", "false")
+    hidden_columns = sys.argv[7] if len(sys.argv) >= 8 else "default"
+    if (len(sys.argv) not in (2, 3, 4, 5, 6, 7, 8) or conversation not in ("default", "true", "false")
             or time_format not in ("default", "system", "12h", "24h")
             or reading_layout not in ("default", "right", "bottom", "window", "invalid")
             or compact_list not in ("default", "true", "false", "invalid")
-            or folder_chips not in ("default", "true", "false", "invalid")):
+            or folder_chips not in ("default", "true", "false", "invalid")
+            or hidden_columns not in ("default", "hidden", "invalid")):
         raise SystemExit("Usage: check-native-cached-mail.py NATIVE_LAUNCHER [default|true|false] "
                          "[default|system|12h|24h] [default|right|bottom|window|invalid] "
-                         "[default|true|false|invalid] [default|true|false|invalid]")
+                         "[default|true|false|invalid] [default|true|false|invalid] [default|hidden|invalid]")
     binary = Path(sys.argv[1]).resolve(strict=True)
     source = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="morrow-dev-profile-") as directory, \
             tempfile.TemporaryDirectory(prefix="morrow-renderer-") as staging:
         profile, root = Path(directory), Path(staging)
-        seed(profile, conversation, time_format, reading_layout, compact_list, folder_chips)
+        seed(profile, conversation, time_format, reading_layout, compact_list, folder_chips, hidden_columns)
         before = fingerprint(profile)
         settings_before = (profile / "settings.json").read_bytes()
         for folder in ("renderer", "shared", "resources", "rust/desktop-fixture",
@@ -111,6 +118,7 @@ def main():
         subprocess.run(["node", source / "scripts/check-native-cached-mail-electron.cjs"],
                        env={**os.environ, "MORROW_NATIVE_CACHE_CONVERSATION": conversation,
                             "MORROW_NATIVE_CACHE_TIME_FORMAT": time_format,
+                            "MORROW_NATIVE_CACHE_HIDDEN_COLUMNS": hidden_columns,
                             "MORROW_NATIVE_CACHE_FIXTURE": str(profile / "cached-mail.sqlite"),
                             "MORROW_NATIVE_CACHE_EXPECTED": str(root / "renderer/thread-expected.js")},
                        check=True, timeout=90)
