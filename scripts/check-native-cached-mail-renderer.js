@@ -72,10 +72,18 @@
       !("textBody" in second.data.emails[0]) && !("htmlBody" in second.data.emails[0]) &&
       ascending.data.emails.map(row => row.id).join() === "a,b", "Offset, total, sort or message summary mismatch");
 
-    const empty = await list({ folderId: "fixture-inbox", cacheOnly: false });
+    const inboxRow = {
+      id: "inbox-message", accountId: scope.accountId, folderId: "fixture-inbox",
+      subject: "收件匣 🌱", from: "sender@example.test", date: "2026-01-04T00:00:00Z", unread: false, hasBody: true,
+    };
+    const inbox = await list({ folderId: inboxRow.folderId, cacheOnly: false });
+    const [listedInbox] = inbox.data.emails;
+    assert(inbox.success && inbox.data.total === 1 && inbox.data.emails.length === 1 &&
+      Object.keys(listedInbox).length === Object.keys(inboxRow).length &&
+      Object.entries(inboxRow).every(([key, value]) => listedInbox[key] === value), "Inbox summary mismatch");
     const pastEnd = await list({ offset: 3 });
-    assert(empty.success && empty.data.total === 0 && empty.data.emails.length === 0 &&
-      pastEnd.data.total === 3 && !pastEnd.data.hasMore && pastEnd.data.emails.length === 0, "Empty page mismatch");
+    assert(pastEnd.success && pastEnd.data.total === 3 && !pastEnd.data.hasMore &&
+      pastEnd.data.emails.length === 0, "Empty page mismatch");
 
     for (const [channel, payload, expected] of [
       ["mail:listFromCache", { accountId: "Populated" }, "Unknown fixture folder"],
@@ -93,11 +101,27 @@
       ["mail:openEmail", { emailId: "fixture-message" }, "Unknown fixture message"],
       ["mail:openEmail", { emailId: "foreign" }, "Unknown fixture message"],
       ["mail:openEmail", { emailId: "other-folder" }, "Unknown fixture message"],
+      ["mail:openEmail", { emailId: "wrong-inbox-case" }, "Unknown fixture message"],
       ["reader:open", { messageId: "other-folder" }, "Unknown fixture message"],
     ]) {
       const error = await reject(channel, payload);
       assert(error === expected, `Unexpected reply for ${channel}: ${error}`);
     }
+    const inboxFolder = await wait(() => document.querySelector(
+      '#folders button[data-account-id="populated"][data-folder-id="fixture-inbox"]'
+    ), "Inbox did not render");
+    inboxFolder.click();
+    const inboxButton = await wait(() => document.querySelector(
+      '#message-list [data-account-id="populated"][data-folder-id="fixture-inbox"][data-email-id="inbox-message"] button.message'
+    ), "Inbox row did not render");
+    inboxButton.click();
+    await wait(() => bodyText() === "Inbox body — 收件匣 🌱", "Inbox body mismatch");
+    assert(state.email?.id === inboxRow.id && state.email.accountId === inboxRow.accountId &&
+      state.email.folderId === inboxRow.folderId, "Inbox Reader identity mismatch");
+    folder.click();
+    await wait(() => [...document.querySelectorAll("#message-list [data-email-id]")]
+      .map(row => row.dataset.emailId).join() === "c,b,a", "Returning to Archive did not restore its rows");
+
     const select = id => document.querySelector(`#message-list [data-email-id="${id}"] button.message`).click();
     select("c");
     await wait(() => bodyText() === "Latest archived body — 最近", "Latest Archive body mismatch");
