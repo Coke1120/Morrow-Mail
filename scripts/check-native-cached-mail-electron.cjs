@@ -78,6 +78,8 @@ async function run() {
     assert.equal(timeFormat, expectedTime && expectedTime !== "default" ? expectedTime : "system");
     cases.push({ channel: dateChannel, reply: dateFormat }, { channel: timeChannel, reply: timeFormat });
     cases.push({ channel: layoutChannel, reply: settings.answer(layoutChannel) });
+    const compactChannel = "morrow:configGetCompactMessageList";
+    cases.push({ channel: compactChannel, reply: settings.answer(compactChannel) });
     const conversation = process.env.MORROW_NATIVE_CACHE_CONVERSATION || "default";
     fs.writeFileSync(path.resolve(process.env.MORROW_NATIVE_CACHE_EXPECTED),
       `const nativeCacheElectronCases = ${JSON.stringify(cases)};\nconst nativeCacheConversation = ${JSON.stringify(conversation)};\n` +
