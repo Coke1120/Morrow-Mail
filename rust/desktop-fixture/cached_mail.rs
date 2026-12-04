@@ -14,8 +14,7 @@ struct Page {
     offset: u32,
     #[serde(default, rename = "cacheOnly")]
     _cache_only: bool,
-    #[serde(rename = "sortBy")]
-    _sort_by: Option<SortBy>,
+    sort_by: Option<SortBy>,
     sort_direction: Option<Direction>,
 }
 
@@ -23,6 +22,7 @@ struct Page {
 #[serde(rename_all = "lowercase")]
 enum SortBy {
     Date,
+    Subject,
 }
 
 #[derive(Deserialize)]
@@ -80,7 +80,11 @@ pub(super) fn body(
 
 fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
     let db = open_snapshot(snapshot)?;
-    // shortcut: date/offset pages in two synthetic folders, add other queries with separate parity coverage.
+    // shortcut: date and subject offset pages in two synthetic folders, add other queries with separate parity coverage.
+    let sort_key = match page.sort_by {
+        Some(SortBy::Subject) => "COALESCE(subject, '') COLLATE NOCASE",
+        Some(SortBy::Date) | None => "list_sort_ts",
+    };
     let direction = match page.sort_direction {
         Some(Direction::Asc) => "ASC",
         Some(Direction::Desc) | None => "DESC",
@@ -94,7 +98,7 @@ fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
     )?;
     let mut statement = db.prepare(&format!(
         "SELECT id, subject, from_addr, date_iso, unread, has_body {scope}
-         ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction} LIMIT ?3 OFFSET ?4"
+         ORDER BY {sort_key} {direction}, id COLLATE BINARY {direction} LIMIT ?3 OFFSET ?4"
     ))?;
     let emails = statement
         .query_map(

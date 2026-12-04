@@ -36,6 +36,9 @@
       return;
     }
     await wait(() => notificationShellReady, "Renderer startup timed out");
+    // Give the column header the full list pane while keeping the inline Reader.
+    state.prefs.mailView.layout = "bottom";
+    applyMailView();
     const folder = await wait(() => document.querySelector(
       '#folders button[data-account-id="populated"][data-folder-id="fixture-archive"]'
     ), "Archive did not render");
@@ -47,6 +50,24 @@
     assert(rows.map(row => row.closest("[data-email-id]").dataset.emailId).join() === "c,b,a" &&
       rows[1].textContent.includes("次序 📬") &&
       rows.every(row => row.getBoundingClientRect().width > 0), "Visible order or Unicode did not match");
+
+    const checkSort = async (column, direction, order) => {
+      const header = document.querySelector(`#message-list .mail-list-columns [data-sort-key="${column}"]`);
+      const button = header?.querySelector("button");
+      assert(button?.checkVisibility(), `${column} sort control unavailable`);
+      button.scrollIntoView({ block: "nearest", inline: "nearest" });
+      button.click();
+      await wait(() => header.getAttribute("aria-sort") === direction &&
+        [...document.querySelectorAll("#message-list [data-email-id] button.message")]
+          .filter(row => row.checkVisibility()).map(row => row.closest("[data-email-id]").dataset.emailId).join() === order,
+      `${column} ${direction} order or aria-sort mismatch`);
+    };
+    await checkSort("subject", "ascending", "a,c,b");
+    await checkSort("subject", "descending", "b,c,a");
+    const subjectPage = await list({ limit: 1, offset: 1, sortBy: "subject", sortDirection: "asc" });
+    assert(subjectPage.success && subjectPage.data.total === 3 && subjectPage.data.geometry.aboveTop === 1 &&
+      subjectPage.data.hasMore && subjectPage.data.emails.map(row => row.id).join() === "c", "Subject page mismatch");
+    await checkSort("date", "descending", "c,b,a");
 
     const files = document.querySelector("#list-has-files");
     const pageStatus = document.querySelector("#list-page-status");
@@ -89,7 +110,7 @@
       ["mail:listFromCache", { accountId: "Populated" }, "Unknown fixture folder"],
       ["mail:listFromCache", { accountId: 1 }, "Unknown fixture folder"],
       ["mail:listFromCache", { folderId: "Fixture-Archive" }, "Unknown fixture folder"],
-      ["mail:listFromCache", { sortBy: "subject" }, "Unsupported cached mail page"],
+      ["mail:listFromCache", { sortBy: "sender" }, "Unsupported cached mail page"],
       ["mail:listFromCache", { limit: 0 }, "Unsupported cached mail page"],
       ["mail:listFromCache", { filterUnread: true }, "Unsupported cached mail page"],
       ["mail:listFromCache", { cacheOnly: true, filterAttachments: true }, "Unsupported cached mail page"],
@@ -131,7 +152,7 @@
     if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();
     assert(openReader?.checkVisibility(), "Reader toolbar open control unavailable");
     openReader.click();
-    report.textContent = "Native SQLite Cache PASS: Has files cleared, 3 Archive messages restored, date paging, exact scope, read-only";
+    report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only";
   } catch (error) {
     report.textContent = `Native SQLite Cache FAIL: ${error.message}`;
   }
