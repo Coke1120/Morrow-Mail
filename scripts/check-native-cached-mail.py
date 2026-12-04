@@ -20,13 +20,16 @@ def seed(profile):
         )""")
         db.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
             (message_id, account, folder, subject, "sender@example.test", date, stamp, unread, 1,
-             {"a": "First archived body — 歸檔 📬", "c": "Latest archived body — 最近"}.get(message_id, "Hidden body"))
+             {"a": "First archived body — 歸檔 📬", "c": "Latest archived body — 最近",
+              "inbox-message": "Inbox body — 收件匣 🌱"}.get(message_id, "Hidden body"))
             for message_id, account, folder, subject, date, stamp, unread in [
                 ("a", "populated", "fixture-archive", "First", "2026-01-01T00:00:00Z", 1767225600000, 0),
                 ("b", "populated", "fixture-archive", "次序 📬", "2026-01-02T00:00:00Z", 1767312000000, 1),
                 ("c", "populated", "fixture-archive", "Latest", "2026-01-02T00:00:00Z", 1767312000000, 0),
+                ("inbox-message", "populated", "fixture-inbox", "收件匣 🌱", "2026-01-04T00:00:00Z", 1767484800000, 0),
                 ("foreign", "Populated", "fixture-archive", "Other account", "2026-01-03T00:00:00Z", 1767398400000, 1),
                 ("other-folder", "populated", "Fixture-Archive", "Other folder", "2026-01-03T00:00:00Z", 1767398400000, 1),
+                ("wrong-inbox-case", "populated", "Fixture-Inbox", "Other Inbox case", "2026-01-04T00:00:00Z", 1767484800000, 0),
             ]
         ])
 

@@ -1,3 +1,4 @@
+use super::{ARCHIVE_ID, INBOX_ID};
 use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -57,18 +58,17 @@ fn open_snapshot(snapshot: &[u8]) -> rusqlite::Result<Connection> {
 pub(super) fn body(
     snapshot: &[u8],
     account_id: &str,
-    folder_id: &str,
     message_id: &str,
 ) -> rusqlite::Result<Option<Value>> {
     open_snapshot(snapshot)?
         .query_row(
-            "SELECT subject, from_addr, date_iso, unread, text_body FROM messages
-         WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2
-           AND id COLLATE BINARY = ?3 AND has_body = 1 AND text_body IS NOT NULL",
-            params![account_id, folder_id, message_id],
+            "SELECT subject, from_addr, date_iso, unread, text_body, folder_path FROM messages
+         WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2
+           AND folder_path COLLATE BINARY IN (?3, ?4) AND has_body = 1 AND text_body IS NOT NULL",
+            params![account_id, message_id, INBOX_ID, ARCHIVE_ID],
             |row| {
                 Ok(json!({
-                    "id": message_id, "accountId": account_id, "folderId": folder_id,
+                    "id": message_id, "accountId": account_id, "folderId": row.get::<_, String>(5)?,
                     "subject": row.get::<_, String>(0)?, "from": row.get::<_, String>(1)?,
                     "date": row.get::<_, String>(2)?, "unread": row.get::<_, bool>(3)?,
                     "textBody": row.get::<_, String>(4)?, "hasBody": true, "bodyComplete": true,

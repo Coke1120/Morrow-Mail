@@ -335,7 +335,7 @@ impl Desktop {
             let snapshot = dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
                 .map_err(|_| "Invalid cached mail snapshot")?;
             if let Some(snapshot) = snapshot {
-                return cached_mail::body(&snapshot, ACCOUNT_ID, ARCHIVE_ID, id)
+                return cached_mail::body(&snapshot, ACCOUNT_ID, id)
                     .map_err(|_| "Invalid cached mail snapshot")?
                     .ok_or(UNKNOWN);
             }
