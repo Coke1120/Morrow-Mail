@@ -1,0 +1,9 @@
+[package]
+name = "morrow-mbox-scan"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "morrow-mbox-scan"
+path = "src/main.rs"
