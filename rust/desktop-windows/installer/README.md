@@ -89,6 +89,37 @@ try {
 
 Apps & Features can also launch the registered uninstaller. If file removal fails, close the fixture and any applications holding its files, check the reported path for unexpected files or reparse points, and retry from the original location. If the folder is gone and only the registration remains, remove the dedicated key above before reinstalling. Keep personal files elsewhere. Setup and removal manage only the dedicated installation and registration. NSIS uses temporary working files, including a temporary copy of the uninstaller for self-removal.
 
+## Exercise a synthetic startup upgrade
+
+Build with the same target directory and include the opt-in writer when staging
+and compiling the installer. Use a new staging directory:
+
+```powershell
+cargo build --locked --target $target --manifest-path rust/startup-upgrade-fixture/Cargo.toml
+if ($LASTEXITCODE -ne 0) { throw 'Startup upgrade writer build failed' }
+$stage = Join-Path $work 'stage-upgrade'
+node rust/desktop-windows/stage-dev-package.cjs (Join-Path $env:CARGO_TARGET_DIR "$target/debug") $stage --startup-upgrade-fixture
+if ($LASTEXITCODE -ne 0) { throw 'Startup upgrade package staging failed' }
+makensis "/DSTAGE_DIR=$stage" "/DOUTPUT_FILE=$setup" /DINCLUDE_STARTUP_UPGRADE rust/desktop-windows/installer/native-dev.nsi
+if ($LASTEXITCODE -ne 0) { throw 'Startup upgrade NSIS build failed' }
+```
+
+After installing the package in a graphical Windows x64 session, run this from
+the checkout using Node 24 and its installed JavaScript dependencies:
+
+```powershell
+node scripts/check-startup-upgrade-rust.js --windows-installed $launcher
+```
+
+The harness prepares a sealed 300-message synthetic copy under the current
+user's local application-data Temp directory on NTFS and invokes the installed
+launcher with `--startup-upgrade-fixture DIRECTORY --smoke`. The writer checks the
+independent read-only backup, holds a single-writer lock and keeps file handles
+open during SQLite recovery. Normal startup continues to use the disposable
+WebView2 fixture. Use the harness with synthetic data only.
+
+[Windows fixture path and journal design](../../../docs/adr/2026-12-04-windows-development-startup-upgrade.md)
+
 ## Fixture limits
 
 The Rust host uses synthetic mail and Templates data, supports the read-only development fixture calls, and starts with a temporary WebView2 profile. `--smoke` exercises the bundled synthetic settings and renderer checks directly from the installed launcher. For optional Local Folders checks, use the disposable `--dev-profile` described in the fixture instructions. Real Morrow Mail profiles, credentials and provider operations are outside this fixture. [Windows fixture instructions](../README.md)
