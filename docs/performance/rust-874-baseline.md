@@ -14,7 +14,7 @@ TMPDIR="$MORROW_BENCH_DIR" \
   node --expose-gc scripts/benchmark-mail-responsiveness.js --messages 50000 --thread 256 --iterations 12
 node_modules/.bin/electron-rebuild -f -w better-sqlite3
 MORROW_BASELINE=1 node scripts/check-electron-startup.cjs
-MORROW_BASELINE=1 node_modules/.bin/electron scripts/check-mail-retrieval-electron.cjs
+MORROW_BASELINE=1 node scripts/check-mail-retrieval-electron.cjs
 ```
 
 The host and Electron use different native SQLite builds. Run the host benchmark before the Electron rebuild. On this machine the Node 26 Electron package install left an incomplete extraction. Running `node node_modules/electron/install.js` with Node 24 completed the pinned Electron installation.
