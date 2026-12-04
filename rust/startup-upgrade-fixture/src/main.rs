@@ -5,12 +5,13 @@ mod body_metadata;
 use rusqlite::{Connection, OpenFlags};
 use std::error::Error;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::{fs::File, path::PathBuf};
 
 #[cfg(unix)]
-fn fixture_path() -> Result<PathBuf, Box<dyn Error>> {
+fn lock_fixture() -> Result<(PathBuf, File), Box<dyn Error>> {
     use std::env;
     use std::fs;
+    use std::io::Read;
     use std::os::unix::fs::{FileExt, MetadataExt};
     use std::path::Path;
 
@@ -48,18 +49,35 @@ fn fixture_path() -> Result<PathBuf, Box<dyn Error>> {
             Ok(metadata)
         };
 
+    let marker = root.join(".morrow-startup-upgrade-fixture");
+    let marker_metadata = fs::symlink_metadata(&marker)
+        .map_err(|error| io::Error::new(error.kind(), format!("fixture marker: {error}")))?;
+    let marker_metadata = check_file(&marker, marker_metadata)?;
+    let lock = File::open(&marker)?;
+    let opened = check_file(&marker, lock.metadata()?)?;
+    if (opened.dev(), opened.ino()) != (marker_metadata.dev(), marker_metadata.ino()) {
+        return Err("fixture marker changed during preflight".into());
+    }
+    lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "startup-upgrade fixture already has a writer",
+        ),
+        fs::TryLockError::Error(error) => error,
+    })?;
+
     let file = root.join("fixture.sqlite");
     let metadata = check_file(&file, fs::symlink_metadata(&file)?)?;
-    let marker = root.join(".morrow-startup-upgrade-fixture");
     let seal = format!(
         "morrow-startup-upgrade-fixture-v1\n{}:{}\n",
         metadata.dev(),
         metadata.ino()
     );
-    let marker_metadata = fs::symlink_metadata(&marker)
-        .map_err(|error| io::Error::new(error.kind(), format!("fixture marker: {error}")))?;
-    let marker_metadata = check_file(&marker, marker_metadata)?;
-    if marker_metadata.len() != seal.len() as u64 || fs::read_to_string(marker)? != seal {
+    let mut contents = Vec::new();
+    (&lock)
+        .take(seal.len() as u64 + 1)
+        .read_to_end(&mut contents)?;
+    if contents != seal.as_bytes() {
         return Err("fixture marker does not match this copy".into());
     }
 
@@ -89,11 +107,11 @@ fn fixture_path() -> Result<PathBuf, Box<dyn Error>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    Ok(file)
+    Ok((file, lock))
 }
 
 #[cfg(not(unix))]
-fn fixture_path() -> Result<PathBuf, Box<dyn Error>> {
+fn lock_fixture() -> Result<(PathBuf, File), Box<dyn Error>> {
     Err("the startup-upgrade fixture requires Unix file identity checks".into())
 }
 
@@ -101,8 +119,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     if std::env::args_os().len() != 1 {
         return Err("the startup-upgrade fixture accepts no arguments".into());
     }
+    // Declare the lock first so SQLite closes before the marker is unlocked.
+    let (file, _lock) = lock_fixture()?;
     let mut db = Connection::open_with_flags(
-        fixture_path()?,
+        file,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.execute_batch(
