@@ -293,7 +293,10 @@ impl Desktop {
                     success(Value::Null)
                 }
             }
-            "mail:listImapSmtpPresets" => success(json!([])),
+            "mail:listImapSmtpPresets" => success(
+                serde_json::from_str(include_str!("../../shared/imap-smtp-preset-cards.json"))
+                    .map_err(|_| "Invalid IMAP/SMTP preset catalog")?,
+            ),
             "mail:localFolders" if self.dev_profile.is_some() => {
                 let profile = self
                     .dev_profile
