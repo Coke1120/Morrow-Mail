@@ -1,4 +1,6 @@
 use crate::dev_profile::{self, LaunchMode};
+#[path = "local_folders.rs"]
+mod local_folders;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -15,6 +17,7 @@ const ROWS: &str = r#"[
 
 pub struct Desktop {
     templates: PathBuf,
+    dev_profile: Option<PathBuf>,
     theme: Option<&'static str>,
     fixture_reads: usize,
     rust_reads: usize,
@@ -34,6 +37,7 @@ struct TemplateMailbox {
 
 impl Desktop {
     pub fn new(templates: PathBuf, root: &Path, mode: LaunchMode) -> io::Result<Self> {
+        let mut dev_profile = None;
         let theme = match mode {
             LaunchMode::Default => None,
             LaunchMode::Smoke => {
@@ -47,10 +51,15 @@ impl Desktop {
                     },
                 )
             }
-            LaunchMode::DevProfile(path) => Some(dev_profile::read_theme(&path)?),
+            LaunchMode::DevProfile(path) => {
+                let theme = dev_profile::read_theme(&path)?;
+                dev_profile = Some(path);
+                Some(theme)
+            }
         };
         Ok(Self {
             templates,
+            dev_profile,
             theme,
             fixture_reads: 0,
             rust_reads: 0,
@@ -129,6 +138,22 @@ impl Desktop {
                 "id": "populated", "email": "populated@example.test", "profile": "custom", "folders": []
             }])),
             "mail:listImapSmtpPresets" => success(json!([])),
+            "mail:localFolders" if self.dev_profile.is_some() => {
+                let profile = self
+                    .dev_profile
+                    .as_deref()
+                    .expect("development profile present");
+                let helper = self.templates.with_file_name(if cfg!(windows) {
+                    "morrow-local-folder-list.exe"
+                } else {
+                    "morrow-local-folder-list"
+                });
+                return Ok(local_folders::list(
+                    |filename| dev_profile::open_profile_file(profile, filename),
+                    &helper,
+                    request.payload,
+                ));
+            }
             "mail:getBodySyncStatus"
             | "mail:getSyncStatus"
             | "mail:oauthStatus"

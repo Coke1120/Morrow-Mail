@@ -46,3 +46,14 @@ New-Item -ItemType Directory -Path $profileDir -ErrorAction Stop | Out-Null
 ```
 
 Use an absolute, direct child of the OS temporary directory named `morrow-dev-profile-*`. The launcher reads `theme` (`light` or `dark`) from a regular `settings.json` up to 4 KiB. Links, junctions, other reparse points and invalid settings stop startup. The fixture opens the file read-only.
+
+For the Local Folders sidebar, build the x64 helper and place it beside the host:
+
+```powershell
+cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/local-folder-list/Cargo.toml
+Copy-Item rust/local-folder-list/target/x86_64-pc-windows-msvc/debug/morrow-local-folder-list.exe rust/desktop-windows/target/x86_64-pc-windows-msvc/debug/
+$env:TMPDIR = $rustTemp
+python scripts/check-native-local-folders.py create
+```
+
+Launch with the returned profile as `--dev-profile`. Use only the disposable version-1 SQLite fixture (up to 8 MiB, with no journal sidecars). For renderer assertions, run `python scripts/check-native-local-folders.py stage-renderer SCRATCH_ROOT` and pass that new resource root as the first launch argument. After closing the window, run `python scripts/check-native-local-folders.py verify PROFILE SHA256` with the values from `create`.
