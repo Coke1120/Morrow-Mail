@@ -11,7 +11,7 @@ use std::path::PathBuf;
 fn fixture_path() -> Result<PathBuf, Box<dyn Error>> {
     use std::env;
     use std::fs;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileExt, MetadataExt};
     use std::path::Path;
 
     let target = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -63,18 +63,31 @@ fn fixture_path() -> Result<PathBuf, Box<dyn Error>> {
         return Err("fixture marker does not match this copy".into());
     }
 
-    // This fixture restarts at committed boundaries. Refuse pre-existing SQLite sidecars.
-    for name in [
-        "fixture.sqlite-journal",
-        "fixture.sqlite-wal",
-        "fixture.sqlite-shm",
-    ] {
+    for name in ["fixture.sqlite-wal", "fixture.sqlite-shm"] {
         let sidecar = root.join(name);
         match fs::symlink_metadata(&sidecar) {
-            Ok(_) => return Err("expected a fixture without SQLite sidecars".into()),
+            Ok(_) => return Err("expected a fixture without WAL or SHM sidecars".into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+    }
+    let journal = root.join("fixture.sqlite-journal");
+    match fs::symlink_metadata(&journal) {
+        Ok(metadata) => {
+            let size = check_file(&journal, metadata)?.len();
+            if size >= 16 {
+                let mut tail = [0; 8];
+                fs::File::open(&journal)?.read_exact_at(&mut tail, size - 8)?;
+                // SQLite's readSuperJournal uses this trailer to follow a path.
+                if tail == [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7] {
+                    return Err(
+                        "fixture journal has a possible SQLite super-journal trailer".into(),
+                    );
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     Ok(file)
 }
@@ -106,18 +119,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut output = io::stdout().lock();
     let mut input = io::stdin().lock();
     writeln!(output, "pending {pending}")?;
-    loop {
-        let changed = body_metadata::backfill_batch(&mut db, body_metadata::SLICE)?;
-        if changed == 0 {
-            return Ok(());
-        }
-        // The harness can inspect or kill the process here, after SQLite's COMMIT.
-        writeln!(output, "batch {changed}")?;
+    let precommit =
+        std::env::var_os("MORROW_STARTUP_FIXTURE_PRECOMMIT").is_some_and(|value| value == "1");
+    let mut pause = |phase, changed| -> Result<(), Box<dyn Error>> {
+        writeln!(output, "{phase} {changed}")?;
         output.flush()?;
         let mut reply = String::new();
         input.read_line(&mut reply)?;
         if reply != "continue\n" {
-            return Err("expected the fixture harness to acknowledge the committed batch".into());
+            return Err("expected the fixture harness to acknowledge the batch".into());
         }
+        Ok(())
+    };
+    loop {
+        let changed =
+            body_metadata::backfill_batch(&mut db, body_metadata::SLICE, |db, changed| {
+                if precommit {
+                    db.cache_flush()?;
+                    pause("precommit", changed)?;
+                }
+                Ok(())
+            })?;
+        if changed == 0 {
+            return Ok(());
+        }
+        pause("batch", changed)?;
     }
 }
