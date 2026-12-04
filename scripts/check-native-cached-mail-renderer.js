@@ -17,6 +17,7 @@
     throw new Error(message);
   };
   const scope = { accountId: "populated", folderId: "fixture-archive" };
+  const threadScope = { accountId: scope.accountId, threadId: "inbox-message" };
   const invoke = (channel, payload) => morrow.invoke(channel, { ...scope, ...payload });
   const list = params => invoke("mail:listFromCache", params);
   const bodyText = () => document.querySelector('#reader .body.is-plain[aria-label="Message body"]')?.innerText;
@@ -25,6 +26,17 @@
   const inboxUntil = "2099-01-01T00:00:00.000Z";
   const archiveUntil = "2099-01-02T00:00:00.000Z";
   const exactKeys = (value, keys) => Object.keys(value ?? {}).sort().join() === keys;
+  const canonical = value => Array.isArray(value) ? value.map(canonical)
+    : value && typeof value === "object"
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+  const checkConversation = async (id, snippets) => {
+    await wait(() => {
+      const items = [...document.querySelectorAll("#reader .thread-item")];
+      return state.email?.id === id && items.length === snippets.length &&
+        items.every((item, index) => item.checkVisibility() &&
+          item.querySelector(".thread-snippet")?.textContent === snippets[index]);
+    }, `Visible conversation mismatch for ${id}`);
+  };
   const checkSnoozes = async (payload, expected) => {
     const reply = await morrow.invoke("mail:listSnoozed", payload);
     const records = reply?.data?.records;
@@ -55,10 +67,30 @@
       const snoozes = await invoke("mail:listSnoozed", {});
       assert(snoozes?.success === true && snoozes.data === null && snoozedUntilOf(state.email) === "",
         "Standalone Reader received account snoozes");
+      for (const channel of ["mail:listThreadMessages", "mail:getLocalThreadMembers"]) {
+        const error = await morrow.invoke(channel, { accountId: seed.accountId, threadId: "a", emailId: seed.messageId,
+          headersOnly: true }).then(() => "", failure => failure.message);
+        assert(error === "Unsupported channel", "Standalone Reader accepted a conversation read");
+      }
       report.textContent = "Native SQLite Reader PASS: standalone Archive body and seed isolation";
       return;
     }
     await wait(() => notificationShellReady, "Renderer startup timed out");
+    for (const { channel, params, reply } of nativeCacheElectronCases) {
+      const native = await morrow.invoke(channel, params);
+      assert(JSON.stringify(canonical(native)) === JSON.stringify(canonical(reply)),
+        `Electron conversation mismatch for ${channel} ${JSON.stringify(params)}`);
+    }
+    assert(state.prefs.conversation === true, "Native development Mail did not enable conversations");
+    for (const params of [{ threadId: threadScope.threadId }, { ...threadScope, accountId: "Populated" }]) {
+      const reply = await morrow.invoke("mail:listThreadMessages", params);
+      assert(reply.success === true && reply.data.length === 0, "Conversation escaped its account scope");
+    }
+    const invalidThread = await morrow.invoke("mail:listThreadMessages", { ...threadScope, headersOnly: "true" })
+      .then(() => "", failure => failure.message);
+    assert(invalidThread === "Unsupported cached mail conversation", "Invalid conversation request was accepted");
+    const privateAlias = await morrow.invoke("mail:getLocalThreadMembers", threadScope).then(() => "", failure => failure.message);
+    assert(privateAlias === "Unsupported channel", "Mail exposed the host-only alias");
     // Give the column header the full list pane while keeping the inline Reader.
     state.prefs.mailView.layout = "bottom";
     applyMailView();
@@ -171,6 +203,11 @@
     assert(state.email?.id === inboxRow.id && state.email.accountId === inboxRow.accountId &&
       state.email.folderId === inboxRow.folderId, "Inbox Reader identity mismatch");
     checkInlineSnooze(inboxUntil);
+    const snippets = ["Earlier filed reply — 次序 📬", inboxRow.subject];
+    await checkConversation(inboxRow.id, snippets);
+    document.querySelector("#reader .thread-item").click();
+    await wait(() => bodyText() === "Earlier filed body — 次序 📬" && state.email?.folderId === scope.folderId,
+      "Earlier archived reply did not open from the Inbox conversation");
     folder.click();
     await wait(() => [...document.querySelectorAll("#message-list [data-email-id]")]
       .map(row => row.dataset.emailId).join() === "c,b,a", "Returning to Archive did not restore its rows");
@@ -179,6 +216,11 @@
     select("c");
     await wait(() => bodyText() === "Latest archived body — 最近", "Latest Archive body mismatch");
     checkInlineSnooze("");
+    select("b");
+    await checkConversation("b", snippets);
+    document.querySelector("#reader .thread-item:last-child").click();
+    await wait(() => bodyText() === "Inbox body — 收件匣 🌱" && state.email?.folderId === inboxRow.folderId,
+      "Inbox reply did not open from the already-filed Archive conversation");
     select("a");
     await wait(() => bodyText() === firstBody, "Selected Archive body mismatch");
     checkInlineSnooze(archiveUntil);
@@ -186,7 +228,7 @@
     if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();
     assert(openReader?.checkVisibility(), "Reader toolbar open control unavailable");
     openReader.click();
-    report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only. Native SQLite Snooze PASS: exact active records and inline indicators";
+    report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only. Native SQLite Snooze PASS: exact active records and inline indicators. Native SQLite Conversation PASS: visible Inbox/Archive replies and exact Electron parity";
   } catch (error) {
     report.textContent = `Native SQLite Cache FAIL: ${error.message}`;
   }

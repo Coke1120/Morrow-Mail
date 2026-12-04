@@ -2,6 +2,17 @@ use super::{ARCHIVE_ID, INBOX_ID};
 use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+
+#[derive(Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Default)]
+pub(super) struct Thread {
+    pub account_id: String,
+    pub thread_id: String,
+    pub email_id: String,
+    pub headers_only: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -91,22 +102,124 @@ pub(super) fn body(
     account_id: &str,
     message_id: &str,
 ) -> rusqlite::Result<Option<Value>> {
-    open_snapshot(snapshot)?
+    let db = open_snapshot(snapshot)?;
+    let thread = if has_threads(&db)? {
+        "thread_id"
+    } else {
+        "NULL"
+    };
+    db
         .query_row(
-            "SELECT subject, from_addr, date_iso, unread, text_body, folder_path FROM messages
+            &format!("SELECT subject, from_addr, date_iso, unread, text_body, folder_path, {thread} FROM main.messages
          WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2
-           AND folder_path COLLATE BINARY IN (?3, ?4) AND has_body = 1 AND text_body IS NOT NULL",
+           AND folder_path COLLATE BINARY IN (?3, ?4) AND has_body = 1 AND text_body IS NOT NULL"),
             params![account_id, message_id, INBOX_ID, ARCHIVE_ID],
             |row| {
-                Ok(json!({
+                let mut email = json!({
                     "id": message_id, "accountId": account_id, "folderId": row.get::<_, String>(5)?,
                     "subject": row.get::<_, String>(0)?, "from": row.get::<_, String>(1)?,
                     "date": row.get::<_, String>(2)?, "unread": row.get::<_, bool>(3)?,
                     "textBody": row.get::<_, String>(4)?, "hasBody": true, "bodyComplete": true,
-                }))
+                });
+                if let Some(thread) = row.get::<_, Option<String>>(6)? {
+                    email["threadId"] = json!(thread);
+                    email["bodyEpoch"] = json!(0);
+                }
+                Ok(email)
             },
         )
         .optional()
+}
+
+fn has_threads(db: &Connection) -> rusqlite::Result<bool> {
+    let ordinary: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list('messages')
+                        WHERE schema = 'main' AND type = 'table')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !ordinary {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages', 'main') WHERE name = 'thread_id')",
+        [], |row| row.get(0),
+    )
+}
+
+pub(super) fn thread(snapshot: &[u8], query: Thread) -> rusqlite::Result<Vec<Value>> {
+    let db = open_snapshot(snapshot)?;
+    if !has_threads(&db)? {
+        return Ok(vec![]);
+    }
+    // shortcut: ordinary synthetic plain-text messages, extend the snapshot contract before adding other message types.
+    let body_column = if query.headers_only {
+        "NULL"
+    } else {
+        "text_body"
+    };
+    let mut statement = db.prepare(&format!(
+        "SELECT id, folder_path, subject, from_addr, date_iso, list_sort_ts, unread,
+                has_body, snippet, gmail_id, {body_column}
+         FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND thread_id COLLATE BINARY = ?2
+           AND folder_path COLLATE BINARY IN (?3, ?4)
+         ORDER BY list_sort_ts ASC, rowid ASC"
+    ))?;
+    let mut rows = statement.query(params![
+        query.account_id,
+        query.thread_id,
+        INBOX_ID,
+        ARCHIVE_ID
+    ])?;
+    let mut members = Vec::new();
+    let mut copies = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let provider_id: Option<String> = row.get(9)?;
+        let provider_id = provider_id.filter(|id| {
+            !id.is_empty()
+                && id.encode_utf16().count() <= 512
+                && !id.chars().any(|c| {
+                    matches!(c, '\0'..='\u{1f}' | '\u{feff}')
+                        || (c.is_whitespace() && c != '\u{85}')
+                })
+        });
+        let position = provider_id.map(|id| *copies.entry(id).or_insert(members.len()));
+        if position.is_some_and(|index| index < members.len()) && id != query.email_id {
+            continue;
+        }
+        let folder: String = row.get(1)?;
+        let from: String = row.get(3)?;
+        let unread = row.get::<_, i64>(6)? == 1;
+        let has_body = row.get::<_, i64>(7)? == 1;
+        let mut message = json!({
+            "id": id, "accountId": query.account_id, "threadId": query.thread_id,
+            "conversationId": query.thread_id, "folderId": folder, "folders": [folder],
+            "subject": row.get::<_, String>(2)?, "from": from, "date": row.get::<_, String>(4)?,
+            "listSortTs": row.get::<_, i64>(5)?, "snippet": row.get::<_, String>(8)?,
+            "unread": unread, "isRead": !unread, "isStarred": false, "isDraft": false,
+            "replied": null, "forwarded": null, "actionGeneration": 0,
+            "to": [], "cc": [], "bcc": [], "received": null, "recipientHeaders": {}, "replyTo": [],
+            "messageId": null, "inReplyTo": null, "unsubscribe": null, "unsubscribeChecked": false,
+            "attachments": [], "hasAttachments": false, "unifiedCategory": "primary",
+            "providerCategory": "primary", "platform": "imap", "bodyWarning": "",
+            "hasBody": has_body, "bodyComplete": has_body, "bodyEpoch": 0, "bodyVersion": 0,
+        });
+        if !query.headers_only {
+            message["textBody"] = json!(row.get::<_, Option<String>>(10)?);
+            message["htmlBody"] = Value::Null;
+            message["headerTimes"] = json!({ "sent": null, "received": null });
+            message["encodingWarning"] = json!("");
+            message["dsnRedraftAvailable"] = json!(false);
+            message["bodyMetadataVersion"] = json!(0);
+            message["fromAddress"] = json!(from.trim().to_ascii_lowercase());
+        }
+        match position {
+            Some(index) if index < members.len() => members[index] = message,
+            _ => members.push(message),
+        }
+    }
+    Ok(members)
 }
 
 fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
@@ -159,6 +272,58 @@ fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_thread_keeps_the_selected_gmail_copy_in_its_first_slot() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE messages (id TEXT, account_id TEXT COLLATE NOCASE,
+                thread_id TEXT COLLATE NOCASE, folder_path TEXT COLLATE NOCASE, subject TEXT,
+                from_addr TEXT, date_iso TEXT, list_sort_ts INTEGER, unread INTEGER,
+                has_body INTEGER, snippet TEXT, gmail_id TEXT, text_body TEXT);
+             INSERT INTO messages SELECT column1, column2, column3, column4, 'Subject',
+                 'sender@example.test', '2026-01-01', column5, 0, column6 IS NOT NULL, 'Preview', column7, column6
+             FROM (VALUES
+                 ('first', 'populated', 'thread', 'fixture-inbox', 1, 'First', 'copy'),
+                 ('other', 'populated', 'thread', 'fixture-archive', 1, NULL, 'invalid id'),
+                 ('third', 'populated', 'thread', 'fixture-inbox', 2, 'Third', 'invalid id'),
+                 ('selected', 'populated', 'thread', 'fixture-archive', 3, 'Filed copy', 'copy'),
+                 ('wrong-folder', 'populated', 'thread', 'Fixture-Archive', 0, 'Hidden', 'copy'),
+                 ('wrong-thread', 'populated', 'Thread', 'fixture-archive', 0, 'Hidden', 'copy'),
+                 ('wrong-account', 'Populated', 'thread', 'fixture-archive', 0, 'Hidden', 'copy'));",
+        )?;
+        let snapshot = db.serialize(MAIN_DB)?;
+        let read = |email_id: &str, headers_only| {
+            thread(
+                &snapshot,
+                Thread {
+                    account_id: "populated".into(),
+                    thread_id: "thread".into(),
+                    email_id: email_id.into(),
+                    headers_only,
+                },
+            )
+        };
+        let headers = read("", true)?;
+        assert_eq!(
+            headers
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", "other", "third"]
+        );
+        assert!(headers
+            .iter()
+            .all(|row| row.get("textBody").is_none() && row.get("htmlBody").is_none()));
+        let details = read("selected", false)?;
+        assert_eq!(details[0]["id"], "selected");
+        assert_eq!(details[0]["folderId"], ARCHIVE_ID);
+        assert_eq!(details[0]["textBody"], "Filed copy");
+        assert_eq!(details[1]["textBody"], Value::Null);
+        assert_eq!(details[1]["hasBody"], false);
+        assert_eq!(read("wrong-folder", true)?, headers);
+        Ok(())
+    }
 
     #[test]
     fn active_snoozes_use_exact_account_and_ascending_expiry() -> rusqlite::Result<()> {
