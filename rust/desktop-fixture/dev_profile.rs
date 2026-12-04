@@ -39,6 +39,8 @@ struct Settings {
     conversation_view: serde_json::Value,
     #[serde(default, rename = "dateFormat")]
     date_format: serde_json::Value,
+    #[serde(default, rename = "timeFormat")]
+    time_format: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +50,16 @@ enum Theme {
     Dark,
 }
 
-pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool, bool, &'static str)> {
+fn display_format_token(value: &serde_json::Value) -> Option<&str> {
+    // Match ECMAScript String.prototype.trim.
+    value.as_str().map(|value| {
+        value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}')
+    })
+}
+
+pub fn read_settings(
+    directory: &Path,
+) -> io::Result<(&'static str, bool, bool, &'static str, &'static str)> {
     let mut bytes = Vec::new();
     open_profile_file(directory, SETTINGS)?
         .take(MAX_SETTINGS_BYTES + 1)
@@ -69,10 +80,7 @@ pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool, bool, 
         Theme::Light => "light",
         Theme::Dark => "dark",
     };
-    // Match ECMAScript String.prototype.trim.
-    let date_format = match settings.date_format.as_str().map(|value| {
-        value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}')
-    }) {
+    let date_format = match display_format_token(&settings.date_format) {
         Some("dd/mm/yyyy") => "dd/mm/yyyy",
         Some("dd/mmmm/yyyy") => "dd/mmmm/yyyy",
         Some("mm/dd/yyyy") => "mm/dd/yyyy",
@@ -80,11 +88,17 @@ pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool, bool, 
         Some("d mmm yyyy") => "d mmm yyyy",
         _ => "system",
     };
+    let time_format = match display_format_token(&settings.time_format) {
+        Some("12h") => "12h",
+        Some("24h") => "24h",
+        _ => "system",
+    };
     Ok((
         theme,
         settings.snooze.as_bool().unwrap_or(false),
         settings.conversation_view.as_bool().unwrap_or(true),
         date_format,
+        time_format,
     ))
 }
 
@@ -338,6 +352,34 @@ mod tests {
         }
         fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(read_settings(dir.path()).unwrap().3, "system");
+    }
+
+    #[test]
+    fn saved_time_formats_match_renderer_tokens() {
+        let dir = profile();
+        let file = dir.path().join(SETTINGS);
+        for (value, expected) in [
+            (json!(" 12h "), "12h"),
+            (json!("\u{FEFF}24h\u{FEFF}"), "24h"),
+            (json!("system"), "system"),
+            (json!("\u{0085}24h\u{0085}"), "system"),
+            (json!("24H"), "system"),
+            (json!(24), "system"),
+        ] {
+            fs::write(
+                &file,
+                json!({"theme": "dark", "timeFormat": value}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(read_settings(dir.path()).unwrap().4, expected);
+        }
+        fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(read_settings(dir.path()).unwrap().4, "system");
+        let mut desktop = Desktop::new(PathBuf::new(), dir.path(), LaunchMode::Default).unwrap();
+        assert_eq!(
+            desktop.reply(r#"{"channel":"morrow:configGetTimeFormat"}"#),
+            json!({"value": null})
+        );
     }
 
     #[test]

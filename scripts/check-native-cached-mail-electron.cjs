@@ -68,13 +68,19 @@ async function run() {
     fs.copyFileSync(path.join(path.dirname(process.env.MORROW_NATIVE_CACHE_FIXTURE), "settings.json"),
       path.join(temp, "settings.json"));
     const dateChannel = "morrow:configGetDateFormat";
-    const dateFormat = require("../host/settings").answer(dateChannel);
+    const timeChannel = "morrow:configGetTimeFormat";
+    const settings = require("../host/settings");
+    const dateFormat = settings.answer(dateChannel);
+    const timeFormat = settings.answer(timeChannel);
     assert.equal(dateFormat, "dd/mm/yyyy");
-    cases.push({ channel: dateChannel, reply: dateFormat });
+    const expectedTime = process.env.MORROW_NATIVE_CACHE_TIME_FORMAT;
+    assert.equal(timeFormat, expectedTime && expectedTime !== "default" ? expectedTime : "system");
+    cases.push({ channel: dateChannel, reply: dateFormat }, { channel: timeChannel, reply: timeFormat });
     const conversation = process.env.MORROW_NATIVE_CACHE_CONVERSATION || "default";
     fs.writeFileSync(path.resolve(process.env.MORROW_NATIVE_CACHE_EXPECTED),
-      `const nativeCacheElectronCases = ${JSON.stringify(cases)};\nconst nativeCacheConversation = ${JSON.stringify(conversation)};\n`);
-    console.log("Electron generated exact cached conversation replies");
+      `const nativeCacheElectronCases = ${JSON.stringify(cases)};\nconst nativeCacheConversation = ${JSON.stringify(conversation)};\n` +
+      `const nativeCacheInboxDate = ${JSON.stringify(rows.find(row => row.id === "inbox-message").date_iso)};\n`);
+    console.log(`Electron generated exact cached conversation replies and saved time format ${timeFormat}`);
   } finally {
     source.close();
     await db.close();
