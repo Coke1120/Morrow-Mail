@@ -38,6 +38,7 @@ pub struct Desktop {
     snooze: Option<bool>,
     conversation_view: Option<bool>,
     date_format: Option<&'static str>,
+    time_format: Option<&'static str>,
     reader_seed: Option<Value>,
     fixture_reads: usize,
     rust_reads: usize,
@@ -61,6 +62,7 @@ impl Desktop {
         let mut snooze = None;
         let mut conversation_view = None;
         let mut date_format = None;
+        let mut time_format = None;
         let theme = match mode {
             LaunchMode::Default => None,
             LaunchMode::Smoke => {
@@ -75,11 +77,17 @@ impl Desktop {
                 )
             }
             LaunchMode::DevProfile(path) => {
-                let (theme, snooze_enabled, conversation_enabled, saved_date_format) =
-                    dev_profile::read_settings(&path)?;
+                let (
+                    theme,
+                    snooze_enabled,
+                    conversation_enabled,
+                    saved_date_format,
+                    saved_time_format,
+                ) = dev_profile::read_settings(&path)?;
                 snooze = Some(snooze_enabled);
                 conversation_view = Some(conversation_enabled);
                 date_format = Some(saved_date_format);
+                time_format = Some(saved_time_format);
                 dev_profile = Some(path);
                 Some(theme)
             }
@@ -91,6 +99,7 @@ impl Desktop {
             snooze,
             conversation_view,
             date_format,
+            time_format,
             reader_seed: None,
             fixture_reads: 0,
             rust_reads: 0,
@@ -337,6 +346,7 @@ impl Desktop {
             "morrow:configGetSnoozeEffective" => json!(self.snooze),
             "morrow:configGetConversationViewEnabled" => json!(self.conversation_view),
             "morrow:configGetDateFormat" => json!(self.date_format),
+            "morrow:configGetTimeFormat" => json!(self.time_format),
             "host:updateGetState"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
@@ -358,7 +368,6 @@ impl Desktop {
             | "morrow:configGetSidebarGmailFoldersExpanded"
             | "morrow:configGetSidebarOutlookFoldersExpanded"
             | "morrow:configGetSyncHorizonDays"
-            | "morrow:configGetTimeFormat"
             | "morrow:configGetTranslateTargetLanguage"
             | "morrow:configGetUndoSendDelaySeconds" => Value::Null,
             _ => return Err("Unsupported channel"),

@@ -48,10 +48,20 @@
   };
   const savedDate = date => [date.getDate(), date.getMonth() + 1, date.getFullYear()]
     .map(value => String(value).padStart(2, "0")).join("/");
-  const checkReaderDate = () => {
+  const timeChannel = "morrow:configGetTimeFormat";
+  const timeFormat = nativeCacheElectronCases.find(test => test.channel === timeChannel).reply;
+  const savedTime = date => date.toLocaleTimeString([], {
+    hour: "numeric", minute: "2-digit", hour12: timeFormat === "system" ? undefined : timeFormat === "12h",
+  });
+  const rejectTimeWrite = async () => {
+    assert(await reject("morrow:configSetTimeFormat", { value: "24h" }) === "Unsupported channel",
+      "Native time format accepted a write");
+  };
+  const checkReaderStamp = () => {
     const date = document.querySelector("#reader .reader-from time");
-    assert(date?.checkVisibility() && date.textContent.startsWith(savedDate(new Date(date.dateTime)) + ", "),
-      "Reader did not display the saved date format");
+    const stamp = new Date(date?.dateTime);
+    assert(date?.checkVisibility() && date.textContent === savedDate(stamp) + ", " + savedTime(stamp),
+      "Reader did not display the saved date and time formats");
   };
   const checkInlineSnooze = (until) => {
     const menu = document.querySelector('#reader [data-action="snooze"]');
@@ -66,7 +76,9 @@
       await wait(() => bodyText() === firstBody, "Standalone Reader did not paint the selected SQLite body");
       assert(await morrow.invoke("morrow:configGetDateFormat") === "dd/mm/yyyy",
         "Standalone Reader did not read the saved date format");
-      checkReaderDate();
+      assert(await morrow.invoke(timeChannel) === timeFormat, "Standalone Reader time format differs from Electron");
+      checkReaderStamp();
+      await rejectTimeWrite();
       const seed = await morrow.pullReaderSeed();
       assert(seed.accountId === scope.accountId && seed.messageId === "a" &&
         document.title === "First — Morrow Mail", "Standalone Reader identity mismatch");
@@ -126,6 +138,11 @@
       const datePreference = document.querySelector("#pref-date-format");
       return datePreference?.checkVisibility() && datePreference.value === "dd/mm/yyyy";
     }, "Settings did not display the saved date format");
+    await wait(() => {
+      const timePreference = document.querySelector("#pref-time-format");
+      return timePreference?.checkVisibility() && timePreference.value === timeFormat;
+    }, "Settings did not display the saved time format");
+    await rejectTimeWrite();
     const setDate = await reject("morrow:configSetDateFormat", { value: "yyyy-mm-dd" });
     assert(setDate === "Unsupported channel", "Native date format accepted a write");
     document.querySelector("#settings-close").click();
@@ -179,7 +196,7 @@
 
     const inboxRow = {
       id: "inbox-message", accountId: scope.accountId, folderId: "fixture-inbox",
-      subject: "收件匣 🌱", from: "Alice Chan <ALICE@example.test>", date: "2026-01-04T00:00:00Z", unread: false, hasBody: true,
+      subject: "收件匣 🌱", from: "Alice Chan <ALICE@example.test>", date: nativeCacheInboxDate, unread: false, hasBody: true,
     };
     const inbox = await list({ folderId: inboxRow.folderId, cacheOnly: false });
     const [listedInbox] = inbox.data.emails;
@@ -222,6 +239,9 @@
     const inboxButton = await wait(() => document.querySelector(
       '#message-list [data-account-id="populated"][data-folder-id="fixture-inbox"][data-email-id="inbox-message"] button.message'
     ), "Inbox row did not render");
+    const rowTime = inboxButton.querySelector("time.when");
+    assert(rowTime?.checkVisibility() && rowTime.textContent === savedTime(new Date(inboxRow.date)),
+      "Mail list did not display the saved time format for today's message");
     inboxButton.click();
     await wait(() => bodyText() === "Inbox body — 收件匣 🌱", "Inbox body mismatch");
     assert(state.email?.id === inboxRow.id && state.email.accountId === inboxRow.accountId &&
@@ -259,7 +279,7 @@
     }
     select("a");
     await wait(() => bodyText() === firstBody, "Selected Archive body mismatch");
-    checkReaderDate();
+    checkReaderStamp();
     checkInlineSnooze(archiveUntil);
     const openReader = document.querySelector('#reader [data-action="open-in-new-window"]');
     if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();
