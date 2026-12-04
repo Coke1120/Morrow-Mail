@@ -152,7 +152,7 @@
                 return;
             }
             self.status = 0;
-            fprintf(stderr, "%s\n", [result description].UTF8String);
+            fprintf(stderr, "WKWebView %s\n", [result description].UTF8String);
             [self.window close];
         }];
 }
@@ -181,7 +181,7 @@ int main(int argc, const char *argv[]) {
         host.preload = [NSString stringWithContentsOfFile:[scripts stringByAppendingPathComponent:@"preload.js"]
             encoding:NSUTF8StringEncoding error:nil];
         if (argc == 3) {
-            host.smoke = [NSString stringWithContentsOfFile:[scripts stringByAppendingPathComponent:@"smoke.js"]
+            host.smoke = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:@"rust/desktop-fixture/smoke.js"]
                 encoding:NSUTF8StringEncoding error:nil];
         }
         if (!host.preload.length || (argc == 3 && !host.smoke.length)) {
