@@ -1,6 +1,8 @@
-use rusqlite::{Connection, OpenFlags};
+#![forbid(unsafe_code)]
+
+use rusqlite::{Connection, OpenFlags, MAIN_DB};
 use serde::Serialize;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::time::Duration;
 
 #[derive(Serialize)]
@@ -14,11 +16,29 @@ struct FolderRow {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args_os().nth(1).ok_or("missing archive path")?;
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let source = std::env::args_os().nth(1).ok_or("missing archive path")?;
+    let connection = if source == "--dev-snapshot-stdin" {
+        // No database path reaches SQLite in the native fixture, including for journal access.
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+            return Err("invalid development snapshot size".into());
+        }
+        let mut snapshot = Connection::open_in_memory()?;
+        snapshot.deserialize_read_exact(MAIN_DB, &bytes[..], bytes.len(), true)?;
+        if snapshot.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? != 1 {
+            return Err("unsupported development archive version".into());
+        }
+        snapshot
+    } else {
+        Connection::open_with_flags(
+            source,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    };
     connection.busy_timeout(Duration::ZERO)?;
     connection.pragma_update(None, "temp_store", "MEMORY")?;
     connection.pragma_update(None, "trusted_schema", false)?;
