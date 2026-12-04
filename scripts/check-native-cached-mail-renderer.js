@@ -50,6 +50,8 @@
     .map(value => String(value).padStart(2, "0")).join("/");
   const timeChannel = "morrow:configGetTimeFormat";
   const timeFormat = nativeCacheElectronCases.find(test => test.channel === timeChannel).reply;
+  const layoutChannel = "morrow:configGetMailView";
+  const readingLayout = nativeCacheElectronCases.find(test => test.channel === layoutChannel).reply;
   const savedTime = date => date.toLocaleTimeString([], {
     hour: "numeric", minute: "2-digit", hour12: timeFormat === "system" ? undefined : timeFormat === "12h",
   });
@@ -79,6 +81,8 @@
       assert(await morrow.invoke(timeChannel) === timeFormat, "Standalone Reader time format differs from Electron");
       checkReaderStamp();
       await rejectTimeWrite();
+      assert(await reject(layoutChannel) === "Unsupported channel",
+        "Standalone Reader accepted the Mail layout channel");
       const seed = await morrow.pullReaderSeed();
       assert(seed.accountId === scope.accountId && seed.messageId === "a" &&
         document.title === "First — Morrow Mail", "Standalone Reader identity mismatch");
@@ -101,8 +105,21 @@
     for (const { channel, params, reply } of nativeCacheElectronCases) {
       const native = await morrow.invoke(channel, params);
       assert(JSON.stringify(canonical(native)) === JSON.stringify(canonical(reply)),
-        `Electron conversation mismatch for ${channel} ${JSON.stringify(params)}`);
+        `Electron parity mismatch for ${channel} ${JSON.stringify(params)}`);
     }
+    const shell = document.querySelector("#shell");
+    const layoutMenu = document.querySelector("#mail-view-open");
+    await wait(() => shell.dataset.mailLayout === readingLayout.layout &&
+      shell.style.getPropertyValue("--mail-list-height") === readingLayout.listHeight + "px",
+    "Mail did not restore the saved reading layout and list height");
+    layoutMenu.click();
+    const checkedLayout = document.querySelector('[data-mail-view][aria-checked="true"]');
+    assert(checkedLayout?.checkVisibility() && checkedLayout.dataset.mailView === readingLayout.layout,
+      "Reading layout menu did not show the saved selection");
+    layoutMenu.click();
+    const layoutWrite = await morrow.invoke("morrow:configSetMailView", { layout: "bottom", listHeight: 320 })
+      .then(() => "", failure => failure.message);
+    assert(layoutWrite === "Unsupported channel", "Native reading layout accepted a write");
     const conversation = nativeCacheConversation !== "false";
     assert(await morrow.invoke("morrow:configGetConversationViewEnabled") === conversation &&
       state.prefs.conversation === conversation, "Native Mail conversation preference mismatch");
@@ -115,9 +132,6 @@
     assert(invalidThread === "Unsupported cached mail conversation", "Invalid conversation request was accepted");
     const privateAlias = await morrow.invoke("mail:getLocalThreadMembers", threadScope).then(() => "", failure => failure.message);
     assert(privateAlias === "Unsupported channel", "Mail exposed the host-only alias");
-    // Give the column header the full list pane while keeping the inline Reader.
-    state.prefs.mailView.layout = "bottom";
-    applyMailView();
     const folder = await wait(() => document.querySelector(
       '#folders button[data-account-id="populated"][data-folder-id="fixture-archive"]'
     ), "Archive did not render");
@@ -132,6 +146,16 @@
     const rowDate = rows[0].querySelector("time.when");
     assert(rowDate?.checkVisibility() && rowDate.textContent === savedDate(new Date(rowDate.dateTime)),
       "Mail list did not display the saved date format");
+    if (readingLayout.layout !== "window") {
+      rows[2].click();
+      await wait(() => document.querySelector("#reader")?.checkVisibility() && bodyText() === firstBody,
+        "Saved inline reading layout did not show the selected message");
+    }
+    // Give the sortable column headers the full list pane for the remaining cache checks.
+    if (readingLayout.layout !== "bottom") {
+      state.prefs.mailView.layout = "bottom";
+      applyMailView();
+    }
     document.querySelector("#settings-open").click();
     document.querySelector("#settings-tab-prefs").click();
     await wait(() => {
@@ -281,10 +305,19 @@
     await wait(() => bodyText() === firstBody, "Selected Archive body mismatch");
     checkReaderStamp();
     checkInlineSnooze(archiveUntil);
-    const openReader = document.querySelector('#reader [data-action="open-in-new-window"]');
-    if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();
-    assert(openReader?.checkVisibility(), "Reader toolbar open control unavailable");
-    openReader.click();
+    if (readingLayout.layout === "window") {
+      layoutMenu.click();
+      document.querySelector('[data-mail-view="window"]').click();
+      assert(shell.dataset.mailLayout === "window" && !document.querySelector("#reader").checkVisibility(),
+        "Separate window layout did not hide the inline Reader");
+      document.querySelector('#message-list [data-email-id="a"] button.message')
+        .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    } else {
+      const openReader = document.querySelector('#reader [data-action="open-in-new-window"]');
+      if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();
+      assert(openReader?.checkVisibility(), "Reader toolbar open control unavailable");
+      openReader.click();
+    }
     const conversationResult = conversation ? "visible Inbox/Archive replies" : "only the selected Inbox/Archive message";
     report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only. Native SQLite Snooze PASS: exact active records and inline indicators. Native SQLite Conversation PASS: " +
       conversationResult + " and exact Electron parity (" + nativeCacheConversation + ")";
