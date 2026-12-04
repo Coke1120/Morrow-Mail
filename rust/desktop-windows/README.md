@@ -77,3 +77,8 @@ node rust/desktop-windows/stage-dev-package.cjs (Join-Path $env:CARGO_TARGET_DIR
 The package keeps `morrow-template-list.exe` and `morrow-local-folder-list.exe` beside the launcher. The `app` directory contains `renderer/`, `shared/`, `resources/` and the synthetic smoke settings under `rust/desktop-fixture/profile/`. Move the whole directory and launch the EXE from any working directory with no arguments. The target Windows x64 machine needs the WebView2 Runtime. The desktop launcher runs without Node.js. Its adjacent `morrow-mcp.cjs` stdio adapter uses Node.js 20+ and the bundled `morrow-mcp-initialize.exe` for initialize and ping. Data operations still require an existing grant and a running compatible loopback bridge.
 
 For native checks, pass `--smoke` or `--dev-profile $profileDir` directly to the staged EXE. An explicit resource root as the first argument overrides `app`; the helpers still resolve beside the EXE. The same disposable profile rules apply. This directory is for development fixtures.
+
+For the read-only Reader ZIP preview, use the same
+[synthetic ZIP check](../desktop-macos/README.md#read-only-reader-zip-preview)
+with the Windows launcher path and Rust temporary directory as the two script
+arguments. Verify the **ZIP Reader PASS** title and the SHA-256 receipt.

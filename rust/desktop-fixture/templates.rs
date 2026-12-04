@@ -119,7 +119,9 @@ impl Desktop {
                 }
                 if request.channel == "reader:open" {
                     let payload = request.payload.unwrap_or(Value::Null);
-                    if let Err(error) = self.message(&payload["accountId"], &payload["messageId"]) {
+                    if let Err(error) =
+                        self.message(&payload["accountId"], &payload["messageId"], false)
+                    {
                         return json!({ "error": error });
                     }
                     if self.reader_seed.is_some() {
@@ -167,8 +169,17 @@ impl Desktop {
             {
                 Err("Unknown fixture message")
             }
-            "mail:openEmail"
-            | "mail:listAccounts"
+            "mail:openEmail" => self.open_email(payload, true),
+            "mail:previewAttachmentData" if self.dev_profile.is_some() => {
+                let result = self.preview_attachment(seed, payload);
+                Ok(match result {
+                    Ok(data) => json!({ "success": true, "data": data }),
+                    Err((code, message)) => json!({
+                        "success": false, "error": { "code": code, "message": message, "status": 0, "retryable": false }
+                    }),
+                })
+            }
+            "mail:listAccounts"
             | "config:getTheme"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
@@ -275,10 +286,7 @@ impl Desktop {
                 }
                 success(json!({ "emails": emails, "total": emails.len(), "initialSyncDone": true }))
             }
-            "mail:openEmail" => {
-                let email = self.message(&payload["accountId"], &payload["emailId"])?;
-                success(json!({ "email": email, "isThread": false, "threadMessages": [] }))
-            }
+            "mail:openEmail" => return self.open_email(payload, false),
             "mail:listThreadMessages" => self.thread(Self::thread_request(payload)?)?,
             "mail:listSnoozed" => {
                 if let Some(profile) = &self.dev_profile {
@@ -359,7 +367,55 @@ impl Desktop {
         Ok(fixture)
     }
 
-    fn message(&self, account: &Value, id: &Value) -> Result<Value, &'static str> {
+    fn open_email(&mut self, payload: &Value, reader: bool) -> Result<Value, &'static str> {
+        let email = self.message(&payload["accountId"], &payload["emailId"], reader)?;
+        self.fixture_reads += 1;
+        Ok(
+            json!({ "success": true, "data": { "email": email, "isThread": false, "threadMessages": [] } }),
+        )
+    }
+
+    fn preview_attachment(
+        &self,
+        seed: &Value,
+        payload: &Value,
+    ) -> Result<Value, (&'static str, &'static str)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Preview<'a> {
+            account_id: &'a str,
+            email_id: &'a str,
+            message_id: Option<&'a str>,
+            attachment_id: &'a str,
+            filename: Option<&'a str>,
+            #[serde(rename = "requestId")]
+            _request_id: Option<&'a str>,
+        }
+
+        const INVALID: (&str, &str) = ("invalid", "Select a ZIP attachment in the message reader.");
+        const MISSING: (&str, &str) = ("not-found", "That attachment is no longer available.");
+        let query = Preview::deserialize(payload).map_err(|_| INVALID)?;
+        if seed["accountId"] != query.account_id
+            || seed["messageId"] != query.email_id
+            || query.message_id.is_some_and(|id| id != query.email_id)
+            || query.attachment_id.is_empty()
+        {
+            return Err(MISSING);
+        }
+        let profile = self.dev_profile.as_deref().ok_or(MISSING)?;
+        let snapshot = dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
+            .map_err(|_| ("invalid-data-preview", "Invalid cached mail snapshot"))?
+            .ok_or(MISSING)?;
+        cached_mail::preview_zip(
+            &snapshot,
+            query.account_id,
+            query.email_id,
+            query.attachment_id,
+            query.filename,
+        )
+    }
+
+    fn message(&self, account: &Value, id: &Value, reader: bool) -> Result<Value, &'static str> {
         const UNKNOWN: &str = "Unknown fixture message";
         let id = id.as_str().filter(|id| !id.is_empty()).ok_or(UNKNOWN)?;
         if account.as_str() != Some(ACCOUNT_ID) {
@@ -369,7 +425,7 @@ impl Desktop {
             let snapshot = dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
                 .map_err(|_| "Invalid cached mail snapshot")?;
             if let Some(snapshot) = snapshot {
-                return cached_mail::body(&snapshot, ACCOUNT_ID, id)
+                return cached_mail::body(&snapshot, ACCOUNT_ID, id, reader)
                     .map_err(|_| "Invalid cached mail snapshot")?
                     .ok_or(UNKNOWN);
             }
