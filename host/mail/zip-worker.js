@@ -63,11 +63,13 @@ function createZipQueue({ WorkerClass = Worker, maxJobs = 3, maxBytes = 256 * 10
   return { zip, stats: () => ({ active: Number(!!active), queued: queue.length, bytes }) };
 }
 
-if (!isMainThread && workerData?.files) {
+async function prepareZip() {
   try {
     const files = workerData.files.map(file => ({ name: file.name,
       data: Buffer.from(file.data.buffer, file.data.byteOffset, file.data.byteLength) }));
-    const archive = require("./zip-bytes").zipFiles(files);
+    const now = new Date();
+    const checksums = await require("./zip-rust").zipChecksums(files);
+    const archive = require("./zip-bytes").zipFiles(files, now, checksums);
     // Dedicated output is transferable even for small ZIPs allocated in a pool.
     const data = new Uint8Array(archive.length); data.set(archive);
     parentPort.postMessage({ data }, [data.buffer]);
@@ -75,6 +77,8 @@ if (!isMainThread && workerData?.files) {
     parentPort.postMessage({ error: { message: error.message, code: error.code } });
   }
 }
+
+if (!isMainThread && workerData?.files) void prepareZip();
 
 const queue = createZipQueue();
 module.exports = { createZipQueue, zipFilesAsync: queue.zip };
