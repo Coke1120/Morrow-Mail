@@ -19,7 +19,8 @@ def seed(profile):
             unread INTEGER, has_body INTEGER, text_body TEXT
         )""")
         db.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
-            (message_id, account, folder, subject, "sender@example.test", date, stamp, unread, 1, "Hidden body")
+            (message_id, account, folder, subject, "sender@example.test", date, stamp, unread, 1,
+             {"a": "First archived body — 歸檔 📬", "c": "Latest archived body — 最近"}.get(message_id, "Hidden body"))
             for message_id, account, folder, subject, date, stamp, unread in [
                 ("a", "populated", "fixture-archive", "First", "2026-01-01T00:00:00Z", 1767225600000, 0),
                 ("b", "populated", "fixture-archive", "次序 📬", "2026-01-02T00:00:00Z", 1767312000000, 1),
