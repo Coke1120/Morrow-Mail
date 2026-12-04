@@ -13,10 +13,17 @@ import sys
 import tempfile
 
 
-def seed(profile, conversation="default", time_format="default"):
+def seed(profile, conversation="default", time_format="default", reading_layout="default"):
     settings = {"theme": "dark", "snooze": True, "dateFormat": " dd/mm/yyyy "}
     if time_format != "default":
         settings["timeFormat"] = f" {time_format} "
+    if reading_layout != "default":
+        settings["mailView"] = {
+            "right": {"layout": "right", "listHeight": 200},
+            "bottom": {"layout": "bottom", "listHeight": 440.0},
+            "window": {"layout": "window", "listHeight": 1600},
+            "invalid": {"layout": "bottom", "listHeight": 320.5},
+        }[reading_layout]
     if conversation != "default":
         settings["conversationView"] = {"true": True, "false": False}[conversation]
     (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
@@ -71,16 +78,19 @@ def fingerprint(profile):
 
 def main():
     conversation = sys.argv[2] if len(sys.argv) >= 3 else "default"
-    time_format = sys.argv[3] if len(sys.argv) == 4 else "default"
-    if (len(sys.argv) not in (2, 3, 4) or conversation not in ("default", "true", "false")
-            or time_format not in ("default", "system", "12h", "24h")):
-        raise SystemExit("Usage: check-native-cached-mail.py NATIVE_LAUNCHER [default|true|false] [default|system|12h|24h]")
+    time_format = sys.argv[3] if len(sys.argv) >= 4 else "default"
+    reading_layout = sys.argv[4] if len(sys.argv) == 5 else "default"
+    if (len(sys.argv) not in (2, 3, 4, 5) or conversation not in ("default", "true", "false")
+            or time_format not in ("default", "system", "12h", "24h")
+            or reading_layout not in ("default", "right", "bottom", "window", "invalid")):
+        raise SystemExit("Usage: check-native-cached-mail.py NATIVE_LAUNCHER [default|true|false] "
+                         "[default|system|12h|24h] [default|right|bottom|window|invalid]")
     binary = Path(sys.argv[1]).resolve(strict=True)
     source = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="morrow-dev-profile-") as directory, \
             tempfile.TemporaryDirectory(prefix="morrow-renderer-") as staging:
         profile, root = Path(directory), Path(staging)
-        seed(profile, conversation, time_format)
+        seed(profile, conversation, time_format, reading_layout)
         before = fingerprint(profile)
         settings_before = (profile / "settings.json").read_bytes()
         for folder in ("renderer", "shared", "resources", "rust/desktop-fixture",
