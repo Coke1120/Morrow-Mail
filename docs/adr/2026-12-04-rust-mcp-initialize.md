@@ -43,3 +43,19 @@ the actual helper inputs and exits, and records ping round-trip latency. The
 existing MCP suite separately checks a real stdio client listing the tools
 allowed by a synthetic grant through the actual local HTTP bridge. The helper
 is neither built nor bundled by default.
+
+## Native development packages
+
+The macOS ZIP and Windows staging/NSIS package place the existing standalone
+`morrow-mcp.cjs` entry beside the Rust protocol helper. Only these development
+bundles enable sibling lookup. An explicit `MORROW_RUST_MCP_INITIALIZE` still takes
+precedence. Without a usable helper the adapter returns the existing JavaScript
+results. The bundled helper has a one-second deadline to allow for cold launch.
+Explicit overrides retain the 250 ms deadline. The adapter requires Node.js 20+. It still delegates
+data operations to the existing authenticated loopback bridge.
+
+Run `node scripts/check-mcp.js --native-adapter <installed-morrow-mcp.cjs>` with
+Node.js 24 and the checkout dependencies. It observes the real helper invocations,
+compares the missing-helper responses, and checks discovery and isolation with a
+disposable grant. Use only a development install and keep loopback port 47831
+free for the synthetic bridge.

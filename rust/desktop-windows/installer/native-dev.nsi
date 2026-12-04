@@ -79,6 +79,8 @@ Section "Install"
 
   File "${STAGE_DIR}\morrow-template-list.exe"
   File "${STAGE_DIR}\morrow-local-folder-list.exe"
+  File "${STAGE_DIR}\morrow-mcp.cjs"
+  File "${STAGE_DIR}\morrow-mcp-initialize.exe"
 !ifdef INCLUDE_STARTUP_UPGRADE
   File "${STAGE_DIR}\${UPGRADE_WRITER}"
 !endif
@@ -148,6 +150,8 @@ Section "Uninstall"
   ${EndIf}
   Delete "$INSTDIR\morrow-template-list.exe"
   Delete "$INSTDIR\morrow-local-folder-list.exe"
+  Delete "$INSTDIR\morrow-mcp.cjs"
+  Delete "$INSTDIR\morrow-mcp-initialize.exe"
 !ifdef INCLUDE_STARTUP_UPGRADE
   Delete "$INSTDIR\${UPGRADE_WRITER}"
 !endif

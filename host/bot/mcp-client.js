@@ -23,10 +23,16 @@ function keys(value, allowed) { return object(value) && Object.keys(value).every
 function requestId(value) { return typeof value === "string" && value.length <= 128 || Number.isSafeInteger(value); }
 
 function runProtocolHelper(args, input) {
-  const executable = process.env.MORROW_RUST_MCP_INITIALIZE;
+  const override = process.env.MORROW_RUST_MCP_INITIALIZE;
+  const bundled = typeof MORROW_BUNDLED_MCP_HELPER !== "undefined" && MORROW_BUNDLED_MCP_HELPER;
+  const executable = override ?? (bundled
+    ? path.join(__dirname, process.platform === "win32" ? "morrow-mcp-initialize.exe" : "morrow-mcp-initialize")
+    : undefined);
   if (!executable || !path.isAbsolute(executable)) return;
+  // A freshly extracted native helper can take longer to launch on its first invocation.
+  const timeout = bundled && override === undefined ? 1000 : 250;
   const { status, stdout, error } = spawnSync(executable, args, {
-    input, encoding: "utf8", env: {}, timeout: 250, maxBuffer: 1024,
+    input, encoding: "utf8", env: {}, timeout, maxBuffer: 1024,
     killSignal: "SIGKILL", windowsHide: true,
   });
   if (!error && status === 0) return stdout;

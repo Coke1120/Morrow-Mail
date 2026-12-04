@@ -10,12 +10,16 @@ Run from the repository root in PowerShell with Node.js, Rust for `x86_64-pc-win
 $env:CARGO_TARGET_DIR = Join-Path (Get-Location).Path 'rust/desktop-windows/target'
 $target = 'x86_64-pc-windows-msvc'
 
+npm ci
+if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
 node scripts/check-boot-path/feature-catalog.js
 if ($LASTEXITCODE -ne 0) { throw 'Features catalog generation failed' }
 cargo build --locked --target $target --manifest-path rust/desktop-windows/Cargo.toml --bins
 if ($LASTEXITCODE -ne 0) { throw 'Launcher and Templates helper build failed' }
 cargo build --locked --target $target --manifest-path rust/local-folder-list/Cargo.toml
 if ($LASTEXITCODE -ne 0) { throw 'Local Folders helper build failed' }
+cargo build --locked --target $target --manifest-path rust/mcp-initialize/Cargo.toml
+if ($LASTEXITCODE -ne 0) { throw 'MCP protocol helper build failed' }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('morrow-native-dev-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
@@ -35,6 +39,8 @@ The build embeds the staging tree with the same relative paths. The installed la
   morrow-desktop-windows.exe
   morrow-template-list.exe
   morrow-local-folder-list.exe
+  morrow-mcp.cjs
+  morrow-mcp-initialize.exe
   Uninstall.exe
   app\
     renderer\
@@ -88,6 +94,18 @@ try {
 ```
 
 Apps & Features can also launch the registered uninstaller. If file removal fails, close the fixture and any applications holding its files, check the reported path for unexpected files or reparse points, and retry from the original location. If the folder is gone and only the registration remains, remove the dedicated key above before reinstalling. Keep personal files elsewhere. Setup and removal manage only the dedicated installation and registration. NSIS uses temporary working files, including a temporary copy of the uninstaller for self-removal.
+
+## Check MCP from the installed package
+
+With Node.js 24 and the checkout dependencies, run:
+
+```powershell
+node scripts/check-mcp.js --native-adapter (Join-Path $env:LOCALAPPDATA 'Morrow Mail Rust Development/morrow-mcp.cjs')
+```
+
+The check invokes the installed stdio adapter against a disposable profile and a
+real loopback bridge. It verifies initialize and ping with the adjacent helper and
+with a copy of the adapter that has no adjacent helper.
 
 ## Exercise a synthetic startup upgrade
 
