@@ -65,6 +65,12 @@ async function run() {
       { id: "b", from: "Sales desk", fromAddress: "" },
       { id: "inbox-message", from: "Alice Chan <ALICE@example.test>", fromAddress: "alice@example.test" },
     ]);
+    fs.copyFileSync(path.join(path.dirname(process.env.MORROW_NATIVE_CACHE_FIXTURE), "settings.json"),
+      path.join(temp, "settings.json"));
+    const dateChannel = "morrow:configGetDateFormat";
+    const dateFormat = require("../host/settings").answer(dateChannel);
+    assert.equal(dateFormat, "dd/mm/yyyy");
+    cases.push({ channel: dateChannel, reply: dateFormat });
     const conversation = process.env.MORROW_NATIVE_CACHE_CONVERSATION || "default";
     fs.writeFileSync(path.resolve(process.env.MORROW_NATIVE_CACHE_EXPECTED),
       `const nativeCacheElectronCases = ${JSON.stringify(cases)};\nconst nativeCacheConversation = ${JSON.stringify(conversation)};\n`);

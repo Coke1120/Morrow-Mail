@@ -46,6 +46,13 @@
         record.state === "snoozed" && record.threadId === expected[index][0] &&
         record.snoozedUntil === expected[index][1]), "Unexpected mail:listSnoozed payload");
   };
+  const savedDate = date => [date.getDate(), date.getMonth() + 1, date.getFullYear()]
+    .map(value => String(value).padStart(2, "0")).join("/");
+  const checkReaderDate = () => {
+    const date = document.querySelector("#reader .reader-from time");
+    assert(date?.checkVisibility() && date.textContent.startsWith(savedDate(new Date(date.dateTime)) + ", "),
+      "Reader did not display the saved date format");
+  };
   const checkInlineSnooze = (until) => {
     const menu = document.querySelector('#reader [data-action="snooze"]');
     const label = [...document.querySelectorAll("#reader p.meta")]
@@ -57,6 +64,9 @@
   try {
     if (location.search === "?role=reader") {
       await wait(() => bodyText() === firstBody, "Standalone Reader did not paint the selected SQLite body");
+      assert(await morrow.invoke("morrow:configGetDateFormat") === "dd/mm/yyyy",
+        "Standalone Reader did not read the saved date format");
+      checkReaderDate();
       const seed = await morrow.pullReaderSeed();
       assert(seed.accountId === scope.accountId && seed.messageId === "a" &&
         document.title === "First — Morrow Mail", "Standalone Reader identity mismatch");
@@ -107,6 +117,18 @@
     assert(rows.map(row => row.closest("[data-email-id]").dataset.emailId).join() === "c,b,a" &&
       rows[1].textContent.includes("次序 📬") &&
       rows.every(row => row.getBoundingClientRect().width > 0), "Visible order or Unicode did not match");
+    const rowDate = rows[0].querySelector("time.when");
+    assert(rowDate?.checkVisibility() && rowDate.textContent === savedDate(new Date(rowDate.dateTime)),
+      "Mail list did not display the saved date format");
+    document.querySelector("#settings-open").click();
+    document.querySelector("#settings-tab-prefs").click();
+    await wait(() => {
+      const datePreference = document.querySelector("#pref-date-format");
+      return datePreference?.checkVisibility() && datePreference.value === "dd/mm/yyyy";
+    }, "Settings did not display the saved date format");
+    const setDate = await reject("morrow:configSetDateFormat", { value: "yyyy-mm-dd" });
+    assert(setDate === "Unsupported channel", "Native date format accepted a write");
+    document.querySelector("#settings-close").click();
     await checkSnoozes({ accountId: scope.accountId }, [["inbox-message", inboxUntil], ["a", archiveUntil]]);
     await checkSnoozes({ accountId: "Populated" }, []);
     await checkSnoozes({}, []);
@@ -237,6 +259,7 @@
     }
     select("a");
     await wait(() => bodyText() === firstBody, "Selected Archive body mismatch");
+    checkReaderDate();
     checkInlineSnooze(archiveUntil);
     const openReader = document.querySelector('#reader [data-action="open-in-new-window"]');
     if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();

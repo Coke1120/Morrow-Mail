@@ -13,7 +13,7 @@ import tempfile
 
 
 def seed(profile, conversation="default"):
-    settings = {"theme": "dark", "snooze": True}
+    settings = {"theme": "dark", "snooze": True, "dateFormat": " dd/mm/yyyy "}
     if conversation != "default":
         settings["conversationView"] = {"true": True, "false": False}[conversation]
     (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
@@ -74,6 +74,7 @@ def main():
         profile, root = Path(directory), Path(staging)
         seed(profile, conversation)
         before = fingerprint(profile)
+        settings_before = (profile / "settings.json").read_bytes()
         for folder in ("renderer", "shared", "resources", "rust/desktop-fixture",
                        "rust/desktop-macos/src", "rust/desktop-windows/src"):
             shutil.copytree(source / folder, root / folder)
@@ -92,6 +93,7 @@ def main():
         print("Check the cache result in the native window, then close it.", flush=True)
         subprocess.run([binary, root, "--dev-profile", profile], check=True, timeout=120)
         assert fingerprint(profile) == before, "Cached-mail SQLite bytes or sidecars changed"
+        assert (profile / "settings.json").read_bytes() == settings_before, "Settings changed"
         print(f"Cached-mail SQLite SHA-256 unchanged ({before}) and no sidecars created.")
 
 
