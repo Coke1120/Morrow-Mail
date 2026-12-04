@@ -1,4 +1,6 @@
 use crate::dev_profile::{self, LaunchMode};
+#[path = "cached_mail.rs"]
+mod cached_mail;
 #[path = "local_folders.rs"]
 mod local_folders;
 #[path = "template_snapshot.rs"]
@@ -251,6 +253,13 @@ impl Desktop {
                     (Some(ACCOUNT_ID), Some(ARCHIVE_ID)) => vec![summary()],
                     _ => return Err("Unknown fixture folder"),
                 };
+                if let Some(profile) = &self.dev_profile {
+                    let snapshot = dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
+                        .map_err(|_| "Invalid cached mail snapshot")?;
+                    if let Some(snapshot) = snapshot {
+                        return cached_mail::page(&snapshot, payload).map(success);
+                    }
+                }
                 success(json!({ "emails": emails, "total": emails.len(), "initialSyncDone": true }))
             }
             "mail:openEmail" => {
