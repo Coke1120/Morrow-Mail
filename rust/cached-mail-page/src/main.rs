@@ -3,8 +3,7 @@
 use rusqlite::types::ValueRef;
 use rusqlite::{params_from_iter, Connection, OpenFlags, ToSql};
 use serde::Deserialize;
-use serde_json::{json, Value};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -20,6 +19,26 @@ struct Request {
     bindings: Vec<Binding>,
 }
 
+struct BoundedOutput<W> {
+    writer: W,
+    remaining: usize,
+}
+
+impl<W: Write> Write for BoundedOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(io::Error::other("message reply exceeds 4 MiB"));
+        }
+        let written = self.writer.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()
         .nth(1)
@@ -32,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     connection.pragma_update(None, "temp_store", "MEMORY")?;
     connection.pragma_update(None, "trusted_schema", false)?;
 
-    // SQL is built by the host's cached-list selector. The renderer supplies only bound values.
+    // SQL is built by the host mail database. The renderer supplies only bound values.
     let request: Request = serde_json::from_reader(io::stdin().lock().take(16 * 1024))?;
     let mut statement = connection.prepare(&request.sql)?;
     if !statement.readonly() {
@@ -46,23 +65,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let mut rows = statement.query(params_from_iter(bindings))?;
-    let mut page = Vec::new();
+    let mut output = BoundedOutput {
+        writer: Vec::new(),
+        remaining: 4 * 1024 * 1024,
+    };
+    output.write_all(b"[")?;
+    let mut count = 0;
     while let Some(row) = rows.next()? {
-        let mut values = Vec::with_capacity(columns);
-        for column in 0..columns {
-            values.push(match row.get_ref(column)? {
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(value) => json!(value),
-                ValueRef::Real(value) if value.is_finite() => json!(value),
-                ValueRef::Text(value) => json!(std::str::from_utf8(value)?),
-                _ => return Err("unsupported message metadata value".into()),
-            });
+        if count == 2048 {
+            return Err("message reply exceeds 2048 rows".into());
         }
-        page.push(values);
+        if count != 0 {
+            output.write_all(b",")?;
+        }
+        output.write_all(b"[")?;
+        for column in 0..columns {
+            if column != 0 {
+                output.write_all(b",")?;
+            }
+            match row.get_ref(column)? {
+                ValueRef::Null => output.write_all(b"null")?,
+                ValueRef::Integer(value) => serde_json::to_writer(&mut output, &value)?,
+                ValueRef::Real(value) if value.is_finite() => {
+                    serde_json::to_writer(&mut output, &value)?
+                }
+                ValueRef::Text(value) => {
+                    serde_json::to_writer(&mut output, std::str::from_utf8(value)?)?
+                }
+                _ => return Err("unsupported message value".into()),
+            }
+        }
+        output.write_all(b"]")?;
+        count += 1;
     }
+    output.write_all(b"]")?;
     drop(rows);
     drop(statement);
     drop(connection);
-    serde_json::to_writer(io::stdout().lock(), &page)?;
+    io::stdout().lock().write_all(&output.writer)?;
     Ok(())
 }

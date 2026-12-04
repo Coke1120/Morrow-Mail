@@ -5,8 +5,8 @@ const { isAbsolute } = require("node:path");
 
 let busy = false;
 
-function readCachedPage(file, sql, bindings, columns, limit) {
-  const executable = process.env.MORROW_CACHED_MAIL_PAGE_RUST;
+function readCachedPage(file, sql, bindings, columns, limit,
+  executable = process.env.MORROW_CACHED_MAIL_PAGE_RUST) {
   if (!executable || !isAbsolute(executable) || busy ||
       !bindings.every(value => typeof value === "string" || Number.isSafeInteger(value))) return null;
   const input = JSON.stringify({ sql, bindings });
