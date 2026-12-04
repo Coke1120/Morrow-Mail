@@ -4,6 +4,7 @@
 // .app. The loopback inspector observes only the process started by this test.
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { realpathSync } = require("node:fs");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
@@ -15,6 +16,7 @@ const baseline = process.env.MORROW_BASELINE === "1";
 const isElectron = Boolean(process.versions.electron);
 const executable = bundle ? path.resolve(bundle, "Contents/MacOS/Morrow Mail") : !isElectron && require("electron");
 const args = bundle ? [] : [root];
+const profilePrefix = "morrow-electron-startup-";
 const folder = "Synthetic startup folder";
 const channel = "mail-list:copyAsTable";
 const expectedText = "From\tSubject\tReceived\tMorrow link\r\nFixture sender\t'=Synthetic\t2026-01-02T00:00:00.000Z\t";
@@ -34,7 +36,11 @@ async function launch(profile, existing) {
   if (baseline) {
     assert.equal(bundle, undefined, "The baseline runs from source");
     const startedAt = Date.now();
-    Object.assign(env, { MORROW_BASELINE: "1", MORROW_BASELINE_RESTART: String(existing) });
+    Object.assign(env, {
+      MORROW_BASELINE: "1",
+      MORROW_BASELINE_PROFILE: profile,
+      MORROW_BASELINE_RESTART: String(existing),
+    });
     const child = spawn(executable, [`--user-data-dir=${profile}`, __filename], {
       env, stdio: ["ignore", "pipe", "inherit"],
     });
@@ -52,6 +58,7 @@ async function launch(profile, existing) {
       const { loadedAt, ...metrics } = JSON.parse(row.slice("MORROW_BASELINE ".length));
       const loadMs = loadedAt - startedAt;
       assert.ok(Number.isFinite(loadMs) && loadMs > 0 && metrics.mainRssBytes > 0);
+      await fs.access(path.join(profile, "mail.sqlite"));
       console.log(JSON.stringify({ profile: existing ? "restart" : "fresh", loadMs, ...metrics }));
       return;
     } finally {
@@ -162,6 +169,12 @@ async function observeSource() {
   const { app } = require("electron");
   app.setAppPath(root);
   app.setName(require("../package.json").name);
+  const profile = process.env.MORROW_BASELINE_PROFILE;
+  assert.ok(profile && path.dirname(profile) === realpathSync(os.tmpdir()) &&
+    path.basename(profile).startsWith(profilePrefix) && realpathSync(profile) === profile &&
+    app.getPath("userData") === profile && os.homedir() === profile &&
+    process.env.MORROW_USER_DATA === profile && process.env.MORROW_MAIL_DIR === profile &&
+    process.env.MORROW_MAIL_SECRETS === "memory", "Baseline requires the launcher temporary profile");
   app.on("web-contents-created", (_event, contents) => {
     contents.once("did-finish-load", async () => {
       if (!contents.getURL().endsWith("/renderer/index.html")) return;
@@ -191,7 +204,7 @@ async function observeSource() {
 }
 
 async function check() {
-  const profile = await fs.mkdtemp(path.join(os.tmpdir(), "morrow-electron-startup-"));
+  const profile = await fs.mkdtemp(path.join(realpathSync(os.tmpdir()), profilePrefix));
   try {
     await launch(profile, false);
     await launch(profile, true);
