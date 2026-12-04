@@ -37,6 +37,7 @@ if (location.search === "?role=reader") {
     "Reader admitted a write");
   assert(await rejection("mail:listFromCache", { accountId: "populated", folderId: "fixture-archive" }) === "Unsupported channel" &&
     await rejection("mail:listTemplates", { accountId: "populated" }) === "Unsupported channel" &&
+    await rejection("mail:listImapSmtpPresets") === "Unsupported channel" &&
     await rejection("mail:getSyncStatus") === "Unsupported channel", "Reader admitted shell-only reads");
   assert(await morrow.openReaderWindow(readerSeed).then(() => "", error => error.message) === "Unsupported channel",
     "Reader opened another window");
@@ -49,6 +50,65 @@ assert(!document.querySelector("dialog[open]"), "A dialog is covering the render
 await wait(() => document.documentElement.dataset.theme === "dark", "Saved theme did not reach the renderer");
 assert(await morrow.invoke("config:getTheme", { theme: "light" }) === "dark", "Theme read did not use the profile");
 assert(await rejection("config:setTheme", "light") === "Unsupported channel", "Theme write admitted");
+
+const expectedPresets = [
+  ["gmail", "Gmail"],
+  ["outlook", "Outlook"],
+  ["icloud", "iCloud"],
+  ["yahoo", "Yahoo"],
+  ["yahoo_jp", "Yahoo! Japan"],
+  ["fastmail", "Fastmail"],
+  ["qq", "QQ Mail"],
+  ["naver", "Naver"],
+  ["daum", "Daum"],
+  ["hanmail", "Hanmail"],
+  ["kakao", "Kakao"],
+  ["aol", "AOL"],
+  ["zoho", "Zoho"],
+];
+const presets = await morrow.invoke("mail:listImapSmtpPresets");
+assert(presets.success === true && Array.isArray(presets.data) &&
+  presets.data.length === expectedPresets.length &&
+  presets.data.every((card, i) => Object.keys(card).length === 3 && card.profile === expectedPresets[i][0] &&
+    card.displayName === expectedPresets[i][1] && card.credentialKind === "password"),
+  "IMAP/SMTP preset metadata differs from the Electron catalog");
+
+document.querySelector("#settings-open").click();
+assert(document.querySelector("#settings").open, "Settings did not open");
+document.querySelector("#settings-tab-mailbox").click();
+const addMailbox = await wait(() => {
+  const button = document.querySelector("#connect-open");
+  return visible(button) && button;
+}, "Add mailbox control is hidden");
+addMailbox.click();
+const connect = document.querySelector("#connect");
+const otherProvider = document.querySelector("#connect-imap");
+otherProvider.querySelector("summary").click();
+const profile = document.querySelector("#profile");
+assert(connect.open && otherProvider.open && visible(profile), "Other email provider controls did not open");
+assert(JSON.stringify(Array.from(profile.options, option => [option.value, option.textContent])) ===
+  JSON.stringify([...expectedPresets, ["custom", "Custom IMAP / SMTP"]]), "Rendered preset choices differ from Electron");
+
+const customFields = document.querySelector("#custom-fields");
+const passwordHint = document.querySelector("#password-hint");
+assert(profile.value === "custom", "Add mailbox did not default to Custom");
+profile.value = "yahoo_jp";
+profile.dispatchEvent(new Event("change", { bubbles: true }));
+assert(profile.value === "yahoo_jp" && !visible(customFields) && visible(passwordHint) &&
+  passwordHint.textContent.includes("Yahoo needs an app password"), "Yahoo! Japan selection controls mismatch");
+profile.value = "custom";
+profile.dispatchEvent(new Event("change", { bubbles: true }));
+assert(profile.value === "custom" && visible(document.querySelector("#imap-host")) &&
+  visible(document.querySelector("#smtp-host")) && !visible(passwordHint), "Custom selection controls mismatch");
+
+document.querySelector("#connect-close").click();
+await wait(() => !connect.open, "Add mailbox dialog did not close");
+document.querySelector("#settings-close").click();
+await wait(() => !document.querySelector("dialog[open]"), "Settings dialog did not close");
+const mailTab = document.querySelector("#rail-mail");
+if (mailTab.getAttribute("aria-current") !== "page") mailTab.click();
+assert(mailTab.getAttribute("aria-current") === "page" && visible(document.querySelector("#shell")),
+  "Mail tab was not restored");
 
 const delivered = [];
 const listener = data => delivered.push(data);
@@ -165,4 +225,4 @@ assert(await rejection("mail:listTemplates", { accountId: "x".repeat(4096) }) ==
   "Oversized bridge request admitted");
 assert(await rejection("mail:saveTemplate", {}) === "Unsupported channel", "Write admitted");
 assert(await rejection("morrow:configGetUnknown", {}) === "Unsupported channel", "Unknown read admitted");
-return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (inline and two native windows, exact Unicode body, rejected child requests, main remained interactive)";
+return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (inline and two native windows, exact Unicode body, rejected child requests, main remained interactive); IMAP/SMTP preset catalog and Settings selections passed";
