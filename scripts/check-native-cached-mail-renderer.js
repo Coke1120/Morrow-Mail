@@ -19,7 +19,22 @@
   const scope = { accountId: "populated", folderId: "fixture-archive" };
   const invoke = (channel, payload) => morrow.invoke(channel, { ...scope, ...payload });
   const list = params => invoke("mail:listFromCache", params);
+  const bodyText = () => document.querySelector('#reader .body.is-plain[aria-label="Message body"]')?.innerText;
+  const reject = (channel, payload) => invoke(channel, payload).then(() => "", error => error.message);
+  const firstBody = "First archived body — 歸檔 📬";
   try {
+    if (location.search === "?role=reader") {
+      await wait(() => bodyText() === firstBody, "Standalone Reader did not paint the selected SQLite body");
+      const seed = await morrow.pullReaderSeed();
+      assert(seed.accountId === scope.accountId && seed.messageId === "a" &&
+        document.title === "First — Morrow Mail", "Standalone Reader identity mismatch");
+      assert(await reject("mail:openEmail", { emailId: "c" }) === "Unknown fixture message" &&
+        await reject("mail:openEmail", { accountId: "Populated", emailId: "a" }) === "Unknown fixture message" &&
+        await reject("mail:markRead", { emailId: "a" }) === "Unsupported channel",
+      "Standalone Reader allowed another identity or a write");
+      report.textContent = "Native SQLite Reader PASS: standalone Archive body and seed isolation";
+      return;
+    }
     await wait(() => notificationShellReady, "Renderer startup timed out");
     const folder = await wait(() => document.querySelector(
       '#folders button[data-account-id="populated"][data-folder-id="fixture-archive"]'
@@ -75,10 +90,23 @@
       ["mail:listFromCache", { cacheOnly: null }, "Unsupported cached mail page"],
       ["mail:listFromNetwork", {}, "Unsupported channel"],
       ["mail:markRead", {}, "Unsupported channel"],
+      ["mail:openEmail", { emailId: "fixture-message" }, "Unknown fixture message"],
+      ["mail:openEmail", { emailId: "foreign" }, "Unknown fixture message"],
+      ["mail:openEmail", { emailId: "other-folder" }, "Unknown fixture message"],
+      ["reader:open", { messageId: "other-folder" }, "Unknown fixture message"],
     ]) {
-      const error = await invoke(channel, payload).then(() => "", failure => failure.message);
+      const error = await reject(channel, payload);
       assert(error === expected, `Unexpected reply for ${channel}: ${error}`);
     }
+    const select = id => document.querySelector(`#message-list [data-email-id="${id}"] button.message`).click();
+    select("c");
+    await wait(() => bodyText() === "Latest archived body — 最近", "Latest Archive body mismatch");
+    select("a");
+    await wait(() => bodyText() === firstBody, "Selected Archive body mismatch");
+    const openReader = document.querySelector('#reader [data-action="open-in-new-window"]');
+    if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();
+    assert(openReader?.checkVisibility(), "Reader toolbar open control unavailable");
+    openReader.click();
     report.textContent = "Native SQLite Cache PASS: Has files cleared, 3 Archive messages restored, date paging, exact scope, read-only";
   } catch (error) {
     report.textContent = `Native SQLite Cache FAIL: ${error.message}`;

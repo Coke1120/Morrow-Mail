@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, MAIN_DB};
+use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -43,7 +43,7 @@ pub(super) fn page(snapshot: &[u8], payload: &Value) -> Result<Value, &'static s
     read_page(snapshot, page).map_err(|_| "Invalid cached mail snapshot")
 }
 
-fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
+fn open_snapshot(snapshot: &[u8]) -> rusqlite::Result<Connection> {
     if snapshot.get(18..20) != Some(&[1, 1]) {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -51,7 +51,35 @@ fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
     db.deserialize_read_exact(MAIN_DB, snapshot, snapshot.len(), true)?;
     db.pragma_update(None, "temp_store", "MEMORY")?;
     db.pragma_update(None, "trusted_schema", false)?;
+    Ok(db)
+}
 
+pub(super) fn body(
+    snapshot: &[u8],
+    account_id: &str,
+    folder_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<Option<Value>> {
+    open_snapshot(snapshot)?
+        .query_row(
+            "SELECT subject, from_addr, date_iso, unread, text_body FROM messages
+         WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2
+           AND id COLLATE BINARY = ?3 AND has_body = 1 AND text_body IS NOT NULL",
+            params![account_id, folder_id, message_id],
+            |row| {
+                Ok(json!({
+                    "id": message_id, "accountId": account_id, "folderId": folder_id,
+                    "subject": row.get::<_, String>(0)?, "from": row.get::<_, String>(1)?,
+                    "date": row.get::<_, String>(2)?, "unread": row.get::<_, bool>(3)?,
+                    "textBody": row.get::<_, String>(4)?, "hasBody": true, "bodyComplete": true,
+                }))
+            },
+        )
+        .optional()
+}
+
+fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
+    let db = open_snapshot(snapshot)?;
     // shortcut: date/offset pages in two synthetic folders, add other queries with separate parity coverage.
     let direction = match page.sort_direction {
         Some(Direction::Asc) => "ASC",
