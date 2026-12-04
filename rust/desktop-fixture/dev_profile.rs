@@ -33,6 +33,8 @@ impl LaunchMode {
 #[derive(Deserialize)]
 struct Settings {
     theme: Theme,
+    #[serde(default)]
+    snooze: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -42,7 +44,7 @@ enum Theme {
     Dark,
 }
 
-pub fn read_theme(directory: &Path) -> io::Result<&'static str> {
+pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool)> {
     let mut bytes = Vec::new();
     open_profile_file(directory, SETTINGS)?
         .take(MAX_SETTINGS_BYTES + 1)
@@ -59,10 +61,11 @@ pub fn read_theme(directory: &Path) -> io::Result<&'static str> {
             "Dev profile settings require a light or dark theme",
         )
     })?;
-    Ok(match settings.theme {
+    let theme = match settings.theme {
         Theme::Light => "light",
         Theme::Dark => "dark",
-    })
+    };
+    Ok((theme, settings.snooze.as_bool().unwrap_or(false)))
 }
 
 pub fn read_sqlite_snapshot(directory: &Path, filename: &str) -> io::Result<Option<Vec<u8>>> {
@@ -244,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bridge_reads_only_theme() {
+    fn the_bridge_reads_theme_and_snooze_without_writes() {
         let dir = profile();
         let file = dir.path().join(SETTINGS);
         let request = r#"{"channel":"config:getTheme"}"#;
@@ -260,11 +263,24 @@ mod tests {
             desktop(LaunchMode::Smoke).reply(request),
             json!({"value": "dark"})
         );
-        for theme in ["dark", "light"] {
-            let settings = json!({"theme": theme, "accent": "#112233"}).to_string();
+        for (theme, snooze, enabled) in [
+            ("dark", json!(true), true),
+            ("light", json!(false), false),
+            ("dark", json!("true"), false),
+        ] {
+            let settings =
+                json!({"theme": theme, "accent": "#112233", "snooze": snooze}).to_string();
             fs::write(&file, &settings).unwrap();
             let mut desktop = desktop(LaunchMode::DevProfile(dir.path().to_owned()));
             assert_eq!(desktop.reply(request), json!({"value": theme}));
+            assert_eq!(
+                desktop.reply(r#"{"channel":"morrow:configGetSnoozeEffective"}"#),
+                json!({"value": enabled})
+            );
+            assert_eq!(
+                desktop.reply(r#"{"channel":"morrow:configSetSnoozeEffective","payload":false}"#),
+                json!({"error": "Unsupported channel"})
+            );
             assert_eq!(
                 desktop.reply(r#"{"channel":"morrow:configGetAccent"}"#),
                 json!({"value": null})
@@ -290,7 +306,7 @@ mod tests {
         ] {
             fs::write(path.join(SETTINGS), r#"{"theme":"dark"}"#).unwrap();
             assert_eq!(
-                read_theme(path).unwrap_err().kind(),
+                read_settings(path).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
         }
@@ -300,9 +316,9 @@ mod tests {
     fn rejects_bad_settings() {
         let dir = profile();
         let file = dir.path().join(SETTINGS);
-        assert!(read_theme(dir.path()).is_err());
+        assert!(read_settings(dir.path()).is_err());
         fs::create_dir(&file).unwrap();
-        assert!(read_theme(dir.path()).is_err());
+        assert!(read_settings(dir.path()).is_err());
         fs::remove_dir(&file).unwrap();
         let oversized = format!(
             "{{\"theme\":\"dark\"}}{}",
@@ -311,13 +327,13 @@ mod tests {
         for content in ["{", "{}", r#"{"theme":"system"}"#, &oversized] {
             fs::write(&file, content).unwrap();
             assert_eq!(
-                read_theme(dir.path()).unwrap_err().kind(),
+                read_settings(dir.path()).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
         }
         fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
         fs::hard_link(&file, dir.path().join("other.json")).unwrap();
-        assert!(read_theme(dir.path()).is_err());
+        assert!(read_settings(dir.path()).is_err());
     }
 
     #[test]
@@ -395,8 +411,8 @@ mod tests {
             );
         }
 
-        let rejected_dir = read_theme(&link).is_err();
-        let rejected_settings = read_theme(dir.path()).is_err();
+        let rejected_dir = read_settings(&link).is_err();
+        let rejected_settings = read_settings(dir.path()).is_err();
         #[cfg(unix)]
         fs::remove_file(link).unwrap();
         #[cfg(windows)]
