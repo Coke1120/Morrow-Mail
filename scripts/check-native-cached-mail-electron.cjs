@@ -41,6 +41,7 @@ async function run() {
     for (const [index, row] of rows.entries()) {
       db.insertMessage({ id: row.id, accountId, folderPath: row.folder_path, uid: index + 1,
         threadId: row.thread_id, subject: row.subject, snippet: row.snippet, from: row.from_addr,
+        fromDisplayName: row.from_display_name,
         date: row.date_iso, listSortTs: row.list_sort_ts, unread: !!row.unread,
         bodyComplete: !!row.has_body, textBody: row.text_body });
       if (row.gmail_id) db.updateMessage(row.id, { gmail_id: row.gmail_id });
@@ -65,6 +66,21 @@ async function run() {
       { id: "b", from: "Sales desk", fromAddress: "" },
       { id: "inbox-message", from: "Alice Chan <ALICE@example.test>", fromAddress: "alice@example.test" },
     ]);
+    const senderCases = [];
+    for (const options of [
+      {},
+      { sortDirection: "desc" },
+      { limit: 1, offset: 1 },
+      { folderId: folders[0] },
+    ]) {
+      const params = { accountId, folderId: folders[1], cacheOnly: true,
+        sortBy: "sender", sortDirection: "asc", ...options };
+      const reply = await engine.answer("mail:listFromCache", [params]);
+      assert.equal(reply.success, true);
+      const { emails, total, geometry, hasMoreInCache } = reply.data;
+      senderCases.push({ params, ids: emails.map(row => row.id), total, geometry, hasMoreInCache });
+    }
+    assert.deepEqual(senderCases.map(test => test.ids), [["a", "c", "b"], ["b", "c", "a"], ["c"], ["inbox-message"]]);
     fs.copyFileSync(path.join(path.dirname(process.env.MORROW_NATIVE_CACHE_FIXTURE), "settings.json"),
       path.join(temp, "settings.json"));
     const dateChannel = "morrow:configGetDateFormat";
@@ -89,8 +105,9 @@ async function run() {
     const conversation = process.env.MORROW_NATIVE_CACHE_CONVERSATION || "default";
     fs.writeFileSync(path.resolve(process.env.MORROW_NATIVE_CACHE_EXPECTED),
       `const nativeCacheElectronCases = ${JSON.stringify(cases)};\nconst nativeCacheConversation = ${JSON.stringify(conversation)};\n` +
+      `const nativeCacheSenderCases = ${JSON.stringify(senderCases)};\n` +
       `const nativeCacheInboxDate = ${JSON.stringify(rows.find(row => row.id === "inbox-message").date_iso)};\n`);
-    console.log(`Electron generated exact cached conversation replies and saved time format ${timeFormat}`);
+    console.log(`Electron generated cached conversation replies, Sender pages and saved time format ${timeFormat}`);
   } finally {
     source.close();
     await db.close();

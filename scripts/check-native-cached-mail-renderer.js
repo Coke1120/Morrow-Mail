@@ -123,6 +123,14 @@
       assert(JSON.stringify(canonical(native)) === JSON.stringify(canonical(reply)),
         `Electron parity mismatch for ${channel} ${JSON.stringify(params)}`);
     }
+    for (const { params, ...expected } of nativeCacheSenderCases) {
+      const reply = await list(params);
+      assert(reply.success === true, `Native Sender page failed for ${JSON.stringify(params)}`);
+      const { emails, total, geometry, hasMoreInCache } = reply.data;
+      const actual = { ids: emails.map(row => row.id), total, geometry, hasMoreInCache };
+      assert(JSON.stringify(canonical(actual)) === JSON.stringify(canonical(expected)),
+        `Electron Sender page mismatch for ${JSON.stringify(params)}`);
+    }
     assert(await morrow.invoke("morrow:configSetMailHiddenColumns", senderShown ? ["sender"] : [])
       .then(() => "", failure => failure.message) === "Unsupported channel", "Native hidden columns accepted a write");
     const shell = document.querySelector("#shell");
@@ -240,6 +248,11 @@
     const subjectPage = await list({ limit: 1, offset: 1, sortBy: "subject", sortDirection: "asc" });
     assert(subjectPage.success && subjectPage.data.total === 3 && subjectPage.data.geometry.aboveTop === 1 &&
       subjectPage.data.hasMore && subjectPage.data.emails.map(row => row.id).join() === "c", "Subject page mismatch");
+    if (senderShown) {
+      const [ascendingSender, descendingSender] = nativeCacheSenderCases;
+      await checkSort("sender", "ascending", ascendingSender.ids.join());
+      await checkSort("sender", "descending", descendingSender.ids.join());
+    }
     await checkSort("date", "descending", "c,b,a");
 
     const files = document.querySelector("#list-has-files");
@@ -283,7 +296,7 @@
       ["mail:listFromCache", { accountId: "Populated" }, "Unknown fixture folder"],
       ["mail:listFromCache", { accountId: 1 }, "Unknown fixture folder"],
       ["mail:listFromCache", { folderId: "Fixture-Archive" }, "Unknown fixture folder"],
-      ["mail:listFromCache", { sortBy: "sender" }, "Unsupported cached mail page"],
+      ["mail:listFromCache", { sortBy: "recipient" }, "Unsupported cached mail page"],
       ["mail:listFromCache", { limit: 0 }, "Unsupported cached mail page"],
       ["mail:listFromCache", { filterUnread: true }, "Unsupported cached mail page"],
       ["mail:listFromCache", { cacheOnly: true, filterAttachments: true }, "Unsupported cached mail page"],
@@ -370,7 +383,7 @@
       openReader.click();
     }
     const conversationResult = conversation ? "visible Inbox/Archive replies" : "only the selected Inbox/Archive message";
-    report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only. Native SQLite Snooze PASS: exact active records and inline indicators. Native SQLite Conversation PASS: " +
+    report.textContent = "Native SQLite Cache PASS: Sender, Subject and Date sort and paging, Has files cleared, exact scope, read-only. Native SQLite Snooze PASS: exact active records and inline indicators. Native SQLite Conversation PASS: " +
       conversationResult + " and exact Electron parity (" + nativeCacheConversation + ")";
   } catch (error) {
     report.textContent = `Native SQLite Cache FAIL: ${error.message}`;
