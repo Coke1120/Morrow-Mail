@@ -5481,7 +5481,7 @@ async function importGoogleOauthClientAdmitted(event) {
   return ok(oauthConfig.googleOauthStatus());
 }
 
-const templateChannels = new Set(["mail:listTemplates", "mail:saveTemplate", "mail:deleteTemplate"]);
+const templateWriteChannels = new Set(["mail:saveTemplate", "mail:deleteTemplate"]);
 
 const templateBodyTags = new Set("p div span br hr b strong i em u s small sub sup blockquote pre code ul ol li table tbody thead tfoot tr td th col colgroup caption center font h1 h2 h3 h4 h5 h6 a".split(" "));
 const templateBodyAttributes = new Set("width height align valign border cellpadding cellspacing bgcolor nowrap color face size colspan rowspan span type class id style href target rel title".split(" "));
@@ -5504,13 +5504,27 @@ function hasCleanTemplateMarkup(html) {
   return clean;
 }
 
+function listMailTemplates(params) {
+  const storageReady = ready && db.isReady();
+  const accountId = params?.accountId;
+  const rows = storageReady && typeof accountId === "string" && accountId.length <= 256 && db.accountById(accountId)
+    ? db.mailTemplates(accountId) : null;
+  const jsReply = () => {
+    if (!storageReady) return fail("mail_not_ready", "Local mail is still opening. Try again when the mailbox is ready.");
+    if (!rows) return fail("template_mailbox", "Choose a connected mailbox for templates.");
+    return ok(rows);
+  };
+  const executable = process.env.MORROW_TEMPLATE_LIST_RUST;
+  if (!executable) return jsReply();
+  return require("./templates-rust").listWithRust(executable, { ready: storageReady, rows }, jsReply);
+}
+
 function mailTemplateAnswer(channel, params) {
   if (!ready || !db.isReady()) return fail("mail_not_ready", "Local mail is still opening. Try again when the mailbox is ready.");
   const { accountId, id = "", name, subject, htmlBody } = params || {};
   if (typeof accountId !== "string" || accountId.length > 256 || !db.accountById(accountId)) {
     return fail("template_mailbox", "Choose a connected mailbox for templates.");
   }
-  if (channel === "mail:listTemplates") return ok(db.mailTemplates(accountId));
   if (typeof id !== "string" || (id && !/^[0-9a-f-]{36}$/.test(id))) {
     return fail("template_id", "Invalid template ID.");
   }
@@ -5534,7 +5548,8 @@ function mailTemplateAnswer(channel, params) {
 
 function answer(channel, args, event) {
   const params = args && args.length ? args[0] : undefined;
-  if (templateChannels.has(channel)) return mailTemplateAnswer(channel, params);
+  if (channel === "mail:listTemplates") return listMailTemplates(params);
+  if (templateWriteChannels.has(channel)) return mailTemplateAnswer(channel, params);
   if (params && (Object.hasOwn(params, "strictLocal") || Object.hasOwn(params, "inboxAttachmentReview"))) {
     if (!ready || !db.isReady()) return fail("mail_not_ready", "Local mail is still opening. Try again when the mailbox is ready.");
     return draftInboxAttachmentAnswer(channel, params, event?.sender);
