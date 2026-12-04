@@ -28,6 +28,7 @@ const attachmentFilename = require("../../shared/attachment-filename");
 const attachedMessage = require("./attached-message-preview");
 const attachmentData = require("./attachment-data-preview");
 const localFolders = require("./local-folders");
+const { readLocalFolderRows } = require("./local-folders-rust");
 const forwardOriginals = require("./forward-originals");
 const mboxExport = require("./mbox-export");
 const contextOwner = require("../../shared/mail-context-owner");
@@ -452,6 +453,10 @@ async function mboxExportAnswer(params, event) {
   }
 }
 
+function localArchiveFailure(error) {
+  return fail(error.code || "local_archive", error.code === "SQLITE_CONSTRAINT_UNIQUE" ? "A local folder with that name already exists here." : error.message);
+}
+
 function localAnswer(channel, params, event) {
   try {
     if (channel === "mail:reviewForwardOriginals" || channel === "mail:stageForwardOriginals") {
@@ -473,7 +478,17 @@ function localAnswer(channel, params, event) {
     }
     const store = localArchive();
     if (params?.accountId && params.accountId !== localFolders.ACCOUNT_ID) return fail("email-gone", "That local message does not belong to this mailbox.");
-    if (channel === "mail:localFolders") return ok(store.account());
+    if (channel === "mail:localFolders") {
+      if (!process.env.MORROW_LOCAL_FOLDER_LIST_RUST) return ok(store.account());
+      const version = store.folderListVersion();
+      const nativeRows = readLocalFolderRows(store.file);
+      if (nativeRows) return nativeRows.then(rows => {
+        const current = localArchive();
+        if (rows === null || current !== store || current.folderListVersion() !== version) return ok(current.account());
+        return ok(store.account(rows));
+      }).catch(localArchiveFailure);
+      return ok(store.account());
+    }
     if (channel === "mail:manageLocalFolder") {
       const result = store.manageFolder(params); emitLocalFolders(); return ok(result);
     }
@@ -517,7 +532,7 @@ function localAnswer(channel, params, event) {
     }
     if (channel === "mail:listSnoozed") return ok({ records: [] });
     return fail("unsupported", "This operation needs a connected server mailbox. Local Folders supports offline reading, attachments, read/star flags, local copy/move and EML export.");
-  } catch (error) { return fail(error.code || "local_archive", error.code === "SQLITE_CONSTRAINT_UNIQUE" ? "A local folder with that name already exists here." : error.message); }
+  } catch (error) { return localArchiveFailure(error); }
 }
 
 async function init() {
