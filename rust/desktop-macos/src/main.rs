@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !templates.is_file() {
         return Err("Build both binaries in rust/desktop-macos".into());
     }
-    let mut desktop = Desktop::new(templates);
+    let mut desktop = Desktop::new(templates, smoke.then_some(root.as_path()));
     let mut host = Command::new(concat!(env!("OUT_DIR"), "/morrow-webview"));
     host.arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
     if smoke {

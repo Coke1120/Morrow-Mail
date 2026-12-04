@@ -15,6 +15,9 @@ const rejection = (channel, payload) => morrow.invoke(channel, payload).then(
 assert(document.title === "Morrow Mail" && typeof boot === "function", "Expected the real renderer");
 await wait(() => typeof notificationShellReady !== "undefined" && notificationShellReady, "Renderer did not boot");
 assert(!document.querySelector("dialog[open]"), "A dialog is covering the renderer");
+await wait(() => document.documentElement.dataset.theme === "dark", "Saved theme did not reach the renderer");
+assert(await morrow.invoke("config:getTheme", { theme: "light" }) === "dark", "Theme read did not use the profile");
+assert(await rejection("config:setTheme", "light") === "Unsupported channel", "Theme write admitted");
 
 const delivered = [];
 const listener = data => delivered.push(data);
@@ -72,4 +75,4 @@ assert(await rejection("mail:listTemplates", { accountId: "x".repeat(4096) }) ==
   "Oversized bridge request admitted");
 assert(await rejection("mail:saveTemplate", {}) === "Unsupported channel", "Write admitted");
 assert(await rejection("morrow:configGetUnknown", {}) === "Unsupported channel", "Unknown read admitted");
-return "Sync status: renderer delivery and unsubscribe; Templates: visible rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels";
+return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels";
