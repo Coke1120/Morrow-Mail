@@ -14,10 +14,34 @@ The smoke reads the saved theme from the checked-in synthetic `rust/desktop-fixt
 
 To open a development window with a synthetic saved theme, use `--dev-profile` on its own:
 
+The launcher checks the path against Rust's `std::env::temp_dir()`. Rust and .NET can spell the same Windows directory differently, so use the path returned by Rust directly when building the profile path.
+
 ```powershell
-$profileDir = Join-Path ([IO.Path]::GetTempPath()) ('morrow-dev-profile-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $profileDir | Out-Null
-'{"theme":"dark"}' | Set-Content -LiteralPath (Join-Path $profileDir 'settings.json') -Encoding Ascii
+$probeDir = Join-Path ([IO.Path]::GetTempPath()) ('morrow-temp-probe-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $probeDir -ErrorAction Stop | Out-Null
+try {
+    $probeSource = Join-Path $probeDir 'temp_dir.rs'
+    $probeExe = Join-Path $probeDir 'temp_dir.exe'
+    $probeOutput = Join-Path $probeDir 'temp_dir.txt'
+    @'
+fn main() {
+    let temp = std::env::temp_dir();
+    let output = std::env::args_os().nth(1).expect("output path");
+    std::fs::write(output, temp.to_str().expect("Unicode temporary path"))
+        .expect("write temporary path");
+}
+'@ | Set-Content -LiteralPath $probeSource -Encoding Ascii -ErrorAction Stop
+    rustc --target x86_64-pc-windows-msvc $probeSource -o $probeExe
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build the Rust temporary-directory probe' }
+    & $probeExe $probeOutput
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to read the Rust temporary directory' }
+    $rustTemp = Get-Content -LiteralPath $probeOutput -Raw -Encoding UTF8 -ErrorAction Stop
+} finally {
+    Remove-Item -LiteralPath $probeDir -Recurse -Force
+}
+$profileDir = [IO.Path]::Combine($rustTemp, ('morrow-dev-profile-' + [guid]::NewGuid().ToString('N')))
+New-Item -ItemType Directory -Path $profileDir -ErrorAction Stop | Out-Null
+'{"theme":"dark"}' | Set-Content -LiteralPath (Join-Path $profileDir 'settings.json') -Encoding Ascii -ErrorAction Stop
 & rust/desktop-windows/target/x86_64-pc-windows-msvc/debug/morrow-desktop-windows.exe (Get-Location).Path --dev-profile $profileDir
 ```
 
