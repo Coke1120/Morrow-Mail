@@ -90,7 +90,10 @@ fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'stati
 }
 
 fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Result<()> {
-    let run = RunDirectory::open(directory)?;
+    let RunDirectory {
+        path: run,
+        pinned: _run_pin,
+    } = RunDirectory::open(directory)?;
     let package = executable
         .parent()
         .ok_or_else(|| io::Error::other("Missing launcher directory"))?;
@@ -103,7 +106,6 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
             )
         })?;
     let temp = run
-        .path
         .parent()
         .expect("validated per-user temporary directory");
     let system_root =
@@ -112,7 +114,7 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
     let handshake = smoke && env::var_os(PRECOMMIT).is_some_and(|value| value == "1");
     let mut command = Command::new(package.join(WRITER));
     command
-        .current_dir(&run.path)
+        .current_dir(&run)
         .env_clear()
         .env("SystemRoot", system_root)
         .env("USERPROFILE", user)

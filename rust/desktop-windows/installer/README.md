@@ -118,6 +118,8 @@ independent read-only backup, holds a single-writer lock and keeps file handles
 open during SQLite recovery. Normal startup continues to use the disposable
 WebView2 fixture. Use the harness with synthetic data only.
 
+[Windows fixture path and journal design](../../../docs/adr/2026-12-04-windows-development-startup-upgrade.md)
+
 ## Fixture limits
 
 The Rust host uses synthetic mail and Templates data, supports the read-only development fixture calls, and starts with a temporary WebView2 profile. `--smoke` exercises the bundled synthetic settings and renderer checks directly from the installed launcher. For optional Local Folders checks, use the disposable `--dev-profile` described in the fixture instructions. Real Morrow Mail profiles, credentials and provider operations are outside this fixture. [Windows fixture instructions](../README.md)

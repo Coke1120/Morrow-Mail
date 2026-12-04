@@ -279,7 +279,7 @@ function checkBackupGuard(launch, backup, fixture) {
     : [fs.symlinkSync, fs.linkSync];
   fs.renameSync(backup, hidden);
   try {
-    rejected(launch, /Fixture backup/, true);
+    rejected(launch, /Fixture backup/, !launch.windows);
     for (const link of links) {
       link(hidden, backup);
       try { rejected(launch, invalidBackup, !launch.windows); } finally { fs.unlinkSync(backup); }

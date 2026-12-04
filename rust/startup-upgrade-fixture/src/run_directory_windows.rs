@@ -127,25 +127,26 @@ pub fn open_regular(
     create: bool,
     share: u32,
 ) -> io::Result<(File, Metadata)> {
-    let file = dir.open_with(
-        name,
-        OpenOptions::new()
-            .read(true)
-            .write(write)
-            .create_new(create)
-            .share_mode(share)
-            .follow(FollowSymlinks::No)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT),
-    )?;
+    let invalid = || format!("Expected a regular, single-link fixture file: {name}");
+    let file = dir
+        .open_with(
+            name,
+            OpenOptions::new()
+                .read(true)
+                .write(write)
+                .create_new(create)
+                .share_mode(share)
+                .follow(FollowSymlinks::No)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT),
+        )
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", invalid())))?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || is_reparse(metadata.file_attributes())
         || metadata.nlink() != 1
         || metadata.ino() == 0
     {
-        return Err(io::Error::other(format!(
-            "Expected a regular, single-link fixture file: {name}"
-        )));
+        return Err(io::Error::other(invalid()));
     }
     Ok((file, metadata))
 }
