@@ -73,3 +73,20 @@ ditto -x -k "$install_dir/Morrow-Mail-Rust-Dev-macos-arm64.zip" "$install_dir/Ap
 Open `Morrow Mail Rust Dev.app` from the new Applications directory. The app uses the bundled Rust executables, native WKWebView adapter and renderer resources. Node.js is a build dependency only. The ZIP is for local development and has no Developer ID signature or notarization. Project, renderer and Rust third-party notices are in `Contents/Resources/licenses`.
 
 From any working directory, run the bundled executable with no arguments to browse the fixture, pass `--smoke` to run the native checks, or pass `--dev-profile "$profile"` for the synthetic theme and optional Local Folders archive. The ZIP includes the Local Folders helper. The bundle supplies the default resource root. An explicit root still overrides it.
+
+### Opt in with the installed ARM64 bundle
+
+```sh
+"$install_dir/Applications/Morrow Mail Rust Dev.app/Contents/MacOS/morrow-desktop-macos" \
+  --startup-upgrade-fixture "$fixture_dir" --smoke
+```
+
+Use a sealed synthetic run directory named `morrow-startup-upgrade-XXXXXX`, with six ASCII letters or digits in place of `XXXXXX`. It must be a private, canonical direct child of the macOS per-user temporary directory. The launcher and bundled writer both resolve that parent via `/usr/bin/getconf DARWIN_USER_TEMP_DIR` with an empty environment. The directory requires the sealed `fixture.sqlite` copy and a separate read-only `legacy-backup.sqlite` (mode `0400`). Omit `--smoke` to browse the synthetic shell after the upgrade. The smoke handshake requires both `--smoke` and `MORROW_STARTUP_FIXTURE_PRECOMMIT=1`.
+
+After installing the Node dependencies above, reproduce the installed acceptance run from the repository root:
+
+```sh
+node scripts/check-startup-upgrade-rust.js --macos-installed
+```
+
+The harness builds the development ZIP, extracts it with `ditto` into a private Applications directory and launches from outside the checkout. It seeds the same 300-message synthetic legacy corpus and checks ordinary smoke, explicit upgrade and warm startup in AppKit/WKWebView. It interrupts the bundled writer before and after COMMIT, checks lock and path refusals, and verifies the backup SHA-256 and all restored bodies through the pinned legacy reader. The run directory and its extracted bundle are removed on exit.
