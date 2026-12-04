@@ -1,6 +1,7 @@
 """Launch the unchanged native mail list with a disposable SQLite fixture."""
 
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -12,11 +13,16 @@ import sys
 import tempfile
 
 
-def seed(profile, conversation="default"):
+def seed(profile, conversation="default", time_format="default"):
     settings = {"theme": "dark", "snooze": True, "dateFormat": " dd/mm/yyyy "}
+    if time_format != "default":
+        settings["timeFormat"] = f" {time_format} "
     if conversation != "default":
         settings["conversationView"] = {"true": True, "false": False}[conversation]
     (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    # The mail list shows a clock time for today's messages.
+    inbox_time = datetime.now().replace(hour=13, minute=37, second=0, microsecond=0).astimezone(timezone.utc)
+    inbox_date = inbox_time.isoformat().replace("+00:00", "Z")
     with closing(sqlite3.connect(profile / "cached-mail.sqlite")) as db, db:
         db.execute("""CREATE TABLE messages (
             id TEXT PRIMARY KEY, account_id TEXT COLLATE NOCASE, folder_path TEXT COLLATE NOCASE,
@@ -33,7 +39,7 @@ def seed(profile, conversation="default"):
                 ("a", "populated", "fixture-archive", "First", "2026-01-01T00:00:00Z", 1767225600000, 0),
                 ("b", "populated", "fixture-archive", "次序 📬", "2026-01-02T00:00:00Z", 1767312000000, 1),
                 ("c", "populated", "fixture-archive", "Latest", "2026-01-02T00:00:00Z", 1767312000000, 0),
-                ("inbox-message", "populated", "fixture-inbox", "收件匣 🌱", "2026-01-04T00:00:00Z", 1767484800000, 0),
+                ("inbox-message", "populated", "fixture-inbox", "收件匣 🌱", inbox_date, int(inbox_time.timestamp() * 1000), 0),
                 ("foreign", "Populated", "fixture-archive", "Other account", "2026-01-03T00:00:00Z", 1767398400000, 1),
                 ("other-folder", "populated", "Fixture-Archive", "Other folder", "2026-01-03T00:00:00Z", 1767398400000, 1),
                 ("wrong-inbox-case", "populated", "Fixture-Inbox", "Other Inbox case", "2026-01-04T00:00:00Z", 1767484800000, 0),
@@ -64,15 +70,17 @@ def fingerprint(profile):
 
 
 def main():
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("default", "true", "false")):
-        raise SystemExit("Usage: check-native-cached-mail.py NATIVE_LAUNCHER [default|true|false]")
-    conversation = sys.argv[2] if len(sys.argv) == 3 else "default"
+    conversation = sys.argv[2] if len(sys.argv) >= 3 else "default"
+    time_format = sys.argv[3] if len(sys.argv) == 4 else "default"
+    if (len(sys.argv) not in (2, 3, 4) or conversation not in ("default", "true", "false")
+            or time_format not in ("default", "system", "12h", "24h")):
+        raise SystemExit("Usage: check-native-cached-mail.py NATIVE_LAUNCHER [default|true|false] [default|system|12h|24h]")
     binary = Path(sys.argv[1]).resolve(strict=True)
     source = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="morrow-dev-profile-") as directory, \
             tempfile.TemporaryDirectory(prefix="morrow-renderer-") as staging:
         profile, root = Path(directory), Path(staging)
-        seed(profile, conversation)
+        seed(profile, conversation, time_format)
         before = fingerprint(profile)
         settings_before = (profile / "settings.json").read_bytes()
         for folder in ("renderer", "shared", "resources", "rust/desktop-fixture",
@@ -82,6 +90,7 @@ def main():
         shutil.copyfile(source / "scripts" / script, root / "renderer" / script)
         subprocess.run(["node", source / "scripts/check-native-cached-mail-electron.cjs"],
                        env={**os.environ, "MORROW_NATIVE_CACHE_CONVERSATION": conversation,
+                            "MORROW_NATIVE_CACHE_TIME_FORMAT": time_format,
                             "MORROW_NATIVE_CACHE_FIXTURE": str(profile / "cached-mail.sqlite"),
                             "MORROW_NATIVE_CACHE_EXPECTED": str(root / "renderer/thread-expected.js")},
                        check=True, timeout=90)
