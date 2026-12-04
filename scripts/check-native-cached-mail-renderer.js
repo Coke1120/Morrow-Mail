@@ -52,6 +52,8 @@
   const timeFormat = nativeCacheElectronCases.find(test => test.channel === timeChannel).reply;
   const layoutChannel = "morrow:configGetMailView";
   const readingLayout = nativeCacheElectronCases.find(test => test.channel === layoutChannel).reply;
+  const compactChannel = "morrow:configGetCompactMessageList";
+  const compact = nativeCacheElectronCases.find(test => test.channel === compactChannel).reply;
   const savedTime = date => date.toLocaleTimeString([], {
     hour: "numeric", minute: "2-digit", hour12: timeFormat === "system" ? undefined : timeFormat === "12h",
   });
@@ -81,6 +83,7 @@
       assert(await morrow.invoke(timeChannel) === timeFormat, "Standalone Reader time format differs from Electron");
       checkReaderStamp();
       await rejectTimeWrite();
+      assert(await morrow.invoke(compactChannel) === compact, "Standalone Reader density reply differs from Electron");
       assert(await reject(layoutChannel) === "Unsupported channel",
         "Standalone Reader accepted the Mail layout channel");
       const seed = await morrow.pullReaderSeed();
@@ -143,6 +146,9 @@
     assert(rows.map(row => row.closest("[data-email-id]").dataset.emailId).join() === "c,b,a" &&
       rows[1].textContent.includes("次序 📬") &&
       rows.every(row => row.getBoundingClientRect().width > 0), "Visible order or Unicode did not match");
+    const snippet = rows[0].querySelector(".snippet");
+    assert(typeof compact === "boolean" && document.querySelector("#messages").classList.contains("compact-list") === compact &&
+      snippet?.checkVisibility() === !compact, "Mail rows did not restore the saved list density");
     const rowDate = rows[0].querySelector("time.when");
     assert(rowDate?.checkVisibility() && rowDate.textContent === savedDate(new Date(rowDate.dateTime)),
       "Mail list did not display the saved date format");
@@ -167,6 +173,13 @@
       return timePreference?.checkVisibility() && timePreference.value === timeFormat;
     }, "Settings did not display the saved time format");
     await rejectTimeWrite();
+    document.querySelector("#settings-tab-mail").click();
+    await wait(() => {
+      const preference = document.querySelector("#pref-compact-list");
+      return preference?.checkVisibility() && preference.checked === compact;
+    }, "Settings did not display the saved list density");
+    assert(await reject("morrow:configSetCompactMessageList", !compact) === "Unsupported channel",
+      "Native compact list preference accepted a write");
     const setDate = await reject("morrow:configSetDateFormat", { value: "yyyy-mm-dd" });
     assert(setDate === "Unsupported channel", "Native date format accepted a write");
     document.querySelector("#settings-close").click();

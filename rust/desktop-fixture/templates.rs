@@ -37,6 +37,7 @@ pub struct Desktop {
     theme: Option<&'static str>,
     snooze: Option<bool>,
     conversation_view: Option<bool>,
+    compact_message_list: Option<bool>,
     date_format: Option<&'static str>,
     time_format: Option<&'static str>,
     mail_view: Option<MailView>,
@@ -62,6 +63,7 @@ impl Desktop {
         let mut dev_profile = None;
         let mut snooze = None;
         let mut conversation_view = None;
+        let mut compact_message_list = None;
         let mut date_format = None;
         let mut time_format = None;
         let mut mail_view = None;
@@ -82,6 +84,7 @@ impl Desktop {
                 let settings = dev_profile::read_settings(&path)?;
                 snooze = Some(settings.snooze);
                 conversation_view = Some(settings.conversation_view);
+                compact_message_list = Some(settings.compact_message_list);
                 date_format = Some(settings.date_format);
                 time_format = Some(settings.time_format);
                 mail_view = Some(settings.mail_view);
@@ -95,6 +98,7 @@ impl Desktop {
             theme,
             snooze,
             conversation_view,
+            compact_message_list,
             date_format,
             time_format,
             mail_view,
@@ -346,11 +350,11 @@ impl Desktop {
             "morrow:configGetDateFormat" => json!(self.date_format),
             "morrow:configGetTimeFormat" => json!(self.time_format),
             "morrow:configGetMailView" => json!(self.mail_view),
+            "morrow:configGetCompactMessageList" => json!(self.compact_message_list),
             "host:updateGetState"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
             | "morrow:configGetAutoLoadRemoteImages"
-            | "morrow:configGetCompactMessageList"
             | "morrow:configGetComposeQuoteWidth"
             | "morrow:configGetDefaultScheduleDelayMinutes"
             | "morrow:configGetLayoutPanes"
