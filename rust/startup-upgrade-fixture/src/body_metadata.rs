@@ -1,4 +1,5 @@
-use rusqlite::{Connection, Result, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
+use std::error::Error;
 use std::time::{Duration, Instant};
 
 const BATCH_IDS: i64 = 64;
@@ -13,7 +14,7 @@ fn has_body(prefix: &str) -> String {
     )
 }
 
-pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
+pub(crate) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     let migration = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let has_column: bool = migration.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages') WHERE name = 'has_body')",
@@ -40,12 +41,16 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
     migration.commit()
 }
 
-pub(crate) fn backfill_batch(db: &mut Connection, slice: Duration) -> Result<usize> {
+pub(crate) fn backfill_batch(
+    db: &mut Connection,
+    slice: Duration,
+    before_commit: impl FnOnce(&Connection, usize) -> Result<(), Box<dyn Error>>,
+) -> Result<usize, Box<dyn Error>> {
     let ids = {
         let mut pending = db
             .prepare_cached("SELECT id FROM messages WHERE has_body IS NULL ORDER BY id LIMIT ?")?;
         let rows = pending.query_map([BATCH_IDS], |row| row.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>>>()?
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     if ids.is_empty() {
         return Ok(0);
@@ -66,6 +71,7 @@ pub(crate) fn backfill_batch(db: &mut Connection, slice: Duration) -> Result<usi
             }
         }
     }
+    before_commit(&batch, changed)?;
     batch.commit()?;
     Ok(changed)
 }
@@ -75,7 +81,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expired_slice_still_updates_one_pending_id_in_order() -> Result<()> {
+    fn expired_slice_still_updates_one_pending_id_in_order() -> Result<(), Box<dyn Error>> {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch(
             "CREATE TABLE messages(id TEXT PRIMARY KEY, html_body TEXT, text_body TEXT);
@@ -84,10 +90,18 @@ mod tests {
         migrate(&mut db)?;
         db.execute("UPDATE messages SET has_body = 0 WHERE id = 'a'", [])?;
 
-        assert_eq!(backfill_batch(&mut db, Duration::ZERO)?, 1);
+        let changed = backfill_batch(&mut db, Duration::ZERO, |db, changed| {
+            assert!(!db.is_autocommit());
+            assert_eq!(changed, 1);
+            Ok(())
+        })?;
+        assert_eq!(changed, 1);
         let mut values = db.prepare("SELECT has_body FROM messages ORDER BY id")?;
         let rows = values.query_map([], |row| row.get::<_, Option<i64>>(0))?;
-        assert_eq!(rows.collect::<Result<Vec<_>>>()?, [Some(0), Some(1), None]);
+        assert_eq!(
+            rows.collect::<rusqlite::Result<Vec<_>>>()?,
+            [Some(0), Some(1), None]
+        );
         Ok(())
     }
 }

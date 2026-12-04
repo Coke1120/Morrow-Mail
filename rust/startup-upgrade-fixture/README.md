@@ -1,6 +1,7 @@
-# Startup SQLite upgrade fixture (#914)
+# Startup SQLite upgrade fixture (#914, #917)
 
-Run from the repository root on macOS or Linux with Node 24, Git, and Cargo.
+Run this developer smoke test from the repository root on macOS or Linux with
+Node 24, Git, and Cargo.
 Install the JavaScript dependencies for the Node runtime used by the smoke test.
 
 ```sh
@@ -17,25 +18,35 @@ JavaScript whitespace, and zero-width spaces are checked in both copies.
 
 The Rust binary accepts zero arguments and opens a fixed `fixture.sqlite` in the
 script's private directory under this crate's `target/`. It checks the canonical
-directory, a marker bound to the fixture's device and inode, and single-link
-regular files. It refuses pre-existing SQLite sidecars. The script removes its
-test directory when it finishes.
+directory and a marker bound to the fixture's device and inode. The database,
+marker, and any rollback journal must be single-link regular files owned by the
+directory owner. The binary refuses WAL and SHM sidecars. It also rejects journals
+at least 16 bytes long that end with the SQLite super-journal magic. Bundled SQLite
+handles local rollback journal recovery on open. The script removes its test
+directory when it finishes.
 
 The smoke test checks the column, pending index, and insert/update triggers
 against the current JavaScript migration. Rust updates pending IDs in order,
 commits at most 64 IDs per batch, and checks the 8 ms budget after each message.
 The budget can be exceeded by one SQLite update or a commit. The child waits
-after each commit so the harness can read the committed prefix and send
-`SIGKILL` before another batch. Restart checks that only pending rows are written,
-warm startup checks byte identity, and rollback checks the backup and restored
-copy by SHA-256 and reads all 300 IDs and exact bodies through the pinned
+after each commit. The harness checks the committed prefix and installs a trigger
+that rejects rewrites of completed rows before sending `SIGKILL`. Restart
+processes only the remaining rows.
+
+With the harness-only `MORROW_STARTUP_FIXTURE_PRECOMMIT=1` opt-in, the child
+flushes dirty pages to the database and waits before committing the batch. The
+harness sends `SIGKILL`, verifies the hot journal header and its synced page
+count, and restarts the same sealed copy. SQLite clears the journal, all 300
+rows are pending on restart, and the harness checks the final metadata, bodies,
+and three search tables. The smoke also exercises empty and partial journals.
+Warm startup checks byte identity. The restore test checks the backup and
+restored copy by SHA-256 and reads all 300 IDs and exact bodies through the pinned
 `messageById`.
 
 Rust coverage is limited to `has_body` on disposable SQLite snapshots. It uses
-SQLite rollback journaling with `synchronous=EXTRA` and tests restart at a
-committed boundary. FTS repair, admission, and the Morrow checkpoint/journal
-pipeline run on the separate current JavaScript copy. Installed-build
-acceptance is outside the fixture's coverage.
+SQLite rollback journaling with `synchronous=EXTRA`. FTS repair, admission, and
+the Morrow checkpoint/journal pipeline run on the separate current JavaScript
+copy. Installed-build acceptance is outside the fixture's coverage.
 
 ```sh
 cargo test --locked --manifest-path rust/startup-upgrade-fixture/Cargo.toml
