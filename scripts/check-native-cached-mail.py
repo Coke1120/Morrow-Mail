@@ -11,7 +11,7 @@ import tempfile
 
 
 def seed(profile):
-    (profile / "settings.json").write_text('{"theme":"dark"}', encoding="utf-8")
+    (profile / "settings.json").write_text('{"theme":"dark","snooze":true}', encoding="utf-8")
     with closing(sqlite3.connect(profile / "cached-mail.sqlite")) as db, db:
         db.execute("""CREATE TABLE messages (
             id TEXT PRIMARY KEY, account_id TEXT COLLATE NOCASE, folder_path TEXT COLLATE NOCASE,

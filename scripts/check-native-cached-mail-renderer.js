@@ -59,8 +59,6 @@
       return;
     }
     await wait(() => notificationShellReady, "Renderer startup timed out");
-    // Enable the existing Snooze UI for the staged acceptance only.
-    state.prefs.snooze = true;
     // Give the column header the full list pane while keeping the inline Reader.
     state.prefs.mailView.layout = "bottom";
     applyMailView();
@@ -78,7 +76,7 @@
     await checkSnoozes({ accountId: scope.accountId }, [["inbox-message", inboxUntil], ["a", archiveUntil]]);
     await checkSnoozes({ accountId: "Populated" }, []);
     await checkSnoozes({}, []);
-    await wait(() => snoozedUntilOf({ id: "inbox-message" }) === inboxUntil &&
+    await wait(() => state.prefs.snooze === true && snoozedUntilOf({ id: "inbox-message" }) === inboxUntil &&
       snoozedUntilOf({ id: "a" }) === archiveUntil, "Renderer did not load the active snoozes");
 
     const checkSort = async (column, direction, order) => {
@@ -151,6 +149,7 @@
       ["mail:markRead", {}, "Unsupported channel"],
       ["mail:snoozeThread", { threadId: "a", snoozedUntil: archiveUntil }, "Unsupported channel"],
       ["mail:unsnoozeThread", { threadId: "a" }, "Unsupported channel"],
+      ["morrow:configSetSnoozeEffective", false, "Unsupported channel"],
       ["mail:openEmail", { emailId: "fixture-message" }, "Unknown fixture message"],
       ["mail:openEmail", { emailId: "foreign" }, "Unknown fixture message"],
       ["mail:openEmail", { emailId: "other-folder" }, "Unknown fixture message"],
