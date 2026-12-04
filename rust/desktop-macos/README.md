@@ -17,3 +17,9 @@ rust/desktop-macos/target/debug/morrow-desktop-macos "$PWD" --smoke
 Run the same binary without `--smoke` to browse the fixture. Click Templates in the sidebar and choose a row. Close the window to exit. Build both Rust binaries together because the launcher finds the Templates helper beside itself. Keep the Cargo build directory and source checkout in place when running the fixture. Use a logged-in graphical macOS session.
 
 The smoke test reads the saved theme from the checked-in synthetic `rust/desktop-fixture/profile/settings.json`. It checks that the renderer applies the theme, that theme writes are rejected, and that sync events and unsubscribes reach the renderer. It clicks the real Templates controls, checks the two rows, Unicode subject and formatted preview, and verifies the existing mailbox and bridge errors. It closes the native window and checks the Rust helper reply count separately from the shell fixture count. The existing Electron launcher and package configuration still own regular app startup.
+
+## Run a relocated development bundle
+
+Place `morrow-desktop-macos`, `morrow-template-list` and the Cargo-built `morrow-webview` adapter together in the app's `Contents/MacOS` directory. Copy `renderer/`, `shared/`, `resources/`, `rust/desktop-fixture/` and `rust/desktop-macos/src/preload.js` into `Contents/Resources` with their checkout-relative paths. Use `morrow-desktop-macos` as the bundle's `CFBundleExecutable`.
+
+From any working directory, run the bundled executable with no arguments to browse the fixture, or pass `--smoke` to run the native checks. The bundle supplies the default resource root. An explicit root still overrides it.
