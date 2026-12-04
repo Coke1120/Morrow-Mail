@@ -15,6 +15,22 @@ app.setPath("userData", temp);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-background-networking");
 app.on("window-all-closed", () => {});
+const dateHelper = process.env.MORROW_RUST_ATTACHED_MESSAGE_DATE;
+const compareDate = process.argv.includes("--compare-date-helper");
+const missingHelper = path.join(temp, "missing-date-helper");
+const dateRuns = [];
+let overrideDateReply;
+if (compareDate) {
+  const childProcess = require("node:child_process");
+  const execFile = childProcess.execFile;
+  childProcess.execFile = (file, args, options, callback) => {
+    if (file !== dateHelper && file !== missingHelper) return execFile(file, args, options, callback);
+    return execFile(file, args, options, (error, stdout, stderr) => {
+      dateRuns.push({ file, error, stdout });
+      callback(error, overrideDateReply ?? stdout, stderr);
+    });
+  };
+}
 const engine = require("../host/mail/engine");
 const db = require("../host/mail/db");
 
@@ -53,6 +69,14 @@ const files = [
 const rows = [fixture.message(1, { subject: "Re: forwarded booking", from: "colleague@fixture.invalid",
   attachments: [files[0], files[2], files[3]].map(filePart) }),
 fixture.message(2, { subject: "Help-desk ticket", from: "staff@fixture.invalid", attachments: [filePart(files[1])] })];
+const dateFiles = [
+  ["folded-date", "folded.eml", "message/rfc822", source("Subject: Folded date",
+    "Date: Thu, 03 Dec 2026", "\t 10:30:00 +0800", "", "Folded Date header.")],
+  ["invalid-date", "invalid-date.eml", "message/rfc822", source("Subject: Invalid first date",
+    "Date: not a date", "Date: Thu, 03 Dec 2026 10:30:00 +0800", "", "Two Date headers.")],
+  ["missing-date", "missing-date.eml", "message/rfc822", source("Subject: No date", "", "No Date header.")],
+];
+const dateRow = fixture.message(3, { subject: "Date fixtures", attachments: dateFiles.map(filePart) });
 function filePart([id, filename, mimeType, bytes]) {
   return { id, filename, mimeType, size: bytes.length, storageUrl: "local:" + id };
 }
@@ -84,6 +108,77 @@ async function close(win) {
   await wait(win, `!${dialog}.open && !${panel}.childNodes.length`);
 }
 
+async function checkDates(win) {
+  const expectedDate = "2026-12-03T02:30:00.000Z";
+  const cases = dateFiles.map(([id]) => [dateRow, id]);
+  cases.push([rows[0], "bad"], [rows[0], "ordinary"]);
+  const samples = [];
+  const invoke = async (row, attachmentId) => {
+    return run(win, `api.invoke("mail:previewAttachedMessage", ${JSON.stringify({ accountId, emailId: row.id, attachmentId })})`);
+  };
+  async function sample(row, id, mode, executable) {
+    if (executable) process.env.MORROW_RUST_ATTACHED_MESSAGE_DATE = executable;
+    else delete process.env.MORROW_RUST_ATTACHED_MESSAGE_DATE;
+    const start = performance.now();
+    const reply = await invoke(row, id);
+    samples.push({ id, mode, ms: +(performance.now() - start).toFixed(2) });
+    return reply;
+  }
+  if (compareDate) assert.ok(dateHelper && path.isAbsolute(dateHelper), "Set MORROW_RUST_ATTACHED_MESSAGE_DATE to an absolute helper path.");
+  try {
+    let folded;
+    for (const [index, [row, id]] of cases.entries()) {
+      let reply;
+      if (compareDate) {
+        const before = dateRuns.length;
+        let native;
+        if (index % 2 === 0) {
+          reply = await sample(row, id, "js", undefined);
+          native = await sample(row, id, "rust", dateHelper);
+        } else {
+          native = await sample(row, id, "rust", dateHelper);
+          reply = await sample(row, id, "js", undefined);
+        }
+        assert.equal(dateRuns.length - before, index < 2 ? 1 : 0, id);
+        assert.deepEqual(native, reply, id);
+        assert.deepEqual(Object.keys(native), Object.keys(reply), id);
+        if (reply.success) assert.deepEqual(Object.keys(native.data), Object.keys(reply.data), id);
+      } else {
+        reply = await invoke(row, id);
+      }
+      if (index < 3) {
+        assert.deepEqual(Object.keys(reply), ["success", "data"]);
+        assert.deepEqual(Object.keys(reply.data), ["from", "subject", "date", "htmlBody", "textBody", "files", "truncated"]);
+        assert.equal(reply.success, true);
+        assert.equal(reply.data.date, index === 0 ? expectedDate : null, id);
+        if (index === 0) folded = reply;
+      } else {
+        assert.equal(reply.success, false);
+        assert.equal(reply.error.code, index === 3 ? "invalid-message-preview" : "invalid");
+      }
+    }
+    if (compareDate) {
+      assert.deepEqual(dateRuns.map(({ file, error, stdout }) => [file, error, stdout]), [
+        [dateHelper, null, Buffer.concat([Buffer.from("EMD1"), Buffer.from(" Thu, 03 Dec 2026 10:30:00 +0800", "utf16le")])],
+        [dateHelper, null, Buffer.concat([Buffer.from("EMD1"), Buffer.from(" not a date", "utf16le")])],
+      ]);
+      assert.deepEqual(await sample(dateRow, "folded-date", "missing", missingHelper), folded);
+      assert.equal(dateRuns.at(-1).error?.code, "ENOENT");
+      const probe = Buffer.from("2000-01-01", "utf16le");
+      overrideDateReply = Buffer.concat([Buffer.from("BAD1"), probe]);
+      assert.deepEqual(await sample(dateRow, "folded-date", "malformed", dateHelper), folded);
+      overrideDateReply = Buffer.concat([Buffer.from("EMD1"), probe]);
+      const accepted = await sample(dateRow, "folded-date", "valid-probe", dateHelper);
+      assert.deepEqual(accepted, { ...folded, data: { ...folded.data, date: "2000-01-01T00:00:00.000Z" } });
+    }
+  } finally {
+    overrideDateReply = undefined;
+    if (dateHelper === undefined) delete process.env.MORROW_RUST_ATTACHED_MESSAGE_DATE;
+    else process.env.MORROW_RUST_ATTACHED_MESSAGE_DATE = dateHelper;
+  }
+  return samples;
+}
+
 app.whenReady().then(async () => {
   const attempted = [], outbound = [], writes = [], timings = [];
   const forbid = () => { attempted.push("network"); throw new Error("Live provider access is forbidden."); };
@@ -94,8 +189,8 @@ app.whenReady().then(async () => {
   await engine.init();
   db.insertAccount(fixture.account);
   db.replaceFolders(accountId, fixture.folders);
-  for (const [id, filename, type, bytes] of files) db.saveBlob(id, filename, type, bytes);
-  db.applyFolderSync(accountId, "INBOX", fixture.report(rows));
+  for (const [id, filename, type, bytes] of [...files, ...dateFiles]) db.saveBlob(id, filename, type, bytes);
+  db.applyFolderSync(accountId, "INBOX", fixture.report([...rows, dateRow]));
   const before = db.selectMessages({ accountId, folderId: "INBOX", limit: 20 });
   const readers = createReaderHost({ htmlFile, preloadFile: preload, mode: "bundled" });
   readers.register();
@@ -189,15 +284,18 @@ app.whenReady().then(async () => {
   await pause(80);
   assert.match(await run(shell, `${panel}.textContent`), /Delivery failed/);
   assert.doesNotMatch(await run(shell, `${panel}.textContent`), /Original venue booking/);
-  assert.deepEqual(db.selectMessages({ accountId, folderId: "INBOX", limit: 20 }), before);
-  assert.deepEqual([attempted, outbound, writes], [[], [], []]);
   const feature = await run(shell, 'window.morrowFeaturesCatalog.items.find(row => row.id === "attached-message-preview")');
   assert.equal(feature.title, "Attached email preview");
+  if (compareDate) dateRuns.length = 0;
+  const dateSamples = await checkDates(shell);
+  assert.deepEqual(db.selectMessages({ accountId, folderId: "INBOX", limit: 20 }), before);
+  assert.deepEqual([attempted, outbound, writes], [[], [], []]);
   for (const win of BrowserWindow.getAllWindows()) win.destroy();
   await db.close();
   fs.rmSync(temp, { recursive: true, force: true });
-  console.log(JSON.stringify({ platform: process.platform, timings, network: 0, writes: 0,
-    cases: ["venue HTML and inert nested files", "bounce text in independent reader", "corrupt and wrong type", "late result after message switch", "Features"] }));
+  console.log(JSON.stringify({ platform: process.platform, timings, dateSamples, network: 0, writes: 0,
+    cases: ["venue HTML and inert nested files", "bounce text in independent reader", "corrupt and wrong type",
+      "late result after message switch", "Features", "folded, invalid first and missing Date headers"] }));
   app.exit(0);
 }).catch(error => {
   console.error(error);
