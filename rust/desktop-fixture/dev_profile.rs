@@ -69,7 +69,10 @@ pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool, bool, 
         Theme::Light => "light",
         Theme::Dark => "dark",
     };
-    let date_format = match settings.date_format.as_str().map(str::trim) {
+    // Match ECMAScript String.prototype.trim.
+    let date_format = match settings.date_format.as_str().map(|value| {
+        value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}')
+    }) {
         Some("dd/mm/yyyy") => "dd/mm/yyyy",
         Some("dd/mmmm/yyyy") => "dd/mmmm/yyyy",
         Some("mm/dd/yyyy") => "mm/dd/yyyy",
@@ -319,6 +322,8 @@ mod tests {
             (json!("dd/mmmm/yyyy"), "dd/mmmm/yyyy"),
             (json!("mm/dd/yyyy"), "mm/dd/yyyy"),
             (json!("yyyy-mm-dd"), "yyyy-mm-dd"),
+            (json!("\u{FEFF}yyyy-mm-dd\u{FEFF}"), "yyyy-mm-dd"),
+            (json!("\u{0085}yyyy-mm-dd\u{0085}"), "system"),
             (json!("d mmm yyyy"), "d mmm yyyy"),
             (json!("system"), "system"),
             (json!("invalid"), "system"),

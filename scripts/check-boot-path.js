@@ -2293,6 +2293,12 @@ function checkSettingsRoundTrip() {
     fs.writeFileSync(file, JSON.stringify(stored));
     assert.strictEqual(answer("morrow:configGetTimeFormat", []), "system");
     assert.strictEqual(answer("morrow:configGetDateFormat", []), "yyyy-mm-dd");
+    stored.dateFormat = "\uFEFFyyyy-mm-dd\uFEFF";
+    fs.writeFileSync(file, JSON.stringify(stored));
+    assert.strictEqual(answer("morrow:configGetDateFormat", []), "yyyy-mm-dd");
+    stored.dateFormat = "\u0085yyyy-mm-dd\u0085";
+    fs.writeFileSync(file, JSON.stringify(stored));
+    assert.strictEqual(answer("morrow:configGetDateFormat", []), "system");
     fs.writeFileSync(file, "{");
     assert.strictEqual(answer("config:getTheme", []), "light");
     assert.strictEqual(answer("morrow:configGetTimeFormat", []), "system");
