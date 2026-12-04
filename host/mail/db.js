@@ -2242,7 +2242,7 @@ function pageKeyOrder({ collation, dir }, table = "") {
   return `${prefix}sort_key${collation} ${dir}, ${prefix}message_key ${dir}`;
 }
 
-function selectMessages(query, { headersOnly = false, now = Date.now() } = {}) {
+function selectMessages(query, { headersOnly = false, now = Date.now(), finishRustPage } = {}) {
   const scope = resolveScope(query);
   // SQLite otherwise prefers is_draft/account indexes without statistics and
   // scans complete history. whereFor(needsBody) implies this partial predicate.
@@ -2286,10 +2286,19 @@ function selectMessages(query, { headersOnly = false, now = Date.now() } = {}) {
       : page;
     return perf.sync(scope.needsBody ? "db.body.pending" : "db.list.merged", () => all(sql, [...bindings, limit, offset]));
   }
-  return perf.sync(scope.needsBody ? "db.body.pending" : headersOnly ? "db.list.headers" : "db.list.full", () => all(
-    `SELECT ${headersOnly ? metadataColumns("m") : "m.*"} FROM ${source} ${join} ${where} ORDER BY ${messageOrder(query)} LIMIT ? OFFSET ?`,
-    [...params, limit, offset]
-  ));
+  const sql = `SELECT ${headersOnly ? metadataColumns("m") : "m.*"} FROM ${source} ${join} ${where} ORDER BY ${messageOrder(query)} LIMIT ? OFFSET ?`;
+  const bindings = [...params, limit, offset];
+  if (finishRustPage && admitted && !writes && !internalDepth) {
+    const connection = db;
+    const stamp = changeStamp();
+    const page = require("./cached-page-rust").readCachedPage(connection.file, sql, bindings,
+      [...METADATA_COLUMNS, "has_body"], limit);
+    if (page) {
+      // Recompute the summary and page together if a write or reopen crossed the read.
+      return page.then(rows => finishRustPage(rows && admitted && db === connection && changeStamp() === stamp ? rows : null));
+    }
+  }
+  return perf.sync(scope.needsBody ? "db.body.pending" : headersOnly ? "db.list.headers" : "db.list.full", () => all(sql, bindings));
 }
 
 function countMessages(query) {
