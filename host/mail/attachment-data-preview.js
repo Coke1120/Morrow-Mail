@@ -1,7 +1,9 @@
 "use strict";
 
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
+const { execFile } = require("node:child_process");
 const { isAbsolute } = require("node:path");
+const { pipeline } = require("node:stream/promises");
 const kind = require("../../shared/attachment-data-kind");
 const { crc32 } = require("./zip-bytes");
 const { zipChecksums } = require("./zip-rust");
@@ -16,6 +18,12 @@ const invalidTable = "This file is not a supported UTF-8 table.";
 const invalidZip = "This ZIP directory is missing or malformed.";
 const unsupportedZip = "Encrypted, split and ZIP64 archives cannot be previewed.";
 const entryLimit = "This ZIP exceeds the preview limit of 250 entries or 1 MiB of directory metadata.";
+const previewTimeout = "The attachment preview did not finish. Try again.";
+const zipErrors = new Set([invalidZip, unsupportedZip, entryLimit]);
+const PREVIEW_MS = 4000;
+const ZIP_HELPER_MS = 200;
+// JSON escapes can use six bytes per byte of directory metadata, plus the entry envelopes.
+const ZIP_REPLY_BYTES = 6 * 1024 * 1024 + ENTRIES * 64;
 const invalid = message => Object.assign(new Error(message), { code: "invalid-data-preview" });
 const tooLarge = type => Object.assign(new Error(
   `This file exceeds the ${maxBytes(type) / 1024 / 1024} MiB preview limit.`), { code: "too-large" });
@@ -179,11 +187,39 @@ async function directory(raw, useHelper) {
     directoryEntry(entry, checksums?.[entry.checksumIndex])) };
 }
 
-let active = 0;
-async function parse(raw, type, signal) {
-  signal.throwIfAborted();
-  if (raw.byteLength > maxBytes(type)) throw tooLarge(type);
-  if (active >= 2) throw invalid("Two attachment previews are already loading. Try again shortly.");
+async function rustDirectory(raw, executable, signal) {
+  let child;
+  const response = new Promise((resolve, reject) => {
+    child = execFile(executable, [], {
+      env: {}, encoding: "buffer", maxBuffer: ZIP_REPLY_BYTES,
+      timeout: ZIP_HELPER_MS, killSignal: "SIGKILL", windowsHide: true,
+    }, (error, stdout) => error ? reject(error) : resolve(stdout));
+  });
+  const closed = child && new Promise(resolve => child.once("close", resolve));
+  const stop = () => child?.kill("SIGKILL");
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    const [written, read] = await Promise.allSettled([
+      child && pipeline([raw], child.stdin, { signal }), response, closed,
+    ]);
+    if (signal.aborted || !child || written.status !== "fulfilled" || read.status !== "fulfilled") return;
+    const reply = JSON.parse(zipPathUtf8.decode(read.value));
+    if (!reply || typeof reply !== "object") return;
+    if (Object.keys(reply).length === 1 && zipErrors.has(reply.error)) return reply;
+    if (Object.keys(reply).length === 2 && reply.type === "zip" && Array.isArray(reply.entries) &&
+        reply.entries.length <= ENTRIES && reply.entries.every(entry =>
+          entry && typeof entry === "object" && Object.keys(entry).length === 2 &&
+          typeof entry.name === "string" && entry.name.length > 0 && entry.name.length <= 0xffff &&
+          entry.name.isWellFormed() && !entry.name.includes("\0") &&
+          Number.isInteger(entry.bytes) && entry.bytes >= 0 && entry.bytes < 0xffffffff)) return reply;
+  } catch {
+    // A bad helper response leaves the JavaScript parser in charge.
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+async function parseInWorker(raw, type, signal, deadline) {
   const data = Uint8Array.from(raw);
   const executable = type === "zip" ? process.env.MORROW_RUST_ZIP_CRC32 : "";
   const useHelper = Boolean(executable && isAbsolute(executable));
@@ -192,11 +228,10 @@ async function parse(raw, type, signal) {
   const helper = new AbortController();
   let checksums;
   let finished = false;
-  active += 1;
   try {
     return await new Promise((resolve, reject) => {
-      const stopped = () => reject(invalid("The attachment preview did not finish. Try again."));
-      const timer = setTimeout(stopped, 4000);
+      const stopped = () => reject(invalid(previewTimeout));
+      const timer = setTimeout(stopped, deadline === undefined ? PREVIEW_MS : Math.max(0, deadline - performance.now()));
       const abort = () => reject(signal.reason);
       worker.on("message", result => {
         if (useHelper && result.names) {
@@ -227,6 +262,28 @@ async function parse(raw, type, signal) {
     helper.abort();
     await worker.terminate().catch(() => {});
     await checksums;
+  }
+}
+
+let active = 0;
+async function parse(raw, type, signal) {
+  signal.throwIfAborted();
+  if (raw.byteLength > maxBytes(type)) throw tooLarge(type);
+  if (active >= 2) throw invalid("Two attachment previews are already loading. Try again shortly.");
+  active += 1;
+  try {
+    const executable = type === "zip" && process.env.MORROW_RUST_ZIP_DIRECTORY;
+    let deadline;
+    if (executable && isAbsolute(executable)) {
+      deadline = performance.now() + PREVIEW_MS;
+      const reply = await rustDirectory(raw, executable, signal);
+      signal.throwIfAborted();
+      if (performance.now() >= deadline) throw invalid(previewTimeout);
+      if (reply?.error) throw invalid(reply.error);
+      if (reply) return reply;
+    }
+    return await parseInWorker(raw, type, signal, deadline);
+  } finally {
     active -= 1;
   }
 }
