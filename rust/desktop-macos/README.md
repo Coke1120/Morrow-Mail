@@ -39,6 +39,26 @@ python3 scripts/check-native-local-folders.py create
 
 Launch with the returned profile as `--dev-profile`. Use only the disposable version-1 SQLite fixture (up to 8 MiB, with no journal sidecars). The sidebar loads folder names and counts through the existing list channel. To assert order, total and unread counts in the real renderer, run `python3 scripts/check-native-local-folders.py stage-renderer SCRATCH_ROOT` and pass that new resource root as the first launch argument. After closing the window, run `python3 scripts/check-native-local-folders.py verify PROFILE SHA256` with the values from `create`.
 
+## Opt in to the startup upgrade fixture
+
+From the repository root on an ARM64 Mac with a logged-in graphical session and Rust 1.89 or newer, run the synthetic setup and native smoke together:
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm rebuild better-sqlite3
+node scripts/check-startup-upgrade-rust.js --macos-native
+```
+
+The harness builds both crates with `cargo build --locked`. It uses the pinned legacy JS reader to seed 300 messages in a private `rust/startup-upgrade-fixture/target/startup-upgrade-XXXXXX` directory. It checks and hashes the separate `legacy-backup.sqlite` (mode `0400`), copies it to `fixture.sqlite`, and seals that copy with its device and inode. It removes the run directory when finished. The harness launches the source build with:
+
+```sh
+rust/desktop-macos/target/debug/morrow-desktop-macos "$PWD" --startup-upgrade-fixture "$fixture_dir" --smoke
+```
+
+Use the absolute path to the sealed synthetic run directory for `fixture_dir`. Omit the trailing `--smoke` to browse the fixture shell. This source-launcher mode requires the read-only sibling backup. It runs `rust/startup-upgrade-fixture/target/debug/morrow-startup-upgrade-fixture` from the build's own checkout with the run directory as its working directory and zero arguments. The writer holds a nonblocking exclusive lock on the existing seal through SQLite close and writes only to the disposable copy and its rollback journal. The launcher reports `pending` and `batch` counts, acknowledges each batch, and opens WKWebView after the writer exits successfully. The renderer continues to use the existing shell fixture data.
+
+With `--smoke` and `MORROW_STARTUP_FIXTURE_PRECOMMIT=1`, the harness controls the writer's existing `precommit` and `batch` acknowledgements over stdin/stdout. It kills the writer at those boundaries, checks recovery from the hot journal and the committed prefix, and reruns the native renderer smoke on restart. It also checks missing and writable backups, concurrent writer refusal, warm startup, and exact restore through the pinned JS reader.
+
 ## Run a relocated development bundle
 
 Place `morrow-desktop-macos`, `morrow-template-list` and the Cargo-built `morrow-webview` adapter together in the app's `Contents/MacOS` directory. Copy `renderer/`, `shared/`, `resources/`, `rust/desktop-fixture/` and `rust/desktop-macos/src/preload.js` into `Contents/Resources` with their checkout-relative paths. Use `morrow-desktop-macos` as the bundle's `CFBundleExecutable`.
