@@ -22,17 +22,26 @@ function object(value) { return !!value && typeof value === "object" && !Array.i
 function keys(value, allowed) { return object(value) && Object.keys(value).every(key => allowed.includes(key)); }
 function requestId(value) { return typeof value === "string" && value.length <= 128 || Number.isSafeInteger(value); }
 
-function negotiateProtocol(requested) {
+function runProtocolHelper(args, input) {
   const executable = process.env.MORROW_RUST_MCP_INITIALIZE;
-  if (executable && path.isAbsolute(executable)) {
-    const { status, stdout, error } = spawnSync(executable, PROTOCOLS, {
-      input: requested, encoding: "utf8", env: {}, timeout: 250, maxBuffer: 1024,
-      killSignal: "SIGKILL", windowsHide: true,
-    });
-    if (!error && status === 0 && (stdout === requested ? PROTOCOLS.includes(stdout)
-      : stdout === PROTOCOLS[0] && !PROTOCOLS.includes(requested))) return stdout;
-  }
+  if (!executable || !path.isAbsolute(executable)) return;
+  const { status, stdout, error } = spawnSync(executable, args, {
+    input, encoding: "utf8", env: {}, timeout: 250, maxBuffer: 1024,
+    killSignal: "SIGKILL", windowsHide: true,
+  });
+  if (!error && status === 0) return stdout;
+}
+
+function negotiateProtocol(requested) {
+  const stdout = runProtocolHelper(PROTOCOLS, requested);
+  if (stdout === requested ? PROTOCOLS.includes(stdout)
+    : stdout === PROTOCOLS[0] && !PROTOCOLS.includes(requested)) return stdout;
   return PROTOCOLS.includes(requested) ? requested : PROTOCOLS[0];
+}
+
+function pingResult() {
+  const stdout = runProtocolHelper(["--ping"], "");
+  return stdout === "{}" ? JSON.parse(stdout) : {};
 }
 
 function configuration(argv) {
@@ -244,7 +253,7 @@ function start({ input, output, config, invoke = callBridge, onClose = () => {} 
       result(id, { protocolVersion: protocol, capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "morrow-mail", version: VERSION }, instructions: INSTRUCTIONS }); return;
     }
-    if (message.method === "ping" && keys(params, ["_meta"])) { result(id, {}); return; }
+    if (message.method === "ping" && keys(params, ["_meta"])) { result(id, pingResult()); return; }
     if (!["tools/list", "tools/call"].includes(message.method)) { error(id, -32601, "MCP method not available."); return; }
     if (phase !== "ready") { error(id, -32002, "Initialize MCP and send notifications/initialized first."); return; }
     if (active.size >= MAX_ACTIVE) { error(id, -32000, "MCP is busy; at most two requests can be active."); return; }
