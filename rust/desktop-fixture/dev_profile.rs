@@ -35,6 +35,8 @@ struct Settings {
     theme: Theme,
     #[serde(default)]
     snooze: serde_json::Value,
+    #[serde(default, rename = "conversationView")]
+    conversation_view: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +46,7 @@ enum Theme {
     Dark,
 }
 
-pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool)> {
+pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool, bool)> {
     let mut bytes = Vec::new();
     open_profile_file(directory, SETTINGS)?
         .take(MAX_SETTINGS_BYTES + 1)
@@ -65,7 +67,11 @@ pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool)> {
         Theme::Light => "light",
         Theme::Dark => "dark",
     };
-    Ok((theme, settings.snooze.as_bool().unwrap_or(false)))
+    Ok((
+        theme,
+        settings.snooze.as_bool().unwrap_or(false),
+        settings.conversation_view.as_bool().unwrap_or(true),
+    ))
 }
 
 pub fn read_sqlite_snapshot(directory: &Path, filename: &str) -> io::Result<Option<Vec<u8>>> {

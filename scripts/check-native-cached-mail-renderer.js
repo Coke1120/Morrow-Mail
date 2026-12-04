@@ -81,7 +81,9 @@
       assert(JSON.stringify(canonical(native)) === JSON.stringify(canonical(reply)),
         `Electron conversation mismatch for ${channel} ${JSON.stringify(params)}`);
     }
-    assert(state.prefs.conversation === true, "Native development Mail did not enable conversations");
+    const conversation = nativeCacheConversation !== "false";
+    assert(await morrow.invoke("morrow:configGetConversationViewEnabled") === conversation &&
+      state.prefs.conversation === conversation, "Native Mail conversation preference mismatch");
     for (const params of [{ threadId: threadScope.threadId }, { ...threadScope, accountId: "Populated" }]) {
       const reply = await morrow.invoke("mail:listThreadMessages", params);
       assert(reply.success === true && reply.data.length === 0, "Conversation escaped its account scope");
@@ -155,7 +157,7 @@
 
     const inboxRow = {
       id: "inbox-message", accountId: scope.accountId, folderId: "fixture-inbox",
-      subject: "收件匣 🌱", from: "sender@example.test", date: "2026-01-04T00:00:00Z", unread: false, hasBody: true,
+      subject: "收件匣 🌱", from: "Alice Chan <ALICE@example.test>", date: "2026-01-04T00:00:00Z", unread: false, hasBody: true,
     };
     const inbox = await list({ folderId: inboxRow.folderId, cacheOnly: false });
     const [listedInbox] = inbox.data.emails;
@@ -204,10 +206,15 @@
       state.email.folderId === inboxRow.folderId, "Inbox Reader identity mismatch");
     checkInlineSnooze(inboxUntil);
     const snippets = ["Earlier filed reply — 次序 📬", inboxRow.subject];
-    await checkConversation(inboxRow.id, snippets);
-    document.querySelector("#reader .thread-item").click();
-    await wait(() => bodyText() === "Earlier filed body — 次序 📬" && state.email?.folderId === scope.folderId,
-      "Earlier archived reply did not open from the Inbox conversation");
+    if (conversation) {
+      await checkConversation(inboxRow.id, snippets);
+      document.querySelector("#reader .thread-item").click();
+      await wait(() => bodyText() === "Earlier filed body — 次序 📬" && state.email?.folderId === scope.folderId,
+        "Earlier archived reply did not open from the Inbox conversation");
+    } else {
+      assert(state.thread.length === 0 && !document.querySelector("#reader .thread-item"),
+        "Disabled Inbox conversation showed an unselected reply");
+    }
     folder.click();
     await wait(() => [...document.querySelectorAll("#message-list [data-email-id]")]
       .map(row => row.dataset.emailId).join() === "c,b,a", "Returning to Archive did not restore its rows");
@@ -217,10 +224,17 @@
     await wait(() => bodyText() === "Latest archived body — 最近", "Latest Archive body mismatch");
     checkInlineSnooze("");
     select("b");
-    await checkConversation("b", snippets);
-    document.querySelector("#reader .thread-item:last-child").click();
-    await wait(() => bodyText() === "Inbox body — 收件匣 🌱" && state.email?.folderId === inboxRow.folderId,
-      "Inbox reply did not open from the already-filed Archive conversation");
+    if (conversation) {
+      await checkConversation("b", snippets);
+      document.querySelector("#reader .thread-item:last-child").click();
+      await wait(() => bodyText() === "Inbox body — 收件匣 🌱" && state.email?.folderId === inboxRow.folderId,
+        "Inbox reply did not open from the already-filed Archive conversation");
+    } else {
+      await wait(() => bodyText() === "Earlier filed body — 次序 📬" && state.email?.id === "b",
+        "Archive did not show the selected reply by itself");
+      assert(state.thread.length === 0 && !document.querySelector("#reader .thread-item"),
+        "Disabled Archive conversation showed an unselected reply");
+    }
     select("a");
     await wait(() => bodyText() === firstBody, "Selected Archive body mismatch");
     checkInlineSnooze(archiveUntil);
@@ -228,7 +242,9 @@
     if (!openReader?.checkVisibility()) document.querySelector("#compact-reader-view-open")?.click();
     assert(openReader?.checkVisibility(), "Reader toolbar open control unavailable");
     openReader.click();
-    report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only. Native SQLite Snooze PASS: exact active records and inline indicators. Native SQLite Conversation PASS: visible Inbox/Archive replies and exact Electron parity";
+    const conversationResult = conversation ? "visible Inbox/Archive replies" : "only the selected Inbox/Archive message";
+    report.textContent = "Native SQLite Cache PASS: Subject and Date sort and paging, Has files cleared, exact scope, read-only. Native SQLite Snooze PASS: exact active records and inline indicators. Native SQLite Conversation PASS: " +
+      conversationResult + " and exact Electron parity (" + nativeCacheConversation + ")";
   } catch (error) {
     report.textContent = `Native SQLite Cache FAIL: ${error.message}`;
   }

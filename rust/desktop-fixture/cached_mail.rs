@@ -147,6 +147,36 @@ fn has_threads(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+// shortcut: bare addresses and synthetic Name <address> labels, use a header parser for general RFC From fields.
+fn sender_address(from: &str) -> String {
+    if from.contains(['\r', '\n', '\0']) {
+        return String::new();
+    }
+    let from = from.trim();
+    let address = match from
+        .strip_suffix('>')
+        .and_then(|from| from.rsplit_once('<'))
+    {
+        Some((label, address)) if !label.contains(['<', '>']) => address.trim(),
+        _ => from,
+    };
+    if let Some((local, domain)) = address.split_once('@') {
+        if !local.is_empty()
+            && domain
+                .rsplit_once('.')
+                .is_some_and(|(name, suffix)| !name.is_empty() && !suffix.is_empty())
+            && !address.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(c, '<' | '>' | ',' | ';' | ':' | '"' | '\\' | '\u{feff}')
+            })
+            && !domain.contains('@')
+        {
+            return address.to_lowercase();
+        }
+    }
+    String::new()
+}
+
 pub(super) fn thread(snapshot: &[u8], query: Thread) -> rusqlite::Result<Vec<Value>> {
     let db = open_snapshot(snapshot)?;
     if !has_threads(&db)? {
@@ -212,7 +242,7 @@ pub(super) fn thread(snapshot: &[u8], query: Thread) -> rusqlite::Result<Vec<Val
             message["encodingWarning"] = json!("");
             message["dsnRedraftAvailable"] = json!(false);
             message["bodyMetadataVersion"] = json!(0);
-            message["fromAddress"] = json!(from.trim().to_ascii_lowercase());
+            message["fromAddress"] = json!(sender_address(&from));
         }
         match position {
             Some(index) if index < members.len() => members[index] = message,

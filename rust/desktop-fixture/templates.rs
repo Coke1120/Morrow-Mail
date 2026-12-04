@@ -36,6 +36,7 @@ pub struct Desktop {
     dev_profile: Option<PathBuf>,
     theme: Option<&'static str>,
     snooze: Option<bool>,
+    conversation_view: Option<bool>,
     reader_seed: Option<Value>,
     fixture_reads: usize,
     rust_reads: usize,
@@ -57,6 +58,7 @@ impl Desktop {
     pub fn new(templates: PathBuf, root: &Path, mode: LaunchMode) -> io::Result<Self> {
         let mut dev_profile = None;
         let mut snooze = None;
+        let mut conversation_view = None;
         let theme = match mode {
             LaunchMode::Default => None,
             LaunchMode::Smoke => {
@@ -71,8 +73,10 @@ impl Desktop {
                 )
             }
             LaunchMode::DevProfile(path) => {
-                let (theme, enabled) = dev_profile::read_settings(&path)?;
-                snooze = Some(enabled);
+                let (theme, snooze_enabled, conversation_enabled) =
+                    dev_profile::read_settings(&path)?;
+                snooze = Some(snooze_enabled);
+                conversation_view = Some(conversation_enabled);
                 dev_profile = Some(path);
                 Some(theme)
             }
@@ -82,6 +86,7 @@ impl Desktop {
             dev_profile,
             theme,
             snooze,
+            conversation_view,
             reader_seed: None,
             fixture_reads: 0,
             rust_reads: 0,
@@ -315,9 +320,7 @@ impl Desktop {
             "morrow:configGetChangelogSeen" | "app:getVersion" => json!("1.0.0"),
             "config:getTheme" => json!(self.theme),
             "morrow:configGetSnoozeEffective" => json!(self.snooze),
-            "morrow:configGetConversationViewEnabled" => {
-                self.dev_profile.as_ref().map(|_| true).into()
-            }
+            "morrow:configGetConversationViewEnabled" => json!(self.conversation_view),
             "host:updateGetState"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"

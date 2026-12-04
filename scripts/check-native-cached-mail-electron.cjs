@@ -61,8 +61,13 @@ async function run() {
     assert.deepEqual(cases[0].reply.data.map(row => row.id), ["b", "inbox-message"]);
     assert.ok(!("textBody" in cases[0].reply.data[0]));
     assert.equal(cases[1].reply.data[1].textBody, "Inbox body — 收件匣 🌱");
+    assert.deepEqual(cases[1].reply.data.map(({ id, from, fromAddress }) => ({ id, from, fromAddress })), [
+      { id: "b", from: "Sales desk", fromAddress: "" },
+      { id: "inbox-message", from: "Alice Chan <ALICE@example.test>", fromAddress: "alice@example.test" },
+    ]);
+    const conversation = process.env.MORROW_NATIVE_CACHE_CONVERSATION || "default";
     fs.writeFileSync(path.resolve(process.env.MORROW_NATIVE_CACHE_EXPECTED),
-      `const nativeCacheElectronCases = ${JSON.stringify(cases)};\n`);
+      `const nativeCacheElectronCases = ${JSON.stringify(cases)};\nconst nativeCacheConversation = ${JSON.stringify(conversation)};\n`);
     console.log("Electron generated exact cached conversation replies");
   } finally {
     source.close();
