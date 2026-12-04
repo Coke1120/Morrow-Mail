@@ -35,6 +35,10 @@ async function queueChecks() {
   const workers = [];
   class ControlledWorker extends EventEmitter {
     constructor() { super(); workers.push(this); }
+    postMessage(message) {
+      assert.equal(message, "zip:cancel");
+      queueMicrotask(() => this.emit("message", "zip:helper-released"));
+    }
     terminate() { queueMicrotask(() => this.emit("exit", 1)); return Promise.resolve(1); }
     complete() { this.emit("message", { data: Uint8Array.of(1) }); this.emit("exit", 0); }
   }

@@ -58,7 +58,7 @@ function zipDownloadName(subject) {
   return `${base}.zip`;
 }
 
-function zipFiles(files, now) {
+function zipFiles(files, now, checksums) {
   const list = Array.isArray(files) ? files : [];
   if (list.length > 65535) {
     const error = new Error("These attachments are too large to save as one ZIP.");
@@ -70,7 +70,7 @@ function zipFiles(files, now) {
   const locals = [];
   const centrals = [];
   let offset = 0;
-  for (const file of list) {
+  for (const [index, file] of list.entries()) {
     const name = safeZipName(file && file.name, used);
     const raw = Buffer.isBuffer(file && file.data) ? file.data : Buffer.from((file && file.data) || []);
     if (raw.length > 0xffffffff) {
@@ -85,7 +85,7 @@ function zipFiles(files, now) {
       throw error;
     }
     const nameBuf = Buffer.from(name, "utf8");
-    const crc = crc32(raw);
+    const crc = checksums?.[index] ?? crc32(raw);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
