@@ -1,6 +1,7 @@
 "use strict";
 
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
+const { isAbsolute } = require("node:path");
 const { cancelled, LIMITS } = require("./attachment-cache");
 
 // One archive at a time, with bounded queued input. Download/cache budgets remain
@@ -14,11 +15,20 @@ function createZipQueue({ WorkerClass = Worker, maxJobs = 3, maxBytes = 256 * 10
     const job = active = queue.shift();
     let worker;
     try {
-      worker = job.worker = new WorkerClass(__filename, { workerData: { files: job.files } });
+      const executable = process.env.MORROW_RUST_ZIP_CRC32;
+      job.helperPending = !!(executable && isAbsolute(executable) && job.files.length);
+      worker = job.worker = new WorkerClass(__filename, { workerData: {
+        files: job.files, executable: job.helperPending ? executable : "",
+      } });
     } catch (error) {
       active = null; release(job); job.finish(error); drain(); return;
     }
-    worker.once("message", message => {
+    worker.on("message", message => {
+      if (message === "zip:helper-released") {
+        job.helperPending = false;
+        if (job.aborted) void worker.terminate().catch(() => {});
+        return;
+      }
       if (message?.error) job.finish(Object.assign(new Error(message.error.message), { code: message.error.code }));
       else if (!(message?.data instanceof Uint8Array)) job.finish(new Error("ZIP preparation returned invalid bytes."));
       else job.finish(null, Buffer.from(message.data.buffer, message.data.byteOffset, message.data.byteLength));
@@ -52,8 +62,10 @@ function createZipQueue({ WorkerClass = Worker, maxJobs = 3, maxBytes = 256 * 10
         const index = queue.indexOf(job);
         if (index >= 0) { queue.splice(index, 1); release(job); }
         job.finish(cancelled());
-        // Keep ownership until exit: cancellation cannot start overlapping workers.
-        if (job.worker) void job.worker.terminate().catch(() => {});
+        job.aborted = true;
+        // The worker must reap its subprocess before it can be terminated.
+        if (job.helperPending) job.worker.postMessage("zip:cancel");
+        else if (job.worker) void job.worker.terminate().catch(() => {});
       };
       bytes += size; queue.push(job); signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
@@ -63,11 +75,27 @@ function createZipQueue({ WorkerClass = Worker, maxJobs = 3, maxBytes = 256 * 10
   return { zip, stats: () => ({ active: Number(!!active), queued: queue.length, bytes }) };
 }
 
-if (!isMainThread && workerData?.files) {
+async function prepareZip() {
   try {
     const files = workerData.files.map(file => ({ name: file.name,
       data: Buffer.from(file.data.buffer, file.data.byteOffset, file.data.byteLength) }));
-    const archive = require("./zip-bytes").zipFiles(files);
+    const now = new Date();
+    let checksums;
+    if (workerData.executable) {
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      parentPort.once("message", abort);
+      try {
+        checksums = await require("./zip-rust").zipChecksums(files, {
+          executable: workerData.executable, signal: controller.signal,
+        });
+      } finally {
+        parentPort.off("message", abort);
+        parentPort.postMessage("zip:helper-released");
+      }
+      if (controller.signal.aborted) return;
+    }
+    const archive = require("./zip-bytes").zipFiles(files, now, checksums);
     // Dedicated output is transferable even for small ZIPs allocated in a pool.
     const data = new Uint8Array(archive.length); data.set(archive);
     parentPort.postMessage({ data }, [data.buffer]);
@@ -75,6 +103,8 @@ if (!isMainThread && workerData?.files) {
     parentPort.postMessage({ error: { message: error.message, code: error.code } });
   }
 }
+
+if (!isMainThread && workerData?.files) void prepareZip();
 
 const queue = createZipQueue();
 module.exports = { createZipQueue, zipFilesAsync: queue.zip };
