@@ -1,0 +1,344 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
+const { once } = require("node:events");
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+const Database = require("better-sqlite3");
+const { account } = require("./mail-performance-fixture");
+
+const repo = fs.realpathSync(path.join(__dirname, ".."));
+const crate = path.join(repo, "rust", "startup-upgrade-fixture");
+const target = path.join(crate, "target");
+const binary = path.join(target, "debug", "morrow-startup-upgrade-fixture");
+const legacyRef = "e0fb332a750af5a41fd1edc2373dd1e79fc1fb1b";
+const markerName = ".morrow-startup-upgrade-fixture";
+const accountId = "synthetic";
+const count = 300;
+const timeout = 30000;
+const whitespace = [null, "", " \t\r\n\u00a0\u200a\u202f\ufeff", "\u200b", "bodyneedle"];
+const large = "largebodyneedle " + "large ".repeat(180000);
+const messages = Array.from({ length: count }, (_, index) => ({
+  id: "legacy-" + String(index).padStart(4, "0"),
+  html_body: index === 0 ? `<p>${large}</p>` : null,
+  text_body: index === 0 ? large : whitespace[index % whitespace.length],
+}));
+const expected = messages.map(({ id, html_body, text_body }) => ({ id, has_body: hasBody(html_body, text_body) }));
+
+function hasBody(html, text) {
+  return Number(!!(html?.trim() || text?.trim()));
+}
+
+function sql(file, work, readonly = true) {
+  const db = new Database(file, { readonly, fileMustExist: true });
+  try { return work(db); } finally { db.close(); }
+}
+
+function digest(file) {
+  return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+}
+
+function copy(source, destination) {
+  fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+  fs.chmodSync(destination, 0o600);
+}
+
+function bodyColumn(raw) {
+  return raw.prepare("PRAGMA table_info(messages)").all().find(row => row.name === "has_body");
+}
+
+function checkContents(raw) {
+  assert.deepEqual(raw.pragma("integrity_check"), [{ integrity_check: "ok" }]);
+  assert.deepEqual(raw.prepare("SELECT id, html_body, text_body FROM messages ORDER BY id").all(), messages);
+}
+
+function searchState(raw) {
+  return [
+    raw.prepare("SELECT * FROM message_fts_meta ORDER BY meta_key").all(),
+    raw.prepare("SELECT * FROM message_fts_doc ORDER BY message_id").all(),
+    raw.prepare("SELECT * FROM message_fts ORDER BY term, message_id, field").all(),
+  ];
+}
+
+function bodySchema(raw) {
+  const { name, type, notnull, dflt_value, pk } = bodyColumn(raw);
+  const objects = raw.prepare(`SELECT name, type, sql FROM sqlite_master WHERE name IN
+    ('messages_body_metadata_pending', 'message_body_metadata_insert', 'message_body_metadata_update') ORDER BY name`).all();
+  assert.equal(objects.length, 3);
+  return [{ name, type, notnull, dflt_value, pk }, ...objects.map(row => ({ ...row, sql: row.sql.replace(/\s+/g, " ") }))];
+}
+
+function loadLegacy(directory) {
+  const source = path.join(directory, "legacy-source");
+  for (const name of ["host/mail/db.js", "host/mail/persistence.js", "host/mail/sender-header.js", "host/performance-diagnostics.js",
+    "host/debug-log.js", "shared/compose-policy.js", "shared/mailbox-roles.js", "shared/primary-mailboxes.js"]) {
+    const destination = path.join(source, name);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    const content = execFileSync("git", ["show", `${legacyRef}:${name}`], { cwd: repo, timeout });
+    fs.writeFileSync(destination, content, { flag: "wx" });
+  }
+  return require(path.join(source, "host/mail/db.js"));
+}
+
+async function seedLegacy(legacy, file) {
+  try {
+    await legacy.open(file);
+    legacy.transaction(() => {
+      legacy.insertAccount({ ...account, id: accountId });
+      legacy.replaceFolders(accountId, [{ path: "INBOX", name: "Inbox", wellKnown: "inbox" }]);
+      for (const [index, row] of messages.entries()) {
+        legacy.insertMessage({ id: row.id, accountId, folderPath: "INBOX", uid: index + 1, uidValidity: 1,
+          threadId: row.id, date: "2026-11-01", listSortTs: index, htmlBody: row.html_body, textBody: row.text_body });
+      }
+    });
+    await legacy.checkpoint();
+  } finally { await legacy.close(); }
+
+  sql(file, raw => {
+    raw.transaction(() => {
+      // The legacy insert API maps the fixture's empty strings to NULL.
+      const preserveEmpty = raw.prepare("UPDATE messages SET text_body = '' WHERE id = ?");
+      for (const row of messages) if (row.text_body === "") preserveEmpty.run(row.id);
+      raw.prepare("UPDATE message_fts_meta SET meta_value = 'legacy' WHERE meta_key = 'version'").run();
+    })();
+  }, false);
+  fs.chmodSync(file, 0o400);
+}
+
+function checkReaderBodies(reader) {
+  for (const row of messages) {
+    const { id, html_body, text_body } = reader.messageById(row.id);
+    assert.deepEqual({ id, html_body, text_body }, row);
+  }
+}
+
+async function currentJsReference(file) {
+  const current = require("../host/mail/db");
+  const events = [];
+  const unsubscribe = current.subscribeStartupProgress(event => events.push(event));
+  try {
+    await current.open(file);
+    assert.equal(current.isReady(), true);
+    checkReaderBodies(current);
+    assert.deepEqual(expected.map(({ id }) => {
+      const { has_body, ...header } = current.messageById(id, { headersOnly: true });
+      assert.equal(Object.hasOwn(header, "html_body") || Object.hasOwn(header, "text_body"), false);
+      return { id: header.id, has_body };
+    }), expected);
+    const progress = events.filter(event => event.phase === "body-backfill" && Number.isSafeInteger(event.completed));
+    assert.deepEqual([...new Set(events.map(event => event.phase))],
+      ["idle", "copy", "journal", "migrate", "body-backfill", "summaries", "search", "admit", "ready"]);
+    assert.equal(progress[0].completed, 0);
+    assert.equal(progress.at(-1).completed, count);
+    assert.ok(progress.every(event => event.total === count));
+    assert.ok(current.searchMessages({ query: "largebodyneedle" }).some(row => row.id === messages[0].id));
+    await current.checkpoint();
+  } finally { unsubscribe(); await current.close(); }
+  return sql(file, raw => {
+    checkContents(raw);
+    const [meta, docs, terms] = searchState(raw);
+    assert.ok(meta.some(row => row.meta_key === "version" && row.meta_value !== "legacy"));
+    assert.ok(!meta.some(row => row.meta_key === "rebuild"));
+    assert.deepEqual(docs.map(row => row.message_id), messages.map(row => row.id));
+    assert.ok(terms.some(row => row.message_id === messages[0].id && row.term === "largebodyneedle"));
+    return bodySchema(raw);
+  });
+}
+
+function markCopy(file) {
+  const { dev, ino } = fs.statSync(file, { bigint: true });
+  fs.writeFileSync(path.join(path.dirname(file), markerName),
+    `morrow-startup-upgrade-fixture-v1\n${dev}:${ino}\n`, { flag: "wx" });
+}
+
+function checkGuards(directory, file) {
+  function rejected(cwd, args, reason) {
+    const child = spawnSync(binary, args, { cwd, input: "", encoding: "utf8", timeout });
+    assert.ifError(child.error);
+    assert.equal(child.status, 1, child.stderr);
+    assert.equal(child.stdout, "");
+    assert.match(child.stderr, reason);
+  }
+  const untouched = digest(file);
+  rejected(directory, [], /fixture marker/);
+  markCopy(file);
+  rejected(directory, [file], /accepts no arguments/);
+  rejected(crate, [], /private startup-upgrade fixture directory/);
+  const original = path.join(directory, "linked-source.sqlite");
+  const sidecar = file + "-journal";
+  fs.renameSync(file, original);
+  for (const link of [fs.symlinkSync, fs.linkSync]) {
+    link(original, file);
+    rejected(directory, [], /regular, single-link fixture file/);
+    fs.unlinkSync(file);
+  }
+  copy(original, file);
+  rejected(directory, [], /marker does not match this copy/);
+  fs.unlinkSync(file);
+  fs.renameSync(original, file);
+  fs.symlinkSync(file, sidecar);
+  rejected(directory, [], /fixture without SQLite sidecars/);
+  fs.unlinkSync(sidecar);
+  fs.writeFileSync(sidecar, "", { flag: "wx" });
+  rejected(directory, [], /fixture without SQLite sidecars/);
+  fs.unlinkSync(sidecar);
+  assert.equal(digest(file), untouched);
+}
+
+function batchSize(line) {
+  assert.match(line, /^batch [1-9]\d*$/);
+  const size = Number(line.slice("batch ".length));
+  assert.ok(size <= 64, `batch exceeded 64 IDs: ${size}`);
+  return size;
+}
+
+function runFixture(directory, pending) {
+  const child = spawnSync(binary, [], { cwd: directory, input: "continue\n".repeat(pending), encoding: "utf8", timeout });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const [start, ...batches] = child.stdout.trimEnd().split("\n");
+  assert.equal(start, `pending ${pending}`);
+  assert.equal(batches.map(batchSize).reduce((sum, size) => sum + size, 0), pending);
+  return batches.length;
+}
+
+async function killAfterCommit(directory, inspect) {
+  const child = spawn(binary, [], { cwd: directory, stdio: ["pipe", "pipe", "pipe"] });
+  const closed = once(child, "close").catch(error => [error, null]);
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const timer = setTimeout(() => child.kill("SIGKILL"), timeout);
+  try {
+    let started = false;
+    for await (const line of readline.createInterface({ input: child.stdout })) {
+      if (!started) {
+        assert.equal(line, `pending ${count}`);
+        started = true;
+        continue;
+      }
+      const committed = batchSize(line);
+      inspect(committed);
+      assert.equal(child.kill("SIGKILL"), true);
+      assert.deepEqual(await closed, [null, "SIGKILL"], stderr);
+      return committed;
+    }
+    assert.fail(`Rust stopped before the first committed batch: ${stderr}`);
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+  }
+}
+
+function checkTriggers(file) {
+  sql(file, raw => {
+    raw.exec("BEGIN");
+    try {
+      const insert = raw.prepare(`INSERT INTO messages(id, account_id, folder_path, uid, uid_validity, thread_id,
+        date_iso, list_sort_ts, html_body, text_body) VALUES ('trigger', ?, 'INBOX', 301, 1, 'trigger', '2026-11-01', 301, ?, ?)`);
+      const stored = () => raw.prepare("SELECT has_body FROM messages WHERE id = 'trigger'").get().has_body;
+      const updateHtml = raw.prepare("UPDATE messages SET html_body = ? WHERE id = 'trigger'");
+      const updateText = raw.prepare("UPDATE messages SET text_body = ? WHERE id = 'trigger'");
+      const trimSet = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+      for (const body of [...whitespace, trimSet, "\u0085", "\u180e"]) {
+        insert.run(accountId, null, body);
+        assert.equal(stored(), hasBody(null, body));
+        updateHtml.run(trimSet);
+        updateText.run(null);
+        assert.equal(stored(), 0);
+        updateHtml.run(body);
+        assert.equal(stored(), hasBody(body, null));
+        updateHtml.run(null);
+        assert.equal(stored(), 0);
+        raw.exec("DELETE FROM messages WHERE id = 'trigger'");
+      }
+    } finally { raw.exec("ROLLBACK"); }
+  }, false);
+}
+
+async function main() {
+  assert.equal(process.argv.length, 2, "the startup-upgrade harness accepts no arguments");
+  assert.notEqual(process.platform, "win32", "the fixture requires Unix file identity checks");
+  assert.equal(fs.realpathSync(crate), crate);
+  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  assert.equal(fs.realpathSync(target), target);
+  execFileSync("cargo", ["build", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"), "--target-dir", target],
+    { cwd: repo, stdio: "inherit" });
+  const directory = fs.mkdtempSync(path.join(target, "startup-upgrade-"));
+  try {
+    process.env.SQLITE_TMPDIR = directory;
+    process.env.TMPDIR = directory;
+    const legacy = loadLegacy(directory);
+    const backup = path.join(directory, "legacy-backup.sqlite");
+    await seedLegacy(legacy, backup);
+    const backupHash = digest(backup);
+    const legacySearch = sql(backup, raw => {
+      checkContents(raw);
+      assert.equal(bodyColumn(raw), undefined);
+      return searchState(raw);
+    });
+
+    const js = path.join(directory, "current-js.sqlite");
+    copy(backup, js);
+    const jsSchema = await currentJsReference(js);
+    console.log("startup-upgrade-js-ok: current reader, 300 bodies and flags, startup phases and search repair on a legacy copy");
+
+    const fixture = path.join(directory, "fixture.sqlite");
+    const marker = path.join(directory, markerName);
+    const inspect = committed => sql(fixture, raw => {
+      checkContents(raw);
+      assert.deepEqual(bodySchema(raw), jsSchema);
+      assert.deepEqual(raw.prepare("SELECT id, has_body FROM messages ORDER BY id").all(),
+        expected.map((row, index) => index < committed ? row : { ...row, has_body: null }));
+      assert.deepEqual(searchState(raw), legacySearch, "the Rust slice leaves the three search tables alone");
+    });
+
+    copy(backup, fixture);
+    checkGuards(directory, fixture);
+    const completeBatches = runFixture(directory, count);
+    inspect(count);
+    checkTriggers(fixture);
+    const completeHash = digest(fixture);
+    assert.equal(runFixture(directory, 0), 0);
+    assert.equal(digest(fixture), completeHash, "warm Rust startup must be byte-identical");
+
+    fs.unlinkSync(marker);
+    fs.unlinkSync(fixture);
+    copy(backup, fixture);
+    markCopy(fixture);
+    const interrupted = await killAfterCommit(directory, inspect);
+    inspect(interrupted);
+    sql(fixture, raw => raw.exec(`CREATE TRIGGER fixture_pending_only BEFORE UPDATE OF has_body ON messages
+      WHEN OLD.has_body IS NOT NULL BEGIN SELECT RAISE(ABORT, 'completed row was written again'); END`), false);
+    const resumeBatches = runFixture(directory, count - interrupted);
+    inspect(count);
+
+    assert.equal(digest(backup), backupHash);
+    const restore = path.join(directory, "restore.sqlite");
+    copy(backup, restore);
+    fs.unlinkSync(marker);
+    fs.renameSync(restore, fixture);
+    assert.equal(digest(fixture), backupHash);
+    sql(fixture, raw => {
+      checkContents(raw);
+      assert.equal(bodyColumn(raw), undefined);
+    });
+    try {
+      await legacy.open(fixture);
+      assert.equal(legacy.isReady(), true);
+      checkReaderBodies(legacy);
+      assert.deepEqual(expected.map(({ id }) => {
+        const [header] = legacy.messagesByThread(accountId, id, { headersOnly: true });
+        return { id: header.id, has_body: header.has_body };
+      }), expected);
+    } finally { await legacy.close(); }
+    assert.equal(digest(backup), backupHash);
+    console.log(`startup-upgrade-rust-ok: complete=${count} (${completeBatches} batches), warm=0, SIGKILL after ${interrupted}, ` +
+      `resumed=${count - interrupted} (${resumeBatches} batches), ${count} legacy-restored bodies, backup SHA-256 ${backupHash}`);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });
