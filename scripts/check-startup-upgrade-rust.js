@@ -13,12 +13,15 @@ const { account } = require("./mail-performance-fixture");
 const repo = fs.realpathSync(path.join(__dirname, ".."));
 const crate = path.join(repo, "rust", "startup-upgrade-fixture");
 const target = path.join(crate, "target");
-const binary = path.join(target, "debug", "morrow-startup-upgrade-fixture");
+const writerName = "morrow-startup-upgrade-fixture";
+const binary = path.join(target, "debug", writerName);
 const desktopCrate = path.join(repo, "rust", "desktop-macos");
 const desktopTarget = path.join(desktopCrate, "target");
 const desktop = path.join(desktopTarget, "debug", "morrow-desktop-macos");
 const legacyRef = "e0fb332a750af5a41fd1edc2373dd1e79fc1fb1b";
 const markerName = ".morrow-startup-upgrade-fixture";
+const packagedPrefix = "morrow-startup-upgrade-";
+const invalidDirectory = /private canonical startup-upgrade fixture directory/;
 const journalMagic = Buffer.from("d9d505f920a163d7", "hex");
 const accountId = "synthetic";
 const count = 300;
@@ -75,7 +78,7 @@ function bodySchema(raw) {
   return [{ name, type, notnull, dflt_value, pk }, ...objects.map(row => ({ ...row, sql: row.sql.replace(/\s+/g, " ") }))];
 }
 
-function loadLegacy(directory) {
+function loadLegacy(directory, installed) {
   const source = path.join(directory, "legacy-source");
   for (const name of ["host/mail/db.js", "host/mail/persistence.js", "host/mail/sender-header.js", "host/performance-diagnostics.js",
     "host/debug-log.js", "shared/compose-policy.js", "shared/mailbox-roles.js", "shared/primary-mailboxes.js"]) {
@@ -84,6 +87,7 @@ function loadLegacy(directory) {
     const content = execFileSync("git", ["show", `${legacyRef}:${name}`], { cwd: repo, timeout });
     fs.writeFileSync(destination, content, { flag: "wx" });
   }
+  if (installed) fs.symlinkSync(path.join(repo, "node_modules"), path.join(source, "node_modules"), "dir");
   return require(path.join(source, "host/mail/db.js"));
 }
 
@@ -158,46 +162,45 @@ function markCopy(file) {
     `morrow-startup-upgrade-fixture-v1\n${dev}:${ino}\n`, { flag: "wx" });
 }
 
-function runSync({ command, args, cwd }, input = "") {
-  const child = spawnSync(command, args, { cwd, input, encoding: "utf8", timeout });
+function runSync({ command, args, cwd, env }, input = "") {
+  const child = spawnSync(command, args, { cwd, env, input, encoding: "utf8", timeout });
   assert.ifError(child.error);
   return child;
 }
 
-function rejected(launch, reason) {
+function rejected(launch, reason, preflight = false) {
   const child = runSync(launch);
   assert.equal(child.status, 1, child.stderr);
   assert.equal(child.stdout, "");
   assert.doesNotMatch(child.stderr, /WKWebView/);
   assert.match(child.stderr, reason);
+  if (preflight) assert.doesNotMatch(child.stderr, /Startup-upgrade fixture writer did not complete/);
 }
 
-function checkGuards(directory, file) {
-  const refused = (cwd, args, reason) => rejected({ command: binary, args, cwd }, reason);
+function checkGuards(launch, directory, file) {
+  const refused = reason => rejected(launch, reason);
   const untouched = digest(file);
-  refused(directory, [], /fixture marker/);
+  refused(/fixture marker/);
   markCopy(file);
-  refused(directory, [file], /accepts no arguments/);
-  refused(crate, [], /private startup-upgrade fixture directory/);
   fs.chmodSync(directory, 0o755);
-  try { refused(directory, [], /private startup-upgrade fixture directory/); } finally { fs.chmodSync(directory, 0o700); }
+  try { refused(invalidDirectory); } finally { fs.chmodSync(directory, 0o700); }
   const original = path.join(directory, "linked-source.sqlite");
   const marker = path.join(directory, markerName);
   fs.renameSync(marker, original);
   for (const link of [fs.symlinkSync, fs.linkSync]) {
     link(original, marker);
-    refused(directory, [], /regular, single-link fixture file/);
+    refused(/regular, single-link fixture file/);
     fs.unlinkSync(marker);
   }
   fs.renameSync(original, marker);
   fs.renameSync(file, original);
   for (const link of [fs.symlinkSync, fs.linkSync]) {
     link(original, file);
-    refused(directory, [], /regular, single-link fixture file/);
+    refused(/regular, single-link fixture file/);
     fs.unlinkSync(file);
   }
   copy(original, file);
-  refused(directory, [], /marker does not match this copy/);
+  refused(/marker does not match this copy/);
   fs.unlinkSync(file);
   fs.renameSync(original, file);
 
@@ -206,17 +209,17 @@ function checkGuards(directory, file) {
   fs.writeFileSync(original, linked, { flag: "wx" });
   for (const link of [fs.symlinkSync, fs.linkSync]) {
     link(original, journal);
-    refused(directory, [], /regular, single-link fixture file/);
+    refused(/regular, single-link fixture file/);
     assert.deepEqual(fs.readFileSync(original), linked);
     fs.unlinkSync(journal);
   }
   fs.writeFileSync(journal, Buffer.concat([Buffer.alloc(8), journalMagic]), { flag: "wx" });
-  refused(directory, [], /super-journal trailer/);
+  refused(/super-journal trailer/);
   fs.unlinkSync(journal);
   for (const suffix of ["wal", "shm"]) {
     const sidecar = file + "-" + suffix;
     fs.writeFileSync(sidecar, "", { flag: "wx" });
-    refused(directory, [], /fixture without WAL or SHM sidecars/);
+    refused(/fixture without WAL or SHM sidecars/);
     fs.unlinkSync(sidecar);
   }
   assert.equal(digest(file), untouched);
@@ -231,10 +234,86 @@ function checkBackupGuard(launch, backup, fixture) {
   const original = digest(fixture);
   const hidden = backup + ".saved";
   fs.renameSync(backup, hidden);
-  try { rejected(launch, /Fixture backup/); } finally { fs.renameSync(hidden, backup); }
+  try {
+    rejected(launch, /Fixture backup/, true);
+    for (const link of [fs.symlinkSync, fs.linkSync]) {
+      link(hidden, backup);
+      try { rejected(launch, /legacy-backup\.sqlite.*0400/, true); } finally { fs.unlinkSync(backup); }
+    }
+  } finally { fs.renameSync(hidden, backup); }
   fs.chmodSync(backup, 0o600);
-  try { rejected(launch, /legacy-backup\.sqlite.*0400/); } finally { fs.chmodSync(backup, 0o400); }
+  try { rejected(launch, /legacy-backup\.sqlite.*0400/, true); } finally { fs.chmodSync(backup, 0o400); }
   assert.equal(digest(fixture), original);
+}
+
+function installDevBundle(directory) {
+  const zip = path.join(directory, "Morrow-Mail-Rust-Dev-macos-arm64.zip");
+  const applications = path.join(directory, "Applications");
+  const app = path.join(applications, "Morrow Mail Rust Dev.app", "Contents");
+  const cwd = path.join(directory, "launch-cwd");
+  execFileSync(process.execPath, [path.join(desktopCrate, "package-dev.js"), zip], { cwd: repo, stdio: "inherit" });
+  fs.mkdirSync(applications, { mode: 0o700 });
+  fs.mkdirSync(cwd, { mode: 0o700 });
+  execFileSync("/usr/bin/ditto", ["-x", "-k", zip, applications], { cwd, timeout });
+  const command = path.join(app, "MacOS", "morrow-desktop-macos");
+  const writer = path.join(app, "MacOS", writerName);
+  for (const file of [command, writer]) {
+    assert.equal(execFileSync("/usr/bin/lipo", ["-archs", file], { cwd, encoding: "utf8", timeout }).trim(), "arm64");
+  }
+  const licenses = path.join(app, "Resources", "licenses");
+  for (const crate of ["rusqlite-", "libsqlite3-sys-"]) {
+    const name = fs.readdirSync(licenses).find(name => name.startsWith(crate));
+    assert.ok(name, `missing packaged license for ${crate}`);
+    assert.ok(fs.statSync(path.join(licenses, name, "package-license.txt")).size > 0);
+  }
+  return { command, args: [], cwd, native: true, writer };
+}
+
+function checkInstalledPaths(launchFor, launch, directory, backup) {
+  const rejectPath = launch => rejected(launch, invalidDirectory, true);
+  const { dir: parent, base: name } = path.parse(directory);
+  rejectPath(launchFor(name));
+  rejectPath(launchFor(`${parent}/./${name}`));
+  for (const prefix of ["startup-upgrade-", packagedPrefix + "_"]) {
+    const wrongName = fs.mkdtempSync(path.join(parent, prefix));
+    try { rejectPath(launchFor(wrongName)); } finally { fs.rmdirSync(wrongName); }
+  }
+  const alias = fs.mkdtempSync(path.join(parent, packagedPrefix));
+  fs.rmdirSync(alias);
+  fs.symlinkSync(directory, alias, "dir");
+  try { rejectPath(launchFor(alias)); } finally { fs.unlinkSync(alias); }
+
+  const nested = fs.mkdtempSync(path.join(launch.cwd, packagedPrefix));
+  const decoy = path.join(nested, "fixture.sqlite");
+  const decoyBackup = path.join(nested, "legacy-backup.sqlite");
+  copy(backup, decoy);
+  copy(backup, decoyBackup);
+  fs.chmodSync(decoyBackup, 0o400);
+  markCopy(decoy);
+  rejectPath({ ...launchFor(nested), env: { ...process.env, TMPDIR: launch.cwd } });
+  assert.equal(digest(decoy), digest(backup));
+}
+
+function checkOrdinarySmoke(app, launch, directory) {
+  const smoke = () => {
+    const child = runSync({ ...app, args: [...app.args, "--smoke"], cwd: directory });
+    assert.equal(child.status, 0, child.stderr);
+    checkNativeSmoke(child.stderr, child.stdout.trimEnd());
+    if (app.writer) console.log(`startup-upgrade-macos-installed ordinary: ${child.stdout.trimEnd()}`);
+  };
+  if (!app.writer) {
+    smoke();
+    return;
+  }
+  const saved = app.writer + ".saved";
+  const missingWriter = /canonical startup-upgrade fixture writer/;
+  fs.renameSync(app.writer, saved);
+  try {
+    smoke();
+    rejected(launch, missingWriter, true);
+    fs.symlinkSync(saved, app.writer);
+    try { rejected(launch, missingWriter, true); } finally { fs.unlinkSync(app.writer); }
+  } finally { fs.renameSync(saved, app.writer); }
 }
 
 function batchSize(line, marker) {
@@ -296,6 +375,11 @@ async function killAtBatch(launch, marker, beforeKill) {
       writer = native ? Number(execFileSync("/usr/bin/pgrep", ["-P", String(child.pid)],
         { encoding: "utf8", timeout }).trim()) : child.pid;
       assert.ok(Number.isSafeInteger(writer) && writer > 0);
+      if (launch.writer) {
+        const image = execFileSync("/bin/ps", ["-ww", "-p", String(writer), "-o", "command="],
+          { encoding: "utf8", timeout }).trim();
+        assert.equal(image, launch.writer, "expected the installed writer with zero arguments");
+      }
       assert.equal(process.kill(writer, "SIGKILL"), true);
     }
     assert.notEqual(size, undefined, `Rust stopped before the first ${marker} marker: ${stderr}`);
@@ -341,27 +425,38 @@ function checkTriggers(file) {
 }
 
 async function main() {
-  const native = process.argv[2] === "--macos-native";
-  assert.deepEqual(process.argv.slice(2), native ? ["--macos-native"] : [],
-    "usage: node scripts/check-startup-upgrade-rust.js [--macos-native]");
+  const [mode, ...extra] = process.argv.slice(2);
+  assert.ok(extra.length === 0 && [undefined, "--macos-native", "--macos-installed"].includes(mode),
+    "usage: node scripts/check-startup-upgrade-rust.js [--macos-native | --macos-installed]");
+  const installed = mode === "--macos-installed";
+  const native = mode !== undefined;
   assert.notEqual(process.platform, "win32", "the fixture requires Unix file identity checks");
-  if (native) {
-    assert.equal(`${process.platform}/${process.arch}`, "darwin/arm64");
+  if (native) assert.equal(`${process.platform}/${process.arch}`, "darwin/arm64");
+  if (native && !installed) {
     execFileSync(process.execPath, ["scripts/check-boot-path/feature-catalog.js"], { cwd: repo, stdio: "inherit" });
     execFileSync("cargo", ["build", "--locked", "--manifest-path", path.join(desktopCrate, "Cargo.toml"),
       "--target-dir", desktopTarget, "--bins"], { cwd: repo, stdio: "inherit" });
   }
-  assert.equal(fs.realpathSync(crate), crate);
-  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-  assert.equal(fs.realpathSync(target), target);
-  execFileSync("cargo", ["build", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"), "--target-dir", target],
-    { cwd: repo, stdio: "inherit" });
-  const directory = fs.mkdtempSync(path.join(target, "startup-upgrade-"));
+  if (!installed) {
+    assert.equal(fs.realpathSync(crate), crate);
+    fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+    assert.equal(fs.realpathSync(target), target);
+    execFileSync("cargo", ["build", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"), "--target-dir", target],
+      { cwd: repo, stdio: "inherit" });
+  }
+  const parent = installed ? fs.realpathSync(execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"],
+    { env: {}, encoding: "utf8", timeout }).trim()) : target;
+  const directory = fs.mkdtempSync(path.join(parent, installed ? packagedPrefix : "startup-upgrade-"));
   try {
     process.env.SQLITE_TMPDIR = directory;
     process.env.TMPDIR = directory;
     delete process.env.MORROW_STARTUP_FIXTURE_PRECOMMIT;
-    const legacy = loadLegacy(directory);
+    const app = installed ? installDevBundle(directory) : { command: desktop, args: [repo], cwd: repo, native: true };
+    const launchFor = directory => native
+      ? { ...app, args: [...app.args, "--startup-upgrade-fixture", directory, "--smoke"] }
+      : { command: binary, args: [], cwd: directory };
+    const launch = launchFor(directory);
+    const legacy = loadLegacy(directory, installed);
     const backup = path.join(directory, "legacy-backup.sqlite");
     await seedLegacy(legacy, backup);
     const backupHash = digest(backup);
@@ -383,9 +478,6 @@ async function main() {
     const fixture = path.join(directory, "fixture.sqlite");
     const marker = path.join(directory, markerName);
     const journal = fixture + "-journal";
-    const launch = native
-      ? { command: desktop, args: [repo, "--startup-upgrade-fixture", directory, "--smoke"], cwd: repo, native }
-      : { command: binary, args: [], cwd: directory };
     const inspect = committed => sql(fixture, raw => {
       checkContents(raw);
       assert.deepEqual(bodySchema(raw), jsSchema);
@@ -401,16 +493,18 @@ async function main() {
     };
 
     copy(backup, fixture);
-    checkGuards(directory, fixture);
+    checkGuards(launch, directory, fixture);
     if (native) {
       checkBackupGuard(launch, backup, fixture);
-      rejected({ ...launch, args: [repo, "--startup-upgrade-fixture", target, "--smoke"] },
-        /canonical startup-upgrade fixture directory/);
+      rejected(launchFor(target), invalidDirectory);
       rejected({ ...launch, args: [...launch.args.slice(0, -1), "--dev-profile", directory] }, /usage:/);
-      const smoke = runSync({ ...launch, args: [repo, "--smoke"] });
-      assert.equal(smoke.status, 0, smoke.stderr);
-      checkNativeSmoke(smoke.stderr, smoke.stdout.trimEnd());
+      rejected({ ...launch, args: [...launch.args, fixture] }, /usage:/);
+      if (installed) checkInstalledPaths(launchFor, launch, directory, backup);
+      checkOrdinarySmoke(app, launch, installed ? directory : repo);
       assert.equal(digest(fixture), backupHash);
+    } else {
+      rejected({ ...launch, args: [fixture] }, /accepts no arguments/);
+      rejected(launchFor(crate), invalidDirectory);
     }
     verifyBackup();
     fs.writeFileSync(journal, "", { flag: "wx" });
@@ -450,6 +544,7 @@ async function main() {
     copy(backup, restore);
     fs.unlinkSync(marker);
     fs.renameSync(restore, fixture);
+    rejected(launch, /fixture marker/);
     assert.equal(digest(fixture), backupHash);
     sql(fixture, raw => {
       checkContents(raw);
@@ -465,7 +560,7 @@ async function main() {
       }), expected);
     } finally { await legacy.close(); }
     verifyBackup();
-    console.log(`${native ? "startup-upgrade-macos-native" : "startup-upgrade-rust"}-ok: ` +
+    console.log(`startup-upgrade-${mode?.slice(2) ?? "rust"}-ok: ` +
       `complete=${count} (${completeBatches} batches), warm=0, ` +
       `SIGKILL before COMMIT of ${spilled} (${syncedPages} synced pages), recovered=${count} (${recoveredBatches} batches), SIGKILL after ${interrupted}, ` +
       `resumed=${count - interrupted} (${resumeBatches} batches), ${count} legacy-restored bodies, backup SHA-256 ${backupHash}`);

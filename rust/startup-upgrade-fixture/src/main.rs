@@ -1,11 +1,31 @@
 #![forbid(unsafe_code)]
 
 mod body_metadata;
+#[cfg(unix)]
+mod run_directory;
 
 use rusqlite::{Connection, OpenFlags};
 use std::error::Error;
 use std::io::{self, BufRead, Write};
 use std::{fs::File, path::PathBuf};
+
+#[cfg(unix)]
+fn fixture_directory(root: &std::path::Path) -> io::Result<std::fs::Metadata> {
+    #[cfg(target_os = "macos")]
+    if std::env::current_exe()?
+        .canonicalize()?
+        .parent()
+        .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+    {
+        let directory = run_directory::packaged(root)?;
+        run_directory::check_backup(root, &directory)?;
+        return Ok(directory);
+    }
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()?
+        .join("target");
+    run_directory::source(root, &target)
+}
 
 #[cfg(unix)]
 fn lock_fixture() -> Result<(PathBuf, File), Box<dyn Error>> {
@@ -15,25 +35,8 @@ fn lock_fixture() -> Result<(PathBuf, File), Box<dyn Error>> {
     use std::os::unix::fs::{FileExt, MetadataExt};
     use std::path::Path;
 
-    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .canonicalize()?
-        .join("target");
     let root = env::current_dir()?.canonicalize()?;
-    let run_name = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("startup-upgrade-"));
-    let directory = fs::metadata(&root)?;
-    if root.parent() != Some(target.as_path())
-        || target.canonicalize()? != target
-        || !run_name
-            .is_some_and(|name| name.len() == 6 && name.bytes().all(|b| b.is_ascii_alphanumeric()))
-        || directory.mode() & 0o077 != 0
-    {
-        return Err(
-            "expected a private startup-upgrade fixture directory under this crate's target".into(),
-        );
-    }
+    let directory = fixture_directory(&root)?;
 
     let check_file =
         |file: &Path, metadata: fs::Metadata| -> Result<fs::Metadata, Box<dyn Error>> {
