@@ -18,6 +18,7 @@ use wry::{
 };
 
 const ENTRY: &str = "https://morrow.localhost/renderer/index.html";
+const EVENTS: &str = include_str!("../../desktop-fixture/events.js");
 const PRELOAD: &str = include_str!("preload.js");
 const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
 
@@ -110,11 +111,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("WebView2 fixture profile: {}", profile.path().display());
     let mut context = WebContext::new(Some(profile.path().to_owned()));
     let proxy = event_loop.create_proxy();
-    let preload = if smoke {
-        format!("async function runTemplatesSmoke() {{\n{SMOKE}\n}}\n{PRELOAD}")
+    let smoke_script = if smoke {
+        format!("async function runTemplatesSmoke() {{\n{SMOKE}\n}}")
     } else {
-        PRELOAD.to_owned()
+        String::new()
     };
+    let preload = format!("(() => {{\n{EVENTS}\n{smoke_script}\n{PRELOAD}\n}})();");
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_https_scheme(true)
         .with_browser_accelerator_keys(false)
@@ -159,10 +161,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 *control = ControlFlow::Exit;
             }
             Event::UserEvent((id, body)) if id != 0 => {
-                let reply = desktop.reply(&body);
-                if let Err(error) =
-                    webview.evaluate_script(&format!("window.__morrowFixtureReply({id}, {reply})"))
-                {
+                let mut reply = desktop.reply(&body);
+                let sync_status = reply
+                    .as_object_mut()
+                    .and_then(|reply| reply.remove("syncStatus"));
+                let mut script = format!("window.__morrowFixtureReply({id}, {reply});");
+                if let Some(data) = sync_status {
+                    script.push_str(&format!("window.__morrowFixtureSyncStatus({data});"));
+                }
+                if let Err(error) = webview.evaluate_script(&script) {
                     result = Err(error.to_string());
                     *control = ControlFlow::Exit;
                 }

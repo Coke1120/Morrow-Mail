@@ -28,7 +28,7 @@ if (window === window.top && location.href === "https://morrow.localhost/rendere
           pending.set(id, { resolve, reject });
         });
       },
-      on: () => () => {},
+      on: installFixtureEvents(),
     }),
   });
 
