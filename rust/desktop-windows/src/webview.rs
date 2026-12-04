@@ -99,7 +99,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Build both binaries in rust/desktop-windows".into());
     }
 
-    let mut desktop = Desktop::new(templates);
+    let mut desktop = Desktop::new(templates, smoke.then_some(root.as_path()));
     let mut event_loop = EventLoopBuilder::<(u64, String)>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Morrow Mail — native fixture")
