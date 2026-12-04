@@ -16,7 +16,7 @@ and seeds its real schema with the 300-message pattern from
 `scripts/check-startup-upgrade.js`. The enlarged body, `NULL`, empty strings,
 JavaScript whitespace, and zero-width spaces are checked in both copies.
 
-The Rust binary accepts zero arguments and opens a fixed `fixture.sqlite` in the
+The checkout Rust binary accepts zero arguments and opens a fixed `fixture.sqlite` in the
 script's private directory under this crate's `target/`. It checks the canonical
 directory and a marker bound to the fixture's device and inode. The database,
 marker, and any rollback journal must be single-link regular files owned by the
@@ -46,7 +46,9 @@ restored copy by SHA-256 and reads all 300 IDs and exact bodies through the pinn
 Rust coverage is limited to `has_body` on disposable SQLite snapshots. It uses
 SQLite rollback journaling with `synchronous=EXTRA`. FTS repair, admission, and
 the Morrow checkpoint/journal pipeline run on the separate current JavaScript
-copy. Installed-build acceptance is outside the fixture's coverage.
+copy. The [macOS development ZIP smoke](../desktop-macos/README.md#opt-in-with-the-installed-arm64-bundle)
+runs this same harness against the installed AppKit/WKWebView launcher and its
+bundled writer.
 
 ```sh
 cargo test --locked --manifest-path rust/startup-upgrade-fixture/Cargo.toml

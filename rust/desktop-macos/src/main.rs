@@ -2,6 +2,8 @@
 
 #[path = "../../desktop-fixture/dev_profile.rs"]
 mod dev_profile;
+#[path = "../../startup-upgrade-fixture/src/run_directory.rs"]
+mod run_directory;
 #[path = "../../desktop-fixture/templates.rs"]
 mod templates;
 
@@ -9,13 +11,13 @@ use dev_profile::LaunchMode;
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use templates::Desktop;
 
 const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
+const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 
 fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
@@ -60,32 +62,29 @@ fn acknowledge_batches(input: impl BufRead, mut writer: impl Write) -> io::Resul
     Ok(remaining == 0)
 }
 
-fn upgrade_fixture(directory: &Path, smoke: bool) -> io::Result<()> {
-    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .canonicalize()?
-        .with_file_name("startup-upgrade-fixture")
-        .join("target");
-    if directory.parent() != Some(target.as_path()) || directory.canonicalize()? != directory {
-        return Err(io::Error::other(
-            "Expected a canonical startup-upgrade fixture directory under the sibling crate's target",
-        ));
-    }
-    let backup = fs::symlink_metadata(directory.join("legacy-backup.sqlite"))
-        .map_err(|error| io::Error::new(error.kind(), format!("Fixture backup: {error}")))?;
-    if !backup.is_file()
-        || backup.nlink() != 1
-        || backup.uid() != fs::metadata(directory)?.uid()
-        || backup.mode() & 0o7777 != 0o400
+fn upgrade_fixture(directory: &Path, bundle: Option<&Path>, smoke: bool) -> io::Result<()> {
+    let (binary, owner) = match bundle {
+        Some(macos) => (
+            macos.join(UPGRADE_WRITER),
+            run_directory::packaged(directory)?,
+        ),
+        None => {
+            let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .canonicalize()?
+                .with_file_name("startup-upgrade-fixture")
+                .join("target");
+            let owner = run_directory::source(directory, &target)?;
+            (target.join("debug").join(UPGRADE_WRITER), owner)
+        }
+    };
+    run_directory::check_backup(directory, &owner)?;
+    if binary.canonicalize().ok().as_deref() != Some(binary.as_path())
+        || !fs::symlink_metadata(&binary)?.is_file()
     {
-        return Err(io::Error::other(
-            "Expected a single-link legacy-backup.sqlite owned by the fixture directory owner with mode 0400",
-        ));
-    }
-    let binary = target.join("debug/morrow-startup-upgrade-fixture");
-    if binary.canonicalize().ok().as_deref() != Some(binary.as_path()) || !binary.is_file() {
-        return Err(io::Error::other(
-            "Build the locked startup-upgrade-fixture crate in its own target directory",
-        ));
+        return Err(io::Error::other(format!(
+            "Expected the canonical startup-upgrade fixture writer at {}",
+            binary.display()
+        )));
     }
     let handshake = smoke && env::var_os(PRECOMMIT).is_some_and(|value| value == "1");
     let mut command = Command::new(binary);
@@ -118,7 +117,7 @@ fn upgrade_fixture(directory: &Path, smoke: bool) -> io::Result<()> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
-    let executable = env::current_exe()?;
+    let executable = env::current_exe()?.canonicalize()?;
     let bundle_dir = executable
         .parent()
         .filter(|dir| dir.ends_with("Contents/MacOS"));
@@ -132,9 +131,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bundle_dir.map(|dir| dir.join("../Resources"))
     };
     let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
-        if bundle_dir.is_some() {
-            return Err("Startup-upgrade fixtures require the macOS source launcher".into());
-        }
         Some(PathBuf::from(args.next().ok_or(USAGE)?))
     } else {
         None
@@ -154,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut desktop = Desktop::new(templates, &root, mode)?;
     if let Some(directory) = upgrade {
-        upgrade_fixture(&directory, smoke)?;
+        upgrade_fixture(&directory, bundle_dir, smoke)?;
     }
     let adapter = match bundle_dir {
         Some(dir) => dir.join("morrow-webview"),
