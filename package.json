@@ -20,6 +20,7 @@
     "motion:bundle": "node scripts/bundle-motion.js",
     "pdf:bundle": "node scripts/bundle-pdf.js",
     "pack": "electron-builder --dir",
+    "pack:calendar-rust": "node scripts/pack-calendar-rust.js",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac dir zip",
     "dist:win": "electron-builder --win nsis portable --x64",

@@ -103,6 +103,34 @@ node --experimental-websocket scripts/check-electron-startup.cjs "dist/mac-arm64
 
 This uses Node 20+. With Node 22+ the flag is optional.
 
+### Local Rust calendar helper package
+
+From the checkout root on macOS, use native arm64 Node on Apple Silicon or
+native x64 Node on Intel, with Cargo and the matching Rust target installed.
+The developer pack takes no arguments and produces an unsigned app directory
+under `dist/calendar-rust` without publishing.
+
+```bash
+npm ci
+npm run pack:calendar-rust
+```
+
+To opt in on Apple Silicon, run this from the checkout root before launching
+the packaged app from the same shell.
+
+```bash
+export MORROW_RUST_CALENDAR_DATES="$PWD/dist/calendar-rust/mac-arm64/Morrow Mail.app/Contents/Resources/morrow-rust/morrow-calendar-dates"
+```
+
+On Intel, set the helper path from the checkout root as follows.
+
+```bash
+export MORROW_RUST_CALENDAR_DATES="$PWD/dist/calendar-rust/mac/Morrow Mail.app/Contents/Resources/morrow-rust/morrow-calendar-dates"
+```
+
+The developer pack retains the exact bundled Electron distribution's notices
+in the app's `Contents/Resources/licenses`.
+
 ## Updater reads
 
 The current macOS source uses the authenticated manifest/installer described in
