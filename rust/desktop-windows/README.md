@@ -57,3 +57,21 @@ python scripts/check-native-local-folders.py create
 ```
 
 Launch with the returned profile as `--dev-profile`. Use only the disposable version-1 SQLite fixture (up to 8 MiB, with no journal sidecars). For renderer assertions, run `python scripts/check-native-local-folders.py stage-renderer SCRATCH_ROOT` and pass that new resource root as the first launch argument. After closing the window, run `python scripts/check-native-local-folders.py verify PROFILE SHA256` with the values from `create`.
+
+## Stage and run a relocated development package
+
+From the checkout, generate the Features catalog and build the launcher and both x64 helpers:
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path (Get-Location).Path 'rust/desktop-windows/target'
+node scripts/check-boot-path/feature-catalog.js
+cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/desktop-windows/Cargo.toml --bins
+cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/local-folder-list/Cargo.toml
+$package = Join-Path $env:TEMP ('morrow-dev-package-' + [guid]::NewGuid().ToString('N'))
+node rust/desktop-windows/stage-dev-package.cjs (Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug') $package
+& (Join-Path $package 'morrow-desktop-windows.exe')
+```
+
+The package keeps `morrow-template-list.exe` and `morrow-local-folder-list.exe` beside the launcher. The `app` directory contains `renderer/`, `shared/`, `resources/` and the synthetic smoke settings under `rust/desktop-fixture/profile/`. Move the whole directory and launch the EXE from any working directory with no arguments. The target Windows x64 machine needs the WebView2 Runtime. Node.js and Rust are build tools.
+
+For native checks, pass `--smoke` or `--dev-profile $profileDir` directly to the staged EXE. An explicit resource root as the first argument overrides `app`; the helpers still resolve beside the EXE. The same disposable profile rules apply. This directory is for development fixtures.

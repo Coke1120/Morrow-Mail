@@ -79,21 +79,51 @@ fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'stati
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let usage = "usage: morrow-desktop-windows REPO_ROOT [--smoke | --dev-profile DIRECTORY]";
-    let mut args = env::args_os().skip(1);
-    let root = args
-        .next()
-        .map(PathBuf::from)
-        .ok_or(usage)?
-        .canonicalize()?;
-    let mode = LaunchMode::parse(args).ok_or(usage)?;
+    const USAGE: &str =
+        "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --dev-profile DIRECTORY]";
+    let executable = env::current_exe()?;
+    let mut args = env::args_os().skip(1).peekable();
+    let explicit_root = if args
+        .peek()
+        .is_some_and(|arg| arg != "--smoke" && arg != "--dev-profile")
+    {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    };
+    let packaged = explicit_root.is_none();
+    let mode = LaunchMode::parse(args).ok_or(USAGE)?;
     let smoke = matches!(mode, LaunchMode::Smoke);
-    if !root.join("renderer/features-catalog.js").is_file() {
-        return Err("Generate the features catalog before opening the renderer".into());
+    let root = explicit_root.unwrap_or_else(|| executable.with_file_name("app"));
+    let root = root.canonicalize().map_err(|error| {
+        format!("Cannot open resource root {}: {error}. Stage the development package or supply RESOURCE_ROOT.", root.display())
+    })?;
+    for asset in ["renderer/index.html", "renderer/features-catalog.js"] {
+        let path = root.join(asset);
+        if !path.is_file() {
+            return Err(format!("Missing renderer asset {}. Generate the features catalog before staging the development package.", path.display()).into());
+        }
     }
-    let templates = env::current_exe()?.with_file_name("morrow-template-list.exe");
-    if !templates.is_file() {
-        return Err("Build both binaries in rust/desktop-windows".into());
+    if packaged {
+        for directory in ["shared", "resources"] {
+            let path = root.join(directory);
+            if !path.is_dir() {
+                return Err(
+                    format!("Missing development package directory {}", path.display()).into(),
+                );
+            }
+        }
+    }
+    let templates = executable.with_file_name("morrow-template-list.exe");
+    let local_folders = executable.with_file_name("morrow-local-folder-list.exe");
+    for (helper, required) in [(&templates, true), (&local_folders, packaged)] {
+        if required && !helper.is_file() {
+            return Err(format!(
+                "Missing helper {}. Place it beside the launcher.",
+                helper.display()
+            )
+            .into());
+        }
     }
 
     let mut desktop = Desktop::new(templates, &root, mode)?;
