@@ -82,6 +82,10 @@ async function run() {
     cases.push({ channel: compactChannel, reply: settings.answer(compactChannel) });
     const chipsChannel = "morrow:configGetShowFolderChips";
     cases.push({ channel: chipsChannel, reply: settings.answer(chipsChannel) });
+    const hiddenChannel = "morrow:configGetMailHiddenColumns";
+    const hiddenColumns = settings.answer(hiddenChannel);
+    assert.deepEqual(hiddenColumns, process.env.MORROW_NATIVE_CACHE_HIDDEN_COLUMNS === "hidden" ? ["sender", "location"] : []);
+    cases.push({ channel: hiddenChannel, reply: hiddenColumns });
     const conversation = process.env.MORROW_NATIVE_CACHE_CONVERSATION || "default";
     fs.writeFileSync(path.resolve(process.env.MORROW_NATIVE_CACHE_EXPECTED),
       `const nativeCacheElectronCases = ${JSON.stringify(cases)};\nconst nativeCacheConversation = ${JSON.stringify(conversation)};\n` +

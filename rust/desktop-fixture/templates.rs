@@ -42,6 +42,7 @@ pub struct Desktop {
     date_format: Option<&'static str>,
     time_format: Option<&'static str>,
     mail_view: Option<MailView>,
+    mail_hidden_columns: Option<Vec<&'static str>>,
     reader_seed: Option<Value>,
     fixture_reads: usize,
     rust_reads: usize,
@@ -69,6 +70,7 @@ impl Desktop {
         let mut date_format = None;
         let mut time_format = None;
         let mut mail_view = None;
+        let mut mail_hidden_columns = None;
         let theme = match mode {
             LaunchMode::Default => None,
             LaunchMode::Smoke => {
@@ -91,6 +93,7 @@ impl Desktop {
                 date_format = Some(settings.date_format);
                 time_format = Some(settings.time_format);
                 mail_view = Some(settings.mail_view);
+                mail_hidden_columns = Some(settings.mail_hidden_columns);
                 dev_profile = Some(path);
                 Some(settings.theme)
             }
@@ -106,6 +109,7 @@ impl Desktop {
             date_format,
             time_format,
             mail_view,
+            mail_hidden_columns,
             reader_seed: None,
             fixture_reads: 0,
             rust_reads: 0,
@@ -362,6 +366,7 @@ impl Desktop {
             "morrow:configGetDateFormat" => json!(self.date_format),
             "morrow:configGetTimeFormat" => json!(self.time_format),
             "morrow:configGetMailView" => json!(self.mail_view),
+            "morrow:configGetMailHiddenColumns" => json!(self.mail_hidden_columns),
             "morrow:configGetCompactMessageList" => json!(self.compact_message_list),
             "morrow:configGetShowFolderChips" => json!(self.show_folder_chips),
             "host:updateGetState"
@@ -373,7 +378,6 @@ impl Desktop {
             | "morrow:configGetLayoutPanes"
             | "morrow:configGetMailColumnOrder"
             | "morrow:configGetMailColumnWidths"
-            | "morrow:configGetMailHiddenColumns"
             | "morrow:configGetMailNotificationPreview"
             | "morrow:configGetMailNotificationsEnabled"
             | "morrow:configGetMarkReadCompletesAgentTodos"

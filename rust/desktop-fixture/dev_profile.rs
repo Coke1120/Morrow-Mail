@@ -47,6 +47,8 @@ struct Settings {
     time_format: serde_json::Value,
     #[serde(default, rename = "mailView")]
     mail_view: serde_json::Value,
+    #[serde(default, rename = "mailHiddenColumns")]
+    mail_hidden_columns: serde_json::Value,
 }
 
 #[derive(Debug)]
@@ -59,6 +61,7 @@ pub struct ProfileSettings {
     pub date_format: &'static str,
     pub time_format: &'static str,
     pub mail_view: MailView,
+    pub mail_hidden_columns: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +139,15 @@ pub fn read_settings(directory: &Path) -> io::Result<ProfileSettings> {
             list_height: 320,
         },
     };
+    let hidden = settings
+        .mail_hidden_columns
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mail_hidden_columns = ["star", "date", "recipient", "sender", "location"]
+        .into_iter()
+        .filter(|&key| hidden.iter().any(|value| value.as_str() == Some(key)))
+        .collect();
     Ok(ProfileSettings {
         theme,
         snooze: settings.snooze.as_bool().unwrap_or(false),
@@ -145,6 +157,7 @@ pub fn read_settings(directory: &Path) -> io::Result<ProfileSettings> {
         date_format,
         time_format,
         mail_view,
+        mail_hidden_columns,
     })
 }
 
@@ -425,6 +438,29 @@ mod tests {
         assert_eq!(
             desktop.reply(r#"{"channel":"morrow:configGetTimeFormat"}"#),
             json!({"value": null})
+        );
+    }
+
+    #[test]
+    fn hidden_columns_use_canonical_order_and_keep_subject() {
+        let dir = profile();
+        fs::write(
+            dir.path().join(SETTINGS),
+            r#"{"theme":"dark","mailHiddenColumns":["location","subject","sender","recipient","date","star"]}"#,
+        )
+        .unwrap();
+        let request = r#"{"channel":"morrow:configGetMailHiddenColumns"}"#;
+        let mut desktop = Desktop::new(PathBuf::new(), dir.path(), LaunchMode::Default).unwrap();
+        assert_eq!(desktop.reply(request), json!({"value": null}));
+        let mut desktop = Desktop::new(
+            PathBuf::new(),
+            dir.path(),
+            LaunchMode::DevProfile(dir.path().to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            desktop.reply(request),
+            json!({"value": ["star", "date", "recipient", "sender", "location"]})
         );
     }
 
