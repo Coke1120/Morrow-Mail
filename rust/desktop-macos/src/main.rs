@@ -9,7 +9,7 @@ mod startup_upgrade;
 #[path = "../../desktop-fixture/templates.rs"]
 mod templates;
 
-use dev_profile::LaunchMode;
+use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG};
 use startup_upgrade::acknowledge_batches;
 use std::{
     env, fs,
@@ -102,16 +102,18 @@ fn upgrade_fixture(directory: &Path, bundle: Option<&Path>, smoke: bool) -> io::
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
+    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
     let executable = env::current_exe()?.canonicalize()?;
     let bundle_dir = executable
         .parent()
         .filter(|dir| dir.ends_with("Contents/MacOS"));
     let mut args = env::args_os().skip(1).peekable();
-    let root = if args
-        .peek()
-        .is_some_and(|arg| arg != "--smoke" && arg != "--dev-profile" && arg != STARTUP_UPGRADE)
-    {
+    let root = if args.peek().is_some_and(|arg| {
+        arg != "--smoke"
+            && arg != "--dev-profile"
+            && arg != ISOLATED_MAIL_FLAG
+            && arg != STARTUP_UPGRADE
+    }) {
         args.next().map(PathBuf::from)
     } else {
         bundle_dir.map(|dir| dir.join("../Resources"))
@@ -122,7 +124,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let mode = LaunchMode::parse(args).ok_or(USAGE)?;
-    if upgrade.is_some() && matches!(mode, LaunchMode::DevProfile(_)) {
+    if upgrade.is_some()
+        && matches!(
+            mode,
+            LaunchMode::DevProfile(_) | LaunchMode::IsolatedMail(_)
+        )
+    {
         return Err(USAGE.into());
     }
     let smoke = matches!(mode, LaunchMode::Smoke);

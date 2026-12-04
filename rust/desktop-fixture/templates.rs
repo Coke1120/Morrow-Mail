@@ -1,6 +1,8 @@
 use crate::dev_profile::{self, LaunchMode, MailView};
 #[path = "cached_mail.rs"]
 mod cached_mail;
+#[path = "isolated_mail.rs"]
+mod isolated_mail;
 #[path = "local_folders.rs"]
 mod local_folders;
 #[path = "template_snapshot.rs"]
@@ -34,6 +36,7 @@ fn summary() -> Value {
 pub struct Desktop {
     templates: PathBuf,
     dev_profile: Option<PathBuf>,
+    isolated_mail: Option<isolated_mail::IsolatedMail>,
     theme: Option<&'static str>,
     snooze: Option<bool>,
     conversation_view: Option<bool>,
@@ -63,6 +66,7 @@ struct TemplateMailbox {
 impl Desktop {
     pub fn new(templates: PathBuf, root: &Path, mode: LaunchMode) -> io::Result<Self> {
         let mut dev_profile = None;
+        let mut isolated_mail = None;
         let mut snooze = None;
         let mut conversation_view = None;
         let mut compact_message_list = None;
@@ -73,6 +77,10 @@ impl Desktop {
         let mut mail_hidden_columns = None;
         let theme = match mode {
             LaunchMode::Default => None,
+            LaunchMode::IsolatedMail(path) => {
+                isolated_mail = Some(isolated_mail::IsolatedMail::new(path));
+                None
+            }
             LaunchMode::Smoke => {
                 let settings = fs::read(root.join("rust/desktop-fixture/profile/settings.json"))
                     .ok()
@@ -101,6 +109,7 @@ impl Desktop {
         Ok(Self {
             templates,
             dev_profile,
+            isolated_mail,
             theme,
             snooze,
             conversation_view,
@@ -147,7 +156,7 @@ impl Desktop {
                         return json!({ "error": "Fixture Reader is already open" });
                     }
                     self.reader_seed = Some(json!({
-                        "accountId": ACCOUNT_ID, "messageId": payload["messageId"],
+                        "accountId": payload["accountId"], "messageId": payload["messageId"],
                         "keepUnread": payload["keepUnread"].as_bool().unwrap_or(false),
                     }));
                     return json!({ "value": { "ok": true }, "openReader": true });
@@ -155,7 +164,7 @@ impl Desktop {
                 let sync_status_read = request.channel == "mail:getSyncStatus";
                 match self.invoke(request) {
                     // A read triggers one host notification without a timer or a live sync.
-                    Ok(value) if sync_status_read => json!({
+                    Ok(value) if sync_status_read && self.isolated_mail.is_none() => json!({
                         "value": value,
                         "syncStatus": { "accountId": "populated", "state": "done", "message": "Fixture folder checked" }
                     }),
@@ -276,6 +285,15 @@ impl Desktop {
     fn invoke(&mut self, request: Request) -> Result<Value, &'static str> {
         let success = |data| json!({ "success": true, "data": data });
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
+        if let Some(mail) = &self.isolated_mail {
+            match request.channel.as_str() {
+                "mail:listAccounts" | "mail:listFromCache" => {
+                    return mail.invoke(&request.channel, payload).map(success);
+                }
+                "mail:listTemplates" | "mail:listThreadMessages" => return Ok(success(json!([]))),
+                _ => {}
+            }
+        }
         let fixture = match request.channel.as_str() {
             "mail:listTemplates" => {
                 let mailbox = serde_json::from_value(request.payload.unwrap_or(Value::Null)).ok();
@@ -443,6 +461,12 @@ impl Desktop {
     }
 
     fn message(&self, account: &Value, id: &Value, reader: bool) -> Result<Value, &'static str> {
+        if let Some(mail) = &self.isolated_mail {
+            return mail.invoke(
+                "mail:openEmail",
+                &json!({ "accountId": account, "emailId": id }),
+            );
+        }
         const UNKNOWN: &str = "Unknown fixture message";
         let id = id.as_str().filter(|id| !id.is_empty()).ok_or(UNKNOWN)?;
         if account.as_str() != Some(ACCOUNT_ID) {
@@ -452,7 +476,7 @@ impl Desktop {
             let snapshot = dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
                 .map_err(|_| "Invalid cached mail snapshot")?;
             if let Some(snapshot) = snapshot {
-                return cached_mail::body(&snapshot, ACCOUNT_ID, id, reader)
+                return cached_mail::body(&snapshot, ACCOUNT_ID, id, reader, false)
                     .map_err(|_| "Invalid cached mail snapshot")?
                     .ok_or(UNKNOWN);
             }

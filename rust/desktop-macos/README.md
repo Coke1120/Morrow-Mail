@@ -124,3 +124,16 @@ with `account_id`, `email_id`, `attachment_id`, `filename` and `data` (BLOB).
 The native preview reads the bound attachment from this snapshot and returns
 entry paths and sizes. The existing 8 MiB SQLite snapshot limit also applies
 to snapshots holding ZIP bytes.
+
+
+### Open a checkpointed synthetic mailbox
+
+Pass `--isolated-mail-profile DIRECTORY` to the packaged launcher. Use an
+absolute `morrow-dev-profile-*` child of the OS temporary directory containing
+a stopped synthetic mailbox's `mail.sqlite`. The existing Mail list and Reader
+show complete plain-text bodies from `INBOX` for synthetic accounts named
+`<account-id>@example.invalid`. The source files are opened read-only.
+A nonempty active or rotated journal produces a Mail status message asking for
+replay. Unsafe paths, SQLite sidecars and an inconsistent checkpoint also
+produce a Mail status message. Use a fresh checkpoint before trying again.
+Launching without arguments continues to show the development demo.
