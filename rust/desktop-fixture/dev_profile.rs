@@ -43,6 +43,29 @@ enum Theme {
 }
 
 pub fn read_theme(directory: &Path) -> io::Result<&'static str> {
+    let mut bytes = Vec::new();
+    open_profile_file(directory, SETTINGS)?
+        .take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Dev profile settings exceed 4096 bytes",
+        ));
+    }
+    let settings: Settings = serde_json::from_slice(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Dev profile settings require a light or dark theme",
+        )
+    })?;
+    Ok(match settings.theme {
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+    })
+}
+
+pub fn open_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
     let temp: PathBuf = env::temp_dir().components().collect();
     let invalid_path = || {
         io::Error::new(
@@ -68,30 +91,21 @@ pub fn read_theme(directory: &Path) -> io::Result<&'static str> {
         return Err(invalid_path());
     }
 
-    let mut bytes = Vec::new();
-    open_settings(&temp, name)?
-        .take(MAX_SETTINGS_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Dev profile settings exceed 4096 bytes",
-        ));
+    if !matches!(
+        filename,
+        SETTINGS
+            | "local-folders.sqlite"
+            | "local-folders.sqlite-journal"
+            | "local-folders.sqlite-wal"
+            | "local-folders.sqlite-shm"
+    ) {
+        return Err(invalid_file(filename));
     }
-    let settings: Settings = serde_json::from_slice(&bytes).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Dev profile settings require a light or dark theme",
-        )
-    })?;
-    Ok(match settings.theme {
-        Theme::Light => "light",
-        Theme::Dark => "dark",
-    })
+    open_file(&temp, name, filename)
 }
 
 #[cfg(unix)]
-fn open_settings(temp: &Path, name: &str) -> io::Result<File> {
+fn open_file(temp: &Path, name: &str, filename: &str) -> io::Result<File> {
     use rustix::fs::{open, openat, Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
 
@@ -101,19 +115,19 @@ fn open_settings(temp: &Path, name: &str) -> io::Result<File> {
     // A FIFO must not block before the regular-file check on the opened descriptor.
     let file = File::from(openat(
         &profile,
-        SETTINGS,
+        filename,
         flags | OFlags::NONBLOCK,
         Mode::empty(),
     )?);
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(invalid_file());
+        return Err(invalid_file(filename));
     }
     Ok(file)
 }
 
 #[cfg(windows)]
-fn open_settings(temp: &Path, name: &str) -> io::Result<File> {
+fn open_file(temp: &Path, name: &str, filename: &str) -> io::Result<File> {
     use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
     use cap_std::fs::{Dir, MetadataExt as _, OpenOptions, OpenOptionsExt as _};
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -129,15 +143,15 @@ fn open_settings(temp: &Path, name: &str) -> io::Result<File> {
         .open(temp)?;
     let metadata = temp.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(invalid_file());
+        return Err(invalid_file(filename));
     }
     // cap-std opens each name relative to the existing directory handle via NtCreateFile.
     let profile = Dir::from_std_file(temp).open_dir_nofollow(name)?;
     if profile.dir_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(invalid_file());
+        return Err(invalid_file(filename));
     }
     let file = profile.open_with(
-        SETTINGS,
+        filename,
         OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
@@ -149,15 +163,15 @@ fn open_settings(temp: &Path, name: &str) -> io::Result<File> {
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || metadata.nlink() != 1
     {
-        return Err(invalid_file());
+        return Err(invalid_file(filename));
     }
     Ok(file.into_std())
 }
 
-fn invalid_file() -> io::Error {
+fn invalid_file(filename: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "Dev profile requires a regular settings.json and no links",
+        format!("Dev profile requires a regular {filename} and no links"),
     )
 }
 
@@ -266,6 +280,33 @@ mod tests {
         fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
         fs::hard_link(&file, dir.path().join("other.json")).unwrap();
         assert!(read_theme(dir.path()).is_err());
+    }
+
+    #[test]
+    fn local_folders_require_an_isolated_regular_archive() {
+        let dir = profile();
+        let settings = dir.path().join(SETTINGS);
+        let archive = dir.path().join("local-folders.sqlite");
+        fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
+        let request = r#"{"channel":"mail:localFolders"}"#;
+        let mut desktop = Desktop::new(
+            dir.path().join("morrow-template-list"),
+            dir.path(),
+            LaunchMode::DevProfile(dir.path().to_owned()),
+        )
+        .unwrap();
+        let absent = json!({"value":{"success":true,"data":null}});
+        assert_eq!(desktop.reply(request), absent);
+        fs::hard_link(&settings, &archive).unwrap();
+        let reply = desktop.reply(request);
+        assert_eq!(reply["value"]["error"]["code"], "local_archive");
+        assert_eq!(
+            reply["value"]["error"]["message"],
+            "Expected a standalone archive inside the development profile."
+        );
+        assert!(open_profile_file(dir.path(), "../settings.json").is_err());
+        let mut default = Desktop::new(PathBuf::new(), dir.path(), LaunchMode::Default).unwrap();
+        assert_eq!(default.reply(request), absent);
     }
 
     #[test]

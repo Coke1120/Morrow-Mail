@@ -29,8 +29,18 @@ rust/desktop-macos/target/debug/morrow-desktop-macos "$PWD" --dev-profile "$prof
 
 Use an absolute, direct child of the OS temporary directory named `morrow-dev-profile-*`. The launcher reads `theme` (`light` or `dark`) from a regular `settings.json` up to 4 KiB. Links and invalid settings stop startup. The fixture opens the file read-only.
 
+For the Local Folders sidebar, build the helper and place it beside the host:
+
+```sh
+cargo build --locked --manifest-path rust/local-folder-list/Cargo.toml
+cp rust/local-folder-list/target/debug/morrow-local-folder-list rust/desktop-macos/target/debug/
+python3 scripts/check-native-local-folders.py create
+```
+
+Launch with the returned profile as `--dev-profile`. Use only the disposable version-1 SQLite fixture (up to 8 MiB, with no journal sidecars). The sidebar loads folder names and counts through the existing list channel. To assert order, total and unread counts in the real renderer, run `python3 scripts/check-native-local-folders.py stage-renderer SCRATCH_ROOT` and pass that new resource root as the first launch argument. After closing the window, run `python3 scripts/check-native-local-folders.py verify PROFILE SHA256` with the values from `create`.
+
 ## Run a relocated development bundle
 
 Place `morrow-desktop-macos`, `morrow-template-list` and the Cargo-built `morrow-webview` adapter together in the app's `Contents/MacOS` directory. Copy `renderer/`, `shared/`, `resources/`, `rust/desktop-fixture/` and `rust/desktop-macos/src/preload.js` into `Contents/Resources` with their checkout-relative paths. Use `morrow-desktop-macos` as the bundle's `CFBundleExecutable`.
 
-From any working directory, run the bundled executable with no arguments to browse the fixture, pass `--smoke` to run the native checks, or pass `--dev-profile "$profile"` to load a synthetic theme. The bundle supplies the default resource root. An explicit root still overrides it.
+From any working directory, run the bundled executable with no arguments to browse the fixture, pass `--smoke` to run the native checks, or pass `--dev-profile "$profile"` for the synthetic theme and optional Local Folders archive. For the archive, also place `morrow-local-folder-list` in `Contents/MacOS`. The bundle supplies the default resource root. An explicit root still overrides it.
