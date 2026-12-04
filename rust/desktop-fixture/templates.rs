@@ -23,6 +23,7 @@ pub struct Desktop {
     templates: PathBuf,
     dev_profile: Option<PathBuf>,
     theme: Option<&'static str>,
+    reader_seed: Option<Value>,
     fixture_reads: usize,
     rust_reads: usize,
 }
@@ -65,17 +66,48 @@ impl Desktop {
             templates,
             dev_profile,
             theme,
+            reader_seed: None,
             fixture_reads: 0,
             rust_reads: 0,
         })
     }
 
     pub fn reply(&mut self, request: &str) -> Value {
+        self.reply_from(request, false)
+    }
+
+    pub fn reply_reader(&mut self, request: &str) -> Value {
+        self.reply_from(request, true)
+    }
+
+    fn reply_from(&mut self, request: &str, reader: bool) -> Value {
         if request.len() > 4096 {
             return json!({ "error": "Invalid bridge request" });
         }
         match serde_json::from_str::<Request>(request) {
             Ok(request) => {
+                if reader {
+                    return match self.reader_reply(request) {
+                        Ok(value) => json!({ "value": value }),
+                        Err(error) => json!({ "error": error }),
+                    };
+                }
+                if request.channel == "reader:open" {
+                    let payload = request.payload.unwrap_or(Value::Null);
+                    if payload["accountId"].as_str() != Some(ACCOUNT_ID)
+                        || payload["messageId"].as_str() != Some(MESSAGE_ID)
+                    {
+                        return json!({ "error": "Unknown fixture message" });
+                    }
+                    if self.reader_seed.is_some() {
+                        return json!({ "error": "Fixture Reader is already open" });
+                    }
+                    self.reader_seed = Some(json!({
+                        "accountId": ACCOUNT_ID, "messageId": MESSAGE_ID,
+                        "keepUnread": payload["keepUnread"].as_bool().unwrap_or(false),
+                    }));
+                    return json!({ "value": { "ok": true }, "openReader": true });
+                }
                 let sync_status_read = request.channel == "mail:getSyncStatus";
                 match self.invoke(request) {
                     // A read triggers one host notification without a timer or a live sync.
@@ -88,6 +120,53 @@ impl Desktop {
                 }
             }
             Err(_) => json!({ "error": "Invalid bridge request" }),
+        }
+    }
+
+    pub fn close_reader(&mut self) {
+        self.reader_seed = None;
+    }
+
+    fn reader_reply(&mut self, request: Request) -> Result<Value, &'static str> {
+        let seed = self.reader_seed.as_ref().ok_or("Reader is closed")?;
+        let payload = request.payload.as_ref().unwrap_or(&Value::Null);
+        match request.channel.as_str() {
+            "reader:pullSeed" => Ok(seed.clone()),
+            // Reader initialization has no Local Folders access, even with --dev-profile.
+            "mail:localFolders" => Ok(json!({ "success": true, "data": null })),
+            "mail:openEmail"
+                if payload["accountId"] != seed["accountId"]
+                    || payload["emailId"] != seed["messageId"] =>
+            {
+                Err("Unknown fixture message")
+            }
+            "mail:openEmail"
+            | "mail:listAccounts"
+            | "mail:listSnoozed"
+            | "config:getTheme"
+            | "morrow:configGetAccent"
+            | "morrow:configGetAiWriteAutoOpenOnReply"
+            | "morrow:configGetAutoLoadRemoteImages"
+            | "morrow:configGetCompactMessageList"
+            | "morrow:configGetComposeQuoteWidth"
+            | "morrow:configGetConversationViewEnabled"
+            | "morrow:configGetDateFormat"
+            | "morrow:configGetDefaultScheduleDelayMinutes"
+            | "morrow:configGetLayoutPanes"
+            | "morrow:configGetMailNotificationPreview"
+            | "morrow:configGetMailNotificationsEnabled"
+            | "morrow:configGetMarkReadCompletesAgentTodos"
+            | "morrow:configGetShowFolderChips"
+            | "morrow:configGetSidebarAccountFoldersExpanded"
+            | "morrow:configGetSidebarCollapsedFolders"
+            | "morrow:configGetSidebarGmailFoldersExpanded"
+            | "morrow:configGetSidebarOutlookFoldersExpanded"
+            | "morrow:configGetSnoozeEffective"
+            | "morrow:configGetSyncHorizonDays"
+            | "morrow:configGetTimeFormat"
+            | "morrow:configGetTranslateTargetLanguage"
+            | "morrow:configGetUndoSendDelaySeconds" => self.invoke(request),
+            _ => Err("Unsupported channel"),
         }
     }
 
