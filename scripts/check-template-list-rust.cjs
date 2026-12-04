@@ -30,9 +30,17 @@ async function exercise() {
   app.setPath("userData", process.env.MORROW_USER_DATA);
   app.commandLine.appendSwitch("disable-background-networking");
   const executions = [];
+  let omitData = false;
   const execFile = childProcess.execFile;
   childProcess.execFile = (file, args, options, callback) => execFile(file, args, options, (error, stdout, stderr) => {
-    if (file === binary) executions.push({ error: error?.code ?? null, data: error ? null : JSON.parse(stdout) });
+    if (file === binary) {
+      if (omitData && !error) {
+        const reply = JSON.parse(stdout);
+        delete reply.data;
+        stdout = JSON.stringify(reply);
+      }
+      executions.push({ error: error?.code ?? null, data: error ? null : JSON.parse(stdout) });
+    }
     callback(error, stdout, stderr);
   });
   require("../host/main");
@@ -96,13 +104,18 @@ async function exercise() {
   if (process.env.MORROW_TEMPLATE_LIST_RUST) {
     assert.deepEqual(executions, [...cases.map(([, data]) => data), fail("mail_not_ready", readinessError),
       cases[0][1], fail("mail_not_ready", readinessError)].map(data => ({ error: null, data })));
+    omitData = true;
+    await evalRenderer('document.getElementById("rail-templates").click()');
+    await until(() => evalRenderer(`${rows}.length === 2`));
+    assert.deepEqual(await evalRenderer(`${rows}.map(row => row.textContent)`), [alpha.name, zulu.name]);
+    assert.deepEqual(executions.slice(9), [{ error: null, data: { success: true } }]);
     process.env.MORROW_TEMPLATE_LIST_RUST = binary + ".missing";
     assert.deepEqual(await invoke(cases[0][0]), cases[0][1]);
   } else {
     assert.deepEqual(executions, []);
   }
   assert.deepEqual(db.mailTemplates("populated"), [alpha, zulu]);
-  console.log(`Templates Electron ${executions.length ? "Rust" : "JS"}: 7 IPC replies and 2 UI cases passed${executions.length ? ", missing helper fallback passed" : ""}`);
+  console.log(`Templates Electron ${executions.length ? "Rust" : "JS"}: 7 IPC replies and 2 UI cases passed${executions.length ? ", missing helper and incomplete reply fallbacks passed" : ""}`);
   app.quit();
 }
 
