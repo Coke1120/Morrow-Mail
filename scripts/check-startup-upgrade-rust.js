@@ -14,6 +14,9 @@ const repo = fs.realpathSync(path.join(__dirname, ".."));
 const crate = path.join(repo, "rust", "startup-upgrade-fixture");
 const target = path.join(crate, "target");
 const binary = path.join(target, "debug", "morrow-startup-upgrade-fixture");
+const desktopCrate = path.join(repo, "rust", "desktop-macos");
+const desktopTarget = path.join(desktopCrate, "target");
+const desktop = path.join(desktopTarget, "debug", "morrow-desktop-macos");
 const legacyRef = "e0fb332a750af5a41fd1edc2373dd1e79fc1fb1b";
 const markerName = ".morrow-startup-upgrade-fixture";
 const journalMagic = Buffer.from("d9d505f920a163d7", "hex");
@@ -155,28 +158,46 @@ function markCopy(file) {
     `morrow-startup-upgrade-fixture-v1\n${dev}:${ino}\n`, { flag: "wx" });
 }
 
+function runSync({ command, args, cwd }, input = "") {
+  const child = spawnSync(command, args, { cwd, input, encoding: "utf8", timeout });
+  assert.ifError(child.error);
+  return child;
+}
+
+function rejected(launch, reason) {
+  const child = runSync(launch);
+  assert.equal(child.status, 1, child.stderr);
+  assert.equal(child.stdout, "");
+  assert.doesNotMatch(child.stderr, /WKWebView/);
+  assert.match(child.stderr, reason);
+}
+
 function checkGuards(directory, file) {
-  function rejected(cwd, args, reason) {
-    const child = spawnSync(binary, args, { cwd, input: "", encoding: "utf8", timeout });
-    assert.ifError(child.error);
-    assert.equal(child.status, 1, child.stderr);
-    assert.equal(child.stdout, "");
-    assert.match(child.stderr, reason);
-  }
+  const refused = (cwd, args, reason) => rejected({ command: binary, args, cwd }, reason);
   const untouched = digest(file);
-  rejected(directory, [], /fixture marker/);
+  refused(directory, [], /fixture marker/);
   markCopy(file);
-  rejected(directory, [file], /accepts no arguments/);
-  rejected(crate, [], /private startup-upgrade fixture directory/);
+  refused(directory, [file], /accepts no arguments/);
+  refused(crate, [], /private startup-upgrade fixture directory/);
+  fs.chmodSync(directory, 0o755);
+  try { refused(directory, [], /private startup-upgrade fixture directory/); } finally { fs.chmodSync(directory, 0o700); }
   const original = path.join(directory, "linked-source.sqlite");
+  const marker = path.join(directory, markerName);
+  fs.renameSync(marker, original);
+  for (const link of [fs.symlinkSync, fs.linkSync]) {
+    link(original, marker);
+    refused(directory, [], /regular, single-link fixture file/);
+    fs.unlinkSync(marker);
+  }
+  fs.renameSync(original, marker);
   fs.renameSync(file, original);
   for (const link of [fs.symlinkSync, fs.linkSync]) {
     link(original, file);
-    rejected(directory, [], /regular, single-link fixture file/);
+    refused(directory, [], /regular, single-link fixture file/);
     fs.unlinkSync(file);
   }
   copy(original, file);
-  rejected(directory, [], /marker does not match this copy/);
+  refused(directory, [], /marker does not match this copy/);
   fs.unlinkSync(file);
   fs.renameSync(original, file);
 
@@ -185,20 +206,35 @@ function checkGuards(directory, file) {
   fs.writeFileSync(original, linked, { flag: "wx" });
   for (const link of [fs.symlinkSync, fs.linkSync]) {
     link(original, journal);
-    rejected(directory, [], /regular, single-link fixture file/);
+    refused(directory, [], /regular, single-link fixture file/);
     assert.deepEqual(fs.readFileSync(original), linked);
     fs.unlinkSync(journal);
   }
   fs.writeFileSync(journal, Buffer.concat([Buffer.alloc(8), journalMagic]), { flag: "wx" });
-  rejected(directory, [], /super-journal trailer/);
+  refused(directory, [], /super-journal trailer/);
   fs.unlinkSync(journal);
   for (const suffix of ["wal", "shm"]) {
     const sidecar = file + "-" + suffix;
     fs.writeFileSync(sidecar, "", { flag: "wx" });
-    rejected(directory, [], /fixture without WAL or SHM sidecars/);
+    refused(directory, [], /fixture without WAL or SHM sidecars/);
     fs.unlinkSync(sidecar);
   }
   assert.equal(digest(file), untouched);
+}
+
+function checkNativeSmoke(stderr, closed) {
+  assert.match(stderr, /^WKWebView Saved theme applied; sync status delivered and unsubscribed; Templates rows/m);
+  assert.match(closed, /^WKWebView closed; fixture replies=[1-9]\d*, Rust Templates replies=4$/);
+}
+
+function checkBackupGuard(launch, backup, fixture) {
+  const original = digest(fixture);
+  const hidden = backup + ".saved";
+  fs.renameSync(backup, hidden);
+  try { rejected(launch, /Fixture backup/); } finally { fs.renameSync(hidden, backup); }
+  fs.chmodSync(backup, 0o600);
+  try { rejected(launch, /legacy-backup\.sqlite.*0400/); } finally { fs.chmodSync(backup, 0o400); }
+  assert.equal(digest(fixture), original);
 }
 
 function batchSize(line, marker) {
@@ -208,26 +244,38 @@ function batchSize(line, marker) {
   return size;
 }
 
-function runFixture(directory, pending) {
-  const child = spawnSync(binary, [], { cwd: directory, input: "continue\n".repeat(pending), encoding: "utf8", timeout });
-  assert.ifError(child.error);
+function runFixture(launch, pending) {
+  const child = runSync(launch, launch.native ? "" : "continue\n".repeat(pending));
   assert.equal(child.status, 0, child.stderr);
   const [start, ...batches] = child.stdout.trimEnd().split("\n");
+  if (launch.native) checkNativeSmoke(child.stderr, batches.pop());
   assert.equal(start, `pending ${pending}`);
   assert.equal(batches.reduce((sum, line) => sum + batchSize(line, "batch"), 0), pending);
   return batches.length;
 }
 
-async function killAtBatch(directory, marker, beforeKill) {
-  const env = marker === "precommit" ? { ...process.env, MORROW_STARTUP_FIXTURE_PRECOMMIT: "1" } : process.env;
-  const child = spawn(binary, [], { cwd: directory, env, stdio: ["pipe", "pipe", "pipe"] });
-  const closed = once(child, "close").catch(error => [error, null]);
+async function killAtBatch(launch, marker, beforeKill) {
+  const { command, args, cwd, native } = launch;
+  const env = native || marker === "precommit"
+    ? { ...process.env, MORROW_STARTUP_FIXTURE_PRECOMMIT: "1" } : process.env;
+  const child = spawn(command, args, { cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+  let reaped = false;
+  const closed = once(child, "close").catch(error => [error, null]).finally(() => { reaped = true; });
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
-  const timer = setTimeout(() => child.kill("SIGKILL"), timeout);
+  let inputError;
+  child.stdin.on("error", error => { inputError = error; });
+  const stop = () => {
+    if (!reaped && child.pid) {
+      try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
+  };
+  const timer = setTimeout(stop, timeout);
   try {
     let started = false;
+    let announced;
     let size;
+    let writer;
     for await (const line of readline.createInterface({ input: child.stdout })) {
       if (!started) {
         assert.equal(line, `pending ${count}`);
@@ -235,16 +283,33 @@ async function killAtBatch(directory, marker, beforeKill) {
         continue;
       }
       assert.equal(size, undefined, "unexpected output after the crash marker");
+      if (native && marker === "batch" && announced === undefined) {
+        announced = batchSize(line, "precommit");
+        child.stdin.write("continue\n");
+        continue;
+      }
       size = batchSize(line, marker);
+      if (announced !== undefined) assert.equal(size, announced);
+      rejected(launch, /startup-upgrade fixture already has a writer/);
       beforeKill?.(size);
-      assert.equal(child.kill("SIGKILL"), true);
+      // The launcher has exactly one child while this record is awaiting acknowledgement.
+      writer = native ? Number(execFileSync("/usr/bin/pgrep", ["-P", String(child.pid)],
+        { encoding: "utf8", timeout }).trim()) : child.pid;
+      assert.ok(Number.isSafeInteger(writer) && writer > 0);
+      assert.equal(process.kill(writer, "SIGKILL"), true);
     }
     assert.notEqual(size, undefined, `Rust stopped before the first ${marker} marker: ${stderr}`);
-    assert.deepEqual(await closed, [null, "SIGKILL"], stderr);
+    assert.deepEqual(await closed, native ? [1, null] : [null, "SIGKILL"], stderr);
+    assert.ifError(inputError);
+    assert.throws(() => process.kill(writer, 0), { code: "ESRCH" });
+    if (native) {
+      assert.match(stderr, /Startup-upgrade fixture writer did not complete \(signal: 9/);
+      assert.doesNotMatch(stderr, /WKWebView/);
+    }
     return size;
   } finally {
     clearTimeout(timer);
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    stop();
     await closed;
   }
 }
@@ -276,8 +341,16 @@ function checkTriggers(file) {
 }
 
 async function main() {
-  assert.equal(process.argv.length, 2, "the startup-upgrade harness accepts no arguments");
+  const native = process.argv[2] === "--macos-native";
+  assert.deepEqual(process.argv.slice(2), native ? ["--macos-native"] : [],
+    "usage: node scripts/check-startup-upgrade-rust.js [--macos-native]");
   assert.notEqual(process.platform, "win32", "the fixture requires Unix file identity checks");
+  if (native) {
+    assert.equal(`${process.platform}/${process.arch}`, "darwin/arm64");
+    execFileSync(process.execPath, ["scripts/check-boot-path/feature-catalog.js"], { cwd: repo, stdio: "inherit" });
+    execFileSync("cargo", ["build", "--locked", "--manifest-path", path.join(desktopCrate, "Cargo.toml"),
+      "--target-dir", desktopTarget, "--bins"], { cwd: repo, stdio: "inherit" });
+  }
   assert.equal(fs.realpathSync(crate), crate);
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
   assert.equal(fs.realpathSync(target), target);
@@ -292,6 +365,10 @@ async function main() {
     const backup = path.join(directory, "legacy-backup.sqlite");
     await seedLegacy(legacy, backup);
     const backupHash = digest(backup);
+    const verifyBackup = () => {
+      assert.equal(fs.lstatSync(backup).mode & 0o7777, 0o400);
+      assert.equal(digest(backup), backupHash);
+    };
     const legacySearch = sql(backup, raw => {
       checkContents(raw);
       assert.equal(bodyColumn(raw), undefined);
@@ -306,6 +383,9 @@ async function main() {
     const fixture = path.join(directory, "fixture.sqlite");
     const marker = path.join(directory, markerName);
     const journal = fixture + "-journal";
+    const launch = native
+      ? { command: desktop, args: [repo, "--startup-upgrade-fixture", directory, "--smoke"], cwd: repo, native }
+      : { command: binary, args: [], cwd: directory };
     const inspect = committed => sql(fixture, raw => {
       checkContents(raw);
       assert.deepEqual(bodySchema(raw), jsSchema);
@@ -322,39 +402,50 @@ async function main() {
 
     copy(backup, fixture);
     checkGuards(directory, fixture);
+    if (native) {
+      checkBackupGuard(launch, backup, fixture);
+      rejected({ ...launch, args: [repo, "--startup-upgrade-fixture", target, "--smoke"] },
+        /canonical startup-upgrade fixture directory/);
+      rejected({ ...launch, args: [...launch.args.slice(0, -1), "--dev-profile", directory] }, /usage:/);
+      const smoke = runSync({ ...launch, args: [repo, "--smoke"] });
+      assert.equal(smoke.status, 0, smoke.stderr);
+      checkNativeSmoke(smoke.stderr, smoke.stdout.trimEnd());
+      assert.equal(digest(fixture), backupHash);
+    }
+    verifyBackup();
     fs.writeFileSync(journal, "", { flag: "wx" });
-    const completeBatches = runFixture(directory, count);
+    const completeBatches = runFixture(launch, count);
     assert.equal(fs.existsSync(journal), false, "SQLite should clear the empty rollback journal");
     inspect(count);
     checkTriggers(fixture);
     const completeHash = digest(fixture);
-    assert.equal(runFixture(directory, 0), 0);
+    assert.equal(runFixture(launch, 0), 0);
     assert.equal(digest(fixture), completeHash, "warm Rust startup must be byte-identical");
 
     resetFixture();
-    const spilled = await killAtBatch(directory, "precommit");
+    const spilled = await killAtBatch(launch, "precommit");
     const header = Buffer.alloc(28);
     const journalFd = fs.openSync(journal, "r");
     try { assert.equal(fs.readSync(journalFd, header), header.length); } finally { fs.closeSync(journalFd); }
     assert.deepEqual(header.subarray(0, 8), journalMagic);
     const syncedPages = header.readUInt32BE(8);
     assert.ok(syncedPages > 0 && syncedPages < 0xffffffff, "expected a positive synced rollback journal page count");
-    const recoveredBatches = runFixture(directory, count);
+    const recoveredBatches = runFixture(launch, count);
     assert.equal(fs.existsSync(journal), false, "SQLite should clear the hot rollback journal");
     inspect(count);
 
     resetFixture();
     fs.writeFileSync(journal, journalMagic, { flag: "wx" });
-    const interrupted = await killAtBatch(directory, "batch", committed => {
+    const interrupted = await killAtBatch(launch, "batch", committed => {
       assert.equal(fs.existsSync(journal), false, "SQLite should clear the partial rollback journal");
       inspect(committed);
-      sql(fixture, raw => raw.exec(`CREATE TRIGGER fixture_pending_only BEFORE UPDATE OF has_body ON messages
-        WHEN OLD.has_body IS NOT NULL BEGIN SELECT RAISE(ABORT, 'completed row was written again'); END`), false);
     });
-    const resumeBatches = runFixture(directory, count - interrupted);
+    sql(fixture, raw => raw.exec(`CREATE TRIGGER fixture_pending_only BEFORE UPDATE OF has_body ON messages
+      WHEN OLD.has_body IS NOT NULL BEGIN SELECT RAISE(ABORT, 'completed row was written again'); END`), false);
+    const resumeBatches = runFixture(launch, count - interrupted);
     inspect(count);
 
-    assert.equal(digest(backup), backupHash);
+    verifyBackup();
     const restore = path.join(directory, "restore.sqlite");
     copy(backup, restore);
     fs.unlinkSync(marker);
@@ -373,8 +464,9 @@ async function main() {
         return { id: header.id, has_body: header.has_body };
       }), expected);
     } finally { await legacy.close(); }
-    assert.equal(digest(backup), backupHash);
-    console.log(`startup-upgrade-rust-ok: complete=${count} (${completeBatches} batches), warm=0, ` +
+    verifyBackup();
+    console.log(`${native ? "startup-upgrade-macos-native" : "startup-upgrade-rust"}-ok: ` +
+      `complete=${count} (${completeBatches} batches), warm=0, ` +
       `SIGKILL before COMMIT of ${spilled} (${syncedPages} synced pages), recovered=${count} (${recoveredBatches} batches), SIGKILL after ${interrupted}, ` +
       `resumed=${count - interrupted} (${resumeBatches} batches), ${count} legacy-restored bodies, backup SHA-256 ${backupHash}`);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
