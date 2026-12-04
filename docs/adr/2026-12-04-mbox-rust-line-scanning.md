@@ -30,3 +30,24 @@ took 174 ms, including the process and pipe overhead. Both produced the same
 entry count and SHA-256 of the concatenated raw entries. These timings are
 local measurements and do not establish a speedup. Keep Rust opt-in while
 evaluating larger migration slices and packaging.
+
+The follow-up uses a bounded 256 KiB read window for opt-in Rust scanning.
+The default JavaScript path still reads 64 KiB, and a caller-supplied
+non-default chunk size still applies. The host checks for cancellation
+after each scanner reply and during message framing. A helper that fails on
+the larger request falls back to JavaScript before emitting any lines
+from that window, then subsequent reads use the original chunk size.
+
+On macOS ARM64, five fresh-process runs per mode on the same 16,384-message
+fixture gave the following medians. Each run produced the same entry count
+and raw-byte SHA-256. Peak RSS is for the Node host only.
+
+| Reader | Scanner requests | Wall time | Node peak RSS |
+| --- | ---: | ---: | ---: |
+| JavaScript, 64 KiB | 0 | 169 ms | 61.6 MiB |
+| Rust, 64 KiB | 508 | 200 ms | 62.4 MiB |
+| Rust, 256 KiB | 127 | 194 ms | 79.7 MiB |
+
+The larger window cuts scanner requests by 75%. The Rust path remains
+opt-in while its elapsed time and memory use exceed the JavaScript default
+on this fixture.
