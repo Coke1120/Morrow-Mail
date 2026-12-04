@@ -2002,11 +2002,23 @@ function messageStats(accountId) {
   return { messages: row ? row.n : 0, bodiesComplete: row ? row.bodies : 0 };
 }
 
-function messagesByThread(accountId, threadId, { headersOnly = false } = {}) {
-  return perf.sync(headersOnly ? "db.thread.headers" : "db.thread.full", () => all(
-    `SELECT ${headersOnly ? metadataColumns("messages") : "*"} FROM messages WHERE account_id = ? AND thread_id = ? ORDER BY list_sort_ts ASC`,
-    [accountId, threadId]
-  ));
+function messagesByThread(accountId, threadId, { headersOnly = false, finishRustThread } = {}) {
+  const sql = `SELECT ${headersOnly ? metadataColumns("messages") : "*"} FROM messages WHERE account_id = ? AND thread_id = ? ORDER BY list_sort_ts ASC`;
+  const bindings = [accountId, threadId];
+  const legacy = () => perf.sync(headersOnly ? "db.thread.headers" : "db.thread.full", () => all(sql, bindings));
+  const rustExecutable = finishRustThread && process.env.MORROW_CACHED_MAIL_THREAD_RUST;
+  if (!rustExecutable || !admitted || writes || internalDepth ||
+      typeof accountId !== "string" || typeof threadId !== "string") return legacy();
+
+  const connection = db;
+  const stamp = changeStamp();
+  // Existing databases can have the same columns in different orders.
+  const columns = connection.raw.prepare(sql).columns().map(column => column.name);
+  const read = require("./cached-page-rust").readCachedPage(connection.file, sql, bindings, columns, 2048, rustExecutable);
+  if (read) {
+    return read.then(rows => finishRustThread(rows && admitted && db === connection && changeStamp() === stamp ? rows : legacy()));
+  }
+  return legacy();
 }
 
 function threadMembership(accountId, threadId) {
