@@ -33,12 +33,20 @@ async function exercise() {
       (request, reply) => { outbound.push(request.url); reply({ cancel: true }); });
   });
 
+  let holdRead, releaseRead;
   const executions = [];
   const execFile = childProcess.execFile;
   childProcess.execFile = (file, args, options, callback) => execFile(file, args, options, (error, output, stderr) => {
     if (file === binary || file === binary + ".missing") {
       assert.equal(fs.realpathSync(args[0]), archivePath);
       executions.push({ error: error?.code ?? null, rows: error ? null : JSON.parse(output) });
+    }
+    if (holdRead && file === binary && !error) {
+      const readComplete = holdRead;
+      holdRead = null;
+      releaseRead = () => callback(error, output, stderr);
+      readComplete(executions.at(-1).rows);
+      return;
     }
     callback(error, output, stderr);
   });
@@ -131,6 +139,29 @@ async function exercise() {
   assert.ifError(absent.error);
   assert.equal(absent.status, 1);
   assert.equal(fs.existsSync(missingArchive), false);
+  const js = expression => window.webContents.executeJavaScript(expression);
+  const name = "Synthetic concurrent folder";
+  const visible = () => js(`[...document.querySelectorAll(".folder .name")].some(label => label.textContent === ${JSON.stringify(name)})`);
+  const doneReading = new Promise(resolve => { holdRead = resolve; });
+  await js("window.__reviewRead = loadLocalFolders().then(renderAccounts); true");
+  const oldRows = await doneReading;
+  assert.ok(!oldRows.some(row => row.name === name));
+  const changed = await js(`window.morrow.invoke("mail:manageLocalFolder", { action: "create", name: ${JSON.stringify(name)} })`);
+  assert.equal(changed.success, true);
+  for (let i = 0; i < 100 && !await visible(); i++) await delay(20);
+  assert.equal(await visible(), true, "The actual renderer must show the folder before the held read returns");
+  releaseRead();
+  await js("window.__reviewRead.then(() => true)");
+  const persisted = new Database(archivePath, { readonly: true, fileMustExist: true });
+  try {
+    assert.deepEqual(persisted.prepare("SELECT id, name, parent_id FROM folders WHERE id = ?").get(changed.data.id),
+      { id: changed.data.id, name, parent_id: null });
+    assert.equal(persisted.pragma("integrity_check", { simple: true }), "ok");
+  } finally {
+    persisted.close();
+  }
+  assert.equal(await visible(), true, "The late Rust snapshot must preserve the newly published folder");
+  console.log("Held Rust read → IPC folder creation → sidebar update → release passed. The folder stayed visible and SQLite integrity_check returned ok.");
   assert.deepEqual(outbound, []);
   console.log("Local Folders Electron IPC passed (default, empty/populated Rust, missing helper, rejected mailbox, archive unchanged).");
   app.quit();

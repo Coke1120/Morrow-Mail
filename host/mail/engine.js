@@ -479,8 +479,14 @@ function localAnswer(channel, params, event) {
     const store = localArchive();
     if (params?.accountId && params.accountId !== localFolders.ACCOUNT_ID) return fail("email-gone", "That local message does not belong to this mailbox.");
     if (channel === "mail:localFolders") {
+      if (!process.env.MORROW_LOCAL_FOLDER_LIST_RUST) return ok(store.account());
+      const version = store.folderListVersion();
       const nativeRows = readLocalFolderRows(store.file);
-      if (nativeRows) return nativeRows.then(rows => ok(store.account(rows ?? undefined))).catch(localArchiveFailure);
+      if (nativeRows) return nativeRows.then(rows => {
+        const current = localArchive();
+        if (rows === null || current !== store || current.folderListVersion() !== version) return ok(current.account());
+        return ok(store.account(rows));
+      }).catch(localArchiveFailure);
       return ok(store.account());
     }
     if (channel === "mail:manageLocalFolder") {

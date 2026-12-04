@@ -272,6 +272,10 @@ function createLocalStore(file, { database = Database } = {}) {
     };
   }
   return { file, folder, folders, account, message, verify, receipt, sourceReceipt, save, setReceipt, manageFolder, list, search, update, copy, importJobs,
+    folderListVersion() {
+      // The connection's writes and commits from other connections use separate SQLite counters.
+      return sql.prepare("SELECT total_changes() || ':' || data_version FROM pragma_data_version").pluck().get();
+    },
     transaction(work) { return sql.transaction(work)(); },
     attachment(id, attachmentId) {
       const owner = sql.prepare("SELECT info,info_sha FROM messages WHERE id=?").get(id);
