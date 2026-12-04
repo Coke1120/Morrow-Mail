@@ -1,4 +1,6 @@
 use super::{ARCHIVE_ID, INBOX_ID};
+#[path = "zip_directory.rs"]
+mod zip_directory;
 use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -101,6 +103,7 @@ pub(super) fn body(
     snapshot: &[u8],
     account_id: &str,
     message_id: &str,
+    reader: bool,
 ) -> rusqlite::Result<Option<Value>> {
     let db = open_snapshot(snapshot)?;
     let thread = if has_threads(&db)? {
@@ -108,7 +111,7 @@ pub(super) fn body(
     } else {
         "NULL"
     };
-    db
+    let mut email = db
         .query_row(
             &format!("SELECT subject, from_addr, date_iso, unread, text_body, folder_path, {thread} FROM main.messages
          WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2
@@ -128,7 +131,13 @@ pub(super) fn body(
                 Ok(email)
             },
         )
-        .optional()
+        .optional()?;
+    if let Some(email) = email.as_mut().filter(|_| reader) {
+        let files = attachment_metadata(&db, account_id, message_id)?;
+        email["hasAttachments"] = json!(!files.is_empty());
+        email["attachments"] = json!(files);
+    }
+    Ok(email)
 }
 
 fn has_threads(db: &Connection) -> rusqlite::Result<bool> {
@@ -145,6 +154,91 @@ fn has_threads(db: &Connection) -> rusqlite::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages', 'main') WHERE name = 'thread_id')",
         [], |row| row.get(0),
     )
+}
+
+// shortcut: ZIP bytes are inline in stationary synthetic snapshots, use the reviewed attachment cache before live reads.
+fn has_zip_attachments(db: &Connection) -> rusqlite::Result<bool> {
+    let kind: Option<String> = db
+        .query_row(
+            "SELECT type FROM pragma_table_list('zip_attachments') WHERE schema = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match kind.as_deref() {
+        None => Ok(false),
+        Some("table") => Ok(true),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn attachment_metadata(
+    db: &Connection,
+    account: &str,
+    email: &str,
+) -> rusqlite::Result<Vec<Value>> {
+    if !has_zip_attachments(db)? {
+        return Ok(vec![]);
+    }
+    let mut query = db.prepare(
+        "SELECT attachment_id, filename, length(data) FROM main.zip_attachments
+         WHERE account_id COLLATE BINARY = ?1 AND email_id COLLATE BINARY = ?2
+         GROUP BY attachment_id COLLATE BINARY
+         HAVING count(*) = 1 AND typeof(data) = 'blob' AND attachment_id <> '' AND filename <> ''
+         ORDER BY attachment_id COLLATE BINARY",
+    )?;
+    let rows = query.query_map(params![account, email], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?, "filename": row.get::<_, String>(1)?,
+            "mimeType": "application/zip", "size": row.get::<_, u32>(2)?,
+        }))
+    })?;
+    rows.collect()
+}
+
+pub(super) fn preview_zip(
+    snapshot: &[u8],
+    account: &str,
+    email: &str,
+    attachment: &str,
+    filename: Option<&str>,
+) -> Result<Value, (&'static str, &'static str)> {
+    const INVALID: (&str, &str) = ("invalid-data-preview", "Invalid cached mail snapshot");
+    const MISSING: (&str, &str) = ("not-found", "That attachment is no longer available.");
+    let db = open_snapshot(snapshot).map_err(|_| INVALID)?;
+    if !has_zip_attachments(&db).map_err(|_| INVALID)? {
+        return Err(MISSING);
+    }
+    // Validate the message table before joining and keep the same folder/body restriction as openEmail.
+    has_threads(&db).map_err(|_| INVALID)?;
+    let bytes: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT CASE WHEN length(data) <= ?5 THEN data END FROM main.zip_attachments
+         WHERE account_id COLLATE BINARY = ?1 AND email_id COLLATE BINARY = ?2
+           AND attachment_id COLLATE BINARY = ?3 AND EXISTS (
+             SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1
+               AND id COLLATE BINARY = ?2 AND folder_path COLLATE BINARY IN (?6, ?7)
+               AND has_body = 1 AND text_body IS NOT NULL
+           )
+         GROUP BY attachment_id COLLATE BINARY
+         HAVING count(*) = 1 AND typeof(data) = 'blob' AND filename <> ''
+           AND (?4 IS NULL OR filename COLLATE BINARY = ?4)",
+            params![
+                account,
+                email,
+                attachment,
+                filename,
+                zip_directory::MAX_BYTES,
+                INBOX_ID,
+                ARCHIVE_ID
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| INVALID)?
+        .ok_or(MISSING)?;
+    let bytes = bytes.ok_or(("too-large", zip_directory::TOO_LARGE))?;
+    zip_directory::read(&bytes).map_err(|message| ("invalid-data-preview", message))
 }
 
 // shortcut: bare addresses and synthetic Name <address> labels, use a header parser for general RFC From fields.

@@ -105,3 +105,22 @@ node scripts/check-startup-upgrade-rust.js --macos-installed
 ```
 
 The harness builds the development ZIP, extracts it with `ditto` into a private Applications directory and launches from outside the checkout. It seeds the same 300-message synthetic legacy corpus and checks ordinary smoke, explicit upgrade and warm startup in AppKit/WKWebView. It interrupts the bundled writer before and after COMMIT, checks lock and path refusals, and verifies the backup SHA-256 and all restored bodies through the pinned legacy reader. The run directory and its extracted bundle are removed on exit.
+
+## Read-only Reader ZIP preview
+
+From an isolated development build, run the synthetic ZIP check:
+
+```sh
+python3 scripts/check-native-zip-reader.py rust/desktop-macos/target/debug/morrow-desktop-macos
+```
+
+The check opens the native Reader, clicks **Preview catalog.zip**, and expects
+`docs/聯絡表.csv` and `4` in the ZIP directory. Wait for **ZIP Reader PASS**
+in the Reader title, then close the native windows and check the SHA-256
+receipt. The script uses disposable copies of the assets and mailbox.
+
+The development snapshot can include an optional `zip_attachments` table
+with `account_id`, `email_id`, `attachment_id`, `filename` and `data` (BLOB).
+The native preview reads the bound attachment from this snapshot and returns
+entry paths and sizes. The existing 8 MiB SQLite snapshot limit also applies
+to snapshots holding ZIP bytes.
