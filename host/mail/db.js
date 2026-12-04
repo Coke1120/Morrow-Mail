@@ -6,7 +6,6 @@ const primaryFolderLib = require("../../shared/primary-mailboxes");
 const senderHeader = require("./sender-header");
 const dsn = require("./dsn-report");
 const perf = require("../performance-diagnostics");
-const { readCachedPage } = require("./cached-page-rust");
 const { performance } = require("node:perf_hooks");
 const imapDispositions = require("./imap-dispositions").createStore({
   run, get, all, transaction, accountById, messageById, folderByPath, updateChanged,
@@ -2292,7 +2291,8 @@ function selectMessages(query, { headersOnly = false, now = Date.now(), finishRu
   if (finishRustPage && admitted && !writes && !internalDepth) {
     const connection = db;
     const stamp = changeStamp();
-    const page = readCachedPage(connection.file, sql, bindings, [...METADATA_COLUMNS, "has_body"], limit);
+    const page = require("./cached-page-rust").readCachedPage(connection.file, sql, bindings,
+      [...METADATA_COLUMNS, "has_body"], limit);
     if (page) {
       // Recompute the summary and page together if a write or reopen crossed the read.
       return page.then(rows => finishRustPage(rows && admitted && db === connection && changeStamp() === stamp ? rows : null));
