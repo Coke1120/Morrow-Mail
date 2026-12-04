@@ -3,6 +3,7 @@
 // Container framing only. MIME decoding happens in the production parser in a
 // bounded worker. Never use readline: a single malicious line can be gigabytes.
 const { setImmediate: yieldTurn } = require("node:timers/promises");
+const { MAX_CHUNK, startScanner } = require("./mbox-rust");
 const LIMITS = Object.freeze({ chunk: 64 * 1024, line: 256 * 1024, headers: 256 * 1024,
   message: 32 * 1024 * 1024, files: 20, sourceBytes: 100 * 1024 ** 3,
   runBytes: 512 * 1024 * 1024, runMs: 10 * 60 * 1000, parseMs: 20000, attachments: 256 });
@@ -13,27 +14,49 @@ const isEnvelope = bytes => bytes.length < 512 && envelope.test(textLine(bytes))
 
 async function* lines(handle, start, { check = () => {}, progress = () => {}, limits = LIMITS } = {}) {
   let position = start, tail = Buffer.alloc(0), lineStart = start;
-  for (;;) {
-    check();
-    const chunk = Buffer.allocUnsafe(limits.chunk);
-    const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-    if (!bytesRead) break;
-    position += bytesRead;
-    const bytes = tail.length ? Buffer.concat([tail, chunk.subarray(0, bytesRead)]) : chunk.subarray(0, bytesRead);
-    let cursor = 0, newline;
-    while ((newline = bytes.indexOf(10, cursor)) !== -1) {
-      const length = newline + 1 - cursor;
-      if (length > limits.line) throw error("mbox_line", "A line exceeds the 256 KiB import limit. Import stopped without guessing its boundaries.");
-      const part = bytes.subarray(cursor, newline + 1);
-      yield { bytes: part, start: lineStart, end: lineStart + length };
-      lineStart += length; cursor = newline + 1;
+  let scanner, executable = process.env.MORROW_MBOX_SCAN;
+  try {
+    for (;;) {
+      check();
+      const chunk = Buffer.allocUnsafe(limits.chunk);
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+      if (!bytesRead) break;
+      position += bytesRead;
+      const prefix = tail.length;
+      const data = chunk.subarray(0, bytesRead);
+      const bytes = prefix ? Buffer.concat([tail, data]) : data;
+      let offsets;
+      if (executable && bytesRead <= MAX_CHUNK) {
+        try {
+          scanner ??= startScanner(executable);
+          if (scanner) offsets = await scanner.newlines(data, prefix);
+          else executable = null;
+        } catch {
+          scanner?.close();
+          scanner = null;
+          executable = null;
+        }
+        check();
+      }
+      let cursor = 0, index = 0;
+      for (;;) {
+        const newline = offsets ? offsets[index++] : bytes.indexOf(10, cursor);
+        if (newline === undefined || newline === -1) break;
+        const length = newline + 1 - cursor;
+        if (length > limits.line) throw error("mbox_line", "A line exceeds the 256 KiB import limit. Import stopped without guessing its boundaries.");
+        const part = bytes.subarray(cursor, newline + 1);
+        yield { bytes: part, start: lineStart, end: lineStart + length };
+        lineStart += length; cursor = newline + 1;
+      }
+      tail = Buffer.from(bytes.subarray(cursor));
+      if (tail.length > limits.line) throw error("mbox_line", "A line exceeds the 256 KiB import limit. Import stopped without guessing its boundaries.");
+      progress(position);
+      await yieldTurn(); // Outside every archive transaction, including long lines.
     }
-    tail = Buffer.from(bytes.subarray(cursor));
-    if (tail.length > limits.line) throw error("mbox_line", "A line exceeds the 256 KiB import limit. Import stopped without guessing its boundaries.");
-    progress(position);
-    await yieldTurn(); // Outside every archive transaction, including long lines.
+    if (tail.length) yield { bytes: tail, start: lineStart, end: lineStart + tail.length };
+  } finally {
+    scanner?.close();
   }
-  if (tail.length) yield { bytes: tail, start: lineStart, end: lineStart + tail.length };
 }
 
 async function headers(iterator, limits) {
@@ -58,8 +81,16 @@ async function headers(iterator, limits) {
 async function* entries(handle, start = 0, options = {}) {
   const limits = { ...LIMITS, ...options.limits };
   if (!["mboxrd", "mboxo"].includes(options.variant)) throw error("mbox_variant", "Choose mboxrd or mboxo explicitly.");
-  const iterator = lines(handle, start, { ...options, limits })[Symbol.asyncIterator]();
-  let first = await iterator.next();
+  const iterator = lines(handle, start, { ...options, limits });
+  try {
+    yield* frameEntries(iterator, limits, options);
+  } finally {
+    await iterator.return();
+  }
+}
+
+async function* frameEntries(iterator, limits, options) {
+  const first = await iterator.next();
   if (first.done) return;
   if (!isEnvelope(first.value.bytes)) throw error("mbox_format", "Expected a ctime-style From separator at the start of the mailbox. EML, Maildir and other MBOX variants are unsupported.");
   let begin = first.value.start, header = await headers(iterator, limits);
