@@ -42,11 +42,19 @@ impl Desktop {
         if request.len() > 4096 {
             return json!({ "error": "Invalid bridge request" });
         }
-        match serde_json::from_str(request) {
-            Ok(request) => match self.invoke(request) {
-                Ok(value) => json!({ "value": value }),
-                Err(error) => json!({ "error": error }),
-            },
+        match serde_json::from_str::<Request>(request) {
+            Ok(request) => {
+                let sync_status_read = request.channel == "mail:getSyncStatus";
+                match self.invoke(request) {
+                    // A read triggers one host notification without a timer or a live sync.
+                    Ok(value) if sync_status_read => json!({
+                        "value": value,
+                        "syncStatus": { "accountId": "populated", "state": "done", "message": "Fixture folder checked" }
+                    }),
+                    Ok(value) => json!({ "value": value }),
+                    Err(error) => json!({ "error": error }),
+                }
+            }
             Err(_) => json!({ "error": "Invalid bridge request" }),
         }
     }
