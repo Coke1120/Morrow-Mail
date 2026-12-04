@@ -6,12 +6,14 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { performance } = require("node:perf_hooks");
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 app.on("window-all-closed", () => {});
 const fixture = require("./mail-performance-fixture");
 
 // Optional two-process smoke: run "seed" then "verify" with the same fresh fixture directory.
 const phase = process.env.MORROW_RETRIEVAL_PHASE;
+const baseline = process.env.MORROW_BASELINE === "1";
 const prefix = path.join(os.tmpdir(), "morrow-mail-retrieval-");
 const temp = phase ? process.env.MORROW_RETRIEVAL_FIXTURE_DIR : fs.mkdtempSync(prefix);
 if (phase && (!["seed", "verify"].includes(phase) || !temp || !path.resolve(temp).startsWith(prefix)
@@ -150,6 +152,13 @@ async function run() {
     throw new Error(`Timed out: ${expr}. View ${await js('JSON.stringify([state.accountId,state.folderId,state.query,state.listOffset,state.listTotal,$("status").textContent,$("retrieval-status").textContent])')}`);
   }
   const ready = n => until(`!state.listLoading && state.emails.length === ${n}`);
+  const timings = {};
+  async function measure(name, action, settled) {
+    const start = performance.now();
+    await action();
+    await settled();
+    if (baseline) timings[name] = Math.round((performance.now() - start) * 100) / 100;
+  }
   const ids = () => js("state.emails.map(row => row.id)");
   const location = id => js(`document.querySelector('[data-email-id="${id}"] [data-mail-column="location"]')?.textContent`);
   async function open() {
@@ -165,12 +174,10 @@ async function run() {
     return;
   }
   await verifySearchPreviews();
-  await js('showMail(); selectFolder("office", "INBOX")');
-  await ready(200);
+  await measure("inboxListMs", () => js('showMail(); selectFolder("office", "INBOX")'), () => ready(200));
   assert.equal(await js("state.listTotal"), 206);
   assert.ok(!(await ids()).includes("file"));
-  await click("list-has-files");
-  await ready(2);
+  await measure("attachmentFilterMs", () => click("list-has-files"), () => ready(2));
   assert.deepEqual(await ids(), ["incomplete", "file"]);
   assert.equal(await js("state.listTotal"), 2);
   assert.equal(await js('document.querySelectorAll(".mail-attachment-prefix").length'), 2);
@@ -188,13 +195,11 @@ async function run() {
   await js('document.querySelector("[data-visibility=location]").click()');
   assert.equal(await location("club-inbox"), undefined);
   await js('document.querySelector("[data-visibility=location]").click(); $("mail-columns").close()');
-  await click("list-next");
-  await until('!state.listLoading && state.listOffset === 200');
+  await measure("pageTwoMs", () => click("list-next"), () => until('!state.listLoading && state.listOffset === 200'));
   assert.match(await location("file"), /office@fixture.invalid.*Inbox/);
   await js('loadList()');
   assert.match(await location("file"), /office@fixture.invalid.*Inbox/);
-  await search("retrieval needle");
-  await ready(4);
+  await measure("localSearchMs", () => search("retrieval needle"), () => ready(4));
   assert.match(await location("office-receipt"), /office@fixture.invalid.*Client projects › Receipts/);
   assert.match(await location("club-receipt"), /club@fixture.invalid.*Client projects › Receipts/);
   win.setSize(650, 850);
@@ -294,8 +299,8 @@ async function run() {
   assert.match(await js('$("retrieval-status").textContent'), /Stopped looking/);
   assert.equal(calls.slice(revealStart).filter(({ params }) => params?.revealId === "deep-target").length, 1);
 
-  await reveal("deep-target");
-  await until('!state.query && state.listOffset === 6400 && document.activeElement.closest(".message-row")?.dataset.emailId === "deep-target"');
+  await measure("page33RevealMs", () => reveal("deep-target"), () =>
+    until('!state.query && state.listOffset === 6400 && document.activeElement.closest(".message-row")?.dataset.emailId === "deep-target"'));
   assert.equal(await js("state.listTotal"), 6401);
   assert.equal(db.messageById("deep-target").unread, 1);
   assert.equal(await js("state.email"), null);
@@ -319,6 +324,11 @@ async function run() {
   win.destroy();
   await open();
   await verifySavedSearches();
+  if (baseline) {
+    assert.equal(Object.keys(timings).length, 5);
+    assert.ok(Object.values(timings).every(ms => Number.isFinite(ms) && ms > 0));
+    console.log(JSON.stringify(timings));
+  }
 
   async function verifySearchPreviews() {
     const compactList = await js("state.prefs.compactList");

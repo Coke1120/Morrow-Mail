@@ -11,7 +11,9 @@ const { setTimeout: delay } = require("node:timers/promises");
 
 const bundle = process.argv[2];
 const root = path.join(__dirname, "..");
-const executable = bundle ? path.resolve(bundle, "Contents/MacOS/Morrow Mail") : require("electron");
+const baseline = process.env.MORROW_BASELINE === "1";
+const isElectron = Boolean(process.versions.electron);
+const executable = bundle ? path.resolve(bundle, "Contents/MacOS/Morrow Mail") : !isElectron && require("electron");
 const args = bundle ? [] : [root];
 const folder = "Synthetic startup folder";
 const channel = "mail-list:copyAsTable";
@@ -29,6 +31,33 @@ async function launch(profile, existing) {
     XDG_CONFIG_HOME: profile, XDG_DATA_HOME: profile, XDG_CACHE_HOME: profile,
     MORROW_USER_DATA: profile, MORROW_MAIL_DIR: profile, MORROW_MAIL_SECRETS: "memory",
   });
+  if (baseline) {
+    assert.equal(bundle, undefined, "The baseline runs from source");
+    const startedAt = Date.now();
+    Object.assign(env, { MORROW_BASELINE: "1", MORROW_BASELINE_RESTART: String(existing) });
+    const child = spawn(executable, [`--user-data-dir=${profile}`, __filename], {
+      env, stdio: ["ignore", "pipe", "inherit"],
+    });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk; });
+    const closed = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    try {
+      assert.deepEqual(await closed, { code: 0, signal: null });
+      const row = output.split("\n").find(line => line.startsWith("MORROW_BASELINE "));
+      assert.ok(row, "The first-party shell did not publish a baseline");
+      const { loadedAt, ...metrics } = JSON.parse(row.slice("MORROW_BASELINE ".length));
+      const loadMs = loadedAt - startedAt;
+      assert.ok(Number.isFinite(loadMs) && loadMs > 0 && metrics.mainRssBytes > 0);
+      console.log(JSON.stringify({ profile: existing ? "restart" : "fresh", loadMs, ...metrics }));
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   const child = spawn(executable, ["--inspect=127.0.0.1:0", `--user-data-dir=${profile}`, ...args], {
     env, stdio: ["ignore", "ignore", "pipe"],
   });
@@ -128,7 +157,40 @@ async function launch(profile, existing) {
   }
 }
 
-(async () => {
+async function observeSource() {
+  assert.ok(baseline);
+  const { app } = require("electron");
+  app.setAppPath(root);
+  app.setName(require("../package.json").name);
+  app.on("web-contents-created", (_event, contents) => {
+    contents.once("did-finish-load", async () => {
+      if (!contents.getURL().endsWith("/renderer/index.html")) return;
+      try {
+        const result = {
+          loadedAt: Date.now(),
+          mainRssBytes: process.memoryUsage.rss(),
+          processes: app.getAppMetrics().map(({ type, memory }) => ({ type, workingSetKiB: memory?.workingSetSize })),
+          versions: { electron: process.versions.electron, node: process.versions.node, chrome: process.versions.chrome },
+        };
+        const invoke = (channel, params) => contents.executeJavaScript(
+          `window.morrow.invoke(${JSON.stringify(channel)}, ${JSON.stringify(params)})`
+        );
+        const existing = process.env.MORROW_BASELINE_RESTART === "true";
+        const folders = await invoke("mail:localFolders", {});
+        assert.equal(folders.success, true);
+        assert.equal(folders.data.folders.primary.some(item => item.name === folder), existing);
+        if (!existing) assert.equal((await invoke("mail:manageLocalFolder", { action: "create", name: folder })).success, true);
+        process.stdout.write(`MORROW_BASELINE ${JSON.stringify(result)}\n`, () => app.quit());
+      } catch (error) {
+        console.error(error);
+        app.exit(1);
+      }
+    });
+  });
+  require("../host/main.js");
+}
+
+async function check() {
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), "morrow-electron-startup-"));
   try {
     await launch(profile, false);
@@ -136,4 +198,10 @@ async function launch(profile, existing) {
   } finally {
     await fs.rm(profile, { recursive: true, force: true, maxRetries: 3 });
   }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+}
+
+(isElectron ? observeSource() : check()).catch(error => {
+  console.error(error);
+  if (isElectron) require("electron").app.exit(1);
+  else process.exitCode = 1;
+});
