@@ -3,15 +3,50 @@
 // Run with Electron and its matching better-sqlite3 binding. Native picker
 // responses are injected so the export never touches a user's files.
 const assert = require("node:assert/strict");
+const childProcess = require("node:child_process");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { app, BrowserWindow, dialog, ipcMain, session } = require("electron");
 const { simpleParser } = require("mailparser");
 
+const mode = process.argv[2] ?? (process.env.MORROW_RUST_MBOXRD_FRAME ? "native" : "default");
+assert(["default", "native", "missing", "malformed"].includes(mode));
+if (mode === "native" || mode === "malformed") {
+  assert(path.isAbsolute(process.env.MORROW_RUST_MBOXRD_FRAME ?? ""), "set MORROW_RUST_MBOXRD_FRAME to the absolute binary path");
+}
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-mbox-export-"));
 process.env.MORROW_MAIL_DIR = temp;
 process.env.MORROW_MAIL_SECRETS = "memory";
+if (mode === "default") delete process.env.MORROW_RUST_MBOXRD_FRAME;
+if (mode === "missing") process.env.MORROW_RUST_MBOXRD_FRAME = path.join(temp, "missing-helper");
+
+const executions = [];
+const executable = process.env.MORROW_RUST_MBOXRD_FRAME;
+const execFile = childProcess.execFile;
+childProcess.execFile = (file, ...parameters) => {
+  if (file !== executable) return execFile(file, ...parameters);
+  const [args, options, callback] = parameters;
+  const attempt = { args, options };
+  const first = executions.length === 0;
+  executions.push(attempt);
+  const child = execFile(file, args, options, (error, stdout, stderr) => {
+    attempt.error = error?.code ?? null;
+    attempt.stdout = stdout;
+    if (!error && mode === "malformed") {
+      // Both corruptions keep MFR1. The bare line passes inverse decoding;
+      // the altered octet passes the bare-line guard.
+      stdout = first
+        ? Buffer.from(stdout.toString("latin1").replace(/^MFR1>From /, "MFR1From "), "latin1")
+        : Buffer.concat([stdout.subarray(0, -1), Buffer.from("!")]);
+      attempt.corrupt = stdout;
+    }
+    callback(error, stdout, stderr);
+  });
+  attempt.pid = child.pid;
+  return child;
+};
 app.setPath("userData", path.join(temp, "profile"));
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-background-networking");
@@ -107,6 +142,7 @@ app.whenReady().then(async () => {
   // Fixture setup sets the currently loaded local list. Selection and export
   // still run through the real renderer context menu, preload and engine.
   async function begin(selected, subjects) {
+    await wait(evaluate, "!state.busy");
     const clicked = await evaluate(`(() => {
       state.accountId = ${JSON.stringify(local.ACCOUNT_ID)};
       state.folderId = ${JSON.stringify(local.ARCHIVE_ID)};
@@ -136,12 +172,36 @@ app.whenReady().then(async () => {
   }
 
   const importer = createImporter({ store });
+  const hashes = {};
+  const archivePids = {};
   try {
     for (const [name, indices] of [["volunteer", [1, 0]], ["consultant", [2, 3]]]) {
       destination = path.join(temp, name + ".mbox");
       await begin(indices.map(index => rows[index]), indices.map(index => subjects[index]));
+      const start = executions.length;
       assert.deepEqual((await finish()).data, { saved: true, count: 2 });
       const expected = indices.map(index => originals[index]);
+      const attempts = executions.slice(start);
+      assert.equal(attempts.length, { default: 0, native: 2, missing: 1, malformed: 1 }[mode]);
+      for (const [index, attempt] of attempts.entries()) {
+        assert.deepEqual(attempt.args, []);
+        assert.deepEqual(attempt.options.env, {});
+        if (mode === "missing") {
+          assert.equal(attempt.error, "ENOENT");
+          continue;
+        }
+        assert(Number.isInteger(attempt.pid) && attempt.pid > 0);
+        assert.equal(attempt.error, null);
+        const original = expected[index].toString("latin1");
+        const divider = /\r?\n\r?\n/.exec(original);
+        assert(divider);
+        const lines = original.slice(divider.index + divider[0].length).split("\n");
+        const framed = lines.map(line => /^>*From /.test(line) ? ">" + line : line).join("\n");
+        assert.deepEqual(attempt.stdout, Buffer.from("MFR1" + framed, "latin1"));
+        if (mode === "malformed") assert.notDeepEqual(attempt.corrupt, attempt.stdout);
+      }
+      archivePids[name] = attempts.flatMap(({ pid }) => pid ? [pid] : []);
+      hashes[name] = createHash("sha256").update(fs.readFileSync(destination)).digest("hex");
       const bytes = independentRead(destination);
       assert.deepEqual(bytes, expected);
       const decoded = await simpleParser(bytes[1]);
@@ -187,6 +247,8 @@ app.whenReady().then(async () => {
       assert(store.message(id).unread && store.message(id).isStarred);
     }
     assert.deepEqual(network, []);
+    console.log("mbox-export-sha256", JSON.stringify(hashes));
+    console.log("mbox-export-helper", mode, JSON.stringify(archivePids));
     console.log("mbox-export-electron-ok: two selected archives, independent original/MIME byte checks and reimport; cancel, no overwrite, incompatible original, source unchanged, zero network");
   } finally {
     await importer.stop();
