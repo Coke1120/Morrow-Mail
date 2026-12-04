@@ -19,6 +19,8 @@ const rail = document.querySelector("#rail-templates");
 assert(visible(rail), "Templates control is hidden");
 rail.click();
 const rows = await wait(() => {
+  const status = document.querySelector("#templates-status")?.textContent;
+  assert(status !== "Templates helper failed", status);
   const buttons = [...document.querySelectorAll("#templates-list button")];
   return buttons.length === 2 && buttons.every(visible) && buttons;
 }, "Templates rows did not render");

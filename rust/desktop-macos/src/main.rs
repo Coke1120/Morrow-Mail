@@ -1,16 +1,14 @@
+#![forbid(unsafe_code)]
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     env,
-    ffi::{c_char, c_int, c_void, CStr, CString},
-    io::{self, Write},
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    io::{self, BufRead, BufReader, Write},
+    path::PathBuf,
     process::{Command, Stdio},
 };
 
-const PRELOAD: &str = include_str!("preload.js");
-const SMOKE: &str = include_str!("smoke.js");
 const ROWS: &str = r#"[
   {"id":"alpha","name":"alpha","subject":"多語 🌱","htmlBody":"<p><strong>Two &amp; 三</strong></p>"},
   {"id":"zulu","name":"Zulu","subject":"Plain","htmlBody":"<p>One</p>"}
@@ -49,7 +47,11 @@ impl Desktop {
             .stdout(Stdio::piped())
             .spawn()
             .ok()?;
-        let sent = child.stdin.take()?.write_all(&input);
+        let sent = child
+            .stdin
+            .take()
+            .expect("piped Templates stdin")
+            .write_all(&input);
         let output = child.wait_with_output().ok()?;
         sent.ok()?;
         if !output.status.success() {
@@ -117,31 +119,19 @@ impl Desktop {
     }
 }
 
-unsafe extern "C" {
-    fn morrow_run(
-        root: *const c_char,
-        preload: *const c_char,
-        smoke: *const c_char,
-        desktop: *mut c_void,
-    ) -> c_int;
-}
-
-// AppKit calls on the main thread with its borrowed desktop state and a NUL-terminated JSON string.
-#[no_mangle]
-unsafe extern "C" fn morrow_invoke(desktop: *mut Desktop, request: *const c_char) -> *mut c_char {
-    let response = match serde_json::from_slice(CStr::from_ptr(request).to_bytes()) {
-        Ok(request) => match (*desktop).invoke(request) {
-            Ok(value) => json!({ "value": value }),
-            Err(error) => json!({ "error": error }),
-        },
-        Err(_) => json!({ "error": "Invalid bridge request" }),
-    };
-    CString::new(response.to_string()).unwrap().into_raw()
-}
-
-#[no_mangle]
-unsafe extern "C" fn morrow_free(response: *mut c_char) {
-    drop(CString::from_raw(response));
+fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    for request in input.lines() {
+        let response = match serde_json::from_str(&request?) {
+            Ok(request) => match desktop.invoke(request) {
+                Ok(value) => json!({ "value": value }),
+                Err(error) => json!({ "error": error }),
+            },
+            Err(_) => json!({ "error": "Invalid bridge request" }),
+        };
+        writeln!(output, "{response}")?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -168,19 +158,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fixture_reads: 0,
         rust_reads: 0,
     };
-    let c_path = |path: &Path| CString::new(path.as_os_str().as_bytes());
-    let root = c_path(&root)?;
-    let preload = CString::new(PRELOAD)?;
-    let smoke_script = CString::new(if smoke { SMOKE } else { "" })?;
-    let status = unsafe {
-        morrow_run(
-            root.as_ptr(),
-            preload.as_ptr(),
-            smoke_script.as_ptr(),
-            (&mut desktop as *mut Desktop).cast(),
-        )
-    };
-    if status != 0 || (smoke && (desktop.rust_reads != 4 || desktop.fixture_reads == 0)) {
+    let mut host = Command::new(concat!(env!("OUT_DIR"), "/morrow-webview"));
+    host.arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
+    if smoke {
+        host.arg("--smoke");
+    }
+    let mut host = host.spawn()?;
+    let requests = BufReader::new(host.stdout.take().expect("piped host stdout"));
+    let replies = host.stdin.take().expect("piped host stdin");
+    let served = serve(&mut desktop, requests, replies);
+    if served.is_err() {
+        let _ = host.kill();
+    }
+    let status = host.wait()?;
+    served?;
+    if !status.success() || (smoke && (desktop.rust_reads != 4 || desktop.fixture_reads == 0)) {
         return Err(io::Error::other(format!(
             "Native check failed (status={status}, fixture={}, Rust={})",
             desktop.fixture_reads, desktop.rust_reads

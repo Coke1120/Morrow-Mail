@@ -1,8 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 
-extern char *morrow_invoke(void *desktop, const char *request);
-extern void morrow_free(char *response);
+#include <signal.h>
 
 @interface MorrowWebView : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate,
                                       WKURLSchemeHandler, WKScriptMessageHandlerWithReply>
@@ -12,7 +11,6 @@ extern void morrow_free(char *response);
 @property(nonatomic, copy) NSString *preload;
 @property(nonatomic, copy) NSString *smoke;
 @property(nonatomic, strong) NSURL *entry;
-@property(nonatomic) void *desktop;
 @property(nonatomic) int status;
 - (void)fail:(NSString *)message;
 @end
@@ -46,7 +44,7 @@ extern void morrow_free(char *response);
     if (self.smoke.length) {
         __weak MorrowWebView *weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (weakSelf.desktop) [weakSelf fail:@"WKWebView smoke timed out"];
+            if (weakSelf.webView) [weakSelf fail:@"WKWebView smoke timed out"];
         });
     }
 }
@@ -56,7 +54,6 @@ extern void morrow_free(char *response);
         contentWorld:WKContentWorld.pageWorld];
     self.webView.navigationDelegate = nil;
     [self.webView stopLoading];
-    self.desktop = NULL;
     self.window.contentView = nil;
     self.webView = nil;
     [NSApp stop:nil];
@@ -111,7 +108,7 @@ extern void morrow_free(char *response);
 
 - (void)userContentController:(__unused WKUserContentController *)controller
     didReceiveScriptMessage:(WKScriptMessage *)message replyHandler:(void (^)(id, NSString *))reply {
-    if (!self.desktop || message.webView != self.webView || !message.frameInfo.mainFrame
+    if (!self.webView || message.webView != self.webView || !message.frameInfo.mainFrame
         || ![message.frameInfo.request.URL isEqual:self.entry]) {
         reply(nil, @"Unsupported channel");
         return;
@@ -126,11 +123,22 @@ extern void morrow_free(char *response);
         reply(nil, @"Invalid bridge request");
         return;
     }
-    NSString *request = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    char *response = morrow_invoke(self.desktop, request.UTF8String);
-    NSData *bytes = [[NSString stringWithUTF8String:response] dataUsingEncoding:NSUTF8StringEncoding];
-    morrow_free(response);
-    NSDictionary *result = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+    // The Rust parent answers one bounded fixture request per line.
+    if (fwrite(data.bytes, 1, data.length, stdout) != data.length
+        || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) {
+        reply(nil, @"Rust bridge failed");
+        return;
+    }
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length = getline(&line, &capacity, stdin);
+    NSData *bytes = length > 0 ? [NSData dataWithBytes:line length:(NSUInteger)length] : nil;
+    free(line);
+    id result = bytes ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil] : nil;
+    if (![result isKindOfClass:NSDictionary.class] || (!result[@"value"] && !result[@"error"])) {
+        reply(nil, @"Rust bridge failed");
+        return;
+    }
     reply(result[@"value"], result[@"error"]);
 }
 
@@ -138,14 +146,13 @@ extern void morrow_free(char *response);
     if (!self.smoke.length) return;
     [webView callAsyncJavaScript:self.smoke arguments:@{} inFrame:nil inContentWorld:WKContentWorld.pageWorld
         completionHandler:^(id result, NSError *error) {
-            if (!self.desktop) return;
+            if (!self.webView) return;
             if (error) {
-                [self fail:error.localizedDescription];
+                [self fail:error.userInfo[@"WKJavaScriptExceptionMessage"] ?: error.localizedDescription];
                 return;
             }
             self.status = 0;
-            printf("%s\n", [result description].UTF8String);
-            fflush(stdout);
+            fprintf(stderr, "%s\n", [result description].UTF8String);
             [self.window close];
         }];
 }
@@ -161,16 +168,27 @@ extern void morrow_free(char *response);
 
 @end
 
-int morrow_run(const char *root, const char *preload, const char *smoke, void *desktop) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "--smoke") != 0)) return 1;
+        signal(SIGPIPE, SIG_IGN);
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-            MorrowWebView *host = [MorrowWebView new];
-        host.root = [NSFileManager.defaultManager stringWithFileSystemRepresentation:root length:strlen(root)];
-        host.smoke = [NSString stringWithUTF8String:smoke];
-        host.desktop = desktop;
-        host.status = host.smoke.length ? 1 : 0;
-        host.preload = [NSString stringWithUTF8String:preload];
+        MorrowWebView *host = [MorrowWebView new];
+        host.root = [NSFileManager.defaultManager stringWithFileSystemRepresentation:argv[1]
+            length:strlen(argv[1])];
+        NSString *scripts = [host.root stringByAppendingPathComponent:@"rust/desktop-macos/src"];
+        host.preload = [NSString stringWithContentsOfFile:[scripts stringByAppendingPathComponent:@"preload.js"]
+            encoding:NSUTF8StringEncoding error:nil];
+        if (argc == 3) {
+            host.smoke = [NSString stringWithContentsOfFile:[scripts stringByAppendingPathComponent:@"smoke.js"]
+                encoding:NSUTF8StringEncoding error:nil];
+        }
+        if (!host.preload.length || (argc == 3 && !host.smoke.length)) {
+            fprintf(stderr, "Unable to read WKWebView fixture scripts\n");
+            return 1;
+        }
+        host.status = argc == 3 ? 1 : 0;
         app.delegate = host;
         [app run];
         return host.status;
