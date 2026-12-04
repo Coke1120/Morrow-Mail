@@ -2,12 +2,16 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { performance } = require("node:perf_hooks");
+const prefix = "morrow-cached-thread-";
+if (!process.versions.electron) {
+  require("./run-electron-mail-smoke.cjs")(__filename, prefix);
+  return;
+}
+const temp = require("./run-electron-mail-smoke.cjs").fixturePath(prefix);
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 const fixture = require("./mail-performance-fixture");
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-cached-thread-"));
 const file = path.join(temp, "mail.sqlite");
 const toggle = "MORROW_CACHED_MAIL_THREAD_RUST";
 const binary = process.env[toggle];
@@ -197,6 +201,5 @@ app.whenReady().then(run).catch(error => {
 }).finally(async () => {
   for (const window of BrowserWindow.getAllWindows()) window.destroy();
   await db.close();
-  fs.rmSync(temp, { recursive: true, force: true });
   app.exit(process.exitCode || 0);
 });

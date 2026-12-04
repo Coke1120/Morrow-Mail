@@ -9,7 +9,7 @@ On a development checkout with Electron's native dependencies installed, build a
 ```sh
 cargo build --release --locked --manifest-path rust/cached-mail-page/Cargo.toml
 MORROW_CACHED_MAIL_PAGE_RUST="$PWD/rust/cached-mail-page/target/release/morrow-cached-mail-page" \
-  node_modules/.bin/electron scripts/check-mail-retrieval-electron.cjs
+  node scripts/check-mail-retrieval-electron.cjs
 ```
 
 The check compares full IPC replies, verifies the renderer uses the helper, and reports warm-cache latency for 20 alternating 200-message requests per backend. The Rust timing includes process startup and reply serialization.
@@ -33,7 +33,7 @@ read. The thresholds bound the helper and leave the existing reply size intact.
 
 ```sh
 MORROW_CACHED_MAIL_THREAD_RUST="$PWD/rust/cached-mail-page/target/release/morrow-cached-mail-page" \
-  node_modules/.bin/electron scripts/check-cached-thread-electron.cjs
+  node scripts/check-cached-thread-electron.cjs
 ```
 
 The fixture opens the real renderer with its production preload and checks the
