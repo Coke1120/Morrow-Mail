@@ -7,18 +7,22 @@
                                       WKURLSchemeHandler, WKScriptMessageHandlerWithReply>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
+@property(nonatomic, strong) NSWindow *readerWindow;
+@property(nonatomic, strong) WKWebView *readerView;
+@property(nonatomic, strong) NSURL *readerEntry;
+@property(nonatomic) NSUInteger smokeReadersClosed;
 @property(nonatomic, copy) NSString *root;
 @property(nonatomic, copy) NSString *preload;
 @property(nonatomic, copy) NSString *smoke;
 @property(nonatomic, strong) NSURL *entry;
 @property(nonatomic) int status;
 - (void)fail:(NSString *)message;
+- (NSDictionary *)rustReply:(NSDictionary *)request;
 @end
 
 @implementation MorrowWebView
 
-- (void)applicationDidFinishLaunching:(__unused NSNotification *)notification {
-    self.entry = [NSURL URLWithString:@"morrow://local/renderer/index.html"];
+- (WKWebView *)makeWebView:(NSRect)frame {
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
     [config setURLSchemeHandler:self forURLScheme:@"morrow"];
@@ -28,17 +32,29 @@
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
     [config.userContentController addUserScript:script];
 
-    NSRect frame = NSMakeRect(0, 0, 1160, 760);
-    self.webView = [[WKWebView alloc] initWithFrame:frame configuration:config];
-    self.webView.navigationDelegate = self;
-    self.window = [[NSWindow alloc] initWithContentRect:frame
+    WKWebView *view = [[WKWebView alloc] initWithFrame:frame configuration:config];
+    view.navigationDelegate = self;
+    return view;
+}
+
+- (NSWindow *)makeWindow:(NSRect)frame view:(WKWebView *)view {
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
-    self.window.releasedWhenClosed = NO;
+    window.releasedWhenClosed = NO;
+    window.delegate = self;
+    window.contentView = view;
+    [window center];
+    return window;
+}
+
+- (void)applicationDidFinishLaunching:(__unused NSNotification *)notification {
+    self.entry = [NSURL URLWithString:@"morrow://local/renderer/index.html"];
+    self.readerEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=reader"]];
+    NSRect frame = NSMakeRect(0, 0, 1160, 760);
+    self.webView = [self makeWebView:frame];
+    self.window = [self makeWindow:frame view:self.webView];
     self.window.title = @"Morrow Mail — native fixture";
-    self.window.delegate = self;
-    self.window.contentView = self.webView;
-    [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [self.webView loadRequest:[NSURLRequest requestWithURL:self.entry]];
     if (self.smoke.length) {
@@ -49,12 +65,37 @@
     }
 }
 
-- (void)windowWillClose:(__unused NSNotification *)notification {
-    [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"morrow"
+- (void)openReader {
+    NSRect frame = NSMakeRect(0, 0, 900, 680);
+    self.readerView = [self makeWebView:frame];
+    self.readerWindow = [self makeWindow:frame view:self.readerView];
+    [self.readerWindow bind:NSTitleBinding toObject:self.readerView withKeyPath:@"title" options:nil];
+    [self.window addChildWindow:self.readerWindow ordered:NSWindowAbove];
+    [self.readerWindow makeKeyAndOrderFront:nil];
+    [self.readerView loadRequest:[NSURLRequest requestWithURL:self.readerEntry]];
+}
+
+- (void)releaseView:(WKWebView *)view fromWindow:(NSWindow *)window {
+    [view.configuration.userContentController removeScriptMessageHandlerForName:@"morrow"
         contentWorld:WKContentWorld.pageWorld];
-    self.webView.navigationDelegate = nil;
-    [self.webView stopLoading];
-    self.window.contentView = nil;
+    view.navigationDelegate = nil;
+    [view stopLoading];
+    window.contentView = nil;
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    if (notification.object == self.readerWindow) {
+        [self.readerWindow unbind:NSTitleBinding];
+        [self.window removeChildWindow:self.readerWindow];
+        [self releaseView:self.readerView fromWindow:self.readerWindow];
+        self.readerView = nil;
+        self.readerWindow = nil;
+        [self rustReply:@{@"source": @"readerClosed"}];
+        [self.window makeKeyWindow];
+        return;
+    }
+    [self.readerWindow close];
+    [self releaseView:self.webView fromWindow:self.window];
     self.webView = nil;
     [NSApp stop:nil];
     // Async WebKit callbacks can close the window while AppKit is waiting for an event.
@@ -68,9 +109,16 @@
     [self.window close];
 }
 
-- (void)webView:(__unused WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
+- (NSURL *)entryForView:(WKWebView *)view {
+    if (!view) return nil;
+    if (view == self.webView) return self.entry;
+    if (view == self.readerView) return self.readerEntry;
+    return nil;
+}
+
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
-    BOOL trusted = action.targetFrame.mainFrame && [action.request.URL isEqual:self.entry];
+    BOOL trusted = action.targetFrame.mainFrame && [action.request.URL isEqual:[self entryForView:webView]];
     decide(trusted ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 
@@ -91,7 +139,8 @@
         || [file hasPrefix:[self.root stringByAppendingString:@"/resources/"]];
     NSString *mime = mimeTypes[file.pathExtension];
     BOOL local = [url.host isEqualToString:@"local"] && !url.user && !url.password
-        && !url.port && !url.query && [task.request.HTTPMethod isEqualToString:@"GET"];
+        && !url.port && (!url.query || [url isEqual:self.readerEntry])
+        && [task.request.HTTPMethod isEqualToString:@"GET"];
     NSData *data = local && asset && mime ? [NSData dataWithContentsOfFile:file] : nil;
     if (!data) {
         [task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist
@@ -106,10 +155,27 @@
 
 - (void)webView:(__unused WKWebView *)webView stopURLSchemeTask:(__unused id<WKURLSchemeTask>)task {}
 
+- (NSDictionary *)rustReply:(NSDictionary *)request {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    if (!data) return nil;
+    // The Rust parent answers one bounded fixture request per line.
+    if (fwrite(data.bytes, 1, data.length, stdout) != data.length
+        || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) {
+        return nil;
+    }
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length = getline(&line, &capacity, stdin);
+    NSData *bytes = length > 0 ? [NSData dataWithBytes:line length:(NSUInteger)length] : nil;
+    free(line);
+    id result = bytes ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil] : nil;
+    return [result isKindOfClass:NSDictionary.class] ? result : nil;
+}
+
 - (void)userContentController:(__unused WKUserContentController *)controller
     didReceiveScriptMessage:(WKScriptMessage *)message replyHandler:(void (^)(id, NSString *))reply {
-    if (!self.webView || message.webView != self.webView || !message.frameInfo.mainFrame
-        || ![message.frameInfo.request.URL isEqual:self.entry]) {
+    NSURL *entry = [self entryForView:message.webView];
+    if (!entry || !message.frameInfo.mainFrame || ![message.frameInfo.request.URL isEqual:entry]) {
         reply(nil, @"Unsupported channel");
         return;
     }
@@ -123,22 +189,19 @@
         reply(nil, @"Invalid bridge request");
         return;
     }
-    // The Rust parent answers one bounded fixture request per line.
-    if (fwrite(data.bytes, 1, data.length, stdout) != data.length
-        || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) {
+    BOOL reader = message.webView == self.readerView;
+    if (!reader && self.smoke.length && [message.body[@"channel"] isEqual:@"reader:smokeStatus"]) {
+        reply(@(self.smokeReadersClosed), nil);
+        return;
+    }
+    NSDictionary *result = [self rustReply:@{
+        @"source": reader ? @"reader" : @"main", @"request": message.body
+    }];
+    if (!result[@"value"] && !result[@"error"]) {
         reply(nil, @"Rust bridge failed");
         return;
     }
-    char *line = NULL;
-    size_t capacity = 0;
-    ssize_t length = getline(&line, &capacity, stdin);
-    NSData *bytes = length > 0 ? [NSData dataWithBytes:line length:(NSUInteger)length] : nil;
-    free(line);
-    id result = bytes ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil] : nil;
-    if (![result isKindOfClass:NSDictionary.class] || (!result[@"value"] && !result[@"error"])) {
-        reply(nil, @"Rust bridge failed");
-        return;
-    }
+    if ([result[@"openReader"] boolValue]) [self openReader];
     reply(result[@"value"], result[@"error"]);
     if (result[@"syncStatus"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowFixtureSyncStatus(data)"
@@ -151,9 +214,18 @@
     if (!self.smoke.length) return;
     [webView callAsyncJavaScript:self.smoke arguments:@{} inFrame:nil inContentWorld:WKContentWorld.pageWorld
         completionHandler:^(id result, NSError *error) {
-            if (!self.webView) return;
+            if (![self entryForView:webView]) return;
             if (error) {
                 [self fail:error.userInfo[@"WKJavaScriptExceptionMessage"] ?: error.localizedDescription];
+                return;
+            }
+            if (webView == self.readerView) {
+                [self.readerWindow performClose:nil];
+                if (self.readerWindow) {
+                    [self fail:@"Native Reader did not close"];
+                    return;
+                }
+                self.smokeReadersClosed++;
                 return;
             }
             self.status = 0;
@@ -162,13 +234,23 @@
         }];
 }
 
-- (void)webView:(__unused WKWebView *)webView didFailProvisionalNavigation:(__unused WKNavigation *)navigation
-    withError:(NSError *)error {
-    [self fail:error.localizedDescription];
+- (void)view:(WKWebView *)webView failed:(NSString *)error {
+    if (![self entryForView:webView]) return;
+    if (webView == self.readerView && !self.smoke.length) {
+        fprintf(stderr, "%s\n", error.UTF8String);
+        [self.readerWindow close];
+        return;
+    }
+    [self fail:error];
 }
 
-- (void)webViewWebContentProcessDidTerminate:(__unused WKWebView *)webView {
-    [self fail:@"WKWebView content process exited"];
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(__unused WKNavigation *)navigation
+    withError:(NSError *)error {
+    [self view:webView failed:error.localizedDescription];
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    [self view:webView failed:@"WKWebView content process exited"];
 }
 
 @end

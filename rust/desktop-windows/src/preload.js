@@ -1,4 +1,6 @@
-if (window === window.top && location.href === "https://morrow.localhost/renderer/index.html") {
+const mainEntry = "https://morrow.localhost/renderer/index.html";
+const readerEntry = mainEntry + "?role=reader";
+if (window === window.top && (location.href === mainEntry || location.href === readerEntry)) {
   const pending = new Map();
   let nextId = 0;
 
@@ -28,6 +30,8 @@ if (window === window.top && location.href === "https://morrow.localhost/rendere
           pending.set(id, { resolve, reject });
         });
       },
+      openReaderWindow: seed => window.morrow.invoke("reader:open", seed),
+      pullReaderSeed: () => window.morrow.invoke("reader:pullSeed"),
       on: installFixtureEvents(),
     }),
   });

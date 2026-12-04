@@ -15,17 +15,21 @@ use std::{
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    platform::run_return::EventLoopExtRunReturn,
-    window::WindowBuilder,
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    platform::{
+        run_return::EventLoopExtRunReturn,
+        windows::{WindowBuilderExtWindows, WindowExtWindows},
+    },
+    window::{Window, WindowBuilder},
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use wry::{
     http::{Method, Request, Response},
-    NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtWindows,
+    NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
 };
 
 const ENTRY: &str = "https://morrow.localhost/renderer/index.html";
+const READER_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=reader";
 const EVENTS: &str = include_str!("../../desktop-fixture/events.js");
 const PRELOAD: &str = include_str!("preload.js");
 const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
@@ -38,7 +42,8 @@ fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, V
     if request.method() != Method::GET
         || uri.scheme_str() != Some("morrow")
         || uri.authority()?.as_str() != "localhost"
-        || uri.query().is_some()
+        || (uri.query().is_some()
+            && (uri.path() != "/renderer/index.html" || uri.query() != Some("role=reader")))
     {
         return None;
     }
@@ -87,6 +92,63 @@ fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'stati
     response
         .body(Cow::Owned(body))
         .expect("fixed asset headers")
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Main,
+    Reader(u64),
+}
+
+enum HostEvent {
+    Bridge(Source, u64, String),
+    ReaderTitle(u64, String),
+}
+
+struct Reader {
+    generation: u64,
+    webview: WebView,
+    window: Window,
+}
+
+fn build_webview(
+    context: &mut WebContext,
+    window: &Window,
+    root: PathBuf,
+    preload: &str,
+    proxy: EventLoopProxy<HostEvent>,
+    source: Source,
+) -> wry::Result<WebView> {
+    let entry = match source {
+        Source::Main => ENTRY,
+        Source::Reader(_) => READER_ENTRY,
+    };
+    let title_proxy = proxy.clone();
+    WebViewBuilder::new_with_web_context(context)
+        .with_https_scheme(true)
+        .with_browser_accelerator_keys(false)
+        .with_devtools(false)
+        .with_custom_protocol("morrow".into(), move |_, request| {
+            asset_response(&root, request)
+        })
+        .with_initialization_script(preload)
+        .with_navigation_handler(move |url| url == entry)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_document_title_changed_handler(move |title| {
+            if let Source::Reader(generation) = source {
+                let _ = title_proxy.send_event(HostEvent::ReaderTitle(generation, title));
+            }
+        })
+        .with_ipc_handler(move |request| {
+            // Wry subscribes to CoreWebView2.WebMessageReceived on this view's top document.
+            if request.uri() == entry && request.body().len() <= 8300 {
+                if let Ok((id, body)) = serde_json::from_str(request.body()) {
+                    let _ = proxy.send_event(HostEvent::Bridge(source, id, body));
+                }
+            }
+        })
+        .with_url(entry.replacen("https://morrow.", "morrow://", 1))
+        .build(window)
 }
 
 fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Result<()> {
@@ -205,7 +267,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(directory) = upgrade {
         upgrade_fixture(&executable, &directory, smoke)?;
     }
-    let mut event_loop = EventLoopBuilder::<(u64, String)>::with_user_event().build();
+    let mut event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Morrow Mail — native fixture")
         .with_inner_size(LogicalSize::new(1160, 760))
@@ -222,31 +284,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         String::new()
     };
     let preload = format!("(() => {{\n{EVENTS}\n{smoke_script}\n{PRELOAD}\n}})();");
-    let webview = WebViewBuilder::new_with_web_context(&mut context)
-        .with_https_scheme(true)
-        .with_browser_accelerator_keys(false)
-        .with_devtools(false)
-        .with_custom_protocol("morrow".into(), move |_, request| {
-            asset_response(&root, request)
-        })
-        .with_initialization_script(preload)
-        .with_navigation_handler(|url| url == ENTRY)
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_ipc_handler(move |request| {
-            // Wry's WebView2 callback comes from CoreWebView2.WebMessageReceived (the top document).
-            if request.uri() == ENTRY && request.body().len() <= 8300 {
-                if let Ok(message) = serde_json::from_str(request.body()) {
-                    let _ = proxy.send_event(message);
-                }
-            }
-        })
-        .with_url("morrow://localhost/renderer/index.html")
-        .build(&window)?;
+    let webview = build_webview(
+        &mut context,
+        &window,
+        root.clone(),
+        &preload,
+        proxy.clone(),
+        Source::Main,
+    )?;
+    let mut reader: Option<Reader> = None;
+    let mut generation = 0;
+    let mut smoke_readers_closed = 0;
+    let close_reader = |reader: &mut Option<Reader>, desktop: &mut Desktop| {
+        drop(reader.take());
+        desktop.close_reader();
+        window.set_focus();
+        let _ = webview.focus();
+    };
     println!("WebView2 Runtime: {}", wry::webview_version()?);
     let deadline = smoke.then(|| Instant::now() + Duration::from_secs(30));
     let mut result: Result<String, String> =
         Err("WebView2 window closed before smoke completed".to_owned());
-    let exit_code = event_loop.run_return(|event, _, control| {
+    let exit_code = event_loop.run_return(|event, target, control| {
         *control = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         if deadline.is_some_and(|time| Instant::now() >= time) {
             result = Err("WebView2 smoke timed out".into());
@@ -256,25 +315,87 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
+                window_id,
                 ..
-            } => {
-                *control = ControlFlow::Exit;
+            } if window_id == window.id() => *control = ControlFlow::Exit,
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                window_id,
+                ..
+            } if reader.as_ref().is_some_and(|child| child.window.id() == window_id) => {
+                close_reader(&mut reader, &mut desktop);
             }
-            Event::UserEvent((0, body)) if smoke => {
-                result = serde_json::from_str(&body)
-                    .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
-                *control = ControlFlow::Exit;
+            Event::UserEvent(HostEvent::ReaderTitle(generation, title)) => {
+                if let Some(child) = reader.as_ref().filter(|child| child.generation == generation) {
+                    child.window.set_title(&title);
+                }
             }
-            Event::UserEvent((id, body)) if id != 0 => {
-                let mut reply = desktop.reply(&body);
-                let sync_status = reply
-                    .as_object_mut()
-                    .and_then(|reply| reply.remove("syncStatus"));
+            Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
+                let from_reader = match source {
+                    Source::Main => false,
+                    Source::Reader(generation) => {
+                        if !reader.as_ref().is_some_and(|child| child.generation == generation) {
+                            return;
+                        }
+                        true
+                    }
+                };
+                if id == 0 {
+                    if smoke {
+                        let outcome: Result<String, String> = serde_json::from_str(&body)
+                            .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
+                        if from_reader && outcome.is_ok() {
+                            close_reader(&mut reader, &mut desktop);
+                            smoke_readers_closed += 1;
+                        } else {
+                            result = outcome;
+                            *control = ControlFlow::Exit;
+                        }
+                    }
+                    return;
+                }
+                let (reply_view, mut reply) = if from_reader {
+                    (
+                        &reader.as_ref().expect("current Reader generation").webview,
+                        desktop.reply_reader(&body),
+                    )
+                } else {
+                    let mut reply = if smoke && body == r#"{"channel":"reader:smokeStatus","payload":null}"# {
+                        serde_json::json!({ "value": smoke_readers_closed })
+                    } else {
+                        desktop.reply(&body)
+                    };
+                    if reply.as_object_mut().and_then(|reply| reply.remove("openReader")).is_some() {
+                        generation += 1;
+                        let opened = (|| -> Result<Reader, Box<dyn std::error::Error>> {
+                            let window = WindowBuilder::new()
+                                .with_owner_window(window.hwnd())
+                                .with_title("Message — Morrow Mail")
+                                .with_inner_size(LogicalSize::new(900, 680))
+                                .build(target)?;
+                            let webview = build_webview(
+                                &mut context, &window, root.clone(), &preload, proxy.clone(),
+                                Source::Reader(generation),
+                            )?;
+                            window.set_focus();
+                            Ok(Reader { generation, webview, window })
+                        })();
+                        match opened {
+                            Ok(child) => reader = Some(child),
+                            Err(error) => {
+                                desktop.close_reader();
+                                reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
+                            }
+                        }
+                    }
+                    (&webview, reply)
+                };
+                let sync_status = reply.as_object_mut().and_then(|reply| reply.remove("syncStatus"));
                 let mut script = format!("window.__morrowFixtureReply({id}, {reply});");
                 if let Some(data) = sync_status {
                     script.push_str(&format!("window.__morrowFixtureSyncStatus({data});"));
                 }
-                if let Err(error) = webview.evaluate_script(&script) {
+                if let Err(error) = reply_view.evaluate_script(&script) {
                     result = Err(error.to_string());
                     *control = ControlFlow::Exit;
                 }
@@ -282,6 +403,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     });
+    drop(reader);
     drop(webview);
     drop(window);
     drop(context);
