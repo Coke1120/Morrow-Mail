@@ -65,14 +65,29 @@ Use a trusted checkout on macOS ARM64 with native Node.js, Rust, the Rust standa
 
 ```sh
 install_dir=$(mktemp -d "${TMPDIR%/}/morrow-install-XXXXXX")
+npm ci
 node rust/desktop-macos/package-dev.js "$install_dir/Morrow-Mail-Rust-Dev-macos-arm64.zip"
 mkdir "$install_dir/Applications"
 ditto -x -k "$install_dir/Morrow-Mail-Rust-Dev-macos-arm64.zip" "$install_dir/Applications"
 ```
 
-Open `Morrow Mail Rust Dev.app` from the new Applications directory. The app uses the bundled Rust executables, native WKWebView adapter and renderer resources. Node.js is a build dependency only. The ZIP is for local development and has no Developer ID signature or notarization. Project, renderer and Rust third-party notices are in `Contents/Resources/licenses`.
+Open `Morrow Mail Rust Dev.app` from the new Applications directory. The app uses the bundled Rust executables, native WKWebView adapter and renderer resources. The desktop launcher runs without Node.js. The ZIP is for local development and has no Developer ID signature or notarization. Project, renderer and Rust third-party notices are in `Contents/Resources/licenses`.
 
 From any working directory, run the bundled executable with no arguments to browse the fixture, pass `--smoke` to run the native checks, or pass `--dev-profile "$profile"` for the synthetic theme and optional Local Folders archive. The ZIP includes the Local Folders helper. The bundle supplies the default resource root. An explicit root still overrides it.
+
+### Check MCP from the installed ARM64 bundle
+
+Run the existing stdio adapter in `Contents/MacOS/morrow-mcp.cjs` with Node.js 20+.
+It uses the adjacent Rust helper for initialize and ping. Data operations still
+require an existing grant and a running compatible loopback bridge. The development
+desktop serves its synthetic WebView fixture.
+
+With Node.js 24 and the checkout dependencies, test the extracted adapter against
+a disposable profile and a real loopback bridge:
+
+```sh
+node scripts/check-mcp.js --native-adapter "$install_dir/Applications/Morrow Mail Rust Dev.app/Contents/MacOS/morrow-mcp.cjs"
+```
 
 ### Opt in with the installed ARM64 bundle
 

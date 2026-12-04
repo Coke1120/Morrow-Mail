@@ -4,6 +4,7 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { bundle } = require("../../scripts/bundle-mcp");
 const { generateFeatureCatalog } = require("../../scripts/check-boot-path/feature-catalog");
 
 const root = path.resolve(__dirname, "../..");
@@ -84,11 +85,13 @@ try {
   copy(path.join(rustDocs, "COPYRIGHT-library.html"), path.join(standard, "COPYRIGHT-library.html"));
   fs.cpSync(path.join(rustDocs, "licenses"), path.join(standard, "licenses"), { recursive: true });
   fs.writeFileSync(path.join(licenses, "README.txt"),
-    "The repository notices also describe the Electron distribution. This Rust development bundle contains no Electron/Chromium or npm runtime packages.\n");
+    "The repository notices also describe the Electron distribution. The Rust desktop uses native WebKit. The standalone MCP adapter includes its npm license notices.\n");
 
   build("desktop-macos", ["morrow-desktop-macos", "morrow-template-list"], macos, licenses);
   build("local-folder-list", ["morrow-local-folder-list"], macos, licenses);
   build("startup-upgrade-fixture", ["morrow-startup-upgrade-fixture"], macos, licenses);
+  build("mcp-initialize", ["morrow-mcp-initialize"], macos, licenses);
+  bundle(path.join(macos, "morrow-mcp.cjs"), { nativeDevelopment: true });
   fs.writeFileSync(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
