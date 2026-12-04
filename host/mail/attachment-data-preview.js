@@ -2,7 +2,8 @@
 
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
 const { execFile } = require("node:child_process");
-const { isAbsolute } = require("node:path");
+const { statSync } = require("node:fs");
+const { isAbsolute, join } = require("node:path");
 const { pipeline } = require("node:stream/promises");
 const kind = require("../../shared/attachment-data-kind");
 const { crc32 } = require("./zip-bytes");
@@ -187,6 +188,20 @@ async function directory(raw, useHelper) {
     directoryEntry(entry, checksums?.[entry.checksumIndex])) };
 }
 
+function zipDirectoryExecutable() {
+  const configured = process.env.MORROW_RUST_ZIP_DIRECTORY;
+  if (configured !== undefined) return isAbsolute(configured) ? configured : undefined;
+  if (!process.versions.electron || !isAbsolute(process.resourcesPath || "") || !require("electron").app.isPackaged) return;
+
+  const name = process.platform === "win32" ? "morrow-zip-directory.exe" : "morrow-zip-directory";
+  const bundled = join(process.resourcesPath, "morrow-rust", name);
+  try {
+    if (statSync(bundled, { throwIfNoEntry: false })?.isFile()) return bundled;
+  } catch {
+    // An inaccessible bundled helper leaves the JavaScript parser in charge.
+  }
+}
+
 async function rustDirectory(raw, executable, signal) {
   let child;
   const response = new Promise((resolve, reject) => {
@@ -272,9 +287,9 @@ async function parse(raw, type, signal) {
   if (active >= 2) throw invalid("Two attachment previews are already loading. Try again shortly.");
   active += 1;
   try {
-    const executable = type === "zip" && process.env.MORROW_RUST_ZIP_DIRECTORY;
+    const executable = type === "zip" && zipDirectoryExecutable();
     let deadline;
-    if (executable && isAbsolute(executable)) {
+    if (executable) {
       deadline = performance.now() + PREVIEW_MS;
       const reply = await rustDirectory(raw, executable, signal);
       signal.throwIfAborted();
