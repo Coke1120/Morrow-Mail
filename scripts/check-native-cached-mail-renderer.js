@@ -56,6 +56,8 @@
   const compact = nativeCacheElectronCases.find(test => test.channel === compactChannel).reply;
   const chipsChannel = "morrow:configGetShowFolderChips";
   const showChips = nativeCacheElectronCases.find(test => test.channel === chipsChannel).reply;
+  const hiddenChannel = "morrow:configGetMailHiddenColumns";
+  const senderShown = !nativeCacheElectronCases.find(test => test.channel === hiddenChannel).reply.includes("sender");
   const chipStrip = document.querySelector("#list-chips");
   const chip = label => [...chipStrip.querySelectorAll("button.chip")].find(button => button.textContent === label);
   const checkCurrentChip = label => {
@@ -95,6 +97,8 @@
       assert(await morrow.invoke(chipsChannel) === showChips, "Standalone Reader folder chips reply differs from Electron");
       assert(await reject(layoutChannel) === "Unsupported channel",
         "Standalone Reader accepted the Mail layout channel");
+      assert(await reject(hiddenChannel) === "Unsupported channel",
+        "Standalone Reader accepted the hidden columns channel");
       const seed = await morrow.pullReaderSeed();
       assert(seed.accountId === scope.accountId && seed.messageId === "a" &&
         document.title === "First — Morrow Mail", "Standalone Reader identity mismatch");
@@ -119,6 +123,8 @@
       assert(JSON.stringify(canonical(native)) === JSON.stringify(canonical(reply)),
         `Electron parity mismatch for ${channel} ${JSON.stringify(params)}`);
     }
+    assert(await morrow.invoke("morrow:configSetMailHiddenColumns", senderShown ? ["sender"] : [])
+      .then(() => "", failure => failure.message) === "Unsupported channel", "Native hidden columns accepted a write");
     const shell = document.querySelector("#shell");
     const layoutMenu = document.querySelector("#mail-view-open");
     await wait(() => shell.dataset.mailLayout === readingLayout.layout &&
@@ -155,6 +161,12 @@
     assert(rows.map(row => row.closest("[data-email-id]").dataset.emailId).join() === "c,b,a" &&
       rows[1].textContent.includes("次序 📬") &&
       rows.every(row => row.getBoundingClientRect().width > 0), "Visible order or Unicode did not match");
+    for (const [column, visible] of [["sender", senderShown], ["date", true], ["recipient", true], ["subject", true]]) {
+      const header = document.querySelector(`#message-list .mail-list-columns [data-sort-key="${column}"] button`);
+      assert(header?.checkVisibility() === visible && rows.every(row =>
+        (row.querySelector(`[data-mail-column="${column}"]`)?.checkVisibility() ?? false) === visible),
+      `Unexpected ${column} visibility in the Mail header or rows`);
+    }
     assert(typeof showChips === "boolean" && chipStrip.checkVisibility() === showChips,
       "Mail did not restore folder chip visibility");
     if (showChips) {
