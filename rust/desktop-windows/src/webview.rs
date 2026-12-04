@@ -1,0 +1,194 @@
+use crate::templates::Desktop;
+use std::{
+    borrow::Cow,
+    env, fs,
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    platform::run_return::EventLoopExtRunReturn,
+    window::WindowBuilder,
+};
+use wry::{
+    http::{Method, Request, Response},
+    NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtWindows,
+};
+
+const ENTRY: &str = "https://morrow.localhost/renderer/index.html";
+const PRELOAD: &str = include_str!("preload.js");
+const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
+
+fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, Vec<u8>)> {
+    let uri = request.uri();
+    if request.method() != Method::GET
+        || uri.scheme_str() != Some("morrow")
+        || uri.authority()?.as_str() != "localhost"
+        || uri.query().is_some()
+    {
+        return None;
+    }
+    let path = Path::new(uri.path().strip_prefix('/')?);
+    let mut parts = path.components();
+    let Component::Normal(directory) = parts.next()? else {
+        return None;
+    };
+    if !matches!(directory.to_str()?, "renderer" | "resources" | "shared")
+        || !parts.all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let file = root.join(path).canonicalize().ok()?;
+    if !file.starts_with(root.join(directory)) {
+        return None;
+    }
+    let mime = match file.extension()?.to_str()? {
+        "html" => "text/html; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "woff2" => "font/woff2",
+        _ => return None,
+    };
+    Some((mime, fs::read(file).ok()?))
+}
+
+fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let mut response = Response::builder();
+    let body = if let Some((mime, bytes)) = read_asset(root, request) {
+        response = response
+            .header("Content-Type", mime)
+            .header("X-Content-Type-Options", "nosniff")
+            .header(
+                "Content-Security-Policy",
+                "frame-src 'none'; img-src 'self' data: blob:; form-action 'none'",
+            );
+        bytes
+    } else {
+        response = response.status(404);
+        Vec::new()
+    };
+    response
+        .body(Cow::Owned(body))
+        .expect("fixed asset headers")
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let usage = "usage: morrow-desktop-windows REPO_ROOT [--smoke]";
+    let mut args = env::args_os().skip(1);
+    let root = args
+        .next()
+        .map(PathBuf::from)
+        .ok_or(usage)?
+        .canonicalize()?;
+    let smoke = match args.next().as_deref() {
+        None => false,
+        Some(flag) if flag == "--smoke" && args.next().is_none() => true,
+        _ => return Err(usage.into()),
+    };
+    if !root.join("renderer/features-catalog.js").is_file() {
+        return Err("Generate the features catalog before opening the renderer".into());
+    }
+    let templates = env::current_exe()?.with_file_name("morrow-template-list.exe");
+    if !templates.is_file() {
+        return Err("Build both binaries in rust/desktop-windows".into());
+    }
+
+    let mut desktop = Desktop::new(templates);
+    let mut event_loop = EventLoopBuilder::<(u64, String)>::with_user_event().build();
+    let window = WindowBuilder::new()
+        .with_title("Morrow Mail — native fixture")
+        .with_inner_size(LogicalSize::new(1160, 760))
+        .build(&event_loop)?;
+    let profile = tempfile::Builder::new()
+        .prefix("morrow-webview2-")
+        .tempdir()?;
+    println!("WebView2 fixture profile: {}", profile.path().display());
+    let mut context = WebContext::new(Some(profile.path().to_owned()));
+    let proxy = event_loop.create_proxy();
+    let preload = if smoke {
+        format!("async function runTemplatesSmoke() {{\n{SMOKE}\n}}\n{PRELOAD}")
+    } else {
+        PRELOAD.to_owned()
+    };
+    let webview = WebViewBuilder::new_with_web_context(&mut context)
+        .with_https_scheme(true)
+        .with_browser_accelerator_keys(false)
+        .with_devtools(false)
+        .with_custom_protocol("morrow".into(), move |_, request| {
+            asset_response(&root, request)
+        })
+        .with_initialization_script(preload)
+        .with_navigation_handler(|url| url == ENTRY)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_ipc_handler(move |request| {
+            // Wry's WebView2 callback comes from CoreWebView2.WebMessageReceived (the top document).
+            if request.uri() == ENTRY && request.body().len() <= 8300 {
+                if let Ok(message) = serde_json::from_str(request.body()) {
+                    let _ = proxy.send_event(message);
+                }
+            }
+        })
+        .with_url("morrow://localhost/renderer/index.html")
+        .build(&window)?;
+    println!("WebView2 Runtime: {}", wry::webview_version()?);
+    let deadline = smoke.then(|| Instant::now() + Duration::from_secs(30));
+    let mut result: Result<String, String> =
+        Err("WebView2 window closed before smoke completed".to_owned());
+    let exit_code = event_loop.run_return(|event, _, control| {
+        *control = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        if deadline.is_some_and(|time| Instant::now() >= time) {
+            result = Err("WebView2 smoke timed out".into());
+            *control = ControlFlow::Exit;
+            return;
+        }
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control = ControlFlow::Exit;
+            }
+            Event::UserEvent((0, body)) if smoke => {
+                result = serde_json::from_str(&body)
+                    .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
+                *control = ControlFlow::Exit;
+            }
+            Event::UserEvent((id, body)) if id != 0 => {
+                let reply = desktop.reply(&body);
+                if let Err(error) =
+                    webview.evaluate_script(&format!("window.__morrowFixtureReply({id}, {reply})"))
+                {
+                    result = Err(error.to_string());
+                    *control = ControlFlow::Exit;
+                }
+            }
+            _ => {}
+        }
+    });
+    drop(webview);
+    drop(window);
+    drop(context);
+
+    let (fixture_reads, rust_reads) = desktop.counts();
+    if exit_code != 0 {
+        return Err(format!("Native window exited with status {exit_code}").into());
+    }
+    if smoke {
+        println!("WebView2 {}", result?);
+        if rust_reads != 4 || fixture_reads == 0 {
+            return Err(format!(
+                "Native reply counts differ (fixture={fixture_reads}, Rust={rust_reads})"
+            )
+            .into());
+        }
+    }
+    println!(
+        "WebView2 closed; fixture replies={fixture_reads}, Rust Templates replies={rust_reads}"
+    );
+    Ok(())
+}

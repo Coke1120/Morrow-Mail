@@ -43,4 +43,4 @@ assert(await rejection("mail:listTemplates", { accountId: "x".repeat(4096) }) ==
   "Oversized bridge request admitted");
 assert(await rejection("mail:saveTemplate", {}) === "Unsupported channel", "Write admitted");
 assert(await rejection("morrow:configGetUnknown", {}) === "Unsupported channel", "Unknown read admitted");
-return "WKWebView Templates: visible rows, Unicode/HTML preview, empty list, mailbox error, invalid mailbox and rejected unsupported channels";
+return "Templates: visible rows, Unicode/HTML preview, empty list, mailbox error, invalid mailbox and rejected unsupported channels";
