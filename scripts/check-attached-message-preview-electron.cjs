@@ -239,7 +239,8 @@ app.whenReady().then(async () => {
     ran: document.body.dataset.previewRan || null,
   })`);
   assert.deepEqual(venueView.headers.slice(0, 2), ['"Reservations" <venue@fixture.invalid>', "Original venue booking"]);
-  assert.equal(venueView.headers[2], await run(shell, 'shownWhen("2026-12-03T02:30:00.000Z", true)'));
+  assert.ok(venueView.headers[2].trim(), "The attached email date should be visible.");
+  assert.equal(venueView.headers[2], await run(shell, 'shownWhen(new Date("2026-12-03T02:30:00.000Z"), true)'));
   assert.match(venueView.body, /Gate opens at 09:30/);
   assert.doesNotMatch(venueView.body, /Nested private body|Not part of the body|Do not open/);
   assert.deepEqual(venueView.names, ["Room café.txt", "nested.eml"]);
@@ -288,6 +289,14 @@ app.whenReady().then(async () => {
   assert.equal(feature.title, "Attached email preview");
   if (compareDate) dateRuns.length = 0;
   const dateSamples = await checkDates(shell);
+  await close(shell);
+  await open(shell, dateRow);
+  for (const [, filename] of dateFiles.slice(1)) {
+    await preview(shell, filename);
+    await wait(shell, `!${panel}.hidden`);
+    assert.equal(await run(shell, `${panel}.querySelectorAll("dd")[2].textContent`), "Unknown date", filename);
+    await close(shell);
+  }
   assert.deepEqual(db.selectMessages({ accountId, folderId: "INBOX", limit: 20 }), before);
   assert.deepEqual([attempted, outbound, writes], [[], [], []]);
   for (const win of BrowserWindow.getAllWindows()) win.destroy();
