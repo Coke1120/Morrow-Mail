@@ -18,8 +18,19 @@ Run the same binary without `--smoke` to browse the fixture. Click Templates in 
 
 The smoke test reads the saved theme from the checked-in synthetic `rust/desktop-fixture/profile/settings.json`. It checks that the renderer applies the theme, that theme writes are rejected, and that sync events and unsubscribes reach the renderer. It clicks the real Templates controls, checks the two rows, Unicode subject and formatted preview, and verifies the existing mailbox and bridge errors. It closes the native window and checks the Rust helper reply count separately from the shell fixture count. The existing Electron launcher and package configuration still own regular app startup.
 
+To open a development window with a synthetic saved theme, use `--dev-profile` on its own:
+
+```sh
+temp_dir=${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}
+profile=$(mktemp -d "${temp_dir%/}/morrow-dev-profile-XXXXXX")
+printf '%s\n' '{"theme":"dark"}' > "$profile/settings.json"
+rust/desktop-macos/target/debug/morrow-desktop-macos "$PWD" --dev-profile "$profile"
+```
+
+Use an absolute, direct child of the OS temporary directory named `morrow-dev-profile-*`. The launcher reads `theme` (`light` or `dark`) from a regular `settings.json` up to 4 KiB. Links and invalid settings stop startup. The fixture opens the file read-only.
+
 ## Run a relocated development bundle
 
 Place `morrow-desktop-macos`, `morrow-template-list` and the Cargo-built `morrow-webview` adapter together in the app's `Contents/MacOS` directory. Copy `renderer/`, `shared/`, `resources/`, `rust/desktop-fixture/` and `rust/desktop-macos/src/preload.js` into `Contents/Resources` with their checkout-relative paths. Use `morrow-desktop-macos` as the bundle's `CFBundleExecutable`.
 
-From any working directory, run the bundled executable with no arguments to browse the fixture, or pass `--smoke` to run the native checks. The bundle supplies the default resource root. An explicit root still overrides it.
+From any working directory, run the bundled executable with no arguments to browse the fixture, pass `--smoke` to run the native checks, or pass `--dev-profile "$profile"` to load a synthetic theme. The bundle supplies the default resource root. An explicit root still overrides it.

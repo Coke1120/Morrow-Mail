@@ -1,0 +1,313 @@
+use serde::Deserialize;
+use std::{
+    env,
+    ffi::OsString,
+    fs::File,
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+};
+
+const SETTINGS: &str = "settings.json";
+const MAX_SETTINGS_BYTES: u64 = 4096;
+
+pub enum LaunchMode {
+    Default,
+    Smoke,
+    DevProfile(PathBuf),
+}
+
+impl LaunchMode {
+    pub fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Self> {
+        match (args.next().as_deref(), args.next(), args.next()) {
+            (None, None, None) => Some(Self::Default),
+            (Some(flag), None, None) if flag == "--smoke" => Some(Self::Smoke),
+            (Some(flag), Some(dir), None) if flag == "--dev-profile" => {
+                let path = PathBuf::from(dir);
+                path.is_absolute().then_some(Self::DevProfile(path))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    theme: Theme,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Theme {
+    Light,
+    Dark,
+}
+
+pub fn read_theme(directory: &Path) -> io::Result<&'static str> {
+    let temp: PathBuf = env::temp_dir().components().collect();
+    let invalid_path = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--dev-profile needs an absolute morrow-dev-profile-* child of the OS temporary directory",
+        )
+    };
+    let name = match directory.strip_prefix(&temp).map(Path::components) {
+        Ok(mut parts) => match (parts.next(), parts.next()) {
+            (Some(Component::Normal(name)), None) if temp.is_absolute() => {
+                name.to_str().ok_or_else(invalid_path)?
+            }
+            _ => return Err(invalid_path()),
+        },
+        Err(_) => return Err(invalid_path()),
+    };
+    if !name
+        .strip_prefix("morrow-dev-profile-")
+        .is_some_and(|suffix| !suffix.is_empty())
+        || name.contains(['\0', ':'])
+        || name.ends_with(['.', ' '])
+    {
+        return Err(invalid_path());
+    }
+
+    let mut bytes = Vec::new();
+    open_settings(&temp, name)?
+        .take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Dev profile settings exceed 4096 bytes",
+        ));
+    }
+    let settings: Settings = serde_json::from_slice(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Dev profile settings require a light or dark theme",
+        )
+    })?;
+    Ok(match settings.theme {
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+    })
+}
+
+#[cfg(unix)]
+fn open_settings(temp: &Path, name: &str) -> io::Result<File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let temp = open(temp, flags | OFlags::DIRECTORY, Mode::empty())?;
+    let profile = openat(&temp, name, flags | OFlags::DIRECTORY, Mode::empty())?;
+    // A FIFO must not block before the regular-file check on the opened descriptor.
+    let file = File::from(openat(
+        &profile,
+        SETTINGS,
+        flags | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(invalid_file());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_settings(temp: &Path, name: &str) -> io::Result<File> {
+    use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
+    use cap_std::fs::{Dir, MetadataExt as _, OpenOptions, OpenOptionsExt as _};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let temp = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(temp)?;
+    let metadata = temp.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid_file());
+    }
+    // cap-std opens each name relative to the existing directory handle via NtCreateFile.
+    let profile = Dir::from_std_file(temp).open_dir_nofollow(name)?;
+    if profile.dir_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid_file());
+    }
+    let file = profile.open_with(
+        SETTINGS,
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .follow(FollowSymlinks::No)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+    )?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.nlink() != 1
+    {
+        return Err(invalid_file());
+    }
+    Ok(file.into_std())
+}
+
+fn invalid_file() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Dev profile requires a regular settings.json and no links",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::templates::Desktop;
+    use serde_json::json;
+    use std::fs;
+
+    fn profile() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap()
+    }
+
+    #[test]
+    fn launch_modes_are_exclusive() {
+        let parse = |args: &[&str]| LaunchMode::parse(args.iter().map(OsString::from));
+        assert!(matches!(parse(&[]), Some(LaunchMode::Default)));
+        assert!(matches!(parse(&["--smoke"]), Some(LaunchMode::Smoke)));
+        let dir = profile();
+        let args = ["--dev-profile".into(), dir.path().as_os_str().to_owned()];
+        assert!(
+            matches!(LaunchMode::parse(args.clone().into_iter()), Some(LaunchMode::DevProfile(path)) if path == dir.path())
+        );
+        assert!(parse(&["--dev-profile"]).is_none());
+        assert!(parse(&["--dev-profile", "--smoke"]).is_none());
+        assert!(LaunchMode::parse(args.clone().into_iter().chain(["--smoke".into()])).is_none());
+        assert!(LaunchMode::parse(["--smoke".into()].into_iter().chain(args)).is_none());
+    }
+
+    #[test]
+    fn the_bridge_reads_only_theme() {
+        let dir = profile();
+        let file = dir.path().join(SETTINGS);
+        let request = r#"{"channel":"config:getTheme"}"#;
+        let desktop = |mode| Desktop::new(PathBuf::new(), dir.path(), mode).unwrap();
+        assert_eq!(
+            desktop(LaunchMode::Default).reply(request),
+            json!({"value": null})
+        );
+        let smoke = dir.path().join("rust/desktop-fixture/profile");
+        fs::create_dir_all(&smoke).unwrap();
+        fs::write(smoke.join(SETTINGS), include_str!("profile/settings.json")).unwrap();
+        assert_eq!(
+            desktop(LaunchMode::Smoke).reply(request),
+            json!({"value": "dark"})
+        );
+        for theme in ["dark", "light"] {
+            let settings = json!({"theme": theme, "accent": "#112233"}).to_string();
+            fs::write(&file, &settings).unwrap();
+            let mut desktop = desktop(LaunchMode::DevProfile(dir.path().to_owned()));
+            assert_eq!(desktop.reply(request), json!({"value": theme}));
+            assert_eq!(
+                desktop.reply(r#"{"channel":"morrow:configGetAccent"}"#),
+                json!({"value": null})
+            );
+            assert_eq!(
+                desktop.reply(r#"{"channel":"config:setTheme"}"#),
+                json!({"error": "Unsupported channel"})
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), settings);
+        }
+    }
+
+    #[test]
+    fn rejects_non_fixture_paths() {
+        let dir = profile();
+        let unprefixed = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("morrow-dev-profile-nested");
+        fs::create_dir(&nested).unwrap();
+        for path in [
+            unprefixed.path(),
+            &nested,
+            &dir.path().join("..").join(dir.path().file_name().unwrap()),
+        ] {
+            fs::write(path.join(SETTINGS), r#"{"theme":"dark"}"#).unwrap();
+            assert_eq!(
+                read_theme(path).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bad_settings() {
+        let dir = profile();
+        let file = dir.path().join(SETTINGS);
+        assert!(read_theme(dir.path()).is_err());
+        fs::create_dir(&file).unwrap();
+        assert!(read_theme(dir.path()).is_err());
+        fs::remove_dir(&file).unwrap();
+        let oversized = format!(
+            "{{\"theme\":\"dark\"}}{}",
+            " ".repeat(MAX_SETTINGS_BYTES as usize)
+        );
+        for content in ["{", "{}", r#"{"theme":"system"}"#, &oversized] {
+            fs::write(&file, content).unwrap();
+            assert_eq!(
+                read_theme(dir.path()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
+        fs::hard_link(&file, dir.path().join("other.json")).unwrap();
+        assert!(read_theme(dir.path()).is_err());
+    }
+
+    #[test]
+    fn rejects_links_at_both_levels() {
+        let target = profile();
+        let target_file = target.path().join(SETTINGS);
+        fs::write(&target_file, r#"{"theme":"dark"}"#).unwrap();
+        let dir = profile();
+        let placeholder = profile();
+        let link = placeholder.path().to_owned();
+        placeholder.close().unwrap();
+        let settings = dir.path().join(SETTINGS);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(target.path(), &link).unwrap();
+            symlink(&target_file, &settings).unwrap();
+        }
+        #[cfg(windows)]
+        for path in [&link, &settings] {
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path $env:MORROW_TEST_LINK -Target $env:MORROW_TEST_TARGET -ErrorAction Stop"])
+                .env("MORROW_TEST_LINK", path)
+                .env("MORROW_TEST_TARGET", target.path())
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let rejected_dir = read_theme(&link).is_err();
+        let rejected_settings = read_theme(dir.path()).is_err();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        {
+            fs::remove_dir(link).unwrap();
+            fs::remove_dir(settings).unwrap();
+        }
+        assert!(rejected_dir && rejected_settings);
+    }
+}
