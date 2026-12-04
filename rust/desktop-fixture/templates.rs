@@ -1,6 +1,8 @@
 use crate::dev_profile::{self, LaunchMode};
 #[path = "local_folders.rs"]
 mod local_folders;
+#[path = "template_snapshot.rs"]
+mod template_snapshot;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -175,14 +177,25 @@ impl Desktop {
     }
 
     fn list_templates(&mut self, mailbox: Option<TemplateMailbox>) -> Option<Value> {
-        let rows = match mailbox.as_ref().map(|mailbox| mailbox.account_id.as_str()) {
-            Some("populated") => serde_json::from_str(ROWS).ok()?,
-            Some("empty") => json!([]),
-            _ => Value::Null,
-        };
-        let input = serde_json::to_vec(&json!({ "ready": true, "rows": rows })).ok()?;
-        // shortcut: fixed fixture input on the UI thread, use async dispatch and a deadline for live data.
+        let mailbox = mailbox.as_ref().map(|mailbox| mailbox.account_id.as_str());
         let mut command = Command::new(&self.templates);
+        let input = if let Some(profile) = &self.dev_profile {
+            match template_snapshot::read(profile, mailbox).ok()? {
+                Some(snapshot) => {
+                    command.arg("--dev-snapshot-stdin");
+                    snapshot
+                }
+                None => serde_json::to_vec(&json!({ "ready": false, "rows": null })).ok()?,
+            }
+        } else {
+            let rows = match mailbox {
+                Some("populated") => serde_json::from_str(ROWS).ok()?,
+                Some("empty") => json!([]),
+                _ => Value::Null,
+            };
+            serde_json::to_vec(&json!({ "ready": true, "rows": rows })).ok()?
+        };
+        // shortcut: bounded development input, use async dispatch and a deadline for live data.
         command.env_clear();
         #[cfg(windows)]
         if let Some(root) = std::env::var_os("SystemRoot") {

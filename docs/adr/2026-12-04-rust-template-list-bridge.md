@@ -46,3 +46,24 @@ This slice verifies the main Templates page on macOS ARM64 using isolated
 profiles and synthetic records. The dedicated Compose picker, remaining
 invokes and events, window lifecycle, native WebView hosts, Windows runtime,
 and packaged execution still need parity evidence under #874.
+
+## Native development profile
+
+Both native hosts use the existing Templates channel and packaged helper.
+With explicit `--dev-profile`, the host reads `templates.sqlite` only inside
+the disposable system-temp profile. The snapshot is capped at 8 MiB. The
+host rejects links and SQLite sidecars, and the helper rejects WAL snapshots.
+The file contains the existing `accounts` and `mail_templates` schema (the
+account ID is the only account field queried). The helper checks account
+existence and orders that account's templates in a read-only in-memory
+SQLite connection. Without a snapshot, this profile returns
+`mail_not_ready`. Ordinary launches and `--smoke` use the existing fixture.
+The shell still uses its fixture accounts and folders. Save and delete
+remain unavailable in the native development host.
+
+For macOS, generate the renderer catalog and build the host as documented in
+[the macOS fixture README](../../rust/desktop-macos/README.md). For Windows,
+use [the WebView2 fixture](../../rust/desktop-windows/README.md). Run
+`python3 scripts/check-native-template-snapshot.py NATIVE_LAUNCHER` with the
+launcher path. Check the PASS banner in the native window, then close it to
+verify that SQLite's bytes are unchanged and no sidecars were created.
