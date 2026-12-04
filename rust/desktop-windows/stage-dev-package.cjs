@@ -2,12 +2,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const [binDir, destination, ...extra] = process.argv.slice(2);
-if (!binDir || !destination || extra.length) {
-  throw new Error('Usage: node rust/desktop-windows/stage-dev-package.cjs BIN_DIR NEW_PACKAGE_DIR');
+const includeWriter = extra.length === 1 && extra[0] === '--startup-upgrade-fixture';
+if (!binDir || !destination || (extra.length && !includeWriter)) {
+  throw new Error('Usage: node rust/desktop-windows/stage-dev-package.cjs BIN_DIR NEW_PACKAGE_DIR [--startup-upgrade-fixture]');
 }
 
 const root = path.resolve(__dirname, '../..');
 const binaries = ['morrow-desktop-windows.exe', 'morrow-template-list.exe', 'morrow-local-folder-list.exe'];
+if (includeWriter) binaries.push('morrow-startup-upgrade-fixture.exe');
 const theme = 'rust/desktop-fixture/profile/settings.json';
 for (const file of [
   ...binaries.map((name) => path.resolve(binDir, name)),

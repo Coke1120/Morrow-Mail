@@ -14,6 +14,7 @@ Unicode true
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MorrowMailRustDevelopment"
 !define LAUNCHER "morrow-desktop-windows.exe"
 !define UNINSTALLER "Uninstall.exe"
+!define UPGRADE_WRITER "morrow-startup-upgrade-fixture.exe"
 
 Name "${PRODUCT}"
 OutFile "${OUTPUT_FILE}"
@@ -78,6 +79,9 @@ Section "Install"
 
   File "${STAGE_DIR}\morrow-template-list.exe"
   File "${STAGE_DIR}\morrow-local-folder-list.exe"
+!ifdef INCLUDE_STARTUP_UPGRADE
+  File "${STAGE_DIR}\${UPGRADE_WRITER}"
+!endif
   File /r "${STAGE_DIR}\app"
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\${LAUNCHER}"
@@ -144,6 +148,9 @@ Section "Uninstall"
   ${EndIf}
   Delete "$INSTDIR\morrow-template-list.exe"
   Delete "$INSTDIR\morrow-local-folder-list.exe"
+!ifdef INCLUDE_STARTUP_UPGRADE
+  Delete "$INSTDIR\${UPGRADE_WRITER}"
+!endif
   IfFileExists "$INSTDIR\app\." 0 +2
     RMDir /r "$INSTDIR\app"
   ${If} ${Errors}

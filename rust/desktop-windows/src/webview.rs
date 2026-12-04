@@ -1,8 +1,15 @@
-use crate::{dev_profile::LaunchMode, templates::Desktop};
+use crate::{
+    dev_profile::LaunchMode,
+    run_directory::{open_regular, PinnedDirectory, RunDirectory},
+    startup_upgrade::acknowledge_batches,
+    templates::Desktop,
+};
 use std::{
     borrow::Cow,
     env, fs,
+    io::{self, BufReader},
     path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 use tao::{
@@ -12,6 +19,7 @@ use tao::{
     platform::run_return::EventLoopExtRunReturn,
     window::WindowBuilder,
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use wry::{
     http::{Method, Request, Response},
     NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtWindows,
@@ -21,6 +29,9 @@ const ENTRY: &str = "https://morrow.localhost/renderer/index.html";
 const EVENTS: &str = include_str!("../../desktop-fixture/events.js");
 const PRELOAD: &str = include_str!("preload.js");
 const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
+const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
+const WRITER: &str = "morrow-startup-upgrade-fixture.exe";
+const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 
 fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, Vec<u8>)> {
     let uri = request.uri();
@@ -78,21 +89,83 @@ fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'stati
         .expect("fixed asset headers")
 }
 
+fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Result<()> {
+    let run = RunDirectory::open(directory)?;
+    let package = executable
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing launcher directory"))?;
+    let package_pin = PinnedDirectory::open(package)?;
+    let (_writer, _) = open_regular(&package_pin.dir, WRITER, false, false, FILE_SHARE_READ)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Expected the canonical startup-upgrade fixture writer: {error}"),
+            )
+        })?;
+    let temp = run
+        .path
+        .parent()
+        .expect("validated per-user temporary directory");
+    let system_root =
+        env::var_os("SystemRoot").ok_or_else(|| io::Error::other("Missing SystemRoot"))?;
+    let user = dirs::home_dir().ok_or_else(|| io::Error::other("Missing Windows profile path"))?;
+    let handshake = smoke && env::var_os(PRECOMMIT).is_some_and(|value| value == "1");
+    let mut command = Command::new(package.join(WRITER));
+    command
+        .current_dir(&run.path)
+        .env_clear()
+        .env("SystemRoot", system_root)
+        .env("USERPROFILE", user)
+        .env("TEMP", temp)
+        .env("TMP", temp);
+    if handshake {
+        command.env(PRECOMMIT, "1");
+    } else {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    }
+    let mut child = command.spawn()?;
+    let complete = if handshake {
+        Ok(true)
+    } else {
+        acknowledge_batches(
+            BufReader::new(child.stdout.take().expect("piped writer stdout")),
+            child.stdin.take().expect("piped writer stdin"),
+        )
+    };
+    if complete.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    if !complete? || !status.success() {
+        return Err(io::Error::other(format!(
+            "Startup-upgrade fixture writer did not complete ({status})"
+        )));
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str =
-        "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --dev-profile DIRECTORY]";
+    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --dev-profile DIRECTORY], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
     let executable = env::current_exe()?;
     let mut args = env::args_os().skip(1).peekable();
     let explicit_root = if args
         .peek()
-        .is_some_and(|arg| arg != "--smoke" && arg != "--dev-profile")
+        .is_some_and(|arg| arg != "--smoke" && arg != "--dev-profile" && arg != STARTUP_UPGRADE)
     {
         args.next().map(PathBuf::from)
     } else {
         None
     };
     let packaged = explicit_root.is_none();
+    let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
+        Some(PathBuf::from(args.next().ok_or(USAGE)?))
+    } else {
+        None
+    };
     let mode = LaunchMode::parse(args).ok_or(USAGE)?;
+    if upgrade.is_some() && (!packaged || matches!(mode, LaunchMode::DevProfile(_))) {
+        return Err(USAGE.into());
+    }
     let smoke = matches!(mode, LaunchMode::Smoke);
     let root = explicit_root.unwrap_or_else(|| executable.with_file_name("app"));
     let root = root.canonicalize().map_err(|error| {
@@ -127,6 +200,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut desktop = Desktop::new(templates, &root, mode)?;
+    if let Some(directory) = upgrade {
+        upgrade_fixture(&executable, &directory, smoke)?;
+    }
     let mut event_loop = EventLoopBuilder::<(u64, String)>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Morrow Mail — native fixture")
