@@ -37,6 +37,8 @@ struct Settings {
     snooze: serde_json::Value,
     #[serde(default, rename = "conversationView")]
     conversation_view: serde_json::Value,
+    #[serde(default, rename = "dateFormat")]
+    date_format: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -46,7 +48,7 @@ enum Theme {
     Dark,
 }
 
-pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool, bool)> {
+pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool, bool, &'static str)> {
     let mut bytes = Vec::new();
     open_profile_file(directory, SETTINGS)?
         .take(MAX_SETTINGS_BYTES + 1)
@@ -67,10 +69,19 @@ pub fn read_settings(directory: &Path) -> io::Result<(&'static str, bool, bool)>
         Theme::Light => "light",
         Theme::Dark => "dark",
     };
+    let date_format = match settings.date_format.as_str().map(str::trim) {
+        Some("dd/mm/yyyy") => "dd/mm/yyyy",
+        Some("dd/mmmm/yyyy") => "dd/mmmm/yyyy",
+        Some("mm/dd/yyyy") => "mm/dd/yyyy",
+        Some("yyyy-mm-dd") => "yyyy-mm-dd",
+        Some("d mmm yyyy") => "d mmm yyyy",
+        _ => "system",
+    };
     Ok((
         theme,
         settings.snooze.as_bool().unwrap_or(false),
         settings.conversation_view.as_bool().unwrap_or(true),
+        date_format,
     ))
 }
 
@@ -297,6 +308,31 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&file).unwrap(), settings);
         }
+    }
+
+    #[test]
+    fn saved_date_formats_match_renderer_tokens() {
+        let dir = profile();
+        let file = dir.path().join(SETTINGS);
+        for (value, expected) in [
+            (json!(" dd/mm/yyyy "), "dd/mm/yyyy"),
+            (json!("dd/mmmm/yyyy"), "dd/mmmm/yyyy"),
+            (json!("mm/dd/yyyy"), "mm/dd/yyyy"),
+            (json!("yyyy-mm-dd"), "yyyy-mm-dd"),
+            (json!("d mmm yyyy"), "d mmm yyyy"),
+            (json!("system"), "system"),
+            (json!("invalid"), "system"),
+            (json!(false), "system"),
+        ] {
+            fs::write(
+                &file,
+                json!({"theme": "dark", "dateFormat": value}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(read_settings(dir.path()).unwrap().3, expected);
+        }
+        fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(read_settings(dir.path()).unwrap().3, "system");
     }
 
     #[test]
