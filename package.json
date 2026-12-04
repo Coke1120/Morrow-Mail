@@ -23,6 +23,7 @@
     "pack:calendar-rust": "node scripts/pack-calendar-rust.js",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac dir zip",
+    "predist:win": "node scripts/stage-eml-header-windows.js",
     "dist:win": "electron-builder --win nsis portable --x64",
     "dist:unsigned": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir zip",
     "publish:github": "electron-builder --publish always"

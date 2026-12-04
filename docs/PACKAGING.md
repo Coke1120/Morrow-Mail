@@ -59,9 +59,12 @@ A version tag must match the stable package version and exact source commit. Exi
 
 Same unsigned build on a dev machine, without uploading:
 
-```bash
+On Windows, install the official Rust toolchain (including the `x86_64-pc-windows-msvc` target) and the MSVC build tools. The `dist:win` pre-script builds the EML header helper and stages its Rust standard library notices under `resources/morrow-rust/`. Both x64 packages include them.
+
+```powershell
 npm ci
-CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win
+$env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
+npm run dist:win -- --publish never
 ```
 
 Artifacts land in `dist/` (`latest.yml`, `Morrow-Mail-Setup.exe`, `Morrow-Mail-Setup.exe.blockmap`, `Morrow-Mail.exe`).

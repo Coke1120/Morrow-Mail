@@ -4413,6 +4413,7 @@ assert.strictEqual(pkg.scripts.pack, "electron-builder --dir");
 assert.strictEqual(pkg.scripts.dist, "electron-builder");
 assert.strictEqual(pkg.scripts["dist:mac"], "electron-builder --mac dir zip");
 assert.strictEqual(pkg.scripts["dist:win"], "electron-builder --win nsis portable --x64");
+assert.strictEqual(pkg.scripts["predist:win"], "node scripts/stage-eml-header-windows.js");
 assert.strictEqual(pkg.scripts["dist:unsigned"], "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir zip");
 assert.strictEqual(pkg.scripts["publish:github"], "electron-builder --publish always");
 assert.strictEqual(pkg.scripts["bot:call"], "node scripts/morrow-bot-call.js");
