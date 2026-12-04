@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("node:fs/promises");
+const { statSync } = require("node:fs");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { pipeline } = require("node:stream/promises");
@@ -23,6 +24,20 @@ function review(archive, sources) {
     throw new Error("Export supports up to 32 MiB per message and 64 MiB of originals per archive.");
   }
   return result;
+}
+
+function mboxFrameExecutable() {
+  const configured = process.env.MORROW_RUST_MBOXRD_FRAME;
+  if (configured !== undefined) return path.isAbsolute(configured) ? configured : undefined;
+  if (!process.versions.electron || !path.isAbsolute(process.resourcesPath || "") || !require("electron").app.isPackaged) return;
+
+  const name = process.platform === "win32" ? "morrow-mboxrd-frame.exe" : "morrow-mboxrd-frame";
+  const bundled = path.join(process.resourcesPath, "morrow-rust", name);
+  try {
+    if (statSync(bundled, { throwIfNoEntry: false })?.isFile()) return bundled;
+  } catch {
+    // An inaccessible bundled helper leaves the JavaScript fallback in charge.
+  }
 }
 
 async function frameWithRust(executable, body, original) {
@@ -68,8 +83,7 @@ async function save(archive, sources, proof, pick) {
   if (review(archive, sources).proof !== proof) throw new Error("The selected originals changed. Review your selection again.");
 
   const hashes = reviewed.items.map(item => archive.originalMetadata(item.id).rawSha);
-  const executable = process.env.MORROW_RUST_MBOXRD_FRAME;
-  const helper = { executable: executable && path.isAbsolute(executable) ? executable : undefined };
+  const helper = { executable: mboxFrameExecutable() };
   const staged = await fs.mkdtemp(path.join(path.dirname(destination), ".morrow-mbox-"));
   const temporary = path.join(staged, "archive");
   try {
