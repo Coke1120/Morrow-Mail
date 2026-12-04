@@ -16,6 +16,15 @@ trusted local executable. The child receives an empty environment. It has a
 250 ms deadline and bounded output. A missing or failed executable, unexpected
 output, or relative path uses the existing JavaScript result.
 
+The same helper handles an admitted `ping` via `--ping` with empty stdin. It
+returns the empty result object. JavaScript keeps the existing request and
+notification checks, lifecycle behavior, error responses and response framing.
+No request parameters, IDs or token data are passed to the helper. JavaScript
+returns the same empty object if the executable fails or replies with anything
+other than `{}`, including the output of an older initialize-only helper.
+Opting in starts a bounded child process for each valid ping, so the default
+JavaScript response remains cheaper.
+
 ## Local verification
 
 ```sh
@@ -28,6 +37,9 @@ The differential command starts the real stdio adapter in JavaScript, Rust and
 missing-binary modes. It compares initialization for all three supported
 versions and an unsupported one, checks the early discovery, invalid init,
 repeat init and missing-token errors, and measures cold startup through the
-first valid `initialize` response. The existing MCP suite separately checks a
-real stdio client listing the tools allowed by a synthetic grant through the
-actual local HTTP bridge. The helper is neither built nor bundled by default.
+first valid `initialize` response. It also verifies ping before, during and
+after initialization, malformed parameters and silent notifications, observes
+the actual helper inputs and exits, and records ping round-trip latency. The
+existing MCP suite separately checks a real stdio client listing the tools
+allowed by a synthetic grant through the actual local HTTP bridge. The helper
+is neither built nor bundled by default.

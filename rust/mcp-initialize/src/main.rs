@@ -9,6 +9,9 @@ fn main() -> io::Result<()> {
     let latest = supported
         .next()
         .ok_or_else(|| io::Error::other("missing supported protocols"))?;
+    if latest == "--ping" && supported.len() == 0 {
+        return io::stdout().write_all(b"{}");
+    }
     let mut requested = String::new();
     io::stdin()
         .take(MAX_INPUT + 1)
