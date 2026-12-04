@@ -108,17 +108,20 @@ function createLocalStore(file, { database = Database } = {}) {
     if (!row) throw problem("That local folder is no longer available. Choose a folder again.");
     return row;
   }
-  function folders() {
+  function folderRows() {
     return sql.prepare(`SELECT f.*, COUNT(m.id) AS total, COALESCE(SUM(m.unread),0) AS unread
-      FROM folders f LEFT JOIN messages m ON m.folder_id=f.id GROUP BY f.id ORDER BY f.system DESC,f.name COLLATE NOCASE`).all().map(row => ({
+      FROM folders f LEFT JOIN messages m ON m.folder_id=f.id GROUP BY f.id ORDER BY f.system DESC,f.name COLLATE NOCASE`).all();
+  }
+  function folders(rows = folderRows()) {
+    return rows.map(row => ({
       id: row.id, name: row.name, parentId: row.parent_id, wellKnownName: row.id === TRASH_ID ? "deleteditems" : row.id === ARCHIVE_ID ? "archive" : null,
       type: "local", system: !!row.system, totalCount: row.total, unreadCount: row.unread, syncs: false,
       emptyCopy: "No messages in this local folder. Use Copy to Local Folders on a downloaded server message.",
     }));
   }
-  function account() {
+  function account(rows) {
     return { id: ACCOUNT_ID, platform: "local", mailTransport: "local", isLocal: true, name: "Local Folders", label: "Local Folders",
-      email: "", displayEmail: "On this computer", isConnected: false, delimiter: "/", folders: { primary: folders(), more: [] } };
+      email: "", displayEmail: "On this computer", isConnected: false, delimiter: "/", folders: { primary: folders(rows), more: [] } };
   }
   function message(id, full = true) {
     const row = sql.prepare(`SELECT id,folder_id,info,unread,starred${full ? ",body" : ""} FROM messages WHERE id=?`).get(id);
