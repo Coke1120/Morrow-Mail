@@ -65,6 +65,36 @@ pub fn read_theme(directory: &Path) -> io::Result<&'static str> {
     })
 }
 
+pub fn read_sqlite_snapshot(directory: &Path, filename: &str) -> io::Result<Option<Vec<u8>>> {
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let file = match open_profile_file(directory, filename) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    for suffix in ["-journal", "-wal", "-shm"] {
+        match open_profile_file(directory, &format!("{filename}{suffix}")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SQLite snapshot has a sidecar",
+                ))
+            }
+        }
+    }
+    // shortcut: small stationary development snapshots only, use asynchronous reads for live stores.
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SQLite snapshot is too large",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 pub fn open_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
     let temp: PathBuf = env::temp_dir().components().collect();
     let invalid_path = || {
@@ -102,6 +132,10 @@ pub fn open_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
             | "templates.sqlite-journal"
             | "templates.sqlite-wal"
             | "templates.sqlite-shm"
+            | "cached-mail.sqlite"
+            | "cached-mail.sqlite-journal"
+            | "cached-mail.sqlite-wal"
+            | "cached-mail.sqlite-shm"
     ) {
         return Err(invalid_file(filename));
     }
@@ -311,6 +345,23 @@ mod tests {
         assert!(open_profile_file(dir.path(), "../settings.json").is_err());
         let mut default = Desktop::new(PathBuf::new(), dir.path(), LaunchMode::Default).unwrap();
         assert_eq!(default.reply(request), absent);
+    }
+
+    #[test]
+    fn sqlite_snapshot_rejects_sidecars() {
+        let dir = profile();
+        let name = "cached-mail.sqlite";
+        assert!(read_sqlite_snapshot(dir.path(), name).unwrap().is_none());
+        fs::write(dir.path().join(name), b"fixture bytes").unwrap();
+        assert_eq!(
+            read_sqlite_snapshot(dir.path(), name).unwrap().as_deref(),
+            Some(b"fixture bytes".as_slice())
+        );
+        fs::write(dir.path().join("cached-mail.sqlite-wal"), []).unwrap();
+        assert_eq!(
+            read_sqlite_snapshot(dir.path(), name).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
