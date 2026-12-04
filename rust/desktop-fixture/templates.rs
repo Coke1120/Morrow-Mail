@@ -1,8 +1,9 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -13,6 +14,7 @@ const ROWS: &str = r#"[
 
 pub struct Desktop {
     templates: PathBuf,
+    theme: Option<&'static str>,
     fixture_reads: usize,
     rust_reads: usize,
 }
@@ -30,9 +32,19 @@ struct TemplateMailbox {
 }
 
 impl Desktop {
-    pub fn new(templates: PathBuf) -> Self {
+    pub fn new(templates: PathBuf, smoke_root: Option<&Path>) -> Self {
+        let theme = smoke_root.map(|root| {
+            let settings = fs::read(root.join("rust/desktop-fixture/profile/settings.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            match settings.as_ref().and_then(|value| value["theme"].as_str()) {
+                Some(theme) if theme.trim().eq_ignore_ascii_case("dark") => "dark",
+                _ => "light",
+            }
+        });
         Self {
             templates,
+            theme,
             fixture_reads: 0,
             rust_reads: 0,
         }
@@ -119,8 +131,8 @@ impl Desktop {
             | "mail:listScheduled" => success(Value::Null),
             "morrow:configGetOnboarding" => json!({ "status": "existing" }),
             "morrow:configGetChangelogSeen" | "app:getVersion" => json!("1.0.0"),
+            "config:getTheme" => json!(self.theme),
             "host:updateGetState"
-            | "config:getTheme"
             | "morrow:configGetAccent"
             | "morrow:configGetAiWriteAutoOpenOnReply"
             | "morrow:configGetAutoLoadRemoteImages"
