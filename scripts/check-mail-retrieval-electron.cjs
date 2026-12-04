@@ -4,22 +4,22 @@
 // mailbox data only; no live provider clients, accounts or credentials.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { performance } = require("node:perf_hooks");
-const { app, BrowserWindow, ipcMain, session } = require("electron");
-app.on("window-all-closed", () => {});
-const fixture = require("./mail-performance-fixture");
-
 // Optional two-process smoke: run "seed" then "verify" with the same fresh fixture directory.
 const phase = process.env.MORROW_RETRIEVAL_PHASE;
 const baseline = process.env.MORROW_BASELINE === "1";
-const prefix = path.join(os.tmpdir(), "morrow-mail-retrieval-");
-const temp = phase ? process.env.MORROW_RETRIEVAL_FIXTURE_DIR : fs.mkdtempSync(prefix);
-if (phase && (!["seed", "verify"].includes(phase) || !temp || !path.resolve(temp).startsWith(prefix)
-    || !fs.existsSync(temp) || fs.realpathSync(temp) !== path.join(fs.realpathSync(os.tmpdir()), path.basename(temp)))) {
-  throw new Error("Use a fresh morrow-mail-retrieval-* fixture directory under the system temp directory.");
+const prefix = "morrow-mail-retrieval-";
+if (phase && !["seed", "verify"].includes(phase)) throw new Error("Use the seed or verify phase.");
+const runElectron = require("./run-electron-mail-smoke.cjs");
+if (!process.versions.electron) {
+  runElectron(__filename, prefix, phase && "MORROW_RETRIEVAL_FIXTURE_DIR");
+  return;
 }
+const temp = runElectron.fixturePath(prefix, phase ? "MORROW_RETRIEVAL_FIXTURE_DIR" : undefined);
+const { app, BrowserWindow, ipcMain, session } = require("electron");
+app.on("window-all-closed", () => {});
+const fixture = require("./mail-performance-fixture");
 Object.assign(process.env, { TZ: "UTC", MORROW_MAIL_DIR: temp, MORROW_USER_DATA: temp,
   MORROW_AI_CONFIG_DIR: temp, MORROW_MAIL_SECRETS: "memory" });
 app.setPath("userData", temp);
@@ -544,6 +544,5 @@ app.whenReady().then(run).catch(error => {
 }).finally(async () => {
   for (const win of BrowserWindow.getAllWindows()) win.destroy();
   await db.close();
-  if (!phase) fs.rmSync(temp, { recursive: true, force: true });
   app.exit(process.exitCode || 0);
 });
