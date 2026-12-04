@@ -41,6 +41,15 @@ Launch with the returned profile as `--dev-profile`. Use only the disposable ver
 
 ## Run a relocated development bundle
 
-Place `morrow-desktop-macos`, `morrow-template-list` and the Cargo-built `morrow-webview` adapter together in the app's `Contents/MacOS` directory. Copy `renderer/`, `shared/`, `resources/`, `rust/desktop-fixture/` and `rust/desktop-macos/src/preload.js` into `Contents/Resources` with their checkout-relative paths. Use `morrow-desktop-macos` as the bundle's `CFBundleExecutable`.
+Use a trusted checkout on macOS ARM64 with native Node.js, Rust, the Rust standard library copyright files under the toolchain's `share/doc/rustc`, and the Xcode Command Line Tools. Build a local development ZIP and unpack it into an isolated Applications directory:
 
-From any working directory, run the bundled executable with no arguments to browse the fixture, pass `--smoke` to run the native checks, or pass `--dev-profile "$profile"` for the synthetic theme and optional Local Folders archive. For the archive, also place `morrow-local-folder-list` in `Contents/MacOS`. The bundle supplies the default resource root. An explicit root still overrides it.
+```sh
+install_dir=$(mktemp -d "${TMPDIR%/}/morrow-install-XXXXXX")
+node rust/desktop-macos/package-dev.js "$install_dir/Morrow-Mail-Rust-Dev-macos-arm64.zip"
+mkdir "$install_dir/Applications"
+ditto -x -k "$install_dir/Morrow-Mail-Rust-Dev-macos-arm64.zip" "$install_dir/Applications"
+```
+
+Open `Morrow Mail Rust Dev.app` from the new Applications directory. The app uses the bundled Rust executables, native WKWebView adapter and renderer resources. Node.js is a build dependency only. The ZIP is for local development and has no Developer ID signature or notarization. Project, renderer and Rust third-party notices are in `Contents/Resources/licenses`.
+
+From any working directory, run the bundled executable with no arguments to browse the fixture, pass `--smoke` to run the native checks, or pass `--dev-profile "$profile"` for the synthetic theme and optional Local Folders archive. The ZIP includes the Local Folders helper. The bundle supplies the default resource root. An explicit root still overrides it.

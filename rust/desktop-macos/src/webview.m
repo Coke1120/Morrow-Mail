@@ -180,8 +180,10 @@ int main(int argc, const char *argv[]) {
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         MorrowWebView *host = [MorrowWebView new];
-        host.root = [NSFileManager.defaultManager stringWithFileSystemRepresentation:argv[1]
+        NSString *root = [NSFileManager.defaultManager stringWithFileSystemRepresentation:argv[1]
             length:strlen(argv[1])];
+        // Match the asset path normalization, including macOS aliases such as /var.
+        host.root = root.stringByResolvingSymlinksInPath.stringByStandardizingPath;
         NSString *scripts = [host.root stringByAppendingPathComponent:@"rust/desktop-macos/src"];
         NSString *preload = [NSString stringWithContentsOfFile:[scripts stringByAppendingPathComponent:@"preload.js"]
             encoding:NSUTF8StringEncoding error:nil];
