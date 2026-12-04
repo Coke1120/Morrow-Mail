@@ -6,3 +6,9 @@ publish = false
 
 [dependencies]
 rusqlite = { version = "0.38", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+dirs = "7"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

@@ -4,6 +4,12 @@
 #[path = "../../desktop-fixture/dev_profile.rs"]
 mod dev_profile;
 #[cfg(windows)]
+#[path = "../../startup-upgrade-fixture/src/run_directory_windows.rs"]
+mod run_directory;
+#[cfg(windows)]
+#[path = "../../desktop-fixture/startup_upgrade.rs"]
+mod startup_upgrade;
+#[cfg(windows)]
 #[path = "../../desktop-fixture/templates.rs"]
 mod templates;
 

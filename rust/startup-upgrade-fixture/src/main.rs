@@ -3,10 +3,16 @@
 mod body_metadata;
 #[cfg(unix)]
 mod run_directory;
+#[cfg(windows)]
+#[path = "run_directory_windows.rs"]
+mod run_directory;
+#[cfg(windows)]
+mod windows_fixture;
 
 use rusqlite::{Connection, OpenFlags};
 use std::error::Error;
 use std::io::{self, BufRead, Write};
+#[cfg(not(windows))]
 use std::{fs::File, path::PathBuf};
 
 #[cfg(unix)]
@@ -113,12 +119,18 @@ fn lock_fixture() -> Result<(PathBuf, File), Box<dyn Error>> {
     Ok((file, lock))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn lock_fixture() -> Result<(PathBuf, File), Box<dyn Error>> {
     Err("the startup-upgrade fixture requires Unix file identity checks".into())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    use windows_fixture::lock_fixture;
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).eq(["--seal"]) {
+        return Ok(windows_fixture::seal()?);
+    }
     if std::env::args_os().len() != 1 {
         return Err("the startup-upgrade fixture accepts no arguments".into());
     }
@@ -128,10 +140,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         file,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    #[cfg(not(windows))]
     db.execute_batch(
         "PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;
                       PRAGMA journal_mode = DELETE; PRAGMA synchronous = EXTRA;",
     )?;
+    #[cfg(windows)]
+    configure_pinned_journal(&db)?;
 
     body_metadata::migrate(&mut db)?;
     let pending: i64 = db.query_row(
@@ -168,4 +183,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         pause("batch", changed)?;
     }
+}
+
+#[cfg(windows)]
+fn configure_pinned_journal(db: &Connection) -> Result<(), Box<dyn Error>> {
+    // journal_mode reads the schema first. EXCLUSIVE makes that initial hot recovery
+    // clear the existing journal in place while the default journal mode is still DELETE.
+    db.execute_batch(
+        "PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;
+                      PRAGMA locking_mode = EXCLUSIVE;",
+    )?;
+    let mode: String = db.query_row("PRAGMA journal_mode = TRUNCATE", [], |row| row.get(0))?;
+    if mode != "truncate" {
+        return Err("expected SQLite to use the pinned rollback journal".into());
+    }
+    db.execute_batch("PRAGMA locking_mode = NORMAL; PRAGMA synchronous = EXTRA;")?;
+    Ok(())
 }
