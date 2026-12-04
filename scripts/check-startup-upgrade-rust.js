@@ -16,6 +16,7 @@ const target = path.join(crate, "target");
 const binary = path.join(target, "debug", "morrow-startup-upgrade-fixture");
 const legacyRef = "e0fb332a750af5a41fd1edc2373dd1e79fc1fb1b";
 const markerName = ".morrow-startup-upgrade-fixture";
+const journalMagic = Buffer.from("d9d505f920a163d7", "hex");
 const accountId = "synthetic";
 const count = 300;
 const timeout = 30000;
@@ -168,7 +169,6 @@ function checkGuards(directory, file) {
   rejected(directory, [file], /accepts no arguments/);
   rejected(crate, [], /private startup-upgrade fixture directory/);
   const original = path.join(directory, "linked-source.sqlite");
-  const sidecar = file + "-journal";
   fs.renameSync(file, original);
   for (const link of [fs.symlinkSync, fs.linkSync]) {
     link(original, file);
@@ -179,18 +179,31 @@ function checkGuards(directory, file) {
   rejected(directory, [], /marker does not match this copy/);
   fs.unlinkSync(file);
   fs.renameSync(original, file);
-  fs.symlinkSync(file, sidecar);
-  rejected(directory, [], /fixture without SQLite sidecars/);
-  fs.unlinkSync(sidecar);
-  fs.writeFileSync(sidecar, "", { flag: "wx" });
-  rejected(directory, [], /fixture without SQLite sidecars/);
-  fs.unlinkSync(sidecar);
+
+  const journal = file + "-journal";
+  const linked = Buffer.from("synthetic journal target");
+  fs.writeFileSync(original, linked, { flag: "wx" });
+  for (const link of [fs.symlinkSync, fs.linkSync]) {
+    link(original, journal);
+    rejected(directory, [], /regular, single-link fixture file/);
+    assert.deepEqual(fs.readFileSync(original), linked);
+    fs.unlinkSync(journal);
+  }
+  fs.writeFileSync(journal, Buffer.concat([Buffer.alloc(8), journalMagic]), { flag: "wx" });
+  rejected(directory, [], /super-journal trailer/);
+  fs.unlinkSync(journal);
+  for (const suffix of ["wal", "shm"]) {
+    const sidecar = file + "-" + suffix;
+    fs.writeFileSync(sidecar, "", { flag: "wx" });
+    rejected(directory, [], /fixture without WAL or SHM sidecars/);
+    fs.unlinkSync(sidecar);
+  }
   assert.equal(digest(file), untouched);
 }
 
-function batchSize(line) {
-  assert.match(line, /^batch [1-9]\d*$/);
-  const size = Number(line.slice("batch ".length));
+function batchSize(line, marker) {
+  assert.match(line, new RegExp(`^${marker} [1-9]\\d*$`));
+  const size = Number(line.slice(marker.length + 1));
   assert.ok(size <= 64, `batch exceeded 64 IDs: ${size}`);
   return size;
 }
@@ -201,31 +214,34 @@ function runFixture(directory, pending) {
   assert.equal(child.status, 0, child.stderr);
   const [start, ...batches] = child.stdout.trimEnd().split("\n");
   assert.equal(start, `pending ${pending}`);
-  assert.equal(batches.map(batchSize).reduce((sum, size) => sum + size, 0), pending);
+  assert.equal(batches.reduce((sum, line) => sum + batchSize(line, "batch"), 0), pending);
   return batches.length;
 }
 
-async function killAfterCommit(directory, inspect) {
-  const child = spawn(binary, [], { cwd: directory, stdio: ["pipe", "pipe", "pipe"] });
+async function killAtBatch(directory, marker, beforeKill) {
+  const env = marker === "precommit" ? { ...process.env, MORROW_STARTUP_FIXTURE_PRECOMMIT: "1" } : process.env;
+  const child = spawn(binary, [], { cwd: directory, env, stdio: ["pipe", "pipe", "pipe"] });
   const closed = once(child, "close").catch(error => [error, null]);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
   const timer = setTimeout(() => child.kill("SIGKILL"), timeout);
   try {
     let started = false;
+    let size;
     for await (const line of readline.createInterface({ input: child.stdout })) {
       if (!started) {
         assert.equal(line, `pending ${count}`);
         started = true;
         continue;
       }
-      const committed = batchSize(line);
-      inspect(committed);
+      assert.equal(size, undefined, "unexpected output after the crash marker");
+      size = batchSize(line, marker);
+      beforeKill?.(size);
       assert.equal(child.kill("SIGKILL"), true);
-      assert.deepEqual(await closed, [null, "SIGKILL"], stderr);
-      return committed;
     }
-    assert.fail(`Rust stopped before the first committed batch: ${stderr}`);
+    assert.notEqual(size, undefined, `Rust stopped before the first ${marker} marker: ${stderr}`);
+    assert.deepEqual(await closed, [null, "SIGKILL"], stderr);
+    return size;
   } finally {
     clearTimeout(timer);
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -271,6 +287,7 @@ async function main() {
   try {
     process.env.SQLITE_TMPDIR = directory;
     process.env.TMPDIR = directory;
+    delete process.env.MORROW_STARTUP_FIXTURE_PRECOMMIT;
     const legacy = loadLegacy(directory);
     const backup = path.join(directory, "legacy-backup.sqlite");
     await seedLegacy(legacy, backup);
@@ -288,6 +305,7 @@ async function main() {
 
     const fixture = path.join(directory, "fixture.sqlite");
     const marker = path.join(directory, markerName);
+    const journal = fixture + "-journal";
     const inspect = committed => sql(fixture, raw => {
       checkContents(raw);
       assert.deepEqual(bodySchema(raw), jsSchema);
@@ -295,24 +313,44 @@ async function main() {
         expected.map((row, index) => index < committed ? row : { ...row, has_body: null }));
       assert.deepEqual(searchState(raw), legacySearch, "the Rust slice leaves the three search tables alone");
     });
+    const resetFixture = () => {
+      fs.unlinkSync(marker);
+      fs.unlinkSync(fixture);
+      copy(backup, fixture);
+      markCopy(fixture);
+    };
 
     copy(backup, fixture);
     checkGuards(directory, fixture);
+    fs.writeFileSync(journal, "", { flag: "wx" });
     const completeBatches = runFixture(directory, count);
+    assert.equal(fs.existsSync(journal), false, "SQLite should clear the empty rollback journal");
     inspect(count);
     checkTriggers(fixture);
     const completeHash = digest(fixture);
     assert.equal(runFixture(directory, 0), 0);
     assert.equal(digest(fixture), completeHash, "warm Rust startup must be byte-identical");
 
-    fs.unlinkSync(marker);
-    fs.unlinkSync(fixture);
-    copy(backup, fixture);
-    markCopy(fixture);
-    const interrupted = await killAfterCommit(directory, inspect);
-    inspect(interrupted);
-    sql(fixture, raw => raw.exec(`CREATE TRIGGER fixture_pending_only BEFORE UPDATE OF has_body ON messages
-      WHEN OLD.has_body IS NOT NULL BEGIN SELECT RAISE(ABORT, 'completed row was written again'); END`), false);
+    resetFixture();
+    const spilled = await killAtBatch(directory, "precommit");
+    const header = Buffer.alloc(28);
+    const journalFd = fs.openSync(journal, "r");
+    try { assert.equal(fs.readSync(journalFd, header), header.length); } finally { fs.closeSync(journalFd); }
+    assert.deepEqual(header.subarray(0, 8), journalMagic);
+    const syncedPages = header.readUInt32BE(8);
+    assert.ok(syncedPages > 0 && syncedPages < 0xffffffff, "expected a positive synced rollback journal page count");
+    const recoveredBatches = runFixture(directory, count);
+    assert.equal(fs.existsSync(journal), false, "SQLite should clear the hot rollback journal");
+    inspect(count);
+
+    resetFixture();
+    fs.writeFileSync(journal, journalMagic, { flag: "wx" });
+    const interrupted = await killAtBatch(directory, "batch", committed => {
+      assert.equal(fs.existsSync(journal), false, "SQLite should clear the partial rollback journal");
+      inspect(committed);
+      sql(fixture, raw => raw.exec(`CREATE TRIGGER fixture_pending_only BEFORE UPDATE OF has_body ON messages
+        WHEN OLD.has_body IS NOT NULL BEGIN SELECT RAISE(ABORT, 'completed row was written again'); END`), false);
+    });
     const resumeBatches = runFixture(directory, count - interrupted);
     inspect(count);
 
@@ -336,7 +374,8 @@ async function main() {
       }), expected);
     } finally { await legacy.close(); }
     assert.equal(digest(backup), backupHash);
-    console.log(`startup-upgrade-rust-ok: complete=${count} (${completeBatches} batches), warm=0, SIGKILL after ${interrupted}, ` +
+    console.log(`startup-upgrade-rust-ok: complete=${count} (${completeBatches} batches), warm=0, ` +
+      `SIGKILL before COMMIT of ${spilled} (${syncedPages} synced pages), recovered=${count} (${recoveredBatches} batches), SIGKILL after ${interrupted}, ` +
       `resumed=${count - interrupted} (${resumeBatches} batches), ${count} legacy-restored bodies, backup SHA-256 ${backupHash}`);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
