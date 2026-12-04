@@ -2,6 +2,8 @@
 
 // Container framing only. MIME decoding happens in the production parser in a
 // bounded worker. Never use readline: a single malicious line can be gigabytes.
+const { statSync } = require("node:fs");
+const { isAbsolute, join } = require("node:path");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { MAX_CHUNK, startScanner } = require("./mbox-rust");
 const LIMITS = Object.freeze({ chunk: 64 * 1024, line: 256 * 1024, headers: 256 * 1024,
@@ -12,9 +14,22 @@ const envelope = /^From [^\s]+ (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Ap
 const textLine = bytes => bytes.toString("latin1").replace(/\r?\n$/, "");
 const isEnvelope = bytes => bytes.length < 512 && envelope.test(textLine(bytes));
 
+function mboxScanExecutable() {
+  const configured = process.env.MORROW_MBOX_SCAN;
+  if (configured !== undefined) return isAbsolute(configured) ? configured : undefined;
+  if (process.platform !== "win32" || !process.versions.electron ||
+      !isAbsolute(process.resourcesPath || "") || !require("electron").app.isPackaged) return;
+  const bundled = join(process.resourcesPath, "morrow-rust", "morrow-mbox-scan.exe");
+  try {
+    if (statSync(bundled, { throwIfNoEntry: false })?.isFile()) return bundled;
+  } catch {
+    // Use JavaScript if the packaged helper is inaccessible.
+  }
+}
+
 async function* lines(handle, start, { check = () => {}, progress = () => {}, limits = LIMITS } = {}) {
   let position = start, tail = Buffer.alloc(0), lineStart = start;
-  let scanner, executable = process.env.MORROW_MBOX_SCAN;
+  let scanner, executable = mboxScanExecutable();
   try {
     for (;;) {
       check();
