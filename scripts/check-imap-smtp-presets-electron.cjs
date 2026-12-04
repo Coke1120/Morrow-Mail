@@ -1,19 +1,29 @@
 "use strict";
 
-// Run with Electron and optionally pass an absolute path to the compiled Rust binary.
+// Run with Node and optionally pass an absolute path to the compiled Rust binary.
 const assert = require("node:assert/strict");
 const childProcess = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
-const os = require("node:os");
 const path = require("node:path");
 const { promisify } = require("node:util");
+const runElectron = require("./run-electron-mail-smoke.cjs");
+const prefix = "morrow-presets-";
+const helperArg = "MORROW_PRESETS_SMOKE_HELPER";
+if (!process.versions.electron) {
+  if (process.argv[2]) process.env[helperArg] = process.argv[2];
+  else delete process.env[helperArg];
+  runElectron(__filename, prefix);
+  return;
+}
+const temp = runElectron.fixturePath(prefix);
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 
 const channel = "mail:listImapSmtpPresets";
 const optIn = "MORROW_RUST_IMAP_SMTP_PRESETS";
-const rust = process.argv[2];
+const rust = process.env[helperArg];
+delete process.env[helperArg];
 if (rust) {
   assert.ok(path.isAbsolute(rust) && fs.statSync(rust).isFile());
   assert.equal(fs.existsSync(rust + ".missing"), false);
@@ -21,7 +31,6 @@ if (rust) {
 delete process.env[optIn];
 
 const root = path.resolve(__dirname, "..");
-const temp = fs.mkdtempSync(path.join(process.env.MORROW_PRESETS_RUN_DIR || os.tmpdir(), "morrow-presets-"));
 const outbound = [];
 let db;
 let win;
@@ -169,6 +178,5 @@ app.whenReady().then(run).catch(error => {
   clearTimeout(timeout);
   win?.destroy();
   await db?.close();
-  fs.rmSync(temp, { recursive: true, force: true });
   app.exit(process.exitCode || 0);
 });
