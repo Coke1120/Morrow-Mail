@@ -40,7 +40,13 @@ pub fn large_request(channel: &str) -> bool {
     use InvokeChannel::*;
     matches!(
         InvokeChannel::try_from(channel),
-        Ok(ComposeOpen | ComposeSetTitle | TranslateOpen | TranslateReport)
+        Ok(ComposeOpen
+            | ComposeSetTitle
+            | ComposeTranslateSelection
+            | TranslateOpen
+            | TranslateReport
+            | MailTranslateStart
+            | AiDraftWriteStart)
     )
 }
 
@@ -81,6 +87,10 @@ mod tests {
             Err("Unsupported channel")
         );
         assert!(large_request("translate:report"));
+        assert!(large_request("mail:translateStart"));
+        assert!(large_request("compose:translateSelection"));
+        assert!(large_request("aiDraftWrite:start"));
         assert!(!large_request("receipt-pdf:save"));
+        assert!(!large_request("mail:getSyncStatus"));
     }
 }

@@ -53,8 +53,8 @@ function loadLivePreload(href, { reply } = {}) {
   return { window, calls };
 }
 
-function checkLivePreload() {
-  const { window } = loadLivePreload(entry);
+async function checkLivePreload() {
+  const { window, calls } = loadLivePreload(entry, { reply: () => ({ value: true }) });
   assert.ok(Object.isFrozen(window.morrow));
   assert.equal(typeof window.__morrowLiveTranslateEvent, "function");
   assert.equal(typeof window.__morrowLiveDraftWriteEvent, "function");
@@ -76,6 +76,21 @@ function checkLivePreload() {
     ["draft", { reqId: "d-1", type: "error" }],
     ["draft", { reqId: "d-1", type: "done" }],
   ]);
+
+  // >4KB (and >8.3KB) large-request transport admission vs normal 8.3KB cap
+  for (const [channel, payload] of [
+    ["mail:translateStart", { reqId: "tr-big", targetLanguage: "en", nodes: [{ node_id: "n1", text: "a".repeat(10_000) }] }],
+    ["compose:translateSelection", { action: "prepare", text: "b".repeat(10_000), source: "auto", target: "en" }],
+    ["aiDraftWrite:start", { reqId: "d-big", body: { mode: "custom", user_prompt: "c".repeat(10_000) } }],
+  ]) {
+    const before = calls.length;
+    assert.equal(await window.morrow.invoke(channel, payload), true);
+    assert.equal(calls.length, before + 1);
+  }
+  await assert.rejects(
+    window.morrow.invoke("mail:getSyncStatus", "x".repeat(10_000)),
+    /Invalid bridge request/,
+  );
 
   const liveSmoke = fs.readFileSync(path.join(root, crate, "src", "live-smoke.js"), "utf8");
   new vm.Script(`(async () => {\n${liveSmoke}\n})`);
@@ -177,7 +192,12 @@ INSERT INTO mail_templates VALUES ('tpl-1', 'syn-live', 'Greeting', 'Hello', '<p
 tdb.commit()
 tdb.close()
 `;
-  execFileSync("python3", ["-c", py, mailDbPath, templatesDbPath, zipHex], { stdio: "inherit" });
+  const python = ["python3", "python"].find(candidate => {
+    const probe = spawnSync(candidate, ["-c", "import sqlite3"], { stdio: "ignore" });
+    return !probe.error && probe.status === 0;
+  });
+  assert.ok(python, "Expected python3 or python with sqlite3 support");
+  execFileSync(python, ["-c", py, mailDbPath, templatesDbPath, zipHex], { stdio: "inherit" });
 }
 
 function hasWebView2() {
@@ -259,11 +279,15 @@ function checkWindowsLive() {
   }
 }
 
-checkLivePreload();
-if (process.platform === "win32") {
-  checkWindowsLive();
-} else {
-  run("cargo", ["fmt", "--check", "--manifest-path", manifest]);
-  run("cargo", ["test", "--locked", "--manifest-path", manifest]);
-  console.log("Host Rust tests passed (WebView2 live launch requires Windows).");
-}
+checkLivePreload().then(() => {
+  if (process.platform === "win32") {
+    checkWindowsLive();
+  } else {
+    run("cargo", ["fmt", "--check", "--manifest-path", manifest]);
+    run("cargo", ["test", "--locked", "--manifest-path", manifest]);
+    console.log("Host Rust tests passed (WebView2 live launch requires Windows).");
+  }
+}).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -14,7 +14,15 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       const body = JSON.stringify({ operation: "invoke", channel, payload: payload ?? null });
       const message = JSON.stringify([id, body]);
       // Bound the transport in UTF-8; Rust separately checks the request body.
-      const limit = ["compose:open", "compose:setTitle", "translate:open", "translate:report"].includes(channel) ? 32_000_000 : 8300;
+      const limit = [
+        "compose:open",
+        "compose:setTitle",
+        "compose:translateSelection",
+        "translate:open",
+        "translate:report",
+        "mail:translateStart",
+        "aiDraftWrite:start",
+      ].includes(channel) ? 32_000_000 : 8300;
       if (new TextEncoder().encode(message).length > limit) {
         reject(new Error("Invalid bridge request"));
         return;

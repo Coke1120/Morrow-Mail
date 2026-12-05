@@ -120,6 +120,7 @@ impl ReceiptState {
 
 struct SummaryPlan {
     req_id: String,
+    from_reader: bool,
     account_id: String,
     email_id: String,
     body_epoch: i64,
@@ -133,7 +134,7 @@ pub struct LiveProfile {
     reader_seed: Option<Value>,
     receipts: ReceiptState,
     active_drafts: HashSet<String>,
-    active_translations: HashMap<String, usize>,
+    active_translations: HashMap<(bool, String), usize>,
     summary_plans: HashMap<String, SummaryPlan>,
     next_plan_id: u64,
     live_reads: usize,
@@ -160,6 +161,10 @@ impl LiveProfile {
 
     pub fn close_reader(&mut self) {
         self.reader_seed = None;
+        self.receipts.cancel();
+        self.active_translations
+            .retain(|(from_reader, _), _| !*from_reader);
+        self.summary_plans.retain(|_, plan| !plan.from_reader);
     }
 
     pub fn place_window(
@@ -290,6 +295,13 @@ impl LiveProfile {
         }
     }
 
+    fn matches_reader_email(seed: &Value, payload: &Value, id_key: &str) -> bool {
+        payload
+            .get("accountId")
+            .is_some_and(|v| v == &seed["accountId"])
+            && payload.get(id_key).is_some_and(|v| v == &seed["messageId"])
+    }
+
     fn reply_reader(&mut self, channel: &str, payload: &Value) -> Value {
         let Some(seed) = self.reader_seed.clone() else {
             return json!({ "error": "Reader is closed" });
@@ -307,17 +319,13 @@ impl LiveProfile {
                 json!({ "value": { "success": true, "data": null } })
             }
             "mail:openEmail" => {
-                if payload["accountId"] != seed["accountId"]
-                    || payload["emailId"] != seed["messageId"]
-                {
+                if !Self::matches_reader_email(&seed, payload, "emailId") {
                     return json!({ "error": "Unknown message" });
                 }
-                self.wrap_result(self.handle_open_email(payload))
+                self.wrap_result(self.handle_open_email(payload, false))
             }
             "mail:readCachedBody" => {
-                if payload["accountId"] != seed["accountId"]
-                    || payload["emailId"] != seed["messageId"]
-                {
+                if !Self::matches_reader_email(&seed, payload, "emailId") {
                     return json!({ "error": "Unknown message" });
                 }
                 self.wrap_result(self.handle_read_cached_body(payload))
@@ -325,12 +333,29 @@ impl LiveProfile {
             "mail:previewAttachmentData" => {
                 self.wrap_result(self.handle_preview_attachment_data(Some(&seed), payload))
             }
-            "mail:prepareSummary" => self.handle_prepare_summary(payload),
-            "mail:summarizeEmail" => self.handle_summarize_email(payload),
-            "mail:cancelSummary" => self.handle_cancel_summary(payload),
-            "mail:translateStart" => self.handle_translate_start(payload),
-            "mail:translateCancel" => self.handle_translate_cancel(payload),
-            "reader:copyLocalMessageLink" => self.handle_copy_local_link(payload),
+            "mail:prepareSummary" => {
+                if !Self::matches_reader_email(&seed, payload, "emailId") {
+                    return json!({ "error": "Unknown message" });
+                }
+                self.handle_prepare_summary(payload, true)
+            }
+            "mail:summarizeEmail" => {
+                if !Self::matches_reader_email(&seed, payload, "emailId") {
+                    return json!({ "error": "Unknown message" });
+                }
+                self.handle_summarize_email(payload, true)
+            }
+            "mail:cancelSummary" => self.handle_cancel_summary(payload, true),
+            "mail:translateStart" => self.handle_translate_start(payload, true),
+            "mail:translateCancel" => self.handle_translate_cancel(payload, true),
+            "reader:copyLocalMessageLink" => {
+                if payload.get("link").is_some()
+                    || !Self::matches_reader_email(&seed, payload, "messageId")
+                {
+                    return json!({ "error": "Unknown message" });
+                }
+                self.handle_copy_local_link(payload)
+            }
             "reader:clearLocalMessageLink" => {
                 self.live_reads += 1;
                 json!({ "value": null })
@@ -398,7 +423,7 @@ impl LiveProfile {
             "mail:listTemplates" => self.wrap_result(self.handle_list_templates(payload)),
             "mail:listFromCache" => self.wrap_result(self.handle_list_from_cache(payload)),
             "mail:searchLocal" | "mail:search" => self.wrap_result(self.handle_search(payload)),
-            "mail:openEmail" => self.wrap_result(self.handle_open_email(payload)),
+            "mail:openEmail" => self.wrap_result(self.handle_open_email(payload, true)),
             "mail:readCachedBody" => self.wrap_result(self.handle_read_cached_body(payload)),
             "mail:previewAttachmentData" => {
                 self.wrap_result(self.handle_preview_attachment_data(None, payload))
@@ -425,11 +450,11 @@ impl LiveProfile {
                 json!({ "value": { "success": true, "data": null } })
             }
             "bot:getAccess" => self.handle_bot_get_access(),
-            "mail:prepareSummary" => self.handle_prepare_summary(payload),
-            "mail:summarizeEmail" => self.handle_summarize_email(payload),
-            "mail:cancelSummary" => self.handle_cancel_summary(payload),
-            "mail:translateStart" => self.handle_translate_start(payload),
-            "mail:translateCancel" => self.handle_translate_cancel(payload),
+            "mail:prepareSummary" => self.handle_prepare_summary(payload, false),
+            "mail:summarizeEmail" => self.handle_summarize_email(payload, false),
+            "mail:cancelSummary" => self.handle_cancel_summary(payload, false),
+            "mail:translateStart" => self.handle_translate_start(payload, false),
+            "mail:translateCancel" => self.handle_translate_cancel(payload, false),
             "aiDraftWrite:start" => self.handle_draft_write_start(payload),
             "aiDraftWrite:cancel" => self.handle_draft_write_cancel(payload),
             "reader:copyLocalMessageLink" => self.handle_copy_local_link(payload),
@@ -1078,7 +1103,7 @@ impl LiveProfile {
         Ok(json!(rows))
     }
 
-    fn handle_open_email(&self, payload: &Value) -> Result<Value, Value> {
+    fn handle_open_email(&self, payload: &Value, allow_thread: bool) -> Result<Value, Value> {
         let db = self.open_mail_db()?;
         let email_id = payload["emailId"]
             .as_str()
@@ -1099,7 +1124,7 @@ impl LiveProfile {
             );
         }
         let mut members = Vec::new();
-        if payload["includeThread"] != false {
+        if allow_thread && payload["includeThread"] != false {
             if let Some(thread_id) = email["threadId"].as_str().filter(|s| !s.is_empty()) {
                 let acct = email["accountId"].as_str().unwrap_or_default();
                 members = read_thread(&db, acct, thread_id)?;
@@ -1107,7 +1132,7 @@ impl LiveProfile {
         }
         Ok(json!({
             "email": email,
-            "isThread": members.len() > 1,
+            "isThread": allow_thread && members.len() > 1,
             "threadMessages": members,
         }))
     }
@@ -1349,7 +1374,7 @@ impl LiveProfile {
         }
     }
 
-    fn handle_translate_start(&mut self, payload: &Value) -> Value {
+    fn handle_translate_start(&mut self, payload: &Value, from_reader: bool) -> Value {
         self.live_reads += 1;
         let Some(req_id) = payload["reqId"]
             .as_str()
@@ -1380,7 +1405,8 @@ impl LiveProfile {
         }
         let batches = plan_translate(&nodes);
         let pieces: usize = batches.iter().map(Vec::len).sum();
-        self.active_translations.insert(req_id.to_owned(), pieces);
+        self.active_translations
+            .insert((from_reader, req_id.to_owned()), pieces);
         json!({
             "value": {
                 "success": true,
@@ -1396,10 +1422,14 @@ impl LiveProfile {
         })
     }
 
-    fn handle_translate_cancel(&mut self, payload: &Value) -> Value {
+    fn handle_translate_cancel(&mut self, payload: &Value, from_reader: bool) -> Value {
         self.live_reads += 1;
         let req_id = payload["reqId"].as_str().unwrap_or_default();
-        let cancelled = !req_id.is_empty() && self.active_translations.remove(req_id).is_some();
+        let cancelled = !req_id.is_empty()
+            && self
+                .active_translations
+                .remove(&(from_reader, req_id.to_owned()))
+                .is_some();
         let mut reply =
             json!({ "value": { "success": true, "data": true, "cancelled": cancelled } });
         if cancelled {
@@ -1412,7 +1442,7 @@ impl LiveProfile {
         reply
     }
 
-    fn handle_prepare_summary(&mut self, payload: &Value) -> Value {
+    fn handle_prepare_summary(&mut self, payload: &Value, from_reader: bool) -> Value {
         self.live_reads += 1;
         let req_id = payload["reqId"]
             .as_str()
@@ -1505,6 +1535,7 @@ impl LiveProfile {
             plan_id,
             SummaryPlan {
                 req_id: req_id.to_owned(),
+                from_reader,
                 account_id: account_id.to_owned(),
                 email_id: email_id.to_owned(),
                 body_epoch,
@@ -1516,7 +1547,7 @@ impl LiveProfile {
         reply
     }
 
-    fn handle_summarize_email(&mut self, payload: &Value) -> Value {
+    fn handle_summarize_email(&mut self, payload: &Value, from_reader: bool) -> Value {
         self.live_reads += 1;
         let plan_id = payload["planId"].as_str().unwrap_or_default();
         let req_id = payload["reqId"].as_str().unwrap_or_default();
@@ -1526,7 +1557,8 @@ impl LiveProfile {
         let Some(plan) = self.summary_plans.get(plan_id) else {
             return json!({ "value": error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
         };
-        if plan.req_id != req_id
+        if plan.from_reader != from_reader
+            || plan.req_id != req_id
             || plan.account_id != account_id
             || plan.email_id != email_id
             || Some(plan.body_epoch) != body_epoch
@@ -1546,41 +1578,142 @@ impl LiveProfile {
         json!({ "value": error_envelope("ai-unconfigured", "Set up a saved AI connection first.") })
     }
 
-    fn handle_cancel_summary(&mut self, payload: &Value) -> Value {
+    fn handle_cancel_summary(&mut self, payload: &Value, from_reader: bool) -> Value {
         self.live_reads += 1;
         let req_id = payload["reqId"].as_str().unwrap_or_default();
-        self.summary_plans.retain(|_, plan| plan.req_id != req_id);
+        self.summary_plans
+            .retain(|_, plan| plan.from_reader != from_reader || plan.req_id != req_id);
         json!({ "value": { "success": true, "data": true } })
+    }
+
+    fn derive_db_local_link_proof(
+        db: &Connection,
+        account_id: &str,
+        message_id: &str,
+        body_epoch: Option<i64>,
+    ) -> Option<String> {
+        if account_id.is_empty()
+            || message_id.is_empty()
+            || body_epoch.is_some_and(|epoch| epoch != 0)
+        {
+            return None;
+        }
+        let row = db
+            .query_row(
+                "SELECT m.folder_path, m.is_draft, m.draft_pending, m.body_complete, m.body_warning,
+                        m.rfc_message_id, m.subject, m.text_body, m.html_body, f.well_known
+                 FROM main.messages m
+                 LEFT JOIN main.folders f
+                   ON f.account_id COLLATE BINARY = m.account_id
+                  AND f.path COLLATE BINARY = m.folder_path
+                 WHERE m.account_id COLLATE BINARY = ?1 AND m.id COLLATE BINARY = ?2",
+                params![account_id, message_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                    ))
+                },
+            )
+            .ok()?;
+        let (
+            folder_path,
+            is_draft,
+            draft_pending,
+            body_complete,
+            body_warning,
+            rfc_message_id,
+            subject,
+            text_body,
+            html_body,
+            well_known,
+        ) = row;
+        let normalized_folder: String = well_known
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace() && *ch != '_' && *ch != '-')
+            .collect();
+        if is_draft != 0
+            || draft_pending != 0
+            || body_complete == 0
+            || body_warning.as_deref().is_some_and(|w| !w.is_empty())
+            || matches!(
+                normalized_folder.as_str(),
+                "trash" | "deleteditems" | "junk" | "junkemail" | "spam"
+            )
+        {
+            return None;
+        }
+        let identity = json!([
+            account_id,
+            message_id,
+            folder_path,
+            rfc_message_id,
+            subject,
+            text_body,
+            html_body,
+        ]);
+        let mut proof_hex = String::with_capacity(64);
+        for byte in Sha256::digest(identity.to_string().as_bytes()) {
+            let _ = write!(proof_hex, "{byte:02x}");
+        }
+        Some(proof_hex)
     }
 
     fn handle_copy_local_link(&mut self, payload: &Value) -> Value {
         self.live_reads += 1;
-        if let Some(link) = payload["link"].as_str() {
-            let parsed = local_link::parse(link);
-            return json!({ "value": { "ok": parsed.is_some() } });
+        let unavailable = || json!({ "value": { "ok": false, "message": "That local message link is unavailable." } });
+        if payload.get("link").is_some() {
+            return unavailable();
         }
-        let account_id = payload["accountId"].as_str().unwrap_or_default();
-        let message_id = payload["messageId"].as_str().unwrap_or_default();
-        let proof_hex = payload["proof"].as_str().unwrap_or_default();
-        let Ok(db) = self.open_mail_db() else {
-            return json!({ "value": { "ok": false, "message": "That local message link is unavailable." } });
+        let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
+            return unavailable();
         };
-        let exists: bool = db
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
-                params![account_id, message_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !exists || proof_hex.is_empty() {
-            return json!({ "value": { "ok": false, "message": "That local message link is unavailable." } });
-        }
-        let raw_payload =
-            serde_json::to_vec(&json!([account_id, message_id, proof_hex])).unwrap_or_default();
+        let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty()) else {
+            return unavailable();
+        };
+        let body_epoch = match payload.get("bodyEpoch") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_i64() {
+                Some(epoch) => Some(epoch),
+                None => return unavailable(),
+            },
+        };
+        let caller_proof = match payload.get("proof") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(proof) => Some(proof),
+                None => return unavailable(),
+            },
+        };
+        let Ok(db) = self.open_mail_db() else {
+            return unavailable();
+        };
+        let Some(host_proof) =
+            Self::derive_db_local_link_proof(&db, account_id, message_id, body_epoch)
+        else {
+            return unavailable();
+        };
+        let candidate_proof = caller_proof.unwrap_or(host_proof.as_str());
+        let raw_payload = serde_json::to_vec(&json!([account_id, message_id, candidate_proof]))
+            .unwrap_or_default();
         let resolved = local_link::resolve_authenticated(&raw_payload, |acct, msg, _| {
-            (acct == account_id && msg == message_id).then(|| proof_hex.to_owned())
+            Self::derive_db_local_link_proof(&db, acct, msg, None)
         });
-        json!({ "value": { "ok": resolved.is_some(), "target": resolved } })
+        if let Some(target) = resolved {
+            json!({ "value": { "ok": true, "target": target } })
+        } else {
+            unavailable()
+        }
     }
 
     fn read_optional_text(&self, filename: &str, max_bytes: u64) -> io::Result<Option<String>> {
@@ -1981,8 +2114,8 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "subject": row.get::<_, String>(3)?,
         "from": from,
         "date": row.get::<_, String>(7)?,
-        "unread": row.get::<_, i64>(8)? != 0,
-        "hasBody": row.get::<_, i64>(9)? != 0,
+        "unread": row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+        "hasBody": row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
         "threadId": row.get::<_, Option<String>>(10)?,
         "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
         "listSortTs": row.get::<_, i64>(12)?,
@@ -2449,10 +2582,7 @@ fn validate_setting_value(
         },
         "changelogSeen" => {
             let text = payload.as_str().map(str::trim).unwrap_or_default();
-            let valid_chars = text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
-            if !text.is_empty() && text.len() <= 32 && valid_chars && text.contains('.') {
+            if is_changelog_semver(text) {
                 Ok(json!(text))
             } else {
                 Err("Changelog version must look like 1.2.3")
@@ -2528,6 +2658,36 @@ fn validate_setting_value(
     }
 }
 
+fn is_changelog_semver(text: &str) -> bool {
+    if text.is_empty() || text.len() > 32 {
+        return false;
+    }
+    let (core, suffix) = match text.find(['-', '+']) {
+        Some(idx) => (&text[..idx], Some(&text[idx + 1..])),
+        None => (text, None),
+    };
+    if let Some(suffix) = suffix {
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return false;
+        }
+    }
+    let mut parts = core.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(major), Some(minor), Some(patch), None)
+            if !major.is_empty()
+                && !minor.is_empty()
+                && !patch.is_empty()
+                && [major, minor, patch]
+                    .iter()
+                    .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2600,6 +2760,8 @@ mod tests {
              CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
              INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
              INSERT INTO folders VALUES ('syn-1', 'Archive', 'Archive', 'archive');
+             INSERT INTO folders VALUES ('syn-1', 'Trash', 'Trash', 'trash');
+             INSERT INTO folders VALUES ('syn-1', 'Spam', 'Spam', 'spam');
              CREATE TABLE messages (
                id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
                from_addr TEXT, from_address TEXT, from_display_name TEXT,
@@ -2613,9 +2775,40 @@ mod tests {
              CREATE TABLE zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
              INSERT INTO messages VALUES (
                'm-1', 'syn-1', 'INBOX', 'Quarterly Invoice', 'sender@example.invalid', 'sender@example.invalid', 'Alice',
-               '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
+               '2026-07-10T10:00:00Z', 'header', 1784500000000, 1, 1, 1, '',
                'thr-1', 'Invoice attached', 'Please review invoice #42.', '<p>Please review invoice #42.</p>',
                '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<m1@example.invalid>', NULL
+             );
+             INSERT INTO messages VALUES (
+               'm-2', 'syn-1', 'Archive', 'Followup', 'bob@example.invalid', 'bob@example.invalid', 'Bob',
+               '2026-07-11T10:00:00Z', 'header', 1783764000000, NULL, NULL, 1, '',
+               'thr-1', 'Followup', 'Second in thread.', NULL,
+               '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL
+             );
+             INSERT INTO messages VALUES (
+               'm-draft', 'syn-1', 'INBOX', 'Draft', 'owner@example.invalid', 'owner@example.invalid', 'Owner',
+               '2026-07-12T10:00:00Z', 'header', 1783850400000, 0, 1, 1, '',
+               NULL, 'Draft', 'Draft body.', NULL, '[]', '[]', '[]', '[]', 1, 0, NULL, NULL
+             );
+             INSERT INTO messages VALUES (
+               'm-incomplete', 'syn-1', 'INBOX', 'Partial', 'bob@example.invalid', 'bob@example.invalid', 'Bob',
+               '2026-07-13T10:00:00Z', 'header', 1783936800000, 1, 1, 0, '',
+               NULL, 'Partial', 'Partial body.', NULL, '[]', '[]', '[]', '[]', 0, 0, '<mi@example.invalid>', NULL
+             );
+             INSERT INTO messages VALUES (
+               'm-warn', 'syn-1', 'INBOX', 'Warn', 'bob@example.invalid', 'bob@example.invalid', 'Bob',
+               '2026-07-14T10:00:00Z', 'header', 1784023200000, 1, 1, 1, 'Truncated',
+               NULL, 'Warn', 'Warn body.', NULL, '[]', '[]', '[]', '[]', 0, 0, '<mw@example.invalid>', NULL
+             );
+             INSERT INTO messages VALUES (
+               'm-trash', 'syn-1', 'Trash', 'Trashed', 'bob@example.invalid', 'bob@example.invalid', 'Bob',
+               '2026-07-15T10:00:00Z', 'header', 1784109600000, 0, 1, 1, '',
+               NULL, 'Trash', 'Trashed body.', NULL, '[]', '[]', '[]', '[]', 0, 0, '<mt@example.invalid>', NULL
+             );
+             INSERT INTO messages VALUES (
+               'm-spam', 'syn-1', 'Spam', 'Spammed', 'bob@example.invalid', 'bob@example.invalid', 'Bob',
+               '2026-07-16T10:00:00Z', 'header', 1784196000000, 0, 1, 1, '',
+               NULL, 'Spam', 'Spam body.', NULL, '[]', '[]', '[]', '[]', 0, 0, '<ms@example.invalid>', NULL
              );
              INSERT INTO message_fts VALUES ('quarterly', 'm-1', 'subject');
              INSERT INTO message_fts VALUES ('invoice', 'm-1', 'subject');
@@ -2786,7 +2979,32 @@ mod tests {
             .is_some());
         live.cancel_receipt_preview();
 
-        // Reader open/close lifecycle & live read counter
+        // Nullable unread/has_body in map_summary_row
+        let archive = live.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listFromCache", "payload": { "accountId": "syn-1", "folderId": "Archive" } }),
+        );
+        assert_eq!(archive["value"]["success"], true);
+        assert_eq!(archive["value"]["data"]["emails"][0]["id"], "m-2");
+        assert_eq!(archive["value"]["data"]["emails"][0]["unread"], false);
+        assert_eq!(archive["value"]["data"]["emails"][0]["hasBody"], false);
+
+        // Main openEmail retains thread (allow_thread = true)
+        let main_open = live.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "syn-1", "emailId": "m-1" } }),
+        );
+        assert_eq!(main_open["value"]["success"], true);
+        assert_eq!(main_open["value"]["data"]["isThread"], true);
+        assert_eq!(
+            main_open["value"]["data"]["threadMessages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Reader open/close lifecycle, seed isolation, thread suppression, local-link boundaries & live read counter
         let opened_reader = live.reply(
             Window::Main,
             &json!({ "channel": "reader:open", "payload": { "accountId": "syn-1", "messageId": "m-1" } }),
@@ -2794,12 +3012,143 @@ mod tests {
         assert_eq!(opened_reader["openReader"], true);
         let seed = live.reply(Window::Reader, &json!({ "channel": "reader:pullSeed" }));
         assert_eq!(seed["value"]["messageId"], "m-1");
+        let reader_open = live.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "syn-1", "emailId": "m-1" } }),
+        );
+        assert_eq!(reader_open["value"]["success"], true);
+        assert_eq!(reader_open["value"]["data"]["isThread"], false);
+        assert_eq!(reader_open["value"]["data"]["threadMessages"], json!([]));
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({ "channel": "mail:openEmail", "payload": { "accountId": "syn-1", "emailId": "m-2" } }),
+            )["error"],
+            "Unknown message"
+        );
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({ "channel": "mail:prepareSummary", "payload": { "reqId": "rx", "accountId": "syn-1", "emailId": "m-2", "bodyEpoch": 0 } }),
+            )["error"],
+            "Unknown message"
+        );
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "accountId": "syn-1", "messageId": "m-2" } }),
+            )["error"],
+            "Unknown message"
+        );
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "link": "morrow://local/syn-1/m-1" } }),
+            )["error"],
+            "Unknown message"
+        );
+        assert_eq!(
+            live.reply(
+                Window::Main,
+                &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "link": "morrow://local/syn-1/m-1" } }),
+            )["value"]["ok"],
+            false
+        );
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "accountId": "syn-1", "messageId": "m-1", "proof": "a1".repeat(32) } }),
+            )["value"]["ok"],
+            false
+        );
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 1 } }),
+            )["value"]["ok"],
+            false
+        );
+        for blocked_id in ["m-draft", "m-incomplete", "m-warn", "m-trash", "m-spam"] {
+            assert_eq!(
+                live.reply(
+                    Window::Main,
+                    &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "accountId": "syn-1", "messageId": blocked_id, "bodyEpoch": 0 } }),
+                )["value"]["ok"],
+                false,
+                "local link unexpectedly allowed for {blocked_id}"
+            );
+        }
+        let good_link = live.reply(
+            Window::Reader,
+            &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 } }),
+        );
+        assert_eq!(good_link["value"]["ok"], true);
+        assert_eq!(good_link["value"]["target"]["messageId"], "m-1");
+
+        // Reader close clears Reader-scoped translation/summary state without clearing Main's
+        let main_sum = live.reply(
+            Window::Main,
+            &json!({ "channel": "mail:prepareSummary", "payload": { "reqId": "ms1", "accountId": "syn-1", "emailId": "m-1", "bodyEpoch": 0 } }),
+        );
+        let main_plan_id = main_sum["value"]["data"]["planId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let reader_sum = live.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:prepareSummary", "payload": { "reqId": "rs1", "accountId": "syn-1", "emailId": "m-1", "bodyEpoch": 0 } }),
+        );
+        let reader_plan_id = reader_sum["value"]["data"]["planId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({ "channel": "mail:translateStart", "payload": { "reqId": "rt1", "targetLanguage": "en", "nodes": [{ "node_id": "n1", "text": "Hi" }] } }),
+            )["value"]["success"],
+            true
+        );
+        assert_eq!(
+            live.reply(
+                Window::Main,
+                &json!({ "channel": "mail:translateStart", "payload": { "reqId": "mt1", "targetLanguage": "en", "nodes": [{ "node_id": "n1", "text": "Hi" }] } }),
+            )["value"]["success"],
+            true
+        );
         live.close_reader();
         assert_eq!(
             live.reply(Window::Reader, &json!({ "channel": "reader:pullSeed" }))["error"],
             "Reader is closed"
         );
+        assert!(!live.summary_plans.contains_key(&reader_plan_id));
+        assert!(live.summary_plans.contains_key(&main_plan_id));
+        assert!(!live
+            .active_translations
+            .contains_key(&(true, "rt1".to_owned())));
+        assert!(live
+            .active_translations
+            .contains_key(&(false, "mt1".to_owned())));
         assert!(live.counts() > 0);
+
+        // Strict X.Y.Z semver validation on changelogSeen
+        assert_eq!(
+            live.reply(
+                Window::Main,
+                &json!({ "channel": "morrow:configSetChangelogSeen", "payload": "2.4.1-beta.1" }),
+            )["value"],
+            "2.4.1-beta.1"
+        );
+        for bad_ver in ["1.2", "1.2.3.4", "v1.2.3", "1..2", "1.2.a", "1.2.3-", ""] {
+            assert_eq!(
+                live.reply(
+                    Window::Main,
+                    &json!({ "channel": "morrow:configSetChangelogSeen", "payload": bad_ver }),
+                )["error"],
+                "Changelog version must look like 1.2.3",
+                "bad changelogSeen admitted: {bad_ver}"
+            );
+        }
 
         // Credential & destructive boundaries stay closed
         for channel in [
