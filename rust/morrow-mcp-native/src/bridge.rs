@@ -2,7 +2,9 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{client::conn::http1, Method, Request};
 use hyper_util::rt::TokioIo;
-use morrow_bot_mcp_parity::{prepare_call, verify_reply, Batch, BridgeCall, BridgeReply, CALL_PATH};
+use morrow_bot_mcp_parity::{
+    prepare_call, verify_reply, Batch, BridgeCall, BridgeReply, CALL_PATH,
+};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -75,10 +77,7 @@ fn valid_token_shape(token: &str) -> bool {
         part.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     };
-    (8..=32).contains(&key.len())
-        && (40..=80).contains(&secret.len())
-        && safe(key)
-        && safe(secret)
+    (8..=32).contains(&key.len()) && (40..=80).contains(&secret.len()) && safe(key) && safe(secret)
 }
 
 pub fn read_token(path: &Path) -> Result<String, BridgeError> {
@@ -86,6 +85,21 @@ pub fn read_token(path: &Path) -> Result<String, BridgeError> {
     let before = fs::symlink_metadata(path).map_err(|_| unavailable())?;
     if !before.file_type().is_file() || before.file_type().is_symlink() {
         return Err(unavailable());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.nlink() != 1 {
+            return Err(unavailable());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(unavailable());
+        }
     }
 
     let mut options = OpenOptions::new();
@@ -104,7 +118,7 @@ pub fn read_token(path: &Path) -> Result<String, BridgeError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if stat.dev() != before.dev() || stat.ino() != before.ino() {
+        if stat.dev() != before.dev() || stat.ino() != before.ino() || stat.nlink() != 1 {
             return Err(unavailable());
         }
         if (stat.mode() & 0o077) != 0 || stat.uid() != rustix::process::getuid().as_raw() {
@@ -297,6 +311,19 @@ mod tests {
                 read_token(&link_path).unwrap_err().code,
                 "TOKEN_FILE_UNAVAILABLE"
             );
+
+            let hardlink_path = dir.join("hardlink");
+            fs::hard_link(&token_path, &hardlink_path).unwrap();
+            assert_eq!(
+                read_token(&hardlink_path).unwrap_err().code,
+                "TOKEN_FILE_UNAVAILABLE"
+            );
+            assert_eq!(
+                read_token(&token_path).unwrap_err().code,
+                "TOKEN_FILE_UNAVAILABLE"
+            );
+            fs::remove_file(&hardlink_path).unwrap();
+            assert_eq!(read_token(&token_path).unwrap(), valid_token);
         }
 
         let _ = fs::remove_dir_all(&dir);
