@@ -1,4 +1,4 @@
-use super::cached_mail;
+use super::cached_mail::{self, sender_preview, MessageScope, Thread};
 use crate::dev_profile;
 use rusqlite::{params, Connection, MAIN_DB};
 use serde::Deserialize;
@@ -88,6 +88,10 @@ impl IsolatedMail {
             directory: None,
             snapshot: Ok(snapshot),
         })
+    }
+
+    pub(super) fn is_checkpoint(&self) -> bool {
+        self.directory.is_some()
     }
 
     pub(super) fn invoke(&self, channel: &str, payload: &Value) -> Result<Value, &'static str> {
@@ -196,11 +200,25 @@ impl IsolatedMail {
         if channel == "mail:listFromCache" {
             let folder = folder.ok_or("Unknown synthetic folder")?;
             let mut page = cached_mail::page(original, payload)?;
-            if self.directory.is_some() {
+            if self.is_checkpoint() {
                 let emails = page["emails"].as_array_mut().ok_or(UNSAFE)?;
                 format_page_senders(&db, emails, account, folder).map_err(|_| UNSAFE)?;
             }
             return Ok(page);
+        }
+        if channel == "mail:listThreadMessages" && self.is_checkpoint() {
+            let query = Thread {
+                account_id: account.into(),
+                thread_id: payload["threadId"].as_str().unwrap_or_default().into(),
+                email_id: payload["emailId"].as_str().unwrap_or_default().into(),
+                headers_only: payload["headersOnly"] == true,
+            };
+            if query.thread_id.is_empty() {
+                return Ok(json!([]));
+            }
+            return cached_mail::thread(&db, &query, MessageScope::Conversation)
+                .map(|members| json!(members))
+                .map_err(|_| UNSAFE);
         }
         if channel != "mail:openEmail" {
             return Err("Unsupported channel");
@@ -208,36 +226,39 @@ impl IsolatedMail {
         let id = payload["emailId"]
             .as_str()
             .ok_or("Unknown synthetic message")?;
-        cached_mail::body(original, account, id, false, true)
-            .map_err(|_| UNSAFE)?
-            .ok_or("The message body is unavailable in this snapshot.")
-    }
-}
-
-fn sender_preview(raw: String, address: Option<String>, name: Option<String>) -> String {
-    // Match the bare-address branch of Electron's list row formatter.
-    let address = address
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&raw);
-    let whitespace = |ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}';
-    let bare = address.trim_matches(whitespace);
-    if let Some(name) = name.filter(|value| !value.is_empty()) {
-        let valid = bare.split_once('@').is_some_and(|(local, domain)| {
-            !local.is_empty()
-                && domain
-                    .char_indices()
-                    .any(|(index, ch)| ch == '.' && index > 0 && index + 1 < domain.len())
-                && !domain.contains('@')
-                && !bare.chars().any(|ch| {
-                    whitespace(ch) || matches!(ch, '\0' | '<' | '>' | ',' | ';' | ':' | '"' | '\\')
-                })
-        });
-        if valid {
-            return format!("{name} <{}>", bare.to_lowercase());
+        if !self.is_checkpoint() {
+            return cached_mail::body(original, account, id, false, true)
+                .map_err(|_| UNSAFE)?
+                .ok_or("The message body is unavailable in this snapshot.");
         }
+
+        let mut query = Thread {
+            account_id: account.into(),
+            email_id: id.into(),
+            ..Thread::default()
+        };
+        let mut email = cached_mail::thread(&db, &query, MessageScope::Selected(folder))
+            .map_err(|_| UNSAFE)?
+            .pop()
+            .ok_or("Unknown synthetic message")?;
+        let mut members = Vec::new();
+        let thread_id = email["threadId"].as_str().unwrap_or_default();
+        if payload["includeThread"] != false && !thread_id.is_empty() {
+            query.thread_id = thread_id.into();
+            query.headers_only = true;
+            members =
+                cached_mail::thread(&db, &query, MessageScope::Conversation).map_err(|_| UNSAFE)?;
+        }
+        if payload["cacheOnly"] == true
+            && email["bodyComplete"] == false
+            && email["bodyWarning"] == ""
+        {
+            email["bodyWarning"] = json!(
+                "Only downloaded content is shown. Use Retry download for the complete message."
+            );
+        }
+        Ok(json!({ "email": email, "isThread": members.len() > 1, "threadMessages": members }))
     }
-    raw
 }
 
 fn format_page_senders(
