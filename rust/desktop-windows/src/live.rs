@@ -2250,62 +2250,391 @@ fn read_receipt_email(
     })
 }
 
+fn is_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "br"
+            | "col"
+            | "embed"
+            | "frame"
+            | "hr"
+            | "img"
+            | "input"
+            | "keygen"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_rawtext_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script" | "style" | "xmp" | "noembed" | "noframes" | "noscript" | "textarea" | "title"
+    )
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = bytes[i + 1..].iter().take(16).position(|&b| b == b';') {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                let decoded = if let Some(num) = entity.strip_prefix('#') {
+                    let code = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+                        (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .then(|| u32::from_str_radix(hex, 16).ok())
+                            .flatten()
+                    } else {
+                        (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| num.parse::<u32>().ok())
+                            .flatten()
+                    };
+                    code.map(|n| {
+                        if n == 0 {
+                            '\u{FFFD}'
+                        } else {
+                            char::from_u32(n).unwrap_or('\u{FFFD}')
+                        }
+                    })
+                } else {
+                    match entity.to_ascii_lowercase().as_str() {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" | "#39" => Some('\''),
+                        "nbsp" => Some('\u{00a0}'),
+                        _ => None,
+                    }
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid UTF-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_comment_end(html: &str, after_bang_dash_dash: usize) -> usize {
+    let rest = &html[after_bang_dash_dash..];
+    if rest.starts_with('>') {
+        return after_bang_dash_dash + 1;
+    }
+    if rest.starts_with("->") {
+        return after_bang_dash_dash + 2;
+    }
+    rest.find("-->")
+        .map_or(html.len(), |rel| after_bang_dash_dash + rel + 3)
+}
+
+fn find_rawtext_end(html: &str, start: usize, tag: &str) -> Option<(usize, usize)> {
+    let bytes = html.as_bytes();
+    let mut pos = start;
+    while let Some(rel) = html[pos..].find("</") {
+        let candidate = pos + rel + 2;
+        let end_name = candidate + tag.len();
+        if end_name < bytes.len()
+            && bytes[candidate..end_name].eq_ignore_ascii_case(tag.as_bytes())
+            && (bytes[end_name].is_ascii_whitespace() || matches!(bytes[end_name], b'/' | b'>'))
+        {
+            let close_gt = html[end_name..]
+                .find('>')
+                .map_or(html.len(), |gt| end_name + gt + 1);
+            return Some((pos + rel, close_gt));
+        }
+        pos = candidate;
+    }
+    None
+}
+
+fn close_matching_tag(
+    tag: &str,
+    open_tags: &mut Vec<String>,
+    events: &mut Vec<document::HtmlEvent>,
+) {
+    let Some(pos) = open_tags.iter().rposition(|open| open == tag) else {
+        return;
+    };
+    while open_tags.len() > pos {
+        if let Some(popped) = open_tags.pop() {
+            events.push(document::HtmlEvent::Close { tag: popped });
+        }
+    }
+}
+
+fn close_implied_tags(
+    incoming: &str,
+    open_tags: &mut Vec<String>,
+    events: &mut Vec<document::HtmlEvent>,
+) {
+    let should_close = |top: &str| match incoming {
+        "p" => top == "p",
+        "li" => top == "li",
+        "dt" | "dd" => matches!(top, "dt" | "dd"),
+        "td" | "th" => matches!(top, "td" | "th"),
+        "tr" => matches!(top, "td" | "th" | "tr"),
+        "thead" | "tbody" | "tfoot" => {
+            matches!(top, "td" | "th" | "tr" | "thead" | "tbody" | "tfoot")
+        }
+        _ => false,
+    };
+    while let Some(top) = open_tags.last() {
+        if !should_close(top) {
+            break;
+        }
+        if let Some(popped) = open_tags.pop() {
+            events.push(document::HtmlEvent::Close { tag: popped });
+        }
+    }
+}
+
+struct ParsedOpenTag {
+    end_cursor: usize,
+    tag: String,
+    self_closing: bool,
+    hidden: bool,
+    style: Option<String>,
+    colspan: Option<String>,
+    rowspan: Option<String>,
+}
+
+fn parse_open_tag(html: &str, tag_start: usize) -> Option<ParsedOpenTag> {
+    let bytes = html.as_bytes();
+    let mut pos = tag_start;
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'-' | b':'))
+    {
+        pos += 1;
+    }
+    if pos == tag_start {
+        return None;
+    }
+    let tag = html[tag_start..pos].to_ascii_lowercase();
+    let mut hidden = false;
+    let mut styles = Vec::new();
+    let mut colspan = None;
+    let mut rowspan = None;
+
+    while pos < bytes.len() {
+        let iter_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        if bytes[pos] == b'>' {
+            return Some(ParsedOpenTag {
+                end_cursor: pos + 1,
+                tag,
+                self_closing: false,
+                hidden,
+                style: (!styles.is_empty()).then(|| styles.join(";")),
+                colspan,
+                rowspan,
+            });
+        }
+        if bytes[pos] == b'/' {
+            pos += 1;
+            if pos < bytes.len() && bytes[pos] == b'>' {
+                return Some(ParsedOpenTag {
+                    end_cursor: pos + 1,
+                    tag,
+                    self_closing: true,
+                    hidden,
+                    style: (!styles.is_empty()).then(|| styles.join(";")),
+                    colspan,
+                    rowspan,
+                });
+            }
+            continue;
+        }
+        let name_start = pos;
+        while pos < bytes.len()
+            && !bytes[pos].is_ascii_whitespace()
+            && !matches!(bytes[pos], b'=' | b'/' | b'>')
+        {
+            pos += 1;
+        }
+        let attr_name = html[name_start..pos].to_ascii_lowercase();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let mut attr_value = String::new();
+        if pos < bytes.len() && bytes[pos] == b'=' {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                return None;
+            }
+            if matches!(bytes[pos], b'"' | b'\'') {
+                let quote = bytes[pos];
+                pos += 1;
+                let val_start = pos;
+                while pos < bytes.len() && bytes[pos] != quote {
+                    pos += 1;
+                }
+                if pos >= bytes.len() {
+                    return None;
+                }
+                attr_value = decode_html_entities(&html[val_start..pos]);
+                pos += 1;
+            } else {
+                let val_start = pos;
+                while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+                    pos += 1;
+                }
+                attr_value = decode_html_entities(&html[val_start..pos]);
+            }
+        }
+        match attr_name.as_str() {
+            "hidden" => hidden = true,
+            "style" if !attr_value.is_empty() => styles.push(attr_value),
+            "colspan" => colspan = Some(attr_value),
+            "rowspan" => rowspan = Some(attr_value),
+            _ => {}
+        }
+        if pos == iter_start {
+            pos += 1;
+        }
+    }
+    None
+}
+
+/// Tokenize HTML with quote-aware attributes, comments, rawtext/RCDATA boundaries,
+/// void/implied tags, and HTML entity decoding aligned with htmlparser2.
 fn tokenize_simple_html(html: &str) -> Vec<document::HtmlEvent> {
     let mut events = Vec::new();
+    let mut open_tags = Vec::<String>::new();
+    let bytes = html.as_bytes();
     let mut cursor = 0;
+
     while cursor < html.len() {
         let Some(rel_lt) = html[cursor..].find('<') else {
             events.push(document::HtmlEvent::Text {
-                text: html[cursor..].to_owned(),
+                text: decode_html_entities(&html[cursor..]),
             });
             break;
         };
         if rel_lt > 0 {
             events.push(document::HtmlEvent::Text {
-                text: html[cursor..cursor + rel_lt].to_owned(),
+                text: decode_html_entities(&html[cursor..cursor + rel_lt]),
             });
         }
         let tag_start = cursor + rel_lt + 1;
-        let Some(rel_gt) = html[tag_start..].find('>') else {
+        if tag_start >= bytes.len() {
+            events.push(document::HtmlEvent::Text {
+                text: "<".to_owned(),
+            });
             break;
-        };
-        let raw_tag = html[tag_start..tag_start + rel_gt].trim();
-        cursor = tag_start + rel_gt + 1;
-        if raw_tag.is_empty() || raw_tag.starts_with('!') || raw_tag.starts_with('?') {
+        }
+        if html[tag_start..].starts_with("!--") {
+            cursor = find_comment_end(html, tag_start + 3);
             continue;
         }
-        if let Some(closing) = raw_tag.strip_prefix('/') {
-            let tag = closing
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if !tag.is_empty() {
-                events.push(document::HtmlEvent::Close { tag });
+        if matches!(bytes[tag_start], b'!' | b'?') {
+            cursor = html[tag_start..]
+                .find('>')
+                .map_or(html.len(), |gt| tag_start + gt + 1);
+            continue;
+        }
+        if bytes[tag_start] == b'/' {
+            let name_start = tag_start + 1;
+            if name_start < bytes.len() && bytes[name_start].is_ascii_alphabetic() {
+                let mut name_end = name_start;
+                while name_end < bytes.len()
+                    && (bytes[name_end].is_ascii_alphanumeric()
+                        || matches!(bytes[name_end], b'-' | b':'))
+                {
+                    name_end += 1;
+                }
+                let tag = html[name_start..name_end].to_ascii_lowercase();
+                let Some(rel_gt) = html[name_end..].find('>') else {
+                    break;
+                };
+                cursor = name_end + rel_gt + 1;
+                if !is_void_tag(&tag) {
+                    close_matching_tag(&tag, &mut open_tags, &mut events);
+                }
+            } else {
+                cursor = html[name_start..]
+                    .find('>')
+                    .map_or(html.len(), |gt| name_start + gt + 1);
             }
             continue;
         }
-        let self_closing = raw_tag.ends_with('/');
-        let raw_tag = raw_tag.trim_end_matches('/').trim();
-        let tag = raw_tag
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if tag.is_empty() {
+        if !bytes[tag_start].is_ascii_alphabetic() {
+            events.push(document::HtmlEvent::Text {
+                text: "<".to_owned(),
+            });
+            cursor = tag_start;
             continue;
         }
-        let hidden = raw_tag.to_ascii_lowercase().contains(" hidden");
+        let Some(parsed) = parse_open_tag(html, tag_start) else {
+            break;
+        };
+        cursor = parsed.end_cursor;
+        close_implied_tags(&parsed.tag, &mut open_tags, &mut events);
+        let tag = parsed.tag;
+        let is_raw = is_rawtext_tag(&tag);
         events.push(document::HtmlEvent::Open {
             tag: tag.clone(),
-            hidden,
-            style: None,
-            colspan: None,
-            rowspan: None,
+            hidden: parsed.hidden,
+            style: parsed.style,
+            colspan: parsed.colspan,
+            rowspan: parsed.rowspan,
         });
-        if self_closing || matches!(tag.as_str(), "br" | "hr" | "wbr") {
+        if is_void_tag(&tag) || (parsed.self_closing && !is_raw) {
             events.push(document::HtmlEvent::Close { tag });
+            continue;
         }
+        open_tags.push(tag.clone());
+        if is_raw {
+            if let Some((text_end, next_cursor)) = find_rawtext_end(html, cursor, &tag) {
+                if text_end > cursor {
+                    let raw = &html[cursor..text_end];
+                    let text = if matches!(tag.as_str(), "textarea" | "title") {
+                        decode_html_entities(raw)
+                    } else {
+                        raw.to_owned()
+                    };
+                    events.push(document::HtmlEvent::Text { text });
+                }
+                cursor = next_cursor;
+                close_matching_tag(&tag, &mut open_tags, &mut events);
+            } else {
+                if cursor < html.len() {
+                    events.push(document::HtmlEvent::Text {
+                        text: html[cursor..].to_owned(),
+                    });
+                }
+                cursor = html.len();
+            }
+        }
+    }
+    while let Some(tag) = open_tags.pop() {
+        events.push(document::HtmlEvent::Close { tag });
     }
     events
 }
@@ -2687,6 +3016,21 @@ fn is_changelog_semver(text: &str) -> bool {
                     .iter()
                     .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
     )
+}
+
+pub(crate) fn receipt_render_script_blocked(
+    loaded: bool,
+    saw_executed_title: bool,
+    raw_probe: Option<&str>,
+    probe_error: Option<&str>,
+) -> bool {
+    if !loaded || saw_executed_title {
+        return false;
+    }
+    if let Some(raw) = raw_probe {
+        return matches!(raw, "" | "\"\"" | "\"clean\"" | "null");
+    }
+    probe_error.is_some()
 }
 
 #[cfg(test)]
@@ -3179,5 +3523,158 @@ mod tests {
         let res = live.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
         assert_eq!(res["value"]["success"], false);
         assert_eq!(res["value"]["error"]["code"], "mail_sidecar");
+    }
+
+    #[test]
+    fn receipt_html_tokenizer_handles_sec06_edge_cases_and_matches_htmlparser2() {
+        let email = |html: &str| document::Email {
+            subject: Some("Receipt".into()),
+            from_address: Some("billing@example.test".into()),
+            date: Some("2026-12-05T09:14:02.001+0800".into()),
+            html_body: Some(html.into()),
+            has_body: true,
+            body_complete: true,
+            ..document::Email::default()
+        };
+
+        // 1. style="display:none", entity-obfuscated style, and non-hidden lookalike (diſplay:none)
+        let styled = document::receipt_html(
+            &email(
+                r#"<div style="display:none">secret-a</div><p style="visibility: hidden !important;">secret-b</p><span style="display&#58;none">secret-c</span><span style='diſplay:none'>visible-d</span>"#,
+            ),
+            "html",
+            tokenize_simple_html,
+        )
+        .unwrap();
+        assert!(!styled.contains("secret-a"));
+        assert!(!styled.contains("secret-b"));
+        assert!(!styled.contains("secret-c"));
+        assert!(styled.contains("visible-d"));
+        assert!(!styled.contains("display"));
+
+        // 2. Quoted '>' inside attributes and unquoted/malformed quotes must not break parsing or hang
+        let quoted_gt = document::receipt_html(
+            &email(r#"<div title="a>b<script>" data-x='foo</p>>bar'>ok-quoted</div><div a=x"y>z">q1</div><div a"b>c">q2</div><div data-note=don't>ok-unquoted-apos</div>"#),
+            "html",
+            tokenize_simple_html,
+        )
+        .unwrap();
+        assert!(quoted_gt.contains("<div>ok-quoted</div>"));
+        assert!(quoted_gt.contains("ok-unquoted-apos"));
+        assert!(!quoted_gt.contains("data-x"));
+        assert!(!quoted_gt.contains("script"));
+
+        // 3. Malformed <script> contents, <script/> non-self-closing, comments with '>', and unclosed <script> at EOF
+        let malformed_script = document::receipt_html(
+            &email(
+                r#"<!-- comment > <b> --><div>before</div><script>const s = "<div>"; if (a < b) alert(1);</script><script/>injected()</script><p>after</p><script>unclosed-eof"#,
+            ),
+            "html",
+            tokenize_simple_html,
+        )
+        .unwrap();
+        assert!(malformed_script.contains("<div>before</div><p>after</p>"));
+        assert!(!malformed_script.contains("alert(1)"));
+        assert!(!malformed_script.contains("injected()"));
+        assert!(!malformed_script.contains("unclosed-eof"));
+        assert!(!malformed_script.contains("comment"));
+
+        // 3b. Multibyte UTF-8 immediately after "</" inside rawtext tags must not slice mid-codepoint
+        let utf8_rawtext = document::receipt_html(
+            &email(
+                r#"<style>/* </中文> */</style><script>"</a中文>"</script><title>標題</中文></title><textarea></中文>內文</textarea><p>safe-after</p>"#,
+            ),
+            "html",
+            tokenize_simple_html,
+        )
+        .unwrap();
+        assert!(utf8_rawtext.contains("<p>safe-after</p>"));
+        assert!(!utf8_rawtext.contains("</中文>"));
+        assert!(!utf8_rawtext.contains("內文"));
+
+        // 4. Shared htmlparser2 parity corpus (void <img>, implicit <th>/<td>/<tr>/<p> close, entities, hidden attrs)
+        let corpus = concat!(
+            r#"<h1>已付款 &amp; &#x1f603;</h1><table><tr><th rowspan="0" colspan=" 003 ">港幣<td>30.00</table>"#,
+            r#"<span style="color:red;"#,
+            "\u{feff}",
+            r#"DISPLAY : none !important;">hidden</span><span hidden>hidden</span>"#,
+            r#"<script>bad()</script><svg><text>hidden</text></svg><a href="https://example.test">備註</a>"#,
+            "<img src=\"cid:private\"><pre>首行\r\n次行&#x0A;尾行</pre><p>1 < 2 未閉合"
+        );
+        let rendered =
+            document::receipt_html(&email(corpus), "html", tokenize_simple_html).unwrap();
+        assert!(rendered.contains(r#"<h1>已付款 &amp; 😃</h1>"#));
+        assert!(rendered.contains(r#"<th colspan="3" rowspan="0">港幣</th><td>30.00</td>"#));
+        assert!(!rendered.contains(">hidden<"));
+        assert!(!rendered.contains("bad()"));
+        assert!(rendered.contains("<pre>首行\r\n次行\n尾行</pre>"));
+        assert!(rendered.contains("<p>1 &lt; 2 未閉合</p>"));
+    }
+
+    #[test]
+    fn receipt_render_script_blocked_handles_probe_results_errors_and_fail_closed() {
+        assert!(!receipt_render_script_blocked(
+            false,
+            false,
+            Some("\"clean\""),
+            None
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            true,
+            Some("\"clean\""),
+            None
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            true,
+            None,
+            Some("script disabled")
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"executed\""),
+            None
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"executed\""),
+            Some("ignored")
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"other\""),
+            None
+        ));
+        assert!(!receipt_render_script_blocked(true, false, None, None));
+
+        assert!(receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"clean\""),
+            None
+        ));
+        assert!(receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"\""),
+            None
+        ));
+        assert!(receipt_render_script_blocked(true, false, Some(""), None));
+        assert!(receipt_render_script_blocked(
+            true,
+            false,
+            Some("null"),
+            None
+        ));
+        assert!(receipt_render_script_blocked(
+            true,
+            false,
+            None,
+            Some("Script evaluation failed")
+        ));
     }
 }
