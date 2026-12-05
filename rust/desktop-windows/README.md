@@ -70,13 +70,13 @@ $env:CARGO_TARGET_DIR = Join-Path (Get-Location).Path 'rust/desktop-windows/targ
 node scripts/check-boot-path/feature-catalog.js
 cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/desktop-windows/Cargo.toml --bins
 cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/local-folder-list/Cargo.toml
-cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/mcp-initialize/Cargo.toml
+cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/morrow-mcp-native/Cargo.toml
 $package = Join-Path $env:TEMP ('morrow-dev-package-' + [guid]::NewGuid().ToString('N'))
 node rust/desktop-windows/stage-dev-package.cjs (Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug') $package
 & (Join-Path $package 'morrow-desktop-windows.exe')
 ```
 
-The package keeps `morrow-template-list.exe` and `morrow-local-folder-list.exe` beside the launcher. The `app` directory contains `renderer/`, `shared/`, `resources/` and the synthetic smoke settings under `rust/desktop-fixture/profile/`. Move the whole directory and launch the EXE from any working directory with no arguments. The target Windows x64 machine needs the WebView2 Runtime. The desktop launcher runs without Node.js. Its adjacent `morrow-mcp.cjs` stdio adapter uses Node.js 20+ and the bundled `morrow-mcp-initialize.exe` for initialize and ping. Data operations still require an existing grant and a running compatible loopback bridge.
+The package keeps `morrow-template-list.exe`, `morrow-local-folder-list.exe`, and `morrow-mcp-native.exe` beside the launcher, with root, Cargo crate, and Rust standard library notices under `licenses/`. The `app` directory contains `renderer/`, `shared/`, `resources/` and the synthetic smoke settings under `rust/desktop-fixture/profile/`. Move the whole directory and launch the EXE from any working directory with no arguments. The target Windows x64 machine needs the WebView2 Runtime. The desktop launcher and bundled `morrow-mcp-native.exe` stdio adapter run without Node.js. Data operations still require an existing grant, private `--token-file`, `--installation <UUID>`, and a running compatible loopback bridge.
 
 For native checks, pass `--smoke` or `--dev-profile $profileDir` directly to the staged EXE. An explicit resource root as the first argument overrides `app`; the helpers still resolve beside the EXE. The same disposable profile rules apply. This directory is for development fixtures.
 
