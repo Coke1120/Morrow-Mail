@@ -32,7 +32,8 @@ function probe(rows) {
 async function httpChecks() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-bot-mcp-parity-"));
   const tokenFile = path.join(dir, "synthetic-token");
-  const config = { tokenFile, installationId: installation };
+  const upperInstallation = installation.toUpperCase();
+  const config = adapter.configuration(["--token-file", tokenFile, "--installation", upperInstallation]);
   let next, observed;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -61,17 +62,19 @@ async function httpChecks() {
     const rejected = envelope(null, { ok: false, installationId: null, error: { code: "UNAUTHENTICATED" } });
     const params = { accountId: "alpha", messageId: "m1" };
     const base = { kind: "request", token, installation, id, operation, params };
+    const uppercase = { ...base, installation: upperInstallation };
     // Fill the wire request using multibyte characters to exercise byte counting.
     const limits = probe([{ ...base, params: { bodyText: "" } }])[0];
     const fill = catalog.requestBytes(operation) - limits.bytes;
     const atLimit = { ...base, params: { bodyText: "é".repeat(fill >> 1) + "x".repeat(fill % 2) } };
     const oversized = { ...atLimit, params: { bodyText: atLimit.params.bodyText + "x" } };
     const badToken = { ...base, token: token + "!" };
-    const [prepared, exact, tooLarge, invalid] = probe([base, atLimit, oversized, badToken]);
+    const [prepared, exact, tooLarge, invalid] = probe([uppercase, atLimit, oversized, badToken]);
     const write = "WRITE_OUTCOME_UNCONFIRMED", read = "LOCAL_BRIDGE_UNAVAILABLE";
     const padded = JSON.stringify(success);
     const atResponseLimit = padded.padEnd(MAX_RESPONSE_BYTES);
     const cases = [
+      [{ ...make(200, success), installation: upperInstallation }, { value: success }],
       [make(200, success), { value: success }],
       [make(401, rejected), { value: rejected }],
       [make(403, envelope(id, { ok: false, error: { code: "FORBIDDEN" } })), "accept"],

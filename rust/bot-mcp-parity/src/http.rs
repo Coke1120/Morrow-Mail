@@ -138,7 +138,8 @@ pub fn verify_reply(
     };
     let request = value.get("requestId");
     let paired = value.get("installationId");
-    let installation_matches = paired.and_then(Value::as_str) == Some(installation);
+    let installation = installation.to_ascii_lowercase();
+    let installation_matches = paired.and_then(Value::as_str) == Some(installation.as_str());
     if value["apiVersion"] != API_VERSION
         || !(request.and_then(Value::as_str) == Some(id) || !ok && request == Some(&Value::Null))
     {
