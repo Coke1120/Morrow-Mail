@@ -60,7 +60,7 @@ async function baseline() {
       ]);
     }
     for (const [index, [id, owner, folderPath, subject, textBody]] of [
-      ["subject", accountId, "Archive", "東京 Update Café", "Plain"],
+      ["subject", accountId, "Archive", "東京 Update Café ʕς ΑΣ\u{1171E}Α", "Plain"],
       ["body", accountId, "Archive", "Other", "東京 updates"],
       ["sent", accountId, "Sent", "東京 updates", "Sent body"],
       ["inbox", accountId, "INBOX", "東京 alone", "Inbox body"],
@@ -69,7 +69,7 @@ async function baseline() {
     ].entries()) {
       const listSortTs = Date.UTC(2026, 0, index + 1);
       const sender = {
-        subject: { from: "Original <old@example.invalid>", fromAddress: "sender@example.invalid", fromDisplayName: "Fixture Sender" },
+        subject: { from: "Jóseﬁne <old@example.invalid>", fromAddress: "sender@example.invalid", fromDisplayName: "Fixturé Sender" },
         body: { from: "Original <old@example.invalid>", fromDisplayName: "Ignored Name" },
         sent: { from: "SENDER@example.invalid", fromDisplayName: "Sent Sender" },
       }[id] ?? { from: "sender@example.invalid" };
@@ -83,7 +83,7 @@ async function baseline() {
 
     const cases = [];
     for (const [params, ids, from] of [
-      [{ ...archive, cacheOnly: true, limit: 1, offset: 1 }, ["subject"], "Fixture Sender <sender@example.invalid>"],
+      [{ ...archive, cacheOnly: true, limit: 1, offset: 1 }, ["subject"], "Fixturé Sender <sender@example.invalid>"],
       [{ accountId, folderId: "Sent", cacheOnly: true }, ["sent"], "Sent Sender <sender@example.invalid>"],
     ]) {
       const { success, data } = await engine.answer("mail:listFromCache", [params]);
@@ -101,21 +101,26 @@ async function baseline() {
       [{ ...archive, query: " \t🌱 " }, []],
       [{ ...archive, query: "東京 missing" }, []],
       [{ ...archive, query: "CAFE" }, ["subject"]],
+      [{ ...archive, query: "ＣＡＦÉ" }, ["subject"]],
+      [{ ...archive, query: "Cafe\u0301" }, ["subject"]],
+      [{ ...archive, query: "Ca\u0903fé\uA7CB🅰" }, ["subject"]],
+      [{ ...archive, query: "JOSEﬁNE" }, ["subject"]],
+      [{ ...archive, query: "ʕΣ ΑΣ\u{1171E}Α" }, ["subject"]],
     ]) {
       const { success, data } = await engine.answer("mail:searchLocal", [params]);
       assert.equal(success, true);
       const expected = rows(data);
       assert.deepEqual(expected.map(row => row.id), ids);
-      if (ids.includes("subject")) assert.equal(expected.find(row => row.id === "subject").from, "Fixture Sender <sender@example.invalid>");
+      if (ids.includes("subject")) assert.equal(expected.find(row => row.id === "subject").from, "Fixturé Sender <sender@example.invalid>");
       if (ids.includes("body")) assert.equal(expected.find(row => row.id === "body").from, "Original <old@example.invalid>");
-      cases.push({ channel: "mail:search", params, expected, project: "rows" });
+      cases.push({ channel: "mail:searchLocal", params, expected, project: "rows" });
     }
     const globalQuery = { query: "東京 upd" };
     const global = await engine.answer("mail:searchLocal", [globalQuery]);
     assert.equal(global.success, true);
     const expected = rows(global.data.filter(row => row.accountId !== "excluded"));
     assert.deepEqual(expected.map(row => row.id), ["other", "sent", "subject", "body"]);
-    cases.push({ channel: "mail:searchLocal", params: globalQuery, expected, project: "rows" });
+    cases.push({ channel: "mail:search", params: globalQuery, expected, project: "rows" });
     await db.checkpoint();
     return cases;
   } finally {

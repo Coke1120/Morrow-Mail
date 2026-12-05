@@ -15,6 +15,9 @@ cap-std = "4.0.3"
 dirs = "7"
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
 tempfile = "3"
+# Match the Unicode 15.1 data in Electron 33's search index.
+unicode-normalization = "=0.1.23"
+unicode-properties = { version = "=0.1.2", default-features = false, features = ["general-category"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
