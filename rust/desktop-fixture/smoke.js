@@ -17,6 +17,52 @@ const expectedBody = "Synthetic Reader body — 多語 🌱";
 const openPayload = { accountId: "populated", emailId: "fixture-message" };
 const readerSeed = { accountId: openPayload.accountId, messageId: openPayload.emailId };
 
+const translateSeed = label => ({
+  reqId: "translate-" + label,
+  subject: "  Translate\n " + label + " 🌱  ",
+  language: "  中文  ",
+  original: "Original " + label + "\u0000\n" + "測".repeat(5000),
+  nodeIds: [" n1 ", "n2", "n1", null],
+});
+
+if (location.search === "?role=translate") {
+  const snap = await morrow.pullTranslateSeed();
+  const label = snap.reqId === "translate-first" ? "first" : "second";
+  const original = "Original " + label + "\n" + "測".repeat(5000);
+  assert(snap.reqId === "translate-" + label && snap.subject === "Translate " + label + " 🌱" &&
+    snap.language === "中文" && snap.original === original && snap.seq === 1 && snap.total === 2,
+    "Translate seed or origin did not match");
+  await wait(() => document.documentElement.dataset.window === "translate" &&
+    document.querySelector("[data-role='original']")?.textContent === original, "Translate role did not render the seed");
+  assert(await rejection("compose:pullSeed") === "Unsupported channel" &&
+    await rejection("reader:pullSeed") === "Unsupported channel" &&
+    await rejection("mail:listTemplates", {}) === "Unsupported channel" &&
+    await rejection("translate:open", translateSeed(label)) === "Unsupported channel" &&
+    await rejection("translate:report", { reqId: snap.reqId, type: "done" }) === "Unsupported channel",
+    "Translate admitted another role's channels");
+  const updates = [];
+  const off = morrow.on("translate:update", update => updates.push(update));
+  const unsubscribe = morrow.on("translate:update", () => updates.push(null));
+  unsubscribe();
+  await morrow.invoke("translate:smokeWindow");
+  await wait(() => updates.at(-1)?.pending === false, "Translate update did not reach its window");
+  off();
+  assert(updates.every((value, i) => value?.reqId === snap.reqId && value.seq === i + 2),
+    "Translate updates leaked between windows, arrived out of order, or ignored unsubscribe");
+  const latest = await morrow.pullTranslateSeed();
+  if (label === "first") {
+    assert(updates.length === 4 && latest.current === 1 && latest.translated === "一\n\n二",
+      "Translate progress or seed node ordering changed");
+    assert(document.querySelector("[data-role='translated']").textContent === latest.translated,
+      "Translate result did not render");
+  } else {
+    assert(updates.length === 1 && latest.error === "Synthetic translation error" &&
+      document.querySelector("[data-role='translate-error']").textContent === latest.error,
+      "Translate error did not render");
+  }
+  return "Standalone Translate passed";
+}
+
 if (location.search === "?role=reader") {
   const body = await wait(() => {
     const element = document.querySelector(readerBody);
@@ -43,6 +89,7 @@ if (location.search === "?role=reader") {
     "Reader opened another window");
   assert(await morrow.pullComposeSeed() === null && await morrow.setComposeTitle("Cannot rename") === false,
     "Reader received Compose-only state");
+  assert(await morrow.pullTranslateSeed() === null, "Reader received Translate state");
   return "Standalone Reader passed";
 }
 
@@ -81,6 +128,9 @@ if (location.search === "?role=compose") {
   }
   off();
   document.querySelector("#draft-close-discard").click();
+  assert(await morrow.pullTranslateSeed() === null &&
+    await rejection("translate:report", { reqId: "translate-first" }) === "Unsupported channel",
+    "Compose received Translate state or admitted a report");
   return "Standalone Compose passed";
 }
 
@@ -294,4 +344,36 @@ await caption(second.id, true);
 await wait(async () => (await caption(first.id)) === null && (await caption(second.id)) === null,
   "Renderer close acknowledgements did not close both native Compose windows");
 assert(await morrow.invoke("config:getTheme") === "dark", "Main window stopped responding after Compose closed");
-return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (inline and two native windows, exact Unicode body, rejected child requests, main remained interactive); IMAP/SMTP presets, and Compose passed (two native windows, copied seeds, titles, role isolation, Keep editing and Discard)";
+assert(await morrow.pullTranslateSeed() === null, "Main received Translate state");
+assert(await rejection("translate:open", { ...translateSeed("first"), reqId: "bad\u0000id" }) ===
+  "That translation could not be opened.", "Translate accepted a malformed seed");
+const firstTranslate = await morrow.openTranslateWindow(translateSeed("first"));
+const secondTranslate = await morrow.openTranslateWindow(translateSeed("second"));
+assert(firstTranslate.ok && secondTranslate.ok && firstTranslate.id !== secondTranslate.id,
+  "Translate did not open two windows");
+const translateStatus = (id, close = false) => morrow.invoke("translate:smokeWindow", { id, close });
+await wait(async () => (await translateStatus(firstTranslate.id)) === "ready" &&
+  (await translateStatus(secondTranslate.id)) === "ready", "Translate windows did not become ready");
+const report = async (label, event) => {
+  const reply = await morrow.reportTranslate({ reqId: "translate-" + label, ...event });
+  assert(reply.success === true && reply.data === true, "Translate report acknowledgement changed");
+};
+await report("first", { type: "progress", current: 1, total: 2 });
+await report("first", { type: "node", status: "success", nodeId: "n2", translatedText: "二" });
+await report("first", { type: "node", status: "success", nodeId: "n1", translatedText: "一" });
+await report("first", { type: "done" });
+await wait(async () => (await translateStatus(firstTranslate.id)) === "passed", "First Translate smoke did not finish");
+const replacement = await morrow.openTranslateWindow(translateSeed("first"));
+assert(replacement.id !== firstTranslate.id, "Translate reused the replaced window ID");
+await wait(async () => (await translateStatus(replacement.id)) === "ready" &&
+  await translateStatus(firstTranslate.id) === null, "Translate did not replace the old request window");
+await translateStatus(replacement.id, true);
+await wait(async () => await translateStatus(replacement.id) === null, "Translate did not close");
+await report("first", { type: "done" });
+assert(await translateStatus(secondTranslate.id) === "ready", "First Translate close affected the second window");
+await report("second", { type: "error", message: "Synthetic translation error" });
+await wait(async () => (await translateStatus(secondTranslate.id)) === "passed", "Second Translate smoke did not finish");
+await translateStatus(secondTranslate.id, true);
+await wait(async () => await translateStatus(secondTranslate.id) === null, "Second Translate window did not close");
+assert(await morrow.invoke("config:getTheme") === "dark", "Main window stopped responding after Translate closed");
+return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (inline and two native windows, exact Unicode body, rejected child requests, main remained interactive); IMAP/SMTP presets, and Compose passed (two native windows, copied seeds, titles, role isolation, Keep editing and Discard); Translate passed (scoped seeds and updates, replacement, independent close)";

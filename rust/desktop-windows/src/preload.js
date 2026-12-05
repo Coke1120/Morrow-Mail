@@ -1,7 +1,8 @@
 const mainEntry = "https://morrow.localhost/renderer/index.html";
 const readerEntry = mainEntry + "?role=reader";
+const translateEntry = mainEntry + "?role=translate";
 const composeEntry = mainEntry + "?role=compose";
-if (window === window.top && (location.href === mainEntry || location.href === readerEntry || location.href === composeEntry)) {
+if (window === window.top && (location.href === mainEntry || location.href === readerEntry || location.href === composeEntry || location.href === translateEntry)) {
   const pending = new Map();
   let nextId = 0;
 
@@ -23,7 +24,7 @@ if (window === window.top && (location.href === mainEntry || location.href === r
           const body = JSON.stringify({ channel, payload: payload ?? null });
           const message = JSON.stringify([id, body]);
           // Bound the transport in UTF-8; Rust separately checks the request body.
-          const limit = channel === "compose:open" || channel === "compose:setTitle" ? 32_000_000 : 8300;
+          const limit = ["compose:open", "compose:setTitle", "translate:open", "translate:report"].includes(channel) ? 32_000_000 : 8300;
           if (new TextEncoder().encode(message).length > limit) {
             reject(new Error("Invalid bridge request"));
             return;
@@ -38,6 +39,9 @@ if (window === window.top && (location.href === mainEntry || location.href === r
       allowComposeClose() {
         window.morrow.invoke("compose:allowClose").catch(() => {});
       },
+      openTranslateWindow: seed => window.morrow.invoke("translate:open", seed),
+      pullTranslateSeed: () => window.morrow.invoke("translate:pullSeed"),
+      reportTranslate: payload => window.morrow.invoke("translate:report", payload),
       openReaderWindow: seed => window.morrow.invoke("reader:open", seed),
       pullReaderSeed: () => window.morrow.invoke("reader:pullSeed"),
       on: installFixtureEvents(),
