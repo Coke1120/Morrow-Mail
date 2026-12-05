@@ -297,6 +297,9 @@ impl Desktop {
                 "mail:listAccounts" | "mail:listFromCache" | "mail:search" | "mail:searchLocal" => {
                     return mail.invoke(&request.channel, payload).map(success);
                 }
+                "mail:listThreadMessages" if mail.is_checkpoint() => {
+                    return mail.invoke(&request.channel, payload).map(success);
+                }
                 "mail:listTemplates" | "mail:listThreadMessages" => return Ok(success(json!([]))),
                 _ => {}
             }
@@ -420,11 +423,18 @@ impl Desktop {
     }
 
     fn open_email(&mut self, payload: &Value, reader: bool) -> Result<Value, &'static str> {
-        let email = self.message(&payload["accountId"], &payload["emailId"], reader)?;
+        let data = if let Some(mail) = self
+            .isolated_mail
+            .as_ref()
+            .filter(|mail| mail.is_checkpoint())
+        {
+            mail.invoke("mail:openEmail", payload)?
+        } else {
+            let email = self.message(&payload["accountId"], &payload["emailId"], reader)?;
+            json!({ "email": email, "isThread": false, "threadMessages": [] })
+        };
         self.fixture_reads += 1;
-        Ok(
-            json!({ "success": true, "data": { "email": email, "isThread": false, "threadMessages": [] } }),
-        )
+        Ok(json!({ "success": true, "data": data }))
     }
 
     fn preview_attachment(
@@ -469,10 +479,15 @@ impl Desktop {
 
     fn message(&self, account: &Value, id: &Value, reader: bool) -> Result<Value, &'static str> {
         if let Some(mail) = &self.isolated_mail {
-            return mail.invoke(
+            let mut data = mail.invoke(
                 "mail:openEmail",
-                &json!({ "accountId": account, "emailId": id }),
-            );
+                &json!({ "accountId": account, "emailId": id, "includeThread": false }),
+            )?;
+            return Ok(if mail.is_checkpoint() {
+                data["email"].take()
+            } else {
+                data
+            });
         }
         const UNKNOWN: &str = "Unknown fixture message";
         let id = id.as_str().filter(|id| !id.is_empty()).ok_or(UNKNOWN)?;
@@ -512,7 +527,9 @@ impl Desktop {
                 let snapshot = dev_profile::read_sqlite_snapshot(profile, "cached-mail.sqlite")
                     .map_err(|_| "Invalid cached mail snapshot")?;
                 if let Some(snapshot) = snapshot {
-                    members = cached_mail::thread(&snapshot, query)
+                    let db = cached_mail::open_snapshot(&snapshot)
+                        .map_err(|_| "Invalid cached mail snapshot")?;
+                    members = cached_mail::thread(&db, &query, cached_mail::MessageScope::Fixture)
                         .map_err(|_| "Invalid cached mail snapshot")?;
                 }
             }

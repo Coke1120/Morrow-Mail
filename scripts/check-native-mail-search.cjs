@@ -22,6 +22,7 @@ const { account } = require("./mail-performance-fixture");
 Object.assign(process.env, { MORROW_MAIL_DIR: profile, MORROW_USER_DATA: profile,
   MORROW_AI_CONFIG_DIR: profile, MORROW_MAIL_SECRETS: "memory" });
 delete process.env.MORROW_CACHED_MAIL_PAGE_RUST;
+delete process.env.MORROW_CACHED_MAIL_THREAD_RUST;
 app.setPath("userData", profile);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-background-networking");
@@ -32,6 +33,16 @@ const db = require("../host/mail/db");
 const engine = require("../host/mail/engine");
 const accountId = "selected";
 const archive = { accountId, folderId: "Archive" };
+const thread = { accountId, threadId: "conversation" };
+const sentRecipients = {
+  to: ["First Recipient <first@example.invalid>", "second@example.invalid"],
+  cc: ["copy@example.invalid"],
+  bcc: ["blind-copy@example.invalid"],
+};
+
+function assertSentRecipients({ to, cc, bcc }) {
+  assert.deepEqual({ to, cc, bcc }, sentRecipients);
+}
 
 function rows(emails) {
   return emails.map(({ id, accountId, folderId, subject, from, date, unread, hasBody }) =>
@@ -62,8 +73,8 @@ async function baseline() {
     for (const [index, [id, owner, folderPath, subject, textBody]] of [
       ["subject", accountId, "Archive", "東京 Update Café ʕς ΑΣ\u{1171E}Α", "Plain"],
       ["body", accountId, "Archive", "Other", "東京 updates"],
-      ["sent", accountId, "Sent", "東京 updates", "Sent body"],
-      ["inbox", accountId, "INBOX", "東京 alone", "Inbox body"],
+      ["sent", accountId, "Sent", "東京 updates", null],
+      ["inbox", accountId, "INBOX", "東京 alone", null],
       ["other", "other", "Archive", "東京 update", "Other account"],
       ["excluded", "excluded", "Archive", "東京 update", "Nonfixture account"],
     ].entries()) {
@@ -74,12 +85,15 @@ async function baseline() {
         sent: { from: "SENDER@example.invalid", fromDisplayName: "Sent Sender" },
       }[id] ?? { from: "sender@example.invalid" };
       db.insertMessage({ id, accountId: owner, folderPath, subject, textBody, listSortTs,
-        ...sender, date: new Date(listSortTs).toISOString(),
-        uid: index + 1, unread: index % 2 === 0, bodyComplete: true });
+        ...sender, ...(id === "sent" ? sentRecipients : {}), htmlBody: id === "sent" ? "<p>Sent body</p>" : null,
+        threadId: thread.threadId, date: new Date(listSortTs).toISOString(),
+        dateSource: id === "sent" ? "header" : "received",
+        uid: index + 1, unread: index % 2 === 0, bodyComplete: id !== "body" });
     }
 
     // Mimic an older row that only stored the original bare address.
-    db.updateMessage("sent", { from_address: null });
+    db.updateMessage("sent", { from_address: null, gmail_id: "copy" });
+    db.updateMessage("subject", { gmail_id: "copy" });
 
     const cases = [];
     for (const [params, ids, from] of [
@@ -121,6 +135,39 @@ async function baseline() {
     const expected = rows(global.data.filter(row => row.accountId !== "excluded"));
     assert.deepEqual(expected.map(row => row.id), ["other", "sent", "subject", "body"]);
     cases.push({ channel: "mail:search", params: globalQuery, expected, project: "rows" });
+    for (const [params, ids] of [
+      [{ ...archive, emailId: "subject", cacheOnly: true }, ["subject", "body", "inbox"]],
+      [{ accountId, emailId: "sent", includeThread: true }, ["sent", "body", "inbox"]],
+      [{ ...archive, emailId: "body", cacheOnly: true, includeThread: false }, []],
+    ]) {
+      const { success, data } = await engine.answer("mail:openEmail", [params]);
+      assert.equal(success, true);
+      assert.equal(data.email.id, params.emailId);
+      assert.equal(data.email.hasBody, true);
+      assert.equal(data.email.bodyComplete, params.emailId !== "body");
+      assert.equal(data.isThread, ids.length > 1);
+      assert.deepEqual(data.threadMessages.map(row => row.id), ids);
+      assert.ok(data.threadMessages.every(row => !Object.hasOwn(row, "textBody")));
+      if (params.emailId === "sent") {
+        assertSentRecipients(data.email);
+        assertSentRecipients(data.threadMessages[0]);
+      }
+      cases.push({ channel: "mail:openEmail", params, expected: data });
+    }
+    for (const headersOnly of [true, false]) {
+      const params = { ...thread, emailId: "sent", headersOnly };
+      const { success, data } = await engine.answer("mail:listThreadMessages", [params]);
+      assert.equal(success, true);
+      assert.deepEqual(data.map(row => [row.id, row.folderId, row.from]), [
+        ["sent", "Sent", "Sent Sender <sender@example.invalid>"],
+        ["body", "Archive", "Original <old@example.invalid>"],
+        ["inbox", "INBOX", "sender@example.invalid"],
+      ]);
+      assert.deepEqual(data.map(row => [row.hasBody, row.bodyComplete]), [[true, true], [true, false], [false, true]]);
+      assert.ok(data.every(row => Object.hasOwn(row, "textBody") === !headersOnly));
+      assertSentRecipients(data[0]);
+      cases.push({ channel: "mail:listThreadMessages", params, expected: data });
+    }
     await db.checkpoint();
     return cases;
   } finally {
@@ -147,14 +194,33 @@ async function run() {
       const rows = ${rows.toString()};
       const page = ${page.toString()};
       const cases = ${JSON.stringify(cases)};
-      for (const { channel, params, expected, project } of cases) {
+      const canonical = value => JSON.stringify(value, (_, item) =>
+        item && typeof item === "object" && !Array.isArray(item)
+          ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+      const check = async ({ channel, params, expected, project }) => {
         const { success, data } = await morrow.invoke(channel, params);
-        const actual = project === "page" ? page(data) : rows(data);
-        if (!success || JSON.stringify(actual) !== JSON.stringify(expected)) {
+        const actual = project === "page" ? page(data) : project === "rows" ? rows(data) : data;
+        if (!success || canonical(actual) !== canonical(expected)) {
           throw Error(channel + " " + JSON.stringify(params) + ": " + JSON.stringify({ actual, expected }));
         }
-      }
+      };
       const rejected = (channel, params) => morrow.invoke(channel, params).then(() => false, () => true);
+      const sent = cases.find(entry => entry.channel === "mail:openEmail" && entry.params.emailId === "sent");
+      const readerCases = cases.filter(entry => entry.channel === "mail:openEmail" && entry.params.includeThread !== false);
+      if (location.search === "?role=reader") {
+        const pulled = await morrow.pullReaderSeed();
+        const entry = readerCases.find(({ params }) =>
+          params.accountId === pulled.accountId && params.emailId === pulled.messageId);
+        if (!entry) throw Error("Reader seed mismatch");
+        await check(entry);
+        if (!await rejected("mail:openEmail", { ...entry.params, accountId: "other" }) ||
+            !await rejected("mail:openEmail", { ...entry.params, emailId: "body" }) ||
+            !await rejected("mail:listThreadMessages", ${JSON.stringify(thread)}) ||
+            !await rejected("mail:listFromCache", { accountId: pulled.accountId, folderId: "Sent" }) ||
+            !await rejected("mail:markRead", sent.params)) throw Error("Reader admitted unrelated access");
+        return "Seeded Reader bridge passed";
+      }
+      for (const entry of cases) await check(entry);
       const accounts = (await morrow.invoke("mail:listAccounts")).data;
       if (accounts.some(a => a.id === "excluded") ||
           JSON.stringify(accounts.find(a => a.id === "selected").folders.primary.map(f => f.id)) !==
@@ -162,11 +228,25 @@ async function run() {
       if (!await rejected("mail:listFromCache", { accountId: "selected", folderId: "archive" }) ||
           !await rejected("mail:search", { accountId: "excluded", query: "東京" }) ||
           !await rejected("mail:search", { folderId: "Archive", query: "東京" }) ||
+          !await rejected("mail:openEmail", { ...sent.params, folderId: "sent" }) ||
+          !await rejected("mail:openEmail", { ...sent.params, folderId: "Archive" }) ||
+          !await rejected("mail:openEmail", { ...sent.params, accountId: "other" }) ||
+          !await rejected("mail:openEmail", { ...sent.params, accountId: "excluded", emailId: "excluded" }) ||
+          !await rejected("mail:listThreadMessages", { threadId: "conversation" }) ||
+          !await rejected("mail:listThreadMessages", { ...${JSON.stringify(thread)}, folderId: "sent" }) ||
+          !await rejected("mail:listThreadMessages", { ...${JSON.stringify(thread)}, accountId: "excluded" }) ||
           !await rejected("mail:markRead", { accountId: "selected", emailId: "subject", read: true }) ||
           !await rejected("mail:delete", { accountId: "selected", emailId: "subject" })) {
         throw Error("Invalid scope or write was admitted");
       }
-      return cases.length + " Electron/Rust comparisons and scope/write rejection passed";
+      for (const [index, { params }] of readerCases.entries()) {
+        await morrow.openReaderWindow({ accountId: params.accountId, messageId: params.emailId });
+        for (let i = 0; await morrow.invoke("reader:smokeStatus") !== index + 1; i++) {
+          if (i === 160) throw Error("Standalone Reader did not pass for " + params.emailId);
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      }
+      return cases.length + " Electron/Rust comparisons and " + readerCases.length + " seeded Readers passed";
     `);
     const result = spawnSync("cargo", ["test", "--locked", "--manifest-path", "rust/desktop-macos/Cargo.toml",
       "--bin", "morrow-desktop-macos", "templates::native_mail_search_smoke", "--", "--ignored", "--nocapture"], {
