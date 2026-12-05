@@ -416,6 +416,185 @@ function diagnostics(dir) {
   compare({ op: "eventLoop", mean: monitor.mean, p99: monitor.percentile(99), max: monitor.max }, reported);
 }
 
+function windowModules() {
+  const rwMod = { exports: {} };
+  vm.runInNewContext(`${source("host/reader-window.js")}\nmodule.exports.readerPairBounds = readerPairBounds;`, {
+    module: rwMod,
+    require: key => (key === "./window-state" ? require("../host/window-state") : key === "./reader-window-state" ? require("../host/reader-window-state") : {}),
+  }, { filename: "host/reader-window.js" });
+  const rw = rwMod.exports;
+  const cw = require("../host/compose-window");
+  const tw = require("../host/translate-window");
+
+  const displays = [{ workArea: { x: 0, y: 0, width: 1600, height: 1000 } }];
+  for (const [subject, seed, parent, index, saved, bounds, originShift, pairLeft, pairRight, pairArea] of [
+    [
+      "  Quarterly Report \u00a0 ",
+      { accountId: "acc-1", messageId: "msg-1", keepUnread: true },
+      { x: 100, y: 80 },
+      2,
+      { x: 120, y: 90, width: 980, height: 780 },
+      { x: 176, y: 146, width: 980, height: 780 },
+      56,
+      { x: 20, y: 30, width: 960, height: 760 },
+      { x: 500, y: 40, width: 900, height: 720 },
+      { x: 0, y: 0, width: 1400, height: 800 },
+    ],
+    [
+      "",
+      { accountId: "", messageId: "msg-1" },
+      null,
+      7,
+      { x: null, y: "", width: 700 },
+      { x: "bad", y: 10, width: 700, height: 500 },
+      0,
+      { x: 0, y: 0, width: 800, height: 600 },
+      { x: 100, y: 0, width: 800, height: 600 },
+      { x: 0, y: 0, width: 1200, height: 800 },
+    ],
+  ]) {
+    let seedOut;
+    try { seedOut = { ok: true, seed: rw.sanitizeReaderSeed(seed) }; }
+    catch (err) { seedOut = { ok: false, error: err.message }; }
+    compare({
+      op: "readerWindow", subject, seed, parent, index, saved, displays, bounds, originShift,
+      pairLeft, pairRight, pairArea,
+    }, {
+      title: rw.readerWindowTitle(subject),
+      seed: seedOut,
+      bounds: rw.readerWindowBounds(parent, index, saved, displays),
+      canonical: rw.canonicalReaderBounds(bounds, originShift),
+      pair: rw.readerPairBounds(pairLeft, pairRight, pairArea),
+    });
+  }
+
+  for (const [seed, parent, index, workArea] of [
+    [{ title: "  Follow up  ", to: ["a@example.invalid"] }, { x: 40, y: 50 }, 1, { x: 0, y: 0, width: 1280, height: 900 }],
+    [null, null, 0, { x: 0, y: 0, width: 1000, height: 700 }],
+    [["not-an-object"], null, 0, null],
+  ]) {
+    let seedOut;
+    try { seedOut = { ok: true, seed: cw.sanitizeComposeSeed(seed) }; }
+    catch (err) { seedOut = { ok: false, error: err.message }; }
+    compare({ op: "composeWindow", seed, parent, index, workArea }, {
+      title: cw.composeWindowTitle(seed),
+      seed: seedOut,
+      bounds: cw.composeWindowBounds(parent, index, workArea),
+    });
+  }
+
+  const translateSeed = {
+    reqId: "tr-1",
+    subject: "Hello\n\tWorld",
+    language: "zh-Hant",
+    original: "Line 1\nLine 2\u0007",
+    nodeIds: ["n1", "n1", "n2"],
+  };
+  const cleanTSeed = tw.sanitizeTranslateSeed(translateSeed);
+  const rec = {
+    seq: 1, reqId: cleanTSeed.reqId, subject: cleanTSeed.subject, language: cleanTSeed.language,
+    original: cleanTSeed.original, nodeIds: cleanTSeed.nodeIds, texts: {}, translated: "", error: "",
+    pending: true, current: 0, total: cleanTSeed.nodeIds.length,
+  };
+  const events = [
+    { reqId: "tr-1", type: "progress", current: 1, total: 2 },
+    { reqId: "tr-1", type: "node", nodeId: "n1", status: "success", translatedText: "第一段" },
+    { reqId: "tr-1", type: "node", nodeId: "n2", status: "success", translatedText: null, error: "Node failed" },
+    { reqId: "tr-1", type: "node", nodeId: "n2", status: "success", translatedText: "第二段" },
+    { reqId: "tr-1", type: "done" },
+  ];
+  const snapshots = [tw.publicSnapshot(rec)];
+  for (const ev of events) {
+    tw.applyTranslateEvent(rec, ev);
+    snapshots.push({
+      title: tw.translateWindowTitle(rec.subject, rec.language),
+      snapshot: tw.publicSnapshot(rec),
+    });
+  }
+  compare({
+    op: "translateWindow",
+    subject: translateSeed.subject,
+    language: translateSeed.language,
+    seed: translateSeed,
+    parent: { x: 10, y: 20 },
+    index: 3,
+    events,
+  }, {
+    title: tw.translateWindowTitle(translateSeed.subject, translateSeed.language),
+    seed: { ok: true, seed: cleanTSeed },
+    bounds: tw.translateWindowBounds({ x: 10, y: 20 }, 3),
+    snapshots,
+  });
+}
+
+function tableAndChecklist() {
+  const { createCopyMailListTable } = require("../host/mail-list-table");
+  for (const rows of [
+    [
+      {
+        from: "\u200b=CMD()",
+        subject: "Line1\nLine2 \"Quote\"",
+        received: "2026-12-05T12:00:00Z",
+        link: { accountId: "a1", messageId: "m1", bodyEpoch: 2 },
+      },
+      {
+        from: "＋Danger",
+        subject: "Normal",
+        received: 1764936000000,
+        link: { accountId: "a1", messageId: "m2", bodyEpoch: -1 },
+      },
+    ],
+    [],
+    [{ from: 123, subject: "bad" }],
+  ]) {
+    let written = null;
+    const handler = createCopyMailListTable({
+      allowed: () => true,
+      mint: target => `morrow-message://open/v1/${target.accountId}/${target.messageId}/${target.bodyEpoch}`,
+      canOpenLinks: () => true,
+      writeText: value => { written = value; },
+    });
+    const reply = handler({}, rows);
+    compare({ op: "mailListTable", rows }, { reply, text: written });
+  }
+
+  const { readerChecklist } = require("../host/mail/reader-checklist");
+  let nextIdx = 0;
+  let stored = [];
+  const fakeDb = {
+    messageById: id => ({ id, account_id: "a1", gmail_id: "g1", is_draft: 0, draft_pending: 0, body_complete: 1 }),
+    accountById: () => ({ id: "a1" }),
+    readerChecklistItems: (_owner, limit) => stored.slice(0, limit),
+    addReaderChecklistItem: (_owner, _id, text) => {
+      nextIdx += 1;
+      stored.push({ item_id: `00000000-0000-4000-8000-${String(nextIdx).padStart(12, "0")}`, excerpt: text, done: 0 });
+    },
+    setReaderChecklistItem: (_owner, id, done) => {
+      stored = stored.map(row => (row.item_id === id ? { ...row, done: done ? 1 : 0 } : row));
+    },
+    removeReaderChecklistItem: (_owner, id) => {
+      stored = stored.filter(row => row.item_id !== id);
+    },
+  };
+  const actions = [
+    { action: "list" },
+    { action: "add", text: "  Check invoice  " },
+    { action: "add", text: "Check invoice" },
+    { action: "set", id: "00000000-0000-4000-8000-000000000001", done: true },
+    { action: "remove", id: "00000000-0000-4000-8000-000000000001" },
+    { action: "add", text: "" },
+    { action: "bogus" },
+  ];
+  const outcomes = actions.map(params => {
+    try {
+      return { ok: true, items: readerChecklist(fakeDb, { accountId: "a1", messageId: "m1", bodyEpoch: 0 }, params, () => 0) };
+    } catch (err) {
+      return { ok: false, message: err.message };
+    }
+  });
+  compare({ op: "privateChecklist", actions }, outcomes);
+}
+
 async function main() {
   const target = path.join(crate, "target");
   fs.mkdirSync(target, { recursive: true });
@@ -426,6 +605,8 @@ async function main() {
     stores(dir);
     cron();
     diagnostics(dir);
+    windowModules();
+    tableAndChecklist();
     await quitting();
     const result = spawnSync(process.env.CARGO || "cargo", [
       "run", "--locked", "--offline", "--quiet", "--manifest-path", path.join(crate, "Cargo.toml"), "--example", "parity",

@@ -3,11 +3,16 @@
 //! Route the bundled preload wire API. The desktop host authenticates the
 //! current document and retains the feature handlers and their permissions.
 
-use morrow_ipc_bridge::{ErrorEnvelope, InvokeChannel, Request, SendChannel, Surface};
+pub mod dedicated;
+pub mod domain;
+pub mod event_bus;
+
+pub use morrow_ipc_bridge::{ErrorEnvelope, EventChannel};
+use morrow_ipc_bridge::{InvokeChannel, Request, SendChannel, Surface};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Window {
     Main,
@@ -18,7 +23,7 @@ pub enum Window {
     ReceiptPdf,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Operation {
     Invoke,
@@ -26,7 +31,7 @@ pub enum Operation {
     Subscribe,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Payload {
     None,
@@ -39,7 +44,7 @@ pub enum Payload {
     QuitChoice,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Owner {
     Bus,
@@ -52,7 +57,7 @@ pub enum Owner {
     Event,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Rejection {
     UnsupportedChannel,
@@ -93,15 +98,15 @@ pub fn route(
         if !dedicated(Request::Send(channel)) {
             return Err(UnsupportedChannel);
         }
-        let (owner, expected) = match channel {
-            ComposeAllowClose => (Owner::Compose, Payload::None),
-            HostUpdateStartupReady => (Owner::Main, Payload::None),
-            HostUpdatePrepared => (Owner::Main, Payload::UpdatePreparation),
-            AppQuitScheduledShown => (Owner::Main, Payload::QuitShown),
-            AppQuitScheduledChoice => (Owner::Main, Payload::QuitChoice),
+        let expected = match channel {
+            ComposeAllowClose => Payload::None,
+            HostUpdateStartupReady => Payload::None,
+            HostUpdatePrepared => Payload::UpdatePreparation,
+            AppQuitScheduledShown => Payload::QuitShown,
+            AppQuitScheduledChoice => Payload::QuitChoice,
         };
         return if payload == expected {
-            Ok(owner)
+            Ok(send_owner(channel))
         } else {
             Err(InvalidPayload)
         };
@@ -142,7 +147,22 @@ pub fn route(
         return Err(InvalidPayload);
     }
 
-    Ok(match invoke {
+    Ok(invoke_owner(invoke))
+}
+
+pub(crate) fn send_owner(channel: SendChannel) -> Owner {
+    match channel {
+        SendChannel::ComposeAllowClose => Owner::Compose,
+        SendChannel::HostUpdateStartupReady
+        | SendChannel::HostUpdatePrepared
+        | SendChannel::AppQuitScheduledShown
+        | SendChannel::AppQuitScheduledChoice => Owner::Main,
+    }
+}
+
+pub(crate) fn invoke_owner(invoke: InvokeChannel) -> Owner {
+    use InvokeChannel::*;
+    match invoke {
         ComposeOpen | ComposePullSeed | ComposeSetTitle | ComposeTranslateSelection => {
             Owner::Compose
         }
@@ -164,7 +184,7 @@ pub fn route(
             Owner::AiSetup
         }
         _ => Owner::Bus,
-    })
+    }
 }
 
 /// Normalize only a public error explicitly selected by its feature handler.
