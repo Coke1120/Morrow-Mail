@@ -364,6 +364,29 @@ async function run() {
       const rejected = (channel, params) => morrow.invoke(channel, params).then(() => false, () => true);
       const sent = cases.find(entry => entry.channel === "mail:openEmail" && entry.params.emailId === "sent");
       const readerCases = cases.filter(entry => entry.channel === "mail:openEmail" && entry.params.includeThread !== false);
+      const recipientCase = cases.find(({ channel, params }) =>
+        channel === ${JSON.stringify(suggestChannel)} && params.query === "copy-lookup");
+      if (location.search === "?role=translate") {
+        const seed = await morrow.pullTranslateSeed();
+        if (seed?.reqId !== "recipient-isolation" ||
+            await morrow.invoke("config:getTheme") !== null ||
+            await morrow.invoke("morrow:configGetAccent") !== null) {
+          throw Error("Translate did not receive its seed and boot preferences");
+        }
+        const error = await morrow.invoke(recipientCase.channel, recipientCase.params)
+          .then(() => null, error => error.message);
+        if (error !== "Unsupported channel") throw Error("Translate admitted recipient suggestions");
+        return "Translate denied checkpoint recipients";
+      }
+      if (location.search === "?role=compose") {
+        if ((await morrow.pullComposeSeed())?.subject !== "Recipient isolation") {
+          throw Error("Compose did not receive its seed");
+        }
+        await check(recipientCase);
+        morrow.on("compose:requestClose", () => morrow.allowComposeClose());
+        await morrow.setComposeTitle("Compose recipient suggestions passed");
+        return "Compose read checkpoint recipients";
+      }
       if (location.search === "?role=reader") {
         const pulled = await morrow.pullReaderSeed();
         const entry = readerCases.find(({ params }) =>
@@ -439,9 +462,29 @@ async function run() {
       if (!scopedSuggestions.success || scopedSuggestions.data.suggestions.length) {
         throw Error("Nonfixture recipient was admitted");
       }
+      const translate = await morrow.openTranslateWindow({
+        reqId: "recipient-isolation", original: "Synthetic translation",
+      });
+      const compose = await morrow.openComposeWindow({ subject: "Recipient isolation" });
+      const translateStatus = close => morrow.invoke("translate:smokeWindow", { id: translate.id, close });
+      const composeCaption = close => morrow.invoke("compose:smokeWindow", { id: compose.id, close });
+      const wait = async (predicate, message) => {
+        for (let i = 0; i < 160; i++) {
+          if (await predicate()) return;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw Error(message);
+      };
+      await wait(async () => await translateStatus() === "passed" &&
+        await composeCaption() === "Compose recipient suggestions passed — Morrow Mail",
+        "Native child recipient authorization did not pass");
+      await translateStatus(true);
+      await composeCaption(true);
+      await wait(async () => await translateStatus() === null && await composeCaption() === null,
+        "Recipient isolation windows did not close");
       const bodyCount = cases.filter(entry => entry.channel === cachedBodyChannel).length;
       return cases.length + " Electron/Rust comparisons (" + bodyCount + " cached-body envelopes) and " +
-        readerCases.length + " seeded Readers and the 51-message bridge boundary passed";
+        readerCases.length + " seeded Readers, the 51-message bridge boundary and Compose/Translate recipient isolation passed";
     `);
     const result = spawnSync("cargo", ["test", "--locked", "--manifest-path", "rust/desktop-macos/Cargo.toml",
       "--bin", "morrow-desktop-macos", "templates::native_mail_search_smoke", "--", "--ignored", "--nocapture"], {

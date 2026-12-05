@@ -4,6 +4,7 @@ use crate::{
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
+    translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
 };
 use std::{
     borrow::Cow,
@@ -34,6 +35,7 @@ use wry::{
 const ENTRY: &str = "https://morrow.localhost/renderer/index.html";
 const READER_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=reader";
 const COMPOSE_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=compose";
+const TRANSLATE_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=translate";
 const EVENTS: &str = include_str!("../../desktop-fixture/events.js");
 const PRELOAD: &str = include_str!("preload.js");
 const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
@@ -48,7 +50,7 @@ fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, V
         || uri.authority()?.as_str() != "localhost"
         || (uri.query().is_some()
             && (uri.path() != "/renderer/index.html"
-                || !matches!(uri.query(), Some("role=reader" | "role=compose"))))
+                || !matches!(uri.query(), Some("role=reader" | "role=compose" | "role=translate"))))
     {
         return None;
     }
@@ -104,6 +106,7 @@ enum Source {
     Main,
     Reader(u64),
     Compose(u64),
+    Translate(u64),
 }
 
 enum HostEvent {
@@ -116,6 +119,12 @@ struct Reader {
     generation: u64,
     webview: WebView,
     window: Window,
+}
+
+struct TranslateWindow {
+    webview: WebView,
+    window: Window,
+    smoke_status: &'static str,
 }
 
 struct ComposeWindow {
@@ -150,6 +159,7 @@ fn build_webview(
         Source::Main => ENTRY,
         Source::Reader(_) => READER_ENTRY,
         Source::Compose(_) => COMPOSE_ENTRY,
+        Source::Translate(_) => TRANSLATE_ENTRY,
     };
     let title_proxy = proxy.clone();
     let load_proxy = proxy.clone();
@@ -356,6 +366,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut reader: Option<Reader> = None;
     let mut compose = ComposeWindows::default();
     let mut compose_windows = HashMap::<u64, ComposeWindow>::new();
+    let mut translate = TranslateWindows::default();
+    let mut translate_windows = HashMap::<u64, TranslateWindow>::new();
     let mut shell_closed = false;
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
@@ -385,7 +397,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 close_reader(&mut reader, &mut desktop);
                 shell_closed = true;
                 window.set_visible(false);
-                if compose_windows.is_empty() {
+                if compose_windows.is_empty() && translate_windows.is_empty() {
                     *control = ControlFlow::Exit;
                 }
             }
@@ -397,6 +409,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 close_reader(&mut reader, &mut desktop);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                let translate_id = translate_windows.iter()
+                    .find(|(_, child)| child.window.id() == window_id)
+                    .map(|(&id, _)| id);
+                if let Some(id) = translate_id {
+                    drop(translate_windows.remove(&id));
+                    translate.remove(id);
+                    if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
+                        *control = ControlFlow::Exit;
+                    }
+                    return;
+                }
                 if let Some(child) = compose_windows.values_mut().find(|child| child.window.id() == window_id) {
                     if let Err(error) = child.request_close() {
                         eprintln!("Unable to request fixture Compose close: {error}");
@@ -420,20 +443,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
                 let origin = match source {
-                    Source::Main if !shell_closed => Origin::Main,
+                    Source::Main if !shell_closed => Some(Origin::Main),
                     Source::Reader(generation)
-                        if reader.as_ref().is_some_and(|child| child.generation == generation) => Origin::Reader,
-                    Source::Compose(id) if compose_windows.contains_key(&id) => Origin::Compose(id),
+                        if reader.as_ref().is_some_and(|child| child.generation == generation) => Some(Origin::Reader),
+                    Source::Compose(id) if compose_windows.contains_key(&id) => Some(Origin::Compose(id)),
+                    Source::Translate(id) if translate_windows.contains_key(&id) => None,
                     _ => return,
                 };
                 if id == 0 {
                     if smoke {
                         let outcome: Result<String, String> = serde_json::from_str(&body)
                             .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
-                        if matches!(origin, Origin::Reader) && outcome.is_ok() {
+                        if matches!(source, Source::Reader(_)) && outcome.is_ok() {
                             close_reader(&mut reader, &mut desktop);
                             smoke_readers_closed += 1;
-                        } else if !matches!(origin, Origin::Compose(_)) || outcome.is_err() {
+                        } else if let Source::Translate(id) = source {
+                            if outcome.is_err() {
+                                result = outcome;
+                                *control = ControlFlow::Exit;
+                            } else if let Some(child) = translate_windows.get_mut(&id) {
+                                child.smoke_status = "passed";
+                            }
+                        } else if !matches!(source, Source::Compose(_)) || outcome.is_err() {
                             result = outcome;
                             *control = ControlFlow::Exit;
                         }
@@ -442,25 +473,47 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                 let channel = request["channel"].as_str();
-                let mut reply = if body.len() > 4096 && !matches!(channel, Some("compose:open" | "compose:setTitle")) {
+                let translate_origin = match source {
+                    Source::Main | Source::Reader(_) => TranslateOrigin::Producer,
+                    Source::Compose(_) => TranslateOrigin::Other,
+                    Source::Translate(id) => TranslateOrigin::Translate(id),
+                };
+                let mut close_translate = None;
+                let mut reply = if body.len() > 4096 && !matches!(channel, Some("compose:open" | "compose:setTitle" | "translate:open" | "translate:report")) {
                     serde_json::json!({ "error": "Invalid bridge request" })
-                } else if let Some(reply) = compose.reply(origin, &request) {
+                } else if let Some(reply) = translate.reply(translate_origin, &request) {
+                    reply
+                } else if smoke && channel == Some("translate:smokeWindow") && matches!(source, Source::Main | Source::Translate(_)) {
+                    if let Source::Translate(id) = source {
+                        translate_windows.get_mut(&id).expect("current Translate").smoke_status = "ready";
+                        serde_json::json!({ "value": true })
+                    } else {
+                        let target_id = request["payload"]["id"].as_u64();
+                        let child = target_id.and_then(|id| translate_windows.get(&id));
+                        if request["payload"]["close"] == true {
+                            close_translate = target_id;
+                            serde_json::json!({ "value": null })
+                        } else {
+                            serde_json::json!({ "value": child.map(|child| child.smoke_status) })
+                        }
+                    }
+                } else if let Some(reply) = origin.and_then(|origin| compose.reply(origin, &request)) {
                     reply
                 } else {
                     match origin {
-                        Origin::Reader => desktop.reply_reader(&body),
-                        Origin::Main if smoke && channel == Some("reader:smokeStatus") => {
+                        Some(Origin::Reader) => desktop.reply_reader(&body),
+                        Some(Origin::Main) if smoke && channel == Some("reader:smokeStatus") => {
                             serde_json::json!({ "value": smoke_readers_closed })
                         }
-                        Origin::Main | Origin::Compose(_) if smoke && channel == Some("compose:smokeWindow") => {
+                        Some(Origin::Main | Origin::Compose(_)) if smoke && channel == Some("compose:smokeWindow") => {
                             let payload = &request["payload"];
                             let target_id = match origin {
-                                Origin::Compose(id) => Some(id),
+                                Some(Origin::Compose(id)) => Some(id),
                                 _ => payload["id"].as_u64(),
                             };
                             let child = target_id.and_then(|id| compose_windows.get_mut(&id));
                             if let Some(child) = child {
-                                if matches!(origin, Origin::Main) && payload["close"] == true {
+                                if matches!(source, Source::Main) && payload["close"] == true {
                                     if let Err(error) = child.request_close() {
                                         result = Err(error.to_string());
                                         *control = ControlFlow::Exit;
@@ -472,12 +525,40 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 serde_json::json!({ "value": null })
                             }
                         }
-                        Origin::Main => desktop.reply(&body),
-                        Origin::Compose(_) => desktop.reply_compose(&body),
+                        Some(Origin::Main) => desktop.reply(&body),
+                        Some(Origin::Compose(_)) => desktop.reply_compose(&body),
+                        None => reply_translate_boot(&mut desktop, &request),
                     }
                 };
                 let response = reply.as_object_mut().expect("object reply");
-                if let Some(info) = response.remove("openCompose") {
+                if let Some(info) = response.remove("openTranslate") {
+                    if let Some(previous) = info["previous"].as_u64() {
+                        drop(translate_windows.remove(&previous));
+                    }
+                    let translate_id = info["id"].as_u64().expect("Translate ID");
+                    let title = info["title"].as_str().expect("Translate title");
+                    let opened = (|| -> Result<TranslateWindow, Box<dyn std::error::Error>> {
+                        let window = WindowBuilder::new()
+                            .with_title(title)
+                            .with_inner_size(LogicalSize::new(1100, 760))
+                            .with_min_inner_size(LogicalSize::new(760, 480))
+                            .build(target)?;
+                        let webview = build_webview(
+                            &mut context, &window, root.clone(), &preload, proxy.clone(),
+                            Source::Translate(translate_id),
+                        )?;
+                        window.set_focus();
+                        Ok(TranslateWindow { webview, window, smoke_status: "loading" })
+                    })();
+                    match opened {
+                        Ok(child) => { translate_windows.insert(translate_id, child); }
+                        Err(error) => {
+                            eprintln!("Unable to open fixture Translate: {error}");
+                            translate.remove(translate_id);
+                            reply = serde_json::json!({ "error": OPEN_FAILED });
+                        }
+                    }
+                } else if let Some(info) = response.remove("openCompose") {
                     let compose_id = info["id"].as_u64().expect("Compose ID");
                     let title = info["title"].as_str().expect("Compose title").to_owned();
                     let opened = (|| -> Result<ComposeWindow, Box<dyn std::error::Error>> {
@@ -526,10 +607,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let response = reply.as_object_mut().expect("object reply");
                 let title = response.remove("composeTitle");
                 let close_id = response.remove("closeCompose").and_then(|id| id.as_u64());
-                let reply_view = match origin {
-                    Origin::Main => &webview,
-                    Origin::Reader => &reader.as_ref().expect("current Reader").webview,
-                    Origin::Compose(id) => {
+                if let Some(update) = response.remove("translateUpdate") {
+                    let target = update["id"].as_u64().and_then(|id| translate_windows.get(&id));
+                    if let Some(child) = target {
+                        let snapshot = &update["snapshot"];
+                        let _ = child.webview.evaluate_script(&format!("window.__morrowFixtureTranslateUpdate({snapshot});"));
+                    }
+                }
+                let reply_view = match source {
+                    Source::Main => &webview,
+                    Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
+                    Source::Translate(id) => &translate_windows[&id].webview,
+                    Source::Compose(id) => {
                         let child = compose_windows.get_mut(&id).expect("current Compose");
                         if let Some(title) = title.as_ref().and_then(serde_json::Value::as_str) {
                             child.window.set_title(title);
@@ -546,10 +635,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     result = Err(error.to_string());
                     *control = ControlFlow::Exit;
                 }
+                if let Some(id) = close_translate {
+                    drop(translate_windows.remove(&id));
+                    translate.remove(id);
+                }
                 if let Some(id) = close_id {
                     drop(compose_windows.remove(&id));
                     compose.remove(id);
-                    if shell_closed && compose_windows.is_empty() {
+                    if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
                         *control = ControlFlow::Exit;
                     }
                 }
@@ -557,6 +650,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     });
+    drop(translate_windows);
     drop(compose_windows);
     drop(reader);
     drop(webview);

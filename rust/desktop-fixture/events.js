@@ -2,6 +2,7 @@ function installFixtureEvents() {
   const listeners = new Map([
     ["mail:syncStatus", new Set()],
     ["compose:requestClose", new Set()],
+    ["translate:update", new Set()],
   ]);
   window.addEventListener("pagehide", () => {
     for (const handlers of listeners.values()) handlers.clear();
@@ -21,6 +22,7 @@ function installFixtureEvents() {
 
   Object.defineProperties(window, {
     __morrowFixtureSyncStatus: { value: data => emit("mail:syncStatus", data) },
+    __morrowFixtureTranslateUpdate: { value: data => emit("translate:update", data) },
     __morrowFixtureRequestComposeClose: { value: () => emit("compose:requestClose") },
   });
 
