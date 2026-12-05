@@ -132,6 +132,19 @@ function stores(dir) {
     assert.deepEqual(settings.notificationPreferences(), { enabled: values.mailNotificationsEnabled, preview: values.mailNotificationPreview });
     compare({ op: "settings", file: body }, values);
   }
+  file("settings.json", null);
+  const accountId = "a".repeat(255);
+  settings.answer("morrow:configSetAutoLoadRemoteImages", [false]);
+  settings.answer("morrow:configSetOnboarding", [{ status: "active", step: 4, accountId: accountId + "😀" }]);
+  const body = fs.readFileSync(path.join(dir, "settings.json"), "utf8");
+  const values = Object.fromEntries(gets.map(([, channel, key]) => [key, settings.answer(channel)]));
+  assert.match(body, /\\ud83d/i);
+  assert.equal(values.remoteImages, false);
+  assert.deepEqual(values.onboarding, { status: "active", step: 4, accountId: accountId + "\uD83D" });
+  // Rust strings represent the unpaired UTF-16 unit as U+FFFD.
+  values.onboarding.accountId = accountId + "\uFFFD";
+  compare({ op: "settings", file: body }, values);
+
   for (const [shellFile, readerFile, shellPatch, readerPatch] of [
     [null, null, { width: 901, fullscreen: true }, { x: 40, y: -30, width: 960, height: 760, zoomLevel: 8 }],
     ["{", "null", { width: "0x300", height: [480], x: "-0.5", y: "0x10", zoomLevel: -2.125 }, ["ignored"]],

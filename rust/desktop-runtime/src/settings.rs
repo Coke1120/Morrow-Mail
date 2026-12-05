@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::LazyLock};
+use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -59,7 +59,7 @@ pub fn recover(contents: Option<&str>) -> Value {
     let Some(contents) = contents else {
         return settings;
     };
-    let Ok(Value::Object(saved)) = serde_json::from_str(contents) else {
+    let Ok(Value::Object(saved)) = serde_json::from_slice(&normalize_utf16(contents.as_bytes())) else {
         settings["brainRefreshCadence"] = json!("manual");
         return settings;
     };
@@ -74,6 +74,34 @@ pub fn recover(contents: Option<&str>) -> Value {
         settings["accent"] = json!("#193C34");
     }
     settings
+}
+
+// Node's JSON.stringify can persist lone UTF-16 units that serde_json rejects.
+fn normalize_utf16(json: &[u8]) -> Cow<'_, [u8]> {
+    fn code_unit(at: &[u8]) -> Option<u16> {
+        let hex = at.strip_prefix(br"\u")?.get(..4)?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    }
+
+    let mut index = 0;
+    let mut fixed: Option<Vec<u8>> = None;
+    while let Some(slash) = json[index..].iter().position(|byte| *byte == b'\\') {
+        index += slash;
+        match code_unit(&json[index..]) {
+            Some(0xd800..=0xdbff)
+                if matches!(code_unit(&json[index + 6..]), Some(0xdc00..=0xdfff)) =>
+            {
+                index += 12;
+            }
+            Some(0xd800..=0xdfff) => {
+                fixed.get_or_insert_with(|| json.to_vec())[index..index + 6]
+                    .copy_from_slice(br"\ufffd");
+                index += 6;
+            }
+            _ => index = (index + 2).min(json.len()),
+        }
+    }
+    fixed.map_or(Cow::Borrowed(json), Cow::Owned)
 }
 
 fn integer(value: &Value, min: f64, max: f64) -> bool {
@@ -201,4 +229,18 @@ fn folders(value: &Value, expansion: bool) -> Value {
         }
     }
     Value::Object(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recover;
+
+    #[test]
+    fn recovers_lone_surrogates_without_changing_pairs_or_literal_escapes() {
+        let settings = recover(Some(
+            r#"{"remoteImages":false,"onboarding":{"status":"active","step":4,"accountId":"\uD800\uD83D\uDE00\\uD800\uDC00"}}"#,
+        ));
+        assert_eq!(settings["remoteImages"], false);
+        assert_eq!(settings["onboarding"]["accountId"], "�😀\\uD800�");
+    }
 }
