@@ -54,14 +54,25 @@ static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
 static IPV4: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]{1,3}(?:\.[0-9]{1,3}){3}$").unwrap());
 
+// ECMAScript WhiteSpace and LineTerminator include BOM but exclude NEL.
+fn trim_js(value: &str) -> &str {
+    value.trim_matches(|ch| {
+        matches!(
+            ch,
+            '\t'..='\r' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+                | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        )
+    })
+}
+
 fn domain(email: &str) -> Option<String> {
-    let (local, domain) = email.trim().split_once('@')?;
+    let (local, domain) = trim_js(email).split_once('@')?;
     let domain = domain.to_ascii_lowercase();
     (!local.is_empty() && DOMAIN.is_match(&domain)).then_some(domain)
 }
 
 fn public_host(host: &str) -> Option<String> {
-    let host = host.trim();
+    let host = trim_js(host);
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     (DOMAIN.is_match(&host)
         && !host.ends_with(".localhost")
@@ -132,7 +143,7 @@ pub fn discover(email: &str, lookup: &mut impl Lookup) -> Option<Found> {
     }
 
     let mut address = String::new();
-    for byte in email.trim().bytes() {
+    for byte in trim_js(email).bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
             address.push(char::from(byte));
         } else {
@@ -245,12 +256,12 @@ fn tag_pattern(name: &str) -> Regex {
 }
 
 fn decode(text: &str) -> String {
-    text.replace("&lt;", "<")
+    let decoded = text
+        .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .trim()
-        .to_owned()
+        .replace("&amp;", "&");
+    trim_js(&decoded).to_owned()
 }
 
 fn number(text: &str) -> f64 {

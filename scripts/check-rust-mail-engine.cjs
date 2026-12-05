@@ -23,6 +23,8 @@ async function discoveryCases() {
     + '<incomingServer type="imap"><hostname>oauth.example.test</hostname><authentication>OAuth2</authentication></incomingServer>'
     + '<incomingServer type="IMAP"><hostname> IMAP.Example.Test. </hostname><socketType>SSL</socketType></incomingServer>'
     + '<outgoingServer type="smtp"><hostname>smtp.example.test</hostname><port>0x24b</port><socketType>STARTTLS</socketType></outgoingServer></clientConfig>';
+  const bomXml = '<clientConfig><incomingServer type="imap"><hostname>\uFEFFimap.example.test.\u00A0</hostname>'
+    + '<socketType>\uFEFFSSL</socketType></incomingServer></clientConfig>';
   const mx = [{ priority: 20, exchange: "mx.messagingengine.com" }, { priority: 1, exchange: "mx.example.test" }];
   const srv = {
     "_imaps._tcp.example.test": [
@@ -36,9 +38,14 @@ async function discoveryCases() {
       { priority: 0, weight: 3, name: "second.example.test", port: 465 },
     ],
   };
-  for (const [address, lookup] of [
+  for (const [address, lookup, expected] of [
     ["invalid@@gmail.com", {}],
     [" Ada@GOOGLEMAIL.COM ", {}],
+    ["\u00A0Ada@gmail.com\uFEFF", {}, "gmail"],
+    ["Ada@fastmail.com\uFEFF", {}, "fastmail"],
+    ["Ada@gmail.com\u0085", {}],
+    [`\uFEFF${email}\u2028`, { xml: { [first]: { url: first, body: bomXml } } },
+      { host: "imap.example.test", port: 993, tls: true }],
     [email, { mx: [{ priority: 8, exchange: "mx.example.test" }, { priority: 3, exchange: "MX.MESSAGINGENGINE.COM." }] }],
     [email, { mx, xml: { [first]: { url: "http://localhost/", body: xml }, [second]: { url: second, body: xml } }, srv }],
     [email, { mx, srv }],
@@ -56,6 +63,8 @@ async function discoveryCases() {
       },
       async resolveSrv(name) { calls.push(["srv", name, 2000]); return (lookup.srv?.[name] || []).slice(); },
     });
+    if (typeof expected === "string") assert.equal(result?.profile, expected);
+    else if (expected) assert.deepEqual(result?.imap, expected);
     add("discovery", { email: address, lookup }, {
       calls,
       result: result && { [result.source]: result.profile || { imap: result.imap, smtp: result.smtp } },
