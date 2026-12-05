@@ -1,0 +1,1063 @@
+#![forbid(unsafe_code)]
+
+//! SEC-07 Layer 3: Fail-closed provider write confirmations, `MORROWJ1` intent
+//! journaling, `Unknown` quarantine, and ManageSieve `STARTTLS` conflict guard.
+
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::time::Duration;
+
+pub const DEFAULT_MANAGESIEVE_PORT: u16 = 4190;
+pub const MANAGESIEVE_SCRIPT_NAME: &str = "morrow-vacation";
+pub const INTENT_JOURNAL_MAGIC: &[u8; 8] = b"MORROWJ1";
+const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationState {
+    Prepared,
+    IntentLogged,
+    Confirmed,
+    FailedPreSend,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteProvider {
+    Gmail,
+    MicrosoftGraph,
+    Smtp,
+    Imap,
+    ManageSieve,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRecord {
+    pub request_id: String,
+    pub account_id: String,
+    pub op: String,
+    pub payload_sha256: String,
+    pub state: MutationState,
+    pub receipt_id: Option<String>,
+}
+
+impl IntentRecord {
+    /// Serializes this record in compact `MORROWJ1` wire format (no secrets).
+    pub fn encode_morrowj1(&self) -> Result<Vec<u8>> {
+        let json = serde_json::to_vec(self).map_err(|_| Error {
+            code: "journal_encode_failed",
+            message: "Failed to encode intent journal record",
+            status: 500,
+            retryable: false,
+        })?;
+        let mut out = Vec::with_capacity(INTENT_JOURNAL_MAGIC.len() + 4 + json.len());
+        out.extend_from_slice(INTENT_JOURNAL_MAGIC);
+        let len = u32::try_from(json.len()).map_err(|_| Error {
+            code: "journal_encode_failed",
+            message: "Intent journal record too large",
+            status: 400,
+            retryable: false,
+        })?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&json);
+        Ok(out)
+    }
+
+    /// Parses a `MORROWJ1` record strictly checking magic header and declared length.
+    pub fn decode_morrowj1(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 12 || &bytes[..8] != INTENT_JOURNAL_MAGIC {
+            return Err(Error {
+                code: "journal_corrupt",
+                message: "Intent journal header mismatch",
+                status: 422,
+                retryable: false,
+            });
+        }
+        let len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if bytes.len() != 12 + len {
+            return Err(Error {
+                code: "journal_corrupt",
+                message: "Intent journal payload length mismatch",
+                status: 422,
+                retryable: false,
+            });
+        }
+        serde_json::from_slice(&bytes[12..]).map_err(|_| Error {
+            code: "journal_corrupt",
+            message: "Intent journal payload invalid JSON",
+            status: 422,
+            retryable: false,
+        })
+    }
+}
+
+pub fn payload_sha256_hex(payload: &[u8]) -> String {
+    let digest = Sha256::digest(payload);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[derive(Debug, Default)]
+pub struct UnknownQuarantine {
+    quarantined_request_ids: BTreeSet<String>,
+    quarantined_tuples: BTreeSet<(String, String, String)>,
+}
+
+impl UnknownQuarantine {
+    pub fn is_quarantined(&self, request_id: &str, account_id: &str, op: &str) -> bool {
+        self.quarantined_request_ids.contains(request_id)
+            || self.quarantined_tuples.contains(&(
+                request_id.to_owned(),
+                account_id.to_owned(),
+                op.to_owned(),
+            ))
+    }
+
+    pub fn insert(&mut self, request_id: &str, account_id: &str, op: &str) {
+        self.quarantined_request_ids.insert(request_id.to_owned());
+        self.quarantined_tuples.insert((
+            request_id.to_owned(),
+            account_id.to_owned(),
+            op.to_owned(),
+        ));
+    }
+}
+
+/// Persists prepared mutation intent (`MORROWJ1`) before any network write and
+/// blocks retries or `requestId` reissues once a mutation reaches `Unknown`.
+#[derive(Debug, Default)]
+pub struct IntentJournal {
+    records: BTreeMap<String, IntentRecord>,
+    frames: Vec<Vec<u8>>,
+    pub quarantine: UnknownQuarantine,
+}
+
+impl IntentJournal {
+    pub fn prepare_and_log(
+        &mut self,
+        request_id: &str,
+        account_id: &str,
+        op: &str,
+        payload: &[u8],
+    ) -> Result<IntentRecord> {
+        if request_id.trim().is_empty() || account_id.trim().is_empty() || op.trim().is_empty() {
+            return Err(Error {
+                code: "invalid_write_intent",
+                message: "Write intent requires requestId, accountId and op",
+                status: 400,
+                retryable: false,
+            });
+        }
+        if self.quarantine.is_quarantined(request_id, account_id, op) {
+            return Err(Error {
+                code: "unknown_mutation_quarantined",
+                message: "Previous write outcome is unknown; automatic retry and requestId reissue are blocked",
+                status: 409,
+                retryable: false,
+            });
+        }
+        let payload_sha256 = payload_sha256_hex(payload);
+        if let Some(existing) = self.records.get(request_id) {
+            if existing.state == MutationState::Unknown {
+                return Err(Error {
+                    code: "unknown_mutation_quarantined",
+                    message: "Previous write outcome is unknown; automatic retry and requestId reissue are blocked",
+                    status: 409,
+                    retryable: false,
+                });
+            }
+            if existing.account_id != account_id
+                || existing.op != op
+                || existing.payload_sha256 != payload_sha256
+            {
+                return Err(Error {
+                    code: "request_id_conflict",
+                    message:
+                        "requestId cannot be reused for a different account, operation or payload",
+                    status: 409,
+                    retryable: false,
+                });
+            }
+            return Ok(existing.clone());
+        }
+
+        let record = IntentRecord {
+            request_id: request_id.to_owned(),
+            account_id: account_id.to_owned(),
+            op: op.to_owned(),
+            payload_sha256,
+            state: MutationState::IntentLogged,
+            receipt_id: None,
+        };
+        let frame = record.encode_morrowj1()?;
+        self.frames.push(frame);
+        self.records.insert(request_id.to_owned(), record.clone());
+        Ok(record)
+    }
+
+    pub fn record_outcome(
+        &mut self,
+        request_id: &str,
+        state: MutationState,
+        receipt_id: Option<String>,
+    ) -> Result<IntentRecord> {
+        let Some(existing) = self.records.get_mut(request_id) else {
+            return Err(Error {
+                code: "missing_write_intent",
+                message: "Write outcome cannot be recorded before MORROWJ1 intent log",
+                status: 400,
+                retryable: false,
+            });
+        };
+        if state == MutationState::Unknown {
+            self.quarantine
+                .insert(&existing.request_id, &existing.account_id, &existing.op);
+        }
+        existing.state = state;
+        existing.receipt_id = receipt_id;
+        let updated = existing.clone();
+        self.frames.push(updated.encode_morrowj1()?);
+        Ok(updated)
+    }
+
+    pub fn frames(&self) -> &[Vec<u8>] {
+        &self.frames
+    }
+
+    pub fn get(&self, request_id: &str) -> Option<&IntentRecord> {
+        self.records.get(request_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteOutcome {
+    pub provider: WriteProvider,
+    pub state: MutationState,
+    pub receipt_id: Option<String>,
+    pub detail_code: String,
+    pub quarantine_required: bool,
+}
+
+impl WriteOutcome {
+    fn confirmed(provider: WriteProvider, receipt_id: Option<String>, code: &str) -> Self {
+        Self {
+            provider,
+            state: MutationState::Confirmed,
+            receipt_id,
+            detail_code: code.to_owned(),
+            quarantine_required: false,
+        }
+    }
+
+    fn failed_pre_send(provider: WriteProvider, code: &str) -> Self {
+        Self {
+            provider,
+            state: MutationState::FailedPreSend,
+            receipt_id: None,
+            detail_code: code.to_owned(),
+            quarantine_required: false,
+        }
+    }
+
+    fn unknown(provider: WriteProvider, code: &str) -> Self {
+        Self {
+            provider,
+            state: MutationState::Unknown,
+            receipt_id: None,
+            detail_code: code.to_owned(),
+            quarantine_required: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopbackHttpWrite<'a> {
+    pub provider: WriteProvider,
+    pub port: u16,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub body: &'a str,
+    pub allow_empty_202_or_204: bool,
+}
+
+/// Executes a single Gmail or Microsoft Graph HTTP write against `127.0.0.1:<port>`.
+/// Pre-send connect failures return `FailedPreSend`; once bytes are written,
+/// disconnects, timeouts, 408/5xx, or unparseable responses become `Unknown`.
+pub fn execute_http_write_loopback(req: &LoopbackHttpWrite<'_>) -> WriteOutcome {
+    if !matches!(
+        req.provider,
+        WriteProvider::Gmail | WriteProvider::MicrosoftGraph
+    ) {
+        return WriteOutcome::failed_pre_send(req.provider, "unsupported_http_provider");
+    }
+    if req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD") {
+        return WriteOutcome::failed_pre_send(req.provider, "http_write_requires_mutating_method");
+    }
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, req.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, LOOPBACK_IO_TIMEOUT) else {
+        return WriteOutcome::failed_pre_send(req.provider, "connect_failed_pre_send");
+    };
+    let _ = stream.set_read_timeout(Some(LOOPBACK_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(LOOPBACK_IO_TIMEOUT));
+
+    let payload = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+        method = req.method,
+        path = req.path,
+        port = req.port,
+        len = req.body.len(),
+        body = req.body,
+    );
+    if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
+        return WriteOutcome::unknown(req.provider, "disconnect_during_write");
+    }
+
+    let mut raw = String::new();
+    if stream.read_to_string(&mut raw).is_err() || raw.is_empty() {
+        return WriteOutcome::unknown(req.provider, "disconnect_after_write");
+    }
+    let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
+        return WriteOutcome::unknown(req.provider, "malformed_http_response");
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    if !(200..300).contains(&status) {
+        if status == 408 || status == 429 || status >= 500 || status == 0 {
+            return WriteOutcome::unknown(req.provider, &format!("ambiguous_http_{status}"));
+        }
+        return WriteOutcome::failed_pre_send(req.provider, &format!("rejected_http_{status}"));
+    }
+
+    let trimmed = resp_body.trim();
+    if trimmed.is_empty() {
+        if req.allow_empty_202_or_204 && matches!(status, 202 | 204) {
+            return WriteOutcome::confirmed(req.provider, None, "http_confirmed_empty");
+        }
+        return WriteOutcome::unknown(req.provider, "missing_receipt_body");
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return WriteOutcome::unknown(req.provider, "invalid_receipt_json");
+    };
+    let receipt = json
+        .get("id")
+        .or_else(|| json.get("messageId"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if receipt.is_some() || (req.allow_empty_202_or_204 && matches!(status, 202 | 204)) {
+        WriteOutcome::confirmed(req.provider, receipt, "http_confirmed")
+    } else {
+        WriteOutcome::unknown(req.provider, "missing_receipt_id")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SmtpWriteRequest<'a> {
+    pub port: u16,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub auth_plain_base64: &'a str,
+    pub raw_rfc5322: &'a str,
+}
+
+/// Runs a single SMTP submission over `127.0.0.1:<port>`. Fails pre-send on
+/// auth or envelope rejection; marks `Unknown` on post-`DATA` disconnect or error.
+pub fn execute_smtp_write_loopback(req: &SmtpWriteRequest<'_>) -> WriteOutcome {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, req.port));
+    let Ok(stream) = TcpStream::connect_timeout(&addr, LOOPBACK_IO_TIMEOUT) else {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "connect_failed_pre_send");
+    };
+    let _ = stream.set_read_timeout(Some(LOOPBACK_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(LOOPBACK_IO_TIMEOUT));
+    let Ok(mut writer) = stream.try_clone() else {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "socket_clone_failed");
+    };
+    let mut reader = BufReader::new(stream);
+
+    if read_smtp_reply(&mut reader).is_none_or(|(code, _)| code != 220) {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "smtp_greeting_failed");
+    }
+    if send_line(&mut writer, "EHLO morrow.local").is_err()
+        || read_smtp_reply(&mut reader).is_none_or(|(code, _)| code != 250)
+    {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "smtp_ehlo_failed");
+    }
+    if send_line(
+        &mut writer,
+        &format!("AUTH PLAIN {}", req.auth_plain_base64),
+    )
+    .is_err()
+        || read_smtp_reply(&mut reader).is_none_or(|(code, _)| code != 235)
+    {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "smtp_auth_failed");
+    }
+    if send_line(&mut writer, &format!("MAIL FROM:<{}>", req.from)).is_err()
+        || read_smtp_reply(&mut reader).is_none_or(|(code, _)| code != 250)
+    {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "smtp_mail_from_rejected");
+    }
+    if send_line(&mut writer, &format!("RCPT TO:<{}>", req.to)).is_err()
+        || read_smtp_reply(&mut reader).is_none_or(|(code, _)| code != 250)
+    {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "smtp_rcpt_to_rejected");
+    }
+    if send_line(&mut writer, "DATA").is_err()
+        || read_smtp_reply(&mut reader).is_none_or(|(code, _)| code != 354)
+    {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "smtp_data_rejected");
+    }
+
+    let body = req.raw_rfc5322.trim_end_matches("\r\n");
+    if write!(writer, "{body}\r\n.\r\n").is_err() || writer.flush().is_err() {
+        return WriteOutcome::unknown(WriteProvider::Smtp, "smtp_disconnect_sending_dot");
+    }
+    match read_smtp_reply(&mut reader) {
+        Some((250, line)) => {
+            let _ = send_line(&mut writer, "QUIT");
+            WriteOutcome::confirmed(
+                WriteProvider::Smtp,
+                Some(line.trim().to_owned()),
+                "smtp_queued_250",
+            )
+        }
+        Some((code, _)) => {
+            WriteOutcome::unknown(WriteProvider::Smtp, &format!("smtp_post_data_{code}"))
+        }
+        None => WriteOutcome::unknown(WriteProvider::Smtp, "smtp_disconnect_after_dot"),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImapWriteRequest<'a> {
+    pub port: u16,
+    pub username: &'a str,
+    pub secret: &'a str,
+    pub command: &'a str,
+    pub literal_bytes: Option<&'a [u8]>,
+}
+
+/// Runs a tagged IMAP mutation command over `127.0.0.1:<port>`, returning
+/// `Confirmed` only on tagged `A002 OK` and `Unknown` on post-write ambiguity.
+pub fn execute_imap_write_loopback(req: &ImapWriteRequest<'_>) -> WriteOutcome {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, req.port));
+    let Ok(stream) = TcpStream::connect_timeout(&addr, LOOPBACK_IO_TIMEOUT) else {
+        return WriteOutcome::failed_pre_send(WriteProvider::Imap, "connect_failed_pre_send");
+    };
+    let _ = stream.set_read_timeout(Some(LOOPBACK_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(LOOPBACK_IO_TIMEOUT));
+    let Ok(mut writer) = stream.try_clone() else {
+        return WriteOutcome::failed_pre_send(WriteProvider::Imap, "socket_clone_failed");
+    };
+    let mut reader = BufReader::new(stream);
+
+    if read_imap_line(&mut reader).is_none_or(|line| !line.starts_with("* OK")) {
+        return WriteOutcome::failed_pre_send(WriteProvider::Imap, "imap_greeting_failed");
+    }
+    if send_line(
+        &mut writer,
+        &format!("A001 LOGIN {} {}", req.username, req.secret),
+    )
+    .is_err()
+        || !wait_imap_tagged_ok(&mut reader, "A001").unwrap_or(false)
+    {
+        return WriteOutcome::failed_pre_send(WriteProvider::Imap, "imap_auth_failed");
+    }
+
+    if let Some(literal) = req.literal_bytes {
+        let cmd = format!("A002 {} {{{}}}", req.command, literal.len());
+        if send_line(&mut writer, &cmd).is_err()
+            || !read_imap_line(&mut reader).is_some_and(|line| line.starts_with('+'))
+        {
+            return WriteOutcome::failed_pre_send(WriteProvider::Imap, "imap_literal_rejected");
+        }
+        if writer.write_all(literal).is_err()
+            || writer.write_all(b"\r\n").is_err()
+            || writer.flush().is_err()
+        {
+            return WriteOutcome::unknown(WriteProvider::Imap, "imap_disconnect_during_write");
+        }
+    } else if send_line(&mut writer, &format!("A002 {}", req.command)).is_err() {
+        return WriteOutcome::unknown(WriteProvider::Imap, "imap_disconnect_during_write");
+    }
+
+    match read_imap_tagged_line(&mut reader, "A002") {
+        Some(line) if line.starts_with("A002 OK") => {
+            let receipt = extract_bracket_code(&line);
+            let _ = send_line(&mut writer, "A003 LOGOUT");
+            WriteOutcome::confirmed(WriteProvider::Imap, receipt, "imap_tagged_ok")
+        }
+        Some(_) => WriteOutcome::unknown(WriteProvider::Imap, "imap_post_write_non_ok"),
+        None => WriteOutcome::unknown(WriteProvider::Imap, "imap_disconnect_after_write"),
+    }
+}
+
+/// Abstract read/write stream so ManageSieve runs over TLS after `STARTTLS`
+/// upgrade while `127.0.0.1:0` loopback tests can inject a test upgrade hook.
+pub trait LineTransport: Read + Write {}
+impl LineTransport for TcpStream {}
+
+pub fn validate_managesieve_port(port: u16, allow_loopback_test_port: bool) -> Result<()> {
+    if port == DEFAULT_MANAGESIEVE_PORT || (allow_loopback_test_port && port > 0) {
+        return Ok(());
+    }
+    Err(Error {
+        code: "managesieve_port_disallowed",
+        message: "ManageSieve must use RFC 5804 port 4190",
+        status: 400,
+        retryable: false,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ManageSievePutRequest<'a> {
+    pub port: u16,
+    pub allow_loopback_test_port: bool,
+    pub auth_plain_base64: &'a str,
+    pub script_body: &'a str,
+    pub activate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SieveReply {
+    ok: bool,
+    capabilities: BTreeMap<String, String>,
+    lines: Vec<String>,
+}
+
+/// Manages the server-side `"morrow-vacation"` Sieve script strictly via
+/// `STARTTLS`, fresh post-`STARTTLS` capability re-read, `LISTSCRIPTS` foreign
+/// active-script conflict rejection (`409`), `PUTSCRIPT`, optional `SETACTIVE`,
+/// `GETSCRIPT` readback, and `LOGOUT`.
+pub fn apply_managesieve_vacation_loopback<T, F>(
+    req: &ManageSievePutRequest<'_>,
+    upgrade_starttls: F,
+) -> Result<WriteOutcome>
+where
+    T: LineTransport,
+    F: FnOnce(TcpStream) -> io::Result<T>,
+{
+    validate_managesieve_port(req.port, req.allow_loopback_test_port)?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, req.port));
+    let mut stream = TcpStream::connect_timeout(&addr, LOOPBACK_IO_TIMEOUT).map_err(|_| Error {
+        code: "managesieve_connect_failed",
+        message: "Failed to connect to ManageSieve endpoint",
+        status: 503,
+        retryable: true,
+    })?;
+    let _ = stream.set_read_timeout(Some(LOOPBACK_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(LOOPBACK_IO_TIMEOUT));
+
+    let mut plain_stream = UnbufferedTcp(&mut stream);
+    let greeting = read_managesieve_reply(&mut plain_stream).map_err(|_| Error {
+        code: "managesieve_greeting_failed",
+        message: "ManageSieve server did not send valid RFC 5804 greeting",
+        status: 502,
+        retryable: true,
+    })?;
+    if !greeting.ok || !greeting.capabilities.contains_key("STARTTLS") {
+        return Err(Error {
+            code: "managesieve_starttls_required",
+            message: "ManageSieve server must advertise STARTTLS before authentication",
+            status: 422,
+            retryable: false,
+        });
+    }
+
+    plain_stream
+        .0
+        .write_all(b"STARTTLS\r\n")
+        .and_then(|()| plain_stream.0.flush())
+        .map_err(|_| Error {
+            code: "managesieve_starttls_failed",
+            message: "Failed to send ManageSieve STARTTLS command",
+            status: 502,
+            retryable: true,
+        })?;
+    let starttls_reply = read_managesieve_reply(&mut plain_stream).map_err(|_| Error {
+        code: "managesieve_starttls_failed",
+        message: "Failed reading ManageSieve STARTTLS confirmation",
+        status: 502,
+        retryable: true,
+    })?;
+    if !starttls_reply.ok {
+        return Err(Error {
+            code: "managesieve_starttls_rejected",
+            message: "ManageSieve STARTTLS negotiation failed",
+            status: 502,
+            retryable: false,
+        });
+    }
+
+    let upgraded = upgrade_starttls(stream).map_err(|_| Error {
+        code: "managesieve_tls_upgrade_failed",
+        message: "Failed upgrading ManageSieve socket after STARTTLS",
+        status: 502,
+        retryable: false,
+    })?;
+    let mut tls_reader = BufReader::new(upgraded);
+
+    // RFC 5804 §2.2: server emits fresh capabilities greeting after STARTTLS.
+    let post_tls_greeting = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+        code: "managesieve_post_tls_greeting_failed",
+        message: "Missing fresh ManageSieve capability response after STARTTLS",
+        status: 502,
+        retryable: false,
+    })?;
+    if !post_tls_greeting.ok {
+        return Err(Error {
+            code: "managesieve_post_tls_greeting_failed",
+            message: "ManageSieve post-STARTTLS greeting rejected",
+            status: 502,
+            retryable: false,
+        });
+    }
+    let sieve_exts = post_tls_greeting
+        .capabilities
+        .get("SIEVE")
+        .map(String::as_str)
+        .unwrap_or("");
+    if !sieve_exts.split_whitespace().any(|ext| ext == "vacation") {
+        let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+        return Err(Error {
+            code: "managesieve_vacation_unsupported",
+            message: "ManageSieve server does not advertise RFC 5230 vacation extension",
+            status: 422,
+            retryable: false,
+        });
+    }
+
+    let auth_cmd = format!(
+        "AUTHENTICATE \"PLAIN\" \"{}\"",
+        escape_sieve_quoted(req.auth_plain_base64)
+    );
+    if send_ms_cmd(tls_reader.get_mut(), &auth_cmd).is_err() {
+        return Err(Error {
+            code: "managesieve_auth_failed",
+            message: "ManageSieve authentication send failed",
+            status: 401,
+            retryable: false,
+        });
+    }
+    let auth_reply = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+        code: "managesieve_auth_failed",
+        message: "ManageSieve authentication read failed",
+        status: 401,
+        retryable: false,
+    })?;
+    if !auth_reply.ok {
+        return Err(Error {
+            code: "managesieve_auth_failed",
+            message: "ManageSieve authentication rejected",
+            status: 401,
+            retryable: false,
+        });
+    }
+
+    if send_ms_cmd(tls_reader.get_mut(), "LISTSCRIPTS").is_err() {
+        return Err(Error {
+            code: "managesieve_list_failed",
+            message: "ManageSieve LISTSCRIPTS write failed",
+            status: 502,
+            retryable: false,
+        });
+    }
+    let list_reply = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+        code: "managesieve_list_failed",
+        message: "ManageSieve LISTSCRIPTS read failed",
+        status: 502,
+        retryable: false,
+    })?;
+    if !list_reply.ok {
+        return Err(Error {
+            code: "managesieve_list_failed",
+            message: "ManageSieve LISTSCRIPTS rejected",
+            status: 502,
+            retryable: false,
+        });
+    }
+    if let Some(foreign) = find_foreign_active_script(&list_reply.lines) {
+        let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+        return Err(Error {
+            code: "sieve_active_conflict",
+            message: if foreign.is_empty() {
+                "Another Sieve script is active; refusing overwrite"
+            } else {
+                "Foreign active Sieve script present; refusing to overwrite non-morrow-vacation script"
+            },
+            status: 409,
+            retryable: false,
+        });
+    }
+
+    let put_header = format!(
+        "PUTSCRIPT \"{MANAGESIEVE_SCRIPT_NAME}\" {{{}+}}\r\n",
+        req.script_body.len()
+    );
+    if tls_reader
+        .get_mut()
+        .write_all(put_header.as_bytes())
+        .and_then(|()| tls_reader.get_mut().write_all(req.script_body.as_bytes()))
+        .and_then(|()| tls_reader.get_mut().write_all(b"\r\n"))
+        .and_then(|()| tls_reader.get_mut().flush())
+        .is_err()
+    {
+        return Ok(WriteOutcome::unknown(
+            WriteProvider::ManageSieve,
+            "managesieve_putscript_disconnect",
+        ));
+    }
+    let Ok(put_reply) = read_managesieve_reply(&mut tls_reader) else {
+        return Ok(WriteOutcome::unknown(
+            WriteProvider::ManageSieve,
+            "managesieve_putscript_no_reply",
+        ));
+    };
+    if !put_reply.ok {
+        return Ok(WriteOutcome::unknown(
+            WriteProvider::ManageSieve,
+            "managesieve_putscript_non_ok",
+        ));
+    }
+
+    if req.activate {
+        if send_ms_cmd(
+            tls_reader.get_mut(),
+            &format!("SETACTIVE \"{MANAGESIEVE_SCRIPT_NAME}\""),
+        )
+        .is_err()
+        {
+            return Ok(WriteOutcome::unknown(
+                WriteProvider::ManageSieve,
+                "managesieve_setactive_disconnect",
+            ));
+        }
+        let Ok(active_reply) = read_managesieve_reply(&mut tls_reader) else {
+            return Ok(WriteOutcome::unknown(
+                WriteProvider::ManageSieve,
+                "managesieve_setactive_no_reply",
+            ));
+        };
+        if !active_reply.ok {
+            return Ok(WriteOutcome::unknown(
+                WriteProvider::ManageSieve,
+                "managesieve_setactive_non_ok",
+            ));
+        }
+    }
+
+    if send_ms_cmd(
+        tls_reader.get_mut(),
+        &format!("GETSCRIPT \"{MANAGESIEVE_SCRIPT_NAME}\""),
+    )
+    .is_err()
+    {
+        return Ok(WriteOutcome::unknown(
+            WriteProvider::ManageSieve,
+            "managesieve_getscript_disconnect",
+        ));
+    }
+    let Ok(get_reply) = read_managesieve_reply(&mut tls_reader) else {
+        return Ok(WriteOutcome::unknown(
+            WriteProvider::ManageSieve,
+            "managesieve_getscript_no_reply",
+        ));
+    };
+    if !get_reply.ok || !get_reply.lines.iter().any(|l| l.contains(req.script_body)) {
+        return Ok(WriteOutcome::unknown(
+            WriteProvider::ManageSieve,
+            "managesieve_readback_mismatch",
+        ));
+    }
+
+    let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+    let _ = read_managesieve_reply(&mut tls_reader);
+    Ok(WriteOutcome::confirmed(
+        WriteProvider::ManageSieve,
+        Some(MANAGESIEVE_SCRIPT_NAME.to_owned()),
+        "managesieve_confirmed",
+    ))
+}
+
+fn find_foreign_active_script(lines: &[String]) -> Option<String> {
+    for line in lines {
+        let trimmed = line.trim();
+        if !trimmed.ends_with("ACTIVE") {
+            continue;
+        }
+        if let Some(stripped) = trimmed.strip_suffix("ACTIVE") {
+            let name = stripped.trim().trim_matches('"');
+            if name != MANAGESIEVE_SCRIPT_NAME {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn escape_sieve_quoted(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn send_ms_cmd<W: Write>(writer: &mut W, cmd: &str) -> io::Result<()> {
+    writer.write_all(cmd.as_bytes())?;
+    writer.write_all(b"\r\n")?;
+    writer.flush()
+}
+
+trait SieveRead: Read {
+    fn next_line(&mut self, out: &mut String) -> io::Result<usize>;
+}
+
+struct UnbufferedTcp<'a>(&'a mut TcpStream);
+
+impl Read for UnbufferedTcp<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl SieveRead for UnbufferedTcp<'_> {
+    fn next_line(&mut self, out: &mut String) -> io::Result<usize> {
+        out.clear();
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match self.0.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    buf.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let s =
+            String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let len = s.len();
+        out.push_str(&s);
+        Ok(len)
+    }
+}
+
+impl<R: Read> SieveRead for BufReader<R> {
+    fn next_line(&mut self, out: &mut String) -> io::Result<usize> {
+        out.clear();
+        self.read_line(out)
+    }
+}
+
+fn read_managesieve_reply<R: SieveRead>(reader: &mut R) -> io::Result<SieveReply> {
+    let mut capabilities = BTreeMap::new();
+    let mut lines = Vec::new();
+    loop {
+        let mut raw_line = String::new();
+        let read = reader.next_line(&mut raw_line)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "ManageSieve EOF",
+            ));
+        }
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line == "OK" || line.starts_with("OK ") || line.starts_with("OK\t") {
+            return Ok(SieveReply {
+                ok: true,
+                capabilities,
+                lines,
+            });
+        }
+        if line == "NO" || line.starts_with("NO ") || line == "BYE" || line.starts_with("BYE ") {
+            return Ok(SieveReply {
+                ok: false,
+                capabilities,
+                lines,
+            });
+        }
+        if let Some((key, val)) = parse_quoted_capability(line) {
+            capabilities.insert(key, val);
+        } else if line.starts_with('{') && line.ends_with('}') {
+            if let Ok(literal_len) = line[1..line.len() - 1]
+                .trim_end_matches('+')
+                .parse::<usize>()
+            {
+                let mut buf = vec![0u8; literal_len];
+                reader.read_exact(&mut buf)?;
+                let mut crlf = String::new();
+                let _ = reader.next_line(&mut crlf);
+                lines.push(String::from_utf8_lossy(&buf).into_owned());
+                continue;
+            }
+        }
+        lines.push(line.to_owned());
+    }
+}
+
+fn parse_quoted_capability(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix('"')?;
+    let end_key = rest.find('"')?;
+    let key = &rest[..end_key];
+    let after_key = rest[end_key + 1..].trim_start();
+    if after_key.is_empty() {
+        return Some((key.to_owned(), String::new()));
+    }
+    let val_rest = after_key.strip_prefix('"')?;
+    let end_val = val_rest.find('"')?;
+    Some((key.to_owned(), val_rest[..end_val].to_owned()))
+}
+
+fn send_line<W: Write>(writer: &mut W, line: &str) -> io::Result<()> {
+    writer.write_all(line.as_bytes())?;
+    writer.write_all(b"\r\n")?;
+    writer.flush()
+}
+
+fn read_smtp_reply<R: BufRead>(reader: &mut R) -> Option<(u16, String)> {
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.len() < 3 {
+            return None;
+        }
+        let code = trimmed[..3].parse::<u16>().ok()?;
+        let sep = trimmed.as_bytes().get(3).copied().unwrap_or(b' ');
+        if sep != b'-' {
+            return Some((code, trimmed[3..].trim_start().to_owned()));
+        }
+    }
+}
+
+fn read_imap_line<R: BufRead>(reader: &mut R) -> Option<String> {
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    Some(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn wait_imap_tagged_ok<R: BufRead>(reader: &mut R, tag: &str) -> Option<bool> {
+    let line = read_imap_tagged_line(reader, tag)?;
+    Some(line.starts_with(&format!("{tag} OK")))
+}
+
+fn read_imap_tagged_line<R: BufRead>(reader: &mut R, tag: &str) -> Option<String> {
+    let prefix = format!("{tag} ");
+    for _ in 0..32 {
+        let line = read_imap_line(reader)?;
+        if line.starts_with(&prefix) {
+            return Some(line);
+        }
+    }
+    None
+}
+
+fn extract_bracket_code(line: &str) -> Option<String> {
+    let start = line.find('[')?;
+    let end = line[start + 1..].find(']')?;
+    Some(line[start + 1..start + 1 + end].to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn intent_journal_unknown_quarantine_blocks_reissue() {
+        let mut journal = IntentJournal::default();
+        let entry = journal
+            .prepare_and_log("req-1", "acct-1", "smtp.send", b"hello")
+            .unwrap();
+        assert_eq!(entry.state, MutationState::IntentLogged);
+        let decoded = IntentRecord::decode_morrowj1(&journal.frames()[0]).unwrap();
+        assert_eq!(decoded, entry);
+
+        journal
+            .record_outcome("req-1", MutationState::Unknown, None)
+            .unwrap();
+        assert_eq!(
+            journal
+                .prepare_and_log("req-1", "acct-1", "smtp.send", b"hello")
+                .unwrap_err()
+                .code,
+            "unknown_mutation_quarantined"
+        );
+        assert_eq!(
+            journal
+                .prepare_and_log("req-1", "acct-2", "gmail.send", b"other")
+                .unwrap_err()
+                .code,
+            "unknown_mutation_quarantined"
+        );
+    }
+
+    #[test]
+    fn managesieve_rejects_foreign_active_script_with_409() {
+        assert_eq!(
+            validate_managesieve_port(4191, false).unwrap_err().code,
+            "managesieve_port_disallowed"
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            sock.write_all(b"\"IMPLEMENTATION\" \"MorrowTest\"\r\n\"STARTTLS\"\r\nOK\r\n")
+                .unwrap();
+            let mut cmd = String::new();
+            reader.read_line(&mut cmd).unwrap();
+            assert_eq!(cmd.trim(), "STARTTLS");
+            sock.write_all(b"OK \"Begin TLS\"\r\n").unwrap();
+            sock.write_all(b"\"SIEVE\" \"fileinto vacation\"\r\n\"SASL\" \"PLAIN\"\r\nOK\r\n")
+                .unwrap();
+            cmd.clear();
+            reader.read_line(&mut cmd).unwrap();
+            assert!(cmd.starts_with("AUTHENTICATE \"PLAIN\""));
+            sock.write_all(b"OK\r\n").unwrap();
+            cmd.clear();
+            reader.read_line(&mut cmd).unwrap();
+            assert_eq!(cmd.trim(), "LISTSCRIPTS");
+            sock.write_all(b"\"user-custom\" ACTIVE\r\nOK\r\n").unwrap();
+            cmd.clear();
+            reader.read_line(&mut cmd).unwrap();
+            assert_eq!(cmd.trim(), "LOGOUT");
+            sock.write_all(b"OK\r\n").unwrap();
+        });
+
+        let err = apply_managesieve_vacation_loopback(
+            &ManageSievePutRequest {
+                port,
+                allow_loopback_test_port: true,
+                auth_plain_base64: "AHVzZXIAc2VjcmV0",
+                script_body: "require [\"vacation\"];\nvacation \"Out\";",
+                activate: true,
+            },
+            Ok,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.code, "sieve_active_conflict");
+        assert_eq!(err.status, 409);
+    }
+}

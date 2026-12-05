@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 
 use chrono::{FixedOffset, NaiveDate};
-use morrow_mail_client::{date, gmail, gmail_sync, imap, provider, Checkpoint};
+use morrow_mail_client::{
+    date, gmail, gmail_sync, imap, oauth_flow, provider, redacted_diag, Checkpoint,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{io::BufReader, num::NonZeroU32};
+use std::{
+    io::{BufReader, Write as _},
+    num::NonZeroU32,
+    time::Duration,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -410,7 +416,198 @@ fn fixture_midnight(day: NaiveDate, zone: &str) -> Option<chrono::DateTime<Fixed
         .single()
 }
 
+fn run_sec07_loopback() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Input {
+        token_port: u16,
+    }
+    let input: Input = serde_json::from_reader(BufReader::new(std::io::stdin().lock()))?;
+
+    assert_eq!(oauth_flow::all_redirect_paths().len(), 4);
+    assert!(oauth_flow::is_valid_redirect_path(
+        "/api/oauth/google/callback"
+    ));
+    assert!(oauth_flow::is_valid_redirect_path(
+        "/api/calendar-oauth/google/callback"
+    ));
+    assert!(oauth_flow::is_valid_redirect_path(
+        "/api/oauth/microsoft/callback"
+    ));
+    assert!(oauth_flow::is_valid_redirect_path(
+        "/api/calendar-oauth/microsoft/callback"
+    ));
+    assert!(!oauth_flow::is_valid_redirect_path("/oauth/evil"));
+
+    assert_eq!(
+        oauth_flow::secret_slot_id(
+            "acct-1",
+            oauth_flow::Provider::Microsoft,
+            oauth_flow::Purpose::Imap
+        ),
+        "acct-1"
+    );
+    assert_eq!(
+        oauth_flow::secret_slot_id(
+            "acct-1",
+            oauth_flow::Provider::Microsoft,
+            oauth_flow::Purpose::Bundle
+        ),
+        "acct-1:bundle"
+    );
+    assert_eq!(
+        oauth_flow::secret_slot_id(
+            "acct-1",
+            oauth_flow::Provider::Google,
+            oauth_flow::Purpose::Calendar
+        ),
+        "acct-1:calendar"
+    );
+    assert!(oauth_flow::assert_microsoft_resource_scopes(
+        "https://outlook.office.com/IMAP.AccessAsUser.All Mail.ReadWrite"
+    )
+    .is_err());
+
+    let graph_aud_jwt =
+        "eyJhbGciOiJub25lIn0.eyJhdWQiOiJodHRwczovL2dyYXBoLm1pY3Jvc29mdC5jb20ifQ.sig";
+    assert_eq!(
+        oauth_flow::assert_microsoft_token_usage(
+            "acct-1",
+            oauth_flow::ResourceTarget::MicrosoftOutlook,
+            graph_aud_jwt
+        )
+        .unwrap_err()
+        .code,
+        redacted_diag::SafeErrorCode::AudienceMismatch
+    );
+    assert_eq!(
+        oauth_flow::assert_microsoft_token_usage(
+            "acct-1",
+            oauth_flow::ResourceTarget::MicrosoftGraph,
+            graph_aud_jwt
+        )
+        .unwrap_err()
+        .code,
+        redacted_diag::SafeErrorCode::ResourceIsolationViolation
+    );
+    assert!(oauth_flow::assert_microsoft_token_usage(
+        "acct-1:bundle",
+        oauth_flow::ResourceTarget::MicrosoftGraph,
+        graph_aud_jwt
+    )
+    .is_ok());
+    assert_eq!(
+        oauth_flow::validate_google_client_id(
+            Some("old.apps.googleusercontent.com"),
+            Some("new.apps.googleusercontent.com")
+        )
+        .unwrap_err()
+        .code,
+        redacted_diag::SafeErrorCode::GoogleClientChanged
+    );
+
+    let lease = oauth_flow::GoogleClientLease::default();
+    let guard = lease.acquire().unwrap();
+    assert!(lease.acquire().is_err());
+    drop(guard);
+    let guard2 = lease.acquire().unwrap();
+    drop(guard2);
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let state = "expected-state-42-sec07-valid-state";
+    let cb_server = oauth_flow::LoopbackCallbackServer::bind(
+        oauth_flow::Provider::Google,
+        oauth_flow::Purpose::Imap,
+        state.to_owned(),
+    )?;
+    let cb_port = cb_server.port;
+    let redirect = cb_server.redirect_uri();
+    assert_eq!(
+        oauth_flow::redirect_uri(
+            cb_port,
+            oauth_flow::Provider::Google,
+            oauth_flow::Purpose::Imap
+        )
+        .as_deref(),
+        Some(redirect.as_str())
+    );
+    let auth_url = oauth_flow::build_authorize_url(&oauth_flow::AuthorizeUrlRequest {
+        base_authorize_url: &format!("http://127.0.0.1:{}/authorize", input.token_port),
+        provider: oauth_flow::Provider::Google,
+        purpose: oauth_flow::Purpose::Imap,
+        client_id: "cid-1.apps.googleusercontent.com",
+        redirect_uri: &redirect,
+        state,
+        verifier,
+        login_hint: None,
+    })?;
+    assert!(auth_url.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+    assert!(auth_url.contains("code_challenge_method=S256"));
+
+    println!("READY {cb_port}");
+    std::io::stdout().flush()?;
+
+    let cb = cb_server.wait_for_code(Duration::from_secs(5))?;
+    let grant = oauth_flow::exchange_loopback(&oauth_flow::TokenExchangeRequest {
+        port: input.token_port,
+        provider: oauth_flow::Provider::Google,
+        purpose: oauth_flow::Purpose::Imap,
+        client_id: "cid-1.apps.googleusercontent.com",
+        client_secret: None,
+        code: &cb.code,
+        redirect_uri: &redirect,
+        verifier,
+        now_ms: 1_000,
+    })?;
+    let retained = oauth_flow::refresh_loopback(
+        input.token_port,
+        oauth_flow::Provider::Google,
+        &grant,
+        "cid-1.apps.googleusercontent.com",
+        None,
+        2_000,
+    )?;
+    let leaked_err = oauth_flow::refresh_loopback(
+        input.token_port,
+        oauth_flow::Provider::Google,
+        &retained,
+        "cid-1.apps.googleusercontent.com",
+        None,
+        3_000,
+    )
+    .unwrap_err();
+    let leaked_rendered = format!("{leaked_err} | {leaked_err:?}");
+    assert!(!redacted_diag::contains_secret_material(&leaked_rendered));
+    assert!(!leaked_rendered.contains("ya29."));
+
+    let mut imap_retry = oauth_flow::ImapLoginRetry::default();
+    let first_retry = imap_retry.on_login_rejected(true);
+    let second_retry = imap_retry.on_login_rejected(true);
+
+    serde_json::to_writer(
+        std::io::stdout().lock(),
+        &json!({
+            "callbackCode": cb.code,
+            "ignoredNoiseCount": cb.ignored_noise_count,
+            "exchangedAccess": grant.access_token,
+            "exchangedRefresh": grant.refresh_token,
+            "retainedRefresh": retained.refresh_token,
+            "refreshedAccess": retained.access_token,
+            "needsRefreshEarly": retained.needs_refresh(2_000 + 3_550_000),
+            "needsRefreshFresh": retained.needs_refresh(2_000),
+            "redactedErrCode": leaked_err.code,
+            "redactedProviderCode": leaked_err.provider_code,
+            "redactedHasSecret": redacted_diag::contains_secret_material(&leaked_rendered),
+            "imapRetrySequence": [first_retry, second_retry],
+        }),
+    )?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--sec07-loopback") {
+        return run_sec07_loopback();
+    }
     let cases: Vec<Case> = serde_json::from_reader(BufReader::new(std::io::stdin().lock()))?;
     let actual = cases.into_iter().map(run).collect::<Result<Vec<_>, _>>()?;
     serde_json::to_writer(std::io::stdout().lock(), &actual)?;
