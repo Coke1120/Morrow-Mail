@@ -314,7 +314,7 @@ impl GoogleClientLease {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredOAuthGrant {
     pub access_token: String,
@@ -323,6 +323,18 @@ pub struct StoredOAuthGrant {
     pub granted_scopes: String,
     #[serde(default)]
     pub google_client_id: Option<String>,
+}
+
+impl std::fmt::Debug for StoredOAuthGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredOAuthGrant")
+            .field("has_access_token", &(!self.access_token.is_empty()))
+            .field("has_refresh_token", &(!self.refresh_token.is_empty()))
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("granted_scopes", &self.granted_scopes)
+            .field("google_client_id", &self.google_client_id)
+            .finish()
+    }
 }
 
 impl StoredOAuthGrant {
@@ -468,10 +480,11 @@ impl LoopbackCallbackServer {
         loop {
             match self.listener.accept() {
                 Ok((mut stream, _addr)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut req_line = String::new();
                     let mut reader = BufReader::new(&stream);
-                    let _ = reader.read_line(&mut req_line);
+                    let _ = reader.by_ref().take(8192).read_line(&mut req_line);
                     let target = req_line.split_whitespace().nth(1).unwrap_or("/");
                     let (path, query) = target.split_once('?').unwrap_or((target, ""));
                     if path != self.expected_path {

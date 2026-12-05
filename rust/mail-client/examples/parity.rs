@@ -577,6 +577,9 @@ fn run_sec07_loopback() -> Result<(), Box<dyn std::error::Error>> {
     )
     .unwrap_err();
     let leaked_rendered = format!("{leaked_err} | {leaked_err:?}");
+    let grant_debug = format!("{grant:?}");
+    assert!(!grant_debug.contains(&grant.access_token));
+    assert!(!grant_debug.contains(&grant.refresh_token));
     assert!(!redacted_diag::contains_secret_material(&leaked_rendered));
     assert!(!leaked_rendered.contains("ya29."));
 

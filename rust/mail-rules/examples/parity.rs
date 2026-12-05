@@ -212,6 +212,10 @@ fn run_sec07_loopback() -> io::Result<()> {
     let quarantine_err = journal
         .prepare_and_log("req-drop-1", "acct-1", "gmail.send", b"drop")
         .unwrap_err();
+    let quarantine_reissue_err = journal
+        .prepare_and_log("req-drop-new-id", "acct-1", "gmail.send", b"drop")
+        .unwrap_err();
+    assert_eq!(quarantine_reissue_err.code, "unknown_mutation_quarantined");
 
     let graph_ok =
         confirmed_writes::execute_http_write_loopback(&confirmed_writes::LoopbackHttpWrite {

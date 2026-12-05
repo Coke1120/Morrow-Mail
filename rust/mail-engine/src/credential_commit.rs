@@ -61,11 +61,13 @@ impl InFlightCredentialReads {
     }
 
     /// Completes the read and drops any record immediately (zero completed plaintext cache).
+    /// Removes the active entry only if the finishing epoch still matches the active epoch.
     pub fn finish(&mut self, key: &InFlightKey, epoch: u64) -> bool {
-        let valid = self.active.get(key).is_some_and(|e| *e == epoch)
-            && !self.invalidated_slots.contains(&key.slot_id);
-        self.active.remove(key);
-        valid
+        let matches = self.active.get(key).is_some_and(|e| *e == epoch);
+        if matches {
+            self.active.remove(key);
+        }
+        matches && !self.invalidated_slots.contains(&key.slot_id)
     }
 
     pub fn invalidate_slot(&mut self, slot_id: &str) {
@@ -457,5 +459,27 @@ mod tests {
         );
         assert!(matches!(outcome, CommitResult::Compensated { .. }));
         assert_eq!(secrets.grants["acct-1"].access_token, "old");
+
+        // Old epoch finishing after slot invalidation + replacement must not evict the newer epoch.
+        let key = InFlightKey {
+            slot_id: "acct-1".into(),
+            incarnation: 1,
+            credential_revision: 1,
+        };
+        let ReadJoin::Leader(old_epoch) = reads.begin_or_join(key.clone()) else {
+            panic!("expected old leader");
+        };
+        reads.invalidate_slot("acct-1");
+        let ReadJoin::Leader(new_epoch) = reads.begin_or_join(key.clone()) else {
+            panic!("expected new leader");
+        };
+        assert_ne!(old_epoch, new_epoch);
+        assert!(!reads.finish(&key, old_epoch));
+        assert_eq!(
+            reads.begin_or_join(key.clone()),
+            ReadJoin::Coalesced(new_epoch)
+        );
+        assert!(reads.finish(&key, new_epoch));
+        assert_eq!(reads.cached_count(), 0);
     }
 }

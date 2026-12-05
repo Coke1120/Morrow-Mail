@@ -14,6 +14,7 @@ use std::time::Duration;
 pub const DEFAULT_MANAGESIEVE_PORT: u16 = 4190;
 pub const MANAGESIEVE_SCRIPT_NAME: &str = "morrow-vacation";
 pub const INTENT_JOURNAL_MAGIC: &[u8; 8] = b"MORROWJ1";
+pub const MAX_MANAGESIEVE_LITERAL_BYTES: usize = 256 * 1024;
 const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,21 +115,27 @@ pub struct UnknownQuarantine {
 }
 
 impl UnknownQuarantine {
-    pub fn is_quarantined(&self, request_id: &str, account_id: &str, op: &str) -> bool {
+    pub fn is_quarantined(
+        &self,
+        request_id: &str,
+        account_id: &str,
+        op: &str,
+        payload_sha256: &str,
+    ) -> bool {
         self.quarantined_request_ids.contains(request_id)
             || self.quarantined_tuples.contains(&(
-                request_id.to_owned(),
                 account_id.to_owned(),
                 op.to_owned(),
+                payload_sha256.to_owned(),
             ))
     }
 
-    pub fn insert(&mut self, request_id: &str, account_id: &str, op: &str) {
+    pub fn insert(&mut self, request_id: &str, account_id: &str, op: &str, payload_sha256: &str) {
         self.quarantined_request_ids.insert(request_id.to_owned());
         self.quarantined_tuples.insert((
-            request_id.to_owned(),
             account_id.to_owned(),
             op.to_owned(),
+            payload_sha256.to_owned(),
         ));
     }
 }
@@ -158,7 +165,11 @@ impl IntentJournal {
                 retryable: false,
             });
         }
-        if self.quarantine.is_quarantined(request_id, account_id, op) {
+        let payload_sha256 = payload_sha256_hex(payload);
+        if self
+            .quarantine
+            .is_quarantined(request_id, account_id, op, &payload_sha256)
+        {
             return Err(Error {
                 code: "unknown_mutation_quarantined",
                 message: "Previous write outcome is unknown; automatic retry and requestId reissue are blocked",
@@ -166,7 +177,6 @@ impl IntentJournal {
                 retryable: false,
             });
         }
-        let payload_sha256 = payload_sha256_hex(payload);
         if let Some(existing) = self.records.get(request_id) {
             if existing.state == MutationState::Unknown {
                 return Err(Error {
@@ -220,8 +230,12 @@ impl IntentJournal {
             });
         };
         if state == MutationState::Unknown {
-            self.quarantine
-                .insert(&existing.request_id, &existing.account_id, &existing.op);
+            self.quarantine.insert(
+                &existing.request_id,
+                &existing.account_id,
+                &existing.op,
+                &existing.payload_sha256,
+            );
         }
         existing.state = state;
         existing.receipt_id = receipt_id;
@@ -379,6 +393,9 @@ pub struct SmtpWriteRequest<'a> {
 /// Runs a single SMTP submission over `127.0.0.1:<port>`. Fails pre-send on
 /// auth or envelope rejection; marks `Unknown` on post-`DATA` disconnect or error.
 pub fn execute_smtp_write_loopback(req: &SmtpWriteRequest<'_>) -> WriteOutcome {
+    if has_crlf(req.from) || has_crlf(req.to) || has_crlf(req.auth_plain_base64) {
+        return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "smtp_invalid_header_chars");
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, req.port));
     let Ok(stream) = TcpStream::connect_timeout(&addr, LOOPBACK_IO_TIMEOUT) else {
         return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "connect_failed_pre_send");
@@ -423,7 +440,7 @@ pub fn execute_smtp_write_loopback(req: &SmtpWriteRequest<'_>) -> WriteOutcome {
         return WriteOutcome::failed_pre_send(WriteProvider::Smtp, "smtp_data_rejected");
     }
 
-    let body = req.raw_rfc5322.trim_end_matches("\r\n");
+    let body = dot_stuff_smtp_body(req.raw_rfc5322.trim_end_matches("\r\n"));
     if write!(writer, "{body}\r\n.\r\n").is_err() || writer.flush().is_err() {
         return WriteOutcome::unknown(WriteProvider::Smtp, "smtp_disconnect_sending_dot");
     }
@@ -455,6 +472,9 @@ pub struct ImapWriteRequest<'a> {
 /// Runs a tagged IMAP mutation command over `127.0.0.1:<port>`, returning
 /// `Confirmed` only on tagged `A002 OK` and `Unknown` on post-write ambiguity.
 pub fn execute_imap_write_loopback(req: &ImapWriteRequest<'_>) -> WriteOutcome {
+    if has_crlf(req.username) || has_crlf(req.secret) || has_crlf(req.command) {
+        return WriteOutcome::failed_pre_send(WriteProvider::Imap, "imap_invalid_command_chars");
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, req.port));
     let Ok(stream) = TcpStream::connect_timeout(&addr, LOOPBACK_IO_TIMEOUT) else {
         return WriteOutcome::failed_pre_send(WriteProvider::Imap, "connect_failed_pre_send");
@@ -553,6 +573,14 @@ where
     F: FnOnce(TcpStream) -> io::Result<T>,
 {
     validate_managesieve_port(req.port, req.allow_loopback_test_port)?;
+    if has_crlf(req.auth_plain_base64) {
+        return Err(Error {
+            code: "managesieve_invalid_auth",
+            message: "ManageSieve credentials must not contain control line breaks",
+            status: 400,
+            retryable: false,
+        });
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, req.port));
     let mut stream = TcpStream::connect_timeout(&addr, LOOPBACK_IO_TIMEOUT).map_err(|_| Error {
         code: "managesieve_connect_failed",
@@ -810,6 +838,26 @@ fn find_foreign_active_script(lines: &[String]) -> Option<String> {
     None
 }
 
+fn has_crlf(value: &str) -> bool {
+    value.contains('\r') || value.contains('\n')
+}
+
+fn dot_stuff_smtp_body(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    normalized
+        .split('\n')
+        .map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.starts_with('.') {
+                format!(".{line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
 fn escape_sieve_quoted(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -898,6 +946,12 @@ fn read_managesieve_reply<R: SieveRead>(reader: &mut R) -> io::Result<SieveReply
                 .trim_end_matches('+')
                 .parse::<usize>()
             {
+                if literal_len > MAX_MANAGESIEVE_LITERAL_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ManageSieve literal exceeds maximum size",
+                    ));
+                }
                 let mut buf = vec![0u8; literal_len];
                 reader.read_exact(&mut buf)?;
                 let mut crlf = String::new();
@@ -1009,6 +1063,30 @@ mod tests {
                 .unwrap_err()
                 .code,
             "unknown_mutation_quarantined"
+        );
+        // Same (account_id, op, payload) with a brand-new requestId must remain quarantined.
+        assert_eq!(
+            journal
+                .prepare_and_log("req-reissued", "acct-1", "smtp.send", b"hello")
+                .unwrap_err()
+                .code,
+            "unknown_mutation_quarantined"
+        );
+        // Dot-stuffing & CRLF injection guard checks.
+        assert_eq!(
+            dot_stuff_smtp_body(".hidden\r\n..dot\nok"),
+            "..hidden\r\n...dot\r\nok"
+        );
+        assert_eq!(
+            execute_smtp_write_loopback(&SmtpWriteRequest {
+                port: 1,
+                from: "a@b.test\r\nRCPT TO:<evil@b.test>",
+                to: "c@d.test",
+                auth_plain_base64: "AHUAcw==",
+                raw_rfc5322: "hi",
+            })
+            .detail_code,
+            "smtp_invalid_header_chars"
         );
     }
 
