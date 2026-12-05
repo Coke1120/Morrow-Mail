@@ -198,13 +198,29 @@ function checkFrontendAssetsAndNotices(load = readText, fileExists = isRegularFi
     assert.ok(bundleMcp.includes(`"${depName}"`), `scripts/bundle-mcp.js omits license embedding for ${depName}`);
   }
 
-  // Verify macOS dev packaging carries notices and bundles zero-Node morrow-mcp-native.
+  // Verify macOS and Windows dev packaging carry notices and bundle zero-Node morrow-mcp-native.
   const macPack = load("rust/desktop-macos/package-dev.js");
   for (const required of ["THIRD_PARTY_NOTICES.md", "copyCrateLicenses", "COPYRIGHT-library.html", "morrow-mcp-native"]) {
     assert.ok(macPack.includes(required), `rust/desktop-macos/package-dev.js omits notice or native MCP step: ${required}`);
   }
   assert.doesNotMatch(macPack, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize)\b/,
     "rust/desktop-macos/package-dev.js must not stage Node morrow-mcp.cjs or morrow-mcp-initialize");
+
+  const winStage = load("rust/desktop-windows/stage-dev-package.cjs");
+  for (const required of [
+    "LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md",
+    "copyCrateLicenses", "copyRustStandardLibraryNotices", "morrow-mcp-native",
+  ]) {
+    assert.ok(winStage.includes(required), `rust/desktop-windows/stage-dev-package.cjs omits notice or native MCP step: ${required}`);
+  }
+  assert.doesNotMatch(winStage, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize|bundle-mcp)\b/,
+    "rust/desktop-windows/stage-dev-package.cjs must not stage Node morrow-mcp.cjs or morrow-mcp-initialize");
+
+  const nsis = load("rust/desktop-windows/installer/native-dev.nsi");
+  assert.ok(nsis.includes("morrow-mcp-native.exe") && nsis.includes('File /r "${STAGE_DIR}\\licenses"'),
+    "rust/desktop-windows/installer/native-dev.nsi must install morrow-mcp-native.exe and licenses");
+  assert.doesNotMatch(nsis, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize)\b/,
+    "rust/desktop-windows/installer/native-dev.nsi must not install Node morrow-mcp.cjs or morrow-mcp-initialize");
 
   return { bundledNoticeCount: bundledDeps.length + vendorNotices.length };
 }
@@ -280,6 +296,14 @@ function runSelfTests(rustFiles, adrText) {
         : readText(rel)
     )),
     /THIRD_PARTY_NOTICES\.md missing heading: ## motion/,
+  );
+  assert.throws(
+    () => checkFrontendAssetsAndNotices((rel) => (
+      rel === "rust/desktop-windows/stage-dev-package.cjs"
+        ? readText(rel).replace("THIRD_PARTY_NOTICES.md", "REMOVED_NOTICE")
+        : readText(rel)
+    )),
+    /stage-dev-package\.cjs omits notice or native MCP step: THIRD_PARTY_NOTICES\.md/,
   );
   assert.throws(
     () => checkDevLaunchersNoUndeclaredNode(rustFiles, (rel) => (

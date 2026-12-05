@@ -79,12 +79,12 @@ Section "Install"
 
   File "${STAGE_DIR}\morrow-template-list.exe"
   File "${STAGE_DIR}\morrow-local-folder-list.exe"
-  File "${STAGE_DIR}\morrow-mcp.cjs"
-  File "${STAGE_DIR}\morrow-mcp-initialize.exe"
+  File "${STAGE_DIR}\morrow-mcp-native.exe"
 !ifdef INCLUDE_STARTUP_UPGRADE
   File "${STAGE_DIR}\${UPGRADE_WRITER}"
 !endif
   File /r "${STAGE_DIR}\app"
+  File /r "${STAGE_DIR}\licenses"
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\${LAUNCHER}"
   ${If} ${Errors}
@@ -150,13 +150,14 @@ Section "Uninstall"
   ${EndIf}
   Delete "$INSTDIR\morrow-template-list.exe"
   Delete "$INSTDIR\morrow-local-folder-list.exe"
-  Delete "$INSTDIR\morrow-mcp.cjs"
-  Delete "$INSTDIR\morrow-mcp-initialize.exe"
+  Delete "$INSTDIR\morrow-mcp-native.exe"
 !ifdef INCLUDE_STARTUP_UPGRADE
   Delete "$INSTDIR\${UPGRADE_WRITER}"
 !endif
   IfFileExists "$INSTDIR\app\." 0 +2
     RMDir /r "$INSTDIR\app"
+  IfFileExists "$INSTDIR\licenses\." 0 +2
+    RMDir /r "$INSTDIR\licenses"
   ${If} ${Errors}
     !insertmacro Fail "Could not remove the fixture files. Close applications using them and retry."
   ${EndIf}
