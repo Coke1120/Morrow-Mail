@@ -1,0 +1,273 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const root = path.resolve(__dirname, "..");
+const ADR_PATH = "docs/adr/ADR-rust-security-review.md";
+
+const readText = (relPath) => fs.readFileSync(path.join(root, relPath), "utf8").replace(/\r\n/g, "\n");
+const isRegularFile = (relPath) => Boolean(fs.statSync(path.join(root, relPath), { throwIfNoEntry: false })?.isFile());
+
+// Production Ed25519 SPKI digest pinned in host/update-trust.js and rust/updater-policy/src/manifest.rs.
+const EXPECTED_UPDATE_SPKI_BYTES = [
+  "0x30", "0x2a", "0x30", "0x05", "0x06", "0x03", "0x2b", "0x65", "0x70", "0x03", "0x21", "0x00",
+  "0x9d", "0x09", "0x60", "0xcd", "0x5d", "0xba", "0x2e", "0x47", "0x36", "0x45", "0xec", "0x87",
+  "0x3c", "0xc0", "0xd2", "0x6c", "0x23", "0xd8", "0x06", "0x0e", "0xce", "0xbc", "0xc7", "0x1b",
+  "0x9c", "0xbc", "0xb6", "0x01", "0x1d", "0xcc", "0x3b", "0xaf",
+];
+
+function listTrackedRustTree() {
+  return [...new Set(
+    execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "rust/"], {
+      cwd: root,
+      encoding: "utf8",
+    }).split("\0").filter(Boolean),
+  )].sort();
+}
+
+/** Verify every Rust crate entrypoint enforces #![forbid(unsafe_code)] and contains no raw unsafe blocks. */
+function checkNoUnsafeRust(rustFiles, load = readText) {
+  const roots = rustFiles.filter((file) => (
+    /\/src\/(?:lib|main)\.rs$/.test(file)
+    || file === "rust/desktop-macos/src/live.rs"
+    || file === "rust/desktop-windows/src/live.rs"
+  ));
+  assert.ok(roots.length >= 44, `Expected >=44 Rust crate entrypoints, found ${roots.length}`);
+
+  for (const file of roots) {
+    const src = load(file);
+    assert.match(src, /^#!\[forbid\(unsafe_code\)\]/m, `Missing #![forbid(unsafe_code)] in ${file}`);
+  }
+
+  for (const file of rustFiles.filter((item) => item.endsWith(".rs"))) {
+    const src = load(file);
+    assert.doesNotMatch(
+      src,
+      /\bunsafe\s*(?:\{|(?:fn|impl|trait|extern)\b)/,
+      `Forbidden unsafe block or item in ${file}`,
+    );
+  }
+
+  return { crateEntrypoints: roots.length };
+}
+
+/** Verify loopback-only binding, O_NOFOLLOW/0600 token guards, constant-time grant verification, and anti-redirect rules. */
+function checkLoopbackAndTokenSecurity(load = readText) {
+  const botServer = load("rust/bot-server/src/lib.rs");
+  assert.match(botServer, /TcpListener::bind\(\(Ipv4Addr::LOCALHOST,\s*port\)\)/, "bot-server must bind Ipv4Addr::LOCALHOST");
+  assert.match(botServer, /address\.ip\(\)\s*!=\s*Ipv4Addr::LOCALHOST/, "bot-server must reject non-loopback peer IP");
+  assert.match(botServer, /headers\.contains_key\("origin"\)/, "bot-server must reject requests carrying Origin header");
+  assert.match(botServer, /use subtle::ConstantTimeEq;/, "bot-server must use subtle::ConstantTimeEq for grant digests");
+  assert.match(botServer, /MAX_CONNECTIONS/, "bot-server must bound concurrent connections");
+
+  const mcpBridge = load("rust/morrow-mcp-native/src/bridge.rs");
+  assert.match(mcpBridge, /const BRIDGE_HOST:\s*&str\s*=\s*"127\.0\.0\.1";/, "morrow-mcp-native must target 127.0.0.1 only");
+  assert.match(mcpBridge, /OFlags::NOFOLLOW/, "morrow-mcp-native must open token file with OFlags::NOFOLLOW");
+  assert.match(mcpBridge, /0o077/, "morrow-mcp-native must reject group/other readable token files");
+  assert.match(mcpBridge, /getuid\(\)/, "morrow-mcp-native must require token file owner == current UID");
+
+  const mcpMain = load("rust/morrow-mcp-native/src/main.rs");
+  assert.match(mcpMain, /Tokens and endpoints are not command arguments/, "morrow-mcp-native must allowlist CLI flags only");
+  assert.match(mcpMain, /const MAX_ACTIVE:\s*usize\s*=\s*2;/, "morrow-mcp-native must enforce MAX_ACTIVE = 2");
+
+  const botCall = load("rust/bot-call/src/main.rs");
+  assert.match(botCall, /arg == "--token"/, "bot-call must reject --token CLI secret argument");
+  assert.match(botCall, /redirect::Policy::none\(\)/, "bot-call must disable HTTP redirects");
+  assert.match(botCall, /127\.0\.0\.1/, "bot-call must restrict local HTTP endpoint to 127.0.0.1");
+}
+
+/** Verify WebView confinement, strict origin/URL scheme locks, preload hardening, and updater key pinning. */
+function checkWebViewAndUpdaterInvariants(rustFiles, load = readText) {
+  const winWebview = load("rust/desktop-windows/src/webview.rs");
+  for (const required of [
+    ".with_https_scheme(true)",
+    ".with_devtools(false)",
+    ".with_navigation_handler",
+    ".with_new_window_req_handler",
+    ".with_download_started_handler",
+    "X-Content-Type-Options",
+    "Content-Security-Policy",
+  ]) {
+    assert.ok(winWebview.includes(required), `desktop-windows webview.rs missing security lock: ${required}`);
+  }
+
+  const macWebview = load("rust/desktop-macos/src/webview.m");
+  for (const required of [
+    "WKWebsiteDataStore nonPersistentDataStore",
+    "forMainFrameOnly:YES",
+    "allowsContentJavaScript = NO",
+    "decidePolicyForNavigationAction",
+    "didReceiveScriptMessage",
+    "callAsyncJavaScript:",
+    "NSDataWritingAtomic",
+  ]) {
+    assert.ok(macWebview.includes(required), `desktop-macos webview.m missing security lock: ${required}`);
+  }
+
+  const winPreload = load("rust/desktop-windows/src/preload.js");
+  const macPreload = load("rust/desktop-macos/src/preload.js");
+  assert.match(winPreload, /window\s*===\s*window\.top/, "windows preload must restrict execution to top frame");
+  for (const [label, text] of [["windows preload", winPreload], ["macos preload", macPreload]]) {
+    assert.match(text, /location\.href/, `${label} must restrict execution by exact entry URL`);
+    assert.match(text, /Object\.freeze/, `${label} must freeze exposed bridge globals`);
+    assert.doesNotMatch(text, /\b(?:eval\s*\(|new\s+Function)\b/, `${label} must not invoke dynamic JS evaluation`);
+  }
+
+  // Verify no Rust preload or live Rust module invokes raw shell interpreters outside known test/dev fixture guards.
+  for (const file of rustFiles.filter((item) => item.endsWith(".rs") && !item.includes("/tests/"))) {
+    const src = load(file);
+    assert.doesNotMatch(
+      src,
+      /\bCommand::new\s*\(\s*"(?:sh|bash|zsh|cmd|cmd\.exe)"\s*\)/i,
+      `Forbidden shell interpreter spawn in ${file}`,
+    );
+  }
+
+  const manifest = load("rust/updater-policy/src/manifest.rs");
+  const productionKeyMatch = manifest.match(
+    /pub const PRODUCTION_KEY:\s*TrustedKey\s*=\s*TrustedKey\(\s*\[([\s\S]*?)\]\s*,?\s*\);/,
+  );
+  assert.ok(productionKeyMatch, "updater-policy missing PRODUCTION_KEY TrustedKey block");
+  const actualBytes = (productionKeyMatch[1].match(/\b0x[0-9a-fA-F]{2}\b/g) || [])
+    .map((byteHex) => byteHex.toLowerCase());
+  assert.deepEqual(
+    actualBytes,
+    EXPECTED_UPDATE_SPKI_BYTES,
+    "updater-policy PRODUCTION_KEY SPKI bytes mismatch",
+  );
+  assert.match(manifest, /UPDATE_DOWNGRADE/, "updater-policy must reject downgrade manifests");
+  assert.match(manifest, /UPDATE_REPLAY/, "updater-policy must reject replay manifests");
+
+  const download = load("rust/updater-policy/src/download.rs");
+  assert.match(download, /url\.scheme\(\)\s*!=\s*"https"/, "updater-policy download must require https scheme");
+  assert.match(download, /followed < 4/, "updater-policy download must bound redirects");
+}
+
+/** Verify ADR-rust-security-review.md records all graded findings and Gate 5 references cleanly. */
+function checkSecurityAdrCompleteness(load = readText, fileExists = isRegularFile) {
+  assert.ok(fileExists(ADR_PATH), `Missing security review ADR: ${ADR_PATH}`);
+  const adr = load(ADR_PATH);
+  for (const requiredId of ["SEC-01", "SEC-02", "SEC-03", "SEC-04", "SEC-05", "SEC-06", "SEC-07"]) {
+    assert.ok(adr.includes(requiredId), `${ADR_PATH} missing finding ID ${requiredId}`);
+  }
+  for (const domainRef of [
+    "rust/desktop-macos/src/",
+    "rust/desktop-windows/src/",
+    "rust/ipc-dispatcher/",
+    "rust/receipt-pdf/",
+    "rust/attachment-store/",
+    "rust/morrow-mcp-native/",
+    "rust/bot-server/",
+    "rust/bot-call/",
+    "rust/secrets-store/",
+    "host/mail/mac-secrets.js",
+    "host/mail/win-secrets.js",
+    "docs/OAUTH.md",
+    "docs/SIGNED_UPDATES.md",
+  ]) {
+    assert.ok(adr.includes(domainRef), `${ADR_PATH} omits required audit domain reference: ${domainRef}`);
+  }
+}
+
+/** Negative self-tests confirming every security check fails on simulated regressions. */
+function runSelfTests(rustFiles) {
+  assert.throws(
+    () => checkNoUnsafeRust(rustFiles, (rel) => (
+      rel === "rust/bot-server/src/lib.rs"
+        ? readText(rel).replace("#![forbid(unsafe_code)]", "// removed")
+        : readText(rel)
+    )),
+    /Missing #!\[forbid\(unsafe_code\)\]/,
+  );
+  assert.throws(
+    () => checkNoUnsafeRust(rustFiles, (rel) => (
+      rel === "rust/bot-server/src/lib.rs"
+        ? `${readText(rel)}\nfn bad() { unsafe { } }\n`
+        : readText(rel)
+    )),
+    /Forbidden unsafe block/,
+  );
+  assert.throws(
+    () => checkLoopbackAndTokenSecurity((rel) => (
+      rel === "rust/bot-server/src/lib.rs"
+        ? readText(rel).replace("Ipv4Addr::LOCALHOST, port", "Ipv4Addr::UNSPECIFIED, port")
+        : readText(rel)
+    )),
+    /bot-server must bind Ipv4Addr::LOCALHOST/,
+  );
+  assert.throws(
+    () => checkLoopbackAndTokenSecurity((rel) => (
+      rel === "rust/morrow-mcp-native/src/bridge.rs"
+        ? readText(rel).replace("OFlags::NOFOLLOW", "OFlags::RDONLY")
+        : readText(rel)
+    )),
+    /must open token file with OFlags::NOFOLLOW/,
+  );
+  assert.throws(
+    () => checkWebViewAndUpdaterInvariants(rustFiles, (rel) => (
+      rel === "rust/desktop-windows/src/webview.rs"
+        ? readText(rel).replace(".with_devtools(false)", ".with_devtools(true)")
+        : readText(rel)
+    )),
+    /missing security lock: \.with_devtools\(false\)/,
+  );
+  assert.throws(
+    () => checkWebViewAndUpdaterInvariants(rustFiles, (rel) => (
+      rel === "rust/updater-policy/src/manifest.rs"
+        ? readText(rel).replace("0x9d, 0x09", "0x00, 0x00")
+        : readText(rel)
+    )),
+    /PRODUCTION_KEY SPKI bytes mismatch/,
+  );
+  assert.throws(
+    () => checkWebViewAndUpdaterInvariants(rustFiles, (rel) => (
+      rel === "rust/updater-policy/src/manifest.rs"
+        ? readText(rel).replace("0x9d, 0x09", "0x09, 0x9d")
+        : readText(rel)
+    )),
+    /PRODUCTION_KEY SPKI bytes mismatch/,
+  );
+  assert.throws(
+    () => checkSecurityAdrCompleteness((rel) => (
+      rel === ADR_PATH ? readText(rel).replaceAll("SEC-01", "REMOVED") : readText(rel)
+    )),
+    /missing finding ID SEC-01/,
+  );
+}
+
+function main() {
+  const rustFiles = listTrackedRustTree();
+  const { crateEntrypoints } = checkNoUnsafeRust(rustFiles);
+  checkLoopbackAndTokenSecurity();
+  checkWebViewAndUpdaterInvariants(rustFiles);
+  checkSecurityAdrCompleteness();
+  runSelfTests(rustFiles);
+
+  console.log(JSON.stringify({
+    ok: true,
+    crateEntrypoints,
+    adr: ADR_PATH,
+    verifiedChecks: [
+      "forbid-unsafe-code",
+      "loopback-and-token-guards",
+      "webview-and-updater-locks",
+      "security-adr-completeness",
+      "negative-self-tests",
+    ],
+  }, null, 2));
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  checkLoopbackAndTokenSecurity,
+  checkNoUnsafeRust,
+  checkSecurityAdrCompleteness,
+  checkWebViewAndUpdaterInvariants,
+  runSelfTests,
+};
