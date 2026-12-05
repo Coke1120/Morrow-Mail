@@ -15,6 +15,10 @@ mod translate;
 
 use compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES};
 use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
+use morrow_desktop_runtime::windows::{place, Size};
+use morrow_ipc_bridge::EventChannel;
+use morrow_ipc_dispatcher::{normalize_error, route, Operation, Owner, Payload, Rejection, Window};
+use serde_json::{json, Value};
 use startup_upgrade::acknowledge_batches;
 use std::{
     env, fs,
@@ -32,13 +36,65 @@ const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 #[derive(serde::Deserialize)]
 #[serde(tag = "source", content = "request", rename_all = "camelCase")]
 enum HostRequest {
-    Main(serde_json::Value),
-    Reader(serde_json::Value),
+    Main(Value),
+    Reader(Value),
     ReaderClosed,
-    Compose { id: u64, body: serde_json::Value },
+    Compose {
+        id: u64,
+        body: Value,
+    },
     ComposeClosed(u64),
-    Translate { id: u64, body: serde_json::Value },
+    Translate {
+        id: u64,
+        body: Value,
+    },
     TranslateClosed(u64),
+    ReceiptPdf(Value),
+    PlaceWindow {
+        width: f64,
+        height: f64,
+        displays: Value,
+    },
+}
+
+fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Value) -> Value {
+    let Some(channel) = body["channel"]
+        .as_str()
+        .filter(|channel| channel.len() <= 180)
+    else {
+        return json!({ "error": "Unsupported channel" });
+    };
+    let Ok(operation) = serde_json::from_value::<Operation>(body["operation"].clone()) else {
+        return json!({ "error": "Invalid bridge request" });
+    };
+    let payload = match body.get("payload") {
+        None => Payload::None,
+        Some(Value::Null) => Payload::Empty,
+        Some(Value::String(_)) => Payload::String,
+        Some(Value::Object(_)) => Payload::Object,
+        _ => Payload::Other,
+    };
+    match route(window, operation, channel, payload) {
+        Ok(Owner::Event) => {
+            // The fixture only has publishers for these document-scoped events.
+            let supported = matches!(
+                (window, EventChannel::try_from(channel)),
+                (Window::Main, Ok(EventChannel::MailSyncStatus))
+                    | (Window::Compose, Ok(EventChannel::ComposeRequestClose))
+                    | (Window::Translate, Ok(EventChannel::TranslateUpdate))
+            );
+            json!({ "value": supported })
+        }
+        Ok(owner) => {
+            let mut reply = handle(owner, channel);
+            if channel == "mail:previewAttachmentData" && reply["value"]["success"] == false {
+                reply["value"] = json!(normalize_error(&reply["value"]["error"]));
+            }
+            reply
+        }
+        Err(Rejection::InvalidPayload) => json!({ "error": "Invalid payload" }),
+        Err(Rejection::UnsupportedChannel) => json!({ "error": "Unsupported channel" }),
+    }
 }
 
 fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
@@ -47,24 +103,57 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> 
     for request in input.lines() {
         let request = request?;
         let response = match serde_json::from_str(&request) {
-            Ok(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => translate
-                .reply(TranslateOrigin::Producer, &body)
-                .or_else(|| compose.reply(Origin::Main, &body))
-                .unwrap_or_else(|| desktop.reply(&body.to_string())),
-            Ok(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => translate
-                .reply(TranslateOrigin::Producer, &body)
-                .or_else(|| compose.reply(Origin::Reader, &body))
-                .unwrap_or_else(|| desktop.reply_reader(&body.to_string())),
+            Ok(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+                dispatch(Window::Main, &body, |owner, _| {
+                    match owner {
+                        Owner::Translate => translate.reply(TranslateOrigin::Producer, &body),
+                        Owner::Compose => compose.reply(Origin::Main, &body),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| desktop.reply(&body.to_string()))
+                })
+            }
+            Ok(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+                dispatch(Window::Reader, &body, |owner, _| {
+                    match owner {
+                        Owner::Translate => translate.reply(TranslateOrigin::Producer, &body),
+                        Owner::Compose => compose.reply(Origin::Reader, &body),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| desktop.reply_reader(&body.to_string()))
+                })
+            }
             Ok(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
-                translate
-                    .reply(TranslateOrigin::Other, &body)
-                    .or_else(|| compose.reply(Origin::Compose(id), &body))
+                dispatch(Window::Compose, &body, |owner, _| {
+                    match owner {
+                        Owner::Compose => compose.reply(Origin::Compose(id), &body),
+                        Owner::Translate => translate.reply(TranslateOrigin::Other, &body),
+                        _ => None,
+                    }
                     .unwrap_or_else(|| desktop.reply_compose(&body.to_string()))
+                })
             }
             Ok(HostRequest::Translate { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
-                translate
-                    .reply(TranslateOrigin::Translate(id), &body)
+                dispatch(Window::Translate, &body, |owner, _| {
+                    match owner {
+                        Owner::Translate => translate.reply(TranslateOrigin::Translate(id), &body),
+                        _ => None,
+                    }
                     .unwrap_or_else(|| reply_translate_boot(desktop, &body))
+                })
+            }
+            Ok(HostRequest::ReceiptPdf(body)) => {
+                dispatch(Window::ReceiptPdf, &body, |owner, channel| match owner {
+                    Owner::ReceiptPdf => json!({ "pdfAction": channel }),
+                    _ => json!({ "error": "Unsupported channel" }),
+                })
+            }
+            Ok(HostRequest::PlaceWindow {
+                width,
+                height,
+                displays,
+            }) => {
+                json!({ "value": place(&Value::Null, &displays, Some(Size { width, height })) })
             }
             Ok(HostRequest::TranslateClosed(id)) => {
                 translate.remove(id);
@@ -227,4 +316,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fixture_reads, rust_reads
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_the_public_error_envelope_without_changing_transport_errors() {
+        let request = json!({ "operation": "invoke", "channel": "mail:previewAttachmentData" });
+        let envelope = dispatch(Window::Reader, &request, |_, _| {
+            json!({ "value": { "success": false, "error": {
+                "code": "invalid_attachment", "message": "Attachment unavailable"
+            } } })
+        });
+        assert_eq!(
+            envelope,
+            json!({ "value": { "success": false, "error": {
+                "code": "invalid_attachment", "message": "Attachment unavailable",
+                "status": 0, "retryable": false
+            } } })
+        );
+        let rejection = dispatch(
+            Window::Reader,
+            &request,
+            |_, _| json!({ "error": "Unsupported channel" }),
+        );
+        assert_eq!(rejection, json!({ "error": "Unsupported channel" }));
+    }
 }
