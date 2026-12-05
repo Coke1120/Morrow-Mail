@@ -34,6 +34,7 @@ const engine = require("../host/mail/engine");
 const accountId = "selected";
 const archive = { accountId, folderId: "Archive" };
 const thread = { accountId, threadId: "conversation" };
+const cachedBodyChannel = "mail:readCachedBody";
 const sentRecipients = {
   to: ["First Recipient <first@example.invalid>", "second@example.invalid"],
   cc: ["copy@example.invalid"],
@@ -74,7 +75,7 @@ async function baseline() {
       ["subject", accountId, "Archive", "東京 Update Café ʕς ΑΣ\u{1171E}Α", "Plain"],
       ["body", accountId, "Archive", "Other", "東京 updates"],
       ["sent", accountId, "Sent", "東京 updates", null],
-      ["inbox", accountId, "INBOX", "東京 alone", null],
+      ["inbox", accountId, "INBOX", "東京 alone", "Inbox body — 收件匣 🌱"],
       ["other", "other", "Archive", "東京 update", "Other account"],
       ["excluded", "excluded", "Archive", "東京 update", "Nonfixture account"],
     ].entries()) {
@@ -95,10 +96,21 @@ async function baseline() {
     db.updateMessage("sent", { from_address: null, gmail_id: "copy" });
     db.updateMessage("subject", { gmail_id: "copy" });
 
+    // Extra headers are read on the cached-body path, independent of opening a conversation.
+    db.insertMessage({
+      id: "sent-headers", accountId, folderPath: "Sent", subject: "Header detail",
+      textBody: null, htmlBody: "<p>Sent body</p>", ...sentRecipients, bodyComplete: true, uid: 7,
+      date: "2026-01-01T00:00:00.000Z", listSortTs: Date.UTC(2026, 0, 1), dateSource: "header",
+      rfcMessageId: "<sent@example.invalid>",
+      inReplyTo: "<parent@example.invalid>",
+      recipientHeaders: { replyTo: ["reply@example.invalid"],
+        followupReply: { kind: "ordinary", receivedAt: 42 }, followupConfirmedRecipient: "private" },
+    });
+
     const cases = [];
     for (const [params, ids, from] of [
       [{ ...archive, cacheOnly: true, limit: 1, offset: 1 }, ["subject"], "Fixturé Sender <sender@example.invalid>"],
-      [{ accountId, folderId: "Sent", cacheOnly: true }, ["sent"], "Sent Sender <sender@example.invalid>"],
+      [{ accountId, folderId: "Sent", cacheOnly: true }, ["sent", "sent-headers"], "Sent Sender <sender@example.invalid>"],
     ]) {
       const { success, data } = await engine.answer("mail:listFromCache", [params]);
       assert.equal(success, true);
@@ -163,10 +175,46 @@ async function baseline() {
         ["body", "Archive", "Original <old@example.invalid>"],
         ["inbox", "INBOX", "sender@example.invalid"],
       ]);
-      assert.deepEqual(data.map(row => [row.hasBody, row.bodyComplete]), [[true, true], [true, false], [false, true]]);
+      assert.deepEqual(data.map(row => [row.hasBody, row.bodyComplete]), [[true, true], [true, false], [true, true]]);
       assert.ok(data.every(row => Object.hasOwn(row, "textBody") === !headersOnly));
       assertSentRecipients(data[0]);
       cases.push({ channel: "mail:listThreadMessages", params, expected: data });
+    }
+    for (const [emailId, folderId, textBody, htmlBody] of [
+      ["inbox", "INBOX", "Inbox body — 收件匣 🌱", null],
+      ["subject", "Archive", "Plain", null],
+      ["body", "Archive", "東京 updates", null],
+      ["sent", "Sent", null, "<p>Sent body</p>"],
+      ["sent-headers", "Sent", null, "<p>Sent body</p>"],
+    ]) {
+      const params = { accountId, emailId, bodyEpoch: 0 };
+      const expected = await engine.answer(cachedBodyChannel, [params]);
+      assert.equal(expected.success, true);
+      const { email } = expected.data;
+      assert.deepEqual([email.id, email.folderId, email.textBody, email.htmlBody], [emailId, folderId, textBody, htmlBody]);
+      assert.equal(email.bodyWarning, "");
+      if (folderId === "Sent") assertSentRecipients(email);
+      if (emailId === "sent-headers") {
+        assert.deepEqual(email.headerTimes, { sent: email.date, received: 42 });
+        assert.equal(email.messageId, "<sent@example.invalid>");
+        assert.equal(email.inReplyTo, "<parent@example.invalid>");
+        assert.deepEqual(email.recipientHeaders, { replyTo: ["reply@example.invalid"] });
+        assert.deepEqual(email.replyTo, ["reply@example.invalid"]);
+      }
+      cases.push({ channel: cachedBodyChannel, params, expected, project: "envelope" });
+    }
+    for (const [params, code, message] of [
+      ...[{ accountId: "other", emailId: "sent" }, { accountId: "missing", emailId: "sent" },
+        { emailId: "sent" }, { accountId }, { accountId, emailId: "missing", bodyEpoch: 0 }, null]
+        .map(params => [params, "email-gone", "That message is no longer in this mailbox."]),
+      ...[undefined, "0", 0.5, 1].map(bodyEpoch => [{ accountId, emailId: "sent", bodyEpoch },
+        "message_changed", "The mailbox connection changed. Reopen the message."]),
+      [{ accountId, emailId: "sent", bodyEpoch: 0, contextOwners: [] },
+        "invalid_context", "This reviewed message action is invalid. Close it and review the messages again."],
+    ]) {
+      const expected = await engine.answer(cachedBodyChannel, [params]);
+      assert.deepEqual(expected, { success: false, error: { code, message, status: 0, retryable: false } });
+      cases.push({ channel: cachedBodyChannel, params, expected, project: "envelope" });
     }
     await db.checkpoint();
     return cases;
@@ -194,13 +242,15 @@ async function run() {
       const rows = ${rows.toString()};
       const page = ${page.toString()};
       const cases = ${JSON.stringify(cases)};
+      const cachedBodyChannel = ${JSON.stringify(cachedBodyChannel)};
       const canonical = value => JSON.stringify(value, (_, item) =>
         item && typeof item === "object" && !Array.isArray(item)
           ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
       const check = async ({ channel, params, expected, project }) => {
-        const { success, data } = await morrow.invoke(channel, params);
-        const actual = project === "page" ? page(data) : project === "rows" ? rows(data) : data;
-        if (!success || canonical(actual) !== canonical(expected)) {
+        const reply = await morrow.invoke(channel, params);
+        const actual = project === "envelope" ? reply : project === "page" ? page(reply.data)
+          : project === "rows" ? rows(reply.data) : reply.data;
+        if ((project !== "envelope" && !reply.success) || canonical(actual) !== canonical(expected)) {
           throw Error(channel + " " + JSON.stringify(params) + ": " + JSON.stringify({ actual, expected }));
         }
       };
@@ -213,7 +263,13 @@ async function run() {
           params.accountId === pulled.accountId && params.emailId === pulled.messageId);
         if (!entry) throw Error("Reader seed mismatch");
         await check(entry);
-        if (!await rejected("mail:openEmail", { ...entry.params, accountId: "other" }) ||
+        for (const body of cases.filter(({ channel, params }) =>
+          channel === cachedBodyChannel && params?.accountId === pulled.accountId && params?.emailId === pulled.messageId)) {
+          await check(body);
+        }
+        if (!await rejected(cachedBodyChannel, { accountId: "other", emailId: pulled.messageId, bodyEpoch: 0 }) ||
+            !await rejected(cachedBodyChannel, { accountId: pulled.accountId, emailId: "body", bodyEpoch: 0 }) ||
+            !await rejected("mail:openEmail", { ...entry.params, accountId: "other" }) ||
             !await rejected("mail:openEmail", { ...entry.params, emailId: "body" }) ||
             !await rejected("mail:listThreadMessages", ${JSON.stringify(thread)}) ||
             !await rejected("mail:listFromCache", { accountId: pulled.accountId, folderId: "Sent" }) ||
@@ -225,6 +281,9 @@ async function run() {
       if (accounts.some(a => a.id === "excluded") ||
           JSON.stringify(accounts.find(a => a.id === "selected").folders.primary.map(f => f.id)) !==
             JSON.stringify(["INBOX", "Archive", "Sent"])) throw Error("Invalid synthetic folder catalog");
+      const excluded = await morrow.invoke(cachedBodyChannel, { accountId: "excluded", emailId: "excluded", bodyEpoch: 0 });
+      const absent = cases.find(({ channel, params }) => channel === cachedBodyChannel && params?.emailId === "missing");
+      if (canonical(excluded) !== canonical(absent.expected)) throw Error("Nonfixture cached body was admitted");
       if (!await rejected("mail:listFromCache", { accountId: "selected", folderId: "archive" }) ||
           !await rejected("mail:search", { accountId: "excluded", query: "東京" }) ||
           !await rejected("mail:search", { folderId: "Archive", query: "東京" }) ||
@@ -246,7 +305,9 @@ async function run() {
           await new Promise(resolve => setTimeout(resolve, 50));
         }
       }
-      return cases.length + " Electron/Rust comparisons and " + readerCases.length + " seeded Readers passed";
+      const bodyCount = cases.filter(entry => entry.channel === cachedBodyChannel).length;
+      return cases.length + " Electron/Rust comparisons (" + bodyCount + " cached-body envelopes) and " +
+        readerCases.length + " seeded Readers passed";
     `);
     const result = spawnSync("cargo", ["test", "--locked", "--manifest-path", "rust/desktop-macos/Cargo.toml",
       "--bin", "morrow-desktop-macos", "templates::native_mail_search_smoke", "--", "--ignored", "--nocapture"], {

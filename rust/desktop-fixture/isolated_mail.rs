@@ -1,6 +1,6 @@
 use super::cached_mail::{self, sender_preview, MessageScope, Thread};
 use crate::dev_profile;
-use rusqlite::{params, Connection, MAIN_DB};
+use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -155,6 +155,10 @@ impl IsolatedMail {
             return Ok(json!(result));
         }
 
+        if channel == "mail:readCachedBody" && self.is_checkpoint() {
+            return read_cached_body(&db, payload, &accounts);
+        }
+
         if !payload["accountId"].is_null() && !payload["accountId"].is_string() {
             return Err("Unknown synthetic mailbox");
         }
@@ -259,6 +263,96 @@ impl IsolatedMail {
         }
         Ok(json!({ "email": email, "isThread": members.len() > 1, "threadMessages": members }))
     }
+}
+
+fn read_cached_body(
+    db: &Connection,
+    payload: &Value,
+    accounts: &[(String, String)],
+) -> Result<Value, &'static str> {
+    let fail = |code, message| json!({ "success": false, "error": { "code": code, "message": message, "status": 0, "retryable": false } });
+    let gone = || fail("email-gone", "That message is no longer in this mailbox.");
+    if payload.get("contextOwners").is_some() {
+        return Ok(fail(
+            "invalid_context",
+            "This reviewed message action is invalid. Close it and review the messages again.",
+        ));
+    }
+    let account = payload["accountId"]
+        .as_str()
+        .filter(|id| accounts.iter().any(|(entry, _)| entry == id));
+    let id = payload["emailId"].as_str().filter(|id| !id.is_empty());
+    let (Some(account), Some(id)) = (account, id) else {
+        return Ok(gone());
+    };
+    let headers = db
+        .query_row(
+            "SELECT rfc_message_id, in_reply_to, recipient_headers_json FROM main.messages
+             WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2",
+            params![account, id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| UNSAFE)?;
+    let Some((message_id, in_reply_to, recipient_headers)) = headers else {
+        return Ok(gone());
+    };
+    // The immutable checkpoint has no live account connection or epoch changes.
+    if payload["bodyEpoch"].as_f64() != Some(0.0) {
+        return Ok(fail(
+            "message_changed",
+            "The mailbox connection changed. Reopen the message.",
+        ));
+    }
+
+    let query = Thread {
+        account_id: account.into(),
+        email_id: id.into(),
+        ..Thread::default()
+    };
+    let mut email = cached_mail::thread(db, &query, MessageScope::Selected(None))
+        .map_err(|_| UNSAFE)?
+        .pop()
+        .ok_or(UNSAFE)?;
+    let recipient_headers = recipient_headers
+        .as_deref()
+        .filter(|headers| !headers.is_empty());
+    let mut headers: serde_json::Map<String, Value> =
+        serde_json::from_str(recipient_headers.unwrap_or("{}")).map_err(|_| UNSAFE)?;
+    if email["received"].is_null() {
+        if let Some(received) = headers
+            .get("followupReply")
+            .filter(|proof| proof["kind"] == "ordinary")
+            .and_then(|proof| proof["receivedAt"].as_i64())
+            .filter(|received| (1..=9_007_199_254_740_991).contains(received))
+        {
+            email["received"] = json!(received);
+            email["headerTimes"]["received"] = json!(received);
+        }
+    }
+    for private_header in [
+        "followupReply",
+        "followupConfirmedRecipient",
+        "followupUnprovenAdoption",
+    ] {
+        headers.remove(private_header);
+    }
+    email["messageId"] = json!(message_id.filter(|header| !header.is_empty()));
+    email["inReplyTo"] = json!(in_reply_to.filter(|header| !header.is_empty()));
+    email["replyTo"] = headers
+        .get("replyTo")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or(json!([]));
+    email["recipientHeaders"] = json!(headers);
+
+    Ok(json!({ "success": true, "data": { "email": email } }))
 }
 
 fn format_page_senders(
