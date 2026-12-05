@@ -94,6 +94,7 @@ Both development launchers load the renderer in [WKWebView](../../rust/desktop-m
 | Event | Electron producer | Native development entry and status | Evidence |
 | --- | --- | --- | --- |
 | `mail:syncStatus` | Mail engine publishes actual sync progress | `Desktop::reply` → platform WebView → [`installFixtureEvents`](../../rust/desktop-fixture/events.js). Synthetic completion on a read in stock and `--dev-profile`; no running sync. Isolated-mail mode suppresses the event. | [#899](https://github.com/Coke1120/Morrow-Mail/pull/899), [native smoke](../../rust/desktop-fixture/smoke.js) checks delivery and disposal per registration. |
+| `compose:requestClose` | [Compose host](../../host/compose-window.js) | A native close attempt sends an event with no payload to that Compose window. Native hosts defer the event while its page loads. | [Native smoke](../../rust/desktop-fixture/smoke.js) checks Keep editing, retry, Discard and disposal per registration. |
 | All other events in the [event cross-reference](#event-cross-reference) | Listed JS producers | No native producer or subscription. | Electron baseline only. |
 
 #### Standalone Reader window
@@ -125,6 +126,19 @@ python3 scripts/check-native-cached-mail.py rust/desktop-macos/target/debug/morr
 cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/desktop-windows/Cargo.toml --bins
 py -3 scripts/check-native-cached-mail.py rust/desktop-windows/target/x86_64-pc-windows-msvc/debug/morrow-desktop-windows.exe
 ```
+
+#### Standalone Compose window
+
+Both native hosts open the renderer at `?role=compose` in a separate window. The native host identifies the sender and the [Rust dispatcher](../../rust/desktop-fixture/compose.rs) ties the seed to that window. Compose uses the same read-only account and preference handlers as Reader initialization.
+
+| Compose channel | Native development entry and status |
+| --- | --- |
+| `compose:open` | Copies a JSON object seed and returns `{ok: true, id}`. The fixture strips `draftBodyEpoch` because it has no resumed-draft authority. |
+| `compose:pullSeed` | Returns a fresh copy only in its own Compose window and null in Main or Reader. |
+| `compose:setTitle` | Updates only the sender's Compose caption. A non-string uses the default title. |
+| `compose:allowClose` | The renderer acknowledges close without waiting for a reply. The host closes that window and clears its seed. |
+
+The native smoke opens two windows with distinct synthetic seeds, checks the renderer and the native captions, keeps one draft open and then discards both. Selection translation, draft persistence and sending remain on the Electron path.
 
 ### Rust helpers reached from the Electron host
 

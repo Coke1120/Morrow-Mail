@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 #[cfg(windows)]
+#[path = "../../desktop-fixture/compose.rs"]
+mod compose;
+#[cfg(windows)]
 #[path = "../../desktop-fixture/dev_profile.rs"]
 mod dev_profile;
 #[cfg(windows)]
