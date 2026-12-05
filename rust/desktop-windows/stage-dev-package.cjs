@@ -100,8 +100,13 @@ fs.writeFileSync(
   'The repository notices also describe the Electron distribution. The Rust desktop uses native WebView2 and bundles the standalone native Rust morrow-mcp-native adapter with its Cargo crate licenses.\n',
 );
 
-for (const directory of ['renderer', 'shared', 'resources']) {
-  fs.cpSync(path.join(root, directory), path.join(app, directory), { recursive: true });
+// Copy only tracked app assets plus the generated features catalog so gitignored
+// Electron build outputs under resources/ never leak into the staged package.
+for (const file of runCargo('git', 'ls-files', '-z', '--', 'renderer', 'shared', 'resources').split('\0').filter(Boolean)) {
+  const destinationFile = path.join(app, file);
+  fs.mkdirSync(path.dirname(destinationFile), { recursive: true });
+  fs.copyFileSync(path.join(root, file), destinationFile);
 }
+fs.copyFileSync(path.join(root, 'renderer/features-catalog.js'), path.join(app, 'renderer/features-catalog.js'));
 fs.mkdirSync(path.dirname(path.join(app, theme)), { recursive: true });
 fs.copyFileSync(path.join(root, theme), path.join(app, theme));
