@@ -23,7 +23,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAIL_DB: &str = "mail.sqlite";
 const SETTINGS_FILE: &str = "settings.json";
@@ -1553,7 +1556,8 @@ impl LiveProfile {
                 "Disallowed file",
             ));
         }
-        let tmp_name = format!("{filename}.{}.tmp", std::process::id());
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!("{filename}.{}.{seq}.tmp", std::process::id());
         let dest = self.directory.join(filename);
         let tmp = self.directory.join(tmp_name);
         let bytes = serde_json::to_vec_pretty(value)
@@ -1598,19 +1602,31 @@ fn is_allowed_writable_file(filename: &str) -> bool {
 
 fn validate_profile_dir(directory: &Path) -> io::Result<PathBuf> {
     let temp: PathBuf = std::env::temp_dir().components().collect();
-    let temp_canon = std::fs::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
+    validate_profile_dir_under(directory, &temp)
+}
+
+fn validate_profile_dir_under(directory: &Path, temp: &Path) -> io::Result<PathBuf> {
+    let temp_canon = std::fs::canonicalize(temp).unwrap_or_else(|_| temp.to_path_buf());
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "--live-profile requires an existing morrow-dev-profile-* direct child of the OS temporary directory",
         )
     };
-    let name = [temp.as_path(), temp_canon.as_path()]
+    if directory
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    let (matched_base, name) = [temp, temp_canon.as_path()]
         .into_iter()
         .find_map(|base| {
             let mut parts = directory.strip_prefix(base).ok()?.components();
             match (parts.next(), parts.next()) {
-                (Some(Component::Normal(name)), None) if base.is_absolute() => name.to_str(),
+                (Some(Component::Normal(name)), None) if base.is_absolute() => {
+                    Some((base, name.to_str()?))
+                }
                 _ => None,
             }
         })
@@ -1623,8 +1639,35 @@ fn validate_profile_dir(directory: &Path) -> io::Result<PathBuf> {
     {
         return Err(invalid());
     }
+    let base_is_system_alias = matched_base == Path::new("/tmp") || matched_base == Path::new("/var");
+    let base_meta = if base_is_system_alias {
+        fs::metadata(matched_base)?
+    } else {
+        fs::symlink_metadata(matched_base)?
+    };
+    if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    let mut prefix = PathBuf::new();
+    for component in directory.components() {
+        prefix.push(component);
+        if matches!(component, Component::RootDir) {
+            continue;
+        }
+        // macOS aliases /var -> private/var and /tmp -> private/tmp at the root;
+        // every other intermediate component and the profile leaf must be real directories.
+        if prefix == Path::new("/var") || prefix == Path::new("/tmp") {
+            continue;
+        }
+        if fs::symlink_metadata(&prefix)?.file_type().is_symlink() {
+            return Err(invalid());
+        }
+    }
     let meta = fs::symlink_metadata(directory)?;
-    if !meta.is_dir() {
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    if fs::canonicalize(directory)? != temp_canon.join(name) {
         return Err(invalid());
     }
     Ok(directory.to_path_buf())
@@ -1952,62 +1995,312 @@ fn read_receipt_email(
     })
 }
 
+fn decode_basic_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        let Some(semi) = after.find(';').filter(|&pos| pos <= 16) else {
+            out.push('&');
+            rest = &after[1..];
+            continue;
+        };
+        let entity = &after[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{00a0}'),
+            _ if entity.starts_with('#') => {
+                let code = if let Some(hex) =
+                    entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    entity[1..].parse::<u32>().ok()
+                };
+                code.and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_tag_end(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut after_eq = false;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if byte == q {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'>' => return Some(idx),
+            b'=' => after_eq = true,
+            b if b.is_ascii_whitespace() => {}
+            b'"' | b'\'' if after_eq => {
+                quote = Some(byte);
+                after_eq = false;
+            }
+            _ => after_eq = false,
+        }
+    }
+    None
+}
+
+fn parse_tag_attributes(raw_attrs: &str) -> (bool, Option<String>, Option<String>, Option<String>) {
+    let bytes = raw_attrs.as_bytes();
+    let mut idx = 0;
+    let mut hidden = false;
+    let mut style = None;
+    let mut colspan = None;
+    let mut rowspan = None;
+
+    while idx < bytes.len() {
+        let iter_start = idx;
+        while idx < bytes.len()
+            && (bytes[idx].is_ascii_whitespace() || matches!(bytes[idx], b'/' | b'>'))
+        {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let name_start = idx;
+        while idx < bytes.len()
+            && !bytes[idx].is_ascii_whitespace()
+            && !matches!(bytes[idx], b'=' | b'/' | b'>')
+        {
+            idx += 1;
+        }
+        let name = raw_attrs[name_start..idx].to_ascii_lowercase();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let value = if idx < bytes.len() && bytes[idx] == b'=' {
+            idx += 1;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && matches!(bytes[idx], b'"' | b'\'') {
+                let q = bytes[idx];
+                idx += 1;
+                let val_start = idx;
+                while idx < bytes.len() && bytes[idx] != q {
+                    idx += 1;
+                }
+                let val = raw_attrs[val_start..idx].to_owned();
+                if idx < bytes.len() {
+                    idx += 1;
+                }
+                Some(decode_basic_entities(&val))
+            } else {
+                let val_start = idx;
+                while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'>' {
+                    idx += 1;
+                }
+                Some(decode_basic_entities(&raw_attrs[val_start..idx]))
+            }
+        } else {
+            None
+        };
+        match name.as_str() {
+            "hidden" => hidden = true,
+            "style" if style.is_none() => style = value,
+            "colspan" if colspan.is_none() => colspan = value,
+            "rowspan" if rowspan.is_none() => rowspan = value,
+            _ => {}
+        }
+        if idx == iter_start {
+            idx += 1;
+        }
+    }
+    (hidden, style, colspan, rowspan)
+}
+
+fn find_rawtext_close(rest: &str, tag: &str) -> Option<(usize, usize)> {
+    let bytes = rest.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut pos = 0;
+    while pos + 2 + tag_bytes.len() <= bytes.len() {
+        let Some(rel_lt) = rest[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        if lt + 2 + tag_bytes.len() <= bytes.len()
+            && bytes[lt + 1] == b'/'
+            && bytes[lt + 2..lt + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+        {
+            let after_name = lt + 2 + tag_bytes.len();
+            if after_name < bytes.len()
+                && (bytes[after_name] == b'>' || bytes[after_name].is_ascii_whitespace())
+            {
+                if let Some(rel_gt) = rest[after_name..].find('>') {
+                    return Some((lt, after_name + rel_gt + 1));
+                }
+            }
+        }
+        pos = lt + 1;
+    }
+    None
+}
+
+fn close_open_tag(events: &mut Vec<document::HtmlEvent>, open_stack: &mut Vec<String>, tag: &str) {
+    let Some(pos) = open_stack.iter().rposition(|open| open == tag) else {
+        return;
+    };
+    while open_stack.len() > pos {
+        let popped = open_stack.pop().expect("non-empty stack");
+        events.push(document::HtmlEvent::Close { tag: popped });
+    }
+}
+
 fn tokenize_simple_html(html: &str) -> Vec<document::HtmlEvent> {
     let mut events = Vec::new();
+    let mut open_stack = Vec::new();
     let mut cursor = 0;
     while cursor < html.len() {
         let Some(rel_lt) = html[cursor..].find('<') else {
             events.push(document::HtmlEvent::Text {
-                text: html[cursor..].to_owned(),
+                text: decode_basic_entities(&html[cursor..]),
             });
             break;
         };
         if rel_lt > 0 {
             events.push(document::HtmlEvent::Text {
-                text: html[cursor..cursor + rel_lt].to_owned(),
+                text: decode_basic_entities(&html[cursor..cursor + rel_lt]),
             });
         }
-        let tag_start = cursor + rel_lt + 1;
-        let Some(rel_gt) = html[tag_start..].find('>') else {
+        let lt = cursor + rel_lt;
+        let after_lt = &html[lt + 1..];
+        if let Some(comment_body) = after_lt.strip_prefix("!--") {
+            if let Some(end_comment) = comment_body.find("-->") {
+                cursor = lt + 4 + end_comment + 3;
+                continue;
+            }
             break;
-        };
-        let raw_tag = html[tag_start..tag_start + rel_gt].trim();
-        cursor = tag_start + rel_gt + 1;
-        if raw_tag.is_empty() || raw_tag.starts_with('!') || raw_tag.starts_with('?') {
+        }
+        if after_lt.starts_with('!') || after_lt.starts_with('?') {
+            let Some(rel_gt) = after_lt.find('>') else {
+                break;
+            };
+            cursor = lt + 1 + rel_gt + 1;
             continue;
         }
-        if let Some(closing) = raw_tag.strip_prefix('/') {
-            let tag = closing
+        let first_byte = after_lt.as_bytes().first().copied();
+        if !first_byte.is_some_and(|b| b == b'/' || b.is_ascii_alphabetic()) {
+            events.push(document::HtmlEvent::Text {
+                text: "<".to_owned(),
+            });
+            cursor = lt + 1;
+            continue;
+        }
+        if let Some(after_slash) = after_lt.strip_prefix('/') {
+            let Some(rel_gt) = after_slash.find('>') else {
+                break;
+            };
+            let tag = after_slash[..rel_gt]
                 .split_whitespace()
                 .next()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
+            cursor = lt + 2 + rel_gt + 1;
             if !tag.is_empty() {
-                events.push(document::HtmlEvent::Close { tag });
+                close_open_tag(&mut events, &mut open_stack, &tag);
             }
             continue;
         }
+        let Some(rel_gt) = find_tag_end(after_lt) else {
+            break;
+        };
+        let raw_tag = after_lt[..rel_gt].trim();
+        cursor = lt + 1 + rel_gt + 1;
         let self_closing = raw_tag.ends_with('/');
         let raw_tag = raw_tag.trim_end_matches('/').trim();
-        let tag = raw_tag
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if tag.is_empty() {
+        let name_end = raw_tag
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(raw_tag.len());
+        let tag = raw_tag[..name_end].to_ascii_lowercase();
+        if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             continue;
         }
-        let hidden = raw_tag.to_ascii_lowercase().contains(" hidden");
+        let attrs_slice = raw_tag[name_end..].trim();
+        let (hidden, style, colspan, rowspan) = parse_tag_attributes(attrs_slice);
         events.push(document::HtmlEvent::Open {
             tag: tag.clone(),
             hidden,
-            style: None,
-            colspan: None,
-            rowspan: None,
+            style,
+            colspan,
+            rowspan,
         });
-        if self_closing || matches!(tag.as_str(), "br" | "hr" | "wbr") {
+        let void_tag = matches!(
+            tag.as_str(),
+            "area"
+                | "base"
+                | "br"
+                | "col"
+                | "embed"
+                | "hr"
+                | "img"
+                | "input"
+                | "link"
+                | "meta"
+                | "param"
+                | "source"
+                | "track"
+                | "wbr"
+        );
+        if self_closing || void_tag {
             events.push(document::HtmlEvent::Close { tag });
+            continue;
         }
+        let raw_text_tag = matches!(
+            tag.as_str(),
+            "script" | "style" | "xmp" | "textarea" | "title" | "noembed" | "noframes" | "noscript"
+        );
+        if raw_text_tag {
+            let rest = &html[cursor..];
+            if let Some((text_end, close_end)) = find_rawtext_close(rest, &tag) {
+                if text_end > 0 {
+                    events.push(document::HtmlEvent::Text {
+                        text: rest[..text_end].to_owned(),
+                    });
+                }
+                events.push(document::HtmlEvent::Close { tag });
+                cursor += close_end;
+            } else {
+                if !rest.is_empty() {
+                    events.push(document::HtmlEvent::Text {
+                        text: rest.to_owned(),
+                    });
+                }
+                events.push(document::HtmlEvent::Close { tag });
+                cursor = html.len();
+            }
+            continue;
+        }
+        open_stack.push(tag);
+    }
+    while let Some(tag) = open_stack.pop() {
+        events.push(document::HtmlEvent::Close { tag });
     }
     events
 }
@@ -2603,5 +2896,110 @@ mod tests {
             &json!({ "channel": "mail:connectImapSmtp", "payload": {} }),
         );
         assert_eq!(oauth["error"], "Unsupported channel");
+    }
+
+    #[test]
+    fn sec05_profile_validation_and_atomic_write_sequences() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_profile();
+        assert!(validate_profile_dir(dir.path()).is_ok());
+
+        // Reject Component::ParentDir traversal even when normalizing back to a valid name.
+        let suffix = dir.path().file_name().unwrap().to_str().unwrap();
+        let traversal = dir.path().join("..").join(suffix);
+        assert!(validate_profile_dir(&traversal).is_err());
+
+        // Reject direct symlink profile directories and intermediate symlink ancestors.
+        let temp_canon = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let leaf_link = temp_canon.join(format!("morrow-dev-profile-link-{}", std::process::id()));
+        symlink(dir.path(), &leaf_link).unwrap();
+        let leaf_res = validate_profile_dir(&leaf_link);
+        let _ = fs::remove_file(&leaf_link);
+        assert!(leaf_res.is_err());
+
+        let nested_dir = dir.path().join("sub");
+        let real_under_nested = nested_dir.join("morrow-dev-profile-nested");
+        fs::create_dir_all(&real_under_nested).unwrap();
+        let inter_link = temp_canon.join(format!("morrow-dev-profile-inter-{}", std::process::id()));
+        symlink(&nested_dir, &inter_link).unwrap();
+        let via_inter_link = inter_link.join("morrow-dev-profile-nested");
+        let inter_res = validate_profile_dir_under(&via_inter_link, &inter_link);
+        let _ = fs::remove_dir(&real_under_nested);
+        let _ = fs::remove_dir(&nested_dir);
+        let _ = fs::remove_file(&inter_link);
+        assert!(inter_res.is_err());
+
+        // Accept /tmp/morrow-dev-profile-* when /tmp is a macOS system symlink, while rejecting non-system symlinks.
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let tmp_name = tmp_dir.path().file_name().unwrap();
+        let via_system_tmp = Path::new("/tmp").join(tmp_name);
+        assert!(validate_profile_dir_under(&via_system_tmp, Path::new("/tmp")).is_ok());
+
+        let non_sys_link = Path::new("/tmp").join(format!("morrow-dev-profile-nonsys-{}", std::process::id()));
+        symlink(tmp_dir.path(), &non_sys_link).unwrap();
+        let non_sys_res = validate_profile_dir_under(&non_sys_link, Path::new("/tmp"));
+        let _ = fs::remove_file(&non_sys_link);
+        assert!(non_sys_res.is_err());
+
+        // Verify monotonic atomic sequence advances across sequential writes.
+        let live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        let before = NEXT_TMP_SEQ.load(Ordering::Relaxed);
+        live.write_json_atomic(SETTINGS_FILE, &json!({ "theme": "dark" })).unwrap();
+        live.write_json_atomic(SHELL_STATE_FILE, &json!({ "width": 900 })).unwrap();
+        let after = NEXT_TMP_SEQ.load(Ordering::Relaxed);
+        assert!(after >= before + 2);
+    }
+
+    #[test]
+    fn sec06_html_tokenizer_handles_hidden_styles_quoted_gt_and_malformed_script() {
+        let dir = temp_profile();
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, '01234567-89ab-cdef-0123-456789abcdef', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+               from_addr TEXT, from_address TEXT, from_display_name TEXT,
+               date_iso TEXT, date_source TEXT, list_sort_ts INTEGER, unread INTEGER,
+               has_body INTEGER, body_complete INTEGER, body_warning TEXT,
+               thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
+               to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
+               is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+             );
+             INSERT INTO messages VALUES (
+               'm-sec06', 'syn-1', 'INBOX', 'HTML Edge Cases', 'sender@example.invalid', 'sender@example.invalid', 'Alice',
+               '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
+               'thr-1', '', 'fallback',
+               '<div title=\"a>b\" style=\"display:none\">hidden-secret</div><!-- a > b --><div a=x\"y>z\">unquoted-quote</div><div a\"b>c\">bare-quote</div><div data-note=don''t>apostrophe-safe</div><script>if (1 < 2 && 3 > 1) { alert(1); }</script><p class=\"hidden\"><img src=\"x\">Visible &amp; Safe</p><script>unclosed-tail',
+               '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<msec06@example.invalid>', NULL
+             );",
+        )
+        .unwrap();
+        drop(db);
+
+        let mut live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        let out = live.prepare_receipt_pdf("syn-1", "m-sec06", "html");
+        let html = out["value"]["html"].as_str().expect("receipt html");
+        assert!(html.contains("Visible &amp; Safe"), "expected visible text in {html}");
+        assert!(html.contains("unquoted-quote"), "a=x\"y>z\" broke subsequent HTML in {html}");
+        assert!(html.contains("bare-quote"), "a\"b>c\" broke subsequent HTML in {html}");
+        assert!(html.contains("apostrophe-safe"), "data-note=don't swallowed subsequent HTML in {html}");
+        assert!(!html.contains("hidden-secret"), "display:none leaked into {html}");
+        assert!(!html.contains("b\" style="), "quoted '>' broke tag parsing in {html}");
+        assert!(!html.contains("alert(1)"), "script text leaked into {html}");
+        assert!(!html.contains("unclosed-tail"), "unclosed script leaked into {html}");
+
+        // Exercise parse_tag_attributes directly with '>' in raw_attrs to guarantee forward progress (no DoS loop).
+        let (hidden, style, _, _) = parse_tag_attributes("a=x>y> hidden style=\"color:red\"");
+        assert!(hidden);
+        assert_eq!(style.as_deref(), Some("color:red"));
     }
 }
