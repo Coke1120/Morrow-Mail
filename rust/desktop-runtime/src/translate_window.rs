@@ -232,11 +232,11 @@ impl TranslateRecord {
             }
             Some("node") => {
                 let text = if event.get("status").and_then(Value::as_str) == Some("success") {
-                    crate::js_string(
-                        event
-                            .get("translatedText")
-                            .unwrap_or(&Value::String(String::new())),
-                    )
+                    event
+                        .get("translatedText")
+                        .filter(|v| crate::truthy(v))
+                        .map(crate::js_string)
+                        .unwrap_or_default()
                 } else {
                     String::new()
                 };

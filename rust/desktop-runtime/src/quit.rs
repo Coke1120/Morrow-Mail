@@ -372,6 +372,7 @@ impl QuitPromptHandshake {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpdateQuiescenceHandshake {
     nonce: Option<String>,
+    settled: bool,
     resumed: bool,
     startup_ready: bool,
 }
@@ -386,28 +387,35 @@ impl UpdateQuiescenceHandshake {
             return Err("Missing update preparation nonce.");
         }
         self.nonce = Some(nonce);
+        self.settled = false;
         self.resumed = false;
         Ok(())
     }
 
     /// Handles `host:updatePrepared` (`{ nonce, ok }`).
+    /// Callers still invoke `resume()` once to emit `host:updateResume`.
     pub fn on_prepared(&mut self, nonce: &str, ok: bool) -> Option<Result<(), &'static str>> {
-        if self.nonce.as_deref() != Some(nonce) {
+        if self.settled || self.nonce.as_deref() != Some(nonce) {
             return None;
         }
+        self.settled = true;
         if ok {
             Some(Ok(()))
         } else {
-            self.resume();
             Some(Err(
                 "Save or discard open drafts and settings, finish pending work, and retry the update.",
             ))
         }
     }
 
-    pub fn on_timeout(&mut self) -> Result<(), &'static str> {
-        self.resume();
-        Err("The application did not confirm it is safe to restart. Update cancelled.")
+    /// Handles preparation timeout; returns `None` when idle or already settled.
+    /// Callers invoke `resume()` once to emit `host:updateResume`.
+    pub fn on_timeout(&mut self) -> Option<&'static str> {
+        if self.settled || self.nonce.is_none() {
+            return None;
+        }
+        self.settled = true;
+        Some("The application did not confirm it is safe to restart. Update cancelled.")
     }
 
     /// Emits `host:updateResume` at most once per preparation cycle.
@@ -473,9 +481,25 @@ mod tests {
         assert_eq!(quit.on_choice("n1", QuitChoice::Quit), None);
 
         let mut update = UpdateQuiescenceHandshake::default();
+        assert_eq!(update.on_timeout(), None);
         update.begin("u1").unwrap();
         assert_eq!(update.on_prepared("other", true), None);
         assert!(update.on_prepared("u1", false).unwrap().is_err());
+        assert_eq!(update.on_timeout(), None);
+        assert_eq!(update.resume(), Some("u1".into()));
+        assert_eq!(update.resume(), None);
+
+        update.begin("u2").unwrap();
+        assert_eq!(update.on_prepared("u2", true), Some(Ok(())));
+        assert_eq!(update.on_prepared("u2", false), None);
+        assert_eq!(update.on_timeout(), None);
+        assert_eq!(update.resume(), Some("u2".into()));
+        assert_eq!(update.resume(), None);
+
+        update.begin("u3").unwrap();
+        assert!(update.on_timeout().is_some());
+        assert_eq!(update.on_prepared("u3", true), None);
+        assert_eq!(update.resume(), Some("u3".into()));
         assert_eq!(update.resume(), None);
         update.mark_startup_ready();
         assert!(update.startup_ready());

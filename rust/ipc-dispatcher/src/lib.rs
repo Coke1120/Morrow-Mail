@@ -98,15 +98,15 @@ pub fn route(
         if !dedicated(Request::Send(channel)) {
             return Err(UnsupportedChannel);
         }
-        let (owner, expected) = match channel {
-            ComposeAllowClose => (Owner::Compose, Payload::None),
-            HostUpdateStartupReady => (Owner::Main, Payload::None),
-            HostUpdatePrepared => (Owner::Main, Payload::UpdatePreparation),
-            AppQuitScheduledShown => (Owner::Main, Payload::QuitShown),
-            AppQuitScheduledChoice => (Owner::Main, Payload::QuitChoice),
+        let expected = match channel {
+            ComposeAllowClose => Payload::None,
+            HostUpdateStartupReady => Payload::None,
+            HostUpdatePrepared => Payload::UpdatePreparation,
+            AppQuitScheduledShown => Payload::QuitShown,
+            AppQuitScheduledChoice => Payload::QuitChoice,
         };
         return if payload == expected {
-            Ok(owner)
+            Ok(send_owner(channel))
         } else {
             Err(InvalidPayload)
         };
@@ -147,7 +147,22 @@ pub fn route(
         return Err(InvalidPayload);
     }
 
-    Ok(match invoke {
+    Ok(invoke_owner(invoke))
+}
+
+pub(crate) fn send_owner(channel: SendChannel) -> Owner {
+    match channel {
+        SendChannel::ComposeAllowClose => Owner::Compose,
+        SendChannel::HostUpdateStartupReady
+        | SendChannel::HostUpdatePrepared
+        | SendChannel::AppQuitScheduledShown
+        | SendChannel::AppQuitScheduledChoice => Owner::Main,
+    }
+}
+
+pub(crate) fn invoke_owner(invoke: InvokeChannel) -> Owner {
+    use InvokeChannel::*;
+    match invoke {
         ComposeOpen | ComposePullSeed | ComposeSetTitle | ComposeTranslateSelection => {
             Owner::Compose
         }
@@ -169,7 +184,7 @@ pub fn route(
             Owner::AiSetup
         }
         _ => Owner::Bus,
-    })
+    }
 }
 
 /// Normalize only a public error explicitly selected by its feature handler.

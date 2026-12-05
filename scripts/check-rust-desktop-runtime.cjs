@@ -499,6 +499,7 @@ function windowModules() {
   const events = [
     { reqId: "tr-1", type: "progress", current: 1, total: 2 },
     { reqId: "tr-1", type: "node", nodeId: "n1", status: "success", translatedText: "第一段" },
+    { reqId: "tr-1", type: "node", nodeId: "n2", status: "success", translatedText: null, error: "Node failed" },
     { reqId: "tr-1", type: "node", nodeId: "n2", status: "success", translatedText: "第二段" },
     { reqId: "tr-1", type: "done" },
   ];

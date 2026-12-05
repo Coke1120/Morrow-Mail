@@ -211,6 +211,9 @@ async function check(decide) {
   assert.equal(summary.receiptPdfCount, 4);
   const dedicatedNames = Object.keys(renderer.api).filter(name => name !== "invoke" && name !== "on");
   assert.deepEqual(summary.renderer.map(entry => entry.method), dedicatedNames);
+  for (const entry of summary.renderer) {
+    assert.equal(entry.owner, owner.get(entry.channel) || "bus", `dedicated owner for ${entry.method} (${entry.channel})`);
+  }
 
   assert.deepEqual(
     await decide({ request: "inspectDedicated", window: "main", operation: "send", channel: "app:quitScheduledShown", arg: { nonce: "q1" } }),

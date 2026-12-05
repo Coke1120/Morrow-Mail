@@ -1,8 +1,8 @@
-use morrow_ipc_bridge::{InvokeChannel, Request, SendChannel, Surface};
+use morrow_ipc_bridge::{InvokeChannel, Request, Surface};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::{route, Operation, Owner, Payload, Rejection, Window};
+use crate::{invoke_owner, route, send_owner, Operation, Owner, Payload, Rejection, Window};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,17 +30,13 @@ pub fn renderer_methods() -> Vec<DedicatedDescriptor> {
                 method,
                 operation: Operation::Invoke,
                 channel: ch.as_str(),
-                owner: route(Window::Main, Operation::Invoke, ch.as_str(), Payload::None)
-                    .unwrap_or(Owner::Bus),
+                owner: invoke_owner(ch),
             },
             Request::Send(ch) => DedicatedDescriptor {
                 method,
                 operation: Operation::Send,
                 channel: ch.as_str(),
-                owner: match ch {
-                    SendChannel::ComposeAllowClose => Owner::Compose,
-                    _ => Owner::Main,
-                },
+                owner: send_owner(ch),
             },
         })
         .collect()
@@ -167,7 +163,105 @@ mod tests {
 
     #[test]
     fn validates_all_15_dedicated_methods_and_quit_update_payloads() {
-        assert_eq!(renderer_methods().len(), 15);
+        let methods = renderer_methods();
+        assert_eq!(
+            methods
+                .iter()
+                .map(|m| (m.method, m.operation, m.channel, m.owner))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "reportUpdateReady",
+                    Operation::Send,
+                    "host:updateStartupReady",
+                    Owner::Main
+                ),
+                (
+                    "replyUpdatePreparation",
+                    Operation::Send,
+                    "host:updatePrepared",
+                    Owner::Main
+                ),
+                (
+                    "replyQuitScheduledShown",
+                    Operation::Send,
+                    "app:quitScheduledShown",
+                    Owner::Main
+                ),
+                (
+                    "replyQuitScheduled",
+                    Operation::Send,
+                    "app:quitScheduledChoice",
+                    Owner::Main
+                ),
+                (
+                    "openComposeWindow",
+                    Operation::Invoke,
+                    "compose:open",
+                    Owner::Compose
+                ),
+                (
+                    "pullComposeSeed",
+                    Operation::Invoke,
+                    "compose:pullSeed",
+                    Owner::Compose
+                ),
+                (
+                    "allowComposeClose",
+                    Operation::Send,
+                    "compose:allowClose",
+                    Owner::Compose
+                ),
+                (
+                    "setComposeTitle",
+                    Operation::Invoke,
+                    "compose:setTitle",
+                    Owner::Compose
+                ),
+                (
+                    "openReaderWindow",
+                    Operation::Invoke,
+                    "reader:open",
+                    Owner::Reader
+                ),
+                (
+                    "openEmailForReader",
+                    Operation::Invoke,
+                    "mail:openEmail",
+                    Owner::Bus
+                ),
+                (
+                    "pullReaderSeed",
+                    Operation::Invoke,
+                    "reader:pullSeed",
+                    Owner::Reader
+                ),
+                (
+                    "arrangeReaderPair",
+                    Operation::Invoke,
+                    "reader:arrangePair",
+                    Owner::Reader
+                ),
+                (
+                    "openTranslateWindow",
+                    Operation::Invoke,
+                    "translate:open",
+                    Owner::Translate
+                ),
+                (
+                    "pullTranslateSeed",
+                    Operation::Invoke,
+                    "translate:pullSeed",
+                    Owner::Translate
+                ),
+                (
+                    "reportTranslate",
+                    Operation::Invoke,
+                    "translate:report",
+                    Owner::Translate
+                ),
+            ]
+        );
         assert_eq!(
             dispatch_with_arg(
                 Window::Main,
