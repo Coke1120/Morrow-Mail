@@ -51,6 +51,9 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
   const liveListeners = new Map([
     ["mail:translate:event", new Set()],
     ["aiDraftWrite:event", new Set()],
+    ["host:updateState", new Set()],
+    ["host:updatePrepareForInstall", new Set()],
+    ["host:updateResume", new Set()],
   ]);
   if (typeof window.dispatchEvent === "function") {
     window.addEventListener("pagehide", () => {
@@ -72,6 +75,9 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
   Object.defineProperties(window, {
     __morrowLiveTranslateEvent: { value: data => emitLive("mail:translate:event", data) },
     __morrowLiveDraftWriteEvent: { value: data => emitLive("aiDraftWrite:event", data) },
+    __morrowLiveUpdateState: { value: data => emitLive("host:updateState", data) },
+    __morrowLiveUpdatePrepareForInstall: { value: data => emitLive("host:updatePrepareForInstall", data) },
+    __morrowLiveUpdateResume: { value: data => emitLive("host:updateResume", data) },
   });
   const subscribe = (channel, handler) => {
     const handlers = liveListeners.get(channel);
@@ -95,6 +101,20 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
   else Object.defineProperty(window, "morrow", {
     value: Object.freeze({
       invoke,
+      reportUpdateReady() {
+        const body = JSON.stringify({ operation: "send", channel: "host:updateStartupReady" });
+        window.ipc.postMessage(JSON.stringify([null, body]));
+      },
+      replyUpdatePreparation(payload) {
+        if (typeof payload?.nonce === "string" && typeof payload.ok === "boolean") {
+          const body = JSON.stringify({
+            operation: "send",
+            channel: "host:updatePrepared",
+            payload: { nonce: payload.nonce, ok: payload.ok },
+          });
+          window.ipc.postMessage(JSON.stringify([null, body]));
+        }
+      },
       openComposeWindow: seed => invoke("compose:open", seed),
       pullComposeSeed: () => invoke("compose:pullSeed"),
       setComposeTitle: title => invoke("compose:setTitle", typeof title === "string" ? title : ""),

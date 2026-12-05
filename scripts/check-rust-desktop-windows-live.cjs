@@ -26,6 +26,7 @@ function sha256(file) {
 }
 
 function loadLivePreload(href, { reply } = {}) {
+  const sent = [];
   const listeners = new Map();
   const calls = [];
   const window = {
@@ -33,6 +34,10 @@ function loadLivePreload(href, { reply } = {}) {
       postMessage(message) {
         const [id, body] = JSON.parse(message);
         const request = JSON.parse(body);
+        if (id === null) {
+          sent.push(request);
+          return;
+        }
         calls.push({ id, ...request });
         if (id && reply) window.__morrowFixtureReply(id, reply(request));
       },
@@ -50,31 +55,46 @@ function loadLivePreload(href, { reply } = {}) {
   vm.runInNewContext(preload, {
     window, location: { href }, TextEncoder, reportError: assert.fail,
   });
-  return { window, calls };
+  return { window, calls, sent };
 }
 
 async function checkLivePreload() {
-  const { window, calls } = loadLivePreload(entry, { reply: () => ({ value: true }) });
+  const { window, calls, sent } = loadLivePreload(entry, { reply: () => ({ value: true }) });
   assert.ok(Object.isFrozen(window.morrow));
   assert.equal(typeof window.__morrowLiveTranslateEvent, "function");
   assert.equal(typeof window.__morrowLiveDraftWriteEvent, "function");
+  assert.equal(typeof window.__morrowLiveUpdateState, "function");
+  assert.equal(typeof window.__morrowLiveUpdatePrepareForInstall, "function");
+  assert.equal(typeof window.__morrowLiveUpdateResume, "function");
 
   const received = [];
   const offTr = window.morrow.on("mail:translate:event", data => received.push(["tr", data]));
   const offDraft = window.morrow.on("aiDraftWrite:event", data => received.push(["draft", data]));
+  const offUpd = window.morrow.on("host:updateState", data => received.push(["upd", data]));
   window.__morrowLiveTranslateEvent({ reqId: "tr-1", type: "progress" });
   window.__morrowLiveDraftWriteEvent({ reqId: "d-1", type: "error" });
+  window.__morrowLiveUpdateState({ platform: "win32", installing: false });
   offTr();
   window.__morrowLiveTranslateEvent({ reqId: "tr-1", type: "done" });
   window.__morrowLiveDraftWriteEvent({ reqId: "d-1", type: "done" });
   window.dispatchEvent("pagehide");
   window.__morrowLiveDraftWriteEvent({ reqId: "d-1", type: "after-hide" });
+  window.__morrowLiveUpdateState({ platform: "win32", installing: true });
   offDraft();
+  offUpd();
 
   assert.deepEqual(received, [
     ["tr", { reqId: "tr-1", type: "progress" }],
     ["draft", { reqId: "d-1", type: "error" }],
+    ["upd", { platform: "win32", installing: false }],
     ["draft", { reqId: "d-1", type: "done" }],
+  ]);
+
+  window.morrow.reportUpdateReady();
+  window.morrow.replyUpdatePreparation({ nonce: "n-1", ok: true });
+  assert.deepEqual(sent, [
+    { operation: "send", channel: "host:updateStartupReady" },
+    { operation: "send", channel: "host:updatePrepared", payload: { nonce: "n-1", ok: true } },
   ]);
 
   // >4KB (and >8.3KB) large-request transport admission vs normal 8.3KB cap
@@ -251,9 +271,32 @@ function checkWindowsLive() {
     fs.rmSync(linkProfile, { recursive: true, force: true });
 
     if (hasWebView2()) {
+      const canonProfile = fs.realpathSync.native(profile);
+      const swapStaging = path.join(canonProfile, ".morrow-update-0.9.9");
+      const swapBackup = path.join(swapStaging, "previous.app");
+      const swapTarget = path.join(canonProfile, "app-target");
+      fs.mkdirSync(swapBackup, { recursive: true });
+      fs.writeFileSync(path.join(swapBackup, "sentinel.txt"), "restored-win-live", "utf8");
+      fs.writeFileSync(
+        path.join(swapStaging, "journal.json"),
+        JSON.stringify({
+          state: "swapping",
+          version: "0.9.9",
+          target: swapTarget,
+          sha256: "0".repeat(64),
+          size: 128,
+        }),
+        "utf8",
+      );
+
       run(binary, [root, "--live-profile", profile, "--smoke"], env, 90_000);
       assert.equal(sha256(mailDb), beforeMailSha, "Synthetic mail.sqlite must remain untouched");
       assert.equal(sha256(templatesDb), beforeTemplatesSha, "Synthetic templates.sqlite must remain untouched");
+      assert.equal(
+        fs.readFileSync(path.join(swapTarget, "sentinel.txt"), "utf8"),
+        "restored-win-live",
+        "Interrupted swap backup was not restored on startup",
+      );
 
       const savedSettings = JSON.parse(fs.readFileSync(path.join(profile, "settings.json"), "utf8"));
       assert.equal(savedSettings.theme, "dark");

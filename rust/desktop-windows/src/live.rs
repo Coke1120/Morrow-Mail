@@ -10,12 +10,21 @@ use morrow_compose_assist::{
     validate_summary, Mail, Summary,
 };
 use morrow_desktop_runtime::{
+    quit::UpdateQuiescenceHandshake,
     settings,
     windows::{self, place, Size},
 };
-use morrow_ipc_dispatcher::{normalize_error, Window};
+use morrow_ipc_dispatcher::{
+    dedicated::parse_update_prepared,
+    domain::{self, BotAccountEntry},
+    normalize_error, Window,
+};
 use morrow_receipt_pdf::{document, local_link, preview};
+use morrow_secrets_store::{
+    MemoryStore, SecretKey, StoreError, StoreErrorKind, VaultRecord, SERVICE as SECRETS_SERVICE,
+};
 use morrow_sqlite_fts::{build_query, fts5_phrase, inspect_terms, Search, SortField};
+use morrow_updater_policy::execution::{recover_interrupted_swap, ExecutionStatus};
 use rusqlite::{
     functions::FunctionFlags, params, params_from_iter, Connection, OpenFlags, OptionalExtension,
     Row,
@@ -30,6 +39,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAIL_DB: &str = "mail.sqlite";
@@ -39,6 +49,243 @@ const SHELL_STATE_FILE: &str = "window-state.json";
 const READER_STATE_FILE: &str = "reader-window-state.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 const MAX_STATE_BYTES: u64 = 16 * 1024;
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
+pub const LOCAL_LINK_UNAVAILABLE: &str = "That local message link is unavailable.";
+
+pub trait ClipboardSink {
+    fn write_text(&mut self, text: &str) -> Result<(), String>;
+    fn smoke_text(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryClipboardSink {
+    last_text: Option<String>,
+}
+
+impl ClipboardSink for MemoryClipboardSink {
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        self.last_text = Some(text.to_owned());
+        Ok(())
+    }
+
+    fn smoke_text(&self) -> Option<&str> {
+        self.last_text.as_deref()
+    }
+}
+
+pub trait ProtocolRegistrar {
+    fn ensure_registered(&mut self) -> Result<(), String>;
+}
+
+#[derive(Default)]
+pub struct NoopProtocolRegistrar;
+
+impl ProtocolRegistrar for NoopProtocolRegistrar {
+    fn ensure_registered(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct SandboxSecretStore {
+    memory: MemoryStore,
+}
+
+impl SandboxSecretStore {
+    pub fn validate_isolated_dir(dir: &Path) -> Result<(), StoreError> {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let forbidden = PathBuf::from(local_app_data)
+                .join(SECRETS_SERVICE)
+                .join("secrets");
+            if dir == forbidden || dir.starts_with(&forbidden) {
+                return Err(StoreError::new(
+                    StoreErrorKind::UnsafePath,
+                    "Sandboxed launcher cannot access default user secrets directory",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, key: &SecretKey) -> Option<&VaultRecord> {
+        self.memory.get(key)
+    }
+
+    pub fn set(&mut self, key: SecretKey, record: VaultRecord) {
+        self.memory.set(key, record);
+    }
+
+    pub fn delete(&mut self, key: &SecretKey) -> Option<VaultRecord> {
+        self.memory.delete(key)
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "mode": "memory",
+            "sandboxed": true,
+            "defaultAppDataSecretsForbidden": true,
+            "legacyDpapiReadOnly": true,
+        })
+    }
+}
+
+struct UpdaterState {
+    checking: bool,
+    last_checked_at: Option<u64>,
+    last_attempt_at: Option<u64>,
+    available: bool,
+    downloading: bool,
+    downloaded: bool,
+    version: Option<String>,
+    progress: u64,
+    error: Option<String>,
+    installing: bool,
+    enabled: bool,
+    needs_token: bool,
+    channel: &'static str,
+    recovery: Option<Value>,
+    quiescence: UpdateQuiescenceHandshake,
+    nonce_seq: u64,
+}
+
+impl UpdaterState {
+    fn new(recovery: Option<Value>) -> Self {
+        Self {
+            checking: false,
+            last_checked_at: None,
+            last_attempt_at: None,
+            available: false,
+            downloading: false,
+            downloaded: false,
+            version: None,
+            progress: 0,
+            error: None,
+            installing: false,
+            enabled: false,
+            needs_token: false,
+            channel: "prerelease",
+            recovery,
+            quiescence: UpdateQuiescenceHandshake::default(),
+            nonce_seq: 0,
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        let mut value = json!({
+            "platform": "win32",
+            "checking": self.checking,
+            "lastCheckedAt": self.last_checked_at,
+            "lastAttemptAt": self.last_attempt_at,
+            "available": self.available,
+            "downloading": self.downloading,
+            "downloaded": self.downloaded,
+            "version": self.version,
+            "progress": self.progress,
+            "error": self.error,
+            "installing": self.installing,
+            "enabled": self.enabled,
+            "needsToken": self.needs_token,
+            "channel": self.channel,
+            "startupReady": self.quiescence.startup_ready(),
+        });
+        if let Some(recovery) = &self.recovery {
+            value["recovery"] = recovery.clone();
+        }
+        value
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn scan_startup_recovery(profile_dir: &Path) -> Option<Value> {
+    let canon_profile = strip_windows_verbatim(fs::canonicalize(profile_dir).ok()?);
+    let entries = fs::read_dir(&canon_profile).ok()?;
+    let mut diagnostics = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".morrow-update-") {
+            continue;
+        }
+        let staging_dir = canon_profile.join(name_str);
+        let Ok(meta) = fs::symlink_metadata(&staging_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let journal_path = staging_dir.join("journal.json");
+        let Ok(jmeta) = fs::symlink_metadata(&journal_path) else {
+            continue;
+        };
+        if jmeta.file_type().is_symlink()
+            || !jmeta.file_type().is_file()
+            || jmeta.len() > MAX_JOURNAL_BYTES
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&journal_path) else {
+            continue;
+        };
+        let Ok(journal) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let state = journal["state"].as_str().unwrap_or_default().to_owned();
+        let version = journal["version"].as_str().unwrap_or_default().to_owned();
+        if state == "swapping" {
+            let target_str = journal["target"].as_str().unwrap_or_default();
+            let target_path = Path::new(target_str);
+            let inside_sandbox = target_path.is_absolute()
+                && !target_path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                && target_path.parent() == Some(canon_profile.as_path());
+            if inside_sandbox {
+                match recover_interrupted_swap(target_path, &staging_dir, "win32") {
+                    Ok(outcome) => diagnostics.push(json!({
+                        "staging": name_str,
+                        "state": "rolled-back",
+                        "version": outcome.version,
+                        "recovered": outcome.status == ExecutionStatus::RecoveredRollback,
+                        "reason": outcome.reason,
+                    })),
+                    Err(err) => diagnostics.push(json!({
+                        "staging": name_str,
+                        "state": state,
+                        "version": version,
+                        "recovered": false,
+                        "code": err.code,
+                        "error": err.to_string(),
+                    })),
+                }
+            } else {
+                diagnostics.push(json!({
+                    "staging": name_str,
+                    "state": state,
+                    "version": version,
+                    "recovered": false,
+                    "error": "Target outside isolated profile directory",
+                }));
+            }
+        } else {
+            diagnostics.push(json!({
+                "staging": name_str,
+                "state": state,
+                "version": version,
+                "recovered": false,
+            }));
+        }
+    }
+    (!diagnostics.is_empty()).then_some(json!(diagnostics))
+}
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -139,11 +386,19 @@ pub struct LiveProfile {
     summary_plans: HashMap<String, SummaryPlan>,
     next_plan_id: u64,
     live_reads: usize,
+    clipboard: Box<dyn ClipboardSink>,
+    protocol_registrar: Box<dyn ProtocolRegistrar>,
+    secret_store: SandboxSecretStore,
+    updater: UpdaterState,
+    last_link_notice: Option<String>,
 }
 
 impl LiveProfile {
     pub fn new(directory: PathBuf) -> io::Result<Self> {
         let directory = validate_profile_dir(&directory)?;
+        SandboxSecretStore::validate_isolated_dir(&directory)
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+        let recovery = scan_startup_recovery(&directory);
         Ok(Self {
             directory,
             reader_seed: None,
@@ -153,7 +408,54 @@ impl LiveProfile {
             summary_plans: HashMap::new(),
             next_plan_id: 0,
             live_reads: 0,
+            clipboard: Box::new(MemoryClipboardSink::default()),
+            protocol_registrar: Box::new(NoopProtocolRegistrar),
+            secret_store: SandboxSecretStore::default(),
+            updater: UpdaterState::new(recovery),
+            last_link_notice: None,
         })
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_clipboard_sink(&mut self, sink: Box<dyn ClipboardSink>) {
+        self.clipboard = sink;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_protocol_registrar(&mut self, registrar: Box<dyn ProtocolRegistrar>) {
+        self.protocol_registrar = registrar;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.clipboard.smoke_text()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn last_link_notice(&self) -> Option<&str> {
+        self.last_link_notice.as_deref()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn sandbox_status(&self) -> Value {
+        json!({
+            "secrets": self.secret_store.status(),
+            "updater": self.updater.snapshot(),
+        })
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn seed_smoke_update_ready(&mut self, version: &str) {
+        self.updater.available = true;
+        self.updater.downloaded = true;
+        self.updater.version = Some(version.to_owned());
+        self.updater.progress = 100;
+        self.updater.error = None;
     }
 
     pub fn counts(&self) -> usize {
@@ -367,14 +669,40 @@ impl LiveProfile {
 
     fn reply_main(&mut self, channel: &str, payload: &Value) -> Value {
         if channel == "reader:open" {
-            let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
-                return json!({ "error": "Unknown message" });
-            };
-            let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty()) else {
-                return json!({ "error": "Unknown message" });
+            let (from_link, account_id, message_id) = if let Some(link_value) = payload.get("link")
+            {
+                if payload.get("accountId").is_some_and(|v| !v.is_null())
+                    || payload.get("messageId").is_some_and(|v| !v.is_null())
+                {
+                    return json!({ "error": LOCAL_LINK_UNAVAILABLE });
+                }
+                let Some(link) = link_value.as_str() else {
+                    return json!({ "error": LOCAL_LINK_UNAVAILABLE });
+                };
+                match self.resolve_local_link(link) {
+                    Ok(target) => (true, target.account_id, target.message_id),
+                    Err(local_link::LinkError::Storage) => {
+                        return json!({ "error": local_link::LinkError::Storage.to_string() });
+                    }
+                    Err(_) => {
+                        return json!({ "error": LOCAL_LINK_UNAVAILABLE });
+                    }
+                }
+            } else {
+                let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty())
+                else {
+                    return json!({ "error": "Unknown message" });
+                };
+                let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty())
+                else {
+                    return json!({ "error": "Unknown message" });
+                };
+                (false, account_id.to_string(), message_id.to_string())
             };
             let Ok(db) = self.open_mail_db() else {
-                return json!({ "error": "Mailbox unavailable" });
+                return json!({
+                    "error": if from_link { LOCAL_LINK_UNAVAILABLE } else { "Mailbox unavailable" }
+                });
             };
             let exists: bool = db
                 .query_row(
@@ -384,7 +712,9 @@ impl LiveProfile {
                 )
                 .unwrap_or(false);
             if !exists {
-                return json!({ "error": "Unknown message" });
+                return json!({
+                    "error": if from_link { LOCAL_LINK_UNAVAILABLE } else { "Unknown message" }
+                });
             }
             if self.reader_seed.is_some() {
                 return json!({ "error": "Reader is already open" });
@@ -392,10 +722,17 @@ impl LiveProfile {
             self.reader_seed = Some(json!({
                 "accountId": account_id,
                 "messageId": message_id,
-                "keepUnread": payload["keepUnread"].as_bool().unwrap_or(false),
+                "keepUnread": payload["keepUnread"].as_bool().unwrap_or(from_link),
             }));
             self.live_reads += 1;
-            return json!({ "value": { "ok": true }, "openReader": true });
+            return json!({
+                "value": { "ok": true },
+                "openReader": true,
+                "readerTarget": {
+                    "accountId": account_id,
+                    "messageId": message_id,
+                }
+            });
         }
 
         if let Some(key) = setting_get_key(channel) {
@@ -465,8 +802,26 @@ impl LiveProfile {
             }
             "host:updateGetState" => {
                 self.live_reads += 1;
-                json!({ "value": Value::Null })
+                json!({ "value": self.updater.snapshot() })
             }
+            "host:updateCheck" => {
+                self.live_reads += 1;
+                let now = now_epoch_ms();
+                self.updater.last_checked_at = Some(now);
+                self.updater.last_attempt_at = Some(now);
+                json!({ "value": self.updater.snapshot() })
+            }
+            "host:updateManual" => {
+                self.live_reads += 1;
+                json!({ "value": self.updater.snapshot() })
+            }
+            "host:updateInstall" => self.handle_update_install(),
+            "host:updateStartupReady" => {
+                self.live_reads += 1;
+                self.updater.quiescence.mark_startup_ready();
+                json!({ "value": null })
+            }
+            "host:updatePrepared" => self.handle_update_prepared(payload),
             _ => json!({ "error": "Unsupported channel" }),
         }
     }
@@ -582,6 +937,49 @@ impl LiveProfile {
         Ok(db)
     }
 
+    fn handle_update_install(&mut self) -> Value {
+        self.live_reads += 1;
+        if !self.updater.downloaded || self.updater.installing {
+            return json!({ "value": self.updater.snapshot() });
+        }
+        self.updater.nonce_seq = self.updater.nonce_seq.saturating_add(1);
+        let nonce = format!("win-upd-{}", self.updater.nonce_seq);
+        if let Err(msg) = self.updater.quiescence.begin(nonce.clone()) {
+            self.updater.error = Some(msg.to_owned());
+            return json!({ "value": self.updater.snapshot() });
+        }
+        self.updater.installing = true;
+        self.updater.error = None;
+        let snap = self.updater.snapshot();
+        json!({
+            "value": snap,
+            "updatePrepareForInstall": { "nonce": nonce },
+            "updateState": snap,
+        })
+    }
+
+    fn handle_update_prepared(&mut self, payload: &Value) -> Value {
+        self.live_reads += 1;
+        let Ok((nonce, ok)) = parse_update_prepared(payload) else {
+            return json!({ "error": "Invalid payload" });
+        };
+        let Some(outcome) = self.updater.quiescence.on_prepared(&nonce, ok) else {
+            return json!({ "value": null });
+        };
+        let resumed = self.updater.quiescence.resume();
+        self.updater.installing = false;
+        self.updater.error = match outcome {
+            Ok(()) => None,
+            Err(msg) => Some(msg.to_owned()),
+        };
+        let snap = self.updater.snapshot();
+        let mut reply = json!({ "value": null, "updateState": snap });
+        if let Some(resume_nonce) = resumed {
+            reply["updateResume"] = json!({ "nonce": resume_nonce });
+        }
+        reply
+    }
+
     fn handle_bot_get_access(&mut self) -> Value {
         self.live_reads += 1;
         let accounts = match self.open_mail_db() {
@@ -589,47 +987,24 @@ impl LiveProfile {
                 .prepare("SELECT id, email, label FROM main.accounts ORDER BY id")
                 .and_then(|mut stmt| {
                     stmt.query_map([], |row| {
-                        Ok(json!({
-                            "accountId": row.get::<_, String>(0)?,
-                            "email": row.get::<_, String>(1)?,
-                            "displayName": row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                        }))
+                        Ok(BotAccountEntry {
+                            account_id: row.get::<_, String>(0)?,
+                            email: row.get::<_, String>(1)?,
+                            display_name: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         };
-        json!({
-            "value": {
-                "available": false,
-                "enabled": false,
-                "bindHost": "127.0.0.1",
-                "port": 47831,
-                "listen": { "listening": false, "host": "127.0.0.1", "port": 47831 },
-                "accounts": accounts,
-                "grants": [],
-                "drafts": [],
-                "draftsAvailable": false,
-                "sends": [],
-                "mailActions": [],
-                "mailActionsAvailable": false,
-                "audit": [],
-            }
-        })
+        json!({ "value": domain::bot_get_access_snapshot(accounts) })
     }
 
     fn handle_list_templates(&self, payload: &Value) -> Result<Value, Value> {
         let db = self.open_readonly_db(TEMPLATES_DB)?;
-        let account = payload["accountId"]
-            .as_str()
-            .filter(|id| !id.is_empty() && id.encode_utf16().count() <= 256)
-            .ok_or_else(|| {
-                error_envelope(
-                    "template_mailbox",
-                    "Choose a connected mailbox for templates.",
-                )
-            })?;
+        let req = domain::parse_list_templates_request(payload).map_err(|err| json!(err))?;
+        let account = req.account_id;
         let known: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM main.accounts WHERE id COLLATE BINARY = ?1)",
@@ -669,34 +1044,8 @@ impl LiveProfile {
         seed: Option<&Value>,
         payload: &Value,
     ) -> Result<Value, Value> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct PreviewQuery<'a> {
-            account_id: &'a str,
-            email_id: &'a str,
-            message_id: Option<&'a str>,
-            attachment_id: &'a str,
-            filename: Option<&'a str>,
-            #[serde(rename = "requestId")]
-            _request_id: Option<&'a str>,
-        }
-
-        let query = PreviewQuery::deserialize(payload).map_err(|_| {
-            error_envelope("invalid", "Select a ZIP attachment in the message reader.")
-        })?;
-        if query.account_id.is_empty()
-            || query.email_id.is_empty()
-            || query.attachment_id.is_empty()
-            || query.message_id.is_some_and(|id| id != query.email_id)
-            || seed.is_some_and(|s| {
-                s["accountId"] != query.account_id || s["messageId"] != query.email_id
-            })
-        {
-            return Err(error_envelope(
-                "not-found",
-                "That attachment is no longer available.",
-            ));
-        }
+        let query =
+            domain::parse_preview_attachment_request(seed, payload).map_err(|err| json!(err))?;
         let db = self.open_mail_db()?;
         let has_table: bool = db
             .query_row(
@@ -1670,10 +2019,71 @@ impl LiveProfile {
         Some(proof_hex)
     }
 
+    pub fn resolve_local_link(
+        &mut self,
+        link: &str,
+    ) -> Result<local_link::Target, local_link::LinkError> {
+        self.live_reads += 1;
+        let db = self
+            .open_mail_db()
+            .map_err(|_| local_link::LinkError::ProofMismatch)?;
+        Self::resolve_local_link_with_db(&self.directory, &db, link)
+    }
+
+    fn resolve_local_link_with_db(
+        profile_dir: &Path,
+        db: &Connection,
+        link: &str,
+    ) -> Result<local_link::Target, local_link::LinkError> {
+        local_link::resolve_link(profile_dir, link, |acct, msg, metadata| {
+            if metadata {
+                return None;
+            }
+            Self::derive_db_local_link_proof(db, acct, msg, None)
+        })
+    }
+
+    pub fn open_local_message_link(&mut self, link: Option<&str>) -> Result<Value, &'static str> {
+        let Some(url) = link else {
+            self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
+            return Err(LOCAL_LINK_UNAVAILABLE);
+        };
+        let target = match self.resolve_local_link(url) {
+            Ok(target) => target,
+            Err(_) => {
+                self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
+                return Err(LOCAL_LINK_UNAVAILABLE);
+            }
+        };
+        let Ok(db) = self.open_mail_db() else {
+            self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
+            return Err(LOCAL_LINK_UNAVAILABLE);
+        };
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
+                params![target.account_id, target.message_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !exists {
+            self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
+            return Err(LOCAL_LINK_UNAVAILABLE);
+        }
+        let seed = json!({
+            "accountId": target.account_id,
+            "messageId": target.message_id,
+            "keepUnread": true,
+        });
+        self.reader_seed = Some(seed.clone());
+        self.last_link_notice = None;
+        Ok(seed)
+    }
+
     fn handle_copy_local_link(&mut self, payload: &Value) -> Value {
         self.live_reads += 1;
-        let unavailable = || json!({ "value": { "ok": false, "message": "That local message link is unavailable." } });
-        if payload.get("link").is_some() {
+        let unavailable = || json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } });
+        if payload.get("link").is_some() || payload.get("proof").is_some_and(|v| !v.is_null()) {
             return unavailable();
         }
         let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
@@ -1689,13 +2099,6 @@ impl LiveProfile {
                 None => return unavailable(),
             },
         };
-        let caller_proof = match payload.get("proof") {
-            None | Some(Value::Null) => None,
-            Some(value) => match value.as_str() {
-                Some(proof) => Some(proof),
-                None => return unavailable(),
-            },
-        };
         let Ok(db) = self.open_mail_db() else {
             return unavailable();
         };
@@ -1704,17 +2107,28 @@ impl LiveProfile {
         else {
             return unavailable();
         };
-        let candidate_proof = caller_proof.unwrap_or(host_proof.as_str());
-        let raw_payload = serde_json::to_vec(&json!([account_id, message_id, candidate_proof]))
-            .unwrap_or_default();
-        let resolved = local_link::resolve_authenticated(&raw_payload, |acct, msg, _| {
-            Self::derive_db_local_link_proof(&db, acct, msg, None)
-        });
-        if let Some(target) = resolved {
-            json!({ "value": { "ok": true, "target": target } })
-        } else {
-            unavailable()
+        let url = match local_link::seal(
+            &self.directory,
+            account_id,
+            message_id,
+            &host_proof,
+            false,
+        ) {
+            Ok(url) => url,
+            Err(local_link::LinkError::Storage) => {
+                return json!({
+                    "value": { "ok": false, "message": local_link::LinkError::Storage.to_string() }
+                });
+            }
+            Err(_) => return unavailable(),
+        };
+        if let Err(message) = self.protocol_registrar.ensure_registered() {
+            return json!({ "value": { "ok": false, "message": message } });
         }
+        if self.clipboard.write_text(&url).is_err() {
+            return unavailable();
+        }
+        json!({ "value": { "ok": true } })
     }
 
     fn read_optional_text(&self, filename: &str, max_bytes: u64) -> io::Result<Option<String>> {
@@ -1775,12 +2189,7 @@ impl LiveProfile {
 }
 
 fn error_envelope(code: &str, message: &str) -> Value {
-    json!(normalize_error(&json!({
-        "code": code,
-        "message": message,
-        "status": 0,
-        "retryable": false
-    })))
+    json!(domain::error_envelope(code, message))
 }
 
 fn is_allowed_writable_file(filename: &str) -> bool {
@@ -2741,77 +3150,11 @@ fn window_boot_read(channel: &str) -> bool {
 }
 
 fn setting_get_key(channel: &str) -> Option<&'static str> {
-    Some(match channel {
-        "config:getTheme" => "theme",
-        "morrow:configGetAccent" => "accent",
-        "morrow:configGetTimeFormat" => "timeFormat",
-        "morrow:configGetDateFormat" => "dateFormat",
-        "morrow:configGetTranslateTargetLanguage" => "translateTargetLanguage",
-        "morrow:configGetConversationViewEnabled" => "conversationView",
-        "morrow:configGetAutoLoadRemoteImages" => "remoteImages",
-        "morrow:configGetUndoSendDelaySeconds" => "undoSendDelaySeconds",
-        "morrow:configGetSnoozeEffective" => "snooze",
-        "morrow:configGetAiWriteAutoOpenOnReply" => "aiWriteAutoOpenOnReply",
-        "morrow:configGetMarkReadCompletesAgentTodos" => "markReadCompletesAgentTodos",
-        "morrow:configGetShowFolderChips" => "showFolderChips",
-        "morrow:configGetSidebarGmailFoldersExpanded" => "sidebarGmailFoldersExpanded",
-        "morrow:configGetSidebarOutlookFoldersExpanded" => "sidebarOutlookFoldersExpanded",
-        "morrow:configGetSidebarCollapsedFolders" => "sidebarCollapsedFolders",
-        "morrow:configGetSidebarAccountFoldersExpanded" => "sidebarAccountFoldersExpanded",
-        "morrow:configGetComposeQuoteWidth" => "composeQuoteWidth",
-        "emailBrain:getComposeSettings" => "brainCompose",
-        "morrow:configGetBrainRefreshCadence" => "brainRefreshCadence",
-        "morrow:configGetSyncHorizonDays" => "syncHorizonDays",
-        "morrow:configGetCompactMessageList" => "compactMessageList",
-        "morrow:configGetMailNotificationsEnabled" => "mailNotificationsEnabled",
-        "morrow:configGetMailNotificationPreview" => "mailNotificationPreview",
-        "morrow:configGetDefaultScheduleDelayMinutes" => "defaultScheduleDelayMinutes",
-        "morrow:configGetLayoutPanes" => "layoutPanes",
-        "morrow:configGetMailView" => "mailView",
-        "morrow:configGetMailColumnOrder" => "mailColumnOrder",
-        "morrow:configGetMailHiddenColumns" => "mailHiddenColumns",
-        "morrow:configGetMailColumnWidths" => "mailColumnWidths",
-        "morrow:configGetOnboarding" => "onboarding",
-        "morrow:configGetChangelogSeen" => "changelogSeen",
-        _ => return None,
-    })
+    domain::setting_get_key(channel)
 }
 
 fn setting_set_key(channel: &str) -> Option<&'static str> {
-    Some(match channel {
-        "config:setTheme" => "theme",
-        "morrow:configSetAccent" => "accent",
-        "morrow:configSetTimeFormat" => "timeFormat",
-        "morrow:configSetDateFormat" => "dateFormat",
-        "morrow:configSetTranslateTargetLanguage" => "translateTargetLanguage",
-        "morrow:configSetConversationViewEnabled" => "conversationView",
-        "morrow:configSetAutoLoadRemoteImages" => "remoteImages",
-        "morrow:configSetUndoSendDelaySeconds" => "undoSendDelaySeconds",
-        "morrow:configSetSnoozeEffective" => "snooze",
-        "morrow:configSetAiWriteAutoOpenOnReply" => "aiWriteAutoOpenOnReply",
-        "morrow:configSetMarkReadCompletesAgentTodos" => "markReadCompletesAgentTodos",
-        "morrow:configSetShowFolderChips" => "showFolderChips",
-        "morrow:configSetSidebarGmailFoldersExpanded" => "sidebarGmailFoldersExpanded",
-        "morrow:configSetSidebarOutlookFoldersExpanded" => "sidebarOutlookFoldersExpanded",
-        "morrow:configSetSidebarCollapsedFolders" => "sidebarCollapsedFolders",
-        "morrow:configSetSidebarAccountFoldersExpanded" => "sidebarAccountFoldersExpanded",
-        "morrow:configSetComposeQuoteWidth" => "composeQuoteWidth",
-        "emailBrain:saveComposeSettings" => "brainCompose",
-        "morrow:configSetBrainRefreshCadence" => "brainRefreshCadence",
-        "morrow:configSetSyncHorizonDays" => "syncHorizonDays",
-        "morrow:configSetCompactMessageList" => "compactMessageList",
-        "morrow:configSetMailNotificationsEnabled" => "mailNotificationsEnabled",
-        "morrow:configSetMailNotificationPreview" => "mailNotificationPreview",
-        "morrow:configSetDefaultScheduleDelayMinutes" => "defaultScheduleDelayMinutes",
-        "morrow:configSetLayoutPanes" => "layoutPanes",
-        "morrow:configSetMailView" => "mailView",
-        "morrow:configSetMailColumnOrder" => "mailColumnOrder",
-        "morrow:configSetMailHiddenColumns" => "mailHiddenColumns",
-        "morrow:configSetMailColumnWidths" => "mailColumnWidths",
-        "morrow:configSetOnboarding" => "onboarding",
-        "morrow:configSetChangelogSeen" => "changelogSeen",
-        _ => return None,
-    })
+    domain::setting_set_key(channel)
 }
 
 fn validate_setting_value(
@@ -3427,8 +3770,10 @@ mod tests {
             Window::Reader,
             &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 } }),
         );
-        assert_eq!(good_link["value"]["ok"], true);
-        assert_eq!(good_link["value"]["target"]["messageId"], "m-1");
+        assert_eq!(good_link["value"], json!({ "ok": true }));
+        assert!(live
+            .smoke_clipboard_text()
+            .is_some_and(|link| link.starts_with(local_link::PREFIX)));
 
         // Reader close clears Reader-scoped translation/summary state without clearing Main's
         let main_sum = live.reply(
@@ -3676,5 +4021,349 @@ mod tests {
             None,
             Some("Script evaluation failed")
         ));
+    }
+
+    #[test]
+    fn sec03_aead_local_link_clipboard_sink_tamper_and_cross_profile() {
+        let dir = temp_profile();
+        seed_synthetic_db(dir.path());
+        let mut live = LiveProfile::new(dir.path().to_owned()).unwrap();
+
+        let copy = live.reply(
+            Window::Main,
+            &json!({
+                "channel": "reader:copyLocalMessageLink",
+                "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 }
+            }),
+        );
+        assert_eq!(copy["value"], json!({ "ok": true }));
+        let link = live
+            .smoke_clipboard_text()
+            .expect("minted AEAD link in MemoryClipboardSink")
+            .to_owned();
+        assert!(link.starts_with(local_link::PREFIX));
+
+        assert_eq!(
+            live.resolve_local_link(&link),
+            Ok(local_link::Target {
+                account_id: "syn-1".to_owned(),
+                message_id: "m-1".to_owned(),
+            })
+        );
+
+        let opened = live.open_local_message_link(Some(&link)).unwrap();
+        assert_eq!(
+            opened,
+            json!({ "accountId": "syn-1", "messageId": "m-1", "keepUnread": true })
+        );
+        assert_eq!(live.last_link_notice(), None);
+        live.close_reader();
+
+        // Tamper ciphertext
+        let token = link.strip_prefix(local_link::PREFIX).unwrap();
+        let mut ct_bytes = token.as_bytes().to_vec();
+        let idx = ct_bytes.len() - 3;
+        ct_bytes[idx] = if ct_bytes[idx] == b'A' { b'B' } else { b'A' };
+        let tampered = format!(
+            "{}{}",
+            local_link::PREFIX,
+            String::from_utf8(ct_bytes).unwrap()
+        );
+        assert_eq!(
+            live.resolve_local_link(&tampered),
+            Err(local_link::LinkError::DecryptionFailed)
+        );
+        assert_eq!(
+            live.open_local_message_link(Some(&tampered)),
+            Err(LOCAL_LINK_UNAVAILABLE)
+        );
+        assert_eq!(live.last_link_notice(), Some(LOCAL_LINK_UNAVAILABLE));
+
+        // Cross-profile AAD rejection even with copied DB and key
+        let other = temp_profile();
+        seed_synthetic_db(other.path());
+        fs::copy(
+            dir.path().join(local_link::KEY_FILE),
+            other.path().join(local_link::KEY_FILE),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(
+                other.path().join(local_link::KEY_FILE),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let mut other_live = LiveProfile::new(other.path().to_owned()).unwrap();
+        assert_eq!(
+            other_live.resolve_local_link(&link),
+            Err(local_link::LinkError::DecryptionFailed)
+        );
+        assert_eq!(
+            other_live.reply(
+                Window::Main,
+                &json!({ "channel": "reader:open", "payload": { "link": link } }),
+            )["error"],
+            LOCAL_LINK_UNAVAILABLE
+        );
+
+        // DB change invalidates proof
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "UPDATE messages SET subject = 'Changed' WHERE id = 'm-1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            live.resolve_local_link(&link),
+            Err(local_link::LinkError::ProofMismatch)
+        );
+    }
+
+    #[test]
+    fn windows_protocol_registration_preserves_external_handlers() {
+        use crate::windows_protocol::{
+            register_message_link_protocol, ProtocolRegistry, RegistryHive,
+            PROTOCOL_COMMAND_SUBKEY, PROTOCOL_REGISTER_ERROR, PROTOCOL_SUBKEY,
+        };
+
+        #[derive(Default)]
+        struct MockRegistry {
+            hkcu_cmd: Option<String>,
+            hkcu_url_proto: bool,
+            hklm_cmd: Option<String>,
+            writes: usize,
+        }
+
+        impl ProtocolRegistry for MockRegistry {
+            fn read_default_string(
+                &self,
+                hive: RegistryHive,
+                subkey: &str,
+            ) -> Result<Option<String>, String> {
+                if subkey != PROTOCOL_COMMAND_SUBKEY {
+                    return Ok(None);
+                }
+                Ok(match hive {
+                    RegistryHive::CurrentUser => self.hkcu_cmd.clone(),
+                    RegistryHive::LocalMachine => self.hklm_cmd.clone(),
+                })
+            }
+
+            fn has_url_protocol(&self, hive: RegistryHive, subkey: &str) -> Result<bool, String> {
+                Ok(hive == RegistryHive::CurrentUser
+                    && subkey == PROTOCOL_SUBKEY
+                    && self.hkcu_url_proto)
+            }
+
+            fn write_protocol_handler(
+                &mut self,
+                _protocol_subkey: &str,
+                _command_subkey: &str,
+                _description: &str,
+                command: &str,
+            ) -> Result<(), String> {
+                self.hkcu_cmd = Some(command.to_owned());
+                self.hkcu_url_proto = true;
+                self.writes += 1;
+                Ok(())
+            }
+        }
+
+        let our_exe = Path::new(r"C:\Apps\MorrowMail\morrow-desktop-windows.exe");
+        let mut reg = MockRegistry::default();
+        assert_eq!(
+            register_message_link_protocol(&mut reg, our_exe, None),
+            Ok(())
+        );
+        assert_eq!(reg.writes, 1);
+        // Re-check is idempotent
+        assert_eq!(
+            register_message_link_protocol(&mut reg, our_exe, None),
+            Ok(())
+        );
+        assert_eq!(reg.writes, 1);
+
+        // External association in HKCU must NOT be overwritten
+        let mut ext = MockRegistry {
+            hkcu_cmd: Some(r#""C:\OtherApp\other.exe" "%1""#.to_owned()),
+            hkcu_url_proto: true,
+            hklm_cmd: None,
+            writes: 0,
+        };
+        assert_eq!(
+            register_message_link_protocol(&mut ext, our_exe, None),
+            Err(PROTOCOL_REGISTER_ERROR)
+        );
+        assert_eq!(ext.writes, 0);
+        assert_eq!(
+            ext.hkcu_cmd.as_deref(),
+            Some(r#""C:\OtherApp\other.exe" "%1""#)
+        );
+
+        // External association in HKLM must also prevent hijack
+        let mut hklm_ext = MockRegistry {
+            hklm_cmd: Some(r#""C:\Program Files\Other\mail.exe" "%1""#.to_owned()),
+            ..MockRegistry::default()
+        };
+        assert_eq!(
+            register_message_link_protocol(&mut hklm_ext, our_exe, None),
+            Err(PROTOCOL_REGISTER_ERROR)
+        );
+        assert_eq!(hklm_ext.writes, 0);
+    }
+
+    #[test]
+    fn single_instance_lock_and_loopback_bearer_handoff() {
+        use crate::single_instance::{
+            acquire_or_handoff, extract_message_link_args, AcquireOutcome, HANDOFF_FILE,
+        };
+        use std::io::{BufRead, BufReader};
+        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let dir = temp_profile();
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(Mutex::new(tx));
+        let tx_cb = Arc::clone(&tx);
+        let guard = match acquire_or_handoff(dir.path(), &[], move |args| {
+            let _ = tx_cb.lock().unwrap().send(args);
+        })
+        .unwrap()
+        {
+            AcquireOutcome::Primary(guard) => guard,
+            AcquireOutcome::SecondaryForwarded => panic!("expected primary"),
+        };
+
+        // Wrong bearer token must be rejected
+        let mut bad_stream = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, guard.port())),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        bad_stream
+            .write_all(b"{\"token\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"args\":[\"morrow-message://open/v1/abc\"]}\n")
+            .unwrap();
+        let mut resp = String::new();
+        BufReader::new(bad_stream).read_line(&mut resp).unwrap();
+        assert_eq!(resp.trim(), "ERR");
+        assert!(rx.try_recv().is_err());
+
+        // Valid secondary handoff delivers morrow-message:// link
+        let link = "morrow-message://open/v1/abc";
+        let outcome = acquire_or_handoff(dir.path(), &[link.to_owned()], |_| {
+            panic!("secondary should not start listener")
+        })
+        .unwrap();
+        assert!(matches!(outcome, AcquireOutcome::SecondaryForwarded));
+        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            extract_message_link_args(&received),
+            Some(Some(link.to_owned()))
+        );
+        assert_eq!(
+            extract_message_link_args(&[link.to_owned(), link.to_owned()]),
+            Some(None)
+        );
+
+        drop(guard);
+        assert!(!dir.path().join(HANDOFF_FILE).exists());
+    }
+
+    #[test]
+    fn sandboxed_secrets_store_and_updater_quiescence_with_journal_recovery() {
+        let dir = temp_profile();
+        seed_synthetic_db(dir.path());
+        let mail_bytes_before = fs::read(dir.path().join(MAIL_DB)).unwrap();
+
+        // Seed interrupted swap inside isolated profile dir
+        let canon_dir = fs::canonicalize(dir.path()).unwrap();
+        let target_dir = canon_dir.join("app-target");
+        let staging_dir = canon_dir.join(".morrow-update-0.9.9");
+        let backup_dir = staging_dir.join("previous.app");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("sentinel.txt"), b"restored-ok").unwrap();
+        let journal_path = staging_dir.join("journal.json");
+        fs::write(
+            &journal_path,
+            json!({
+                "state": "swapping",
+                "version": "0.9.9",
+                "target": target_dir.to_string_lossy(),
+                "sha256": "0".repeat(64),
+                "size": 128
+            })
+            .to_string(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let mut live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        assert_eq!(
+            fs::read(target_dir.join("sentinel.txt")).unwrap(),
+            b"restored-ok"
+        );
+        assert_eq!(
+            fs::read(dir.path().join(MAIL_DB)).unwrap(),
+            mail_bytes_before
+        );
+
+        // Secrets store is strictly sandboxed (MemoryStore + collision-free filenames)
+        let k1 = SecretKey::new("a:b".to_owned()).unwrap();
+        let k2 = SecretKey::new("a_b".to_owned()).unwrap();
+        assert_ne!(k1.dpapi_filename(), k2.dpapi_filename());
+        assert_eq!(k1.legacy_dpapi_filename(), k2.legacy_dpapi_filename());
+        live.secret_store.set(
+            SecretKey::new("syn-1".to_owned()).unwrap(),
+            VaultRecord::from_storage("synthetic-token".to_owned()),
+        );
+        assert_eq!(
+            live.secret_store
+                .get(&SecretKey::new("syn-1".to_owned()).unwrap())
+                .map(VaultRecord::as_storage),
+            Some("synthetic-token")
+        );
+        assert!(live
+            .secret_store
+            .delete(&SecretKey::new("syn-1".to_owned()).unwrap())
+            .is_some());
+        assert_eq!(live.sandbox_status()["secrets"]["mode"], "memory");
+
+        // Updater state + quiescence handshake
+        let state = live.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+        assert_eq!(state["value"]["platform"], "win32");
+        assert_eq!(state["value"]["recovery"][0]["recovered"], true);
+
+        live.seed_smoke_update_ready("1.2.3");
+        let install = live.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+        let nonce = install["updatePrepareForInstall"]["nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(install["value"]["installing"], true);
+
+        let rejected = live.reply(
+            Window::Main,
+            &json!({ "channel": "host:updatePrepared", "payload": { "nonce": nonce, "ok": false } }),
+        );
+        assert_eq!(rejected["updateResume"]["nonce"], nonce);
+        assert_eq!(rejected["updateState"]["installing"], false);
+        assert!(rejected["updateState"]["error"].as_str().is_some());
+
+        // Mark startup ready
+        live.reply(
+            Window::Main,
+            &json!({ "channel": "host:updateStartupReady" }),
+        );
+        let ready_state = live.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+        assert_eq!(ready_state["value"]["startupReady"], true);
     }
 }
