@@ -1,0 +1,13 @@
+[package]
+name = "morrow-receipt-pdf"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+morrow-ipc-bridge = { path = "../ipc-bridge" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
