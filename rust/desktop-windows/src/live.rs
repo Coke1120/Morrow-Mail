@@ -2353,7 +2353,7 @@ fn find_rawtext_end(html: &str, start: usize, tag: &str) -> Option<(usize, usize
         let candidate = pos + rel + 2;
         let end_name = candidate + tag.len();
         if end_name < bytes.len()
-            && html[candidate..end_name].eq_ignore_ascii_case(tag)
+            && bytes[candidate..end_name].eq_ignore_ascii_case(tag.as_bytes())
             && (bytes[end_name].is_ascii_whitespace() || matches!(bytes[end_name], b'/' | b'>'))
         {
             let close_gt = html[end_name..]
@@ -3578,6 +3578,19 @@ mod tests {
         assert!(!malformed_script.contains("injected()"));
         assert!(!malformed_script.contains("unclosed-eof"));
         assert!(!malformed_script.contains("comment"));
+
+        // 3b. Multibyte UTF-8 immediately after "</" inside rawtext tags must not slice mid-codepoint
+        let utf8_rawtext = document::receipt_html(
+            &email(
+                r#"<style>/* </中文> */</style><script>"</a中文>"</script><title>標題</中文></title><textarea></中文>內文</textarea><p>safe-after</p>"#,
+            ),
+            "html",
+            tokenize_simple_html,
+        )
+        .unwrap();
+        assert!(utf8_rawtext.contains("<p>safe-after</p>"));
+        assert!(!utf8_rawtext.contains("</中文>"));
+        assert!(!utf8_rawtext.contains("內文"));
 
         // 4. Shared htmlparser2 parity corpus (void <img>, implicit <th>/<td>/<tr>/<p> close, entities, hidden attrs)
         let corpus = concat!(
