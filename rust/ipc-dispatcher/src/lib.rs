@@ -3,11 +3,16 @@
 //! Route the bundled preload wire API. The desktop host authenticates the
 //! current document and retains the feature handlers and their permissions.
 
-use morrow_ipc_bridge::{ErrorEnvelope, InvokeChannel, Request, SendChannel, Surface};
+pub mod dedicated;
+pub mod domain;
+pub mod event_bus;
+
+pub use morrow_ipc_bridge::{ErrorEnvelope, EventChannel};
+use morrow_ipc_bridge::{InvokeChannel, Request, SendChannel, Surface};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Window {
     Main,
@@ -18,7 +23,7 @@ pub enum Window {
     ReceiptPdf,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Operation {
     Invoke,
@@ -26,7 +31,7 @@ pub enum Operation {
     Subscribe,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Payload {
     None,
@@ -39,7 +44,7 @@ pub enum Payload {
     QuitChoice,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Owner {
     Bus,
@@ -52,7 +57,7 @@ pub enum Owner {
     Event,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Rejection {
     UnsupportedChannel,

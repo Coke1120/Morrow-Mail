@@ -284,6 +284,152 @@ impl Controller {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuitChoice {
+    Quit,
+    Stay,
+    View,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuitResolution {
+    Quit,
+    Stay,
+    View,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuitPromptHandshake {
+    nonce: String,
+    shown: bool,
+    settled: Option<QuitResolution>,
+}
+
+impl QuitPromptHandshake {
+    pub fn start(nonce: impl Into<String>) -> Result<Self, &'static str> {
+        let nonce = nonce.into();
+        if nonce.is_empty() {
+            return Err("Missing quit prompt nonce");
+        }
+        Ok(Self {
+            nonce,
+            shown: false,
+            settled: None,
+        })
+    }
+
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+
+    /// Handles `app:quitScheduledShown`: clears the initial 2s prompt timeout.
+    pub fn on_shown(&mut self, nonce: &str) -> bool {
+        if self.settled.is_some() || nonce != self.nonce {
+            return false;
+        }
+        self.shown = true;
+        true
+    }
+
+    /// Handles `app:quitScheduledChoice` (`quit` | `stay` | `view`).
+    pub fn on_choice(&mut self, nonce: &str, choice: QuitChoice) -> Option<QuitResolution> {
+        if self.settled.is_some() || nonce != self.nonce {
+            return None;
+        }
+        let res = match choice {
+            QuitChoice::Quit => QuitResolution::Quit,
+            QuitChoice::Stay => QuitResolution::Stay,
+            QuitChoice::View => QuitResolution::View,
+        };
+        self.settled = Some(res);
+        Some(res)
+    }
+
+    pub fn on_timeout(&mut self) -> Option<QuitResolution> {
+        if self.settled.is_some() || self.shown {
+            return None;
+        }
+        self.settled = Some(QuitResolution::Unavailable);
+        self.settled
+    }
+
+    pub fn on_closed(&mut self) -> Option<QuitResolution> {
+        if self.settled.is_some() {
+            return None;
+        }
+        self.settled = Some(QuitResolution::Stay);
+        self.settled
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateQuiescenceHandshake {
+    nonce: Option<String>,
+    resumed: bool,
+    startup_ready: bool,
+}
+
+impl UpdateQuiescenceHandshake {
+    pub fn begin(&mut self, nonce: impl Into<String>) -> Result<(), &'static str> {
+        if self.nonce.is_some() {
+            return Err("Update preparation is already in progress.");
+        }
+        let nonce = nonce.into();
+        if nonce.is_empty() {
+            return Err("Missing update preparation nonce.");
+        }
+        self.nonce = Some(nonce);
+        self.resumed = false;
+        Ok(())
+    }
+
+    /// Handles `host:updatePrepared` (`{ nonce, ok }`).
+    pub fn on_prepared(&mut self, nonce: &str, ok: bool) -> Option<Result<(), &'static str>> {
+        if self.nonce.as_deref() != Some(nonce) {
+            return None;
+        }
+        if ok {
+            Some(Ok(()))
+        } else {
+            self.resume();
+            Some(Err(
+                "Save or discard open drafts and settings, finish pending work, and retry the update.",
+            ))
+        }
+    }
+
+    pub fn on_timeout(&mut self) -> Result<(), &'static str> {
+        self.resume();
+        Err("The application did not confirm it is safe to restart. Update cancelled.")
+    }
+
+    /// Emits `host:updateResume` at most once per preparation cycle.
+    pub fn resume(&mut self) -> Option<String> {
+        let nonce = self.nonce.take()?;
+        if self.resumed {
+            return None;
+        }
+        self.resumed = true;
+        Some(nonce)
+    }
+
+    /// Handles `host:updateStartupReady` from the main shell frame on update launches.
+    pub fn mark_startup_ready(&mut self) {
+        self.startup_ready = true;
+    }
+
+    pub fn startup_ready(&self) -> bool {
+        self.startup_ready
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +458,26 @@ mod tests {
             run(Event::StartUpdate { aborted: false }),
             Some(Decision::Prompt)
         );
+    }
+
+    #[test]
+    fn quit_prompt_and_update_quiescence_reject_wrong_nonce_and_emit_resume_once() {
+        let mut quit = QuitPromptHandshake::start("n1").unwrap();
+        assert!(!quit.on_shown("wrong"));
+        assert!(quit.on_shown("n1"));
+        assert_eq!(quit.on_timeout(), None);
+        assert_eq!(
+            quit.on_choice("n1", QuitChoice::View),
+            Some(QuitResolution::View)
+        );
+        assert_eq!(quit.on_choice("n1", QuitChoice::Quit), None);
+
+        let mut update = UpdateQuiescenceHandshake::default();
+        update.begin("u1").unwrap();
+        assert_eq!(update.on_prepared("other", true), None);
+        assert!(update.on_prepared("u1", false).unwrap().is_err());
+        assert_eq!(update.resume(), None);
+        update.mark_startup_ready();
+        assert!(update.startup_ready());
     }
 }

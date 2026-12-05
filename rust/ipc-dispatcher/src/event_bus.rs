@@ -1,0 +1,276 @@
+use std::collections::{HashMap, VecDeque};
+
+use morrow_ipc_bridge::{EventChannel, Surface};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{Rejection, Window};
+
+pub const MAX_EVENT_QUEUE: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DocumentId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SubscriptionId(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedEvent {
+    pub subscription_id: SubscriptionId,
+    pub channel: &'static str,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishOutcome {
+    pub queued: usize,
+    pub dropped: usize,
+}
+
+struct DocumentState {
+    surface: Surface,
+    generation: u64,
+    disposed: bool,
+    subscriptions: Vec<(SubscriptionId, EventChannel)>,
+    queue: VecDeque<QueuedEvent>,
+}
+
+pub struct EventBus {
+    next_doc: u64,
+    next_sub: u64,
+    documents: HashMap<DocumentId, DocumentState>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self {
+            next_doc: 1,
+            next_sub: 1,
+            documents: HashMap::new(),
+        }
+    }
+}
+
+impl EventBus {
+    pub fn bind_document(&mut self, window: Window) -> DocumentId {
+        let id = DocumentId(self.next_doc);
+        self.next_doc = self.next_doc.saturating_add(1);
+        let surface = match window {
+            Window::AiSetup => Surface::AiSetup,
+            Window::ReceiptPdf => Surface::ReceiptPdf,
+            _ => Surface::Renderer,
+        };
+        self.documents.insert(
+            id,
+            DocumentState {
+                surface,
+                generation: 0,
+                disposed: false,
+                subscriptions: Vec::new(),
+                queue: VecDeque::new(),
+            },
+        );
+        id
+    }
+
+    pub fn is_active(&self, doc: DocumentId) -> bool {
+        self.documents
+            .get(&doc)
+            .is_some_and(|state| !state.disposed)
+    }
+
+    pub fn navigation_generation(&self, doc: DocumentId) -> Option<u64> {
+        self.documents
+            .get(&doc)
+            .filter(|state| !state.disposed)
+            .map(|state| state.generation)
+    }
+
+    pub fn subscription_count(&self, doc: DocumentId) -> usize {
+        self.documents
+            .get(&doc)
+            .filter(|state| !state.disposed)
+            .map_or(0, |state| state.subscriptions.len())
+    }
+
+    /// Navigation clears all active subscriptions and undelivered events for the old document.
+    pub fn navigate_document(&mut self, doc: DocumentId) -> bool {
+        let Some(state) = self.documents.get_mut(&doc) else {
+            return false;
+        };
+        if state.disposed {
+            return false;
+        }
+        state.generation = state.generation.saturating_add(1);
+        state.subscriptions.clear();
+        state.queue.clear();
+        true
+    }
+
+    pub fn dispose_document(&mut self, doc: DocumentId) -> bool {
+        let Some(state) = self.documents.get_mut(&doc) else {
+            return false;
+        };
+        if state.disposed {
+            return false;
+        }
+        state.disposed = true;
+        state.subscriptions.clear();
+        state.queue.clear();
+        true
+    }
+
+    pub fn subscribe(
+        &mut self,
+        doc: DocumentId,
+        channel: &str,
+    ) -> Result<SubscriptionId, Rejection> {
+        let Some(state) = self.documents.get_mut(&doc) else {
+            return Err(Rejection::UnsupportedChannel);
+        };
+        if state.disposed {
+            return Err(Rejection::UnsupportedChannel);
+        }
+        let event = state
+            .surface
+            .subscribe(channel)
+            .map_err(|_| Rejection::UnsupportedChannel)?;
+        let sub_id = SubscriptionId(self.next_sub);
+        self.next_sub = self.next_sub.saturating_add(1);
+        state.subscriptions.push((sub_id, event));
+        Ok(sub_id)
+    }
+
+    pub fn unsubscribe(&mut self, doc: DocumentId, sub: SubscriptionId) -> bool {
+        let Some(state) = self.documents.get_mut(&doc) else {
+            return false;
+        };
+        let before = state.subscriptions.len();
+        state.subscriptions.retain(|(id, _)| *id != sub);
+        state.queue.retain(|queued| queued.subscription_id != sub);
+        state.subscriptions.len() != before
+    }
+
+    pub fn publish_to_document(
+        &mut self,
+        doc: DocumentId,
+        channel: &str,
+        data: Value,
+    ) -> Result<PublishOutcome, Rejection> {
+        let event = EventChannel::try_from(channel).map_err(|_| Rejection::UnsupportedChannel)?;
+        let Some(state) = self.documents.get_mut(&doc) else {
+            return Ok(PublishOutcome::default());
+        };
+        Ok(enqueue_for_state(state, event, &data))
+    }
+
+    pub fn broadcast(&mut self, channel: &str, data: Value) -> Result<PublishOutcome, Rejection> {
+        let event = EventChannel::try_from(channel).map_err(|_| Rejection::UnsupportedChannel)?;
+        let mut total = PublishOutcome::default();
+        for state in self.documents.values_mut() {
+            let outcome = enqueue_for_state(state, event, &data);
+            total.queued += outcome.queued;
+            total.dropped += outcome.dropped;
+        }
+        Ok(total)
+    }
+
+    pub fn drain(&mut self, doc: DocumentId) -> Vec<QueuedEvent> {
+        let Some(state) = self.documents.get_mut(&doc) else {
+            return Vec::new();
+        };
+        if state.disposed {
+            return Vec::new();
+        }
+        state.queue.drain(..).collect()
+    }
+}
+
+fn enqueue_for_state(
+    state: &mut DocumentState,
+    event: EventChannel,
+    data: &Value,
+) -> PublishOutcome {
+    if state.disposed || state.surface != Surface::Renderer {
+        return PublishOutcome::default();
+    }
+    let targets: Vec<SubscriptionId> = state
+        .subscriptions
+        .iter()
+        .filter_map(|(id, ch)| (*ch == event).then_some(*id))
+        .collect();
+    let mut outcome = PublishOutcome::default();
+    for subscription_id in targets {
+        if state.queue.len() >= MAX_EVENT_QUEUE {
+            state.queue.pop_front();
+            outcome.dropped += 1;
+        }
+        state.queue.push_back(QueuedEvent {
+            subscription_id,
+            channel: event.as_str(),
+            data: data.clone(),
+        });
+        outcome.queued += 1;
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn event_bus_enforces_disposer_navigation_cleanup_and_queue_bounds() {
+        let mut bus = EventBus::default();
+        let main = bus.bind_document(Window::Main);
+        let setup = bus.bind_document(Window::AiSetup);
+
+        assert_eq!(
+            bus.subscribe(setup, "mail:bodyUpdated"),
+            Err(Rejection::UnsupportedChannel)
+        );
+        assert_eq!(
+            bus.subscribe(main, "mail:unknown"),
+            Err(Rejection::UnsupportedChannel)
+        );
+
+        let sub1 = bus.subscribe(main, "mail:bodyUpdated").unwrap();
+        let sub2 = bus.subscribe(main, "mail:bodyUpdated").unwrap();
+        assert_eq!(bus.subscription_count(main), 2);
+        assert!(bus.unsubscribe(main, sub1));
+        assert!(!bus.unsubscribe(main, sub1));
+        assert_eq!(
+            bus.publish_to_document(main, "mail:bodyUpdated", json!({ "id": "m1" }))
+                .unwrap()
+                .queued,
+            1
+        );
+        let drained = bus.drain(main);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].subscription_id, sub2);
+
+        assert!(bus.navigate_document(main));
+        assert_eq!(bus.navigation_generation(main), Some(1));
+        assert_eq!(bus.subscription_count(main), 0);
+        assert_eq!(
+            bus.publish_to_document(main, "mail:bodyUpdated", json!({ "id": "m2" }))
+                .unwrap()
+                .queued,
+            0
+        );
+
+        let _sub3 = bus.subscribe(main, "host:updateState").unwrap();
+        for i in 0..=MAX_EVENT_QUEUE {
+            bus.publish_to_document(main, "host:updateState", json!(i))
+                .unwrap();
+        }
+        let bounded = bus.drain(main);
+        assert_eq!(bounded.len(), MAX_EVENT_QUEUE);
+        assert_eq!(bounded[0].data, json!(1));
+    }
+}
