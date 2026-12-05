@@ -2435,6 +2435,7 @@ fn parse_open_tag(html: &str, tag_start: usize) -> Option<ParsedOpenTag> {
     let mut rowspan = None;
 
     while pos < bytes.len() {
+        let iter_start = pos;
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
@@ -2513,6 +2514,9 @@ fn parse_open_tag(html: &str, tag_start: usize) -> Option<ParsedOpenTag> {
             "colspan" => colspan = Some(attr_value),
             "rowspan" => rowspan = Some(attr_value),
             _ => {}
+        }
+        if pos == iter_start {
+            pos += 1;
         }
     }
     None
@@ -3533,14 +3537,15 @@ mod tests {
         assert!(styled.contains("visible-d"));
         assert!(!styled.contains("display"));
 
-        // 2. Quoted '>' inside attributes must not break tag boundaries or leak attributes
+        // 2. Quoted '>' inside attributes and unquoted/malformed quotes must not break parsing or hang
         let quoted_gt = document::receipt_html(
-            &email(r#"<div title="a>b<script>" data-x='foo</p>>bar'>ok-quoted</div>"#),
+            &email(r#"<div title="a>b<script>" data-x='foo</p>>bar'>ok-quoted</div><div a=x"y>z">q1</div><div a"b>c">q2</div><div data-note=don't>ok-unquoted-apos</div>"#),
             "html",
             tokenize_simple_html,
         )
         .unwrap();
         assert!(quoted_gt.contains("<div>ok-quoted</div>"));
+        assert!(quoted_gt.contains("ok-unquoted-apos"));
         assert!(!quoted_gt.contains("data-x"));
         assert!(!quoted_gt.contains("script"));
 

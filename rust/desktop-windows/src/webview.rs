@@ -240,10 +240,10 @@ struct ReceiptWindow {
 
 struct ReceiptRenderWindow {
     generation: u64,
-    _webview: WebView,
+    webview: WebView,
     _window: Window,
     loaded: bool,
-    title: String,
+    title: Option<String>,
 }
 
 struct Reader {
@@ -627,10 +627,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             build_receipt_render_webview(render_context, &render_window, html, proxy.clone(), gen)?;
         Ok(ReceiptRenderWindow {
             generation: gen,
-            _webview: render_webview,
+            webview: render_webview,
             _window: render_window,
             loaded: false,
-            title: String::new(),
+            title: None,
         })
     };
     let open_receipt = |context: &mut WebContext,
@@ -786,12 +786,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(HostEvent::ReceiptRenderLoaded(gen)) => {
                 if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
-                    render.loaded = true;
+                    let probe_proxy = proxy.clone();
+                    if render
+                        .webview
+                        .evaluate_script_with_callback("document.title", move |raw| {
+                            let parsed = serde_json::from_str::<String>(&raw).unwrap_or(raw);
+                            let _ = probe_proxy
+                                .send_event(HostEvent::ReceiptRenderTitle(gen, parsed));
+                        })
+                        .is_err()
+                    {
+                        render.loaded = true;
+                    }
                 }
             }
             Event::UserEvent(HostEvent::ReceiptRenderTitle(gen, title)) => {
                 if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
-                    render.title = title;
+                    render.title = Some(title);
+                    render.loaded = true;
                 }
             }
             Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
@@ -986,7 +998,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     "pdfOpen": receipt.is_some(),
                                     "readersClosed": smoke_readers_closed,
                                     "renderLoaded": receipt_render.as_ref().is_some_and(|r| r.loaded),
-                                    "renderTitle": receipt_render.as_ref().map(|r| r.title.as_str()).unwrap_or(""),
+                                    "renderTitle": receipt_render.as_ref().and_then(|r| r.title.as_deref()).unwrap_or(""),
                                 }
                             }),
                             _ => unsupported(),
