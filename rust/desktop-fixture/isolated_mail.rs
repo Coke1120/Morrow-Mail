@@ -13,6 +13,8 @@ use std::{
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
+#[path = "snapshot_people.rs"]
+mod snapshot_people;
 const DB: &str = "mail.sqlite";
 const PENDING: &str =
     "Cannot open the mail snapshot. The mail journal needs replay before the mailbox can be read.";
@@ -159,6 +161,12 @@ impl IsolatedMail {
 
         if channel == "mail:readCachedBody" && self.is_checkpoint() {
             return read_cached_body(&db, payload, &accounts);
+        }
+        if matches!(channel, "mail:searchSender" | "mail:suggestRecipients") {
+            if !self.is_checkpoint() {
+                return Err("Unsupported channel");
+            }
+            return Ok(snapshot_people::invoke(&db, channel, payload, &accounts));
         }
 
         if !payload["accountId"].is_null() && !payload["accountId"].is_string() {
