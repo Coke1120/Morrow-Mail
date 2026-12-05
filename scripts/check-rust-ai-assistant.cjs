@@ -15,6 +15,7 @@ const { loadAgent } = require("./check-agent-learning-followups");
 const now = Date.parse("2026-12-05T09:00:00Z");
 const iso = value => new Date(value).toISOString();
 const owner = 1;
+const timelineElapsedMs = 350_000;
 const skillId = "morning-brief";
 const configuration = { authMode: "api_key", baseUrl: "https://ai.example.test/v1", model: "synthetic", apiKey: "fixture" };
 const model = {
@@ -90,6 +91,8 @@ async function timelineFixture(consent) {
   let document;
   const suggestions = {};
   let revision = "initial";
+  let clock = now;
+  let failGeneration = false;
   const db = {
     transaction: work => work(), timelineMessage: () => mail, messageById: () => mail,
     accountById: () => account, timelineThread: () => [mail],
@@ -104,9 +107,10 @@ async function timelineFixture(consent) {
     },
   };
   const service = createService({
-    db, consent, config: () => configuration, now: () => now, stamp: () => revision,
+    db, consent, config: () => configuration, now: () => clock, stamp: () => revision,
     identities: () => [account.email],
     complete: async messages => {
+      if (failGeneration) throw new Error("synthetic completion failure");
       const sources = JSON.parse(messages[1].content);
       const events = sources.map(source => {
         const semantic = { summary: "Planning notes shared.", open_actions: [], unclear: [] };
@@ -144,7 +148,30 @@ async function timelineFixture(consent) {
   await assert.rejects(service.invoke(owner, "timeline:generate", input(prepared)), { code: "timeline-manifest" });
   revision = "changed";
   await assert.rejects(check(), { code: "timeline-source-changed" });
-  return { document, receipt, suggestions, unchanged };
+  revision = "initial";
+  failGeneration = true;
+  const settledProofs = {};
+  for (const phase of ["failed", "cancelled"]) {
+    clock = now;
+    const prepared = await prepare();
+    let settle;
+    const terminal = new Promise(resolve => { settle = resolve; });
+    const { jobId } = await service.invoke(owner, "timeline:generate", input(prepared), event => {
+      if (["completed", "failed", "cancelled"].includes(event.phase)) settle(event);
+    });
+    clock = now + timelineElapsedMs;
+    if (phase === "cancelled") await service.invoke(owner, "timeline:cancel", { jobId });
+    assert.equal((await terminal).phase, phase);
+    const check = () => service.invoke(owner, "timeline:check", { manifestToken: prepared.manifestToken });
+    clock += 300_000;
+    const { valid } = await check();
+    assert.equal(valid, true);
+    clock++;
+    const expired = await check().then(() => null, error => error.code);
+    assert.equal(expired, "timeline-manifest");
+    settledProofs[phase] = { valid, expired };
+  }
+  return { document, receipt, suggestions, unchanged, settledProofs };
 }
 
 async function run() {
@@ -153,7 +180,7 @@ async function run() {
   process.env.MORROW_AI_CONFIG_DIR = directory;
   try {
     const { consent, scopes, persisted, revoked, switched } = scopeFixture(directory);
-    const { document, receipt, suggestions, unchanged } = await timelineFixture(consent);
+    const { document, receipt, suggestions, unchanged, settledProofs } = await timelineFixture(consent);
     const jobs = await jobsFixture();
     const agent = loadAgent({});
     const schedule = agent.setSkillSchedule({ skillId, kind: "interval", everyMinutes: 5 });
@@ -166,7 +193,7 @@ async function run() {
     assert.equal(Date.parse(stored.nextRunAt), due.getTime() + 300_000);
     await new Promise(resolve => setImmediate(resolve));
     const accounts = { "mail-1": "mailbox-1" };
-    const fixture = { now: due.getTime(), model, accounts, schedule: { everyMinutes: 5, paused: false, nextRunAt: due.getTime() }, document, suggestions, calls: receipt.calls };
+    const fixture = { now: due.getTime(), model, accounts, schedule: { everyMinutes: 5, paused: false, nextRunAt: due.getTime() }, document, suggestions, calls: receipt.calls, timeline_elapsed_ms: timelineElapsedMs };
     const processResult = spawnSync("cargo", ["run", "--quiet", "--locked", "--manifest-path", path.join(__dirname, "../rust/ai-assistant/Cargo.toml"), "--example", "paired_fixture"], {
       input: JSON.stringify(fixture), encoding: "utf8", timeout: 120_000,
     });
@@ -184,7 +211,7 @@ async function run() {
     const messages = Object.entries(accounts).map(([id, accountId]) => ({ id, accountId }));
     assert.deepEqual(output.result, agent.normalizeSkillResult(agent.CATALOG.find(skill => skill.id === "organize-inbox"), model, { messages }));
     assert.deepEqual(output.jobs, { ...jobs, duplicate: true });
-    assert.deepEqual(output.timeline, { wrongOwner: "timeline-manifest", replay: "timeline-manifest", unchanged, changed: "timeline-source-changed", unreviewed: "timeline-input", receipt, document });
+    assert.deepEqual(output.timeline, { wrongOwner: "timeline-manifest", replay: "timeline-manifest", unchanged, changed: "timeline-source-changed", unreviewed: "timeline-input", receipt, document, settledProofs });
     console.log("rust-ai-assistant-ok: consent and scopes, persisted settings and cadence, Agent output, suspension and background work, Timeline receipt");
   } finally {
     if (previous === undefined) delete process.env.MORROW_AI_CONFIG_DIR;

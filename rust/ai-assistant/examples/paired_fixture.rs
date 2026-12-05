@@ -19,6 +19,7 @@ struct Fixture {
     document: Value,
     suggestions: BTreeMap<Uuid, morrow_ai_assistant::EventSummary>,
     calls: u32,
+    timeline_elapsed_ms: u64,
 }
 
 fn allows(ai: &Assistant, scope: Scope, background: bool) -> bool {
@@ -57,14 +58,14 @@ fn main() {
         Err(Error::Suspended)
     );
     let can_drain = ai.check(1, brain).is_ok();
-    ai.finish(1, brain, None).unwrap();
+    ai.finish(1, brain, input.now, false).unwrap();
     let drained = ai.pending();
     ai.resume();
     let skill = ai
         .start_due(1, JobKind::Agent("morning-brief".into()), input.now)
         .unwrap()
         .unwrap();
-    ai.finish(1, skill, Some(input.now)).unwrap();
+    ai.finish(1, skill, input.now, true).unwrap();
     drop(ai);
 
     let mut ai = Assistant::open(root.path(), connection).unwrap();
@@ -111,7 +112,7 @@ fn main() {
             1,
             Selection {
                 revision,
-                messages,
+                messages: messages.clone(),
                 omitted: 0,
                 case: false,
             },
@@ -170,7 +171,7 @@ fn main() {
         .unwrap();
     let mut receipt = serde_json::to_value(receipt).unwrap();
     receipt.as_object_mut().unwrap().remove("jobId");
-    ai.finish(1, timeline, Some(input.now)).unwrap();
+    ai.finish(1, timeline, input.now, true).unwrap();
     let unchanged = ai
         .check_timeline_source(1, manifest, revision, input.now)
         .is_ok();
@@ -182,6 +183,39 @@ fn main() {
         .check_timeline_source(1, manifest, Uuid::new_v4(), input.now)
         .unwrap_err()
         .code();
+
+    let mut settled_proofs = serde_json::Map::new();
+    for phase in ["failed", "cancelled"] {
+        let capture = ai
+            .prepare_timeline(
+                1,
+                Selection {
+                    revision,
+                    messages: messages.clone(),
+                    omitted: 0,
+                    case: false,
+                },
+                input.now,
+            )
+            .unwrap();
+        let job = ai
+            .start_timeline(1, capture, revision, true, true, input.now)
+            .unwrap();
+        let finished_at = input.now + input.timeline_elapsed_ms;
+        if phase == "cancelled" {
+            ai.cancel(1, job).unwrap();
+        }
+        ai.finish(1, job, finished_at, false).unwrap();
+        let expires_at = finished_at + 300_000;
+        let valid = ai
+            .check_timeline_source(1, capture, revision, expires_at)
+            .is_ok();
+        let expired = ai
+            .check_timeline_source(1, capture, revision, expires_at + 1)
+            .err()
+            .map(|error| error.code());
+        settled_proofs.insert(phase.into(), json!({ "valid": valid, "expired": expired }));
+    }
 
     ai.revoke_background().unwrap();
     drop(ai);
@@ -202,7 +236,7 @@ fn main() {
         json!({
             "scopes": scopes, "settings": settings, "result": result, "revoked": revoked, "switched": switched,
             "jobs": { "duplicate": duplicate, "pending": pending, "blocked": blocked, "canDrain": can_drain, "drained": drained },
-            "timeline": { "wrongOwner": wrong_owner, "replay": replay, "unchanged": unchanged, "changed": changed, "unreviewed": unreviewed, "receipt": receipt, "document": document },
+            "timeline": { "wrongOwner": wrong_owner, "replay": replay, "unchanged": unchanged, "changed": changed, "unreviewed": unreviewed, "receipt": receipt, "document": document, "settledProofs": settled_proofs },
         })
     );
 }

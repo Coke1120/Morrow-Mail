@@ -441,28 +441,33 @@ impl Assistant {
         }
     }
 
-    /// Settle failed or cancelled work too, so suspend can drain.
-    pub fn finish(&mut self, owner: u64, id: Uuid, success_at: Option<u64>) -> Result<()> {
+    /// Settle every terminal outcome at the time the work ended.
+    pub fn finish(
+        &mut self,
+        owner: u64,
+        id: Uuid,
+        finished_at: u64,
+        succeeded: bool,
+    ) -> Result<()> {
         let job = self.job(owner, id)?;
-        if let Some(now) = success_at {
-            if let Err(error) = self.check(owner, id) {
-                self.jobs.remove(&id);
-                return Err(error);
-            }
-            if job.kind == JobKind::Brain {
-                // Keep the first completion time until the settings write succeeds.
-                let job = self.jobs.get_mut(&id).ok_or(Error::NotFound)?;
-                let completed_at = *job.brain_success_at.get_or_insert(now);
-                self.save(|settings| {
-                    settings.brain_success_at = settings.brain_success_at.max(Some(completed_at));
-                })?;
-            }
+        let result = if succeeded {
+            self.check(owner, id)
+        } else {
+            Ok(())
+        };
+        if succeeded && result.is_ok() && job.kind == JobKind::Brain {
+            // Keep the first completion time until the settings write succeeds.
+            let job = self.jobs.get_mut(&id).ok_or(Error::NotFound)?;
+            let completed_at = *job.brain_success_at.get_or_insert(finished_at);
+            self.save(|settings| {
+                settings.brain_success_at = settings.brain_success_at.max(Some(completed_at));
+            })?;
         }
         let job = self.jobs.remove(&id).ok_or(Error::NotFound)?;
-        if let (Some(timeline), Some(now)) = (job.timeline, success_at) {
-            self.settle_timeline_source(&timeline, now);
+        if let Some(timeline) = job.timeline {
+            self.settle_timeline_source(&timeline, finished_at);
         }
-        Ok(())
+        result
     }
 
     pub fn pending(&self) -> usize {

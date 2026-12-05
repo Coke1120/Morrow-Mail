@@ -27,11 +27,11 @@ fn failed_revocation_closes_admission_and_room_stays_locked() {
     let path = dir.path().join("assistant-settings.json");
     fs::rename(&path, dir.path().join("saved-settings")).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(matches!(ai.finish(1, job, Some(42)), Err(Error::Io(_))));
+    assert!(matches!(ai.finish(1, job, 42, true), Err(Error::Io(_))));
     assert!(ai.revoke_background().is_err());
     assert!(!ai.status().background);
     assert!(matches!(ai.check(1, job), Err(Error::Consent)));
-    assert!(matches!(ai.finish(1, job, Some(42)), Err(Error::Consent)));
+    assert!(matches!(ai.finish(1, job, 42, true), Err(Error::Consent)));
     assert_eq!(ai.pending(), 0);
 
     fs::remove_dir(path).unwrap();
@@ -98,7 +98,7 @@ fn timeline_requires_owner_source_consent_and_one_use_review() {
     ));
     assert!(matches!(ai.check(1, job), Err(Error::Consent)));
     assert_eq!(ai.suspend(), 1);
-    ai.finish(1, job, None).unwrap();
+    ai.finish(1, job, 0, false).unwrap();
     assert_eq!(ai.pending(), 0);
 }
 
@@ -122,7 +122,7 @@ fn completed_timeline_source_proof_is_owner_bound_and_expires() {
     let job = ai
         .start_timeline(1, capture, revision, true, true, 0)
         .unwrap();
-    ai.finish(1, job, Some(350_000)).unwrap();
+    ai.finish(1, job, 350_000, true).unwrap();
     assert_eq!(ai.pending(), 0);
     ai.check_timeline_source(1, capture, revision, 650_000)
         .unwrap();
@@ -148,12 +148,12 @@ fn brain_success_write_can_retry_with_original_time_or_be_cancelled() {
     let path = dir.path().join("assistant-settings.json");
     let job = start(&mut ai);
     fs::create_dir(&path).unwrap();
-    assert!(matches!(ai.finish(1, job, Some(42)), Err(Error::Io(_))));
+    assert!(matches!(ai.finish(1, job, 42, true), Err(Error::Io(_))));
     assert_eq!(ai.pending(), 1);
     assert_eq!(ai.brain_due(), Some(0));
 
     fs::remove_dir(&path).unwrap();
-    ai.finish(1, job, Some(100)).unwrap();
+    ai.finish(1, job, 100, true).unwrap();
     assert_eq!(ai.pending(), 0);
     let due = next_brain_due(Cadence::Daily, Some(42), None);
     assert_eq!(ai.brain_due(), due);
@@ -164,11 +164,11 @@ fn brain_success_write_can_retry_with_original_time_or_be_cancelled() {
     let job = start(&mut ai);
     fs::rename(&path, dir.path().join("saved-settings")).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(matches!(ai.finish(1, job, Some(200)), Err(Error::Io(_))));
+    assert!(matches!(ai.finish(1, job, 200, true), Err(Error::Io(_))));
     ai.cancel(1, job).unwrap();
     fs::remove_dir(&path).unwrap();
     fs::rename(dir.path().join("saved-settings"), &path).unwrap();
-    assert!(matches!(ai.finish(1, job, Some(300)), Err(Error::Consent)));
+    assert!(matches!(ai.finish(1, job, 300, true), Err(Error::Consent)));
     assert_eq!(ai.pending(), 0);
     assert_eq!(ai.brain_due(), due);
 }
