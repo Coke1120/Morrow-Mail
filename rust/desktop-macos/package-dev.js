@@ -6,6 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { bundle } = require("../../scripts/bundle-mcp");
 const { generateFeatureCatalog } = require("../../scripts/check-boot-path/feature-catalog");
+const { parseCargoBuild, copyCrateLicenses } = require("../../scripts/rust-crate-licenses");
 
 const root = path.resolve(__dirname, "../..");
 const target = "aarch64-apple-darwin";
@@ -23,8 +24,7 @@ function build(crate, binaries, macos, licenses) {
   const manifest = path.join("rust", crate, "Cargo.toml");
   const shared = ["--locked", "--manifest-path", manifest];
   const output = run("cargo", "build", ...shared, "--release", "--target", target, "--bins", "--message-format=json");
-  const messages = output.trim().split("\n").map(line => JSON.parse(line));
-  const artifacts = messages.filter(item => item.reason === "compiler-artifact");
+  const { messages, artifacts } = parseCargoBuild(output);
   for (const name of binaries) {
     const binary = artifacts.find(item => item.target.name === name && item.executable);
     const executable = binary?.executable;
@@ -37,20 +37,7 @@ function build(crate, binaries, macos, licenses) {
     copy(path.join(host.out_dir, "morrow-webview"), path.join(macos, "morrow-webview"));
   }
 
-  const { packages } = JSON.parse(run("cargo", "metadata", ...shared, "--format-version", "1", "--filter-platform", target));
-  const built = new Set(artifacts.map(item => item.package_id));
-  for (const item of packages.filter(pkg => pkg.source && built.has(pkg.id))) {
-    const source = path.dirname(item.manifest_path);
-    const destination = path.join(licenses, `${item.name}-${item.version}`);
-    const files = new Set(fs.readdirSync(source).filter(name => /^(license|copying|copyright|notice)/i.test(name)));
-    if (item.license_file) files.add(item.license_file);
-    if (!files.size || (!item.license && !item.license_file)) throw new Error(`Missing license for ${item.name}`);
-    for (const file of files) copy(path.join(source, file), path.join(destination, path.basename(file)));
-    fs.writeFileSync(path.join(destination, "package-license.txt"), `${item.name} ${item.version}: ${item.license ?? item.license_file}\n`);
-    if (item.name === "libsqlite3-sys") {
-      fs.appendFileSync(path.join(destination, "package-license.txt"), "Bundled SQLite core: public domain (https://sqlite.org/copyright.html).\n");
-    }
-  }
+  copyCrateLicenses(run, shared, target, artifacts, licenses);
 }
 
 if (process.platform !== "darwin" || process.arch !== "arm64" || process.argv.length !== 3 || !process.argv[2].endsWith(".zip")) {
