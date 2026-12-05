@@ -83,7 +83,7 @@ pub fn error_message(error: &ErrorEvidence<'_>, secret: &str, yahoo_auth: bool) 
     if contains(&["certificate", "self signed", "unable_to_verify"]) {
         return "The server certificate could not be verified.".into();
     }
-    if contains(&["timeout", "econnreset", "econnrefused", "greeting"]) {
+    if contains(&["timeout", "etimedout", "econnreset", "econnrefused", "greeting"]) {
         return "Could not reach the mail server.".into();
     }
     let text = compact();

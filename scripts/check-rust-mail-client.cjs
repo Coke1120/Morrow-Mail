@@ -299,7 +299,7 @@ async function imapCases() {
     [{ gmailDiagnostic: { category: 'quota' } }], [{ gmailDiagnostic: [], responseCode: 'LIMIT' }],
     [{ message: 'LOGIN failed and timeout' }, '', true], [{ authenticationFailed: true, message: 'test' }],
     [{ message: 'getaddrinfo certificate' }], [{ responseText: 'self signed certificate' }],
-    [{ message: 'Greeting timed out' }], [{ message: '   ' }],
+    [{ message: 'Greeting timed out' }], [{ message: 'connect ETIMEDOUT 192.0.2.1:993' }], [{ message: '   ' }],
     [{ code: 'needs_auth', message: 'before SYNTHETIC\r\n\uFEFFafter' }, 'SYNTHETIC'],
     [{ message: '界'.repeat(281) }], [{ code: 'oauth_not_ready' }],
   ]) {
