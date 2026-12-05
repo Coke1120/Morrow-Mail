@@ -228,12 +228,22 @@ enum HostEvent {
     Bridge(Source, Option<u64>, String),
     ReaderTitle(u64, String),
     ComposeLoad(u64, PageLoadEvent),
+    ReceiptRenderLoaded(u64),
+    ReceiptRenderTitle(u64, String),
 }
 
 struct ReceiptWindow {
     generation: u64,
     webview: WebView,
     window: Window,
+}
+
+struct ReceiptRenderWindow {
+    generation: u64,
+    _webview: WebView,
+    _window: Window,
+    loaded: bool,
+    title: String,
 }
 
 struct Reader {
@@ -268,6 +278,13 @@ impl ComposeWindow {
     }
 }
 
+fn locked_webview<'a>(context: &'a mut WebContext) -> WebViewBuilder<'a> {
+    WebViewBuilder::new_with_web_context(context)
+        .with_browser_accelerator_keys(false)
+        .with_devtools(false)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+}
+
 fn build_webview(
     context: &mut WebContext,
     window: &Window,
@@ -287,16 +304,13 @@ fn build_webview(
     let navigated = Cell::new(false);
     let title_proxy = proxy.clone();
     let load_proxy = proxy.clone();
-    let builder = WebViewBuilder::new_with_web_context(context)
+    let builder = locked_webview(context)
         .with_https_scheme(true)
-        .with_browser_accelerator_keys(false)
-        .with_devtools(false)
         .with_custom_protocol("morrow".into(), move |_, request| {
             asset_response(&root, request)
         })
         .with_initialization_script(preload)
         .with_navigation_handler(move |url| url == entry && (!receipt || !navigated.replace(true)))
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_document_title_changed_handler(move |title| {
             if let Source::Reader(generation) = source {
                 let _ = title_proxy.send_event(HostEvent::ReaderTitle(generation, title));
@@ -327,6 +341,35 @@ fn build_webview(
     } else {
         builder.build(window)
     }
+}
+
+/// Build an isolated receipt-HTML rendering WebView2 with JavaScript disabled (`SetIsScriptEnabled(false)`).
+fn build_receipt_render_webview(
+    context: &mut WebContext,
+    window: &Window,
+    html: &str,
+    proxy: EventLoopProxy<HostEvent>,
+    generation: u64,
+) -> wry::Result<WebView> {
+    let loaded = Cell::new(false);
+    let title_proxy = proxy.clone();
+    locked_webview(context)
+        .with_javascript_disabled()
+        .with_incognito(true)
+        .with_focused(false)
+        .with_visible(false)
+        .with_navigation_handler(move |url| url == "about:blank" && !loaded.replace(true))
+        .with_download_started_handler(|_, _| false)
+        .with_document_title_changed_handler(move |title| {
+            let _ = title_proxy.send_event(HostEvent::ReceiptRenderTitle(generation, title));
+        })
+        .with_on_page_load_handler(move |event, _| {
+            if matches!(event, PageLoadEvent::Finished) {
+                let _ = proxy.send_event(HostEvent::ReceiptRenderLoaded(generation));
+            }
+        })
+        .with_html(html)
+        .build(window)
 }
 
 fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Result<()> {
@@ -529,6 +572,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .tempdir()?;
     println!("WebView2 fixture profile: {}", profile.path().display());
     let mut context = WebContext::new(Some(profile.path().to_owned()));
+    let render_profile = tempfile::Builder::new()
+        .prefix("morrow-webview2-receipt-")
+        .tempdir()?;
+    let mut render_context = WebContext::new(Some(render_profile.path().to_owned()));
     let proxy = event_loop.create_proxy();
     let writer_script;
     let smoke_script = if live_smoke {
@@ -559,6 +606,33 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut translate_windows = HashMap::<u64, TranslateWindow>::new();
     let mut receipts = ReceiptWindows::default();
     let mut receipt = None;
+    let mut receipt_render: Option<ReceiptRenderWindow> = None;
+    let mut render_generation = 0u64;
+    let open_receipt_render = |render_context: &mut WebContext,
+                               target: &EventLoopWindowTarget<HostEvent>,
+                               render_generation: &mut u64,
+                               html: &str|
+     -> Result<ReceiptRenderWindow, Box<dyn std::error::Error>> {
+        *render_generation = render_generation
+            .checked_add(1)
+            .ok_or("Receipt render overflow")?;
+        let gen = *render_generation;
+        let render_window = WindowBuilder::new()
+            .with_owner_window(window.hwnd())
+            .with_visible(false)
+            .with_title("Receipt render")
+            .with_inner_size(LogicalSize::new(794, 1123))
+            .build(target)?;
+        let render_webview =
+            build_receipt_render_webview(render_context, &render_window, html, proxy.clone(), gen)?;
+        Ok(ReceiptRenderWindow {
+            generation: gen,
+            _webview: render_webview,
+            _window: render_window,
+            loaded: false,
+            title: String::new(),
+        })
+    };
     let open_receipt = |context: &mut WebContext,
                         target: &EventLoopWindowTarget<HostEvent>,
                         receipts: &mut ReceiptWindows,
@@ -655,6 +729,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } if window_id == window.id() => {
                 save_window_state(&window, WindowKind::Main, &backend);
+                drop(receipt_render.take());
                 close_reader(&mut reader, &mut backend);
                 close_receipt(&mut receipt, &mut receipts, &mut backend);
                 shell_closed = true;
@@ -707,6 +782,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(HostEvent::ReaderTitle(generation, title)) => {
                 if let Some(child) = reader.as_ref().filter(|child| child.generation == generation) {
                     child.window.set_title(&title);
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptRenderLoaded(gen)) => {
+                if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
+                    render.loaded = true;
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptRenderTitle(gen, title)) => {
+                if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
+                    render.title = title;
                 }
             }
             Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
@@ -860,13 +945,48 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let acct = payload["accountId"].as_str().unwrap_or_default();
                                 let email = payload["emailId"].as_str().unwrap_or_default();
                                 let pres = payload["presentation"].as_str().unwrap_or("plain");
-                                live.prepare_receipt_pdf(acct, email, pres)
+                                let prepared = live.prepare_receipt_pdf(acct, email, pres);
+                                if let Some(html) = prepared["value"]["html"].as_str() {
+                                    drop(receipt_render.take());
+                                    match open_receipt_render(
+                                        &mut render_context,
+                                        target,
+                                        &mut render_generation,
+                                        html,
+                                    ) {
+                                        Ok(render) => {
+                                            receipt_render = Some(render);
+                                            prepared
+                                        }
+                                        Err(error) => json!({ "error": error.to_string() }),
+                                    }
+                                } else {
+                                    prepared
+                                }
+                            }
+                            ("checkReceiptRenderScriptDisabled", Backend::Live(_)) => {
+                                drop(receipt_render.take());
+                                let hostile = "<!doctype html><html><head><title>clean</title></head><body><script>document.title='executed';</script><img src=\"x\" onerror=\"document.title='executed'\"><p>inert</p></body></html>";
+                                match open_receipt_render(
+                                    &mut render_context,
+                                    target,
+                                    &mut render_generation,
+                                    hostile,
+                                ) {
+                                    Ok(render) => {
+                                        receipt_render = Some(render);
+                                        json!({ "value": true })
+                                    }
+                                    Err(error) => json!({ "error": error.to_string() }),
+                                }
                             }
                             ("receiptState", Backend::Live(_)) => json!({
                                 "value": {
                                     "readerOpen": reader.is_some(),
                                     "pdfOpen": receipt.is_some(),
                                     "readersClosed": smoke_readers_closed,
+                                    "renderLoaded": receipt_render.as_ref().is_some_and(|r| r.loaded),
+                                    "renderTitle": receipt_render.as_ref().map(|r| r.title.as_str()).unwrap_or(""),
                                 }
                             }),
                             _ => unsupported(),
@@ -1055,12 +1175,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     });
+    drop(receipt_render);
     drop(receipt);
     drop(translate_windows);
     drop(compose_windows);
     drop(reader);
     drop(webview);
     drop(window);
+    drop(render_context);
+    drop(render_profile);
     drop(context);
 
     if exit_code != 0 {

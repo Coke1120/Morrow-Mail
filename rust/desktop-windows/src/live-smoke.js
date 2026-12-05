@@ -233,12 +233,25 @@ await morrow.invoke("compose:smokeWindow", { id: composeWin.id, close: true });
 await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: composeWin.id })) === null,
   "Compose window did not close");
 
-// 6. Open Reader window (ZIP preview + local link) and inert Receipt PDF HTML + WebView2 preview
+// 6. Open Reader window (ZIP preview + local link) and inert Receipt PDF HTML + script-disabled WebView2 render + WebView2 preview
 const receiptHtml = await morrow.invoke("live:smokeWindowAction", {
   action: "prepareReceiptHtml", accountId: "syn-live", emailId: "msg-1", presentation: "plain",
 });
 assert(typeof receiptHtml?.html === "string" && receiptHtml.html.includes("Quarterly Invoice"),
   "Live inert receipt HTML generation failed");
+await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.renderLoaded === true,
+  "Script-disabled receipt render WebView2 did not finish loading");
+
+const renderScriptCheck = await morrow.invoke("live:smokeWindowAction", {
+  action: "checkReceiptRenderScriptDisabled",
+});
+assert(renderScriptCheck === true, "Failed to open script-disabled receipt render check");
+const renderState = await wait(async () => {
+  const state = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+  return state?.renderLoaded === true ? state : null;
+}, "Script-disabled receipt render check did not finish");
+assert(renderState.renderTitle === "clean",
+  `Receipt render WebView2 executed JavaScript unexpectedly (title=${renderState.renderTitle})`);
 
 const openedReader = await morrow.openReaderWindow({ accountId: "syn-live", messageId: "msg-1" });
 assert(openedReader?.ok === true, "Failed to open Reader window");
