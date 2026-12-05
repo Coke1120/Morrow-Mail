@@ -231,6 +231,42 @@ enum HostEvent {
     ReceiptRenderLoaded(u64),
     ReceiptRenderTitle(u64, String),
     ReceiptRenderProbe(u64, String),
+    ReceiptRenderProbeError(u64, String),
+}
+
+struct ReceiptProbeGuard {
+    proxy: EventLoopProxy<HostEvent>,
+    generation: u64,
+    completed: std::sync::atomic::AtomicBool,
+}
+
+impl ReceiptProbeGuard {
+    fn new(proxy: EventLoopProxy<HostEvent>, generation: u64) -> Self {
+        Self {
+            proxy,
+            generation,
+            completed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn complete(&self, raw: String) {
+        self.completed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self
+            .proxy
+            .send_event(HostEvent::ReceiptRenderProbe(self.generation, raw));
+    }
+}
+
+impl Drop for ReceiptProbeGuard {
+    fn drop(&mut self) {
+        if !self.completed.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = self.proxy.send_event(HostEvent::ReceiptRenderProbeError(
+                self.generation,
+                "WebView2 script probe dropped without result".to_owned(),
+            ));
+        }
+    }
 }
 
 struct ReceiptWindow {
@@ -245,6 +281,7 @@ struct ReceiptRenderWindow {
     _window: Window,
     loaded: bool,
     raw_probe: Option<String>,
+    probe_error: Option<String>,
     saw_executed_title: bool,
 }
 
@@ -360,7 +397,10 @@ fn build_receipt_render_webview(
         .with_incognito(true)
         .with_focused(false)
         .with_visible(false)
-        .with_navigation_handler(move |url| url == "about:blank" && !loaded.replace(true))
+        .with_navigation_handler(move |url| {
+            let first = !loaded.replace(true);
+            url == "about:blank" || (first && url.starts_with("data:text/html"))
+        })
         .with_download_started_handler(|_, _| false)
         .with_document_title_changed_handler(move |title| {
             let _ = title_proxy.send_event(HostEvent::ReceiptRenderTitle(generation, title));
@@ -633,6 +673,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             _window: render_window,
             loaded: false,
             raw_probe: None,
+            probe_error: None,
             saw_executed_title: false,
         })
     };
@@ -789,15 +830,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(HostEvent::ReceiptRenderLoaded(gen)) => {
                 if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
-                    let probe_proxy = proxy.clone();
-                    if render
+                    let probe_guard = ReceiptProbeGuard::new(proxy.clone(), gen);
+                    if let Err(error) = render
                         .webview
                         .evaluate_script_with_callback("document.title", move |raw| {
-                            let _ = probe_proxy
-                                .send_event(HostEvent::ReceiptRenderProbe(gen, raw));
+                            probe_guard.complete(raw);
                         })
-                        .is_err()
                     {
+                        render.probe_error = Some(error.to_string());
                         render.loaded = true;
                     }
                 }
@@ -812,6 +852,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(HostEvent::ReceiptRenderProbe(gen, raw)) => {
                 if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
                     render.raw_probe = Some(raw);
+                    render.loaded = true;
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptRenderProbeError(gen, error)) => {
+                if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
+                    render.probe_error.get_or_insert(error);
                     render.loaded = true;
                 }
             }
@@ -1008,14 +1054,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     "readersClosed": smoke_readers_closed,
                                     "renderLoaded": receipt_render.as_ref().is_some_and(|r| r.loaded),
                                     "renderScriptBlocked": receipt_render.as_ref().is_some_and(|r| {
-                                        r.loaded
-                                            && !r.saw_executed_title
-                                            && matches!(
-                                                r.raw_probe.as_deref(),
-                                                Some("" | "\"clean\"" | "null")
-                                            )
+                                        crate::live::receipt_render_script_blocked(
+                                            r.loaded,
+                                            r.saw_executed_title,
+                                            r.raw_probe.as_deref(),
+                                            r.probe_error.as_deref(),
+                                        )
                                     }),
-                                    "renderRawProbe": receipt_render.as_ref().and_then(|r| r.raw_probe.as_deref()).unwrap_or(""),
+                                    "renderRawProbe": receipt_render.as_ref().and_then(|r| r.raw_probe.as_deref()),
+                                    "renderProbeError": receipt_render.as_ref().and_then(|r| r.probe_error.as_deref()),
+                                    "renderSawExecutedTitle": receipt_render.as_ref().is_some_and(|r| r.saw_executed_title),
                                 }
                             }),
                             _ => unsupported(),

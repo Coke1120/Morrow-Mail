@@ -3018,6 +3018,21 @@ fn is_changelog_semver(text: &str) -> bool {
     )
 }
 
+pub(crate) fn receipt_render_script_blocked(
+    loaded: bool,
+    saw_executed_title: bool,
+    raw_probe: Option<&str>,
+    probe_error: Option<&str>,
+) -> bool {
+    if !loaded || saw_executed_title {
+        return false;
+    }
+    if let Some(raw) = raw_probe {
+        return matches!(raw, "" | "\"\"" | "\"clean\"" | "null");
+    }
+    probe_error.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3581,5 +3596,72 @@ mod tests {
         assert!(!rendered.contains("bad()"));
         assert!(rendered.contains("<pre>首行\r\n次行\n尾行</pre>"));
         assert!(rendered.contains("<p>1 &lt; 2 未閉合</p>"));
+    }
+
+    #[test]
+    fn receipt_render_script_blocked_handles_probe_results_errors_and_fail_closed() {
+        assert!(!receipt_render_script_blocked(
+            false,
+            false,
+            Some("\"clean\""),
+            None
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            true,
+            Some("\"clean\""),
+            None
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            true,
+            None,
+            Some("script disabled")
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"executed\""),
+            None
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"executed\""),
+            Some("ignored")
+        ));
+        assert!(!receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"other\""),
+            None
+        ));
+        assert!(!receipt_render_script_blocked(true, false, None, None));
+
+        assert!(receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"clean\""),
+            None
+        ));
+        assert!(receipt_render_script_blocked(
+            true,
+            false,
+            Some("\"\""),
+            None
+        ));
+        assert!(receipt_render_script_blocked(true, false, Some(""), None));
+        assert!(receipt_render_script_blocked(
+            true,
+            false,
+            Some("null"),
+            None
+        ));
+        assert!(receipt_render_script_blocked(
+            true,
+            false,
+            None,
+            Some("Script evaluation failed")
+        ));
     }
 }

@@ -251,7 +251,7 @@ const renderState = await wait(async () => {
   return state?.renderLoaded === true ? state : null;
 }, "Script-disabled receipt render check did not finish");
 assert(renderState.renderScriptBlocked === true,
-  `Receipt render WebView2 executed JavaScript unexpectedly (probe=${renderState.renderRawProbe})`);
+  `Receipt render WebView2 executed JavaScript unexpectedly (rawProbe=${JSON.stringify(renderState.renderRawProbe)}, probeError=${JSON.stringify(renderState.renderProbeError)}, sawExecutedTitle=${renderState.renderSawExecutedTitle})`);
 
 const openedReader = await morrow.openReaderWindow({ accountId: "syn-live", messageId: "msg-1" });
 assert(openedReader?.ok === true, "Failed to open Reader window");
