@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use morrow_ai_assistant::{Assistant, Connection, Error, JobKind, Selection};
+use morrow_ai_assistant::{
+    next_brain_due, Assistant, Cadence, Connection, Error, JobKind, Selection,
+};
 use std::fs;
 use uuid::Uuid;
 
@@ -25,6 +27,7 @@ fn failed_revocation_closes_admission_and_room_stays_locked() {
     let path = dir.path().join("assistant-settings.json");
     fs::rename(&path, dir.path().join("saved-settings")).unwrap();
     fs::create_dir(&path).unwrap();
+    assert!(matches!(ai.finish(1, job, Some(42)), Err(Error::Io(_))));
     assert!(ai.revoke_background().is_err());
     assert!(!ai.status().background);
     assert!(matches!(ai.check(1, job), Err(Error::Consent)));
@@ -89,8 +92,83 @@ fn timeline_requires_owner_source_consent_and_one_use_review() {
     ));
     assert!(matches!(ai.cancel(2, job), Err(Error::NotFound)));
     ai.close_owner(1);
+    assert!(matches!(
+        ai.check_timeline_source(1, capture, revision, 0),
+        Err(Error::Manifest)
+    ));
     assert!(matches!(ai.check(1, job), Err(Error::Consent)));
     assert_eq!(ai.suspend(), 1);
     ai.finish(1, job, None).unwrap();
     assert_eq!(ai.pending(), 0);
+}
+
+#[test]
+fn completed_timeline_source_proof_is_owner_bound_and_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ai = Assistant::open(dir.path(), connection()).unwrap();
+    let revision = Uuid::new_v4();
+    let capture = ai
+        .prepare_timeline(
+            1,
+            Selection {
+                revision,
+                messages: [(Uuid::new_v4(), Uuid::new_v4())].into(),
+                omitted: 0,
+                case: false,
+            },
+            0,
+        )
+        .unwrap();
+    let job = ai
+        .start_timeline(1, capture, revision, true, true, 0)
+        .unwrap();
+    ai.finish(1, job, Some(350_000)).unwrap();
+    assert_eq!(ai.pending(), 0);
+    ai.check_timeline_source(1, capture, revision, 650_000)
+        .unwrap();
+    assert!(matches!(
+        ai.check_timeline_source(2, capture, revision, 350_000),
+        Err(Error::Manifest)
+    ));
+    assert!(matches!(
+        ai.check_timeline_source(1, capture, revision, 650_001),
+        Err(Error::Manifest)
+    ));
+}
+
+#[test]
+fn brain_success_write_can_retry_with_original_time_or_be_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = connection();
+    let mut ai = Assistant::open(dir.path(), connection).unwrap();
+    let start = |ai: &mut Assistant| {
+        ai.start_manual(1, JobKind::Brain, ai.status().token)
+            .unwrap()
+    };
+    let path = dir.path().join("assistant-settings.json");
+    let job = start(&mut ai);
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(ai.finish(1, job, Some(42)), Err(Error::Io(_))));
+    assert_eq!(ai.pending(), 1);
+    assert_eq!(ai.brain_due(), Some(0));
+
+    fs::remove_dir(&path).unwrap();
+    ai.finish(1, job, Some(100)).unwrap();
+    assert_eq!(ai.pending(), 0);
+    let due = next_brain_due(Cadence::Daily, Some(42), None);
+    assert_eq!(ai.brain_due(), due);
+    drop(ai);
+    let mut ai = Assistant::open(dir.path(), connection).unwrap();
+    assert_eq!(ai.brain_due(), due);
+
+    let job = start(&mut ai);
+    fs::rename(&path, dir.path().join("saved-settings")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(ai.finish(1, job, Some(200)), Err(Error::Io(_))));
+    ai.cancel(1, job).unwrap();
+    fs::remove_dir(&path).unwrap();
+    fs::rename(dir.path().join("saved-settings"), &path).unwrap();
+    assert!(matches!(ai.finish(1, job, Some(300)), Err(Error::Consent)));
+    assert_eq!(ai.pending(), 0);
+    assert_eq!(ai.brain_due(), due);
 }

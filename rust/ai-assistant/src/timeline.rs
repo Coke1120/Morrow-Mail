@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const MANIFEST_MS: u64 = 300_000;
+const JOB_MS: u64 = 600_000;
 const MAX_MANIFESTS: usize = 8;
 const MAX_MESSAGES: usize = 1000;
 
@@ -21,10 +22,12 @@ pub(super) struct Manifest {
     pub owner: u64,
     consent: Uuid,
     expires: u64,
-    selection: Selection,
+    revision: Uuid,
+    selection: Option<Selection>, // Taken on admission, leaving only the source proof.
 }
 
 pub struct TimelineJob {
+    manifest: Uuid,
     selection: Selection,
 }
 
@@ -64,10 +67,41 @@ impl Assistant {
                 owner,
                 consent: self.consent,
                 expires: now.saturating_add(MANIFEST_MS),
-                selection,
+                revision: selection.revision,
+                selection: Some(selection),
             },
         );
         Ok(token)
+    }
+
+    fn timeline_manifest(
+        &self,
+        owner: u64,
+        token: Uuid,
+        current_revision: Uuid,
+        now: u64,
+    ) -> Result<&Manifest> {
+        let entry = self
+            .manifests
+            .get(&token)
+            .filter(|entry| entry.owner == owner && entry.expires >= now)
+            .ok_or(Error::Manifest)?;
+        if entry.revision != current_revision {
+            return Err(Error::SourceChanged);
+        }
+        Ok(entry)
+    }
+
+    /// Check the captured sources even after generation has settled.
+    pub fn check_timeline_source(
+        &self,
+        owner: u64,
+        token: Uuid,
+        current_revision: Uuid,
+        now: u64,
+    ) -> Result<()> {
+        self.timeline_manifest(owner, token, current_revision, now)?;
+        Ok(())
     }
 
     pub fn start_timeline(
@@ -79,15 +113,8 @@ impl Assistant {
         accept_partial: bool,
         now: u64,
     ) -> Result<Uuid> {
-        let entry = self
-            .manifests
-            .get(&token)
-            .filter(|entry| entry.owner == owner && entry.expires >= now)
-            .ok_or(Error::Manifest)?;
-        let selection = &entry.selection;
-        if selection.revision != current_revision {
-            return Err(Error::SourceChanged);
-        }
+        let entry = self.timeline_manifest(owner, token, current_revision, now)?;
+        let selection = entry.selection.as_ref().ok_or(Error::Manifest)?;
         if selection.case && !reviewed {
             return Err(Error::Invalid);
         }
@@ -101,16 +128,26 @@ impl Assistant {
         };
         self.authorize(entry.consent, scope, false)?;
         self.check_admission(&kind)?;
-        let entry = self.manifests.remove(&token).ok_or(Error::Manifest)?;
+        let entry = self.manifests.get_mut(&token).ok_or(Error::Manifest)?;
+        let selection = entry.selection.take().ok_or(Error::Manifest)?;
+        let consent = entry.consent;
+        entry.expires = now.saturating_add(JOB_MS + MANIFEST_MS);
         Ok(self.admit(
             owner,
             kind,
-            entry.consent,
+            consent,
             false,
             Some(TimelineJob {
-                selection: entry.selection,
+                manifest: token,
+                selection,
             }),
         ))
+    }
+
+    pub(super) fn settle_timeline_source(&mut self, timeline: &TimelineJob, now: u64) {
+        if let Some(entry) = self.manifests.get_mut(&timeline.manifest) {
+            entry.expires = now.saturating_add(MANIFEST_MS);
+        }
     }
 
     pub fn check_timeline(

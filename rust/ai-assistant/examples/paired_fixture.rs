@@ -125,15 +125,19 @@ fn main() {
     let timeline = ai
         .start_timeline(1, manifest, revision, true, true, input.now)
         .unwrap();
-    let replay = ai
-        .start_timeline(1, manifest, revision, true, true, input.now)
-        .unwrap_err()
-        .code();
-    let changed = ai
-        .check_timeline(1, timeline, Uuid::new_v4())
-        .err()
-        .unwrap()
-        .code();
+    assert_eq!(
+        ai.start_timeline(1, manifest, revision, true, true, input.now)
+            .unwrap_err()
+            .code(),
+        "timeline-manifest"
+    );
+    assert_eq!(
+        ai.check_timeline(1, timeline, Uuid::new_v4())
+            .err()
+            .unwrap()
+            .code(),
+        "timeline-source-changed"
+    );
     let mut envelope = input.document.clone();
     let metadata = envelope
         .as_object_mut()
@@ -167,6 +171,17 @@ fn main() {
     let mut receipt = serde_json::to_value(receipt).unwrap();
     receipt.as_object_mut().unwrap().remove("jobId");
     ai.finish(1, timeline, Some(input.now)).unwrap();
+    let unchanged = ai
+        .check_timeline_source(1, manifest, revision, input.now)
+        .is_ok();
+    let replay = ai
+        .start_timeline(1, manifest, revision, true, true, input.now)
+        .unwrap_err()
+        .code();
+    let changed = ai
+        .check_timeline_source(1, manifest, Uuid::new_v4(), input.now)
+        .unwrap_err()
+        .code();
 
     ai.revoke_background().unwrap();
     drop(ai);
@@ -187,7 +202,7 @@ fn main() {
         json!({
             "scopes": scopes, "settings": settings, "result": result, "revoked": revoked, "switched": switched,
             "jobs": { "duplicate": duplicate, "pending": pending, "blocked": blocked, "canDrain": can_drain, "drained": drained },
-            "timeline": { "wrongOwner": wrong_owner, "replay": replay, "changed": changed, "unreviewed": unreviewed, "receipt": receipt, "document": document },
+            "timeline": { "wrongOwner": wrong_owner, "replay": replay, "unchanged": unchanged, "changed": changed, "unreviewed": unreviewed, "receipt": receipt, "document": document },
         })
     );
 }

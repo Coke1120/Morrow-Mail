@@ -138,9 +138,13 @@ async function timelineFixture(consent) {
   assert.equal(jobId, start.jobId);
   assert.equal(receipt.phase, "completed");
   assert.equal(receipt.timelineId, document.timeline_id);
+  const check = () => service.invoke(owner, "timeline:check", { manifestToken: prepared.manifestToken });
+  const { valid: unchanged } = await check();
+  assert.equal(unchanged, true);
+  await assert.rejects(service.invoke(owner, "timeline:generate", input(prepared)), { code: "timeline-manifest" });
   revision = "changed";
-  await assert.rejects(service.invoke(owner, "timeline:check", { manifestToken: prepared.manifestToken }), { code: "timeline-source-changed" });
-  return { document, receipt, suggestions };
+  await assert.rejects(check(), { code: "timeline-source-changed" });
+  return { document, receipt, suggestions, unchanged };
 }
 
 async function run() {
@@ -149,7 +153,7 @@ async function run() {
   process.env.MORROW_AI_CONFIG_DIR = directory;
   try {
     const { consent, scopes, persisted, revoked, switched } = scopeFixture(directory);
-    const { document, receipt, suggestions } = await timelineFixture(consent);
+    const { document, receipt, suggestions, unchanged } = await timelineFixture(consent);
     const jobs = await jobsFixture();
     const agent = loadAgent({});
     const schedule = agent.setSkillSchedule({ skillId, kind: "interval", everyMinutes: 5 });
@@ -180,7 +184,7 @@ async function run() {
     const messages = Object.entries(accounts).map(([id, accountId]) => ({ id, accountId }));
     assert.deepEqual(output.result, agent.normalizeSkillResult(agent.CATALOG.find(skill => skill.id === "organize-inbox"), model, { messages }));
     assert.deepEqual(output.jobs, { ...jobs, duplicate: true });
-    assert.deepEqual(output.timeline, { wrongOwner: "timeline-manifest", replay: "timeline-manifest", changed: "timeline-source-changed", unreviewed: "timeline-input", receipt, document });
+    assert.deepEqual(output.timeline, { wrongOwner: "timeline-manifest", replay: "timeline-manifest", unchanged, changed: "timeline-source-changed", unreviewed: "timeline-input", receipt, document });
     console.log("rust-ai-assistant-ok: consent and scopes, persisted settings and cadence, Agent output, suspension and background work, Timeline receipt");
   } finally {
     if (previous === undefined) delete process.env.MORROW_AI_CONFIG_DIR;

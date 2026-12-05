@@ -181,6 +181,7 @@ struct Job {
     consent: Uuid,
     background: bool,
     cancelled: bool,
+    brain_success_at: Option<u64>,
     timeline: Option<TimelineJob>,
 }
 
@@ -366,6 +367,7 @@ impl Assistant {
                 background,
                 timeline,
                 cancelled: false,
+                brain_success_at: None,
             },
         );
         id
@@ -441,20 +443,24 @@ impl Assistant {
 
     /// Settle failed or cancelled work too, so suspend can drain.
     pub fn finish(&mut self, owner: u64, id: Uuid, success_at: Option<u64>) -> Result<()> {
-        let kind = self.job(owner, id)?.kind.clone();
-        let authorization = self.check(owner, id);
-        self.jobs.remove(&id);
+        let job = self.job(owner, id)?;
         if let Some(now) = success_at {
-            authorization?;
-            if kind == JobKind::Brain {
+            if let Err(error) = self.check(owner, id) {
+                self.jobs.remove(&id);
+                return Err(error);
+            }
+            if job.kind == JobKind::Brain {
+                // Keep the first completion time until the settings write succeeds.
+                let job = self.jobs.get_mut(&id).ok_or(Error::NotFound)?;
+                let completed_at = *job.brain_success_at.get_or_insert(now);
                 self.save(|settings| {
-                    settings.brain_success_at = Some(
-                        settings
-                            .brain_success_at
-                            .map_or(now, |previous| previous.max(now)),
-                    )
+                    settings.brain_success_at = settings.brain_success_at.max(Some(completed_at));
                 })?;
             }
+        }
+        let job = self.jobs.remove(&id).ok_or(Error::NotFound)?;
+        if let (Some(timeline), Some(now)) = (job.timeline, success_at) {
+            self.settle_timeline_source(&timeline, now);
         }
         Ok(())
     }
