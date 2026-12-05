@@ -1,0 +1,338 @@
+#![forbid(unsafe_code)]
+
+//! Read-only query planning for the existing mail postings index and FTS5 literals.
+
+// Keep MORROWJ1 encoding, durable acknowledgements, replay and the profile
+// lock in the existing storage backend. Electron must stop before Storage::open.
+pub use morrow_mail_storage::{Command, Storage, Value};
+
+use icu_casemap::CaseMapper;
+use icu_locid::langid;
+use icu_properties::{maps, GeneralCategoryGroup};
+use std::{collections::HashSet, fmt::Write};
+use unicode_normalization::UnicodeNormalization;
+
+const INDEX_CAP: usize = 4000;
+const QUERY_CAP: usize = 16;
+const TERM_LENGTH: usize = 80;
+const SCOPE_PROBE: u64 = 2048;
+const ACCOUNT_PROBE: u64 = 8192;
+const ACCOUNT_TERM_PROBE: u64 = 65536;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct InspectedTerms {
+    pub tokens: Vec<String>,
+    pub overlong: usize,
+}
+
+/// Fold as the Node index does. Adjacent CJK letters stay in the same term.
+pub fn inspect_terms(text: &str) -> InspectedTerms {
+    inspect(text, usize::MAX)
+}
+
+/// Terms to insert for one prepared subject, sender or body field.
+pub fn index_terms(text: &str) -> Vec<String> {
+    inspect(text, INDEX_CAP).tokens
+}
+
+fn inspect(text: &str, cap: usize) -> InspectedTerms {
+    let categories = maps::general_category();
+    const WORD: GeneralCategoryGroup =
+        GeneralCategoryGroup::Letter.union(GeneralCategoryGroup::Number);
+    let normalized: String = text.nfkc().collect();
+    let folded: String = CaseMapper::new()
+        .lowercase_to_string(&normalized, &langid!("und"))
+        .nfd()
+        .filter(|&ch| !unicode_normalization::char::is_combining_mark(ch))
+        .collect();
+    let mut inspected = InspectedTerms::default();
+    let mut seen = HashSet::new();
+    for term in folded
+        .split(|ch| !WORD.contains(categories.get(ch)))
+        .filter(|term| !term.is_empty())
+    {
+        if term.encode_utf16().count() > TERM_LENGTH {
+            inspected.overlong += 1;
+        } else if seen.insert(term) {
+            inspected.tokens.push(term.to_owned());
+            if inspected.tokens.len() == cap {
+                break;
+            }
+        }
+    }
+    inspected
+}
+
+/// A whole FTS5 phrase to pass as a bound MATCH parameter.
+pub fn fts5_phrase(text: &str) -> Option<String> {
+    // SQLite's FTS5 lexer treats NUL as the end of the expression.
+    (!text.contains('\0')).then(|| format!("\"{}\"", text.replace('"', "\"\"")))
+}
+
+fn prefix_upper(term: &str) -> String {
+    for (index, ch) in term.char_indices().rev() {
+        if (ch as u32) < 0x10fffd {
+            let mut upper = term[..index].to_owned();
+            // The Node SQLite binding encodes an unpaired surrogate as U+FFFD.
+            upper.push(char::from_u32(ch as u32 + 1).unwrap_or(char::REPLACEMENT_CHARACTER));
+            return upper;
+        }
+    }
+    format!("{term}\u{10fffd}")
+}
+
+#[derive(Clone, Copy)]
+pub enum SortField {
+    Date,
+    Sender,
+    Recipient,
+    Subject,
+}
+
+#[derive(Default)]
+pub struct Search<'a> {
+    pub query: &'a str,
+    pub tokens: Option<&'a [String]>,
+    pub account: Option<&'a str>,
+    pub account_required: bool,
+    pub folder: Option<&'a str>,
+    /// Validated UTC bounds from the caller's calendar, with an exclusive end.
+    pub date_from: Option<&'a str>,
+    pub date_before: Option<&'a str>,
+    /// Requires the connection's existing `morrow_to_me` function.
+    pub filter_to_me: bool,
+    pub sort: Option<SortField>,
+    pub ascending: bool,
+    /// For recipient sorting, requires the existing `morrow_first_draft_to` function.
+    pub include_draft_to: bool,
+    pub timeline: bool,
+    pub limit: Option<f64>,
+}
+
+pub struct Query {
+    pub sql: String,
+    pub bindings: Vec<Value>,
+}
+
+fn count_terms<E>(
+    token: &str,
+    upper: &str,
+    limit: u64,
+    count: &mut impl FnMut(&str, &[Value]) -> Result<u64, E>,
+) -> Result<u64, E> {
+    count(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM message_fts WHERE term >= ? AND term < ? LIMIT ?)",
+        &[
+            token.to_owned().into(),
+            upper.to_owned().into(),
+            (limit as i64).into(),
+        ],
+    )
+}
+
+/// Select ordered message IDs. Run the probes and result against the same read
+/// snapshot. The caller owns row projection and search excerpts.
+pub fn build_query<E>(
+    options: &Search<'_>,
+    mut count: impl FnMut(&str, &[Value]) -> Result<u64, E>,
+) -> Result<Option<Query>, E> {
+    let account = options.account.filter(|value| !value.is_empty());
+    let folder = options.folder.filter(|value| !value.is_empty());
+    if options.account_required && account.is_none() {
+        return Ok(None);
+    }
+
+    let extracted;
+    let tokens = match options.tokens {
+        Some(tokens) => tokens,
+        None => {
+            extracted = inspect(options.query, QUERY_CAP).tokens;
+            &extracted
+        }
+    };
+    let mut terms = Vec::new();
+    for token in tokens
+        .iter()
+        .filter(|term| !term.is_empty() && term.encode_utf16().count() <= TERM_LENGTH)
+        .take(QUERY_CAP)
+    {
+        let upper = prefix_upper(token);
+        let size = count_terms(token, &upper, SCOPE_PROBE + 1, &mut count)?;
+        terms.push((size, token.as_str(), upper));
+    }
+    terms.sort_by_key(|term| term.0);
+    let Some((seed, rest)) = terms.split_first() else {
+        return Ok(None);
+    };
+
+    let mut account_first = false;
+    if let Some(account) = account {
+        let size = count(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE account_id = ? LIMIT ?)",
+            &[account.to_owned().into(), (ACCOUNT_PROBE as i64 + 1).into()],
+        )?;
+        account_first = size < seed.0;
+        if !account_first && size <= ACCOUNT_PROBE && seed.0 > SCOPE_PROBE {
+            let threshold = ACCOUNT_TERM_PROBE.min(size * 8);
+            account_first = count_terms(seed.1, &seed.2, threshold + 1, &mut count)? > threshold;
+        }
+    }
+
+    let mut bindings = vec![seed.1.to_owned().into(), seed.2.clone().into()];
+    let mut scope = String::new();
+    for (value, clause) in [
+        (account, " AND scoped.account_id = ?"),
+        (folder, " AND scoped.folder_path = ?"),
+    ] {
+        if let Some(value) = value {
+            scope.push_str(clause);
+            bindings.push(value.to_owned().into());
+        }
+    }
+    if options.date_from.is_some() || options.date_before.is_some() {
+        scope.push_str(" AND scoped.date_source IS NOT 'unknown'");
+        for (value, clause) in [
+            (
+                options.date_from,
+                " AND julianday(scoped.date_iso) >= julianday(?)",
+            ),
+            (
+                options.date_before,
+                " AND julianday(scoped.date_iso) < julianday(?)",
+            ),
+        ] {
+            if let Some(value) = value {
+                scope.push_str(clause);
+                bindings.push(value.to_owned().into());
+            }
+        }
+    }
+    let seed_from = if scope.is_empty() {
+        "message_fts f"
+    } else if account_first {
+        "messages scoped CROSS JOIN message_fts f ON f.message_id = scoped.id"
+    } else {
+        "message_fts f CROSS JOIN messages scoped ON scoped.id = f.message_id"
+    };
+    let weight = if options.sort.is_none() {
+        ", MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight"
+    } else {
+        ""
+    };
+
+    let mut sql = format!(
+        "WITH search_seed AS MATERIALIZED (SELECT f.message_id{weight} FROM {seed_from}
+         WHERE f.term >= ? AND f.term < ?{scope} GROUP BY f.message_id)"
+    );
+    let mut joins = String::new();
+    let mut rank = String::from("t0.weight");
+    let term_from = if account_first || seed.0 <= SCOPE_PROBE {
+        "search_seed s CROSS JOIN message_fts f ON f.message_id = s.message_id"
+    } else {
+        "message_fts f"
+    };
+    for (index, (_, token, upper)) in rest.iter().enumerate() {
+        let number = index + 1;
+        write!(
+            sql,
+            ", search_term_{number} AS MATERIALIZED (SELECT f.message_id{weight}
+             FROM {term_from} WHERE f.term >= ? AND f.term < ? GROUP BY f.message_id)"
+        )
+        .unwrap();
+        bindings.extend([(*token).to_owned().into(), upper.clone().into()]);
+        write!(
+            joins,
+            " CROSS JOIN search_term_{number} t{number} ON t{number}.message_id = t0.message_id"
+        )
+        .unwrap();
+        write!(rank, " + t{number}.weight").unwrap();
+    }
+
+    let mut filters = Vec::new();
+    if let Some(account) = account {
+        filters.push("m.account_id = ?");
+        bindings.push(account.to_owned().into());
+    }
+    if options.filter_to_me {
+        filters.push("EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+    }
+    let where_clause = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", filters.join(" AND "))
+    };
+
+    let (sort_key, collation) = match options.sort.unwrap_or(SortField::Date) {
+        SortField::Date => ("m.list_sort_ts", ""),
+        SortField::Sender => (
+            "COALESCE(NULLIF(m.from_display_name, ''), m.from_addr, '')",
+            " COLLATE NOCASE",
+        ),
+        SortField::Subject => ("COALESCE(m.subject, '')", " COLLATE NOCASE"),
+        SortField::Recipient if options.include_draft_to => (
+            "COALESCE(morrow_first_draft_to(m.to_json), '')",
+            " COLLATE NOCASE",
+        ),
+        SortField::Recipient => (
+            "COALESCE(json_extract(m.to_json, '$[0]'), '')",
+            " COLLATE NOCASE",
+        ),
+    };
+    let direction = if options.sort.is_some() && options.ascending {
+        "ASC"
+    } else {
+        "DESC"
+    };
+    let mut order = format!("sort_key{collation} {direction}, message_key {direction}");
+    let relevance = if options.sort.is_none() {
+        order.insert_str(0, "relevance DESC, ");
+        format!(", ({rank}) AS relevance")
+    } else {
+        String::new()
+    };
+    let limit = if options.timeline {
+        1001
+    } else {
+        options
+            .limit
+            .filter(|n| n.is_finite())
+            .unwrap_or(100.0)
+            .clamp(1.0, 100.0) as i64
+    };
+    bindings.push(limit.into());
+
+    write!(
+        sql,
+        ", search_page AS MATERIALIZED (
+           SELECT m.id AS message_key, {sort_key} AS sort_key{relevance}
+           FROM search_seed t0{joins} CROSS JOIN messages m ON m.id = t0.message_id
+           CROSS JOIN accounts connected ON connected.id = m.account_id{where_clause}
+           ORDER BY {order} LIMIT ?
+         ) SELECT message_key FROM search_page ORDER BY {order}"
+    )
+    .unwrap();
+    Ok(Some(Query { sql, bindings }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_escaping_and_utf16_term_limits() {
+        assert_eq!(
+            fts5_phrase("subject:\"猫\"*"),
+            Some("\"subject:\"\"猫\"\"*\"".into())
+        );
+        assert_eq!(fts5_phrase("a\0b"), None);
+        let fits = "𠮷".repeat(40);
+        let overlong = "𠮷".repeat(41);
+        assert_eq!(
+            inspect_terms(&format!("Ｃafé 東京タワー 한글 {fits} {overlong} CAFÉ")),
+            InspectedTerms {
+                tokens: vec!["cafe".into(), "東京タワー".into(), "한글".into(), fits],
+                overlong: 1,
+            }
+        );
+    }
+}
