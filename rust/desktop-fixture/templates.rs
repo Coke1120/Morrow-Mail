@@ -237,7 +237,12 @@ impl Desktop {
             Err("Invalid bridge request")
         } else {
             match serde_json::from_str::<Request>(body) {
-                Ok(request) if Self::window_boot_read(&request.channel) => self.invoke(request),
+                Ok(request)
+                    if Self::window_boot_read(&request.channel)
+                        || request.channel == "mail:suggestRecipients" =>
+                {
+                    self.invoke(request)
+                }
                 _ => Err("Unsupported channel"),
             }
         };
@@ -332,7 +337,9 @@ impl Desktop {
                 "mail:listAccounts" | "mail:listFromCache" | "mail:search" | "mail:searchLocal" => {
                     return mail.invoke(&request.channel, payload).map(success);
                 }
-                "mail:readCachedBody" if mail.is_checkpoint() => {
+                "mail:readCachedBody" | "mail:searchSender" | "mail:suggestRecipients"
+                    if mail.is_checkpoint() =>
+                {
                     return mail.invoke(&request.channel, payload);
                 }
                 "mail:listThreadMessages" if mail.is_checkpoint() => {
@@ -585,6 +592,20 @@ fn native_mail_search_smoke() -> io::Result<()> {
     let root = PathBuf::from(std::env::var_os("MORROW_NATIVE_SEARCH_ROOT").unwrap());
     let profile = PathBuf::from(std::env::var_os("MORROW_NATIVE_SEARCH_PROFILE").unwrap());
     let mut desktop = Desktop::new(PathBuf::new(), &root, LaunchMode::IsolatedMail(profile))?;
+    let mut stock = Desktop::new(PathBuf::new(), &root, LaunchMode::Default)?;
+    let suggestions = r#"{"channel":"mail:suggestRecipients","payload":{"query":"copy-lookup"}}"#;
+    let sender =
+        r#"{"channel":"mail:searchSender","payload":{"address":"history@example.invalid"}}"#;
+    let unsupported = json!({ "error": "Unsupported channel" });
+    assert_eq!(stock.reply(sender), unsupported);
+    assert_eq!(stock.reply(suggestions), unsupported);
+    assert_eq!(stock.reply_compose(suggestions), unsupported);
+    assert_eq!(desktop.reply_compose(sender), unsupported);
+    assert_eq!(
+        desktop.reply_compose(suggestions),
+        desktop.reply(suggestions)
+    );
+
     let mut adapter = Command::new(concat!(env!("OUT_DIR"), "/morrow-webview"))
         .arg(root)
         .arg("--smoke")

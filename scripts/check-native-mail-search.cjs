@@ -35,6 +35,8 @@ const accountId = "selected";
 const archive = { accountId, folderId: "Archive" };
 const thread = { accountId, threadId: "conversation" };
 const cachedBodyChannel = "mail:readCachedBody";
+const senderChannel = "mail:searchSender";
+const suggestChannel = "mail:suggestRecipients";
 const sentRecipients = {
   to: ["First Recipient <first@example.invalid>", "second@example.invalid"],
   cc: ["copy@example.invalid"],
@@ -243,6 +245,77 @@ async function baseline() {
       assert.deepEqual(expected, { success: false, error: { code, message, status: 0, retryable: false } });
       cases.push({ channel: cachedBodyChannel, params, expected, project: "envelope" });
     }
+    // Feed the production sender handler synthetic provider hits for the same cached rows.
+    db.updateMessage("excluded", { to_json: JSON.stringify(["excluded-lookup@example.invalid"]) });
+    const lookupAddress = "history@example.invalid";
+    const lookupHits = new Map([[accountId, []], ["other", []]]);
+    const secrets = require("../host/mail/secrets");
+    for (const id of lookupHits.keys()) secrets.setPassword(id, "synthetic-password");
+    for (let index = 0; index < 55; index++) {
+      const id = `history-${String(index).padStart(2, "0")}`;
+      const owner = index % 2 ? "other" : accountId;
+      const listSortTs = Date.UTC(2026, 2, index + 1);
+      db.insertMessage({ id, accountId: owner, folderPath: "INBOX", uid: 100 + index,
+        subject: `履歷 ${index}`, from: "陳É <HISTORY@EXAMPLE.INVALID>",
+        rfcMessageId: index < 2 ? "<Shared-History@example.invalid>" : `<${id}@example.invalid>`,
+        date: new Date(listSortTs).toISOString(), listSortTs, unread: index % 2 === 0,
+        to: [`陳É <Suggest-${index % 10}@example.invalid>`],
+        cc: index === 0 ? ["Copy <COPY-LOOKUP@example.invalid>",
+          "tie-z@example.invalid", "tie-ä@example.invalid"] : [],
+        bcc: index === 1 ? ["Blind <BLIND-LOOKUP@example.invalid>"] : [] });
+      db.updateMessage(id, { gmail_id: id });
+      lookupHits.get(owner).push({ providerId: id });
+    }
+    db.insertMessage({ id: "history-near-match", accountId, folderPath: "INBOX", uid: 170,
+      subject: "Different address", from: "History <history@example.invalid.test>",
+      date: "2026-06-01T00:00:00.000Z", listSortTs: Date.UTC(2026, 5, 1) });
+    db.updateMessage("history-near-match", { gmail_id: "history-near-match" });
+    lookupHits.get(accountId).push({ providerId: "history-near-match" });
+    remote.withClient = async (owner, _password, work) => {
+      assert.ok(lookupHits.has(owner.id), "Unexpected provider account");
+      return work(owner.id);
+    };
+    remote.findFrom = async (owner, folder, address) => {
+      assert.equal(address, lookupAddress);
+      return { gmail: true, searched: true, messages: folder === "INBOX" ? lookupHits.get(owner) : [] };
+    };
+    const senderParams = { address: " HISTORY@Example.Invalid ", preferAccountId: accountId,
+      currentMessageId: "shared-history@example.invalid",
+      resume: { exhausted: { excluded: true } } };
+    const firstSender = await engine.answer(senderChannel, [senderParams]);
+    assert.equal(firstSender.success, true);
+    assert.equal(firstSender.data.rows.length, 50);
+    assert.equal(firstSender.data.exhausted, false);
+    const nextSenderParams = { ...senderParams, resume: firstSender.data.resume };
+    const nextSender = await engine.answer(senderChannel, [nextSenderParams]);
+    assert.equal(nextSender.success, true);
+    assert.equal(nextSender.data.exhausted, true);
+    assert.deepEqual(nextSender.data.rows.map(row => row.id), ["history-04", "history-03", "history-02", "history-00"]);
+    assert.equal(nextSender.data.rows.at(-1).current, true);
+    for (const [params, reply] of [[senderParams, firstSender], [nextSenderParams, nextSender]]) {
+      const expected = structuredClone(reply);
+      expected.data.accounts = expected.data.accounts.filter(row => row.accountId !== "excluded");
+      for (const key of ["cursors", "exhausted", "statuses"]) delete expected.data.resume[key].excluded;
+      cases.push({ channel: senderChannel, params, expected, project: "envelope" });
+    }
+    const invalidSender = { address: "陳É <history@example.invalid>" };
+    const invalid = await engine.answer(senderChannel, [invalidSender]);
+    assert.deepEqual(invalid, { success: false, error: {
+      code: "invalid", message: "That sender has no email address.", status: 0, retryable: false,
+    } });
+    cases.push({ channel: senderChannel, params: invalidSender, expected: invalid, project: "envelope" });
+    for (const [query, length] of [["陳é", 8], ["SUGGEST-", 8], ["copy-lookup", 1],
+      ["blind-lookup", 1], ["tie-", 2], ["draft-recipient", 0], ["  ", 0], [10, 0]]) {
+      const params = { query };
+      const expected = await engine.answer(suggestChannel, [params]);
+      assert.equal(expected.success, true);
+      assert.equal(expected.data.suggestions.length, length);
+      if (query === "tie-") {
+        assert.deepEqual(expected.data.suggestions.map(row => row.email),
+          ["tie-ä@example.invalid", "tie-z@example.invalid"]);
+      }
+      cases.push({ channel: suggestChannel, params, expected, project: "envelope" });
+    }
     await db.checkpoint();
     return cases;
   } finally {
@@ -298,6 +371,8 @@ async function run() {
             !await rejected(cachedBodyChannel, { accountId: pulled.accountId, emailId: "body", bodyEpoch: 0 }) ||
             !await rejected("mail:openEmail", { ...entry.params, accountId: "other" }) ||
             !await rejected("mail:openEmail", { ...entry.params, emailId: "body" }) ||
+            !await rejected(${JSON.stringify(senderChannel)}, { address: "history@example.invalid" }) ||
+            !await rejected(${JSON.stringify(suggestChannel)}, { query: "suggest-" }) ||
             !await rejected("mail:listThreadMessages", ${JSON.stringify(thread)}) ||
             !await rejected("mail:listFromCache", { accountId: pulled.accountId, folderId: "Sent" }) ||
             !await rejected("mail:markRead", sent.params)) throw Error("Reader admitted unrelated access");
@@ -331,6 +406,10 @@ async function run() {
           if (i === 160) throw Error("Standalone Reader did not pass for " + params.emailId);
           await new Promise(resolve => setTimeout(resolve, 50));
         }
+      }
+      const scopedSuggestions = await morrow.invoke(${JSON.stringify(suggestChannel)}, { query: "excluded-lookup" });
+      if (!scopedSuggestions.success || scopedSuggestions.data.suggestions.length) {
+        throw Error("Nonfixture recipient was admitted");
       }
       const bodyCount = cases.filter(entry => entry.channel === cachedBodyChannel).length;
       return cases.length + " Electron/Rust comparisons (" + bodyCount + " cached-body envelopes) and " +
