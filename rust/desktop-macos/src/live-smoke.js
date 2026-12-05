@@ -40,23 +40,24 @@ if (location.search === "?role=reader") {
     bodyEpoch: 0,
   });
   assert(
-    goodLink?.ok === true
-      && typeof goodLink.link === "string"
-      && goodLink.link.startsWith("morrow-message://open/v1/")
-      && goodLink.target?.accountId === "syn-live"
-      && goodLink.target?.messageId === "msg-1",
-    "Reader failed host-derived local link AEAD sealing/validation",
+    goodLink?.ok === true && Object.keys(goodLink).length === 1,
+    "Reader copyLocalMessageLink must return strictly { ok: true }",
+  );
+  const smokeCopied = await morrow.invoke("live:smokeWindowAction", { action: "readClipboard" });
+  assert(
+    typeof smokeCopied === "string" && smokeCopied.startsWith("morrow-message://open/v1/"),
+    "Reader failed host-derived local link AEAD sealing/validation in smoke clipboard",
   );
   assert(
     await rejection("reader:copyLocalMessageLink", {
       accountId: "syn-live",
       messageId: "msg-1",
-      link: goodLink.link,
+      link: smokeCopied,
     }) === "Unknown message",
     "Reader allowed link parameter on copyLocalMessageLink",
   );
   assert(
-    await rejection("reader:open", { link: goodLink.link }) === "Unsupported channel",
+    await rejection("reader:open", { link: smokeCopied }) === "Unsupported channel",
     "Reader admitted reader:open",
   );
   await morrow.invoke("reader:clearLocalMessageLink");
@@ -115,6 +116,28 @@ if (location.search === "?role=translate") {
 // Main window checks
 assert(document.title === "Morrow Mail", "Expected real renderer");
 await wait(() => typeof notificationShellReady !== "undefined" && notificationShellReady, "Renderer did not boot");
+
+const bootState = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+if (bootState?.coldStartLinkCount > 0) {
+  assert(bootState.pasteboardUnchanged === true, "Cold-start smoke mutated host pasteboard");
+  if (bootState.readerOpen) {
+    assert(bootState.lastReaderKeepUnread === true, "Cold-start morrow-message link must keepUnread");
+    assert(bootState.linkNoticeCount === 0, "Valid cold-start link emitted unexpected notice");
+    await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.readersClosed === 1,
+      "Cold-start morrow-message Reader did not close", 320);
+    const recoveredState = await morrow.invoke("host:updateGetState");
+    assert(
+      typeof recoveredState?.error === "string" && recoveredState.error.includes("Recovered interrupted update swap"),
+      "Startup journal recovery diagnostic missing from host:updateGetState",
+    );
+    return "Live cold-start URL and journal recovery passed";
+  }
+  assert(
+    bootState.lastLinkNotice === "That local message link is unavailable." && bootState.linkNoticeCount === 1,
+    "Invalid cold-start morrow-message link did not emit generic unavailable notice",
+  );
+  return "Live cold-start invalid URL rejection passed";
+}
 
 // 1. Settings read/write + validation (desktop-runtime)
 assert(await morrow.invoke("config:getTheme") === "light", "Initial theme mismatch");
@@ -216,22 +239,23 @@ assert(openedReader?.ok === true, "Failed to open Reader window");
 await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.readersClosed === 1,
   "Live Reader + Receipt PDF preview did not complete", 320);
 
-// 6b. AEAD local message link round-trip, tamper rejection, and reopening Reader via valid sealed URI
+// 6b. ClipboardSink { ok: true } contract, AEAD link round-trip, tamper rejection, and OS openURLs activation
 const mintedLink = await morrow.invoke("reader:copyLocalMessageLink", {
   accountId: "syn-live",
   messageId: "msg-1",
   bodyEpoch: 0,
 });
 assert(
-  mintedLink?.ok === true
-    && typeof mintedLink.link === "string"
-    && mintedLink.link.startsWith("morrow-message://open/v1/")
-    && mintedLink.target?.accountId === "syn-live"
-    && mintedLink.target?.messageId === "msg-1",
-  "Main AEAD local message link mint failed",
+  mintedLink?.ok === true && Object.keys(mintedLink).length === 1,
+  "Main copyLocalMessageLink must return strictly { ok: true }",
+);
+const sealedUri = await morrow.invoke("live:smokeWindowAction", { action: "readClipboard" });
+assert(
+  typeof sealedUri === "string" && sealedUri.startsWith("morrow-message://open/v1/"),
+  "Main AEAD local message link missing from smoke clipboard",
 );
 const linkPrefix = "morrow-message://open/v1/";
-const linkToken = [...mintedLink.link.slice(linkPrefix.length)];
+const linkToken = [...sealedUri.slice(linkPrefix.length)];
 const tamperPos = linkToken.length - 3;
 linkToken[tamperPos] = linkToken[tamperPos] === "A" ? "B" : "A";
 const tamperedUri = linkPrefix + linkToken.join("");
@@ -244,13 +268,75 @@ assert(
   "Main reader:open accepted malformed local message link URI",
 );
 assert(
-  await rejection("reader:open", { link: mintedLink.link, accountId: "syn-live", messageId: "msg-1" }) === "That local message link is unavailable.",
+  await rejection("reader:open", { link: sealedUri, accountId: "syn-live", messageId: "msg-1" }) === "That local message link is unavailable.",
   "Main reader:open accepted mixed link and raw target payload",
 );
-const reopenedViaLink = await morrow.invoke("reader:open", { link: mintedLink.link, keepUnread: true });
+const reopenedViaLink = await morrow.invoke("reader:open", { link: sealedUri, keepUnread: true });
 assert(reopenedViaLink?.ok === true, "Failed to open Reader via valid AEAD local message link");
 await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.readersClosed === 2,
   "Live Reader AEAD link round-trip did not close", 320);
+
+const ignoredOpen = await morrow.invoke("live:smokeWindowAction", {
+  action: "simulateOpenUrls",
+  urls: ["https://example.invalid/ignored", "mailto:ignored@example.invalid"],
+});
+assert(ignoredOpen?.readerOpen === false && ignoredOpen?.linkNoticeCount === 0,
+  "Non-morrow-message URLs should be ignored silently: " + JSON.stringify(ignoredOpen));
+
+const badOpen = await morrow.invoke("live:smokeWindowAction", {
+  action: "simulateOpenUrls",
+  urls: [tamperedUri],
+});
+assert(
+  badOpen?.readerOpen === false
+    && badOpen?.lastLinkNotice === "That local message link is unavailable."
+    && badOpen?.linkNoticeCount === 1,
+  "Invalid openURLs did not display generic unavailable notice",
+);
+
+const goodOpen = await morrow.invoke("live:smokeWindowAction", {
+  action: "simulateOpenUrls",
+  urls: ["https://example.invalid/also-ignored", sealedUri],
+});
+assert(goodOpen?.readerOpen === true && goodOpen?.linkNoticeCount === 1,
+  "Valid openURLs did not open native Reader");
+await wait(async () => {
+  const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+  return st?.readersClosed === 3 && st?.lastReaderKeepUnread === true;
+}, "openURLs native Reader with keepUnread=true did not complete", 320);
+
+// 6c. In-process secrets-store sandbox & updater-policy + quiescence gate
+const secretsSvc = await morrow.invoke("live:smokeWindowAction", { action: "secretsService" });
+assert(secretsSvc === "memory", `Expected sandbox MemoryStore service, got ${secretsSvc}`);
+
+const updInitial = await morrow.invoke("host:updateGetState");
+assert(updInitial?.platform === "darwin" && updInitial?.enabled === false && updInitial?.requiresExplicitInstall === true,
+  "host:updateGetState snapshot mismatch");
+const updChecked = await morrow.invoke("host:updateCheck");
+assert(typeof updChecked?.lastCheckedAt === "string", "host:updateCheck did not update lastCheckedAt");
+const updManual = await morrow.invoke("host:updateManual");
+assert(updManual?.manualRequired === true, "host:updateManual did not mark manualRequired");
+
+const prepareEvents = [];
+const resumeEvents = [];
+const stateEvents = [];
+const offPrep = morrow.on("host:updatePrepareForInstall", e => prepareEvents.push(e));
+const offResume = morrow.on("host:updateResume", e => resumeEvents.push(e));
+const offUpdState = morrow.on("host:updateState", e => stateEvents.push(e));
+const updInstall = await morrow.invoke("host:updateInstall");
+assert(updInstall?.installing === true, "host:updateInstall did not enter installing preparation");
+await wait(
+  () => prepareEvents.length >= 1 && resumeEvents.length >= 1 && !document.body.inert,
+  "Update quiescence prepare/resume cycle did not settle",
+);
+assert(stateEvents.some(s => s?.installing === false), "Update state did not settle after resume");
+offPrep();
+offResume();
+offUpdState();
+morrow.reportUpdateReady();
+
+const finalState = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+assert(finalState?.pasteboardUnchanged === true, "Smoke run modified host NSPasteboard");
 
 // 7. Sensitive / credential boundaries remain unwired
 for (const [channel, payload] of [
