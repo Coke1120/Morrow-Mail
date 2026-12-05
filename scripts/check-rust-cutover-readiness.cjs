@@ -215,6 +215,7 @@ function checkDevLaunchersNoUndeclaredNode(rustFiles, load = readText) {
     "rust/desktop-fixture",
     "rust/startup-upgrade-fixture",
     "rust/mcp-initialize",
+    "rust/morrow-mcp-native",
   ];
   const isInLauncher = (file) => launcherDirs.some((dir) => file === dir || file.startsWith(`${dir}/`));
 
