@@ -39,6 +39,40 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
     },
   });
 
+  const baseSubscribe = installFixtureEvents();
+  const liveListeners = new Map([
+    ["mail:translate:event", new Set()],
+    ["aiDraftWrite:event", new Set()],
+  ]);
+  if (typeof window.dispatchEvent === "function") {
+    window.addEventListener("pagehide", () => {
+      for (const handlers of liveListeners.values()) handlers.clear();
+    }, { once: true });
+  }
+  const emitLive = (channel, data) => {
+    const handlers = liveListeners.get(channel);
+    if (!handlers) return;
+    for (const listener of [...handlers]) {
+      if (!handlers.has(listener)) continue;
+      try {
+        listener(data);
+      } catch (error) {
+        reportError(error);
+      }
+    }
+  };
+  Object.defineProperties(window, {
+    __morrowLiveTranslateEvent: { value: data => emitLive("mail:translate:event", data) },
+    __morrowLiveDraftWriteEvent: { value: data => emitLive("aiDraftWrite:event", data) },
+  });
+  const subscribe = (channel, handler) => {
+    const handlers = liveListeners.get(channel);
+    if (!handlers || typeof handler !== "function") return baseSubscribe(channel, handler);
+    const listener = data => handler(data);
+    handlers.add(listener);
+    return () => handlers.delete(listener);
+  };
+
   if (isReceipt) Object.defineProperty(window, "receiptPdf", {
     value: Object.freeze({
       bytes: async () => {
@@ -65,7 +99,7 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       reportTranslate: payload => invoke("translate:report", payload),
       openReaderWindow: seed => invoke("reader:open", seed),
       pullReaderSeed: () => invoke("reader:pullSeed"),
-      on: installFixtureEvents(),
+      on: subscribe,
     }),
   });
 

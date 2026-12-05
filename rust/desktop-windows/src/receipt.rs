@@ -64,6 +64,10 @@ impl ReceiptWindows {
     }
 }
 
+pub fn sample_pdf_len() -> usize {
+    sample_pdf().len()
+}
+
 fn sample_pdf() -> Vec<u8> {
     const CONTENT: &str = "BT /F1 18 Tf 36 120 Td (Synthetic Morrow Mail receipt) Tj ET\n";
     let objects = [
@@ -137,6 +141,7 @@ mod tests {
     #[test]
     fn sample_pdf_is_bounded_with_exact_cross_references() {
         let pdf = String::from_utf8(sample_pdf()).unwrap();
+        assert_eq!(sample_pdf_len(), pdf.len());
         assert!(pdf.starts_with("%PDF-1.4\n") && pdf.len() < 1024);
         let xref: usize = pdf
             .split_once("startxref\n")
