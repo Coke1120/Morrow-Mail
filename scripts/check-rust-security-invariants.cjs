@@ -44,7 +44,11 @@ function checkNoUnsafeRust(rustFiles, load = readText) {
 
   for (const file of rustFiles.filter((item) => item.endsWith(".rs"))) {
     const src = load(file);
-    assert.doesNotMatch(src, /\bunsafe\s*(?:\{|fn\s)/, `Forbidden unsafe block or fn in ${file}`);
+    assert.doesNotMatch(
+      src,
+      /\bunsafe\s*(?:\{|(?:fn|impl|trait|extern)\b)/,
+      `Forbidden unsafe block or item in ${file}`,
+    );
   }
 
   return { crateEntrypoints: roots.length };
@@ -123,9 +127,17 @@ function checkWebViewAndUpdaterInvariants(rustFiles, load = readText) {
   }
 
   const manifest = load("rust/updater-policy/src/manifest.rs");
-  for (const byteHex of EXPECTED_UPDATE_SPKI_BYTES) {
-    assert.ok(manifest.includes(byteHex), `updater-policy PRODUCTION_KEY missing SPKI byte ${byteHex}`);
-  }
+  const productionKeyMatch = manifest.match(
+    /pub const PRODUCTION_KEY:\s*TrustedKey\s*=\s*TrustedKey\(\s*\[([\s\S]*?)\]\s*,?\s*\);/,
+  );
+  assert.ok(productionKeyMatch, "updater-policy missing PRODUCTION_KEY TrustedKey block");
+  const actualBytes = (productionKeyMatch[1].match(/\b0x[0-9a-fA-F]{2}\b/g) || [])
+    .map((byteHex) => byteHex.toLowerCase());
+  assert.deepEqual(
+    actualBytes,
+    EXPECTED_UPDATE_SPKI_BYTES,
+    "updater-policy PRODUCTION_KEY SPKI bytes mismatch",
+  );
   assert.match(manifest, /UPDATE_DOWNGRADE/, "updater-policy must reject downgrade manifests");
   assert.match(manifest, /UPDATE_REPLAY/, "updater-policy must reject replay manifests");
 
@@ -208,7 +220,15 @@ function runSelfTests(rustFiles) {
         ? readText(rel).replace("0x9d, 0x09", "0x00, 0x00")
         : readText(rel)
     )),
-    /missing SPKI byte 0x9d/,
+    /PRODUCTION_KEY SPKI bytes mismatch/,
+  );
+  assert.throws(
+    () => checkWebViewAndUpdaterInvariants(rustFiles, (rel) => (
+      rel === "rust/updater-policy/src/manifest.rs"
+        ? readText(rel).replace("0x9d, 0x09", "0x09, 0x9d")
+        : readText(rel)
+    )),
+    /PRODUCTION_KEY SPKI bytes mismatch/,
   );
   assert.throws(
     () => checkSecurityAdrCompleteness((rel) => (
