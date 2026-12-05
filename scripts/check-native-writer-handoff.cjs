@@ -35,7 +35,7 @@ async function run() {
   for (const relative of ["renderer", "shared", "resources", "rust/desktop-fixture", "rust/desktop-macos/src", "rust/desktop-windows/src"]) {
     fs.cpSync(path.join(source, relative), path.join(resources, relative), { recursive: true });
   }
-  fs.copyFileSync(path.join(__dirname, "check-native-writer-handoff-renderer.js"),
+  fs.copyFileSync(path.join(source, "rust/desktop-fixture/writer-smoke.js"),
     path.join(resources, "rust/desktop-fixture/smoke.js"));
   await db.open(path.join(profile, "mail.sqlite"));
   try {

@@ -1,7 +1,5 @@
 const { Persistence } = require("./persistence");
 const crypto = require("crypto");
-const { realpathSync } = require("node:fs");
-const path = require("node:path");
 const listFilter = require("./list-filter");
 const { dateBounds, dateConditions } = require("./search-date-range");
 const primaryFolderLib = require("../../shared/primary-mailboxes");
@@ -692,6 +690,8 @@ function hasAccounts() {
 
 // Capture synchronously between transactions so metadata and projection describe one commit.
 function captureSyntheticInbox(profile, accountId, folderPath) {
+  const { realpathSync } = require("node:fs");
+  const path = require("node:path");
   if (!isReady() || writes || folderPath !== "INBOX" || typeof accountId !== "string"
       || !/^[a-z0-9-]{1,64}$/.test(accountId)
       || realpathSync(filePath) !== path.join(profile, "mail.sqlite")) {
