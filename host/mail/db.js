@@ -1,5 +1,7 @@
 const { Persistence } = require("./persistence");
 const crypto = require("crypto");
+const { realpathSync } = require("node:fs");
+const path = require("node:path");
 const listFilter = require("./list-filter");
 const { dateBounds, dateConditions } = require("./search-date-range");
 const primaryFolderLib = require("../../shared/primary-mailboxes");
@@ -686,6 +688,34 @@ function closeStore() {
 function hasAccounts() {
   if (!isReady()) return false;
   return get("SELECT COUNT(*) AS n FROM accounts").n > 0;
+}
+
+// Capture synchronously between transactions so metadata and projection describe one commit.
+function captureSyntheticInbox(profile, accountId, folderPath) {
+  if (!isReady() || writes || folderPath !== "INBOX" || typeof accountId !== "string"
+      || !/^[a-z0-9-]{1,64}$/.test(accountId)
+      || realpathSync(filePath) !== path.join(profile, "mail.sqlite")) {
+    throw new Error("A ready synthetic Inbox is required.");
+  }
+  const account = accountById(accountId);
+  const folder = folderByPath(accountId, folderPath);
+  if (account?.email !== accountId + "@example.invalid" || folder?.well_known !== "inbox"
+      || Buffer.byteLength(folder.name) > 256) {
+    throw new Error("A ready synthetic Inbox is required.");
+  }
+  const fields = "id, subject, from_addr, from_display_name, date_iso, list_sort_ts, unread";
+  const text = "CASE WHEN body_complete = 1 THEN text_body END";
+  const scope = "FROM messages WHERE account_id COLLATE BINARY = ? AND folder_path COLLATE BINARY = ? ORDER BY id LIMIT 257";
+  // Do not materialize a large field or silently return a partial Inbox.
+  const bounded = ["id", "subject", "from_addr", "from_display_name", "date_iso", text]
+    .map(field => `COALESCE(length(CAST((${field}) AS BLOB)), 0)`).join(" + ");
+  const sizes = all(`SELECT ${bounded} AS size ${scope}`, [accountId, folderPath]);
+  if (sizes.length > 256 || sizes.reduce((total, row) => total + row.size, 0) > 1024 * 1024) {
+    throw new Error("Synthetic Inbox exceeds the handoff limit.");
+  }
+  const { generation, sequence } = get("SELECT generation, sequence FROM morrow_storage WHERE id = 1");
+  const rows = all(`SELECT ${fields}, ${text} AS text_body ${scope}`, [accountId, folderPath]);
+  return Buffer.from(JSON.stringify({ version: 1, generation, sequence, accountId, folderPath, name: folder.name, rows }));
 }
 
 function isReady() {
@@ -3426,6 +3456,7 @@ module.exports = {
   hasAccounts,
   isReady,
   listAccountRows,
+  captureSyntheticInbox,
   accountById,
   accountByEmail,
   insertAccount,

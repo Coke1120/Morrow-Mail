@@ -81,6 +81,13 @@ impl Desktop {
                 isolated_mail = Some(isolated_mail::IsolatedMail::new(path));
                 None
             }
+            LaunchMode::WriterSnapshot { .. } => {
+                isolated_mail = Some(isolated_mail::IsolatedMail::from_writer(
+                    io::stdin().lock(),
+                    io::stdout().lock(),
+                )?);
+                None
+            }
             LaunchMode::Smoke => {
                 let settings = fs::read(root.join("rust/desktop-fixture/profile/settings.json"))
                     .ok()
