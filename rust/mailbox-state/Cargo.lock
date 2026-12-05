@@ -170,6 +170,7 @@ name = "morrow-mailbox-state"
 version = "0.1.0"
 dependencies = [
  "icu_collator",
+ "icu_locale_core",
  "serde",
  "serde_json",
 ]

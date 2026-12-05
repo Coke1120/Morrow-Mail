@@ -1,5 +1,6 @@
 use crate::js_space;
 use icu_collator::Collator;
+use icu_locale_core::Locale;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -68,7 +69,11 @@ fn needle(query: &str) -> Vec<u16> {
 
 /// Rebuild suggestions from active rows in worker sighting order. The first
 /// copy containing an address supplies that message's sighting of it.
-pub fn suggest(rows: &[Row], query: &str) -> Result<Vec<Person>, Box<dyn std::error::Error>> {
+pub fn suggest(
+    rows: &[Row],
+    query: &str,
+    locale: &str,
+) -> Result<Vec<Person>, Box<dyn std::error::Error>> {
     let needle = needle(query);
     if needle.is_empty() {
         return Ok(Vec::new());
@@ -128,7 +133,8 @@ pub fn suggest(rows: &[Row], query: &str) -> Result<Vec<Person>, Box<dyn std::er
             .any(|window| window == needle)
     };
     ranked.retain(|(person, _)| matches(&person.email) || matches(&person.name.to_lowercase()));
-    let collation = Collator::try_new(Default::default(), Default::default())?;
+    let locale = locale.parse::<Locale>()?;
+    let collation = Collator::try_new(locale.into(), Default::default())?;
     ranked.sort_by(|(left, a), (right, b)| {
         b.score()
             .total_cmp(&a.score())

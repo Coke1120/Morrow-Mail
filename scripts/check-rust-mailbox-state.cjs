@@ -239,7 +239,21 @@ async function recipientChecks() {
       id: `extra-${i}`, accountId: "b", seenAt: 0, people: [person(email)],
     })),
   ].map(row => ({ draft: false, ...row }));
-  const worker = new Worker(require.resolve("../host/mail/recipient-suggest-worker"));
+  await compareRecipients(rows, ["example.invalid", "tied", "Ada 陳", "Person <A\u0001DA>", " ", "private", "🙂".repeat(101)]);
+  const tied = ["a", "ä", "b", "c", "d", "e", "f", "g", "h", "陳", "林", "張"].map((email, i) => ({
+    id: `tie-${i}`, accountId: "a", seenAt: 100, draft: false, people: [person(email)],
+  }));
+  for (const locale of ["zh-HK", "sv-SE"]) {
+    await compareRecipients(tied, ["example.invalid"], locale);
+  }
+}
+
+async function compareRecipients(rows, queries, locale) {
+  const worker = new Worker(require.resolve("../host/mail/recipient-suggest-worker"), { workerData: { locale } });
+  const resolved = new Intl.Collator(locale).resolvedOptions();
+  // Preserve ICU's selected collation even when it is implicit in the locale.
+  const rustLocale = resolved.collation === "default" ? resolved.locale
+    : new Intl.Locale(resolved.locale, { collation: resolved.collation }).toString();
   const call = (type, data) => new Promise((resolve, reject) => {
     worker.once("message", response => response.error ? reject(new Error(response.error)) : resolve(response.data));
     worker.postMessage({ id: type, type, data });
@@ -249,8 +263,9 @@ async function recipientChecks() {
       id: row.id, account_id: row.accountId, gmail_id: row.gmailId, is_draft: +row.draft, list_sort_ts: row.seenAt,
       to_json: JSON.stringify(row.people.map(({ email, name }) => ({ address: email, name }))),
     })));
-    for (const query of ["example.invalid", "tied", "Ada 陳", "Person <A\u0001DA>", " ", "private", "🙂".repeat(101)]) {
-      add("recipients", JSON.stringify(query), { rows, query }, await call("query", query.slice(0, 200)));
+    for (const query of queries) {
+      add("recipients", `${rustLocale} ${JSON.stringify(query)}`, { rows, query, locale: rustLocale },
+        await call("query", query.slice(0, 200)));
     }
   } finally {
     await worker.terminate();

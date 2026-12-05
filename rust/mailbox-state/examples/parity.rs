@@ -38,6 +38,7 @@ enum Case {
     Recipients {
         rows: Vec<recipients::Row>,
         query: String,
+        locale: String,
     },
 }
 
@@ -62,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "reserved": notifications::reserve(&arrivals, &gate),
                 "notice": notifications::summarize(&batch, flush_at, gate.enabled, supported, &preview)
             }),
-            Case::Recipients { rows, query } => json!(recipients::suggest(&rows, &query)?),
+            Case::Recipients { rows, query, locale } => json!(recipients::suggest(&rows, &query, &locale)?),
         })
     }).collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
     serde_json::to_writer(io::stdout().lock(), &results)?;
