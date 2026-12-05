@@ -4,7 +4,6 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { bundle } = require("../../scripts/bundle-mcp");
 const { generateFeatureCatalog } = require("../../scripts/check-boot-path/feature-catalog");
 const { parseCargoBuild, copyCrateLicenses } = require("../../scripts/rust-crate-licenses");
 
@@ -72,13 +71,12 @@ try {
   copy(path.join(rustDocs, "COPYRIGHT-library.html"), path.join(standard, "COPYRIGHT-library.html"));
   fs.cpSync(path.join(rustDocs, "licenses"), path.join(standard, "licenses"), { recursive: true });
   fs.writeFileSync(path.join(licenses, "README.txt"),
-    "The repository notices also describe the Electron distribution. The Rust desktop uses native WebKit. The standalone MCP adapter includes its npm license notices.\n");
+    "The repository notices also describe the Electron distribution. The Rust desktop uses native WebKit and bundles the standalone native Rust morrow-mcp-native adapter with its Cargo crate licenses.\n");
 
   build("desktop-macos", ["morrow-desktop-macos", "morrow-template-list"], macos, licenses);
   build("local-folder-list", ["morrow-local-folder-list"], macos, licenses);
   build("startup-upgrade-fixture", ["morrow-startup-upgrade-fixture"], macos, licenses);
-  build("mcp-initialize", ["morrow-mcp-initialize"], macos, licenses);
-  const mcpAdapter = bundle(path.join(macos, "morrow-mcp.cjs"), { nativeDevelopment: true });
+  build("morrow-mcp-native", ["morrow-mcp-native"], macos, licenses);
   fs.writeFileSync(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -91,8 +89,8 @@ try {
 </dict></plist>
 `);
   run("/usr/bin/plutil", "-lint", path.join(contents, "Info.plist"));
-  // Sign the adjacent MCP adapter first so the app seal can cover it as nested code.
-  run("/usr/bin/codesign", "--sign", "-", mcpAdapter);
+  // Sign the nested MCP binary first so the app seal covers it cleanly.
+  run("/usr/bin/codesign", "--force", "--sign", "-", path.join(macos, "morrow-mcp-native"));
   run("/usr/bin/codesign", "--force", "--sign", "-", app);
   run("/usr/bin/codesign", "--verify", "--deep", "--strict", app);
   const zip = path.join(scratch, "package.zip");
