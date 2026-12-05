@@ -1,0 +1,96 @@
+#![forbid(unsafe_code)]
+
+use morrow_ai_assistant::{Assistant, Connection, Error, JobKind, Selection};
+use std::fs;
+use uuid::Uuid;
+
+fn connection() -> Connection {
+    Connection {
+        target: Uuid::new_v4(),
+        revision: 1,
+        ready: true,
+        provider_allows_background: true,
+    }
+}
+
+#[test]
+fn failed_revocation_closes_admission_and_room_stays_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = connection();
+    let mut ai = Assistant::open(dir.path(), connection).unwrap();
+    assert!(Assistant::open(dir.path(), connection).is_err());
+    ai.grant_background(ai.status().token).unwrap();
+    let job = ai.start_due(1, JobKind::Brain, 0).unwrap().unwrap();
+
+    let path = dir.path().join("assistant-settings.json");
+    fs::rename(&path, dir.path().join("saved-settings")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(ai.revoke_background().is_err());
+    assert!(!ai.status().background);
+    assert!(matches!(ai.check(1, job), Err(Error::Consent)));
+    assert!(matches!(ai.finish(1, job, Some(42)), Err(Error::Consent)));
+    assert_eq!(ai.pending(), 0);
+
+    fs::remove_dir(path).unwrap();
+    ai.revoke_background().unwrap();
+    drop(ai);
+    assert!(
+        !Assistant::open(dir.path(), connection)
+            .unwrap()
+            .status()
+            .background
+    );
+}
+
+#[test]
+fn brain_never_dispatches_after_persist_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ai = Assistant::open(dir.path(), connection()).unwrap();
+    ai.grant_background(ai.status().token).unwrap();
+    let path = dir.path().join("assistant-settings.json");
+    fs::rename(&path, dir.path().join("saved-settings")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(ai.start_due(1, JobKind::Brain, 100).is_err());
+    assert_eq!(ai.pending(), 0);
+    assert_eq!(ai.brain_due(), Some(0));
+}
+
+#[test]
+fn timeline_requires_owner_source_consent_and_one_use_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ai = Assistant::open(dir.path(), connection()).unwrap();
+    let revision = Uuid::new_v4();
+    let selection = Selection {
+        revision,
+        messages: [(Uuid::new_v4(), Uuid::new_v4())].into(),
+        omitted: 1,
+        case: false,
+    };
+    let capture = ai.prepare_timeline(1, selection, 0).unwrap();
+
+    assert!(matches!(
+        ai.start_timeline(2, capture, revision, true, true, 0),
+        Err(Error::Manifest)
+    ));
+    assert!(matches!(
+        ai.start_timeline(1, capture, revision, true, false, 0),
+        Err(Error::Partial)
+    ));
+    assert!(matches!(
+        ai.start_timeline(1, capture, Uuid::new_v4(), true, true, 0),
+        Err(Error::SourceChanged)
+    ));
+    let job = ai
+        .start_timeline(1, capture, revision, true, true, 0)
+        .unwrap();
+    assert!(matches!(
+        ai.start_timeline(1, capture, revision, true, true, 0),
+        Err(Error::Manifest)
+    ));
+    assert!(matches!(ai.cancel(2, job), Err(Error::NotFound)));
+    ai.close_owner(1);
+    assert!(matches!(ai.check(1, job), Err(Error::Consent)));
+    assert_eq!(ai.suspend(), 1);
+    ai.finish(1, job, None).unwrap();
+    assert_eq!(ai.pending(), 0);
+}
