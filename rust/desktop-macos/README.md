@@ -68,10 +68,10 @@ install_dir=$(mktemp -d "${TMPDIR%/}/morrow-install-XXXXXX")
 npm ci
 node rust/desktop-macos/package-dev.js "$install_dir/Morrow-Mail-Rust-Dev-macos-arm64.zip"
 mkdir "$install_dir/Applications"
-ditto -x -k "$install_dir/Morrow-Mail-Rust-Dev-macos-arm64.zip" "$install_dir/Applications"
+ditto -x -k --rsrc --extattr "$install_dir/Morrow-Mail-Rust-Dev-macos-arm64.zip" "$install_dir/Applications"
 ```
 
-Open `Morrow Mail Rust Dev.app` from the new Applications directory. The app uses the bundled Rust executables, native WKWebView adapter and renderer resources. The desktop launcher runs without Node.js. The ZIP is for local development and has no Developer ID signature or notarization. Project, renderer and Rust third-party notices are in `Contents/Resources/licenses`.
+Open `Morrow Mail Rust Dev.app` from the new Applications directory. The app uses the bundled Rust executables, native WKWebView adapter and renderer resources. The desktop launcher runs without Node.js. The ZIP is for local development and uses a local ad-hoc signature. It has no Developer ID signature or notarization. Use `ditto` to unpack it so the adapter signature is preserved. Project, renderer and Rust third-party notices are in `Contents/Resources/licenses`.
 
 From any working directory, run the bundled executable with no arguments to browse the fixture, pass `--smoke` to run the native checks, or pass `--dev-profile "$profile"` for the synthetic theme and optional Local Folders archive. The ZIP includes the Local Folders helper. The bundle supplies the default resource root. An explicit root still overrides it.
 
