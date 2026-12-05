@@ -18,7 +18,30 @@ app.setPath("userData", profile);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-background-networking");
 const db = require("../host/mail/db");
+const childProcess = require("node:child_process");
+const { spawn } = childProcess;
+const root = path.resolve(__dirname, "..");
+let stallNext = false;
+let stalled;
+let closed;
+childProcess.spawn = (launcher, args, options) => {
+  assert.equal(args[0], root);
+  assert.equal(options.cwd, root);
+  assert.deepEqual(Object.keys(options.env).sort(), process.platform === "win32" ? ["SystemRoot", "TEMP"] : ["TMPDIR"]);
+  assert.ok(!Object.values(options.env).includes(profile));
+  const child = spawn(launcher, args, options);
+  if (stallNext) {
+    stallNext = false;
+    // Withhold the frame from the real launcher so it stays blocked reading stdin.
+    child.stdin.cork();
+    stalled = child;
+    closed = false;
+    child.once("close", () => { closed = true; });
+  }
+  return child;
+};
 const { handoff } = require("../host/mail/synthetic-handoff");
+childProcess.spawn = spawn;
 const { account } = require("./mail-performance-fixture");
 
 function fingerprint() {
@@ -30,13 +53,6 @@ function fingerprint() {
 
 async function run() {
   const launcher = process.env.MORROW_SYNTHETIC_RUST;
-  const resources = path.join(profile, "rust-ui");
-  const source = path.resolve(__dirname, "..");
-  for (const relative of ["renderer", "shared", "resources", "rust/desktop-fixture", "rust/desktop-macos/src", "rust/desktop-windows/src"]) {
-    fs.cpSync(path.join(source, relative), path.join(resources, relative), { recursive: true });
-  }
-  fs.copyFileSync(path.join(source, "rust/desktop-fixture/writer-smoke.js"),
-    path.join(resources, "rust/desktop-fixture/smoke.js"));
   await db.open(path.join(profile, "mail.sqlite"));
   try {
     for (const id of ["selected", "other"]) {
@@ -53,21 +69,28 @@ async function run() {
     insert("committed", "selected", "INBOX", "Committed writer body — 收件匣 🌱");
     insert("other-folder", "selected", "Archive", "Outside folder");
     insert("other-account", "other", "INBOX", "Outside account");
-    const options = { launcher, resources, accountId: "selected", folderPath: "INBOX", smoke: true };
+    const options = { launcher, accountId: "selected", folderPath: "INBOX", smoke: true };
     assert.throws(() => handoff({ ...options, folderPath: "Archive" }), /synthetic Inbox/);
     const controller = new AbortController();
     const original = fingerprint();
+    stallNext = true;
     const cancelled = handoff({ ...options, signal: controller.signal });
+    await new Promise(resolve => stalled.once("spawn", resolve));
     controller.abort();
     await assert.rejects(cancelled, { name: "AbortError" });
+    assert.ok(closed && stalled.killed, "Cancelled launcher must be terminated and reaped");
     assert.deepEqual(fingerprint(), original, "Cancellation changed the source");
+    stallNext = true;
+    await assert.rejects(handoff(options), /timed out before commit/);
+    assert.ok(closed && stalled.killed, "Timed-out launcher must be terminated and reaped");
+    assert.deepEqual(fingerprint(), original, "Timeout changed the source");
     const transfer = handoff(options);
     insert("later", "selected", "INBOX", "Committed after capture");
     const afterInsert = fingerprint();
     await transfer;
     assert.deepEqual(fingerprint(), afterInsert, "Transfer changed the source");
     assert.equal(db.messageById("later").text_body, "Committed after capture");
-    console.log("Live Electron writer: cancel, retry, later commit, source SHA-256 and normal Rust exit passed");
+    console.log("Live Electron writer: stalled cancel, timeout, retry, later commit, source SHA-256 and normal Rust exit passed");
   } finally {
     await db.close();
   }

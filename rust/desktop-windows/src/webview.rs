@@ -301,7 +301,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let proxy = event_loop.create_proxy();
     let writer_script;
     let smoke_script = if smoke && writer {
-        writer_script = std::fs::read_to_string(root.join("rust/desktop-fixture/smoke.js"))?;
+        writer_script = std::fs::read_to_string(root.join("rust/desktop-fixture/writer-smoke.js"))?;
         format!("async function runTemplatesSmoke() {{\n{writer_script}\n}}")
     } else if smoke {
         format!("async function runTemplatesSmoke() {{\n{SMOKE}\n}}")

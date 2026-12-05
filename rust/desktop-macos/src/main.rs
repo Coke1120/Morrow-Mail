@@ -162,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Command::new(adapter);
     host.arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
     if smoke {
-        host.arg("--smoke");
+        host.arg(if writer { "--writer-smoke" } else { "--smoke" });
     }
     let mut host = host.spawn()?;
     if writer {
