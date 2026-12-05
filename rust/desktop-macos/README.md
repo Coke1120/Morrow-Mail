@@ -1,22 +1,20 @@
 # macOS Rust desktop fixture
 
-This developer-only host opens Morrow Mail's existing renderer in AppKit/WKWebView. Rust dispatches the read-only Templates call and runs the existing `morrow-template-list` executable against a synthetic mailbox snapshot. Cargo builds the AppKit host as a child executable. It exchanges one JSON request and reply per line with the Rust parent over standard input and output. Closing the window ends that exchange and the parent waits for the host to exit. The Rust parent supplies explicit fixture replies for the shell's startup reads. All mailbox data and settings in this host come from the fixture. Other commands reject with `Unsupported channel`.
+This developer-only host opens Morrow Mail's existing renderer in AppKit/WKWebView. It exchanges JSON lines with the Rust parent. The native host binds each request to its top-level document and window. Rust uses `ipc-dispatcher` and `ipc-bridge` to admit invoke, send and event subscriptions before the fixture handlers run. `desktop-runtime` supplies window sizing. Templates still use the adjacent Rust helper. The fixture reads synthetic data and settings, and unsupported commands reject with `Unsupported channel`.
 
-The fixture emits one synthetic `mail:syncStatus` event alongside each `mail:getSyncStatus` read. The reply keeps its existing shape, and the native host separately delivers the event to `morrow.on` listeners in the trusted document. Each subscription returns its own unsubscribe function. Closing the window releases the WebView and its document-scoped listeners.
+Open a fixture message in its standalone Reader window, then use **File → Preview Reader as PDF…** to capture that Reader in the existing PDF preview renderer. The PDF window has its own preload, receives the capture once and closes on **Close**, Escape, or Reader shutdown. Saving opens the macOS Save dialog.
 
 ## Run locally
 
 From a trusted checkout on macOS with Rust, Node.js and the Xcode Command Line Tools installed:
 
 ```sh
-node scripts/check-boot-path/feature-catalog.js
-cargo build --locked --manifest-path rust/desktop-macos/Cargo.toml --bins
-rust/desktop-macos/target/debug/morrow-desktop-macos "$PWD" --smoke
+node scripts/check-rust-desktop-macos.cjs
 ```
 
 Run the same binary without `--smoke` to browse the fixture. Click Templates in the sidebar and choose a row. Close the window to exit. Build both Rust binaries together because the launcher finds the Templates helper beside itself. Keep the Cargo build directory and source checkout in place when running the fixture. Use a logged-in graphical macOS session.
 
-The smoke test reads the saved theme from the checked-in synthetic `rust/desktop-fixture/profile/settings.json`. It checks that the renderer applies the theme, that theme writes are rejected, and that sync events and unsubscribes reach the renderer. It clicks the real Templates controls, checks the two rows, Unicode subject and formatted preview, and verifies the existing mailbox and bridge errors. It closes the native window and checks the Rust helper reply count separately from the shell fixture count. The existing Electron launcher and package configuration still own regular app startup.
+The smoke uses the checked-in synthetic profile and launches the real WKWebView. It checks the theme, event delivery and unsubscribe, Templates, Reader and Compose window isolation, Compose close cancellation, and Translate updates. It also renders a Reader capture in the PDF window, rejects an invalid payload and cross-window navigation, and closes the preview through its **Close** button.
 
 To open a development window with a synthetic saved theme, use `--dev-profile` on its own:
 
