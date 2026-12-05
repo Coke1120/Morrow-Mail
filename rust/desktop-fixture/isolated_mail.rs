@@ -8,6 +8,8 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 const DB: &str = "mail.sqlite";
 const PENDING: &str =
@@ -291,10 +293,28 @@ fn search(
     folder: Option<&str>,
     accounts: &[(String, String)],
 ) -> rusqlite::Result<Value> {
-    // shortcut: basic Unicode case matching; add NFKC, NFD and mark stripping with shared Unicode tables.
-    let query = payload["query"].as_str().unwrap_or_default().to_lowercase();
+    // Preserve token boundaries for code points unassigned in Electron's Unicode version.
+    let compatible: String = payload["query"]
+        .as_str()
+        .unwrap_or_default()
+        .nfkc()
+        .map(|ch| match ch.general_category() {
+            GeneralCategory::Unassigned => ' ',
+            _ => ch,
+        })
+        .collect();
+    let query: String = compatible
+        .to_lowercase()
+        .nfd()
+        .filter(|&ch| !is_combining_mark(ch))
+        .collect();
     let mut ranges = Vec::new();
-    for token in query.split(|ch: char| !ch.is_alphanumeric()) {
+    for token in query.split(|ch: char| {
+        !matches!(
+            ch.general_category_group(),
+            GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+        )
+    }) {
         if token.is_empty()
             || token.encode_utf16().count() > 80
             || ranges.iter().any(|(term, _)| *term == token)
