@@ -1,8 +1,41 @@
 const { app, BrowserWindow, clipboard, dialog, protocol, ipcMain, session, Menu, powerMonitor, nativeImage, shell, screen, Notification } = require("electron");
-require("./performance-diagnostics").startMonitoring();
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+
+const mailboxSidecars = [".journal", ".journal.pending", ".live", ".tmp", "-journal", "-wal", "-shm"];
+let handoffMailFile;
+// Reject invalid handoffs before loading any mailbox or credential modules.
+if (!app.isPackaged && process.env.MORROW_DEV_CHECKPOINT_ON_QUIT === "1") {
+  try {
+    handoffMailFile = validateHandoffProfile();
+  } catch {
+    console.error("morrow-dev-checkpoint-failed: Use one isolated synthetic mailbox directory for all profile paths and MORROW_MAIL_SECRETS=memory.");
+    app.exit(1);
+    return;
+  }
+}
+
+function validateHandoffProfile() {
+  const directory = (process.env.MORROW_MAIL_DIR || "").trim();
+  const profile = path.join(fs.realpathSync(os.tmpdir()), path.basename(directory));
+  const paths = [directory, (process.env.MORROW_USER_DATA || "").trim(),
+    (process.env.MORROW_AI_CONFIG_DIR || "").trim(), app.getPath("userData")];
+  if (process.env.MORROW_MAIL_SECRETS !== "memory" ||
+      !/^morrow-dev-profile-[a-zA-Z0-9_-]+$/.test(path.basename(directory)) ||
+      !paths.every(dir => path.isAbsolute(dir) && fs.lstatSync(dir).isDirectory() &&
+        fs.realpathSync(dir) === profile && fs.realpathSync(path.resolve(dir)) === profile)) {
+    throw new Error("Invalid handoff profile");
+  }
+  const file = path.join(profile, "mail.sqlite");
+  for (const suffix of ["", ...mailboxSidecars]) {
+    const entry = fs.lstatSync(file + suffix, { throwIfNoEntry: false });
+    if (entry && (!entry.isFile() || entry.nlink !== 1)) throw new Error("Invalid handoff mailbox file");
+  }
+  return file;
+}
+
+require("./performance-diagnostics").startMonitoring();
 const { openAsar, readFile } = require("./asar");
 const { createIpc } = require("./ipc");
 const { createDiagnostics, attachRendererDiagnostics } = require("./ipc-diagnostics");
@@ -850,17 +883,7 @@ function scheduledQuitTime(when) {
 }
 
 async function checkpointSyntheticMailboxOnQuit() {
-  const file = mailDataFile();
-  const directory = path.dirname(file);
-  const name = path.basename(directory);
-  const temp = fs.realpathSync(os.tmpdir());
   const db = require("./mail/db");
-  if (!path.isAbsolute(directory) || !/^morrow-dev-profile-[a-zA-Z0-9_-]+$/.test(name) ||
-      fs.realpathSync(directory) !== path.join(temp, name) || fs.lstatSync(directory).isSymbolicLink() ||
-      fs.realpathSync(app.getPath("userData")) !== path.join(temp, name) ||
-      process.env.MORROW_MAIL_SECRETS !== "memory") {
-    throw new Error("Use an isolated synthetic mailbox and matching Electron user data directory.");
-  }
   await updateGate.prepare();
   const accounts = db.listAccountRows();
   if (!accounts.length || accounts.some(({ id, email }) => email !== id + "@example.invalid")) {
@@ -868,8 +891,8 @@ async function checkpointSyntheticMailboxOnQuit() {
   }
   await db.checkpoint();
   await db.close();
-  for (const suffix of [".journal", ".journal.pending", ".live", ".tmp", "-journal", "-wal", "-shm"]) {
-    const sidecar = fs.lstatSync(file + suffix, { throwIfNoEntry: false });
+  for (const suffix of mailboxSidecars) {
+    const sidecar = fs.lstatSync(handoffMailFile + suffix, { throwIfNoEntry: false });
     if (sidecar && !(suffix === ".journal" && sidecar.isFile() && sidecar.size === 0)) {
       throw new Error("The mailbox still needs recovery in Electron.");
     }
@@ -892,7 +915,7 @@ const quitController = quitScheduled.createQuitController({
     try { await require("./mail/engine").stopIdle(); } catch { /* mail is not open */ }
     if (!bootFinished) {
       try { await require("./mail/db").close(); } catch { /* committed index work remains recoverable */ }
-    } else if (!forUpdate && !app.isPackaged && process.env.MORROW_DEV_CHECKPOINT_ON_QUIT === "1") {
+    } else if (!forUpdate && handoffMailFile) {
       try { await checkpointSyntheticMailboxOnQuit(); }
       catch (error) { console.error("morrow-dev-checkpoint-failed:", error.message); }
     }

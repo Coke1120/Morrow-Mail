@@ -142,13 +142,18 @@ Launching without arguments continues to show the development demo.
 
 Start the Electron checkout with a disposable `morrow-dev-profile-*` directory
 directly under the OS temporary directory. Use synthetic accounts whose
-addresses are `<account-id>@example.invalid`. Point the Electron and mail
-profile paths to the same directory:
+addresses are `<account-id>@example.invalid`. Set `profile` to the absolute
+path of that existing directory as spelled under `$TMPDIR` on macOS. All
+profile paths must resolve to the same directory and the secrets store must be
+in memory. Invalid settings stop startup before Electron opens the mailbox.
 
 ```sh
-MORROW_MAIL_DIR="$profile" MORROW_USER_DATA="$profile" MORROW_AI_CONFIG_DIR="$profile" \
-  MORROW_MAIL_SECRETS=memory MORROW_DEV_CHECKPOINT_ON_QUIT=1 \
-  npm start -- --user-data-dir="$profile"
+(
+  : "${profile:?Set profile to the disposable directory first}"
+  MORROW_MAIL_DIR="$profile" MORROW_USER_DATA="$profile" MORROW_AI_CONFIG_DIR="$profile" \
+    MORROW_MAIL_SECRETS=memory MORROW_DEV_CHECKPOINT_ON_QUIT=1 \
+    npm start -- --user-data-dir="$profile"
+)
 ```
 
 Quit normally and wait for the process to exit with the
