@@ -248,6 +248,32 @@ pub(super) fn preview_zip(
     zip_directory::read(&bytes).map_err(|message| ("invalid-data-preview", message))
 }
 
+pub(super) fn sender_preview(raw: String, address: Option<String>, name: Option<String>) -> String {
+    // Match the bare-address branch of Electron's list row formatter.
+    let address = address
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&raw);
+    let whitespace = |ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}';
+    let bare = address.trim_matches(whitespace);
+    if let Some(name) = name.filter(|value| !value.is_empty()) {
+        let valid = bare.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && domain
+                    .char_indices()
+                    .any(|(index, ch)| ch == '.' && index > 0 && index + 1 < domain.len())
+                && !domain.contains('@')
+                && !bare.chars().any(|ch| {
+                    whitespace(ch) || matches!(ch, '\0' | '<' | '>' | ',' | ';' | ':' | '"' | '\\')
+                })
+        });
+        if valid {
+            return format!("{name} <{}>", bare.to_lowercase());
+        }
+    }
+    raw
+}
+
 // shortcut: bare addresses and synthetic Name <address> labels, use a header parser for general RFC From fields.
 fn sender_address(from: &str) -> String {
     if from.contains(['\r', '\n', '\0']) {
@@ -278,37 +304,70 @@ fn sender_address(from: &str) -> String {
     String::new()
 }
 
-pub(super) fn thread(snapshot: &[u8], query: Thread) -> rusqlite::Result<Vec<Value>> {
-    let db = open_snapshot(snapshot)?;
-    if !has_threads(&db)? {
+pub(super) enum MessageScope<'a> {
+    Fixture,
+    Conversation,
+    Selected(Option<&'a str>),
+}
+
+pub(super) fn thread(
+    db: &Connection,
+    query: &Thread,
+    scope: MessageScope<'_>,
+) -> rusqlite::Result<Vec<Value>> {
+    if !has_threads(db)? {
         return Ok(vec![]);
     }
-    // shortcut: ordinary synthetic plain-text messages, extend the snapshot contract before adding other message types.
-    let body_column = if query.headers_only {
-        "NULL"
+    // shortcut: stored synthetic content, extend the contract before adding Electron's MIME presentation.
+    let fixture = matches!(scope, MessageScope::Fixture);
+    let bodies = match (query.headers_only, fixture) {
+        (true, _) => "NULL, NULL",
+        (false, true) => "text_body, NULL",
+        (false, false) => "text_body, html_body",
+    };
+    let metadata = if fixture {
+        "has_body, NULL, NULL, NULL, NULL, 0, 1"
     } else {
-        "text_body"
+        "body_complete, from_address, from_display_name, date_source, body_warning, draft_pending, uid"
+    };
+    let filter = match scope {
+        MessageScope::Fixture => {
+            "thread_id COLLATE BINARY = ?2 AND folder_path COLLATE BINARY IN (?3, ?4)"
+        }
+        MessageScope::Conversation => "thread_id COLLATE BINARY = ?2",
+        MessageScope::Selected(_) => {
+            "id COLLATE BINARY = ?2 AND (?3 IS NULL OR folder_path COLLATE BINARY = ?3)"
+        }
     };
     let mut statement = db.prepare(&format!(
         "SELECT id, folder_path, subject, from_addr, date_iso, list_sort_ts, unread,
-                has_body, snippet, gmail_id, {body_column}
-         FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND thread_id COLLATE BINARY = ?2
-           AND folder_path COLLATE BINARY IN (?3, ?4)
+                has_body, snippet, gmail_id, thread_id, {metadata}, {bodies}
+         FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND {filter}
          ORDER BY list_sort_ts ASC, rowid ASC"
     ))?;
-    let mut rows = statement.query(params![
-        query.account_id,
-        query.thread_id,
-        INBOX_ID,
-        ARCHIVE_ID
-    ])?;
+    let mut rows = match scope {
+        MessageScope::Fixture => statement.query(params![
+            query.account_id,
+            query.thread_id,
+            INBOX_ID,
+            ARCHIVE_ID
+        ])?,
+        MessageScope::Conversation => {
+            statement.query(params![query.account_id, query.thread_id])?
+        }
+        MessageScope::Selected(folder) => {
+            statement.query(params![query.account_id, query.email_id, folder])?
+        }
+    };
     let mut members = Vec::new();
     let mut copies = HashMap::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let provider_id: Option<String> = row.get(9)?;
+        let draft_pending = row.get::<_, i64>(16)? != 0;
         let provider_id = provider_id.filter(|id| {
-            !id.is_empty()
+            !draft_pending
+                && !id.is_empty()
                 && id.encode_utf16().count() <= 512
                 && !id.chars().any(|c| {
                     matches!(c, '\0'..='\u{1f}' | '\u{feff}')
@@ -320,30 +379,53 @@ pub(super) fn thread(snapshot: &[u8], query: Thread) -> rusqlite::Result<Vec<Val
             continue;
         }
         let folder: String = row.get(1)?;
-        let from: String = row.get(3)?;
+        let raw: String = row.get(3)?;
+        let address: Option<String> = row.get(12)?;
+        let date: String = row.get(4)?;
+        let date_source: Option<String> = row.get(14)?;
+        let received = (date_source.as_deref() == Some("received")).then_some(&date);
+        let thread_id: Option<String> = row.get(10)?;
         let unread = row.get::<_, i64>(6)? == 1;
-        let has_body = row.get::<_, i64>(7)? == 1;
+        let text: Option<String> = row.get(18)?;
+        let html: Option<String> = row.get(19)?;
+        let has_body = row.get::<_, Option<i64>>(7)?.map_or_else(
+            || text.iter().chain(&html).any(|body| !body.trim().is_empty()),
+            |flag| flag == 1,
+        );
         let mut message = json!({
-            "id": id, "accountId": query.account_id, "threadId": query.thread_id,
-            "conversationId": query.thread_id, "folderId": folder, "folders": [folder],
-            "subject": row.get::<_, String>(2)?, "from": from, "date": row.get::<_, String>(4)?,
+            "id": id, "accountId": query.account_id, "threadId": thread_id,
+            "conversationId": thread_id, "folderId": folder, "folders": [folder],
+            "subject": row.get::<_, String>(2)?,
+            "from": sender_preview(raw.clone(), address.clone(), row.get(13)?), "date": date,
             "listSortTs": row.get::<_, i64>(5)?, "snippet": row.get::<_, String>(8)?,
             "unread": unread, "isRead": !unread, "isStarred": false, "isDraft": false,
             "replied": null, "forwarded": null, "actionGeneration": 0,
-            "to": [], "cc": [], "bcc": [], "received": null, "recipientHeaders": {}, "replyTo": [],
-            "messageId": null, "inReplyTo": null, "unsubscribe": null, "unsubscribeChecked": false,
+            "to": [], "cc": [], "bcc": [], "received": received, "recipientHeaders": {}, "replyTo": [],
+            "messageId": null, "inReplyTo": null, "unsubscribe": null, "unsubscribeChecked": row.get::<_, i64>(17)? <= 0,
             "attachments": [], "hasAttachments": false, "unifiedCategory": "primary",
-            "providerCategory": "primary", "platform": "imap", "bodyWarning": "",
-            "hasBody": has_body, "bodyComplete": has_body, "bodyEpoch": 0, "bodyVersion": 0,
+            "providerCategory": "primary", "platform": "imap",
+            "bodyWarning": row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+            "hasBody": has_body, "bodyComplete": row.get::<_, Option<i64>>(11)? == Some(1), "bodyEpoch": 0, "bodyVersion": 0,
         });
         if !query.headers_only {
-            message["textBody"] = json!(row.get::<_, Option<String>>(10)?);
-            message["htmlBody"] = Value::Null;
-            message["headerTimes"] = json!({ "sent": null, "received": null });
+            message["textBody"] = json!(text);
+            message["htmlBody"] = json!(html);
+            message["headerTimes"] = json!({
+                "sent": (date_source.as_deref() == Some("header")).then_some(&date),
+                "received": received,
+            });
             message["encodingWarning"] = json!("");
             message["dsnRedraftAvailable"] = json!(false);
             message["bodyMetadataVersion"] = json!(0);
-            message["fromAddress"] = json!(sender_address(&from));
+            let saved = address
+                .as_deref()
+                .map(str::trim)
+                .filter(|address| !address.contains(['<', '>']));
+            let from_address = saved
+                .map(sender_address)
+                .filter(|address| !address.is_empty())
+                .unwrap_or_else(|| sender_address(&raw));
+            message["fromAddress"] = json!(from_address);
         }
         match position {
             Some(index) if index < members.len() => members[index] = message,
@@ -459,16 +541,17 @@ mod tests {
                  ('wrong-thread', 'populated', 'Thread', 'fixture-archive', 0, 'Hidden', 'copy'),
                  ('wrong-account', 'Populated', 'thread', 'fixture-archive', 0, 'Hidden', 'copy'));",
         )?;
-        let snapshot = db.serialize(MAIN_DB)?;
+        let db = open_snapshot(&db.serialize(MAIN_DB)?)?;
         let read = |email_id: &str, headers_only| {
             thread(
-                &snapshot,
-                Thread {
+                &db,
+                &Thread {
                     account_id: "populated".into(),
                     thread_id: "thread".into(),
                     email_id: email_id.into(),
                     headers_only,
                 },
+                MessageScope::Fixture,
             )
         };
         let headers = read("", true)?;
