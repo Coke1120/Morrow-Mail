@@ -30,7 +30,11 @@
 @property(nonatomic) BOOL pdfReady;
 @property(nonatomic) BOOL pdfSaving;
 @property(nonatomic) BOOL writerSmoke;
+@property(nonatomic) BOOL liveSmoke;
 @property(nonatomic) BOOL firstPdfPageChecked;
+@property(nonatomic, copy) NSString *liveReaderAccountId;
+@property(nonatomic, copy) NSString *liveReaderMessageId;
+@property(nonatomic, strong) WKWebView *receiptRenderView;
 @property(nonatomic, strong) NSURL *composeEntry;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, ComposeWindow *> *composeWindows;
 @property(nonatomic, strong) NSURL *translateEntry;
@@ -63,7 +67,7 @@
     return view;
 }
 
-- (NSWindow *)makeWindow:(NSRect)frame view:(WKWebView *)view {
+- (NSWindow *)makeWindow:(NSRect)frame view:(WKWebView *)view kind:(NSString *)kind {
     NSMutableArray *displays = [NSMutableArray new];
     for (NSScreen *screen in NSScreen.screens) {
         NSRect area = screen.visibleFrame;
@@ -73,10 +77,15 @@
         }}];
     }
     NSDictionary *placement = [self rustReply:@{@"source": @"placeWindow", @"request": @{
-        @"width": @(frame.size.width), @"height": @(frame.size.height), @"displays": displays
+        @"kind": kind ?: @"other", @"width": @(frame.size.width), @"height": @(frame.size.height), @"displays": displays
     }}][@"value"][@"bounds"];
+    BOOL hasOrigin = NO;
     if (placement) {
         frame.size = NSMakeSize([placement[@"width"] doubleValue], [placement[@"height"] doubleValue]);
+        if ([placement[@"x"] isKindOfClass:NSNumber.class] && [placement[@"y"] isKindOfClass:NSNumber.class]) {
+            frame.origin = NSMakePoint([placement[@"x"] doubleValue], [placement[@"y"] doubleValue]);
+            hasOrigin = YES;
+        }
     }
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -84,8 +93,25 @@
     window.releasedWhenClosed = NO;
     window.delegate = self;
     window.contentView = view;
-    [window center];
+    if (!hasOrigin) [window center];
     return window;
+}
+
+- (NSWindow *)makeWindow:(NSRect)frame view:(WKWebView *)view {
+    return [self makeWindow:frame view:view kind:@"other"];
+}
+
+- (void)saveWindowState:(NSWindow *)window kind:(NSString *)kind {
+    if (!window || !kind.length) return;
+    NSRect frame = window.frame;
+    NSRect content = [window contentRectForFrameRect:frame];
+    [self rustReply:@{@"source": @"saveWindowState", @"request": @{
+        @"kind": kind,
+        @"patch": @{
+            @"x": @(frame.origin.x), @"y": @(frame.origin.y),
+            @"width": @(content.size.width), @"height": @(content.size.height)
+        }
+    }}];
 }
 
 - (void)applicationDidFinishLaunching:(__unused NSNotification *)notification {
@@ -107,7 +133,7 @@
     NSApp.mainMenu = menuBar;
     NSRect frame = NSMakeRect(0, 0, 1160, 760);
     self.webView = [self makeWebView:frame];
-    self.window = [self makeWindow:frame view:self.webView];
+    self.window = [self makeWindow:frame view:self.webView kind:@"main"];
     self.window.title = @"Morrow Mail — native fixture";
     [self.window makeKeyAndOrderFront:nil];
     [self.webView loadRequest:[NSURLRequest requestWithURL:self.entry]];
@@ -122,7 +148,7 @@
 - (void)openReader {
     NSRect frame = NSMakeRect(0, 0, 900, 680);
     self.readerView = [self makeWebView:frame];
-    self.readerWindow = [self makeWindow:frame view:self.readerView];
+    self.readerWindow = [self makeWindow:frame view:self.readerView kind:@"reader"];
     [self.readerWindow bind:NSTitleBinding toObject:self.readerView withKeyPath:@"title" options:nil];
     [self.window addChildWindow:self.readerWindow ordered:NSWindowAbove];
     [self.readerWindow makeKeyAndOrderFront:nil];
@@ -134,9 +160,50 @@
         && !self.readerView.loading;
 }
 
+- (void)openPdfPreviewWithData:(NSData *)data {
+    NSDictionary *started = [self rustReply:@{@"source": @"startReceiptPreview", @"request": @{@"byteLen": @(data.length)}}];
+    if (started[@"error"]) {
+        if (self.smoke.length) [self fail:started[@"error"]];
+        else NSBeep();
+        return;
+    }
+    self.pdfData = data;
+    NSRect frame = NSMakeRect(0, 0, 860, 760);
+    self.pdfView = [self makeWebView:frame];
+    self.pdfWindow = [self makeWindow:frame view:self.pdfView kind:@"other"];
+    self.pdfWindow.title = @"Message PDF preview";
+    if (self.readerWindow) [self.readerWindow addChildWindow:self.pdfWindow ordered:NSWindowAbove];
+    [self.pdfWindow makeKeyAndOrderFront:nil];
+    if (self.smoke.length) [self.pdfWindow orderFrontRegardless];
+    [self.pdfView loadRequest:[NSURLRequest requestWithURL:self.pdfEntry]];
+}
+
+- (void)previewReceiptHtml:(NSString *)html {
+    if (!html.length || self.pdfWindow || self.receiptRenderView) return;
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    config.defaultWebpagePreferences.allowsContentJavaScript = NO;
+    WKWebView *renderView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 794, 1123) configuration:config];
+    renderView.navigationDelegate = self;
+    self.receiptRenderView = renderView;
+    [renderView loadHTMLString:html baseURL:nil];
+}
+
 - (void)previewReaderPdf:(__unused id)sender {
     WKWebView *reader = self.readerView;
     if (!reader || reader.loading || self.pdfWindow) return;
+    if (self.liveReaderAccountId.length && self.liveReaderMessageId.length) {
+        NSDictionary *prepared = [self rustReply:@{@"source": @"prepareReceiptPdf", @"request": @{
+            @"accountId": self.liveReaderAccountId,
+            @"emailId": self.liveReaderMessageId,
+            @"presentation": @"plain"
+        }}];
+        NSString *html = prepared[@"value"][@"html"];
+        if ([html isKindOfClass:NSString.class] && html.length) {
+            [self previewReceiptHtml:html];
+            return;
+        }
+    }
     [reader createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData *data, NSError *error) {
         if (reader != self.readerView || self.pdfWindow) return;
         if (error || !data.length || data.length > 8 * 1024 * 1024) {
@@ -144,14 +211,7 @@
             else NSBeep();
             return;
         }
-        self.pdfData = data;
-        NSRect frame = NSMakeRect(0, 0, 860, 760);
-        self.pdfView = [self makeWebView:frame];
-        self.pdfWindow = [self makeWindow:frame view:self.pdfView];
-        self.pdfWindow.title = @"Message PDF preview";
-        [self.readerWindow addChildWindow:self.pdfWindow ordered:NSWindowAbove];
-        [self.pdfWindow makeKeyAndOrderFront:nil];
-        [self.pdfView loadRequest:[NSURLRequest requestWithURL:self.pdfEntry]];
+        [self openPdfPreviewWithData:data];
     }];
 }
 
@@ -264,6 +324,7 @@
 - (void)windowWillClose:(NSNotification *)notification {
     if (notification.object == self.pdfWindow) {
         NSWindow *window = self.pdfWindow;
+        [self rustReply:@{@"source": @"cancelReceiptPreview"}];
         [self.readerWindow removeChildWindow:window];
         [self releaseView:self.pdfView fromWindow:window];
         self.pdfView = nil;
@@ -277,12 +338,15 @@
         return;
     }
     if (notification.object == self.readerWindow) {
+        [self saveWindowState:self.readerWindow kind:@"reader"];
         [self.pdfWindow close];
         [self.readerWindow unbind:NSTitleBinding];
         [self.window removeChildWindow:self.readerWindow];
         [self releaseView:self.readerView fromWindow:self.readerWindow];
         self.readerView = nil;
         self.readerWindow = nil;
+        self.liveReaderAccountId = nil;
+        self.liveReaderMessageId = nil;
         [self rustReply:@{@"source": @"readerClosed"}];
         if (!self.shellClosed) [self.window makeKeyWindow];
         return;
@@ -304,6 +368,7 @@
         [self releaseView:compose.view fromWindow:compose.window];
         [self rustReply:@{@"source": @"composeClosed", @"request": identifier}];
     } else {
+        [self saveWindowState:self.window kind:@"main"];
         self.shellClosed = YES;
         [self.readerWindow close];
         [self releaseView:self.webView fromWindow:self.window];
@@ -340,6 +405,11 @@
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    if (webView == self.receiptRenderView) {
+        BOOL allowed = action.targetFrame.mainFrame && [action.request.URL.absoluteString isEqualToString:@"about:blank"];
+        decide(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+        return;
+    }
     BOOL trusted = action.targetFrame.mainFrame && [action.request.URL isEqual:[self entryForView:webView]];
     if (trusted && webView == self.pdfView) {
         trusted = !self.pdfNavigationStarted;
@@ -448,6 +518,44 @@
         reply(@(self.smokeReadersClosed), nil);
         return;
     }
+    if (main && invoke && self.liveSmoke && [channel isEqual:@"live:smokeWindowAction"]) {
+        id payload = message.body[@"payload"];
+        NSString *action = [payload isKindOfClass:NSDictionary.class] ? payload[@"action"] : nil;
+        if ([action isEqual:@"saveMainBounds"]) {
+            if ([payload[@"width"] isKindOfClass:NSNumber.class] && [payload[@"height"] isKindOfClass:NSNumber.class]) {
+                [self.window setContentSize:NSMakeSize([payload[@"width"] doubleValue], [payload[@"height"] doubleValue])];
+            }
+            [self saveWindowState:self.window kind:@"main"];
+            NSDictionary *placed = [self rustReply:@{@"source": @"placeWindow", @"request": @{
+                @"kind": @"main", @"width": @(1160), @"height": @(760), @"displays": @[]
+            }}];
+            reply(placed[@"value"] ?: NSNull.null, nil);
+            return;
+        }
+        if ([action isEqual:@"saveReaderBounds"] && self.readerWindow) {
+            if ([payload[@"width"] isKindOfClass:NSNumber.class] && [payload[@"height"] isKindOfClass:NSNumber.class]) {
+                [self.readerWindow setContentSize:NSMakeSize([payload[@"width"] doubleValue], [payload[@"height"] doubleValue])];
+            }
+            [self saveWindowState:self.readerWindow kind:@"reader"];
+            reply(@YES, nil);
+            return;
+        }
+        if ([action isEqual:@"previewReceiptPdf"]) {
+            self.liveReaderAccountId = payload[@"accountId"];
+            self.liveReaderMessageId = payload[@"emailId"];
+            [self previewReaderPdf:nil];
+            reply(@YES, nil);
+            return;
+        }
+        if ([action isEqual:@"receiptState"]) {
+            reply(@{
+                @"readerOpen": @(self.readerWindow != nil),
+                @"pdfOpen": @(self.pdfWindow != nil),
+                @"readersClosed": @(self.smokeReadersClosed),
+            }, nil);
+            return;
+        }
+    }
     if ((main || identifier) && invoke && self.smoke.length && [channel isEqual:@"compose:smokeWindow"]) {
         id payload = message.body[@"payload"];
         if (identifier || [payload isKindOfClass:NSDictionary.class]) {
@@ -485,7 +593,14 @@
         reply(nil, @"Rust bridge failed");
         return;
     }
-    if ([result[@"openReader"] boolValue]) [self openReader];
+    if ([result[@"openReader"] boolValue]) {
+        id reqPayload = message.body[@"payload"];
+        if (self.liveSmoke && [reqPayload isKindOfClass:NSDictionary.class]) {
+            self.liveReaderAccountId = reqPayload[@"accountId"];
+            self.liveReaderMessageId = reqPayload[@"messageId"];
+        }
+        [self openReader];
+    }
     if (result[@"openCompose"]) [self openCompose:result[@"openCompose"]];
     if (result[@"composeTitle"] && identifier) self.composeWindows[identifier].window.title = result[@"composeTitle"];
     if (result[@"openTranslate"]) [self openTranslate:result[@"openTranslate"]];
@@ -495,6 +610,18 @@
         WKWebView *target = (WKWebView *)self.translateWindows[update[@"id"]].contentView;
         [target callAsyncJavaScript:@"window.__morrowFixtureTranslateUpdate(data)"
             arguments:@{@"data": update[@"snapshot"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (result[@"mailTranslateEvent"]) {
+        WKWebView *target = reader && self.readerView ? self.readerView : self.webView;
+        [target callAsyncJavaScript:@"window.__morrowLiveTranslateEvent(data)"
+            arguments:@{@"data": result[@"mailTranslateEvent"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (result[@"aiDraftWriteEvent"]) {
+        WKWebView *target = identifier ? self.composeWindows[identifier].view : self.webView;
+        [target callAsyncJavaScript:@"window.__morrowLiveDraftWriteEvent(data)"
+            arguments:@{@"data": result[@"aiDraftWriteEvent"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
     // Programmatic close bypasses windowShouldClose after the renderer acknowledges.
@@ -507,6 +634,19 @@
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(__unused WKNavigation *)navigation {
+    if (webView == self.receiptRenderView) {
+        [webView createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData *data, NSError *error) {
+            WKWebView *renderView = self.receiptRenderView;
+            renderView.navigationDelegate = nil;
+            self.receiptRenderView = nil;
+            if (error || !data.length) {
+                if (self.smoke.length) [self fail:@"Could not render receipt PDF"];
+                return;
+            }
+            [self openPdfPreviewWithData:data];
+        }];
+        return;
+    }
     NSNumber *identifier = [self composeIDForWindow:webView.window];
     if (identifier) {
         ComposeWindow *compose = self.composeWindows[identifier];
@@ -623,7 +763,8 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 2 || argc > 3) return 1;
         BOOL writerSmoke = argc == 3 && strcmp(argv[2], "--writer-smoke") == 0;
-        if (argc == 3 && !writerSmoke && strcmp(argv[2], "--smoke") != 0) return 1;
+        BOOL liveSmoke = argc == 3 && strcmp(argv[2], "--live-smoke") == 0;
+        if (argc == 3 && !writerSmoke && !liveSmoke && strcmp(argv[2], "--smoke") != 0) return 1;
         signal(SIGPIPE, SIG_IGN);
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:argc == 3 ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
@@ -638,7 +779,8 @@ int main(int argc, const char *argv[]) {
         NSString *events = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:@"rust/desktop-fixture/events.js"]
             encoding:NSUTF8StringEncoding error:nil];
         if (argc == 3) {
-            NSString *smokePath = writerSmoke ? @"rust/desktop-fixture/writer-smoke.js" : @"rust/desktop-fixture/smoke.js";
+            NSString *smokePath = liveSmoke ? @"rust/desktop-macos/src/live-smoke.js"
+                : (writerSmoke ? @"rust/desktop-fixture/writer-smoke.js" : @"rust/desktop-fixture/smoke.js");
             host.smoke = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:smokePath]
                 encoding:NSUTF8StringEncoding error:nil];
         }
@@ -649,6 +791,7 @@ int main(int argc, const char *argv[]) {
         host.preload = [NSString stringWithFormat:@"(() => {\n%@\n%@\n})();", events, preload];
         host.status = argc == 3 ? 1 : 0;
         host.writerSmoke = writerSmoke;
+        host.liveSmoke = liveSmoke;
         app.delegate = host;
         [app run];
         return host.status;
