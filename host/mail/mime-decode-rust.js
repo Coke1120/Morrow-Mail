@@ -1,16 +1,32 @@
 "use strict";
 
 const { spawnSync } = require("node:child_process");
-const { isAbsolute } = require("node:path");
+const { statSync } = require("node:fs");
+const { isAbsolute, join } = require("node:path");
 const libmime = require("libmime");
 
 const MAX_BYTES = 256 * 1024;
 const MARKER = Buffer.from("MD1:");
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+function mimeDecodeExecutable() {
+  const configured = process.env.MORROW_RUST_MIME_DECODE;
+  if (configured !== undefined) return isAbsolute(configured) && !configured.includes("\0") ? configured : undefined;
+  if (!process.versions.electron || !isAbsolute(process.resourcesPath || "") || !require("electron").app.isPackaged) return;
+
+  const name = process.platform === "win32" ? "morrow-mime-decode.exe" : "morrow-mime-decode";
+  const bundled = join(process.resourcesPath, "morrow-rust", name);
+  try {
+    if (statSync(bundled, { throwIfNoEntry: false })?.isFile()) return bundled;
+  } catch {
+    // An inaccessible bundled helper leaves the JavaScript fallback in charge.
+  }
+}
+
 function run(args, input) {
-  const executable = process.env.MORROW_RUST_MIME_DECODE;
-  if (!executable || !isAbsolute(executable) || executable.includes("\0") || input.length > MAX_BYTES) return;
+  if (input.length > MAX_BYTES) return;
+  const executable = mimeDecodeExecutable();
+  if (!executable) return;
 
   try {
     const result = spawnSync(executable, args, {
@@ -35,7 +51,7 @@ function decodeBytes(bytes, normalizedCharset) {
 }
 
 function decodeHeader(value) {
-  if (process.env.MORROW_RUST_MIME_DECODE && typeof value === "string"
+  if (typeof value === "string"
       && value.length <= MAX_BYTES && !/[^\t\r\n -~]/.test(value) && value.includes("=?")) {
     const result = run(["header"], Buffer.from(value));
     if (result && !result.lossy) return result.text;

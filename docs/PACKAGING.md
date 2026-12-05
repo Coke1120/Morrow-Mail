@@ -59,7 +59,7 @@ A version tag must match the stable package version and exact source commit. Exi
 
 Same unsigned build on a dev machine, without uploading:
 
-On Windows, install the official Rust toolchain (including the `x86_64-pc-windows-msvc` target) and the MSVC build tools. The `dist:win` pre-script builds the EML header, MBOX line scanner, mboxrd export framing and Outlook Calendar date helpers with their Cargo lockfiles. Both x64 packages include the helpers and Rust standard library notices under `resources/morrow-rust/`.
+On Windows, install the official Rust toolchain (including the `x86_64-pc-windows-msvc` target) and the MSVC build tools. The `dist:win` pre-script builds the EML header, MBOX line scanner, mboxrd export framing, Outlook Calendar date and MIME decode helpers with their Cargo lockfiles. Both x64 packages include the helpers and Rust standard library notices under `resources/morrow-rust/`.
 The original license and notice files for each compiled third-party crate, together with its `package-license.txt`, are under `resources/morrow-rust/crate-licenses/<name>-<version>/`.
 
 In packaged Windows Electron, Local Folders uses the bundled scanner for MBOX import and export verification, and the framing helper for export. Set `MORROW_MBOX_SCAN` or `MORROW_RUST_MBOXRD_FRAME` to an absolute path to select an explicit helper. An empty or relative value, an absent helper or a helper failure uses the JavaScript path.
@@ -90,6 +90,10 @@ Previously `mac.identity: null` made electron-builder 25.1.8 return before signi
 
 Ad hoc signing provides local integrity only. It is **not Developer ID signing or notarization**, and does not establish Gatekeeper trust. Do not remove quarantine or disable protections to validate this change.
 
+The macOS pack hook builds `morrow-mime-decode` for the bundle architecture with Cargo and includes it and the Rust standard library notices under `Contents/Resources/morrow-rust/` before signing. Install Cargo and the Rust target for the architecture you package. If the Rustup toolchain omits the standard library documentation, packaging installs its `rust-docs` component to collect the notices.
+
+Packaged Windows and macOS Electron prefer the bundled MIME helper for supported MIME bodies and encoded headers. Set `MORROW_RUST_MIME_DECODE` to an absolute executable path to override it, or to an empty value to use JavaScript. Missing helpers, unsuccessful or invalid responses, and unsupported inputs use the existing JavaScript decoder. Source runs use JavaScript unless an absolute helper path is set.
+
 Local ARM64 build without publishing (on macOS, with dependencies already available):
 
 ```bash
@@ -99,6 +103,14 @@ codesign -dv --verbose=4 "dist/mac-arm64/Morrow Mail.app"
 ```
 
 Before approving the fix, also extract the generated ZIP into a fresh temporary directory using `ditto -x -k`, and run both commands on that extracted `.app`. Require successful strict verification for both copies and `Signature=adhoc` with no Developer ID/TeamIdentifier. Compare the extracted app's files and symlinks with the packaged app. `spctl --assess --type execute --verbose=4` may still reject an ad hoc app; this is not the integrity test. Linux hook tests mock signing and cannot establish native signature validity. Do not launch the app as part of this check.
+
+To check MIME parity, fallback and synchronous helper overhead in the packaged ARM64 app, extract the ZIP and run with Node 22 or newer:
+
+```bash
+node scripts/check-mime-decode-rust.js "/path/to/extracted/Morrow Mail.app"
+```
+
+The check uses synthetic headers and bodies and reports median elapsed times over three runs for 20, 100 and 250 messages. It measures decoding in the main process.
 
 To smoke-test startup separately on a graphical macOS session, launch the locally
 built application against a temporary profile. The check restarts with synthetic
