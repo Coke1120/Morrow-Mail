@@ -9,7 +9,7 @@ if (process.platform === "win32") {
   const target = "x86_64-pc-windows-msvc";
   const resources = join(root, "resources", "morrow-rust");
 
-  for (const name of ["eml-header", "mboxrd-frame", "mbox-scan"]) {
+  for (const name of ["eml-header", "mboxrd-frame", "mbox-scan", "calendar-dates"]) {
     const crate = join(root, "rust", name);
     const targetDir = join(crate, "target");
     const helper = `morrow-${name}.exe`;

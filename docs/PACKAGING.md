@@ -59,9 +59,11 @@ A version tag must match the stable package version and exact source commit. Exi
 
 Same unsigned build on a dev machine, without uploading:
 
-On Windows, install the official Rust toolchain (including the `x86_64-pc-windows-msvc` target) and the MSVC build tools. The `dist:win` pre-script builds the EML header, MBOX line scanner and mboxrd export framing helpers with their Cargo lockfiles. Both x64 packages include the helpers and Rust standard library notices under `resources/morrow-rust/`.
+On Windows, install the official Rust toolchain (including the `x86_64-pc-windows-msvc` target) and the MSVC build tools. The `dist:win` pre-script builds the EML header, MBOX line scanner, mboxrd export framing and Outlook Calendar date helpers with their Cargo lockfiles. Both x64 packages include the helpers and Rust standard library notices under `resources/morrow-rust/`.
 
 In packaged Windows Electron, Local Folders uses the bundled scanner for MBOX import and export verification, and the framing helper for export. Set `MORROW_MBOX_SCAN` or `MORROW_RUST_MBOXRD_FRAME` to an absolute path to select an explicit helper. An empty or relative value, an absent helper or a helper failure uses the JavaScript path.
+
+Outlook Calendar uses JavaScript by default. To try the bundled date helper, set `MORROW_RUST_CALENDAR_DATES` to the absolute path of `resources/morrow-rust/morrow-calendar-dates.exe` inside the installation before starting Morrow Mail. A missing or failed helper falls back to JavaScript.
 
 ```powershell
 npm ci
