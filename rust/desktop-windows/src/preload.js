@@ -14,7 +14,15 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       const body = JSON.stringify({ operation: "invoke", channel, payload: payload ?? null });
       const message = JSON.stringify([id, body]);
       // Bound the transport in UTF-8; Rust separately checks the request body.
-      const limit = ["compose:open", "compose:setTitle", "translate:open", "translate:report"].includes(channel) ? 32_000_000 : 8300;
+      const limit = [
+        "compose:open",
+        "compose:setTitle",
+        "compose:translateSelection",
+        "translate:open",
+        "translate:report",
+        "mail:translateStart",
+        "aiDraftWrite:start",
+      ].includes(channel) ? 32_000_000 : 8300;
       if (new TextEncoder().encode(message).length > limit) {
         reject(new Error("Invalid bridge request"));
         return;
@@ -38,6 +46,40 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       else request.resolve(reply.value);
     },
   });
+
+  const baseSubscribe = installFixtureEvents();
+  const liveListeners = new Map([
+    ["mail:translate:event", new Set()],
+    ["aiDraftWrite:event", new Set()],
+  ]);
+  if (typeof window.dispatchEvent === "function") {
+    window.addEventListener("pagehide", () => {
+      for (const handlers of liveListeners.values()) handlers.clear();
+    }, { once: true });
+  }
+  const emitLive = (channel, data) => {
+    const handlers = liveListeners.get(channel);
+    if (!handlers) return;
+    for (const listener of [...handlers]) {
+      if (!handlers.has(listener)) continue;
+      try {
+        listener(data);
+      } catch (error) {
+        reportError(error);
+      }
+    }
+  };
+  Object.defineProperties(window, {
+    __morrowLiveTranslateEvent: { value: data => emitLive("mail:translate:event", data) },
+    __morrowLiveDraftWriteEvent: { value: data => emitLive("aiDraftWrite:event", data) },
+  });
+  const subscribe = (channel, handler) => {
+    const handlers = liveListeners.get(channel);
+    if (!handlers || typeof handler !== "function") return baseSubscribe(channel, handler);
+    const listener = data => handler(data);
+    handlers.add(listener);
+    return () => handlers.delete(listener);
+  };
 
   if (isReceipt) Object.defineProperty(window, "receiptPdf", {
     value: Object.freeze({
@@ -65,7 +107,7 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       reportTranslate: payload => invoke("translate:report", payload),
       openReaderWindow: seed => invoke("reader:open", seed),
       pullReaderSeed: () => invoke("reader:pullSeed"),
-      on: installFixtureEvents(),
+      on: subscribe,
     }),
   });
 

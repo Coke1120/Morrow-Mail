@@ -3,6 +3,8 @@
 #[cfg(any(windows, test))]
 mod fixture_ipc;
 #[cfg(any(windows, test))]
+mod live;
+#[cfg(any(windows, test))]
 mod receipt;
 
 #[cfg(windows)]

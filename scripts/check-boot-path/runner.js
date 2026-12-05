@@ -11,7 +11,10 @@ const scripts = path.join(__dirname, "..");
 const shards = {
   ...fixtures,
   boot: run => {
-    if (process.platform === "win32") run("check-rust-desktop-windows.cjs", 0, ["--windows"]);
+    if (process.platform === "win32") {
+      run("check-rust-desktop-windows.cjs", 0, ["--windows"]);
+      run("check-rust-desktop-windows-live.cjs", 0);
+    }
     run("check-boot-path.js", 0, ["--inline-checks"]);
   },
 };
