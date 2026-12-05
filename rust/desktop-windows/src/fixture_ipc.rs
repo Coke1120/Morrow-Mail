@@ -1,5 +1,7 @@
 use morrow_ipc_bridge::{InvokeChannel, SendChannel};
-use morrow_ipc_dispatcher::{route, Operation, Owner, Payload, Rejection, Window};
+use morrow_ipc_dispatcher::{
+    dedicated::classify_payload, route, Operation, Owner, Rejection, Window,
+};
 use serde_json::Value;
 
 pub fn admit(window: Window, id: Option<u64>, request: &Value) -> Result<Owner, &'static str> {
@@ -11,23 +13,31 @@ pub fn admit(window: Window, id: Option<u64>, request: &Value) -> Result<Owner, 
         (Some("send"), None) => Operation::Send,
         _ => return Err("Invalid bridge request"),
     };
-    let payload = match &request["payload"] {
-        Value::Null => Payload::None,
-        Value::String(_) => Payload::String,
-        Value::Object(object) if object.is_empty() => Payload::Empty,
-        Value::Object(_) => Payload::Object,
-        _ => Payload::Other,
-    };
+    let payload = match request.get("payload") {
+        None | Some(Value::Null) => classify_payload(channel, None, 0),
+        Some(value) => classify_payload(channel, Some(value), 1),
+    }
+    .map_err(|error| match error {
+        Rejection::UnsupportedChannel => "Unsupported channel",
+        Rejection::InvalidPayload => "Invalid payload",
+    })?;
     let owner = route(window, operation, channel, payload).map_err(|error| match error {
         Rejection::UnsupportedChannel => "Unsupported channel",
         Rejection::InvalidPayload => "Invalid payload",
     })?;
 
-    if operation == Operation::Send
-        && !(matches!(window, Window::Compose)
-            && channel == SendChannel::ComposeAllowClose.as_str())
-    {
-        return Err("Unsupported channel");
+    if operation == Operation::Send {
+        let allowed = matches!(
+            (window, SendChannel::try_from(channel).ok()),
+            (Window::Compose, Some(SendChannel::ComposeAllowClose))
+                | (
+                    Window::Main,
+                    Some(SendChannel::HostUpdateStartupReady | SendChannel::HostUpdatePrepared),
+                )
+        );
+        if !allowed {
+            return Err("Unsupported channel");
+        }
     }
     if owner == Owner::Compose && matches!(window, Window::Translate) {
         return Err("Unsupported channel");

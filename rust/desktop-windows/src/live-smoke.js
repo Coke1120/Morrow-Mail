@@ -49,7 +49,8 @@ if (location.search === "?role=reader") {
     messageId: "msg-1",
     bodyEpoch: 0,
   });
-  assert(goodLink?.ok === true && goodLink?.target?.messageId === "msg-1", "Reader failed host-derived local link validation");
+  assert(goodLink?.ok === true && Object.keys(goodLink).length === 1,
+    "Reader copyLocalMessageLink must return strictly { ok: true }");
   await morrow.invoke("reader:clearLocalMessageLink");
   return "Live Reader passed";
 }
@@ -257,6 +258,58 @@ const openedReader = await morrow.openReaderWindow({ accountId: "syn-live", mess
 assert(openedReader?.ok === true, "Failed to open Reader window");
 await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.readersClosed === 1,
   "Live Reader smoke did not complete", 320);
+
+// 6b. SEC-03 AEAD MemoryClipboardSink, tamper rejection, keepUnread link open, single-instance loopback & #1063/#1064 sandbox
+const mintedLink = await morrow.invoke("live:smokeWindowAction", { action: "readSmokeClipboard" });
+assert(typeof mintedLink === "string" && mintedLink.startsWith("morrow-message://open/v1/"),
+  "MemoryClipboardSink did not receive minted AEAD link");
+const token = mintedLink.slice("morrow-message://open/v1/".length);
+const flipped = (token.at(-3) === "A" ? "B" : "A");
+const tamperedLink = "morrow-message://open/v1/" + token.slice(0, -3) + flipped + token.slice(-2);
+const rejectedOpen = await morrow.invoke("live:smokeWindowAction", { action: "openMessageLink", link: tamperedLink });
+assert(rejectedOpen?.ok === false && rejectedOpen.message === "That local message link is unavailable.",
+  "Tampered local message link was not rejected");
+const reopenedByLink = await morrow.openReaderWindow({ link: mintedLink, keepUnread: true });
+assert(reopenedByLink?.ok === true, "Failed to open Reader via AEAD local message link");
+await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.readersClosed === 2,
+  "AEAD local message link Reader smoke did not complete", 320);
+
+const inst = await morrow.invoke("live:smokeWindowAction", { action: "instanceState" });
+assert(inst?.bound === true && Number.isInteger(inst.port) && inst.port > 0 && inst.hasBearerToken === true,
+  "Single-instance loopback listener was not active");
+
+const sandbox = await morrow.invoke("live:smokeWindowAction", { action: "sandboxStatus" });
+assert(sandbox?.secrets?.mode === "memory" && sandbox?.secrets?.defaultAppDataSecretsForbidden === true,
+  "Sandboxed secrets store boundary mismatch");
+assert(sandbox?.updater?.recovery?.[0]?.recovered === true,
+  "Startup journal.json interrupted swap recovery did not run");
+
+const updStates = [];
+const updPrepares = [];
+const updResumes = [];
+const offUpdState = morrow.on("host:updateState", s => updStates.push(s));
+const offUpdPrep = morrow.on("host:updatePrepareForInstall", p => updPrepares.push(p));
+const offUpdRes = morrow.on("host:updateResume", r => updResumes.push(r));
+const initialUpd = await morrow.invoke("host:updateGetState");
+assert(initialUpd?.platform === "win32" && initialUpd?.recovery?.[0]?.recovered === true,
+  "host:updateGetState mismatch");
+const checkedUpd = await morrow.invoke("host:updateCheck");
+assert(typeof checkedUpd?.lastCheckedAt === "number", "host:updateCheck mismatch");
+await morrow.invoke("host:updateManual");
+morrow.reportUpdateReady();
+await morrow.invoke("live:smokeWindowAction", { action: "seedUpdateQuiescence" });
+const installUpd = await morrow.invoke("host:updateInstall");
+assert(installUpd?.installing === true, "host:updateInstall did not enter quiescence gate");
+await wait(() => updPrepares.length === 1 && typeof updPrepares[0]?.nonce === "string",
+  "host:updatePrepareForInstall event missing");
+morrow.replyUpdatePreparation({ nonce: updPrepares[0].nonce, ok: false });
+await wait(() => updResumes.length === 1 && updResumes[0]?.nonce === updPrepares[0].nonce,
+  "host:updateResume event missing");
+await wait(() => updStates.some(s => s.installing === false && typeof s.error === "string"),
+  "host:updateState error transition missing");
+offUpdState();
+offUpdPrep();
+offUpdRes();
 
 const preview = payload => morrow.invoke("receipt-pdf:smokeWindow", payload);
 const pdfId = await preview({ open: true });

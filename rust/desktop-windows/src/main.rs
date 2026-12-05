@@ -6,6 +6,10 @@ mod fixture_ipc;
 mod live;
 #[cfg(any(windows, test))]
 mod receipt;
+#[cfg(any(windows, test))]
+mod single_instance;
+#[cfg(any(windows, test))]
+mod windows_protocol;
 
 #[cfg(windows)]
 #[path = "../../desktop-fixture/compose.rs"]

@@ -2,12 +2,16 @@ use crate::{
     compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES},
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
     fixture_ipc::{admit, large_request},
-    live::{LiveProfile, WindowKind},
+    live::{ClipboardSink, LiveProfile, ProtocolRegistrar, WindowKind, LOCAL_LINK_UNAVAILABLE},
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
+    single_instance::{
+        acquire_or_handoff, extract_message_link_args, AcquireOutcome, SingleInstanceGuard,
+    },
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
     translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
+    windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
 };
 use morrow_desktop_runtime::{
     paths::Platform,
@@ -232,6 +236,91 @@ enum HostEvent {
     ReceiptRenderTitle(u64, String),
     ReceiptRenderProbe(u64, String),
     ReceiptRenderProbeError(u64, String),
+    SecondInstance(Vec<String>),
+}
+
+struct WindowsClipboardSink;
+
+impl ClipboardSink for WindowsClipboardSink {
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        use windows::core::HSTRING;
+        use windows::ApplicationModel::DataTransfer::{Clipboard, DataPackage};
+
+        let package = DataPackage::new().map_err(|err| err.to_string())?;
+        package
+            .SetText(&HSTRING::from(text))
+            .map_err(|err| err.to_string())?;
+        for attempt in 0..3 {
+            match Clipboard::SetContent(&package) {
+                Ok(()) => {
+                    let _ = Clipboard::Flush();
+                    return Ok(());
+                }
+                Err(err) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    let _ = err;
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Err("Failed to write clipboard".to_owned())
+    }
+}
+
+struct WindowsProtocolRegistrar {
+    executable: PathBuf,
+}
+
+impl WindowsProtocolRegistrar {
+    fn new(executable: PathBuf) -> Self {
+        Self { executable }
+    }
+}
+
+impl ProtocolRegistrar for WindowsProtocolRegistrar {
+    fn ensure_registered(&mut self) -> Result<(), String> {
+        let portable = env::var_os("PORTABLE_EXECUTABLE_FILE").map(PathBuf::from);
+        let mut registry = Win32ProtocolRegistry;
+        register_message_link_protocol(&mut registry, &self.executable, portable.as_deref())
+            .map_err(str::to_owned)
+    }
+}
+
+struct LinkNoticeWindow {
+    _webview: WebView,
+    window: Window,
+}
+
+fn open_link_notice_window(
+    context: &mut WebContext,
+    target: &EventLoopWindowTarget<HostEvent>,
+    message: &str,
+) -> Option<LinkNoticeWindow> {
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Morrow Mail</title><style>body{{font-family:Segoe UI,sans-serif;margin:20px;color:#1f2328;background:#fff}}p{{margin:0;font-size:14px;line-height:1.5}}</style></head><body><p>{}</p></body></html>",
+        message
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    );
+    let window = WindowBuilder::new()
+        .with_title("Morrow Mail")
+        .with_inner_size(LogicalSize::new(420, 140))
+        .with_resizable(false)
+        .build(target)
+        .ok()?;
+    let webview = locked_webview(context)
+        .with_javascript_disabled()
+        .with_incognito(true)
+        .with_download_started_handler(|_, _| false)
+        .with_html(&html)
+        .build(&window)
+        .ok()?;
+    window.set_focus();
+    Some(LinkNoticeWindow {
+        _webview: webview,
+        window,
+    })
 }
 
 struct ReceiptProbeGuard {
@@ -474,7 +563,17 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --receipt-pdf-fixture | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
     let executable = env::current_exe()?;
-    let mut args = env::args_os().skip(1).peekable();
+    let mut message_link_args = Vec::new();
+    let mut filtered_args = Vec::new();
+    for arg in env::args_os().skip(1) {
+        let lossy = arg.to_string_lossy();
+        if lossy.to_ascii_lowercase().starts_with("morrow-message:") {
+            message_link_args.push(lossy.into_owned());
+        } else {
+            filtered_args.push(arg);
+        }
+    }
+    let mut args = filtered_args.into_iter().peekable();
     let explicit_root = if args.peek().is_some_and(|arg| {
         arg != "--smoke"
             && arg != "--dev-profile"
@@ -585,6 +684,30 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let live_mode = matches!(backend, Backend::Live(_));
     let live_smoke = smoke && live_mode;
     let mut event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let mut instance_guard: Option<SingleInstanceGuard> = None;
+    if let Backend::Live(live) = &mut backend {
+        if !live_smoke {
+            live.set_clipboard_sink(Box::new(WindowsClipboardSink));
+            if packaged {
+                live.set_protocol_registrar(Box::new(WindowsProtocolRegistrar::new(
+                    executable.clone(),
+                )));
+            }
+        }
+        let si_proxy = proxy.clone();
+        match acquire_or_handoff(live.directory(), &message_link_args, move |args| {
+            let _ = si_proxy.send_event(HostEvent::SecondInstance(args));
+        })? {
+            AcquireOutcome::Primary(guard) => {
+                instance_guard = Some(guard);
+            }
+            AcquireOutcome::SecondaryForwarded => {
+                return Ok(());
+            }
+        }
+    }
+    let instance_port = instance_guard.as_ref().map(SingleInstanceGuard::port);
     let displays = monitor_displays(&event_loop);
     let (main_builder, bounds_w, bounds_h) = apply_placement(
         WindowBuilder::new().with_title("Morrow Mail — native fixture"),
@@ -618,7 +741,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .prefix("morrow-webview2-receipt-")
         .tempdir()?;
     let mut render_context = WebContext::new(Some(render_profile.path().to_owned()));
-    let proxy = event_loop.create_proxy();
     let writer_script;
     let smoke_script = if live_smoke {
         format!("async function runTemplatesSmoke() {{\n{LIVE_SMOKE}\n}}")
@@ -641,7 +763,42 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         proxy.clone(),
         Source::Main,
     )?;
+    let open_reader_window = |context: &mut WebContext,
+                              target: &EventLoopWindowTarget<HostEvent>,
+                              generation: &mut u64,
+                              backend: &mut Backend|
+     -> Result<Reader, Box<dyn std::error::Error>> {
+        *generation += 1;
+        let current_gen = *generation;
+        let reader_displays = monitor_displays(target);
+        let (reader_builder, _, _) = apply_placement(
+            WindowBuilder::new()
+                .with_owner_window(window.hwnd())
+                .with_title("Message — Morrow Mail"),
+            backend,
+            WindowKind::Reader,
+            900.0,
+            680.0,
+            &reader_displays,
+        );
+        let child_window = reader_builder.build(target)?;
+        let child_webview = build_webview(
+            context,
+            &child_window,
+            root.clone(),
+            &preload,
+            proxy.clone(),
+            Source::Reader(current_gen),
+        )?;
+        child_window.set_focus();
+        Ok(Reader {
+            generation: current_gen,
+            webview: child_webview,
+            window: child_window,
+        })
+    };
     let mut reader: Option<Reader> = None;
+    let mut link_notice: Option<LinkNoticeWindow> = None;
     let mut compose = ComposeWindows::default();
     let mut compose_windows = HashMap::<u64, ComposeWindow>::new();
     let mut translate = TranslateWindows::default();
@@ -755,6 +912,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = webview.focus();
     };
     println!("WebView2 Runtime: {}", wry::webview_version()?);
+    if live_mode && !live_smoke && extract_message_link_args(&message_link_args).is_some() {
+        let _ = proxy.send_event(HostEvent::SecondInstance(message_link_args.clone()));
+    }
     let deadline =
         smoke.then(|| Instant::now() + Duration::from_secs(if receipt_smoke { 45 } else { 30 }));
     let mut result: Result<String, String> =
@@ -790,6 +950,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 close_reader(&mut reader, &mut backend);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                if link_notice.as_ref().is_some_and(|n| n.window.id() == window_id) {
+                    drop(link_notice.take());
+                    return;
+                }
                 if receipt.as_ref().is_some_and(|child| child.window.id() == window_id) {
                     close_receipt(&mut receipt, &mut receipts, &mut backend);
                     window.set_focus();
@@ -811,6 +975,49 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Err(error) = child.request_close() {
                         eprintln!("Unable to request fixture Compose close: {error}");
                     }
+                }
+            }
+            Event::UserEvent(HostEvent::SecondInstance(args)) => {
+                if let Some(link_opt) = extract_message_link_args(&args) {
+                    close_reader(&mut reader, &mut backend);
+                    let open_res = match &mut backend {
+                        Backend::Live(live) => Some(live.open_local_message_link(link_opt.as_deref())),
+                        Backend::Fixture(_) => None,
+                    };
+                    match open_res {
+                        Some(Ok(_)) => match open_reader_window(
+                            &mut context,
+                            target,
+                            &mut generation,
+                            &mut backend,
+                        ) {
+                            Ok(child) => reader = Some(child),
+                            Err(_) => {
+                                if let Backend::Live(live) = &mut backend {
+                                    live.close_reader();
+                                }
+                                if !live_smoke {
+                                    link_notice = open_link_notice_window(
+                                        &mut context,
+                                        target,
+                                        LOCAL_LINK_UNAVAILABLE,
+                                    );
+                                }
+                            }
+                        },
+                        Some(Err(notice)) => {
+                            if !live_smoke {
+                                link_notice =
+                                    open_link_notice_window(&mut context, target, notice);
+                            }
+                        }
+                        None => {}
+                    }
+                } else {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                    let _ = webview.focus();
                 }
             }
             Event::UserEvent(HostEvent::ComposeLoad(id, event)) => {
@@ -938,15 +1145,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         cancel_receipt = command == InvokeChannel::ReceiptPdfCancel;
                         json!({ "value": receipts.reply(generation, command).expect("current receipt") })
                     }
-                    Ok(Some(Owner::Bus | Owner::Main | Owner::Reader)) => match &mut backend {
-                        Backend::Fixture(desktop) => match origin {
-                            Some(Origin::Main) => desktop.reply(&body),
-                            Some(Origin::Reader) => desktop.reply_reader(&body),
-                            Some(Origin::Compose(_)) => desktop.reply_compose(&body),
-                            None => reply_translate_boot(desktop, &request),
-                        },
-                        Backend::Live(live) => live.reply(source.window(), &request),
-                    },
+                    Ok(Some(Owner::Bus | Owner::Main | Owner::Reader)) => {
+                        if matches!(source, Source::Reader(_))
+                            && channel == "reader:copyLocalMessageLink"
+                            && !reader
+                                .as_ref()
+                                .is_some_and(|r| r.window.is_visible() && !r.window.is_minimized())
+                        {
+                            json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } })
+                        } else {
+                            match &mut backend {
+                                Backend::Fixture(desktop) => match origin {
+                                    Some(Origin::Main) => desktop.reply(&body),
+                                    Some(Origin::Reader) => desktop.reply_reader(&body),
+                                    Some(Origin::Compose(_)) => desktop.reply_compose(&body),
+                                    None => reply_translate_boot(desktop, &request),
+                                },
+                                Backend::Live(live) => live.reply(source.window(), &request),
+                            }
+                        }
+                    }
                     Ok(None) if channel == "translate:smokeWindow" => {
                     if let Source::Translate(id) = source {
                         translate_windows.get_mut(&id).expect("current Translate").smoke_status = "ready";
@@ -1066,6 +1284,59 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     "renderSawExecutedTitle": receipt_render.as_ref().is_some_and(|r| r.saw_executed_title),
                                 }
                             }),
+                            ("readSmokeClipboard", Backend::Live(live)) => {
+                                json!({ "value": live.smoke_clipboard_text() })
+                            }
+                            ("openMessageLink", Backend::Live(_)) => {
+                                close_reader(&mut reader, &mut backend);
+                                let link = payload["link"].as_str();
+                                let open_res = match &mut backend {
+                                    Backend::Live(live) => live.open_local_message_link(link),
+                                    Backend::Fixture(_) => unreachable!(),
+                                };
+                                match open_res {
+                                    Ok(seed) => {
+                                        match open_reader_window(
+                                            &mut context,
+                                            target,
+                                            &mut generation,
+                                            &mut backend,
+                                        ) {
+                                            Ok(child) => {
+                                                reader = Some(child);
+                                                json!({ "value": { "ok": true, "keepUnread": seed["keepUnread"] } })
+                                            }
+                                            Err(error) => {
+                                                if let Backend::Live(live) = &mut backend {
+                                                    live.close_reader();
+                                                }
+                                                json!({ "error": error.to_string() })
+                                            }
+                                        }
+                                    }
+                                    Err(notice) => {
+                                        let last_notice = match &backend {
+                                            Backend::Live(live) => live.last_link_notice(),
+                                            Backend::Fixture(_) => None,
+                                        };
+                                        json!({ "value": { "ok": false, "message": notice, "lastNotice": last_notice } })
+                                    }
+                                }
+                            }
+                            ("instanceState", Backend::Live(_)) => json!({
+                                "value": {
+                                    "bound": instance_port.is_some(),
+                                    "port": instance_port,
+                                    "hasBearerToken": instance_port.is_some(),
+                                }
+                            }),
+                            ("sandboxStatus", Backend::Live(live)) => {
+                                json!({ "value": live.sandbox_status() })
+                            }
+                            ("seedUpdateQuiescence", Backend::Live(live)) => {
+                                live.seed_smoke_update_ready("9.9.9");
+                                json!({ "value": live.sandbox_status()["updater"] })
+                            }
                             _ => unsupported(),
                         }
                     }
@@ -1156,28 +1427,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 } else if response.remove("openReader").is_some() {
-                    generation += 1;
-                    let reader_displays = monitor_displays(target);
-                    let opened = (|| -> Result<Reader, Box<dyn std::error::Error>> {
-                        let (reader_builder, _, _) = apply_placement(
-                            WindowBuilder::new()
-                                .with_owner_window(window.hwnd())
-                                .with_title("Message — Morrow Mail"),
-                            &backend,
-                            WindowKind::Reader,
-                            900.0,
-                            680.0,
-                            &reader_displays,
-                        );
-                        let child_window = reader_builder.build(target)?;
-                        let child_webview = build_webview(
-                            &mut context, &child_window, root.clone(), &preload, proxy.clone(),
-                            Source::Reader(generation),
-                        )?;
-                        child_window.set_focus();
-                        Ok(Reader { generation, webview: child_webview, window: child_window })
-                    })();
-                    match opened {
+                    match open_reader_window(
+                        &mut context,
+                        target,
+                        &mut generation,
+                        &mut backend,
+                    ) {
                         Ok(child) => reader = Some(child),
                         Err(error) => {
                             match &mut backend {
@@ -1203,6 +1458,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let translate_event = response.remove("mailTranslateEvent");
                 let draft_event = response.remove("aiDraftWriteEvent");
+                let update_prepare = response.remove("updatePrepareForInstall");
+                let update_resume = response.remove("updateResume");
+                let update_state = response.remove("updateState");
+                let sync_status = response.remove("syncStatus");
                 let reply_view = match source {
                     Source::Main => &webview,
                     Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
@@ -1216,14 +1475,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &child.webview
                     }
                 };
-                if let Some(id) = id {
-                    let sync_status = reply.as_object_mut().and_then(|reply| reply.remove("syncStatus"));
+                if id.is_some()
+                    || sync_status.is_some()
+                    || translate_event.is_some()
+                    || draft_event.is_some()
+                    || update_prepare.is_some()
+                    || update_resume.is_some()
+                    || update_state.is_some()
+                {
                     let eval_result = build_reply_script(
                         id,
                         &reply,
-                        sync_status.as_ref(),
-                        translate_event.as_ref(),
-                        draft_event.as_ref(),
+                        &[
+                            ("__morrowFixtureSyncStatus", sync_status.as_ref()),
+                            ("__morrowLiveTranslateEvent", translate_event.as_ref()),
+                            ("__morrowLiveDraftWriteEvent", draft_event.as_ref()),
+                            ("__morrowLiveUpdatePrepareForInstall", update_prepare.as_ref()),
+                            ("__morrowLiveUpdateResume", update_resume.as_ref()),
+                            ("__morrowLiveUpdateState", update_state.as_ref()),
+                        ],
                     )
                     .map_err(|error| error.to_string())
                     .and_then(|script| reply_view.evaluate_script(&script).map_err(|e| e.to_string()));
@@ -1253,6 +1523,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     drop(receipt_render);
+    drop(link_notice);
     drop(receipt);
     drop(translate_windows);
     drop(compose_windows);
@@ -1323,19 +1594,17 @@ fn js_json_arg(value: &Value) -> Result<String, serde_json::Error> {
 }
 
 fn build_reply_script(
-    id: u64,
+    id: Option<u64>,
     reply: &Value,
-    sync_status: Option<&Value>,
-    translate_event: Option<&Value>,
-    draft_event: Option<&Value>,
+    events: &[(&str, Option<&Value>)],
 ) -> Result<String, serde_json::Error> {
-    let reply_arg = js_json_arg(reply)?;
-    let mut script = format!("window.__morrowFixtureReply({id}, {reply_arg});");
-    for (handler, payload) in [
-        ("__morrowFixtureSyncStatus", sync_status),
-        ("__morrowLiveTranslateEvent", translate_event),
-        ("__morrowLiveDraftWriteEvent", draft_event),
-    ] {
+    let mut script = if let Some(id) = id {
+        let reply_arg = js_json_arg(reply)?;
+        format!("window.__morrowFixtureReply({id}, {reply_arg});")
+    } else {
+        String::new()
+    };
+    for (handler, payload) in events {
         if let Some(data) = payload {
             let arg = js_json_arg(data)?;
             script.push_str(&format!("window.{handler}({arg});"));
@@ -1386,8 +1655,16 @@ mod tests {
         let tr = json!({ "reqId": trap, "type": "error" });
         let draft = json!({ "reqId": trap, "type": "error" });
 
-        let script =
-            build_reply_script(42, &reply, Some(&sync), Some(&tr), Some(&draft)).expect("script");
+        let script = build_reply_script(
+            Some(42),
+            &reply,
+            &[
+                ("__morrowFixtureSyncStatus", Some(&sync)),
+                ("__morrowLiveTranslateEvent", Some(&tr)),
+                ("__morrowLiveDraftWriteEvent", Some(&draft)),
+            ],
+        )
+        .expect("script");
         assert!(script.starts_with("window.__morrowFixtureReply(42, JSON.parse("));
         assert!(script.contains("window.__morrowFixtureSyncStatus(JSON.parse("));
         assert!(script.contains("window.__morrowLiveTranslateEvent(JSON.parse("));
