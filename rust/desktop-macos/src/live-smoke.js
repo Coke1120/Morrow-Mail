@@ -39,7 +39,26 @@ if (location.search === "?role=reader") {
     messageId: "msg-1",
     bodyEpoch: 0,
   });
-  assert(goodLink?.ok === true && goodLink?.target?.messageId === "msg-1", "Reader failed host-derived local link validation");
+  assert(
+    goodLink?.ok === true
+      && typeof goodLink.link === "string"
+      && goodLink.link.startsWith("morrow-message://open/v1/")
+      && goodLink.target?.accountId === "syn-live"
+      && goodLink.target?.messageId === "msg-1",
+    "Reader failed host-derived local link AEAD sealing/validation",
+  );
+  assert(
+    await rejection("reader:copyLocalMessageLink", {
+      accountId: "syn-live",
+      messageId: "msg-1",
+      link: goodLink.link,
+    }) === "Unknown message",
+    "Reader allowed link parameter on copyLocalMessageLink",
+  );
+  assert(
+    await rejection("reader:open", { link: goodLink.link }) === "Unsupported channel",
+    "Reader admitted reader:open",
+  );
   await morrow.invoke("reader:clearLocalMessageLink");
   return "Live Reader passed";
 }
@@ -196,6 +215,42 @@ const openedReader = await morrow.openReaderWindow({ accountId: "syn-live", mess
 assert(openedReader?.ok === true, "Failed to open Reader window");
 await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.readersClosed === 1,
   "Live Reader + Receipt PDF preview did not complete", 320);
+
+// 6b. AEAD local message link round-trip, tamper rejection, and reopening Reader via valid sealed URI
+const mintedLink = await morrow.invoke("reader:copyLocalMessageLink", {
+  accountId: "syn-live",
+  messageId: "msg-1",
+  bodyEpoch: 0,
+});
+assert(
+  mintedLink?.ok === true
+    && typeof mintedLink.link === "string"
+    && mintedLink.link.startsWith("morrow-message://open/v1/")
+    && mintedLink.target?.accountId === "syn-live"
+    && mintedLink.target?.messageId === "msg-1",
+  "Main AEAD local message link mint failed",
+);
+const linkPrefix = "morrow-message://open/v1/";
+const linkToken = [...mintedLink.link.slice(linkPrefix.length)];
+const tamperPos = linkToken.length - 3;
+linkToken[tamperPos] = linkToken[tamperPos] === "A" ? "B" : "A";
+const tamperedUri = linkPrefix + linkToken.join("");
+assert(
+  await rejection("reader:open", { link: tamperedUri }) === "That local message link is unavailable.",
+  "Main reader:open accepted tampered AEAD local message link",
+);
+assert(
+  await rejection("reader:open", { link: "morrow-message://open/v1/!invalid!" }) === "That local message link is unavailable.",
+  "Main reader:open accepted malformed local message link URI",
+);
+assert(
+  await rejection("reader:open", { link: mintedLink.link, accountId: "syn-live", messageId: "msg-1" }) === "That local message link is unavailable.",
+  "Main reader:open accepted mixed link and raw target payload",
+);
+const reopenedViaLink = await morrow.invoke("reader:open", { link: mintedLink.link, keepUnread: true });
+assert(reopenedViaLink?.ok === true, "Failed to open Reader via valid AEAD local message link");
+await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.readersClosed === 2,
+  "Live Reader AEAD link round-trip did not close", 320);
 
 // 7. Sensitive / credential boundaries remain unwired
 for (const [channel, payload] of [
