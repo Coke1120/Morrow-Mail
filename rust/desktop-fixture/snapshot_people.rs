@@ -1,13 +1,12 @@
 #![forbid(unsafe_code)]
 
-use super::sender_preview;
+use super::{super::BRIDGE_REQUEST_BYTES, sender_preview};
 use icu_collator::Collator;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 const SENDER_PAGE_SIZE: usize = 50;
-const SENDER_RESUME_BUDGET: usize = 3600;
 const SUGGEST_LIMIT: usize = 8;
 const EXTRA_SIGHTING_MS: f64 = 604_800_000.0;
 const RECIPIENT_BATCH: usize = 128;
@@ -324,12 +323,19 @@ fn sender_history(
     let all_accounts_done = exhausted.values().all(|value| value == true);
     let resume = json!({ "buffers": buffers, "seenIds": seen_ids.ordered, "seenRfc": seen_rfc.ordered,
         "cursors": cursors, "exhausted": exhausted, "statuses": statuses });
-    let resume =
-        if compact || (whole_snapshot && more && resume.to_string().len() > SENDER_RESUME_BUDGET) {
-            json!({ "snapshotOffset": next_offset })
-        } else {
-            resume
-        };
+    let needs_offset = whole_snapshot && more && {
+        let mut next_payload = payload.clone();
+        next_payload["resume"] = resume.clone();
+        let request =
+            json!({ "channel": "mail:searchSender", "payload": next_payload }).to_string();
+        // WKWebView's host JSON serializer escapes slashes before applying its byte limit.
+        request.len() + request.bytes().filter(|&byte| byte == b'/').count() > BRIDGE_REQUEST_BYTES
+    };
+    let resume = if compact || needs_offset {
+        json!({ "snapshotOffset": next_offset })
+    } else {
+        resume
+    };
     Ok(json!({
         "rows": page, "accounts": summaries, "exhausted": !more && all_accounts_done, "resume": resume,
     }))

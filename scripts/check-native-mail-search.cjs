@@ -316,6 +316,13 @@ async function baseline() {
       }
       cases.push({ channel: suggestChannel, params, expected, project: "envelope" });
     }
+    for (let index = 0; index < 51; index++) {
+      const id = `boundary-${String(index).padStart(2, "0")}`;
+      db.insertMessage({ id, accountId, folderPath: "INBOX", uid: 200 + index,
+        subject: index ? id : "Buffered subject " + "測".repeat(270),
+        from: "boundary@example.invalid", rfcMessageId: `<${id}@example.invalid>`,
+        date: "2026-06-01T00:00:00.000Z", listSortTs: Date.UTC(2026, 5, 1) + index });
+    }
     await db.checkpoint();
     return cases;
   } finally {
@@ -379,6 +386,27 @@ async function run() {
         return "Seeded Reader bridge passed";
       }
       for (const entry of cases) await check(entry);
+      const boundaryChannel = ${JSON.stringify(senderChannel)};
+      const boundary = { address: "boundary@example.invalid", preferAccountId: "selected",
+        currentId: "unrelated-current", currentMessageId: "<" + "x".repeat(1200) + "@example.invalid>", limit: 50 };
+      const short = await morrow.invoke(boundaryChannel, { ...boundary, currentMessageId: "" });
+      const requestBytes = resume => new TextEncoder().encode(
+        JSON.stringify({ channel: boundaryChannel, payload: { ...boundary, resume } })).length;
+      const resumeBytes = new TextEncoder().encode(JSON.stringify(short.data.resume)).length;
+      if (!short.success || !short.data.resume.buffers?.selected ||
+          resumeBytes > 3600 || requestBytes(short.data.resume) <= 4096) {
+        throw Error("Invalid 51-message boundary fixture (" + resumeBytes + "/" +
+          requestBytes(short.data.resume) + " bytes)");
+      }
+      const first = await morrow.invoke(boundaryChannel, boundary);
+      if (!first.success || first.data.exhausted || first.data.rows.length !== 50 ||
+          first.data.resume.snapshotOffset !== 50 || requestBytes(first.data.resume) > 4096) {
+        throw Error("Long sender request did not get a usable continuation");
+      }
+      const final = await morrow.invoke(boundaryChannel, { ...boundary, resume: first.data.resume });
+      if (!final.success || !final.data.exhausted || final.data.rows.length !== 1 ||
+          final.data.rows[0].id !== "boundary-00") throw Error("Sender continuation lost the 51st message");
+
       const accounts = (await morrow.invoke("mail:listAccounts")).data;
       if (accounts.some(a => a.id === "excluded") ||
           JSON.stringify(accounts.find(a => a.id === "selected").folders.primary.map(f => f.id)) !==
@@ -413,7 +441,7 @@ async function run() {
       }
       const bodyCount = cases.filter(entry => entry.channel === cachedBodyChannel).length;
       return cases.length + " Electron/Rust comparisons (" + bodyCount + " cached-body envelopes) and " +
-        readerCases.length + " seeded Readers passed";
+        readerCases.length + " seeded Readers and the 51-message bridge boundary passed";
     `);
     const result = spawnSync("cargo", ["test", "--locked", "--manifest-path", "rust/desktop-macos/Cargo.toml",
       "--bin", "morrow-desktop-macos", "templates::native_mail_search_smoke", "--", "--ignored", "--nocapture"], {

@@ -21,6 +21,7 @@ const ROWS: &str = r#"[
   {"id":"zulu","name":"Zulu","subject":"Plain","htmlBody":"<p>One</p>"}
 ]"#;
 const ACCOUNT_ID: &str = "populated";
+const BRIDGE_REQUEST_BYTES: usize = 4096;
 const INBOX_ID: &str = "fixture-inbox";
 const ARCHIVE_ID: &str = "fixture-archive";
 const MESSAGE_ID: &str = "fixture-message";
@@ -141,7 +142,7 @@ impl Desktop {
     }
 
     fn reply_from(&mut self, request: &str, reader: bool) -> Value {
-        if request.len() > 4096 {
+        if request.len() > BRIDGE_REQUEST_BYTES {
             return json!({ "error": "Invalid bridge request" });
         }
         match serde_json::from_str::<Request>(request) {
@@ -233,7 +234,7 @@ impl Desktop {
     }
 
     pub fn reply_compose(&mut self, body: &str) -> Value {
-        let result = if body.len() > 4096 {
+        let result = if body.len() > BRIDGE_REQUEST_BYTES {
             Err("Invalid bridge request")
         } else {
             match serde_json::from_str::<Request>(body) {
