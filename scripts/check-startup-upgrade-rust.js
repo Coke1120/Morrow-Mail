@@ -310,7 +310,7 @@ function installDevBundle(directory) {
     assert.equal(execFileSync("/usr/bin/lipo", ["-archs", file], { cwd, encoding: "utf8", timeout }).trim(), "arm64");
   }
   const licenses = path.join(app, "Resources", "licenses");
-  for (const crate of ["rusqlite-", "libsqlite3-sys-"]) {
+  for (const crate of ["rusqlite-", "libsqlite3-sys-", "icu_collator-", "icu_collator_data-"]) {
     const name = fs.readdirSync(licenses).find(name => name.startsWith(crate));
     assert.ok(name, `missing packaged license for ${crate}`);
     assert.ok(fs.statSync(path.join(licenses, name, "package-license.txt")).size > 0);
