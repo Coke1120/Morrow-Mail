@@ -103,9 +103,9 @@ fn answer(row: &Value) -> Value {
             field("account"),
             field("destination"),
             is("ownerMatches"),
-            !is("draft")
-                && uid(&row["uid"]).is_confirmed()
-                && uid(&row["uidValidity"]).is_confirmed(),
+            is("local"),
+            is("draft"),
+            uid(&row["uid"]).is_confirmed() && uid(&row["uidValidity"]).is_confirmed(),
             is("sameServerMailbox"),
         )),
         "move_source" => outcome(core::check_move_source(

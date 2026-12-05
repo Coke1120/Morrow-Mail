@@ -85,16 +85,18 @@ pub fn check_source(
     source_account: &str,
     destination_account: &str,
     owner_and_folder_match: bool,
-    saved_with_server_identity: bool,
+    local: bool,
+    draft: bool,
+    confirmed_server_identity: bool,
     same_server_mailbox: bool,
 ) -> Result<(), &'static str> {
     if source_account == destination_account {
         return Err("copy_unsupported");
     }
-    if !owner_and_folder_match {
+    if !owner_and_folder_match || (local && draft) {
         return Err("copy_conflict");
     }
-    if !saved_with_server_identity || same_server_mailbox {
+    if !local && (draft || !confirmed_server_identity || same_server_mailbox) {
         return Err("copy_unsupported");
     }
     Ok(())

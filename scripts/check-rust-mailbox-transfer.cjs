@@ -13,7 +13,7 @@ const copyJournal = require("../host/mail/copy-recovery");
 const moveJournal = require("../host/mail/move-recovery");
 const folderJournal = require("../host/mail/folder-recovery");
 const { createManager, protectedFolder } = require("../host/mail/folder-management");
-const { ACCOUNT_ID: localId } = require("../host/mail/local-folders");
+const { ACCOUNT_ID: localId, ARCHIVE_ID, createLocalStore, digest, parseArchive } = require("../host/mail/local-folders");
 const publicOwner = require("../shared/mail-context-owner");
 
 const cases = [];
@@ -24,7 +24,7 @@ async function outcome(work) {
   catch (error) { assert.equal(typeof error.code, "string", error.stack); return { code: error.code }; }
 }
 
-async function accessChecks() {
+async function accessChecks(directory) {
   const owner = () => ({ binding: "binding", generation: 1, revision: 1 });
   const account = { id: "dest", bodyEpoch: 1, username: "owner", imap_host: "imap.fixture.invalid", imap_port: 993, imap_tls: true };
   const source = { ...account, id: "source", username: "sender" };
@@ -53,6 +53,29 @@ async function accessChecks() {
     });
     add({ op, destination: "dest", account: "source", uid: row.uid, uidValidity: row.uid_validity, draft: !!row.is_draft, ...request }, expected);
   }
+
+  const store = createLocalStore(path.join(directory, "local-folders.sqlite"));
+  try {
+    const raw = Buffer.from("From: sender@fixture.invalid\r\nSubject: Archived fixture\r\n\r\nBody");
+    const saved = store.save(digest(raw), ARCHIVE_ID, await parseArchive(raw));
+    const emailId = saved.message_id;
+    for (const [patch, code] of [[{}, null], [{ isDraft: true }, "copy_conflict"],
+      [{ accountId: "other" }, "copy_conflict"]]) {
+      const access = createAccess({
+        db: { accountById: () => account }, owner, bindAccount: value => value,
+        publicAccount: value => value, assertAccountCurrent() {},
+        localArchive: () => ({ file: store.file, message: store.message,
+          verify: id => ({ ...store.verify(id), ...patch }) }),
+      });
+      const expected = await outcome(() => {
+        access.capture({ destinationAccountId: "dest", destinationOwner: check(account),
+          items: [{ emailId, accountId: localId }] });
+      });
+      assert.deepEqual(expected, code ? { code } : ok());
+      add({ op: "source", account: localId, destination: "dest", local: true,
+        ownerMatches: !patch.accountId, draft: !!patch.isDraft }, expected);
+    }
+  } finally { store.close(); }
 
   assert.equal(movePolicy.enabled, true);
   const principal = { check() {} };
@@ -308,7 +331,7 @@ function run(command, args, input) {
 async function main() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-rust-mailbox-transfer-"));
   try {
-    await accessChecks();
+    await accessChecks(directory);
     await folderChecks();
     await recoveryChecks(directory);
     await copyFailures(directory);
