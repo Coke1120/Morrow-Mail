@@ -1,13 +1,23 @@
 use crate::{
     compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES},
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
+    fixture_ipc::{admit, large_request},
+    receipt::{ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
     translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
 };
+use morrow_desktop_runtime::{
+    paths::Platform,
+    windows::{place, shell_minimum_size, Size},
+};
+use morrow_ipc_bridge::InvokeChannel;
+use morrow_ipc_dispatcher::{Owner, Window as IpcWindow};
+use serde_json::{json, Value};
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::HashMap,
     env, fs,
     io::{self, BufReader},
@@ -18,7 +28,7 @@ use std::{
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
     platform::{
         run_return::EventLoopExtRunReturn,
         windows::{WindowBuilderExtWindows, WindowExtWindows},
@@ -36,9 +46,12 @@ const ENTRY: &str = "https://morrow.localhost/renderer/index.html";
 const READER_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=reader";
 const COMPOSE_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=compose";
 const TRANSLATE_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=translate";
+const RECEIPT_ENTRY: &str = "https://morrow.localhost/renderer/receipt-pdf-preview.html";
+const RECEIPT_FIXTURE: &str = "--receipt-pdf-fixture";
 const EVENTS: &str = include_str!("../../desktop-fixture/events.js");
 const PRELOAD: &str = include_str!("preload.js");
 const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
+const RECEIPT_SMOKE: &str = include_str!("receipt-smoke.js");
 const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
 const WRITER: &str = "morrow-startup-upgrade-fixture.exe";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
@@ -50,7 +63,10 @@ fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, V
         || uri.authority()?.as_str() != "localhost"
         || (uri.query().is_some()
             && (uri.path() != "/renderer/index.html"
-                || !matches!(uri.query(), Some("role=reader" | "role=compose" | "role=translate"))))
+                || !matches!(
+                    uri.query(),
+                    Some("role=reader" | "role=compose" | "role=translate")
+                )))
     {
         return None;
     }
@@ -76,6 +92,11 @@ fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, V
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "woff2" => "font/woff2",
+        "ttf"
+            if uri.path() == "/renderer/vendor/pdfjs/standard_fonts/LiberationSans-Regular.ttf" =>
+        {
+            "font/ttf"
+        }
         _ => return None,
     };
     Some((mime, fs::read(file).ok()?))
@@ -107,12 +128,31 @@ enum Source {
     Reader(u64),
     Compose(u64),
     Translate(u64),
+    ReceiptPdf(u64),
+}
+
+impl Source {
+    fn window(self) -> IpcWindow {
+        match self {
+            Self::Main => IpcWindow::Main,
+            Self::Reader(_) => IpcWindow::Reader,
+            Self::Compose(_) => IpcWindow::Compose,
+            Self::Translate(_) => IpcWindow::Translate,
+            Self::ReceiptPdf(_) => IpcWindow::ReceiptPdf,
+        }
+    }
 }
 
 enum HostEvent {
-    Bridge(Source, u64, String),
+    Bridge(Source, Option<u64>, String),
     ReaderTitle(u64, String),
     ComposeLoad(u64, PageLoadEvent),
+}
+
+struct ReceiptWindow {
+    generation: u64,
+    webview: WebView,
+    window: Window,
 }
 
 struct Reader {
@@ -160,10 +200,13 @@ fn build_webview(
         Source::Reader(_) => READER_ENTRY,
         Source::Compose(_) => COMPOSE_ENTRY,
         Source::Translate(_) => TRANSLATE_ENTRY,
+        Source::ReceiptPdf(_) => RECEIPT_ENTRY,
     };
+    let receipt = matches!(source, Source::ReceiptPdf(_));
+    let navigated = Cell::new(false);
     let title_proxy = proxy.clone();
     let load_proxy = proxy.clone();
-    WebViewBuilder::new_with_web_context(context)
+    let builder = WebViewBuilder::new_with_web_context(context)
         .with_https_scheme(true)
         .with_browser_accelerator_keys(false)
         .with_devtools(false)
@@ -171,7 +214,7 @@ fn build_webview(
             asset_response(&root, request)
         })
         .with_initialization_script(preload)
-        .with_navigation_handler(move |url| url == entry)
+        .with_navigation_handler(move |url| url == entry && (!receipt || !navigated.replace(true)))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_document_title_changed_handler(move |title| {
             if let Source::Reader(generation) = source {
@@ -188,13 +231,19 @@ fn build_webview(
         .with_ipc_handler(move |request| {
             // Wry subscribes to CoreWebView2.WebMessageReceived on this view's top document.
             if request.uri() == entry && request.body().len() <= MAX_COMPOSE_BYTES {
-                if let Ok((id, body)) = serde_json::from_str::<(u64, String)>(request.body()) {
+                if let Ok((id, body)) =
+                    serde_json::from_str::<(Option<u64>, String)>(request.body())
+                {
                     let _ = proxy.send_event(HostEvent::Bridge(source, id, body));
                 }
             }
         })
-        .with_url(entry.replacen("https://morrow.", "morrow://", 1))
-        .build(window)
+        .with_url(entry.replacen("https://morrow.", "morrow://", 1));
+    if receipt {
+        builder.with_download_started_handler(|_, _| false).build(window)
+    } else {
+        builder.build(window)
+    }
 }
 
 fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Result<()> {
@@ -255,7 +304,7 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
+    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --receipt-pdf-fixture | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
     let executable = env::current_exe()?;
     let mut args = env::args_os().skip(1).peekable();
     let explicit_root = if args.peek().is_some_and(|arg| {
@@ -264,18 +313,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             && arg != ISOLATED_MAIL_FLAG
             && arg != WRITER_SNAPSHOT_FLAG
             && arg != STARTUP_UPGRADE
+            && arg != RECEIPT_FIXTURE
     }) {
         args.next().map(PathBuf::from)
     } else {
         None
     };
     let packaged = explicit_root.is_none();
+    let receipt_fixture = args.next_if(|arg| arg == RECEIPT_FIXTURE).is_some();
     let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
         Some(PathBuf::from(args.next().ok_or(USAGE)?))
     } else {
         None
     };
     let mode = LaunchMode::parse(args).ok_or(USAGE)?;
+    if receipt_fixture && (upgrade.is_some() || !matches!(mode, LaunchMode::Default)) {
+        return Err(USAGE.into());
+    }
     if upgrade.is_some()
         && (!packaged
             || matches!(
@@ -295,6 +349,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         mode,
         LaunchMode::Smoke | LaunchMode::WriterSnapshot { smoke: true }
     );
+    let receipt_smoke = smoke && !writer && upgrade.is_none();
     let root = explicit_root.unwrap_or_else(|| executable.with_file_name("app"));
     let root = root.canonicalize().map_err(|error| {
         format!("Cannot open resource root {}: {error}. Stage the development package or supply RESOURCE_ROOT.", root.display())
@@ -335,9 +390,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         upgrade_fixture(&executable, &directory, smoke)?;
     }
     let mut event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
+    let bounds = place(
+        &Value::Null,
+        &Value::Null,
+        Some(Size {
+            width: 1160.0,
+            height: 760.0,
+        }),
+    )
+    .bounds;
+    let minimum = shell_minimum_size(&bounds, Platform::Win32);
     let window = WindowBuilder::new()
         .with_title("Morrow Mail — native fixture")
-        .with_inner_size(LogicalSize::new(1160, 760))
+        .with_inner_size(LogicalSize::new(bounds.width, bounds.height))
+        .with_min_inner_size(LogicalSize::new(
+            minimum["minWidth"].as_f64().expect("minimum width"),
+            minimum["minHeight"].as_f64().expect("minimum height"),
+        ))
         .build(&event_loop)?;
     let profile = tempfile::Builder::new()
         .prefix("morrow-webview2-")
@@ -349,6 +418,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let smoke_script = if smoke && writer {
         writer_script = std::fs::read_to_string(root.join("rust/desktop-fixture/writer-smoke.js"))?;
         format!("async function runTemplatesSmoke() {{\n{writer_script}\n}}")
+    } else if receipt_smoke {
+        format!("async function runTemplatesSmoke() {{\nif (location.href === mainEntry) {{\n{RECEIPT_SMOKE}\n}}\n{SMOKE}\n}}")
     } else if smoke {
         format!("async function runTemplatesSmoke() {{\n{SMOKE}\n}}")
     } else {
@@ -368,6 +439,50 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut compose_windows = HashMap::<u64, ComposeWindow>::new();
     let mut translate = TranslateWindows::default();
     let mut translate_windows = HashMap::<u64, TranslateWindow>::new();
+    let mut receipts = ReceiptWindows::default();
+    let mut receipt = None;
+    let open_receipt = |context: &mut WebContext,
+                        target: &EventLoopWindowTarget<HostEvent>,
+                        receipts: &mut ReceiptWindows|
+     -> Result<ReceiptWindow, Box<dyn std::error::Error>> {
+        let generation = receipts
+            .start()
+            .ok_or("A fixture receipt is already open")?;
+        let opened = (|| {
+            let window = WindowBuilder::new()
+                .with_owner_window(window.hwnd())
+                .with_title("Message PDF preview — synthetic fixture")
+                .with_inner_size(LogicalSize::new(840, 680))
+                .build(target)?;
+            let webview = build_webview(
+                context,
+                &window,
+                root.clone(),
+                &preload,
+                proxy.clone(),
+                Source::ReceiptPdf(generation),
+            )?;
+            window.set_focus();
+            Ok(ReceiptWindow {
+                generation,
+                webview,
+                window,
+            })
+        })();
+        if opened.is_err() {
+            receipts.cancel(generation);
+        }
+        opened
+    };
+    if receipt_fixture {
+        receipt = Some(open_receipt(&mut context, &event_loop, &mut receipts)?);
+    }
+    let close_receipt = |receipt: &mut Option<ReceiptWindow>, receipts: &mut ReceiptWindows| {
+        if let Some(child) = receipt.take() {
+            receipts.cancel(child.generation);
+            drop(child);
+        }
+    };
     let mut shell_closed = false;
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
@@ -378,7 +493,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = webview.focus();
     };
     println!("WebView2 Runtime: {}", wry::webview_version()?);
-    let deadline = smoke.then(|| Instant::now() + Duration::from_secs(30));
+    let deadline = smoke.then(|| Instant::now() + Duration::from_secs(if receipt_smoke { 45 } else { 30 }));
     let mut result: Result<String, String> =
         Err("WebView2 window closed before smoke completed".to_owned());
     let exit_code = event_loop.run_return(|event, target, control| {
@@ -395,6 +510,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } if window_id == window.id() => {
                 close_reader(&mut reader, &mut desktop);
+                close_receipt(&mut receipt, &mut receipts);
                 shell_closed = true;
                 window.set_visible(false);
                 if compose_windows.is_empty() && translate_windows.is_empty() {
@@ -409,6 +525,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 close_reader(&mut reader, &mut desktop);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                if receipt.as_ref().is_some_and(|child| child.window.id() == window_id) {
+                    close_receipt(&mut receipt, &mut receipts);
+                    window.set_focus();
+                    let _ = webview.focus();
+                    return;
+                }
                 let translate_id = translate_windows.iter()
                     .find(|(_, child)| child.window.id() == window_id)
                     .map(|(&id, _)| id);
@@ -448,10 +570,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if reader.as_ref().is_some_and(|child| child.generation == generation) => Some(Origin::Reader),
                     Source::Compose(id) if compose_windows.contains_key(&id) => Some(Origin::Compose(id)),
                     Source::Translate(id) if translate_windows.contains_key(&id) => None,
+                    Source::ReceiptPdf(id) if receipts.status(id).is_some() => None,
                     _ => return,
                 };
-                if id == 0 {
-                    if smoke {
+                if id == Some(0) {
+                    if smoke && !matches!(source, Source::ReceiptPdf(_)) {
                         let outcome: Result<String, String> = serde_json::from_str(&body)
                             .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
                         if matches!(source, Source::Reader(_)) && outcome.is_ok() {
@@ -471,19 +594,51 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return;
                 }
-                let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-                let channel = request["channel"].as_str();
-                let translate_origin = match source {
-                    Source::Main | Source::Reader(_) => TranslateOrigin::Producer,
-                    Source::Compose(_) => TranslateOrigin::Other,
-                    Source::Translate(id) => TranslateOrigin::Translate(id),
+                let request: Value = serde_json::from_str(&body).unwrap_or_default();
+                let channel = request["channel"].as_str().unwrap_or_default();
+                let smoke_hook = smoke && id.is_some() && request["operation"] == "invoke"
+                    && matches!((source, channel),
+                        (Source::Main, "reader:smokeStatus")
+                        | (Source::Main | Source::Compose(_), "compose:smokeWindow")
+                        | (Source::Main | Source::Translate(_), "translate:smokeWindow"))
+                    || receipt_smoke && id.is_some() && request["operation"] == "invoke"
+                        && matches!((source, channel), (Source::Main, "receipt-pdf:smokeWindow"));
+                let admission = if body.len() > 4096 && !large_request(channel) {
+                    Err("Invalid bridge request")
+                } else if smoke_hook {
+                    Ok(None)
+                } else {
+                    admit(source.window(), id, &request).map(Some)
                 };
+                let unsupported = || json!({ "error": "Unsupported channel" });
                 let mut close_translate = None;
-                let mut reply = if body.len() > 4096 && !matches!(channel, Some("compose:open" | "compose:setTitle" | "translate:open" | "translate:report")) {
-                    serde_json::json!({ "error": "Invalid bridge request" })
-                } else if let Some(reply) = translate.reply(translate_origin, &request) {
-                    reply
-                } else if smoke && channel == Some("translate:smokeWindow") && matches!(source, Source::Main | Source::Translate(_)) {
+                let mut cancel_receipt = false;
+                let mut reply = match admission {
+                    Err(error) => json!({ "error": error }),
+                    Ok(Some(Owner::Compose)) => origin
+                        .and_then(|origin| compose.reply(origin, &request))
+                        .unwrap_or_else(unsupported),
+                    Ok(Some(Owner::Translate)) => {
+                        let origin = match source {
+                            Source::Main | Source::Reader(_) => TranslateOrigin::Producer,
+                            Source::Translate(id) => TranslateOrigin::Translate(id),
+                            _ => TranslateOrigin::Other,
+                        };
+                        translate.reply(origin, &request).unwrap_or_else(unsupported)
+                    }
+                    Ok(Some(Owner::ReceiptPdf)) => {
+                        let Source::ReceiptPdf(generation) = source else { return };
+                        let command = InvokeChannel::try_from(channel).expect("routed receipt channel");
+                        cancel_receipt = command == InvokeChannel::ReceiptPdfCancel;
+                        json!({ "value": receipts.reply(generation, command).expect("current receipt") })
+                    }
+                    Ok(Some(Owner::Bus | Owner::Main | Owner::Reader)) => match origin {
+                        Some(Origin::Main) => desktop.reply(&body),
+                        Some(Origin::Reader) => desktop.reply_reader(&body),
+                        Some(Origin::Compose(_)) => desktop.reply_compose(&body),
+                        None => reply_translate_boot(&mut desktop, &request),
+                    },
+                    Ok(None) if channel == "translate:smokeWindow" => {
                     if let Source::Translate(id) = source {
                         translate_windows.get_mut(&id).expect("current Translate").smoke_status = "ready";
                         serde_json::json!({ "value": true })
@@ -497,15 +652,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             serde_json::json!({ "value": child.map(|child| child.smoke_status) })
                         }
                     }
-                } else if let Some(reply) = origin.and_then(|origin| compose.reply(origin, &request)) {
-                    reply
-                } else {
-                    match origin {
-                        Some(Origin::Reader) => desktop.reply_reader(&body),
-                        Some(Origin::Main) if smoke && channel == Some("reader:smokeStatus") => {
-                            serde_json::json!({ "value": smoke_readers_closed })
-                        }
-                        Some(Origin::Main | Origin::Compose(_)) if smoke && channel == Some("compose:smokeWindow") => {
+                    }
+                    Ok(None) if channel == "reader:smokeStatus" => json!({ "value": smoke_readers_closed }),
+                    Ok(None) if channel == "compose:smokeWindow" => {
                             let payload = &request["payload"];
                             let target_id = match origin {
                                 Some(Origin::Compose(id)) => Some(id),
@@ -524,11 +673,33 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 serde_json::json!({ "value": null })
                             }
-                        }
-                        Some(Origin::Main) => desktop.reply(&body),
-                        Some(Origin::Compose(_)) => desktop.reply_compose(&body),
-                        None => reply_translate_boot(&mut desktop, &request),
                     }
+                    Ok(None) if channel == "receipt-pdf:smokeWindow" => {
+                        let payload = &request["payload"];
+                        if payload["open"] == true {
+                            match open_receipt(&mut context, target, &mut receipts) {
+                                Ok(child) => {
+                                    let generation = child.generation;
+                                    receipt = Some(child);
+                                    json!({ "value": generation })
+                                }
+                                Err(error) => json!({ "error": error.to_string() }),
+                            }
+                        } else {
+                            let child = receipt.as_ref().filter(|child| payload["id"] == child.generation);
+                            if let Some(child) = child.filter(|_| payload["exercise"] == true) {
+                                let exercise = include_str!("receipt-smoke-window.js");
+                                let expected = json!(SAVE_UNAVAILABLE);
+                                if let Err(error) = child.webview.evaluate_script(&format!("({exercise})({expected});")) {
+                                    result = Err(error.to_string());
+                                    *control = ControlFlow::Exit;
+                                    return;
+                                }
+                            }
+                            json!({ "value": child.and_then(|child| receipts.status(child.generation)) })
+                        }
+                    }
+                    _ => unsupported(),
                 };
                 let response = reply.as_object_mut().expect("object reply");
                 if let Some(info) = response.remove("openTranslate") {
@@ -617,6 +788,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let reply_view = match source {
                     Source::Main => &webview,
                     Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
+                    Source::ReceiptPdf(_) => &receipt.as_ref().expect("current receipt").webview,
                     Source::Translate(id) => &translate_windows[&id].webview,
                     Source::Compose(id) => {
                         let child = compose_windows.get_mut(&id).expect("current Compose");
@@ -626,14 +798,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &child.webview
                     }
                 };
-                let sync_status = reply.as_object_mut().and_then(|reply| reply.remove("syncStatus"));
-                let mut script = format!("window.__morrowFixtureReply({id}, {reply});");
-                if let Some(data) = sync_status {
-                    script.push_str(&format!("window.__morrowFixtureSyncStatus({data});"));
+                if let Some(id) = id {
+                    let sync_status = reply.as_object_mut().and_then(|reply| reply.remove("syncStatus"));
+                    let mut script = format!("window.__morrowFixtureReply({id}, {reply});");
+                    if let Some(data) = sync_status {
+                        script.push_str(&format!("window.__morrowFixtureSyncStatus({data});"));
+                    }
+                    if let Err(error) = reply_view.evaluate_script(&script) {
+                        result = Err(error.to_string());
+                        *control = ControlFlow::Exit;
+                    }
                 }
-                if let Err(error) = reply_view.evaluate_script(&script) {
-                    result = Err(error.to_string());
-                    *control = ControlFlow::Exit;
+                if cancel_receipt {
+                    close_receipt(&mut receipt, &mut receipts);
+                    window.set_focus();
+                    let _ = webview.focus();
                 }
                 if let Some(id) = close_translate {
                     drop(translate_windows.remove(&id));
@@ -650,6 +829,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     });
+    drop(receipt);
     drop(translate_windows);
     drop(compose_windows);
     drop(reader);
@@ -663,6 +843,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if smoke {
         println!("WebView2 {}", result?);
+        if receipt_smoke {
+            println!("WebView2 synthetic Receipt PDF passed (render, Save refusal, cancel, reopen)");
+        }
         if !writer && (rust_reads != 4 || fixture_reads == 0) {
             return Err(format!(
                 "Native reply counts differ (fixture={fixture_reads}, Rust={rust_reads})"

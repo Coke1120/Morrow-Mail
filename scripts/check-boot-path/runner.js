@@ -10,7 +10,10 @@ const fixtures = require("./fixtures");
 const scripts = path.join(__dirname, "..");
 const shards = {
   ...fixtures,
-  boot: run => run("check-boot-path.js", 0, ["--inline-checks"]),
+  boot: run => {
+    if (process.platform === "win32") run("check-rust-desktop-windows.cjs", 0, ["--windows"]);
+    run("check-boot-path.js", 0, ["--inline-checks"]);
+  },
 };
 
 function runShard(name) {
