@@ -177,7 +177,11 @@ async function previews() {
   const split = Buffer.from(archive);
   split.writeUInt16LE(1, split.length - 18);
   const many = zipFiles(Array.from({ length: 251 }, (_, i) => ({ name: `${i}.txt`, data: Buffer.alloc(0) })));
+  const clippedPrefix = "\\\t" + "a".repeat(4093);
+  const clippedText = clippedPrefix + "🦀";
   const data = [
+    { kind: "csv", text: "AB" },
+    { kind: "csv", text: clippedText },
     { kind: "csv", text: "" }, { kind: "csv", text: "\uFEFF" }, { kind: "tsv", text: "\r\n\t\r" },
     { kind: "csv", text: '\uFEFFa,b\r\n"quoted, value","escaped ""quote"""\r\n"two\nlines",\r' },
     { kind: "tsv", text: 'Name\t"a\tb"\n🦀\tsecond\t' },
@@ -198,7 +202,12 @@ async function previews() {
       const { text, hex, length, kind } = fixture;
       const bytes = length ? Buffer.alloc(length, 0x78) : hex !== undefined ? Buffer.from(hex, "hex") : Buffer.from(text);
       const expected = await observed(() => preview.parse(bytes, kind, new AbortController().signal));
-      if (expected.rows) expected.rows = expected.rows.map(row => row.map(cell => cell.split("").map(c => c.charCodeAt(0))));
+      if (text === "AB") assert.deepEqual(expected.rows, [["AB"]]);
+      if (text === clippedText) {
+        assert.deepEqual(expected.rows, [[clippedPrefix + "\uD83E"]]);
+        assert.equal(expected.rows[0][0].length, 4096);
+        assert.equal(expected.shortened, true);
+      }
       compare(`${kind} payload ${i}`, { op: "preview", ...fixture }, expected);
     }
   } finally {

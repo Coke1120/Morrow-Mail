@@ -9,23 +9,31 @@ use morrow_attachment_store::{
 };
 use serde_json::{json, Value};
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Value(Value),
+    // Keep preview cells out of Value, which cannot hold an unpaired surrogate.
+    Preview(preview::Preview),
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cases: Vec<Value> = serde_json::from_reader(io::stdin().lock())?;
     let replies: Vec<_> = cases
         .iter()
-        .map(|case| check(case).unwrap_or_else(|error| json!({ "error": error })))
+        .map(|case| check(case).unwrap_or_else(|error| Reply::Value(json!({ "error": error }))))
         .collect();
     serde_json::to_writer(io::stdout().lock(), &replies)?;
     Ok(())
 }
 
-fn check(case: &Value) -> Result<Value, Error> {
+fn check(case: &Value) -> Result<Reply, Error> {
     let style = match case["style"].as_str() {
         Some("win32") => filename::PathStyle::Windows,
         Some("posix") => filename::PathStyle::Posix,
         _ => filename::PathStyle::native(),
     };
-    Ok(match case["op"].as_str().unwrap() {
+    Ok(Reply::Value(match case["op"].as_str().unwrap() {
         "keys" => {
             let account = &case["account"];
             let connection = cache::connection_key(account);
@@ -74,7 +82,7 @@ fn check(case: &Value) -> Result<Value, Error> {
             } else {
                 case["text"].as_str().unwrap().as_bytes().to_vec()
             };
-            json!(preview::parse(&bytes, kind)?)
+            return preview::parse(&bytes, kind).map(Reply::Preview);
         }
         "filename" => {
             let original = case["original"].as_str().unwrap_or_default();
@@ -131,7 +139,7 @@ fn check(case: &Value) -> Result<Value, Error> {
         "location" => location(case, style),
         "body" => body_steps(case),
         _ => unreachable!("unknown parity case"),
-    })
+    }))
 }
 
 fn cache_steps(case: &Value) -> Value {

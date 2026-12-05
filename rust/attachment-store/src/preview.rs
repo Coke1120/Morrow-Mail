@@ -1,7 +1,10 @@
 #[path = "../../desktop-fixture/zip_directory.rs"]
 mod zip_directory;
 
-use serde_json::Value;
+use std::fmt::Write;
+
+use serde::{ser::Error as _, Serialize, Serializer};
+use serde_json::{value::RawValue, Value};
 
 use crate::{js, Error, MIB};
 
@@ -75,11 +78,32 @@ pub enum Preview {
 pub struct Table {
     #[serde(rename = "type")]
     pub kind: Kind,
-    // The Node parser clips at UTF-16 code units and can split a surrogate pair.
-    pub rows: Vec<Vec<Vec<u16>>>,
+    pub rows: Vec<Vec<Cell>>,
     pub total: usize,
     pub columns: usize,
     pub shortened: bool,
+}
+
+#[derive(Debug)]
+pub struct Cell(Vec<u16>);
+
+impl Serialize for Cell {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Node can clip a surrogate pair in half. Preserve the final high surrogate as a JSON escape.
+        if let Some((&last, prefix)) = self.0.split_last() {
+            if (0xd800..=0xdbff).contains(&last) {
+                let prefix = String::from_utf16(prefix).map_err(S::Error::custom)?;
+                let mut json = serde_json::to_string(&prefix).map_err(S::Error::custom)?;
+                json.pop();
+                write!(json, "\\u{last:04x}\"").map_err(S::Error::custom)?;
+                return RawValue::from_string(json)
+                    .map_err(S::Error::custom)?
+                    .serialize(serializer);
+            }
+        }
+        let text = String::from_utf16(&self.0).map_err(S::Error::custom)?;
+        serializer.serialize_str(&text)
+    }
 }
 
 pub fn parse(raw: &[u8], kind: Kind) -> Result<Preview, Error> {
@@ -175,7 +199,7 @@ fn table(raw: &[u8], kind: Kind) -> Result<Table, Error> {
                 add(&units[start..cursor]);
             }
             if keep {
-                row.push(cell);
+                row.push(Cell(cell));
             }
             fields += 1;
             if units.get(cursor) != Some(&delimiter) {
