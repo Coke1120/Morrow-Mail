@@ -293,26 +293,34 @@ fn error(
     if let Some(ms) = failure.retry_after_ms.filter(|ms| *ms != 0) {
         detail["retryAfterMs"] = json!(ms);
     }
-    for (key, field) in [
-        ("auditId", failure.audit_id),
-        ("state", failure.state),
-        ("messageId", failure.message_id),
-    ] {
+    for (key, field) in [("auditId", failure.audit_id), ("state", failure.state)] {
         if let Some(field) = field.filter(|value| value.len() <= 120) {
             detail[key] = json!(field);
         }
+    }
+    if let Some(message_id) = failure.message_id.filter(|id| !id.is_empty()) {
+        detail["messageId"] = json!(message_id);
     }
     let mut meta = json!({ "observedAt": observed_at(), "source": "host" });
     if matches!(operation, "mail.attachment.get" | "mail.send") {
         meta["contentTrust"] = json!("untrusted_mail_data");
     }
+    let installation = if code == "UNAUTHENTICATED" {
+        None
+    } else {
+        installation
+    };
     let envelope = json!({
         "apiVersion": API_VERSION, "requestId": id, "installationId": installation,
         "ok": false, "error": detail, "meta": meta,
     });
+    let mut buffer = ResponseBuffer::default();
+    if serde_json::to_writer(&mut buffer, &envelope).is_err() {
+        return error("INTERNAL".into(), None, id, None, operation);
+    }
     response(
         status.unwrap_or(spec.status),
-        Bytes::from(envelope.to_string()),
+        Bytes::from(buffer.0),
         failure.retry_after_ms,
     )
 }
@@ -516,6 +524,19 @@ async fn handle<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_failure_uses_a_bounded_internal_error() {
+        let mut failure = Failure::from("SEND_REJECTED");
+        failure.message_id = Some("x".repeat(MAX_RESPONSE));
+        let reply = error(failure, None, None, None, "mail.send");
+        assert_eq!(reply.status(), 500);
+        let body = reply.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.len() <= MAX_RESPONSE);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "INTERNAL");
+        assert!(body["error"].get("messageId").is_none());
+    }
 
     #[test]
     fn bearer_matches_the_pairing_digest_and_strict_token_shape() {

@@ -109,6 +109,24 @@ impl Backend for Fixture {
                     meta,
                 })
             }
+            "mail.send" => {
+                // Compare with the receipt produced by the Node fixture, without sending mail.
+                let path = self.path.with_file_name("bot-send-receipts.json");
+                let data = std::fs::read(path).map_err(|_| "INTERNAL")?;
+                let store: Value = serde_json::from_slice(&data).map_err(|_| "INTERNAL")?;
+                let receipt = store["receipts"]
+                    .as_array()
+                    .ok_or("INTERNAL")?
+                    .iter()
+                    .find(|row| row["requestId"].as_str() == call.request_id.as_deref())
+                    .ok_or("UNAUTHENTICATED")?;
+                Err(Failure {
+                    audit_id: receipt["auditId"].as_str().map(str::to_owned),
+                    state: receipt["state"].as_str().map(str::to_owned),
+                    message_id: receipt["messageId"].as_str().map(str::to_owned),
+                    ..Failure::from("SEND_REJECTED")
+                })
+            }
             _ => Err("UNKNOWN_OPERATION".into()),
         }
     }

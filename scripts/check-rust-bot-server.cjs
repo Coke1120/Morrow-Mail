@@ -99,9 +99,10 @@ async function main() {
     }, (req, res) => host.handle(req, res).catch(() => res.destroy()));
     await db.open(path.join(dir, "mail.sqlite"));
     const accountId = "fixture";
-    db.insertAccount({ ...account, id: accountId, email: "fixture@example.invalid" });
+    const domain = `${"a".repeat(60)}.${"b".repeat(60)}.invalid`;
+    db.insertAccount({ ...account, id: accountId, email: `fixture@${domain}` });
     const { secret, grant } = auth.mint({
-      label: "Loopback comparison", accountIds: [accountId], capabilities: ["draft.proposals.create"],
+      label: "Loopback comparison", accountIds: [accountId], capabilities: ["draft.proposals.create", "mail.send"],
     });
     auth.setEnabledFlag(true);
     legacy.listen(0, "127.0.0.1");
@@ -134,6 +135,7 @@ async function main() {
       assert.equal(node.status, status);
       assert.equal(node.body.error.code, code);
       assert.deepEqual(native, node);
+      return node.body;
     }
     const receipts = [];
     for (const replay of [false, true]) {
@@ -182,9 +184,44 @@ async function main() {
     const envelope = JSON.parse(stdout);
     assert.equal(envelope.data.proposalId, receipts[1]);
     assert.equal(envelope.data.idempotentReplay, true);
+
+    const send = {
+      ...request, operation: "mail.send",
+      params: { accountId, to: request.params.to, subject: "Synthetic send", bodyText: "Synthetic body" },
+    };
+    const engine = require("../host/mail/engine");
+    const identity = require("../host/mail/compose-identity");
+    const { submitSmtp } = engine;
+    const { sendingFrom } = identity;
+    let messageId;
+    engine.submitSmtp = async input => {
+      messageId = input.messageId;
+      return { kind: "rejected" };
+    };
+    try {
+      const node = await call(ports[0], JSON.stringify(send), headers);
+      assert.equal(node.status, 400);
+      assert.equal(node.body.error.code, "SEND_REJECTED");
+      assert.ok(Buffer.byteLength(messageId) > 120 && messageId.endsWith(`@${domain}>`));
+      assert.equal(node.body.error.messageId, messageId);
+      assert.deepEqual(await call(rustPort, JSON.stringify(send), headers), node);
+
+      identity.sendingFrom = async (...args) => {
+        const from = await sendingFrom(...args);
+        db.removeAccount(accountId);
+        return from;
+      };
+      const denied = await check({ ...send, requestId: "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff" },
+        401, "UNAUTHENTICATED");
+      assert.equal(denied.installationId, null);
+      assert.ok(auth.authenticate(headers.Authorization));
+    } finally {
+      engine.submitSmtp = submitSmtp;
+      identity.sendingFrom = sendingFrom;
+    }
     auth.revoke(grant.clientId);
     await check(request, 401, "UNAUTHENTICATED");
-    console.log("Rust/Node loopback parity passed: grant, denial, draft receipt/replay, size and deadline checks.");
+    console.log("Rust/Node loopback parity passed: grant, denial, draft receipt/replay, send errors, size and deadlines.");
   } finally {
     try {
       legacy?.closeAllConnections();
