@@ -67,6 +67,7 @@ function startup(run) {
   run("check-startup-preparation.js");
   // The 300-row startup/recovery fixture has exceeded 180 s on Windows.
   run("check-startup-upgrade.js", windows ? 300_000 : 180_000);
+  if (windows) run("check-rust-upgrade-rollback.cjs", 600_000);
   run("check-keychain-reads.js");
   run("check-outbox.js");
   run("check-agent-todos.js");

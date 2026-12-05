@@ -54,3 +54,22 @@ bundled writer.
 cargo test --locked --manifest-path rust/startup-upgrade-fixture/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path rust/startup-upgrade-fixture/Cargo.toml -- -D warnings
 ```
+
+## Isolated upgrade and rollback regression
+
+```sh
+node scripts/check-rust-upgrade-rollback.cjs
+```
+
+This runs the locked Cargo tests, including the writer subprocess, on synthetic
+SQLite files in new temporary directories. The Windows x64 CI startup shard
+runs the same command. It needs neither an installed desktop app nor old Git
+history. The tests exercise fresh-profile defaults and first writes, legacy body
+metadata and search table preservation, termination before and after a commit,
+resuming pending rows, and byte-for-byte restore of the legacy database. The
+restored copy is readable with the old schema and the stale writer seal is rejected.
+
+For native desktop launches and the pinned legacy JavaScript reader, use the
+original smoke script and its installed platform modes. This regression covers
+fixture data and the guarded writer. Production installer, update and signing
+validation are separate.
