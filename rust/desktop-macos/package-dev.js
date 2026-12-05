@@ -91,7 +91,7 @@ try {
   build("local-folder-list", ["morrow-local-folder-list"], macos, licenses);
   build("startup-upgrade-fixture", ["morrow-startup-upgrade-fixture"], macos, licenses);
   build("mcp-initialize", ["morrow-mcp-initialize"], macos, licenses);
-  bundle(path.join(macos, "morrow-mcp.cjs"), { nativeDevelopment: true });
+  const mcpAdapter = bundle(path.join(macos, "morrow-mcp.cjs"), { nativeDevelopment: true });
   fs.writeFileSync(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -104,8 +104,12 @@ try {
 </dict></plist>
 `);
   run("/usr/bin/plutil", "-lint", path.join(contents, "Info.plist"));
+  // Sign the adjacent MCP adapter first so the app seal can cover it as nested code.
+  run("/usr/bin/codesign", "--sign", "-", mcpAdapter);
+  run("/usr/bin/codesign", "--force", "--sign", "-", app);
+  run("/usr/bin/codesign", "--verify", "--deep", "--strict", app);
   const zip = path.join(scratch, "package.zip");
-  run("/usr/bin/ditto", "-c", "-k", "--keepParent", app, zip);
+  run("/usr/bin/ditto", "-c", "-k", "--keepParent", "--rsrc", "--extattr", app, zip);
   fs.copyFileSync(zip, destination, fs.constants.COPYFILE_EXCL);
   console.log(destination);
 } finally {
