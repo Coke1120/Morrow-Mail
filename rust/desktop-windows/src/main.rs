@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[cfg(any(windows, test))]
+mod fixture_ipc;
+#[cfg(any(windows, test))]
+mod receipt;
+
 #[cfg(windows)]
 #[path = "../../desktop-fixture/compose.rs"]
 mod compose;
