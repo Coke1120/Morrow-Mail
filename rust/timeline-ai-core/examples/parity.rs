@@ -3,8 +3,8 @@
 use std::io::{self, Read};
 
 use morrow_timeline_ai_core::{
-    case_evidence, date_evidence, event_period, merge_parts, message_input, sort_events,
-    split_text, summary_input, validate_summary, AiContext, Candidate, Event, Mail, Summary,
+    case_evidence, date_evidence, event_period, merge_parts, sort_events, split_text,
+    summary_input, validate_summary, AiContext, Candidate, Event, Mail, Summary,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -65,7 +65,7 @@ fn run(request: Request<'_>) -> Value {
             match summary_input(&mail) {
                 Ok(plan) => json!({
                     "plan": plan,
-                    "request": message_input(&plan.headers, plan.excerpt, &plan.warnings, 1, true),
+                    "request": plan.excerpt_request(),
                 }),
                 Err(code) => json!({ "error": code }),
             }

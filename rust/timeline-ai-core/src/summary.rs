@@ -45,6 +45,35 @@ pub struct SummaryInput<'a> {
     pub needs_review: bool,
 }
 
+impl SummaryInput<'_> {
+    /// Assemble the request after the host approves the excerpt scope.
+    pub fn excerpt_request(&self) -> [Message; 2] {
+        let mut coverage = self.warnings.clone();
+        let excerpt_notice;
+        if self.excerpt_characters < self.total_characters {
+            excerpt_notice = format!(
+                "Excerpt only: {} of {} downloaded characters. Later text is not included.",
+                grouped_count(self.excerpt_characters),
+                grouped_count(self.total_characters),
+            );
+            coverage.push(&excerpt_notice);
+        }
+        message_input(&self.headers, self.excerpt, &coverage, 1, true)
+    }
+}
+
+fn grouped_count(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.bytes().enumerate() {
+        if index != 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(char::from(digit));
+    }
+    grouped
+}
+
 #[derive(Debug, Serialize)]
 pub struct Message {
     pub role: &'static str,

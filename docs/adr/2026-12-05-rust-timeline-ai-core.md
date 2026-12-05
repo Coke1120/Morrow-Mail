@@ -8,7 +8,7 @@ Use a separate Safe Rust library for deterministic processing of captured mail. 
 
 Use an explicit per-operation context value for the inherited consent stamp and background state. The existing host continues to own source selection, sender and account checks, current authorization, cancellation, persistence and provider I/O. A captured stamp is an input to the consent check. The context value has no global state and does not grant access.
 
-Summary preprocessing takes typed, cached mail fields and a plain-text fallback produced by the existing HTML converter. It keeps the current JSON request budgets, paragraph preference, coverage warnings and response validation. Rust accepts valid Unicode strings and truncates headers at scalar boundaries. The date contract covers RFC 3339 cache timestamps with explicit offsets. Legacy JavaScript date parsing and malformed UTF-16 input stay at the host boundary.
+Summary preprocessing takes typed, cached mail fields and a plain-text fallback produced by the existing HTML converter. It keeps the current JSON request budgets, paragraph preference, coverage warnings and response validation. After the host approves excerpt scope, the Rust request also includes the exact included and downloaded character counts when later text is omitted. Rust accepts valid Unicode strings and truncates headers at scalar boundaries. The date contract covers RFC 3339 cache timestamps with explicit offsets. Legacy JavaScript date parsing and malformed UTF-16 input stay at the host boundary.
 
 ## Verification
 

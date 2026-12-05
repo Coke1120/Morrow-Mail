@@ -143,11 +143,16 @@ async function main() {
       const user = JSON.parse(actual[0][1].content);
       assert.equal(user.text, plan.excerpt);
       assert.deepEqual(user.coverage.slice(0, plan.warnings.length), plan.warnings);
+      assert.equal([...user.text].length, plan.excerptCharacters);
+      assert.equal(prepared.data.excerpt.omitted, plan.totalCharacters - plan.excerptCharacters);
       if (plan.excerptCharacters < plan.totalCharacters) {
-        assert.match(user.coverage.at(-1), /^Excerpt only:/);
+        assert.equal(user.coverage.length, plan.warnings.length + 1);
+        assert.equal(user.coverage.at(-1),
+          `Excerpt only: ${plan.excerptCharacters.toLocaleString("en-US")} of ${plan.totalCharacters.toLocaleString("en-US")} downloaded characters. Later text is not included.`);
+      } else {
+        assert.deepEqual(user.coverage, plan.warnings);
       }
-      compare(request, { plan, request: [actual[0][0], { role: "user",
-        content: JSON.stringify({ ...user, coverage: plan.warnings }) }] });
+      compare(request, { plan, request: actual[0] });
     }
   } finally {
     [consentPath, clientPath].forEach((key, index) => {
