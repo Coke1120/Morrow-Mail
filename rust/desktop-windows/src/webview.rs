@@ -230,6 +230,7 @@ enum HostEvent {
     ComposeLoad(u64, PageLoadEvent),
     ReceiptRenderLoaded(u64),
     ReceiptRenderTitle(u64, String),
+    ReceiptRenderProbe(u64, String),
 }
 
 struct ReceiptWindow {
@@ -243,7 +244,8 @@ struct ReceiptRenderWindow {
     webview: WebView,
     _window: Window,
     loaded: bool,
-    title: Option<String>,
+    raw_probe: Option<String>,
+    saw_executed_title: bool,
 }
 
 struct Reader {
@@ -630,7 +632,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             webview: render_webview,
             _window: render_window,
             loaded: false,
-            title: None,
+            raw_probe: None,
+            saw_executed_title: false,
         })
     };
     let open_receipt = |context: &mut WebContext,
@@ -790,9 +793,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if render
                         .webview
                         .evaluate_script_with_callback("document.title", move |raw| {
-                            let parsed = serde_json::from_str::<String>(&raw).unwrap_or(raw);
                             let _ = probe_proxy
-                                .send_event(HostEvent::ReceiptRenderTitle(gen, parsed));
+                                .send_event(HostEvent::ReceiptRenderProbe(gen, raw));
                         })
                         .is_err()
                     {
@@ -802,7 +804,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(HostEvent::ReceiptRenderTitle(gen, title)) => {
                 if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
-                    render.title = Some(title);
+                    if title == "executed" {
+                        render.saw_executed_title = true;
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptRenderProbe(gen, raw)) => {
+                if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
+                    render.raw_probe = Some(raw);
                     render.loaded = true;
                 }
             }
@@ -998,7 +1007,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     "pdfOpen": receipt.is_some(),
                                     "readersClosed": smoke_readers_closed,
                                     "renderLoaded": receipt_render.as_ref().is_some_and(|r| r.loaded),
-                                    "renderTitle": receipt_render.as_ref().and_then(|r| r.title.as_deref()).unwrap_or(""),
+                                    "renderScriptBlocked": receipt_render.as_ref().is_some_and(|r| {
+                                        r.loaded
+                                            && !r.saw_executed_title
+                                            && matches!(
+                                                r.raw_probe.as_deref(),
+                                                Some("" | "\"clean\"" | "null")
+                                            )
+                                    }),
+                                    "renderRawProbe": receipt_render.as_ref().and_then(|r| r.raw_probe.as_deref()).unwrap_or(""),
                                 }
                             }),
                             _ => unsupported(),
