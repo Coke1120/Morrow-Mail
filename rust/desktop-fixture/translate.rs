@@ -1,3 +1,4 @@
+use crate::templates::Desktop;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +23,13 @@ struct Record {
     nodes: Vec<String>,
     texts: HashMap<String, String>,
     seed_order: bool,
+}
+
+pub fn reply_translate_boot(desktop: &mut Desktop, request: &Value) -> Value {
+    match request["channel"].as_str() {
+        Some("config:getTheme" | "morrow:configGetAccent") => desktop.reply(&request.to_string()),
+        _ => json!({ "error": "Unsupported channel" }),
+    }
 }
 
 impl TranslateWindows {

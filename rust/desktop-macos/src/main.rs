@@ -23,7 +23,7 @@ use std::{
     process::{Command, Stdio},
 };
 use templates::Desktop;
-use translate::{TranslateOrigin, TranslateWindows};
+use translate::{reply_translate_boot, TranslateOrigin, TranslateWindows};
 
 const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
 const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
@@ -64,7 +64,7 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> 
             Ok(HostRequest::Translate { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
                 translate
                     .reply(TranslateOrigin::Translate(id), &body)
-                    .unwrap_or_else(|| desktop.reply_compose(&body.to_string()))
+                    .unwrap_or_else(|| reply_translate_boot(desktop, &body))
             }
             Ok(HostRequest::TranslateClosed(id)) => {
                 translate.remove(id);

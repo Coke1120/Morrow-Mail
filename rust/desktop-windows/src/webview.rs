@@ -4,7 +4,7 @@ use crate::{
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
-    translate::{TranslateOrigin, TranslateWindows, OPEN_FAILED},
+    translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
 };
 use std::{
     borrow::Cow,
@@ -526,7 +526,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         Some(Origin::Main) => desktop.reply(&body),
-                        Some(Origin::Compose(_)) | None => desktop.reply_compose(&body),
+                        Some(Origin::Compose(_)) => desktop.reply_compose(&body),
+                        None => reply_translate_boot(&mut desktop, &request),
                     }
                 };
                 let response = reply.as_object_mut().expect("object reply");
