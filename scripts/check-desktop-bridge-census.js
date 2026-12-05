@@ -86,26 +86,42 @@ function checkCensus(load) {
   const development = section(adr, "### Native development bridge", "\n### ");
   const main = section(development, "#### Main window", "\n#### ");
   const reader = section(development, "#### Standalone Reader window", "\n#### ");
+  const compose = section(development, "#### Standalone Compose window", "\n#### ");
+  const windowBootReads = quoted(section(native, "fn window_boot_read(", "\n    }"));
   const mainInvokes = [
     ...extract(section(native, "fn reply_from(", "pub fn close_reader("),
       new RegExp(`request.channel == "(${channel})"`, "g")),
     ...quoted(section(section(native, "fn invoke(", "\n    }"),
       "match request.channel.as_str() {", '_ => return Err("Unsupported channel")')),
   ];
-  const readerInvokes = quoted(section(section(native, "fn reader_reply(", "\n    }"),
-    "match request.channel.as_str() {", '_ => Err("Unsupported channel")'));
+  const readerInvokes = [
+    ...quoted(section(section(native, "fn reader_reply(", "\n    }"),
+      "match request.channel.as_str() {", '_ => Err("Unsupported channel")')),
+    ...windowBootReads,
+  ];
+  const composeChannels = ticked(section(compose, "| Compose channel |", "\n\n"));
+  const nativeCompose = section(read("rust/desktop-fixture/compose.rs"), "pub fn reply(", "\n    }");
+  const composeCount = equalNames("Native Compose channels", quoted(nativeCompose), composeChannels);
+  for (const platform of ["macos", "windows"]) {
+    const nativePreload = read(`rust/desktop-${platform}/src/preload.js`);
+    equalNames(`Native Compose preload (${platform})`,
+      quoted(nativePreload).filter(channel => channel.startsWith("compose:")), composeChannels);
+  }
   const mainCount = equalNames("Native main invokes", mainInvokes,
     ticked(section(main, "| Channel |", "\n\n")));
   const readerCount = equalNames("Native Reader invokes", readerInvokes,
     ticked(section(reader, "| Reader channel |", "\n\n")));
-  const nativeEventCount = equalNames("Native events", quoted(read("rust/desktop-fixture/events.js")),
+  const nativeEvents = quoted(read("rust/desktop-fixture/events.js"));
+  const nativeEventCount = equalNames("Native events", nativeEvents,
     ticked(section(development, "| Event |", "\n\n")));
-  assert.ok([...mainInvokes, ...readerInvokes].every(name => invokes.includes(name)),
+  assert.ok(nativeEvents.every(name => events.includes(name)), "Native event outside bundled ABI");
+  const bundledChannels = new Set([...invokes, ...shellHelpers.map(helper => helper.split("=")[2])]);
+  assert.ok([...mainInvokes, ...readerInvokes, ...composeChannels].every(name => bundledChannels.has(name)),
     "Native invoke outside bundled ABI");
 
   return `Desktop bridge census matches: ${invokeCount} invokes, ${eventCount} events, ` +
     `${helperCount}/${childCounts.join("/")} dedicated methods (shell/setup/PDF), ` +
-    `${mainCount}/${readerCount} native invokes (main/Reader), ${nativeEventCount} native event.`;
+    `${mainCount}/${readerCount} native invokes (main/Reader), ${composeCount} Compose channels, ${nativeEventCount} native events.`;
 }
 
 // Feed mutations in memory so the source and ADR are never edited by the check.

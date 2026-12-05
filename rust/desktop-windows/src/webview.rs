@@ -1,4 +1,5 @@
 use crate::{
+    compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES},
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     startup_upgrade::acknowledge_batches,
@@ -6,6 +7,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
+    collections::HashMap,
     env, fs,
     io::{self, BufReader},
     path::{Component, Path, PathBuf},
@@ -25,11 +27,13 @@ use tao::{
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use wry::{
     http::{Method, Request, Response},
-    NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
+    NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows,
 };
 
 const ENTRY: &str = "https://morrow.localhost/renderer/index.html";
 const READER_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=reader";
+const COMPOSE_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=compose";
 const EVENTS: &str = include_str!("../../desktop-fixture/events.js");
 const PRELOAD: &str = include_str!("preload.js");
 const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
@@ -43,7 +47,8 @@ fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, V
         || uri.scheme_str() != Some("morrow")
         || uri.authority()?.as_str() != "localhost"
         || (uri.query().is_some()
-            && (uri.path() != "/renderer/index.html" || uri.query() != Some("role=reader")))
+            && (uri.path() != "/renderer/index.html"
+                || !matches!(uri.query(), Some("role=reader" | "role=compose"))))
     {
         return None;
     }
@@ -98,17 +103,39 @@ fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'stati
 enum Source {
     Main,
     Reader(u64),
+    Compose(u64),
 }
 
 enum HostEvent {
     Bridge(Source, u64, String),
     ReaderTitle(u64, String),
+    ComposeLoad(u64, PageLoadEvent),
 }
 
 struct Reader {
     generation: u64,
     webview: WebView,
     window: Window,
+}
+
+struct ComposeWindow {
+    webview: WebView,
+    window: Window,
+    ready: bool,
+    close_requested: bool,
+}
+
+impl ComposeWindow {
+    fn request_close(&mut self) -> wry::Result<()> {
+        self.close_requested = !self.ready;
+        if self.ready {
+            self.window.set_focus();
+            self.webview.focus()?;
+            self.webview
+                .evaluate_script("window.__morrowFixtureRequestComposeClose();")?;
+        }
+        Ok(())
+    }
 }
 
 fn build_webview(
@@ -122,8 +149,10 @@ fn build_webview(
     let entry = match source {
         Source::Main => ENTRY,
         Source::Reader(_) => READER_ENTRY,
+        Source::Compose(_) => COMPOSE_ENTRY,
     };
     let title_proxy = proxy.clone();
+    let load_proxy = proxy.clone();
     WebViewBuilder::new_with_web_context(context)
         .with_https_scheme(true)
         .with_browser_accelerator_keys(false)
@@ -139,10 +168,17 @@ fn build_webview(
                 let _ = title_proxy.send_event(HostEvent::ReaderTitle(generation, title));
             }
         })
+        .with_on_page_load_handler(move |event, url| {
+            if let Source::Compose(id) = source {
+                if url == entry {
+                    let _ = load_proxy.send_event(HostEvent::ComposeLoad(id, event));
+                }
+            }
+        })
         .with_ipc_handler(move |request| {
             // Wry subscribes to CoreWebView2.WebMessageReceived on this view's top document.
-            if request.uri() == entry && request.body().len() <= 8300 {
-                if let Ok((id, body)) = serde_json::from_str(request.body()) {
+            if request.uri() == entry && request.body().len() <= MAX_COMPOSE_BYTES {
+                if let Ok((id, body)) = serde_json::from_str::<(u64, String)>(request.body()) {
                     let _ = proxy.send_event(HostEvent::Bridge(source, id, body));
                 }
             }
@@ -318,6 +354,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Source::Main,
     )?;
     let mut reader: Option<Reader> = None;
+    let mut compose = ComposeWindows::default();
+    let mut compose_windows = HashMap::<u64, ComposeWindow>::new();
+    let mut shell_closed = false;
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
     let close_reader = |reader: &mut Option<Reader>, desktop: &mut Desktop| {
@@ -342,7 +381,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 event: WindowEvent::CloseRequested,
                 window_id,
                 ..
-            } if window_id == window.id() => *control = ControlFlow::Exit,
+            } if window_id == window.id() => {
+                close_reader(&mut reader, &mut desktop);
+                shell_closed = true;
+                window.set_visible(false);
+                if compose_windows.is_empty() {
+                    *control = ControlFlow::Exit;
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 window_id,
@@ -350,70 +396,146 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             } if reader.as_ref().is_some_and(|child| child.window.id() == window_id) => {
                 close_reader(&mut reader, &mut desktop);
             }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                if let Some(child) = compose_windows.values_mut().find(|child| child.window.id() == window_id) {
+                    if let Err(error) = child.request_close() {
+                        eprintln!("Unable to request fixture Compose close: {error}");
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::ComposeLoad(id, event)) => {
+                if let Some(child) = compose_windows.get_mut(&id) {
+                    child.ready = matches!(event, PageLoadEvent::Finished);
+                    if child.ready && child.close_requested {
+                        if let Err(error) = child.request_close() {
+                            eprintln!("Unable to request fixture Compose close: {error}");
+                        }
+                    }
+                }
+            }
             Event::UserEvent(HostEvent::ReaderTitle(generation, title)) => {
                 if let Some(child) = reader.as_ref().filter(|child| child.generation == generation) {
                     child.window.set_title(&title);
                 }
             }
             Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
-                let from_reader = match source {
-                    Source::Main => false,
-                    Source::Reader(generation) => {
-                        if !reader.as_ref().is_some_and(|child| child.generation == generation) {
-                            return;
-                        }
-                        true
-                    }
+                let origin = match source {
+                    Source::Main if !shell_closed => Origin::Main,
+                    Source::Reader(generation)
+                        if reader.as_ref().is_some_and(|child| child.generation == generation) => Origin::Reader,
+                    Source::Compose(id) if compose_windows.contains_key(&id) => Origin::Compose(id),
+                    _ => return,
                 };
                 if id == 0 {
                     if smoke {
                         let outcome: Result<String, String> = serde_json::from_str(&body)
                             .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
-                        if from_reader && outcome.is_ok() {
+                        if matches!(origin, Origin::Reader) && outcome.is_ok() {
                             close_reader(&mut reader, &mut desktop);
                             smoke_readers_closed += 1;
-                        } else {
+                        } else if !matches!(origin, Origin::Compose(_)) || outcome.is_err() {
                             result = outcome;
                             *control = ControlFlow::Exit;
                         }
                     }
                     return;
                 }
-                let (reply_view, mut reply) = if from_reader {
-                    (
-                        &reader.as_ref().expect("current Reader generation").webview,
-                        desktop.reply_reader(&body),
-                    )
+                let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let channel = request["channel"].as_str();
+                let mut reply = if body.len() > 4096 && !matches!(channel, Some("compose:open" | "compose:setTitle")) {
+                    serde_json::json!({ "error": "Invalid bridge request" })
+                } else if let Some(reply) = compose.reply(origin, &request) {
+                    reply
                 } else {
-                    let mut reply = if smoke && body == r#"{"channel":"reader:smokeStatus","payload":null}"# {
-                        serde_json::json!({ "value": smoke_readers_closed })
-                    } else {
-                        desktop.reply(&body)
-                    };
-                    if reply.as_object_mut().and_then(|reply| reply.remove("openReader")).is_some() {
-                        generation += 1;
-                        let opened = (|| -> Result<Reader, Box<dyn std::error::Error>> {
-                            let window = WindowBuilder::new()
-                                .with_owner_window(window.hwnd())
-                                .with_title("Message — Morrow Mail")
-                                .with_inner_size(LogicalSize::new(900, 680))
-                                .build(target)?;
-                            let webview = build_webview(
-                                &mut context, &window, root.clone(), &preload, proxy.clone(),
-                                Source::Reader(generation),
-                            )?;
-                            window.set_focus();
-                            Ok(Reader { generation, webview, window })
-                        })();
-                        match opened {
-                            Ok(child) => reader = Some(child),
-                            Err(error) => {
-                                desktop.close_reader();
-                                reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
+                    match origin {
+                        Origin::Reader => desktop.reply_reader(&body),
+                        Origin::Main if smoke && channel == Some("reader:smokeStatus") => {
+                            serde_json::json!({ "value": smoke_readers_closed })
+                        }
+                        Origin::Main | Origin::Compose(_) if smoke && channel == Some("compose:smokeWindow") => {
+                            let payload = &request["payload"];
+                            let target_id = match origin {
+                                Origin::Compose(id) => Some(id),
+                                _ => payload["id"].as_u64(),
+                            };
+                            let child = target_id.and_then(|id| compose_windows.get_mut(&id));
+                            if let Some(child) = child {
+                                if matches!(origin, Origin::Main) && payload["close"] == true {
+                                    if let Err(error) = child.request_close() {
+                                        result = Err(error.to_string());
+                                        *control = ControlFlow::Exit;
+                                        return;
+                                    }
+                                }
+                                serde_json::json!({ "value": child.window.title() })
+                            } else {
+                                serde_json::json!({ "value": null })
                             }
                         }
+                        Origin::Main => desktop.reply(&body),
+                        Origin::Compose(_) => desktop.reply_compose(&body),
                     }
-                    (&webview, reply)
+                };
+                let response = reply.as_object_mut().expect("object reply");
+                if let Some(info) = response.remove("openCompose") {
+                    let compose_id = info["id"].as_u64().expect("Compose ID");
+                    let title = info["title"].as_str().expect("Compose title").to_owned();
+                    let opened = (|| -> Result<ComposeWindow, Box<dyn std::error::Error>> {
+                        let window = WindowBuilder::new()
+                            .with_title(&title)
+                            .with_inner_size(LogicalSize::new(1200, 900))
+                            .with_min_inner_size(LogicalSize::new(720, 560))
+                            .build(target)?;
+                        let webview = build_webview(
+                            &mut context, &window, root.clone(), &preload, proxy.clone(),
+                            Source::Compose(compose_id),
+                        )?;
+                        window.set_focus();
+                        Ok(ComposeWindow { webview, window, ready: false, close_requested: false })
+                    })();
+                    match opened {
+                        Ok(child) => { compose_windows.insert(compose_id, child); }
+                        Err(error) => {
+                            compose.remove(compose_id);
+                            reply = serde_json::json!({ "error": format!("Unable to open fixture Compose: {error}") });
+                        }
+                    }
+                } else if response.remove("openReader").is_some() {
+                    generation += 1;
+                    let opened = (|| -> Result<Reader, Box<dyn std::error::Error>> {
+                        let window = WindowBuilder::new()
+                            .with_owner_window(window.hwnd())
+                            .with_title("Message — Morrow Mail")
+                            .with_inner_size(LogicalSize::new(900, 680))
+                            .build(target)?;
+                        let webview = build_webview(
+                            &mut context, &window, root.clone(), &preload, proxy.clone(),
+                            Source::Reader(generation),
+                        )?;
+                        window.set_focus();
+                        Ok(Reader { generation, webview, window })
+                    })();
+                    match opened {
+                        Ok(child) => reader = Some(child),
+                        Err(error) => {
+                            desktop.close_reader();
+                            reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
+                        }
+                    }
+                }
+                let response = reply.as_object_mut().expect("object reply");
+                let title = response.remove("composeTitle");
+                let close_id = response.remove("closeCompose").and_then(|id| id.as_u64());
+                let reply_view = match origin {
+                    Origin::Main => &webview,
+                    Origin::Reader => &reader.as_ref().expect("current Reader").webview,
+                    Origin::Compose(id) => {
+                        let child = compose_windows.get_mut(&id).expect("current Compose");
+                        if let Some(title) = title.as_ref().and_then(serde_json::Value::as_str) {
+                            child.window.set_title(title);
+                        }
+                        &child.webview
+                    }
                 };
                 let sync_status = reply.as_object_mut().and_then(|reply| reply.remove("syncStatus"));
                 let mut script = format!("window.__morrowFixtureReply({id}, {reply});");
@@ -424,10 +546,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     result = Err(error.to_string());
                     *control = ControlFlow::Exit;
                 }
+                if let Some(id) = close_id {
+                    drop(compose_windows.remove(&id));
+                    compose.remove(id);
+                    if shell_closed && compose_windows.is_empty() {
+                        *control = ControlFlow::Exit;
+                    }
+                }
             }
             _ => {}
         }
     });
+    drop(compose_windows);
     drop(reader);
     drop(webview);
     drop(window);
