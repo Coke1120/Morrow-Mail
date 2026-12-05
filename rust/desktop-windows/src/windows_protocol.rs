@@ -40,10 +40,13 @@ impl Win32ProtocolRegistry {
         }
     }
 
-    fn is_not_found(err: &windows_registry::Error) -> bool {
-        // ERROR_FILE_NOT_FOUND (2) / ERROR_PATH_NOT_FOUND (3)
-        let code = err.code().0 as u32;
-        code == 0x8007_0002 || code == 0x8007_0003
+    fn map_not_found<T>(res: windows_registry::Result<T>) -> Result<Option<T>, String> {
+        match res {
+            Ok(value) => Ok(Some(value)),
+            // ERROR_FILE_NOT_FOUND (2) / ERROR_PATH_NOT_FOUND (3)
+            Err(err) if matches!(err.code().0 as u32, 0x8007_0002 | 0x8007_0003) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -54,29 +57,17 @@ impl ProtocolRegistry for Win32ProtocolRegistry {
         hive: RegistryHive,
         subkey: &str,
     ) -> Result<Option<String>, String> {
-        let key = match Self::root(hive).open(subkey) {
-            Ok(key) => key,
-            Err(err) if Self::is_not_found(&err) => return Ok(None),
-            Err(err) => return Err(err.to_string()),
+        let Some(key) = Self::map_not_found(Self::root(hive).open(subkey))? else {
+            return Ok(None);
         };
-        match key.get_string("") {
-            Ok(value) => Ok(Some(value)),
-            Err(err) if Self::is_not_found(&err) => Ok(None),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::map_not_found(key.get_string(""))
     }
 
     fn has_url_protocol(&self, hive: RegistryHive, subkey: &str) -> Result<bool, String> {
-        let key = match Self::root(hive).open(subkey) {
-            Ok(key) => key,
-            Err(err) if Self::is_not_found(&err) => return Ok(false),
-            Err(err) => return Err(err.to_string()),
+        let Some(key) = Self::map_not_found(Self::root(hive).open(subkey))? else {
+            return Ok(false);
         };
-        match key.get_string("URL Protocol") {
-            Ok(_) => Ok(true),
-            Err(err) if Self::is_not_found(&err) => Ok(false),
-            Err(err) => Err(err.to_string()),
-        }
+        Ok(Self::map_not_found(key.get_string("URL Protocol"))?.is_some())
     }
 
     fn write_protocol_handler(

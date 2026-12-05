@@ -980,33 +980,38 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(HostEvent::SecondInstance(args)) => {
                 if let Some(link_opt) = extract_message_link_args(&args) {
                     close_reader(&mut reader, &mut backend);
-                    if let Backend::Live(live) = &mut backend {
-                        match live.open_local_message_link(link_opt.as_deref()) {
-                            Ok(_) => match open_reader_window(
-                                &mut context,
-                                target,
-                                &mut generation,
-                                &mut backend,
-                            ) {
-                                Ok(child) => reader = Some(child),
-                                Err(_) => {
+                    let open_res = match &mut backend {
+                        Backend::Live(live) => Some(live.open_local_message_link(link_opt.as_deref())),
+                        Backend::Fixture(_) => None,
+                    };
+                    match open_res {
+                        Some(Ok(_)) => match open_reader_window(
+                            &mut context,
+                            target,
+                            &mut generation,
+                            &mut backend,
+                        ) {
+                            Ok(child) => reader = Some(child),
+                            Err(_) => {
+                                if let Backend::Live(live) = &mut backend {
                                     live.close_reader();
-                                    if !live_smoke {
-                                        link_notice = open_link_notice_window(
-                                            &mut context,
-                                            target,
-                                            LOCAL_LINK_UNAVAILABLE,
-                                        );
-                                    }
                                 }
-                            },
-                            Err(notice) => {
                                 if !live_smoke {
-                                    link_notice =
-                                        open_link_notice_window(&mut context, target, notice);
+                                    link_notice = open_link_notice_window(
+                                        &mut context,
+                                        target,
+                                        LOCAL_LINK_UNAVAILABLE,
+                                    );
                                 }
                             }
+                        },
+                        Some(Err(notice)) => {
+                            if !live_smoke {
+                                link_notice =
+                                    open_link_notice_window(&mut context, target, notice);
+                            }
                         }
+                        None => {}
                     }
                 } else {
                     window.set_visible(true);
