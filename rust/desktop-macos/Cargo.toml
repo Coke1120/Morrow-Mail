@@ -11,7 +11,9 @@ morrow-desktop-runtime = { path = "../desktop-runtime" }
 morrow-ipc-bridge = { path = "../ipc-bridge" }
 morrow-ipc-dispatcher = { path = "../ipc-dispatcher" }
 morrow-receipt-pdf = { path = "../receipt-pdf" }
+morrow-secrets-store = { path = "../secrets-store" }
 morrow-sqlite-fts = { path = "../sqlite-fts" }
+morrow-updater-policy = { path = "../updater-policy" }
 rusqlite = { version = "0.38", features = ["bundled", "serialize", "functions"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }

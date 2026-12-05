@@ -12,7 +12,15 @@ use morrow_desktop_runtime::{
 };
 use morrow_ipc_dispatcher::{normalize_error, Window};
 use morrow_receipt_pdf::{document, local_link, preview};
+use morrow_secrets_store::{
+    MemoryStore, SecretKey, SecretStore, StoreError, StoreErrorKind, VaultRecord, MEMORY_SERVICE,
+};
 use morrow_sqlite_fts::{build_query, fts5_phrase, inspect_terms, Search, SortField};
+use morrow_updater_policy::{
+    execution::{recover_interrupted_swap, ExecutionStatus},
+    manifest::PRODUCTION_KEY,
+    quiescence,
+};
 use rusqlite::{functions::FunctionFlags, params, params_from_iter, Connection, OpenFlags, Row};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,7 +31,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -34,6 +46,167 @@ const SHELL_STATE_FILE: &str = "window-state.json";
 const READER_STATE_FILE: &str = "reader-window-state.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 const MAX_STATE_BYTES: u64 = 16 * 1024;
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
+const GENERIC_LOCAL_LINK_UNAVAILABLE: &str = "That local message link is unavailable.";
+
+pub enum ClipboardWrite {
+    NativePasteboard(String),
+    InMemory,
+}
+
+pub trait ClipboardSink {
+    fn write_text(&mut self, text: &str) -> ClipboardWrite;
+    fn read_smoke_text(&self) -> Option<&str>;
+}
+
+#[derive(Default)]
+struct NativeClipboardSink;
+
+impl ClipboardSink for NativeClipboardSink {
+    fn write_text(&mut self, text: &str) -> ClipboardWrite {
+        ClipboardWrite::NativePasteboard(text.to_owned())
+    }
+
+    fn read_smoke_text(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct MemoryClipboardSink {
+    text: Option<String>,
+}
+
+impl ClipboardSink for MemoryClipboardSink {
+    fn write_text(&mut self, text: &str) -> ClipboardWrite {
+        self.text = Some(text.to_owned());
+        ClipboardWrite::InMemory
+    }
+
+    fn read_smoke_text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+}
+
+enum LiveClipboard {
+    Native(NativeClipboardSink),
+    Memory(MemoryClipboardSink),
+}
+
+impl ClipboardSink for LiveClipboard {
+    fn write_text(&mut self, text: &str) -> ClipboardWrite {
+        match self {
+            Self::Native(sink) => sink.write_text(text),
+            Self::Memory(sink) => sink.write_text(text),
+        }
+    }
+
+    fn read_smoke_text(&self) -> Option<&str> {
+        match self {
+            Self::Native(sink) => sink.read_smoke_text(),
+            Self::Memory(sink) => sink.read_smoke_text(),
+        }
+    }
+}
+
+pub struct SandboxSecretStore {
+    memory: Mutex<MemoryStore>,
+}
+
+impl SandboxSecretStore {
+    pub fn new_memory() -> Self {
+        Self {
+            memory: Mutex::new(MemoryStore::default()),
+        }
+    }
+}
+
+impl SecretStore for SandboxSecretStore {
+    fn service(&self) -> &str {
+        MEMORY_SERVICE
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
+        let guard = self.memory.lock().map_err(|_| {
+            StoreError::new(StoreErrorKind::Unavailable, "Sandbox secret store poisoned")
+        })?;
+        Ok(guard.get(key).cloned())
+    }
+
+    fn set(&self, key: &SecretKey, record: &VaultRecord) -> Result<(), StoreError> {
+        let owned_key = SecretKey::new(key.account().to_owned())
+            .map_err(|_| StoreError::new(StoreErrorKind::InvalidKey, "Invalid secret key"))?;
+        let mut guard = self.memory.lock().map_err(|_| {
+            StoreError::new(StoreErrorKind::Unavailable, "Sandbox secret store poisoned")
+        })?;
+        guard.set(owned_key, record.clone());
+        Ok(())
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<bool, StoreError> {
+        let mut guard = self.memory.lock().map_err(|_| {
+            StoreError::new(StoreErrorKind::Unavailable, "Sandbox secret store poisoned")
+        })?;
+        Ok(guard.delete(key).is_some())
+    }
+}
+
+struct UpdateController {
+    last_checked_at: Option<String>,
+    last_attempt_at: Option<String>,
+    error: Option<String>,
+    installing: bool,
+    manual_available: bool,
+    manual_required: bool,
+    disabled_reason: &'static str,
+    gate_closed: bool,
+    pending_nonce: Option<String>,
+    startup_ready_acknowledged: bool,
+    next_nonce_seq: u64,
+}
+
+impl Default for UpdateController {
+    fn default() -> Self {
+        Self {
+            last_checked_at: None,
+            last_attempt_at: None,
+            error: None,
+            installing: false,
+            manual_available: true,
+            manual_required: false,
+            disabled_reason: "Sandbox updater is isolated in development/live profile mode.",
+            gate_closed: false,
+            pending_nonce: None,
+            startup_ready_acknowledged: false,
+            next_nonce_seq: 0,
+        }
+    }
+}
+
+impl UpdateController {
+    fn snapshot(&self) -> Value {
+        json!({
+            "platform": "darwin",
+            "checking": false,
+            "lastCheckedAt": self.last_checked_at,
+            "lastAttemptAt": self.last_attempt_at,
+            "available": false,
+            "downloading": false,
+            "downloaded": false,
+            "version": Value::Null,
+            "progress": 0,
+            "error": self.error,
+            "installing": self.installing,
+            "enabled": false,
+            "needsToken": false,
+            "channel": "stable",
+            "requiresExplicitInstall": true,
+            "manualAvailable": self.manual_available,
+            "manualRequired": self.manual_required,
+            "disabledReason": self.disabled_reason,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -130,11 +303,23 @@ pub struct LiveProfile {
     summary_plans: HashMap<String, SummaryPlan>,
     next_plan_id: u64,
     live_reads: usize,
+    clipboard: LiveClipboard,
+    secrets: SandboxSecretStore,
+    updater: UpdateController,
 }
 
 impl LiveProfile {
+    #[cfg(test)]
     pub fn new(directory: PathBuf) -> io::Result<Self> {
+        Self::new_with_mode(directory, false)
+    }
+
+    pub fn new_with_mode(directory: PathBuf, smoke: bool) -> io::Result<Self> {
         let directory = validate_profile_dir(&directory)?;
+        let mut updater = UpdateController::default();
+        if let Some(diagnostic) = scan_startup_update_journals(&directory) {
+            updater.error = Some(diagnostic);
+        }
         Ok(Self {
             directory,
             reader_seed: None,
@@ -144,11 +329,31 @@ impl LiveProfile {
             summary_plans: HashMap::new(),
             next_plan_id: 0,
             live_reads: 0,
+            clipboard: if smoke {
+                LiveClipboard::Memory(MemoryClipboardSink::default())
+            } else {
+                LiveClipboard::Native(NativeClipboardSink)
+            },
+            secrets: SandboxSecretStore::new_memory(),
+            updater,
         })
     }
 
     pub fn counts(&self) -> usize {
         self.live_reads
+    }
+
+    pub fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.clipboard.read_smoke_text()
+    }
+
+    pub fn secrets_service(&self) -> &str {
+        self.secrets.service()
+    }
+
+    #[cfg(test)]
+    pub fn updater_startup_ready(&self) -> bool {
+        self.updater.startup_ready_acknowledged
     }
 
     pub fn close_reader(&mut self) {
@@ -349,14 +554,17 @@ impl LiveProfile {
 
     fn reply_main(&mut self, channel: &str, payload: &Value) -> Value {
         if channel == "reader:open" {
+            if let Err(err) = quiescence::admit(self.updater.gate_closed, false) {
+                return json!({ "error": err.to_string() });
+            }
             let (account_id, message_id) = if let Some(link_value) = payload.get("link") {
                 if payload.get("accountId").is_some_and(|v| !v.is_null())
                     || payload.get("messageId").is_some_and(|v| !v.is_null())
                 {
-                    return json!({ "error": "That local message link is unavailable." });
+                    return json!({ "error": GENERIC_LOCAL_LINK_UNAVAILABLE });
                 }
                 let Some(link) = link_value.as_str() else {
-                    return json!({ "error": "That local message link is unavailable." });
+                    return json!({ "error": GENERIC_LOCAL_LINK_UNAVAILABLE });
                 };
                 match self.resolve_local_link(link) {
                     Ok(target) => (target.account_id, target.message_id),
@@ -364,7 +572,7 @@ impl LiveProfile {
                         return json!({ "error": local_link::LinkError::Storage.to_string() });
                     }
                     Err(_) => {
-                        return json!({ "error": "That local message link is unavailable." });
+                        return json!({ "error": GENERIC_LOCAL_LINK_UNAVAILABLE });
                     }
                 }
             } else {
@@ -406,6 +614,7 @@ impl LiveProfile {
                 "readerTarget": {
                     "accountId": account_id,
                     "messageId": message_id,
+                    "keepUnread": payload["keepUnread"].as_bool().unwrap_or(false),
                 }
             });
         }
@@ -414,6 +623,9 @@ impl LiveProfile {
             return self.reply_setting_key(key);
         }
         if let Some(key) = setting_set_key(channel) {
+            if let Err(err) = quiescence::admit(self.updater.gate_closed, false) {
+                return json!({ "error": err.to_string() });
+            }
             return self.handle_setting_set(key, payload);
         }
 
@@ -472,6 +684,15 @@ impl LiveProfile {
             }
             "host:updateGetState" => {
                 self.live_reads += 1;
+                json!({ "value": self.updater.snapshot() })
+            }
+            "host:updateCheck" => self.handle_update_check(),
+            "host:updateInstall" => self.handle_update_install(),
+            "host:updateManual" => self.handle_update_manual(),
+            "host:updatePrepared" => self.handle_update_prepared(payload),
+            "host:updateStartupReady" => {
+                self.live_reads += 1;
+                self.updater.startup_ready_acknowledged = true;
                 json!({ "value": Value::Null })
             }
             _ => json!({ "error": "Unsupported channel" }),
@@ -1527,9 +1748,151 @@ impl LiveProfile {
         })
     }
 
+    pub fn open_local_link_url(&mut self, url: Option<&str>) -> Value {
+        self.live_reads += 1;
+        let unavailable = || json!({ "error": GENERIC_LOCAL_LINK_UNAVAILABLE });
+        if quiescence::admit(self.updater.gate_closed, false).is_err() {
+            return unavailable();
+        }
+        let Some(raw) = url.filter(|s| s.starts_with(local_link::PREFIX)) else {
+            return unavailable();
+        };
+        let Ok(target) = self.resolve_local_link(raw) else {
+            return unavailable();
+        };
+        let Ok(db) = self.open_mail_db() else {
+            return unavailable();
+        };
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
+                params![target.account_id, target.message_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !exists || self.reader_seed.is_some() {
+            return unavailable();
+        }
+        self.reader_seed = Some(json!({
+            "accountId": target.account_id,
+            "messageId": target.message_id,
+            "keepUnread": true,
+        }));
+        json!({
+            "value": { "ok": true },
+            "openReader": true,
+            "readerTarget": {
+                "accountId": target.account_id,
+                "messageId": target.message_id,
+                "keepUnread": true,
+            }
+        })
+    }
+
+    fn handle_update_check(&mut self) -> Value {
+        self.live_reads += 1;
+        let _ = PRODUCTION_KEY.as_spki();
+        let now = now_timestamp_label();
+        self.updater.last_attempt_at = Some(now.clone());
+        self.updater.last_checked_at = Some(now);
+        self.updater.manual_available = true;
+        let snap = self.updater.snapshot();
+        json!({
+            "value": snap,
+            "updateState": snap,
+        })
+    }
+
+    fn handle_update_manual(&mut self) -> Value {
+        self.live_reads += 1;
+        self.updater.manual_required = true;
+        self.updater.manual_available = true;
+        self.updater.error = Some(
+            "Sandbox updater cannot open Finder or external browsers. Use a verified manual release installation."
+                .to_owned(),
+        );
+        let snap = self.updater.snapshot();
+        json!({
+            "value": snap,
+            "updateState": snap,
+        })
+    }
+
+    fn handle_update_install(&mut self) -> Value {
+        self.live_reads += 1;
+        if let Err(err) = quiescence::begin_prepare(self.updater.gate_closed, 0.0, Some(30_000.0))
+        {
+            return json!({ "error": err.to_string() });
+        }
+        if let Err(err) = quiescence::renderer_can_prepare(true, self.updater.pending_nonce.is_some())
+        {
+            return json!({ "error": err.to_string() });
+        }
+        self.updater.next_nonce_seq = self.updater.next_nonce_seq.saturating_add(1).max(1);
+        let nonce = format!("mac-upd-{}", self.updater.next_nonce_seq);
+        self.updater.gate_closed = true;
+        self.updater.installing = true;
+        self.updater.error = None;
+        self.updater.pending_nonce = Some(nonce.clone());
+        json!({
+            "value": self.updater.snapshot(),
+            "updatePrepareForInstall": { "nonce": nonce },
+        })
+    }
+
+    fn handle_update_prepared(&mut self, payload: &Value) -> Value {
+        self.live_reads += 1;
+        let Some(expected_nonce) = self.updater.pending_nonce.clone() else {
+            return json!({ "value": Value::Null });
+        };
+        let reply_nonce = payload.get("nonce").and_then(Value::as_str);
+        let approved = payload.get("ok").and_then(Value::as_bool) == Some(true);
+        match quiescence::renderer_reply(true, true, &expected_nonce, reply_nonce, approved) {
+            Ok(quiescence::RendererReply::Ignore) => json!({ "value": Value::Null }),
+            Err(err) => {
+                self.updater.gate_closed = false;
+                self.updater.installing = false;
+                self.updater.pending_nonce = None;
+                self.updater.error = Some(err.to_string());
+                json!({
+                    "value": Value::Null,
+                    "updateResume": { "nonce": expected_nonce },
+                    "updateState": self.updater.snapshot(),
+                })
+            }
+            Ok(quiescence::RendererReply::Approve) => {
+                self.updater.gate_closed = false;
+                self.updater.installing = false;
+                self.updater.pending_nonce = None;
+                match quiescence::drain(0, 0.0, 30_000.0) {
+                    Ok(quiescence::Drain::Ready) => {
+                        self.updater.manual_available = true;
+                        self.updater.error = Some(
+                            "No verified update archive is staged in sandbox mode.".to_owned(),
+                        );
+                    }
+                    Ok(quiescence::Drain::Wait) | Err(_) => {
+                        self.updater.error = Some(
+                            "Mail or settings operations are still running. Update cancelled; retry when they finish."
+                                .to_owned(),
+                        );
+                    }
+                }
+                json!({
+                    "value": Value::Null,
+                    "updateResume": { "nonce": expected_nonce },
+                    "updateState": self.updater.snapshot(),
+                })
+            }
+        }
+    }
+
     fn handle_copy_local_link(&mut self, payload: &Value) -> Value {
         self.live_reads += 1;
-        let unavailable = || json!({ "value": { "ok": false, "message": "That local message link is unavailable." } });
+        let unavailable = || json!({ "value": { "ok": false, "message": GENERIC_LOCAL_LINK_UNAVAILABLE } });
+        if quiescence::admit(self.updater.gate_closed, false).is_err() {
+            return unavailable();
+        }
         if payload.get("link").is_some() || payload.get("proof").is_some_and(|v| !v.is_null()) {
             return unavailable();
         }
@@ -1568,7 +1931,15 @@ impl LiveProfile {
                 Err(_) => return unavailable(),
             };
         match Self::resolve_local_link_with_db(&self.directory, &db, &link) {
-            Ok(target) => json!({ "value": { "ok": true, "link": link, "target": target } }),
+            Ok(_) => match self.clipboard.write_text(&link) {
+                ClipboardWrite::NativePasteboard(text) => json!({
+                    "value": { "ok": true },
+                    "clipboardText": text,
+                }),
+                ClipboardWrite::InMemory => json!({
+                    "value": { "ok": true },
+                }),
+            },
             Err(_) => unavailable(),
         }
     }
@@ -2715,6 +3086,128 @@ fn is_changelog_semver(text: &str) -> bool {
     )
 }
 
+fn now_timestamp_label() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("epoch-{secs}")
+}
+
+fn read_bounded_journal_json(journal_path: &Path) -> Option<(SystemTime, Value)> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::symlink_metadata(journal_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+        return None;
+    }
+    if meta.len() == 0 || meta.len() > MAX_JOURNAL_BYTES {
+        return None;
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = File::from(open(journal_path, flags, Mode::empty()).ok()?);
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() || fd_meta.nlink() != 1 || fd_meta.len() > MAX_JOURNAL_BYTES {
+        return None;
+    }
+    let modified = fd_meta.modified().unwrap_or(UNIX_EPOCH);
+    let mut bytes = Vec::new();
+    file.take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return None;
+    }
+    let value = serde_json::from_slice(&bytes).ok()?;
+    Some((modified, value))
+}
+
+fn scan_startup_update_journals(base_dir: &Path) -> Option<String> {
+    let canon_base = fs::canonicalize(base_dir).ok()?;
+    let entries = fs::read_dir(&canon_base).ok()?;
+    let mut records: Vec<(SystemTime, PathBuf, Value)> = Vec::new();
+    for entry in entries.flatten().take(100) {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".morrow-update-") {
+            continue;
+        }
+        let staging = canon_base.join(name_str);
+        let Ok(meta) = fs::symlink_metadata(&staging) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if let Some((modified, journal)) = read_bounded_journal_json(&staging.join("journal.json")) {
+            records.push((modified, staging, journal));
+        }
+    }
+    records.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let (_, staging, journal) = records.into_iter().next()?;
+    let state = journal["state"].as_str().unwrap_or_default();
+    if state == "swapping" {
+        let target_str = journal["target"].as_str().unwrap_or_default();
+        let target_path = Path::new(target_str);
+        let valid_target = target_path.parent() == Some(canon_base.as_path())
+            && target_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && !matches!(
+                            name,
+                            MAIL_DB
+                                | SETTINGS_FILE
+                                | SHELL_STATE_FILE
+                                | READER_STATE_FILE
+                                | local_link::KEY_FILE
+                        )
+                });
+        if valid_target {
+            match recover_interrupted_swap(target_path, &staging, "darwin") {
+                Ok(outcome) if outcome.status == ExecutionStatus::RecoveredRollback => {
+                    return Some(format!(
+                        "Recovered interrupted update swap (version {}) from {}.",
+                        outcome.version,
+                        staging.display()
+                    ));
+                }
+                Ok(outcome) => {
+                    return Some(format!(
+                        "Update recovery checked ({:?}) at {}.",
+                        outcome.status,
+                        staging.display()
+                    ));
+                }
+                Err(err) => {
+                    return Some(format!(
+                        "An update transaction needs review (swapping). Recovery files are retained at {}. ({err})",
+                        staging.display()
+                    ));
+                }
+            }
+        }
+        return Some(format!(
+            "An update transaction needs review (swapping). Recovery files are retained at {}.",
+            staging.display()
+        ));
+    }
+    if matches!(
+        state,
+        "failed" | "recovery-required" | "installing" | "staging" | "rolled-back"
+    ) {
+        return Some(format!(
+            "An update transaction needs review ({state}). Recovery files are retained at {}.",
+            staging.display()
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2934,9 +3427,8 @@ mod tests {
             Window::Reader,
             &json!({ "channel": "reader:copyLocalMessageLink", "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 } }),
         );
-        assert_eq!(host_link["value"]["ok"], true);
-        assert_eq!(host_link["value"]["target"]["messageId"], "m-1");
-        assert!(host_link["value"]["link"]
+        assert_eq!(host_link["value"], json!({ "ok": true }));
+        assert!(host_link["clipboardText"]
             .as_str()
             .is_some_and(|link| link.starts_with(local_link::PREFIX)));
         live.close_reader();
@@ -3094,11 +3586,9 @@ mod tests {
                 "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 }
             }),
         );
-        assert_eq!(minted["value"]["ok"], true);
-        let link = minted["value"]["link"].as_str().expect("sealed AEAD URI");
+        assert_eq!(minted["value"], json!({ "ok": true }));
+        let link = minted["clipboardText"].as_str().expect("sealed AEAD URI");
         assert!(link.starts_with(local_link::PREFIX));
-        assert_eq!(minted["value"]["target"]["accountId"], "syn-1");
-        assert_eq!(minted["value"]["target"]["messageId"], "m-1");
 
         let key_meta = fs::symlink_metadata(dir.path().join(local_link::KEY_FILE)).unwrap();
         assert!(key_meta.file_type().is_file() && !key_meta.file_type().is_symlink());
@@ -3231,5 +3721,186 @@ mod tests {
             )["error"],
             "That local message link is unavailable."
         );
+    }
+
+    #[test]
+    fn s1_clipboard_sink_smoke_isolation_and_open_url_keep_unread() {
+        let dir = temp_profile();
+        seed_synthetic_db(dir.path());
+        let mut live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
+
+        let copied = live.reply(
+            Window::Main,
+            &json!({
+                "channel": "reader:copyLocalMessageLink",
+                "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 }
+            }),
+        );
+        assert_eq!(copied, json!({ "value": { "ok": true } }));
+        assert!(copied.get("clipboardText").is_none());
+        let smoke_link = live
+            .smoke_clipboard_text()
+            .expect("in-memory smoke clipboard should hold sealed URI")
+            .to_owned();
+        assert!(smoke_link.starts_with(local_link::PREFIX));
+
+        assert_eq!(
+            live.open_local_link_url(Some("https://example.invalid/not-morrow"))["error"],
+            GENERIC_LOCAL_LINK_UNAVAILABLE
+        );
+        assert_eq!(
+            live.open_local_link_url(Some("morrow-message://open/v1/invalid"))["error"],
+            GENERIC_LOCAL_LINK_UNAVAILABLE
+        );
+        assert_eq!(
+            live.open_local_link_url(None)["error"],
+            GENERIC_LOCAL_LINK_UNAVAILABLE
+        );
+
+        let opened = live.open_local_link_url(Some(&smoke_link));
+        assert_eq!(opened["openReader"], true);
+        assert_eq!(opened["readerTarget"]["accountId"], "syn-1");
+        assert_eq!(opened["readerTarget"]["messageId"], "m-1");
+        let seed = live.reply(Window::Reader, &json!({ "channel": "reader:pullSeed" }));
+        assert_eq!(seed["value"]["keepUnread"], true);
+        live.close_reader();
+    }
+
+    #[test]
+    fn s1_sandbox_secrets_store_binds_memory_store_without_keychain() {
+        let dir = temp_profile();
+        seed_synthetic_db(dir.path());
+        let live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
+        assert_eq!(live.secrets_service(), MEMORY_SERVICE);
+        assert_ne!(live.secrets_service(), morrow_secrets_store::SERVICE);
+
+        let key_colon = SecretKey::new("acct:calendar".to_owned()).unwrap();
+        let key_under = SecretKey::new("acct_calendar".to_owned()).unwrap();
+        live.secrets
+            .set(&key_colon, &VaultRecord::from_storage("cal-secret".to_owned()))
+            .unwrap();
+        live.secrets
+            .set(&key_under, &VaultRecord::from_storage("mail-secret".to_owned()))
+            .unwrap();
+        assert_eq!(
+            live.secrets.get(&key_colon).unwrap().unwrap().as_storage(),
+            "cal-secret"
+        );
+        assert_eq!(
+            live.secrets.get(&key_under).unwrap().unwrap().as_storage(),
+            "mail-secret"
+        );
+        assert!(live.secrets.delete(&key_colon).unwrap());
+        assert!(live.secrets.get(&key_colon).unwrap().is_none());
+        assert!(live.secrets.get(&key_under).unwrap().is_some());
+    }
+
+    #[test]
+    fn s1_updater_quiescence_gate_and_ipc_channels() {
+        let dir = temp_profile();
+        seed_synthetic_db(dir.path());
+        let mut live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
+
+        let state = live.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+        assert_eq!(state["value"]["platform"], "darwin");
+        assert_eq!(state["value"]["enabled"], false);
+        assert_eq!(state["value"]["requiresExplicitInstall"], true);
+
+        let checked = live.reply(Window::Main, &json!({ "channel": "host:updateCheck" }));
+        assert!(checked["value"]["lastCheckedAt"].as_str().is_some());
+
+        let manual = live.reply(Window::Main, &json!({ "channel": "host:updateManual" }));
+        assert_eq!(manual["value"]["manualRequired"], true);
+
+        let install = live.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+        let nonce = install["updatePrepareForInstall"]["nonce"]
+            .as_str()
+            .expect("quiescence nonce")
+            .to_owned();
+        assert_eq!(install["value"]["installing"], true);
+
+        // Write gate must block mutations while update preparation is active.
+        let blocked_write = live.reply(
+            Window::Main,
+            &json!({ "channel": "config:setTheme", "payload": "dark" }),
+        );
+        assert!(blocked_write["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("restart")));
+
+        // Renderer rejection (`ok: false`) must resume gate and surface error.
+        let rejected = live.reply(
+            Window::Main,
+            &json!({ "channel": "host:updatePrepared", "payload": { "nonce": nonce, "ok": false } }),
+        );
+        assert_eq!(rejected["updateResume"]["nonce"], nonce);
+        assert_eq!(rejected["updateState"]["installing"], false);
+        assert!(rejected["updateState"]["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("Save or discard open drafts")));
+
+        // Subsequent install + renderer approval (`ok: true`) drains cleanly and resumes in sandbox.
+        let install2 = live.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+        let nonce2 = install2["updatePrepareForInstall"]["nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let approved = live.reply(
+            Window::Main,
+            &json!({ "channel": "host:updatePrepared", "payload": { "nonce": nonce2, "ok": true } }),
+        );
+        assert_eq!(approved["updateResume"]["nonce"], nonce2);
+        assert_eq!(approved["updateState"]["installing"], false);
+
+        live.reply(Window::Main, &json!({ "channel": "host:updateStartupReady" }));
+        assert!(live.updater_startup_ready());
+    }
+
+    #[test]
+    fn s1_startup_update_journal_recovery_leaves_mailbox_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_profile();
+        seed_synthetic_db(dir.path());
+        let mail_before = fs::read(dir.path().join(MAIL_DB)).unwrap();
+
+        let canon = fs::canonicalize(dir.path()).unwrap();
+        let target_app = canon.join("Morrow Mail Rust Dev.app");
+        let staging = canon.join(".morrow-update-v2.0.0");
+        fs::create_dir_all(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        let backup = staging.join("previous.app");
+        fs::create_dir_all(backup.join("Contents")).unwrap();
+        fs::write(backup.join("Contents/marker.txt"), b"restored").unwrap();
+        let journal = json!({
+            "state": "swapping",
+            "version": "2.0.0",
+            "target": target_app.to_string_lossy(),
+            "sha256": "00".repeat(32),
+            "size": 100,
+            "bytesWritten": 100,
+        });
+        fs::write(
+            staging.join("journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(staging.join("journal.json"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+
+        let mut live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
+        assert_eq!(
+            fs::read(target_app.join("Contents/marker.txt")).unwrap(),
+            b"restored"
+        );
+        let updated_journal: Value =
+            serde_json::from_slice(&fs::read(staging.join("journal.json")).unwrap()).unwrap();
+        assert_eq!(updated_journal["state"], "rolled-back");
+
+        let state = live.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+        assert!(state["value"]["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("Recovered interrupted update swap")));
+        assert_eq!(fs::read(dir.path().join(MAIL_DB)).unwrap(), mail_before);
     }
 }

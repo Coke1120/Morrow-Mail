@@ -34,6 +34,14 @@
 @property(nonatomic) BOOL firstPdfPageChecked;
 @property(nonatomic, copy) NSString *liveReaderAccountId;
 @property(nonatomic, copy) NSString *liveReaderMessageId;
+@property(nonatomic, strong) NSMutableArray<NSString *> *pendingMessageLinks;
+@property(nonatomic) BOOL mainLoaded;
+@property(nonatomic) BOOL showingLinkNotice;
+@property(nonatomic, copy) NSString *lastLinkNotice;
+@property(nonatomic) NSUInteger linkNoticeCount;
+@property(nonatomic) NSUInteger coldStartLinkCount;
+@property(nonatomic) BOOL lastReaderKeepUnread;
+@property(nonatomic) NSInteger initialPasteboardChangeCount;
 @property(nonatomic, strong) WKWebView *receiptRenderView;
 @property(nonatomic, strong) NSURL *composeEntry;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, ComposeWindow *> *composeWindows;
@@ -161,6 +169,68 @@
     [self.readerWindow makeKeyAndOrderFront:nil];
     if (self.smoke.length) [self.readerWindow orderFrontRegardless];
     [self.readerView loadRequest:[NSURLRequest requestWithURL:self.readerEntry]];
+}
+
+- (void)showUnavailableLinkNotice {
+    NSString *message = @"That local message link is unavailable.";
+    self.lastLinkNotice = message;
+    self.linkNoticeCount++;
+    if (self.smoke.length || self.showingLinkNotice) return;
+    self.showingLinkNotice = YES;
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = message;
+    [alert addButtonWithTitle:@"OK"];
+    if (self.window) {
+        [alert beginSheetModalForWindow:self.window completionHandler:^(__unused NSModalResponse resp) {
+            self.showingLinkNotice = NO;
+        }];
+    } else {
+        [alert runModal];
+        self.showingLinkNotice = NO;
+    }
+}
+
+- (void)openPendingMessageLink:(NSString *)rawUrl {
+    NSDictionary *result = [self rustReply:@{
+        @"source": @"openUrl",
+        @"request": @{@"url": rawUrl ?: NSNull.null}
+    }];
+    if ([result[@"openReader"] boolValue]) {
+        NSDictionary *target = [result[@"readerTarget"] isKindOfClass:NSDictionary.class] ? result[@"readerTarget"] : nil;
+        self.liveReaderAccountId = [target[@"accountId"] isKindOfClass:NSString.class] ? target[@"accountId"] : nil;
+        self.liveReaderMessageId = [target[@"messageId"] isKindOfClass:NSString.class] ? target[@"messageId"] : nil;
+        self.lastReaderKeepUnread = [target[@"keepUnread"] boolValue];
+        [self openReader];
+    } else {
+        [self showUnavailableLinkNotice];
+    }
+}
+
+- (void)consumePendingMessageLinks {
+    if (!self.pendingMessageLinks.count || !self.window || self.shellClosed) return;
+    NSArray<NSString *> *queued = [self.pendingMessageLinks copy];
+    [self.pendingMessageLinks removeAllObjects];
+    for (NSString *rawUrl in queued) {
+        [self openPendingMessageLink:rawUrl];
+    }
+}
+
+- (void)application:(__unused NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    if (!self.pendingMessageLinks) self.pendingMessageLinks = [NSMutableArray new];
+    for (NSURL *url in urls) {
+        if (![url isKindOfClass:NSURL.class]) continue;
+        NSString *scheme = url.scheme.lowercaseString;
+        if (![scheme isEqualToString:@"morrow-message"]) continue;
+        NSString *raw = url.absoluteString;
+        if (!raw.length) continue;
+        if (self.pendingMessageLinks.count < 8) {
+            [self.pendingMessageLinks addObject:raw];
+        }
+    }
+    if (self.mainLoaded && !self.shellClosed) {
+        [self consumePendingMessageLinks];
+    }
 }
 
 - (BOOL)validateMenuItem:(__unused NSMenuItem *)item {
@@ -582,10 +652,20 @@
         reply(@(self.smokeReadersClosed), nil);
         return;
     }
-    if (main && invoke && self.liveSmoke && [channel isEqual:@"live:smokeWindowAction"]) {
+    if ((main || reader) && invoke && self.liveSmoke && [channel isEqual:@"live:smokeWindowAction"]) {
         id payload = message.body[@"payload"];
         NSString *action = [payload isKindOfClass:NSDictionary.class] ? payload[@"action"] : nil;
-        if ([action isEqual:@"saveMainBounds"]) {
+        if ([action isEqual:@"readClipboard"]) {
+            NSDictionary *clip = [self rustReply:@{@"source": @"smokeClipboard"}];
+            reply(clip[@"value"] ?: NSNull.null, nil);
+            return;
+        }
+        if ([action isEqual:@"secretsService"]) {
+            NSDictionary *svc = [self rustReply:@{@"source": @"smokeSecretsService"}];
+            reply(svc[@"value"] ?: NSNull.null, nil);
+            return;
+        }
+        if (main && [action isEqual:@"saveMainBounds"]) {
             if ([payload[@"width"] isKindOfClass:NSNumber.class] && [payload[@"height"] isKindOfClass:NSNumber.class]) {
                 [self.window setContentSize:NSMakeSize([payload[@"width"] doubleValue], [payload[@"height"] doubleValue])];
             }
@@ -596,7 +676,7 @@
             reply(placed[@"value"] ?: NSNull.null, nil);
             return;
         }
-        if ([action isEqual:@"saveReaderBounds"] && self.readerWindow) {
+        if (main && [action isEqual:@"saveReaderBounds"] && self.readerWindow) {
             if ([payload[@"width"] isKindOfClass:NSNumber.class] && [payload[@"height"] isKindOfClass:NSNumber.class]) {
                 [self.readerWindow setContentSize:NSMakeSize([payload[@"width"] doubleValue], [payload[@"height"] doubleValue])];
             }
@@ -604,18 +684,39 @@
             reply(@YES, nil);
             return;
         }
-        if ([action isEqual:@"previewReceiptPdf"]) {
+        if (main && [action isEqual:@"previewReceiptPdf"]) {
             self.liveReaderAccountId = payload[@"accountId"];
             self.liveReaderMessageId = payload[@"emailId"];
             [self previewReaderPdf:nil];
             reply(@YES, nil);
             return;
         }
-        if ([action isEqual:@"receiptState"]) {
+        if (main && [action isEqual:@"simulateOpenUrls"]) {
+            NSArray *rawUrls = [payload[@"urls"] isKindOfClass:NSArray.class] ? payload[@"urls"] : @[];
+            NSMutableArray<NSURL *> *parsed = [NSMutableArray new];
+            for (id item in rawUrls) {
+                if (![item isKindOfClass:NSString.class]) continue;
+                NSURL *url = [NSURL URLWithString:item];
+                if (url) [parsed addObject:url];
+            }
+            [self application:NSApp openURLs:parsed];
             reply(@{
-                @"readerOpen": @(self.readerWindow != nil),
-                @"pdfOpen": @(self.pdfWindow != nil),
+                @"readerOpen": self.readerWindow ? @YES : @NO,
+                @"lastLinkNotice": self.lastLinkNotice ?: NSNull.null,
+                @"linkNoticeCount": @(self.linkNoticeCount),
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"receiptState"]) {
+            reply(@{
+                @"readerOpen": self.readerWindow ? @YES : @NO,
+                @"pdfOpen": self.pdfWindow ? @YES : @NO,
                 @"readersClosed": @(self.smokeReadersClosed),
+                @"lastLinkNotice": self.lastLinkNotice ?: NSNull.null,
+                @"linkNoticeCount": @(self.linkNoticeCount),
+                @"coldStartLinkCount": @(self.coldStartLinkCount),
+                @"lastReaderKeepUnread": self.lastReaderKeepUnread ? @YES : @NO,
+                @"pasteboardUnchanged": ([NSPasteboard generalPasteboard].changeCount == self.initialPasteboardChangeCount) ? @YES : @NO,
             }, nil);
             return;
         }
@@ -662,15 +763,23 @@
         if (target) {
             self.liveReaderAccountId = [target[@"accountId"] isKindOfClass:NSString.class] ? target[@"accountId"] : nil;
             self.liveReaderMessageId = [target[@"messageId"] isKindOfClass:NSString.class] ? target[@"messageId"] : nil;
+            self.lastReaderKeepUnread = [target[@"keepUnread"] boolValue];
         } else {
             self.liveReaderAccountId = nil;
             self.liveReaderMessageId = nil;
+            self.lastReaderKeepUnread = NO;
         }
         [self openReader];
     }
     if (result[@"openCompose"]) [self openCompose:result[@"openCompose"]];
     if (result[@"composeTitle"] && identifier) self.composeWindows[identifier].window.title = result[@"composeTitle"];
     if (result[@"openTranslate"]) [self openTranslate:result[@"openTranslate"]];
+    NSString *clipboardText = [result[@"clipboardText"] isKindOfClass:NSString.class] ? result[@"clipboardText"] : nil;
+    if (clipboardText.length && !self.smoke.length) {
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        [pasteboard clearContents];
+        [pasteboard setString:clipboardText forType:NSPasteboardTypeString];
+    }
     reply(result[@"value"], result[@"error"]);
     NSDictionary *update = result[@"translateUpdate"];
     if (update) {
@@ -689,6 +798,26 @@
         WKWebView *target = identifier ? self.composeWindows[identifier].view : self.webView;
         [target callAsyncJavaScript:@"window.__morrowLiveDraftWriteEvent(data)"
             arguments:@{@"data": result[@"aiDraftWriteEvent"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (result[@"updateState"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateState(data)"
+            arguments:@{@"data": result[@"updateState"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (result[@"updatePrepareForInstall"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdatePrepareForInstall(data)"
+            arguments:@{@"data": result[@"updatePrepareForInstall"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (result[@"updateResume"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateResume(data)"
+            arguments:@{@"data": result[@"updateResume"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (result[@"readerOpenFailed"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowLiveReaderOpenFailed(data)"
+            arguments:@{@"data": result[@"readerOpenFailed"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
     // Programmatic close bypasses windowShouldClose after the renderer acknowledges.
@@ -720,6 +849,10 @@
         ComposeWindow *compose = self.composeWindows[identifier];
         compose.ready = YES;
         if (compose.closeRequested) [self requestComposeClose:compose];
+    }
+    if (webView == self.webView) {
+        self.mainLoaded = YES;
+        [self consumePendingMessageLinks];
     }
     if (!self.smoke.length) return;
     if (webView == self.pdfView) {
@@ -838,16 +971,54 @@
 
 @end
 
+static BOOL isUrlLikeArg(const char *arg) {
+    if (!arg || arg[0] == '/' || arg[0] == '.' || arg[0] == '-') return NO;
+    const char *colon = strchr(arg, ':');
+    if (!colon || colon == arg) return NO;
+    for (const char *p = arg; p < colon; p++) {
+        unsigned char c = (unsigned char)*p;
+        BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (p > arg && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'));
+        if (!ok) return NO;
+    }
+    return YES;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc < 2 || argc > 3) return 1;
-        BOOL writerSmoke = argc == 3 && strcmp(argv[2], "--writer-smoke") == 0;
-        BOOL liveSmoke = argc == 3 && strcmp(argv[2], "--live-smoke") == 0;
-        if (argc == 3 && !writerSmoke && !liveSmoke && strcmp(argv[2], "--smoke") != 0) return 1;
+        if (argc < 2) return 1;
+        BOOL writerSmoke = NO;
+        BOOL liveSmoke = NO;
+        BOOL fixtureSmoke = NO;
+        NSMutableArray<NSString *> *pendingLinks = [NSMutableArray new];
+        for (int i = 2; i < argc; i++) {
+            const char *arg = argv[i];
+            if (strcmp(arg, "--writer-smoke") == 0) {
+                if (writerSmoke || liveSmoke || fixtureSmoke) return 1;
+                writerSmoke = YES;
+            } else if (strcmp(arg, "--live-smoke") == 0) {
+                if (writerSmoke || liveSmoke || fixtureSmoke) return 1;
+                liveSmoke = YES;
+            } else if (strcmp(arg, "--smoke") == 0) {
+                if (writerSmoke || liveSmoke || fixtureSmoke) return 1;
+                fixtureSmoke = YES;
+            } else if (strncasecmp(arg, "morrow-message:", 15) == 0) {
+                NSString *urlString = [NSString stringWithUTF8String:arg];
+                if (urlString.length && pendingLinks.count < 8) [pendingLinks addObject:urlString];
+            } else if (isUrlLikeArg(arg)) {
+                // Ignore non-morrow-message: URLs on cold start.
+            } else {
+                return 1;
+            }
+        }
+        BOOL anySmoke = writerSmoke || liveSmoke || fixtureSmoke;
         signal(SIGPIPE, SIG_IGN);
         NSApplication *app = NSApplication.sharedApplication;
-        [app setActivationPolicy:argc == 3 ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+        [app setActivationPolicy:anySmoke ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         MorrowWebView *host = [MorrowWebView new];
+        host.pendingMessageLinks = pendingLinks;
+        host.coldStartLinkCount = pendingLinks.count;
+        host.initialPasteboardChangeCount = [NSPasteboard generalPasteboard].changeCount;
         NSString *root = [NSFileManager.defaultManager stringWithFileSystemRepresentation:argv[1]
             length:strlen(argv[1])];
         // Match the asset path normalization, including macOS aliases such as /var.
@@ -857,18 +1028,18 @@ int main(int argc, const char *argv[]) {
             encoding:NSUTF8StringEncoding error:nil];
         NSString *events = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:@"rust/desktop-fixture/events.js"]
             encoding:NSUTF8StringEncoding error:nil];
-        if (argc == 3) {
+        if (anySmoke) {
             NSString *smokePath = liveSmoke ? @"rust/desktop-macos/src/live-smoke.js"
                 : (writerSmoke ? @"rust/desktop-fixture/writer-smoke.js" : @"rust/desktop-fixture/smoke.js");
             host.smoke = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:smokePath]
                 encoding:NSUTF8StringEncoding error:nil];
         }
-        if (!preload.length || !events.length || (argc == 3 && !host.smoke.length)) {
+        if (!preload.length || !events.length || (anySmoke && !host.smoke.length)) {
             fprintf(stderr, "Unable to read WKWebView fixture scripts\n");
             return 1;
         }
         host.preload = [NSString stringWithFormat:@"(() => {\n%@\n%@\n})();", events, preload];
-        host.status = argc == 3 ? 1 : 0;
+        host.status = anySmoke ? 1 : 0;
         host.writerSmoke = writerSmoke;
         host.liveSmoke = liveSmoke;
         app.delegate = host;

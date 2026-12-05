@@ -22,6 +22,14 @@ function run(file, args) {
   return execFileSync(file, args, { cwd: root, env, stdio: "inherit" });
 }
 
+function runCaptured(file, args) {
+  const result = spawnSync(file, args, { cwd: root, env, encoding: "utf8" });
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  assert.equal(result.status, 0, `Command failed: ${file} ${args.join(" ")}`);
+  return result;
+}
+
 function sha256(file) {
   return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
@@ -167,6 +175,70 @@ try {
   } finally {
     fs.rmSync(wrongProfile, { recursive: true, force: true });
   }
+
+  // Exercise startup .morrow-update-*/journal.json swap recovery + cold-start morrow-message:// argv activation.
+  const canonProfile = fs.realpathSync.native(profile);
+  const stagingDir = path.join(canonProfile, ".morrow-update-v9.9.9");
+  const targetApp = path.join(canonProfile, "Morrow Mail Rust Dev.app");
+  const backupContents = path.join(stagingDir, "previous.app", "Contents");
+  fs.mkdirSync(backupContents, { recursive: true });
+  fs.chmodSync(stagingDir, 0o700);
+  fs.writeFileSync(path.join(backupContents, "marker.txt"), "restored", "utf8");
+  fs.writeFileSync(
+    path.join(stagingDir, "journal.json"),
+    JSON.stringify({
+      state: "swapping",
+      version: "9.9.9",
+      target: targetApp,
+      sha256: "00".repeat(32),
+      size: 100,
+      bytesWritten: 100,
+    }),
+    { mode: 0o600 },
+  );
+
+  const dbProof = createHash("sha256")
+    .update(JSON.stringify([
+      "syn-live",
+      "msg-1",
+      "INBOX",
+      "<m1@example.invalid>",
+      "Quarterly Invoice — 東京 🌱",
+      "Please review invoice #42.\nSecond line.",
+      null,
+    ]))
+    .digest("hex");
+  const coldStartLinks = createLocalMessageLinks({
+    profileDir: profile,
+    readProof: (target) => (target.accountId === "syn-live" && target.messageId === "msg-1" ? dbProof : null),
+  });
+  const coldStartValidUri = coldStartLinks.mint({ accountId: "syn-live", messageId: "msg-1" });
+  assert.ok(coldStartValidUri?.startsWith("morrow-message://open/v1/"), "Expected DB-proof-bound cold-start URI");
+
+  const validCold = runCaptured(binary, [root, "--live-profile", profile, "--smoke", coldStartValidUri]);
+  assert.ok(
+    validCold.stderr.includes("WKWebView PDF preview, navigation and cancel passed")
+      && validCold.stderr.includes("Live cold-start URL and journal recovery passed"),
+    "Cold-start valid morrow-message:// URL did not open and complete native Reader",
+  );
+  assert.equal(sha256(mailDb), beforeMailSha, "Cold-start recovery must leave mail.sqlite untouched");
+  assert.equal(
+    fs.readFileSync(path.join(targetApp, "Contents", "marker.txt"), "utf8"),
+    "restored",
+    "Startup recovery did not restore previous.app",
+  );
+  const updatedJournal = JSON.parse(fs.readFileSync(path.join(stagingDir, "journal.json"), "utf8"));
+  assert.equal(updatedJournal.state, "rolled-back", "Startup recovery did not update journal.json state");
+
+  // Tampered cold-start morrow-message:// + ignored https:// URL must fail closed without touching mail.sqlite.
+  const invalidCold = runCaptured(binary, [
+    root, "--live-profile", profile, "--smoke", tampered, "https://example.invalid/ignored",
+  ]);
+  assert.ok(
+    invalidCold.stderr.includes("Live cold-start invalid URL rejection passed"),
+    "Tampered cold-start morrow-message:// URL did not report generic rejection",
+  );
+  assert.equal(sha256(mailDb), beforeMailSha, "Invalid cold-start URL check must leave mail.sqlite untouched");
 
   console.log("Live non-credential Rust WKWebView check passed.");
 } finally {

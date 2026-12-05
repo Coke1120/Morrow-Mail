@@ -80,6 +80,11 @@ enum HostRequest {
         byte_len: usize,
     },
     CancelReceiptPreview,
+    OpenUrl {
+        url: Option<String>,
+    },
+    SmokeClipboard,
+    SmokeSecretsService,
 }
 
 fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Value) -> Value {
@@ -96,6 +101,13 @@ fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Va
         None => Payload::None,
         Some(Value::Null) => Payload::Empty,
         Some(Value::String(_)) => Payload::String,
+        Some(Value::Object(map))
+            if channel == "host:updatePrepared"
+                && map.get("nonce").is_some_and(Value::is_string)
+                && map.get("ok").is_some_and(Value::is_boolean) =>
+        {
+            Payload::UpdatePreparation
+        }
         Some(Value::Object(_)) => Payload::Object,
         _ => Payload::Other,
     };
@@ -107,7 +119,11 @@ fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Va
                     Window::Main,
                     Ok(EventChannel::MailSyncStatus
                         | EventChannel::MailTranslateEvent
-                        | EventChannel::AiDraftWriteEvent)
+                        | EventChannel::AiDraftWriteEvent
+                        | EventChannel::HostUpdateState
+                        | EventChannel::HostUpdatePrepareForInstall
+                        | EventChannel::HostUpdateResume
+                        | EventChannel::ReaderOpenFailed)
                 ) | (Window::Reader, Ok(EventChannel::MailTranslateEvent))
                     | (
                         Window::Compose,
@@ -134,7 +150,7 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, output: impl Write) -> io::
     let mut compose = ComposeWindows::default();
     let mut translate = TranslateWindows::default();
     let mut backend = BackendRef::Fixture(desktop);
-    serve_loop(&mut backend, &mut compose, &mut translate, input, output)
+    serve_loop(&mut backend, &mut compose, &mut translate, false, input, output)
 }
 
 enum BackendRef<'a> {
@@ -146,6 +162,7 @@ fn serve_loop(
     backend: &mut BackendRef<'_>,
     compose: &mut ComposeWindows,
     translate: &mut TranslateWindows,
+    smoke: bool,
     input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
@@ -249,6 +266,20 @@ fn serve_loop(
                 }
                 json!({ "value": null })
             }
+            Ok(HostRequest::OpenUrl { url }) => match backend {
+                BackendRef::Fixture(_) => {
+                    json!({ "error": "That local message link is unavailable." })
+                }
+                BackendRef::Live(live) => live.open_local_link_url(url.as_deref()),
+            },
+            Ok(HostRequest::SmokeClipboard) if smoke => match backend {
+                BackendRef::Live(live) => json!({ "value": live.smoke_clipboard_text() }),
+                BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
+            },
+            Ok(HostRequest::SmokeSecretsService) if smoke => match backend {
+                BackendRef::Live(live) => json!({ "value": live.secrets_service() }),
+                BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
+            },
             Ok(HostRequest::TranslateClosed(id)) => {
                 translate.remove(id);
                 serde_json::json!({ "value": null })
@@ -325,13 +356,43 @@ fn upgrade_fixture(directory: &Path, bundle: Option<&Path>, smoke: bool) -> io::
     Ok(())
 }
 
+fn split_url_scheme(arg: &str) -> Option<&str> {
+    if arg.starts_with('/') || arg.starts_with('.') || arg.starts_with('-') {
+        return None;
+    }
+    let colon = arg.find(':')?;
+    let scheme = &arg[..colon];
+    let valid_scheme = !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    valid_scheme.then_some(scheme)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --writer-snapshot [--smoke] | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
     let executable = env::current_exe()?.canonicalize()?;
     let bundle_dir = executable
         .parent()
         .filter(|dir| dir.ends_with("Contents/MacOS"));
-    let mut args = env::args_os().skip(1).peekable();
+    let mut startup_links = Vec::new();
+    let mut filtered_args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        if let Some(text) = raw.to_str() {
+            if bundle_dir.is_some() && text.starts_with("-psn_") {
+                continue;
+            }
+            if let Some(scheme) = split_url_scheme(text) {
+                if scheme.eq_ignore_ascii_case("morrow-message") && startup_links.len() < 8 {
+                    startup_links.push(text.to_owned());
+                }
+                continue;
+            }
+        }
+        filtered_args.push(raw);
+    }
+    let mut args = filtered_args.into_iter().peekable();
     let root = if args.peek().is_some_and(|arg| {
         arg != "--smoke"
             && arg != "--dev-profile"
@@ -352,7 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(flag) if flag == "--smoke" && args.next().is_none() => true,
             _ => return Err(USAGE.into()),
         };
-        let live = LiveProfile::new(dir)?;
+        let live = LiveProfile::new_with_mode(dir, smoke)?;
         (Backend::Live(live), smoke, false)
     } else {
         let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
@@ -410,6 +471,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--smoke"
         });
     }
+    if startup_links.len() == 1 {
+        host.arg(&startup_links[0]);
+    } else if startup_links.len() > 1 {
+        host.arg("morrow-message://invalid-multiple");
+    }
     let mut host = host.spawn()?;
     if writer {
         println!("Synthetic writer snapshot ready");
@@ -427,6 +493,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut backend_ref,
             &mut compose,
             &mut translate,
+            smoke,
             requests,
             replies,
         )

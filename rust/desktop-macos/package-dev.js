@@ -85,6 +85,17 @@ try {
   <key>CFBundleExecutable</key><string>morrow-desktop-macos</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>com.coke1120.morrow-mail.local-message</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>morrow-message</string>
+      </array>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+    </dict>
+  </array>
   <key>LSUIElement</key><true/>
 </dict></plist>
 `);
