@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, MAIN_DB};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -108,35 +109,99 @@ impl IsolatedMail {
         }
         let mut query = db
             .prepare(
-                "SELECT a.id, a.email, f.name FROM main.accounts a JOIN main.folders f
-               ON f.account_id COLLATE BINARY = a.id
-             WHERE f.path COLLATE BINARY = 'INBOX' AND f.well_known COLLATE BINARY = 'inbox'
-               AND a.email COLLATE BINARY = a.id || '@example.invalid' ORDER BY a.id",
+                "SELECT a.id, a.email FROM main.accounts a
+             WHERE a.email COLLATE BINARY = a.id || '@example.invalid'
+               AND EXISTS (SELECT 1 FROM main.folders f WHERE f.account_id COLLATE BINARY = a.id
+                 AND f.path COLLATE BINARY = 'INBOX' AND f.well_known COLLATE BINARY = 'inbox')
+             ORDER BY a.id",
             )
             .map_err(|_| UNSAFE)?;
-        let accounts = query.query_map([], |row| Ok(json!({
-            "id": row.get::<_, String>(0)?,
-            "email": row.get::<_, String>(1)?,
-            "profile": "custom",
-            "folders": { "primary": [{ "id": "INBOX", "name": row.get::<_, String>(2)?, "wellKnownName": "inbox" }] }
-        }))).map_err(|_| UNSAFE)?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| UNSAFE)?;
+        let accounts = query
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| UNSAFE)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| UNSAFE)?;
         if accounts.is_empty() {
             return Err(UNSAFE);
         }
         if channel == "mail:listAccounts" {
-            return Ok(json!(accounts));
+            let mut folders = db.prepare(
+                "SELECT path, name, well_known FROM main.folders WHERE account_id COLLATE BINARY = ?1
+                 ORDER BY (path COLLATE BINARY = 'INBOX') DESC, path COLLATE BINARY",
+            ).map_err(|_| UNSAFE)?;
+            let mut result = Vec::new();
+            for (id, email) in accounts {
+                let primary = folders
+                    .query_map([&id], |row| {
+                        Ok(json!({
+                            "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
+                            "wellKnownName": row.get::<_, Option<String>>(2)?,
+                        }))
+                    })
+                    .map_err(|_| UNSAFE)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| UNSAFE)?;
+                result.push(json!({ "id": id, "email": email, "profile": "custom",
+                    "folders": { "primary": primary } }));
+            }
+            return Ok(json!(result));
         }
-        let account = payload["accountId"]
-            .as_str()
-            .ok_or("Unknown synthetic mailbox")?;
-        if !accounts.iter().any(|entry| entry["id"] == account) {
+
+        if !payload["accountId"].is_null() && !payload["accountId"].is_string() {
             return Err("Unknown synthetic mailbox");
         }
-        if channel == "mail:listFromCache" {
-            if payload["folderId"] != "INBOX" {
+        if !payload["folderId"].is_null() && !payload["folderId"].is_string() {
+            return Err("Unknown synthetic folder");
+        }
+        let account = payload["accountId"].as_str().filter(|id| !id.is_empty());
+        let folder = payload["folderId"].as_str().filter(|id| !id.is_empty());
+        if account.is_some_and(|id| !accounts.iter().any(|(entry, _)| entry == id)) {
+            return Err("Unknown synthetic mailbox");
+        }
+        if let Some(folder) = folder {
+            let known: bool = db
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM main.folders
+                  WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2)",
+                    params![account, folder],
+                    |row| row.get(0),
+                )
+                .map_err(|_| UNSAFE)?;
+            if !known {
                 return Err("Unknown synthetic folder");
             }
-            return cached_mail::page(original, payload);
+        }
+        if matches!(channel, "mail:search" | "mail:searchLocal") {
+            if self.directory.is_none() {
+                return Err("Unsupported channel");
+            }
+            if payload["filterToMe"] == true
+                || ["dateFrom", "dateThrough"].iter().any(|key| {
+                    payload
+                        .get(key)
+                        .is_some_and(|value| !value.is_null() && value != "")
+                })
+            {
+                return Err("Unsupported cached mail search filter");
+            }
+            return search(&db, payload, account, folder, &accounts)
+                .map_err(|_| "Invalid cached mail search index");
+        }
+
+        let account = account.ok_or("Unknown synthetic mailbox")?;
+        if channel == "mail:listFromCache" {
+            let folder = folder.ok_or("Unknown synthetic folder")?;
+            let mut page = cached_mail::page(original, payload)?;
+            if self.directory.is_some() {
+                let emails = page["emails"].as_array_mut().ok_or(UNSAFE)?;
+                format_page_senders(&db, emails, account, folder).map_err(|_| UNSAFE)?;
+            }
+            return Ok(page);
+        }
+        if channel != "mail:openEmail" {
+            return Err("Unsupported channel");
         }
         let id = payload["emailId"]
             .as_str()
@@ -145,6 +210,169 @@ impl IsolatedMail {
             .map_err(|_| UNSAFE)?
             .ok_or("The message body is unavailable in this snapshot.")
     }
+}
+
+fn sender_preview(raw: String, address: Option<String>, name: Option<String>) -> String {
+    // Match the bare-address branch of Electron's list row formatter.
+    let address = address
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&raw);
+    let whitespace = |ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}';
+    let bare = address.trim_matches(whitespace);
+    if let Some(name) = name.filter(|value| !value.is_empty()) {
+        let valid = bare.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && domain
+                    .char_indices()
+                    .any(|(index, ch)| ch == '.' && index > 0 && index + 1 < domain.len())
+                && !domain.contains('@')
+                && !bare.chars().any(|ch| {
+                    whitespace(ch) || matches!(ch, '\0' | '<' | '>' | ',' | ';' | ':' | '"' | '\\')
+                })
+        });
+        if valid {
+            return format!("{name} <{}>", bare.to_lowercase());
+        }
+    }
+    raw
+}
+
+fn format_page_senders(
+    db: &Connection,
+    emails: &mut [Value],
+    account: &str,
+    folder: &str,
+) -> rusqlite::Result<()> {
+    if emails.is_empty() {
+        return Ok(());
+    }
+    let has_column = |name: &str| {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('messages', 'main') WHERE name = ?1)",
+            [name],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if !has_column("from_display_name")? {
+        return Ok(());
+    }
+    let address = if has_column("from_address")? {
+        "from_address"
+    } else {
+        "NULL"
+    };
+    let ids = json!(emails.iter().map(|row| &row["id"]).collect::<Vec<_>>()).to_string();
+    let mut statement = db.prepare(&format!(
+        "SELECT id, from_addr, {address}, from_display_name FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2
+           AND id COLLATE BINARY IN (SELECT value FROM json_each(?3))"
+    ))?;
+    let mut senders = statement
+        .query_map(params![account, folder, ids], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                sender_preview(row.get(1)?, row.get(2)?, row.get(3)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    for row in emails {
+        if let Some(sender) = row["id"].as_str().and_then(|id| senders.remove(id)) {
+            row["from"] = json!(sender);
+        }
+    }
+    Ok(())
+}
+
+fn search(
+    db: &Connection,
+    payload: &Value,
+    account: Option<&str>,
+    folder: Option<&str>,
+    accounts: &[(String, String)],
+) -> rusqlite::Result<Value> {
+    // shortcut: basic Unicode case matching; add NFKC, NFD and mark stripping with shared Unicode tables.
+    let query = payload["query"].as_str().unwrap_or_default().to_lowercase();
+    let mut ranges = Vec::new();
+    for token in query.split(|ch: char| !ch.is_alphanumeric()) {
+        if token.is_empty()
+            || token.encode_utf16().count() > 80
+            || ranges.iter().any(|(term, _)| *term == token)
+        {
+            continue;
+        }
+        let (prefix, last) = token.split_at(token.char_indices().next_back().unwrap().0);
+        let next = (last.chars().next().unwrap() as u32 + 1..)
+            .find_map(char::from_u32)
+            .unwrap();
+        ranges.push((token, format!("{prefix}{next}")));
+        if ranges.len() == 16 {
+            break;
+        }
+    }
+    if ranges.is_empty() {
+        return Ok(json!([]));
+    }
+    let ordinary: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list('message_fts')
+                        WHERE schema = 'main' AND type = 'table')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !ordinary {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let sort_by = payload["sortBy"].as_str().filter(|value| !value.is_empty());
+    let sort_key = match sort_by {
+        Some("sender") => {
+            "COALESCE(NULLIF(m.from_display_name, ''), m.from_addr, '') COLLATE NOCASE"
+        }
+        Some("subject") => "COALESCE(m.subject, '') COLLATE NOCASE",
+        Some("recipient") => "COALESCE(json_extract(m.to_json, '$[0]'), '') COLLATE NOCASE",
+        _ => "m.list_sort_ts",
+    };
+    let direction = if sort_by.is_some() && payload["sortDirection"] == "asc" {
+        "ASC"
+    } else {
+        "DESC"
+    };
+    let relevance = if sort_by.is_none() {
+        "sum(p.weight) DESC, "
+    } else {
+        ""
+    };
+    let limit = payload["limit"].as_f64().unwrap_or(100.0).clamp(1.0, 100.0) as i64;
+    let allowed = json!(accounts.iter().map(|(id, _)| id).collect::<Vec<_>>()).to_string();
+    let mut statement = db.prepare(&format!(
+        "WITH postings AS (
+           SELECT t.key, f.message_id, MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight
+           FROM json_each(?1) t CROSS JOIN main.message_fts f
+             ON f.term COLLATE BINARY >= json_extract(t.value, '$[0]')
+            AND f.term COLLATE BINARY < json_extract(t.value, '$[1]')
+           GROUP BY t.key, f.message_id
+         )
+         SELECT m.id, m.account_id, m.folder_path, m.subject, m.from_addr, m.date_iso,
+                m.unread, m.has_body, m.thread_id, m.snippet, m.list_sort_ts, m.from_address, m.from_display_name
+         FROM postings p JOIN main.messages m ON m.id COLLATE BINARY = p.message_id
+         WHERE m.account_id COLLATE BINARY IN (SELECT value FROM json_each(?2))
+           AND (?3 IS NULL OR m.account_id COLLATE BINARY = ?3)
+           AND (?4 IS NULL OR m.folder_path COLLATE BINARY = ?4)
+         GROUP BY m.id HAVING count(*) = ?5
+         ORDER BY {relevance}{sort_key} {direction}, m.id COLLATE BINARY {direction} LIMIT ?6"
+    ))?;
+    let rows = statement.query_map(
+        params![json!(ranges).to_string(), allowed, account, folder, ranges.len() as i64, limit],
+        |row| Ok(json!({
+            "id": row.get::<_, String>(0)?, "accountId": row.get::<_, String>(1)?,
+            "folderId": row.get::<_, String>(2)?, "subject": row.get::<_, String>(3)?,
+            "from": sender_preview(row.get(4)?, row.get(11)?, row.get(12)?), "date": row.get::<_, String>(5)?,
+            "unread": row.get::<_, bool>(6)?, "hasBody": row.get::<_, bool>(7)?,
+            "threadId": row.get::<_, Option<String>>(8)?, "snippet": row.get::<_, String>(9)?,
+            "listSortTs": row.get::<_, i64>(10)?,
+        })),
+    )?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!(rows))
 }
 
 #[derive(Deserialize)]

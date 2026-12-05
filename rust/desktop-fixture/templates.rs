@@ -294,7 +294,7 @@ impl Desktop {
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
         if let Some(mail) = &self.isolated_mail {
             match request.channel.as_str() {
-                "mail:listAccounts" | "mail:listFromCache" => {
+                "mail:listAccounts" | "mail:listFromCache" | "mail:search" | "mail:searchLocal" => {
                     return mail.invoke(&request.channel, payload).map(success);
                 }
                 "mail:listTemplates" | "mail:listThreadMessages" => return Ok(success(json!([]))),
@@ -519,4 +519,32 @@ impl Desktop {
         }
         Ok(json!({ "success": true, "data": members }))
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "run via scripts/check-native-mail-search.cjs with a disposable Electron checkpoint"]
+fn native_mail_search_smoke() -> io::Result<()> {
+    use std::io::BufReader;
+
+    let root = PathBuf::from(std::env::var_os("MORROW_NATIVE_SEARCH_ROOT").unwrap());
+    let profile = PathBuf::from(std::env::var_os("MORROW_NATIVE_SEARCH_PROFILE").unwrap());
+    let mut desktop = Desktop::new(PathBuf::new(), &root, LaunchMode::IsolatedMail(profile))?;
+    let mut adapter = Command::new(concat!(env!("OUT_DIR"), "/morrow-webview"))
+        .arg(root)
+        .arg("--smoke")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let requests = BufReader::new(adapter.stdout.take().unwrap());
+    let replies = adapter.stdin.take().unwrap();
+    let served = crate::serve(&mut desktop, requests, replies);
+    if served.is_err() {
+        let _ = adapter.kill();
+    }
+    assert!(
+        adapter.wait()?.success(),
+        "WKWebView search comparison failed"
+    );
+    served
 }
