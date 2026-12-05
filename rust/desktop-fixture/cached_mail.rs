@@ -35,6 +35,7 @@ struct Page {
 #[serde(rename_all = "lowercase")]
 enum SortBy {
     Date,
+    Sender,
     Subject,
 }
 
@@ -354,8 +355,21 @@ pub(super) fn thread(snapshot: &[u8], query: Thread) -> rusqlite::Result<Vec<Val
 
 fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
     let db = open_snapshot(snapshot)?;
-    // shortcut: date and subject offset pages in two synthetic folders, add other queries with separate parity coverage.
+    // shortcut: date, sender and subject offset pages in two synthetic folders, add other queries with separate parity coverage.
     let sort_key = match page.sort_by {
+        Some(SortBy::Sender) => {
+            let has_display_name: bool = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('messages', 'main')
+                                WHERE name = 'from_display_name' COLLATE NOCASE)",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_display_name {
+                "COALESCE(NULLIF(from_display_name, ''), from_addr, '') COLLATE NOCASE"
+            } else {
+                "COALESCE(from_addr, '') COLLATE NOCASE"
+            }
+        }
         Some(SortBy::Subject) => "COALESCE(subject, '') COLLATE NOCASE",
         Some(SortBy::Date) | None => "list_sort_ts",
     };
@@ -402,6 +416,29 @@ fn read_page(snapshot: &[u8], page: Page) -> rusqlite::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_sort_uses_addresses_in_older_snapshots() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE messages (id TEXT, account_id TEXT, folder_path TEXT, subject TEXT,
+                from_addr TEXT, date_iso TEXT, unread INTEGER, has_body INTEGER);
+             INSERT INTO messages VALUES
+                ('a', 'populated', 'fixture-archive', 'Subject', 'Zulu@example.test', '2026-01-01', 0, 1),
+                ('b', 'populated', 'fixture-archive', 'Subject', 'alpha@example.test', '2026-01-01', 0, 1);",
+        )?;
+        let result = page(
+            &db.serialize(MAIN_DB)?,
+            &json!({
+                "accountId": "populated", "folderId": ARCHIVE_ID,
+                "sortBy": "sender", "sortDirection": "asc",
+            }),
+        )
+        .expect("older snapshots should support sender sorting");
+        assert_eq!(result["emails"][0]["id"], "b");
+        assert_eq!(result["emails"][1]["id"], "a");
+        Ok(())
+    }
 
     #[test]
     fn cached_thread_keeps_the_selected_gmail_copy_in_its_first_slot() -> rusqlite::Result<()> {
