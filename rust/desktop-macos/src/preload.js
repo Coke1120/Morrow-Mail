@@ -27,6 +27,10 @@ if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
   const liveListeners = new Map([
     ["mail:translate:event", new Set()],
     ["aiDraftWrite:event", new Set()],
+    ["host:updateState", new Set()],
+    ["host:updatePrepareForInstall", new Set()],
+    ["host:updateResume", new Set()],
+    ["reader:openFailed", new Set()],
   ]);
   window.addEventListener("pagehide", () => {
     for (const handlers of liveListeners.values()) handlers.clear();
@@ -46,6 +50,10 @@ if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
   Object.defineProperties(window, {
     __morrowLiveTranslateEvent: { value: data => emitLive("mail:translate:event", data) },
     __morrowLiveDraftWriteEvent: { value: data => emitLive("aiDraftWrite:event", data) },
+    __morrowLiveUpdateState: { value: data => emitLive("host:updateState", data) },
+    __morrowLiveUpdatePrepareForInstall: { value: data => emitLive("host:updatePrepareForInstall", data) },
+    __morrowLiveUpdateResume: { value: data => emitLive("host:updateResume", data) },
+    __morrowLiveReaderOpenFailed: { value: data => emitLive("reader:openFailed", data) },
   });
   const subscribe = (channel, handler) => {
     const handlers = liveListeners.get(channel);
@@ -59,6 +67,14 @@ if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
   Object.defineProperty(window, "morrow", {
     value: Object.freeze({
       invoke,
+      reportUpdateReady() {
+        request("send", "host:updateStartupReady").catch(() => {});
+      },
+      replyUpdatePreparation(payload) {
+        if (typeof payload?.nonce === "string" && typeof payload.ok === "boolean") {
+          request("send", "host:updatePrepared", [{ nonce: payload.nonce, ok: payload.ok }]).catch(() => {});
+        }
+      },
       openComposeWindow: seed => invoke("compose:open", seed),
       pullComposeSeed: () => invoke("compose:pullSeed"),
       setComposeTitle: title => invoke("compose:setTitle", typeof title === "string" ? title : ""),
