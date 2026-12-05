@@ -75,16 +75,20 @@ From any working directory, run the bundled executable with no arguments to brow
 
 ### Check MCP from the installed ARM64 bundle
 
-Run the existing stdio adapter in `Contents/MacOS/morrow-mcp.cjs` with Node.js 20+.
-It uses the adjacent Rust helper for initialize and ping. Data operations still
-require an existing grant and a running compatible loopback bridge. The development
-desktop serves its synthetic WebView fixture.
+Run the bundled native stdio adapter in `Contents/MacOS/morrow-mcp-native` directly without Node.js.
+Data operations require an existing grant, private `--token-file` (mode `0600`), `--installation <UUID>`,
+and a running compatible loopback bridge on `127.0.0.1:47831`.
 
-With Node.js 24 and the checkout dependencies, test the extracted adapter against
-a disposable profile and a real loopback bridge:
+Verify the packaged ARM64 bundle (executable, Cargo licenses, `otool -L`, and zero-Node `PATH=""` MCP protocol session):
 
 ```sh
-node scripts/check-mcp.js --native-adapter "$install_dir/Applications/Morrow Mail Rust Dev.app/Contents/MacOS/morrow-mcp.cjs"
+node scripts/check-rust-macos-package-mcp.cjs
+```
+
+Or run the full native MCP parity suite directly against the extracted binary:
+
+```sh
+node scripts/check-rust-morrow-mcp-native.cjs "$install_dir/Applications/Morrow Mail Rust Dev.app/Contents/MacOS/morrow-mcp-native"
 ```
 
 ### Opt in with the installed ARM64 bundle

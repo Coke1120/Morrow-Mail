@@ -68,13 +68,14 @@ function checkDesktop(load, binaries, files) {
     ["desktop-windows", ["morrow-desktop-windows", "morrow-template-list"]],
     ["local-folder-list", ["morrow-local-folder-list"]],
     ["startup-upgrade-fixture", ["morrow-startup-upgrade-fixture"]],
+    ["morrow-mcp-native", ["morrow-mcp-native"]],
     ["mcp-initialize", ["morrow-mcp-initialize"]],
   ]) {
     for (const name of names) {
       assert.ok(binaries.get(path.join(root, "rust", crate, "Cargo.toml"))?.includes(name),
         `Missing native Cargo binary: ${crate}/${name}`);
-      if (crate !== "desktop-windows") assertIncludes(macPack, `"${name}"`);
-      if (crate !== "desktop-macos") {
+      if (crate !== "desktop-windows" && crate !== "mcp-initialize") assertIncludes(macPack, `"${name}"`);
+      if (crate !== "desktop-macos" && crate !== "morrow-mcp-native") {
         assertIncludes(winStage, `'${name}.exe'`);
         const installed = {
           "morrow-desktop-windows": "${LAUNCHER}",
@@ -84,6 +85,9 @@ function checkDesktop(load, binaries, files) {
       }
     }
   }
+
+  assert.doesNotMatch(macPack, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize|bundle-mcp)\b/,
+    "macOS dev packager must bundle morrow-mcp-native without Node morrow-mcp.cjs or morrow-mcp-initialize");
 
   assertIncludes(macPack, "<key>CFBundleExecutable</key><string>morrow-desktop-macos</string>");
   assertIncludes(macPack, 'copy(path.join(host.out_dir, "morrow-webview"), path.join(macos, "morrow-webview"))');

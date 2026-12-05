@@ -198,11 +198,13 @@ function checkFrontendAssetsAndNotices(load = readText, fileExists = isRegularFi
     assert.ok(bundleMcp.includes(`"${depName}"`), `scripts/bundle-mcp.js omits license embedding for ${depName}`);
   }
 
-  // Verify macOS dev packaging carries notices; Windows staging gap is tracked in ADR-rust-cutover-readiness.md.
+  // Verify macOS dev packaging carries notices and bundles zero-Node morrow-mcp-native.
   const macPack = load("rust/desktop-macos/package-dev.js");
-  for (const required of ["THIRD_PARTY_NOTICES.md", "copyCrateLicenses", "COPYRIGHT-library.html"]) {
-    assert.ok(macPack.includes(required), `rust/desktop-macos/package-dev.js omits notice step: ${required}`);
+  for (const required of ["THIRD_PARTY_NOTICES.md", "copyCrateLicenses", "COPYRIGHT-library.html", "morrow-mcp-native"]) {
+    assert.ok(macPack.includes(required), `rust/desktop-macos/package-dev.js omits notice or native MCP step: ${required}`);
   }
+  assert.doesNotMatch(macPack, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize)\b/,
+    "rust/desktop-macos/package-dev.js must not stage Node morrow-mcp.cjs or morrow-mcp-initialize");
 
   return { bundledNoticeCount: bundledDeps.length + vendorNotices.length };
 }
