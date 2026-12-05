@@ -6,6 +6,7 @@ const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { createLocalMessageLinks } = require("../host/local-message-link");
 
 assert.equal(process.platform, "darwin", "Run in a graphical macOS session");
 assert.equal(process.arch, "arm64", "Run on macOS ARM64 with native Node.js");
@@ -84,6 +85,7 @@ db.close()
 
 run(process.execPath, ["scripts/check-boot-path/feature-catalog.js"]);
 run("cargo", ["build", "--locked", "--manifest-path", manifest, "--bins"]);
+run("cargo", ["test", "--locked", "--manifest-path", manifest]);
 
 const tempRoot = fs.realpathSync.native(os.tmpdir());
 const profile = fs.mkdtempSync(path.join(tempRoot, "morrow-dev-profile-"));
@@ -130,6 +132,41 @@ try {
   const readerState = JSON.parse(fs.readFileSync(path.join(profile, "reader-window-state.json"), "utf8"));
   assert.equal(readerState.width, 900);
   assert.equal(readerState.height, 680);
+
+  // Verify local-message-link.key minted by Rust SEC-03 sealing has strict 0o600 permissions and AEAD parity.
+  const keyPath = path.join(profile, "local-message-link.key");
+  const keyStat = fs.lstatSync(keyPath);
+  assert.ok(keyStat.isFile() && !keyStat.isSymbolicLink() && keyStat.size === 32, "Expected 32-byte regular local-message-link.key");
+  assert.equal(keyStat.mode & 0o777, 0o600, "Expected 0o600 permissions on local-message-link.key");
+
+  let activeProof = "11".repeat(32);
+  const jsLinks = createLocalMessageLinks({
+    profileDir: profile,
+    readProof: (target) => (target.accountId === "syn-live" && target.messageId === "msg-1" ? activeProof : null),
+  });
+  const sealed = jsLinks.mint({ accountId: "syn-live", messageId: "msg-1" });
+  assert.ok(sealed?.startsWith("morrow-message://open/v1/"), "Expected AEAD URI minted with Rust profile key");
+  assert.deepEqual(jsLinks.resolve(sealed), { accountId: "syn-live", messageId: "msg-1" });
+
+  const tampered = `${sealed.slice(0, -3)}${sealed.at(-3) === "A" ? "B" : "A"}${sealed.slice(-2)}`;
+  assert.equal(jsLinks.resolve(tampered), null, "Tampered ciphertext must be rejected");
+
+  activeProof = "22".repeat(32);
+  assert.equal(jsLinks.resolve(sealed), null, "Wrong/rotated proof must be rejected");
+
+  const wrongProfile = fs.mkdtempSync(path.join(tempRoot, "morrow-dev-profile-other-"));
+  try {
+    fs.copyFileSync(keyPath, path.join(wrongProfile, "local-message-link.key"));
+    fs.chmodSync(path.join(wrongProfile, "local-message-link.key"), 0o600);
+    activeProof = "11".repeat(32);
+    const otherLinks = createLocalMessageLinks({
+      profileDir: wrongProfile,
+      readProof: (target) => (target.accountId === "syn-live" && target.messageId === "msg-1" ? activeProof : null),
+    });
+    assert.equal(otherLinks.resolve(sealed), null, "Copied key in wrong profile directory must be rejected");
+  } finally {
+    fs.rmSync(wrongProfile, { recursive: true, force: true });
+  }
 
   console.log("Live non-credential Rust WKWebView check passed.");
 } finally {

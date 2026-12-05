@@ -349,11 +349,34 @@ impl LiveProfile {
 
     fn reply_main(&mut self, channel: &str, payload: &Value) -> Value {
         if channel == "reader:open" {
-            let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
-                return json!({ "error": "Unknown message" });
-            };
-            let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty()) else {
-                return json!({ "error": "Unknown message" });
+            let (account_id, message_id) = if let Some(link_value) = payload.get("link") {
+                if payload.get("accountId").is_some_and(|v| !v.is_null())
+                    || payload.get("messageId").is_some_and(|v| !v.is_null())
+                {
+                    return json!({ "error": "That local message link is unavailable." });
+                }
+                let Some(link) = link_value.as_str() else {
+                    return json!({ "error": "That local message link is unavailable." });
+                };
+                match self.resolve_local_link(link) {
+                    Ok(target) => (target.account_id, target.message_id),
+                    Err(local_link::LinkError::Storage) => {
+                        return json!({ "error": local_link::LinkError::Storage.to_string() });
+                    }
+                    Err(_) => {
+                        return json!({ "error": "That local message link is unavailable." });
+                    }
+                }
+            } else {
+                let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty())
+                else {
+                    return json!({ "error": "Unknown message" });
+                };
+                let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty())
+                else {
+                    return json!({ "error": "Unknown message" });
+                };
+                (account_id.to_string(), message_id.to_string())
             };
             let Ok(db) = self.open_mail_db() else {
                 return json!({ "error": "Mailbox unavailable" });
@@ -1480,10 +1503,34 @@ impl LiveProfile {
         Some(proof_hex)
     }
 
+    pub fn resolve_local_link(
+        &mut self,
+        link: &str,
+    ) -> Result<local_link::Target, local_link::LinkError> {
+        self.live_reads += 1;
+        let db = self
+            .open_mail_db()
+            .map_err(|_| local_link::LinkError::ProofMismatch)?;
+        Self::resolve_local_link_with_db(&self.directory, &db, link)
+    }
+
+    fn resolve_local_link_with_db(
+        profile_dir: &Path,
+        db: &Connection,
+        link: &str,
+    ) -> Result<local_link::Target, local_link::LinkError> {
+        local_link::resolve_link(profile_dir, link, |acct, msg, metadata| {
+            if metadata {
+                return None;
+            }
+            Self::derive_db_local_link_proof(db, acct, msg, None)
+        })
+    }
+
     fn handle_copy_local_link(&mut self, payload: &Value) -> Value {
         self.live_reads += 1;
         let unavailable = || json!({ "value": { "ok": false, "message": "That local message link is unavailable." } });
-        if payload.get("link").is_some() {
+        if payload.get("link").is_some() || payload.get("proof").is_some_and(|v| !v.is_null()) {
             return unavailable();
         }
         let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
@@ -1499,13 +1546,6 @@ impl LiveProfile {
                 None => return unavailable(),
             },
         };
-        let caller_proof = match payload.get("proof") {
-            None | Some(Value::Null) => None,
-            Some(value) => match value.as_str() {
-                Some(proof) => Some(proof),
-                None => return unavailable(),
-            },
-        };
         let Ok(db) = self.open_mail_db() else {
             return unavailable();
         };
@@ -1514,16 +1554,22 @@ impl LiveProfile {
         else {
             return unavailable();
         };
-        let candidate_proof = caller_proof.unwrap_or(host_proof.as_str());
-        let raw_payload = serde_json::to_vec(&json!([account_id, message_id, candidate_proof]))
-            .unwrap_or_default();
-        let resolved = local_link::resolve_authenticated(&raw_payload, |acct, msg, _| {
-            Self::derive_db_local_link_proof(&db, acct, msg, None)
-        });
-        if let Some(target) = resolved {
-            json!({ "value": { "ok": true, "target": target } })
-        } else {
-            unavailable()
+        let link =
+            match local_link::seal(&self.directory, account_id, message_id, &host_proof, false) {
+                Ok(link) => link,
+                Err(local_link::LinkError::Storage) => {
+                    return json!({
+                        "value": {
+                            "ok": false,
+                            "message": local_link::LinkError::Storage.to_string(),
+                        }
+                    });
+                }
+                Err(_) => return unavailable(),
+            };
+        match Self::resolve_local_link_with_db(&self.directory, &db, &link) {
+            Ok(target) => json!({ "value": { "ok": true, "link": link, "target": target } }),
+            Err(_) => unavailable(),
         }
     }
 
@@ -1639,7 +1685,8 @@ fn validate_profile_dir_under(directory: &Path, temp: &Path) -> io::Result<PathB
     {
         return Err(invalid());
     }
-    let base_is_system_alias = matched_base == Path::new("/tmp") || matched_base == Path::new("/var");
+    let base_is_system_alias =
+        matched_base == Path::new("/tmp") || matched_base == Path::new("/var");
     let base_meta = if base_is_system_alias {
         fs::metadata(matched_base)?
     } else {
@@ -2018,8 +2065,9 @@ fn decode_basic_entities(input: &str) -> String {
             "apos" => Some('\''),
             "nbsp" => Some('\u{00a0}'),
             _ if entity.starts_with('#') => {
-                let code = if let Some(hex) =
-                    entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X"))
+                let code = if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
                 {
                     u32::from_str_radix(hex, 16).ok()
                 } else {
@@ -2888,6 +2936,9 @@ mod tests {
         );
         assert_eq!(host_link["value"]["ok"], true);
         assert_eq!(host_link["value"]["target"]["messageId"], "m-1");
+        assert!(host_link["value"]["link"]
+            .as_str()
+            .is_some_and(|link| link.starts_with(local_link::PREFIX)));
         live.close_reader();
 
         // Credential boundary stays closed
@@ -2921,7 +2972,8 @@ mod tests {
         let nested_dir = dir.path().join("sub");
         let real_under_nested = nested_dir.join("morrow-dev-profile-nested");
         fs::create_dir_all(&real_under_nested).unwrap();
-        let inter_link = temp_canon.join(format!("morrow-dev-profile-inter-{}", std::process::id()));
+        let inter_link =
+            temp_canon.join(format!("morrow-dev-profile-inter-{}", std::process::id()));
         symlink(&nested_dir, &inter_link).unwrap();
         let via_inter_link = inter_link.join("morrow-dev-profile-nested");
         let inter_res = validate_profile_dir_under(&via_inter_link, &inter_link);
@@ -2939,7 +2991,8 @@ mod tests {
         let via_system_tmp = Path::new("/tmp").join(tmp_name);
         assert!(validate_profile_dir_under(&via_system_tmp, Path::new("/tmp")).is_ok());
 
-        let non_sys_link = Path::new("/tmp").join(format!("morrow-dev-profile-nonsys-{}", std::process::id()));
+        let non_sys_link =
+            Path::new("/tmp").join(format!("morrow-dev-profile-nonsys-{}", std::process::id()));
         symlink(tmp_dir.path(), &non_sys_link).unwrap();
         let non_sys_res = validate_profile_dir_under(&non_sys_link, Path::new("/tmp"));
         let _ = fs::remove_file(&non_sys_link);
@@ -2948,8 +3001,10 @@ mod tests {
         // Verify monotonic atomic sequence advances across sequential writes.
         let live = LiveProfile::new(dir.path().to_owned()).unwrap();
         let before = NEXT_TMP_SEQ.load(Ordering::Relaxed);
-        live.write_json_atomic(SETTINGS_FILE, &json!({ "theme": "dark" })).unwrap();
-        live.write_json_atomic(SHELL_STATE_FILE, &json!({ "width": 900 })).unwrap();
+        live.write_json_atomic(SETTINGS_FILE, &json!({ "theme": "dark" }))
+            .unwrap();
+        live.write_json_atomic(SHELL_STATE_FILE, &json!({ "width": 900 }))
+            .unwrap();
         let after = NEXT_TMP_SEQ.load(Ordering::Relaxed);
         assert!(after >= before + 2);
     }
@@ -2988,18 +3043,193 @@ mod tests {
         let mut live = LiveProfile::new(dir.path().to_owned()).unwrap();
         let out = live.prepare_receipt_pdf("syn-1", "m-sec06", "html");
         let html = out["value"]["html"].as_str().expect("receipt html");
-        assert!(html.contains("Visible &amp; Safe"), "expected visible text in {html}");
-        assert!(html.contains("unquoted-quote"), "a=x\"y>z\" broke subsequent HTML in {html}");
-        assert!(html.contains("bare-quote"), "a\"b>c\" broke subsequent HTML in {html}");
-        assert!(html.contains("apostrophe-safe"), "data-note=don't swallowed subsequent HTML in {html}");
-        assert!(!html.contains("hidden-secret"), "display:none leaked into {html}");
-        assert!(!html.contains("b\" style="), "quoted '>' broke tag parsing in {html}");
+        assert!(
+            html.contains("Visible &amp; Safe"),
+            "expected visible text in {html}"
+        );
+        assert!(
+            html.contains("unquoted-quote"),
+            "a=x\"y>z\" broke subsequent HTML in {html}"
+        );
+        assert!(
+            html.contains("bare-quote"),
+            "a\"b>c\" broke subsequent HTML in {html}"
+        );
+        assert!(
+            html.contains("apostrophe-safe"),
+            "data-note=don't swallowed subsequent HTML in {html}"
+        );
+        assert!(
+            !html.contains("hidden-secret"),
+            "display:none leaked into {html}"
+        );
+        assert!(
+            !html.contains("b\" style="),
+            "quoted '>' broke tag parsing in {html}"
+        );
         assert!(!html.contains("alert(1)"), "script text leaked into {html}");
-        assert!(!html.contains("unclosed-tail"), "unclosed script leaked into {html}");
+        assert!(
+            !html.contains("unclosed-tail"),
+            "unclosed script leaked into {html}"
+        );
 
         // Exercise parse_tag_attributes directly with '>' in raw_attrs to guarantee forward progress (no DoS loop).
         let (hidden, style, _, _) = parse_tag_attributes("a=x>y> hidden style=\"color:red\"");
         assert!(hidden);
         assert_eq!(style.as_deref(), Some("color:red"));
+    }
+
+    #[test]
+    fn sec03_aead_local_message_link_roundtrip_and_rejections() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_profile();
+        seed_synthetic_db(dir.path());
+        let mut live = LiveProfile::new(dir.path().to_owned()).unwrap();
+
+        let minted = live.reply(
+            Window::Main,
+            &json!({
+                "channel": "reader:copyLocalMessageLink",
+                "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 }
+            }),
+        );
+        assert_eq!(minted["value"]["ok"], true);
+        let link = minted["value"]["link"].as_str().expect("sealed AEAD URI");
+        assert!(link.starts_with(local_link::PREFIX));
+        assert_eq!(minted["value"]["target"]["accountId"], "syn-1");
+        assert_eq!(minted["value"]["target"]["messageId"], "m-1");
+
+        let key_meta = fs::symlink_metadata(dir.path().join(local_link::KEY_FILE)).unwrap();
+        assert!(key_meta.file_type().is_file() && !key_meta.file_type().is_symlink());
+        assert_eq!(key_meta.len(), 32);
+        assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
+
+        assert_eq!(
+            live.resolve_local_link(link),
+            Ok(local_link::Target {
+                account_id: "syn-1".to_string(),
+                message_id: "m-1".to_string(),
+            })
+        );
+
+        let opened_by_link = live.reply(
+            Window::Main,
+            &json!({ "channel": "reader:open", "payload": { "link": link, "keepUnread": true } }),
+        );
+        assert_eq!(opened_by_link["openReader"], true);
+        assert_eq!(opened_by_link["readerTarget"]["accountId"], "syn-1");
+        assert_eq!(opened_by_link["readerTarget"]["messageId"], "m-1");
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({
+                    "channel": "reader:copyLocalMessageLink",
+                    "payload": { "accountId": "syn-1", "messageId": "m-1", "link": link }
+                }),
+            )["error"],
+            "Unknown message"
+        );
+        assert_eq!(
+            live.reply(
+                Window::Reader,
+                &json!({ "channel": "reader:open", "payload": { "link": link } }),
+            )["error"],
+            "Unsupported channel"
+        );
+        live.close_reader();
+
+        // Tampered ciphertext and tag must fail authentication without touching DB proof.
+        let token = link.strip_prefix(local_link::PREFIX).unwrap();
+        let mut tampered_ct_bytes = token.as_bytes().to_vec();
+        let ct_idx = tampered_ct_bytes.len() - 3;
+        tampered_ct_bytes[ct_idx] = if tampered_ct_bytes[ct_idx] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        let tampered_ct = format!(
+            "{}{}",
+            local_link::PREFIX,
+            String::from_utf8(tampered_ct_bytes).unwrap()
+        );
+        assert_eq!(
+            live.resolve_local_link(&tampered_ct),
+            Err(local_link::LinkError::DecryptionFailed)
+        );
+        assert_eq!(
+            live.reply(
+                Window::Main,
+                &json!({ "channel": "reader:open", "payload": { "link": tampered_ct } }),
+            )["error"],
+            "That local message link is unavailable."
+        );
+
+        let mut tampered_tag_bytes = token.as_bytes().to_vec();
+        tampered_tag_bytes[20] = if tampered_tag_bytes[20] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        let tampered_tag = format!(
+            "{}{}",
+            local_link::PREFIX,
+            String::from_utf8(tampered_tag_bytes).unwrap()
+        );
+        assert_eq!(
+            live.resolve_local_link(&tampered_tag),
+            Err(local_link::LinkError::DecryptionFailed)
+        );
+
+        // Copied DB + copied key in another profile must fail profile-bound AAD verification.
+        let other_dir = temp_profile();
+        seed_synthetic_db(other_dir.path());
+        fs::copy(
+            dir.path().join(local_link::KEY_FILE),
+            other_dir.path().join(local_link::KEY_FILE),
+        )
+        .unwrap();
+        fs::set_permissions(
+            other_dir.path().join(local_link::KEY_FILE),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let mut other_live = LiveProfile::new(other_dir.path().to_owned()).unwrap();
+        assert_eq!(
+            other_live.resolve_local_link(link),
+            Err(local_link::LinkError::DecryptionFailed)
+        );
+        assert_eq!(
+            other_live.reply(
+                Window::Main,
+                &json!({ "channel": "reader:open", "payload": { "link": link } }),
+            )["error"],
+            "That local message link is unavailable."
+        );
+
+        // Metadata-flagged links and links whose DB proof changed must be rejected.
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let proof = LiveProfile::derive_db_local_link_proof(&db, "syn-1", "m-1", None).unwrap();
+        let meta_link = local_link::seal(dir.path(), "syn-1", "m-1", &proof, true).unwrap();
+        assert_eq!(
+            live.resolve_local_link(&meta_link),
+            Err(local_link::LinkError::ProofMismatch)
+        );
+        db.execute(
+            "UPDATE messages SET subject = 'Tampered Subject' WHERE id = 'm-1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            live.resolve_local_link(link),
+            Err(local_link::LinkError::ProofMismatch)
+        );
+        assert_eq!(
+            live.reply(
+                Window::Main,
+                &json!({ "channel": "reader:open", "payload": { "link": link } }),
+            )["error"],
+            "That local message link is unavailable."
+        );
     }
 }
