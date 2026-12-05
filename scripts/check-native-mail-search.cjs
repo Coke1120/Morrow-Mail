@@ -68,20 +68,29 @@ async function baseline() {
       ["excluded", "excluded", "Archive", "東京 update", "Nonfixture account"],
     ].entries()) {
       const listSortTs = Date.UTC(2026, 0, index + 1);
+      const sender = {
+        subject: { from: "Original <old@example.invalid>", fromAddress: "sender@example.invalid", fromDisplayName: "Fixture Sender" },
+        body: { from: "Original <old@example.invalid>", fromDisplayName: "Ignored Name" },
+        sent: { from: "SENDER@example.invalid", fromDisplayName: "Sent Sender" },
+      }[id] ?? { from: "sender@example.invalid" };
       db.insertMessage({ id, accountId: owner, folderPath, subject, textBody, listSortTs,
-        from: "sender@example.invalid", date: new Date(listSortTs).toISOString(),
+        ...sender, date: new Date(listSortTs).toISOString(),
         uid: index + 1, unread: index % 2 === 0, bodyComplete: true });
     }
 
+    // Mimic an older row that only stored the original bare address.
+    db.updateMessage("sent", { from_address: null });
+
     const cases = [];
-    for (const [params, ids] of [
-      [{ ...archive, cacheOnly: true, limit: 1, offset: 1 }, ["subject"]],
-      [{ accountId, folderId: "Sent", cacheOnly: true }, ["sent"]],
+    for (const [params, ids, from] of [
+      [{ ...archive, cacheOnly: true, limit: 1, offset: 1 }, ["subject"], "Fixture Sender <sender@example.invalid>"],
+      [{ accountId, folderId: "Sent", cacheOnly: true }, ["sent"], "Sent Sender <sender@example.invalid>"],
     ]) {
       const { success, data } = await engine.answer("mail:listFromCache", [params]);
       assert.equal(success, true);
       const expected = page(data);
       assert.deepEqual(expected.emails.map(row => row.id), ids);
+      assert.equal(expected.emails[0].from, from);
       cases.push({ channel: "mail:listFromCache", params, expected, project: "page" });
     }
     for (const [params, ids] of [
@@ -97,6 +106,8 @@ async function baseline() {
       assert.equal(success, true);
       const expected = rows(data);
       assert.deepEqual(expected.map(row => row.id), ids);
+      if (ids.includes("subject")) assert.equal(expected.find(row => row.id === "subject").from, "Fixture Sender <sender@example.invalid>");
+      if (ids.includes("body")) assert.equal(expected.find(row => row.id === "body").from, "Original <old@example.invalid>");
       cases.push({ channel: "mail:search", params, expected, project: "rows" });
     }
     const globalQuery = { query: "東京 upd" };

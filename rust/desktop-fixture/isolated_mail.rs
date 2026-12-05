@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, MAIN_DB};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -191,10 +192,13 @@ impl IsolatedMail {
 
         let account = account.ok_or("Unknown synthetic mailbox")?;
         if channel == "mail:listFromCache" {
-            if folder.is_none() {
-                return Err("Unknown synthetic folder");
+            let folder = folder.ok_or("Unknown synthetic folder")?;
+            let mut page = cached_mail::page(original, payload)?;
+            if self.directory.is_some() {
+                let emails = page["emails"].as_array_mut().ok_or(UNSAFE)?;
+                format_page_senders(&db, emails, account, folder).map_err(|_| UNSAFE)?;
             }
-            return cached_mail::page(original, payload);
+            return Ok(page);
         }
         if channel != "mail:openEmail" {
             return Err("Unsupported channel");
@@ -206,6 +210,78 @@ impl IsolatedMail {
             .map_err(|_| UNSAFE)?
             .ok_or("The message body is unavailable in this snapshot.")
     }
+}
+
+fn sender_preview(raw: String, address: Option<String>, name: Option<String>) -> String {
+    // Match the bare-address branch of Electron's list row formatter.
+    let address = address
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&raw);
+    let whitespace = |ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}';
+    let bare = address.trim_matches(whitespace);
+    if let Some(name) = name.filter(|value| !value.is_empty()) {
+        let valid = bare.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && domain
+                    .char_indices()
+                    .any(|(index, ch)| ch == '.' && index > 0 && index + 1 < domain.len())
+                && !domain.contains('@')
+                && !bare.chars().any(|ch| {
+                    whitespace(ch) || matches!(ch, '\0' | '<' | '>' | ',' | ';' | ':' | '"' | '\\')
+                })
+        });
+        if valid {
+            return format!("{name} <{}>", bare.to_lowercase());
+        }
+    }
+    raw
+}
+
+fn format_page_senders(
+    db: &Connection,
+    emails: &mut [Value],
+    account: &str,
+    folder: &str,
+) -> rusqlite::Result<()> {
+    if emails.is_empty() {
+        return Ok(());
+    }
+    let has_column = |name: &str| {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('messages', 'main') WHERE name = ?1)",
+            [name],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if !has_column("from_display_name")? {
+        return Ok(());
+    }
+    let address = if has_column("from_address")? {
+        "from_address"
+    } else {
+        "NULL"
+    };
+    let ids = json!(emails.iter().map(|row| &row["id"]).collect::<Vec<_>>()).to_string();
+    let mut statement = db.prepare(&format!(
+        "SELECT id, from_addr, {address}, from_display_name FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2
+           AND id COLLATE BINARY IN (SELECT value FROM json_each(?3))"
+    ))?;
+    let mut senders = statement
+        .query_map(params![account, folder, ids], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                sender_preview(row.get(1)?, row.get(2)?, row.get(3)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    for row in emails {
+        if let Some(sender) = row["id"].as_str().and_then(|id| senders.remove(id)) {
+            row["from"] = json!(sender);
+        }
+    }
+    Ok(())
 }
 
 fn search(
@@ -277,7 +353,7 @@ fn search(
            GROUP BY t.key, f.message_id
          )
          SELECT m.id, m.account_id, m.folder_path, m.subject, m.from_addr, m.date_iso,
-                m.unread, m.has_body, m.thread_id, m.snippet, m.list_sort_ts
+                m.unread, m.has_body, m.thread_id, m.snippet, m.list_sort_ts, m.from_address, m.from_display_name
          FROM postings p JOIN main.messages m ON m.id COLLATE BINARY = p.message_id
          WHERE m.account_id COLLATE BINARY IN (SELECT value FROM json_each(?2))
            AND (?3 IS NULL OR m.account_id COLLATE BINARY = ?3)
@@ -290,7 +366,7 @@ fn search(
         |row| Ok(json!({
             "id": row.get::<_, String>(0)?, "accountId": row.get::<_, String>(1)?,
             "folderId": row.get::<_, String>(2)?, "subject": row.get::<_, String>(3)?,
-            "from": row.get::<_, String>(4)?, "date": row.get::<_, String>(5)?,
+            "from": sender_preview(row.get(4)?, row.get(11)?, row.get(12)?), "date": row.get::<_, String>(5)?,
             "unread": row.get::<_, bool>(6)?, "hasBody": row.get::<_, bool>(7)?,
             "threadId": row.get::<_, Option<String>>(8)?, "snippet": row.get::<_, String>(9)?,
             "listSortTs": row.get::<_, i64>(10)?,
