@@ -292,7 +292,7 @@ const pkg = require("../package.json");
 assert.ok(pkg.build.files.includes("renderer/**/*"));
 assert.strictEqual(pkg.build.detectUpdateChannel, false);
 assert.strictEqual(pkg.build.win.signAndEditExecutable, false);
-assert.strictEqual(pkg.build.afterPack, "./scripts/windows-icon.js");
+assert.strictEqual(pkg.build.afterPack, "./scripts/after-pack.js");
 assert.ok(pkg.build.extraResources.some((item) => item.from === "build/icon.png" && item.to === "icon.png"));
 assert.strictEqual(pkg.build.nsis.installerIcon, "build/icon.ico");
 assert.strictEqual(pkg.build.nsis.uninstallerIcon, "build/icon.ico");

@@ -1,5 +1,6 @@
 "use strict";
 
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -27,4 +28,20 @@ function copyCrateLicenses(run, shared, target, artifacts, licenses) {
   }
 }
 
-module.exports = { parseCargoBuild, copyCrateLicenses };
+function copyRustStandardLibraryNotices(cwd, destination) {
+  const sysroot = execFileSync("rustc", ["--print", "sysroot"], { cwd, encoding: "utf8" }).trim();
+  // Rustup and Homebrew install the notices in different documentation directories.
+  const notice = "COPYRIGHT-library.html";
+  const docs = path.join(sysroot, "share", "doc", "rust");
+  const brewDocs = path.join(sysroot, "share", "doc", "rustc");
+  const source = fs.existsSync(path.join(brewDocs, notice)) ? brewDocs : docs;
+  if (!fs.existsSync(path.join(source, notice))) {
+    // GitHub's minimal Rustup profile includes the compiler but omits rust-docs.
+    execFileSync("rustup", ["component", "add", "rust-docs"], { cwd, stdio: "inherit" });
+  }
+  fs.mkdirSync(destination, { recursive: true });
+  fs.copyFileSync(path.join(source, notice), path.join(destination, notice));
+  fs.cpSync(path.join(source, "licenses"), path.join(destination, "licenses"), { recursive: true });
+}
+
+module.exports = { parseCargoBuild, copyCrateLicenses, copyRustStandardLibraryNotices };

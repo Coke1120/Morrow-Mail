@@ -37,3 +37,12 @@ node scripts/check-mime-decode-rust.js
 Keep opt-in until the Windows binary and representative mail workloads have
 been checked. The per-call process startup cost needs measurement before any
 default cutover.
+
+## Packaged Electron
+
+The packaging follow-up uses the bundled executable by default in macOS and
+Windows x64 packages. The source checkout keeps the opt-in behavior. An empty
+`MORROW_RUST_MIME_DECODE` disables the helper, and an absolute executable
+path overrides the bundled path. See [Packaging](../PACKAGING.md) for the ZIP
+smoke check and the synchronous latency comparison. Windows packaging and
+the impact of per-call process startup remain rollout review points.

@@ -112,7 +112,7 @@
       }
     ],
     "beforePack": "./scripts/check-boot-path/feature-catalog.js",
-    "afterPack": "./scripts/windows-icon.js",
+    "afterPack": "./scripts/after-pack.js",
     "asar": true,
     "asarUnpack": [
       "**/node_modules/better-sqlite3/**"
