@@ -1,10 +1,12 @@
 use super::cached_mail::{self, sender_preview, MessageScope, Thread};
 use crate::dev_profile;
-use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
+use rusqlite::{params, Connection, OptionalExtension, Row, MAIN_DB};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -285,22 +287,29 @@ fn read_cached_body(
     let (Some(account), Some(id)) = (account, id) else {
         return Ok(gone());
     };
-    let headers = db
+    let metadata = db
         .query_row(
-            "SELECT rfc_message_id, in_reply_to, recipient_headers_json FROM main.messages
+            "SELECT id, account_id, folder_path, rfc_message_id, thread_id, in_reply_to, subject,
+                    from_addr, to_json, cc_json, bcc_json, html_body, text_body, attachments_json,
+                    date_iso, disposition_json, from_display_name, from_address, draft_pending,
+                    is_draft, has_attachments, recipient_headers_json FROM main.messages
              WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2",
             params![account, id],
             |row| {
                 Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>("rfc_message_id")?,
+                    row.get::<_, Option<String>>("in_reply_to")?,
+                    row.get::<_, Option<String>>("recipient_headers_json")?,
+                    row.get::<_, i64>("has_attachments")? == 1,
+                    row.get::<_, String>("attachments_json")?,
+                    cached_draft(row)?,
                 ))
             },
         )
         .optional()
         .map_err(|_| UNSAFE)?;
-    let Some((message_id, in_reply_to, recipient_headers)) = headers else {
+    let Some((message_id, in_reply_to, recipient_headers, attachment_bit, files, draft)) = metadata
+    else {
         return Ok(gone());
     };
     // The immutable checkpoint has no live account connection or epoch changes.
@@ -352,7 +361,120 @@ fn read_cached_body(
         .unwrap_or(json!([]));
     email["recipientHeaders"] = json!(headers);
 
+    let files: Vec<Value> = serde_json::from_str(&files).unwrap_or_default();
+    let attachments: Vec<_> = files.iter().map(public_attachment).collect();
+    email["hasAttachments"] = json!(
+        attachment_bit
+            && (attachments.is_empty()
+                || attachments
+                    .iter()
+                    .any(|file| file.get("storageUrl").is_none() || file["contentId"].is_null()))
+    );
+    email["attachments"] = json!(attachments);
+    if let Some(draft) = draft {
+        email["isDraft"] = json!(draft.is_draft);
+        email["draftRevision"] = json!(draft.revision);
+        email["draftPending"] = json!(draft.pending);
+        email["fromDisplayName"] = json!(draft.display_name);
+    }
+
     Ok(json!({ "success": true, "data": { "email": email } }))
+}
+
+fn public_attachment(file: &Value) -> Value {
+    let nonempty = |key| {
+        file.get(key).filter(|value| match value {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(text) => !text.is_empty(),
+            Value::Number(number) => number.as_f64() != Some(0.0),
+            _ => true,
+        })
+    };
+    let mut public = json!({
+        "size": nonempty("size").cloned().unwrap_or(json!(0)),
+        "contentId": nonempty("contentId"),
+        "isInlineFromApi": file["isInlineFromApi"] == true,
+    });
+    for key in ["id", "filename", "mimeType"] {
+        if let Some(value) = file.get(key) {
+            public[key] = value.clone();
+        }
+    }
+    if let Some(url) = file["storageUrl"]
+        .as_str()
+        .filter(|url| url.starts_with("local:"))
+    {
+        public["storageUrl"] = json!(url);
+    }
+    public
+}
+
+struct CachedDraft {
+    is_draft: bool,
+    revision: String,
+    pending: bool,
+    display_name: String,
+}
+
+fn cached_draft(row: &Row<'_>) -> rusqlite::Result<Option<CachedDraft>> {
+    let draft: i64 = row.get("is_draft")?;
+    if draft == 0 {
+        return Ok(None);
+    }
+    // Match db.draftRevision using the stored strings before any presentation or filtering.
+    let mut content = (0..15)
+        .map(|index| row.get::<_, Option<String>>(index))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some(disposition) = row
+        .get::<_, Option<String>>("disposition_json")?
+        .filter(|value| !value.is_empty())
+    {
+        content.push(Some(disposition));
+    }
+    let raw: String = row.get("from_addr")?;
+    let address: Option<String> = row.get("from_address")?;
+    let name: Option<String> = row.get("from_display_name")?;
+    // shortcut: use synthetic Name <address> labels, use a header parser for general RFC From fields.
+    let parsed = raw
+        .trim()
+        .strip_suffix('>')
+        .and_then(|header| header.rsplit_once('<'));
+    let legacy_name = parsed.map_or("", |(label, _)| label.trim().trim_matches('"'));
+    if let Some(name) = name.as_deref().filter(|name| !name.is_empty()) {
+        let cached_name = address.as_deref().is_some_and(|address| {
+            raw.strip_prefix(name)
+                .is_some_and(|suffix| suffix.to_lowercase() == format!(" <{address}>"))
+        });
+        let parsed_name = parsed.is_some_and(|(_, parsed_address)| {
+            legacy_name == name
+                && address
+                    .as_deref()
+                    .is_none_or(|address| parsed_address.trim().to_lowercase() == address)
+        });
+        if !cached_name && !parsed_name {
+            content.push(Some(name.into()));
+        }
+    }
+    let mut revision = String::with_capacity(64);
+    for byte in Sha256::digest(json!(content).to_string()) {
+        write!(revision, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    let name = name.as_deref().unwrap_or(legacy_name);
+    let display_name = if name.encode_utf16().count() <= 200
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        name.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}')
+    } else {
+        ""
+    };
+    Ok(Some(CachedDraft {
+        is_draft: draft == 1,
+        revision,
+        pending: row.get::<_, i64>("draft_pending")? != 0,
+        display_name: display_name.into(),
+    }))
 }
 
 fn format_page_senders(

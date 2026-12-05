@@ -69,6 +69,7 @@ async function baseline() {
         { path: "INBOX", name: "Inbox", wellKnown: "inbox" },
         { path: "Archive", name: "Archive", wellKnown: "archive" },
         { path: "Sent", name: "Sent", wellKnown: "sent" },
+        { path: "Drafts", name: "Drafts", wellKnown: "drafts" },
       ]);
     }
     for (const [index, [id, owner, folderPath, subject, textBody]] of [
@@ -96,6 +97,17 @@ async function baseline() {
     db.updateMessage("sent", { from_address: null, gmail_id: "copy" });
     db.updateMessage("subject", { gmail_id: "copy" });
 
+    const receivedPdf = { id: "received-pdf", filename: "received.pdf", mimeType: "application/pdf", size: 256 };
+    const draftPdf = { id: "draft-pdf", filename: "draft.pdf", mimeType: "application/pdf", size: 512 };
+    db.insertMessage({
+      id: "draft-with-pdf", accountId, folderPath: "Drafts", subject: "PDF draft",
+      from: "sender@example.invalid", fromDisplayName: "Fixture Sender",
+      to: ["draft-recipient@example.invalid"], textBody: "Draft body",
+      hasAttachments: true, attachments: [{ ...draftPdf, storageUrl: "local:fixture-pdf", cacheKey: "private-draft-key" }],
+      isDraft: true, draftPending: true, bodyComplete: true, rfcMessageId: "<draft@example.invalid>",
+      date: "2026-01-01T00:00:00.000Z", listSortTs: Date.UTC(2026, 0, 1), dateSource: "header",
+    });
+
     // Extra headers are read on the cached-body path, independent of opening a conversation.
     db.insertMessage({
       id: "sent-headers", accountId, folderPath: "Sent", subject: "Header detail",
@@ -103,6 +115,7 @@ async function baseline() {
       date: "2026-01-01T00:00:00.000Z", listSortTs: Date.UTC(2026, 0, 1), dateSource: "header",
       rfcMessageId: "<sent@example.invalid>",
       inReplyTo: "<parent@example.invalid>",
+      hasAttachments: true, attachments: [{ ...receivedPdf, storageUrl: "provider:fixture-pdf", cacheKey: "private-received-key" }],
       recipientHeaders: { replyTo: ["reply@example.invalid"],
         followupReply: { kind: "ordinary", receivedAt: 42 }, followupConfirmedRecipient: "private" },
     });
@@ -186,6 +199,7 @@ async function baseline() {
       ["body", "Archive", "東京 updates", null],
       ["sent", "Sent", null, "<p>Sent body</p>"],
       ["sent-headers", "Sent", null, "<p>Sent body</p>"],
+      ["draft-with-pdf", "Drafts", "Draft body", null],
     ]) {
       const params = { accountId, emailId, bodyEpoch: 0 };
       const expected = await engine.answer(cachedBodyChannel, [params]);
@@ -200,6 +214,19 @@ async function baseline() {
         assert.equal(email.inReplyTo, "<parent@example.invalid>");
         assert.deepEqual(email.recipientHeaders, { replyTo: ["reply@example.invalid"] });
         assert.deepEqual(email.replyTo, ["reply@example.invalid"]);
+        assert.equal(email.hasAttachments, true);
+        assert.deepEqual(email.attachments, [{ ...receivedPdf, contentId: null, isInlineFromApi: false }]);
+      }
+      if (emailId === "draft-with-pdf") {
+        assert.equal(email.isDraft, true);
+        assert.equal(email.draftPending, true);
+        assert.equal(email.fromDisplayName, "Fixture Sender");
+        assert.match(email.draftRevision, /^[a-f0-9]{64}$/);
+        assert.equal(email.draftRevision, db.draftRevision(db.messageById(emailId)));
+        assert.equal(email.hasAttachments, true);
+        assert.deepEqual(email.attachments, [{
+          ...draftPdf, contentId: null, isInlineFromApi: false, storageUrl: "local:fixture-pdf",
+        }]);
       }
       cases.push({ channel: cachedBodyChannel, params, expected, project: "envelope" });
     }
@@ -280,7 +307,7 @@ async function run() {
       const accounts = (await morrow.invoke("mail:listAccounts")).data;
       if (accounts.some(a => a.id === "excluded") ||
           JSON.stringify(accounts.find(a => a.id === "selected").folders.primary.map(f => f.id)) !==
-            JSON.stringify(["INBOX", "Archive", "Sent"])) throw Error("Invalid synthetic folder catalog");
+            JSON.stringify(["INBOX", "Archive", "Drafts", "Sent"])) throw Error("Invalid synthetic folder catalog");
       const excluded = await morrow.invoke(cachedBodyChannel, { accountId: "excluded", emailId: "excluded", bodyEpoch: 0 });
       const absent = cases.find(({ channel, params }) => channel === cachedBodyChannel && params?.emailId === "missing");
       if (canonical(excluded) !== canonical(absent.expected)) throw Error("Nonfixture cached body was admitted");
