@@ -1278,7 +1278,8 @@ mod tests {
         // Corrupt 1 bit of ciphertext -> must fail closed.
         let p1 = dir.path().join(k1.dpapi_filename());
         let mut raw = fs::read(&p1).unwrap();
-        raw[raw.len() / 2] ^= 0x01;
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0x01;
         fs::write(&p1, &raw).unwrap();
         assert_eq!(
             store.get(&k1).unwrap_err().kind(),
