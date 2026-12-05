@@ -1,0 +1,15 @@
+[package]
+name = "morrow-updater-policy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+regex = "1"
+ring = "0.17"
+serde_json = { version = "1", features = ["raw_value"] }
+url = "2"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
