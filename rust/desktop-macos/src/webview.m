@@ -365,9 +365,16 @@
         || [file hasPrefix:[self.root stringByAppendingString:@"/resources/"]];
     NSArray *pdfPaths = @[@"/renderer/receipt-pdf-preview.html", @"/renderer/receipt-pdf-preview.css",
                           @"/renderer/receipt-pdf-preview.js", @"/renderer/pdf-preview.bundle.js"];
-    if (webView == self.pdfView && ![pdfPaths containsObject:path]) asset = NO;
-    if (webView != self.pdfView && [url isEqual:self.pdfEntry]) asset = NO;
     NSString *mime = mimeTypes[file.pathExtension];
+    BOOL pdfResourceRequest = webView == self.pdfView && ![pdfPaths containsObject:path];
+    if (pdfResourceRequest) {
+        NSString *pdfResource = @"\\A/renderer/vendor/pdfjs/(?:cmaps/[A-Za-z0-9_-]+\\.bcmap|standard_fonts/[A-Za-z0-9_-]+\\.(?:pfb|ttf))\\z";
+        asset = asset && path
+            && [path rangeOfString:pdfResource options:NSRegularExpressionSearch].location != NSNotFound
+            && [file isEqualToString:[self.root stringByAppendingString:path]];
+        mime = @"application/octet-stream";
+    }
+    if (webView != self.pdfView && [url isEqual:self.pdfEntry]) asset = NO;
     BOOL local = [url.host isEqualToString:@"local"] && !url.user && !url.password
         && !url.port && (!url.query || [url isEqual:self.readerEntry] || [url isEqual:self.composeEntry] || [url isEqual:self.translateEntry])
         && [task.request.HTTPMethod isEqualToString:@"GET"];
@@ -377,8 +384,12 @@
             userInfo:nil]];
         return;
     }
-    [task didReceiveResponse:[[NSURLResponse alloc] initWithURL:url MIMEType:mime
-        expectedContentLength:(NSInteger)data.length textEncodingName:nil]];
+    NSURLResponse *response = pdfResourceRequest
+        ? [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:nil
+            headerFields:@{@"Content-Type": mime}]
+        : [[NSURLResponse alloc] initWithURL:url MIMEType:mime
+            expectedContentLength:(NSInteger)data.length textEncodingName:nil];
+    [task didReceiveResponse:response];
     [task didReceiveData:data];
     [task didFinish];
 }
@@ -550,6 +561,13 @@
         "if (!refused) throw Error('PDF accepted an invalid payload');"
         "while (document.querySelector('#save').disabled) await new Promise(r => setTimeout(r, 25));"
         "if (!document.querySelector('canvas') || await receiptPdf.bytes() !== null) throw Error('PDF bytes or rendering did not round-trip');"
+        "for (const path of ['cmaps/Adobe-CNS1-UCS2.bcmap', 'standard_fonts/LiberationSans-Regular.ttf']) {"
+        "const resource = await fetch('./vendor/pdfjs/' + path);"
+        "const type = resource.headers.get('content-type');"
+        "const length = (await resource.arrayBuffer()).byteLength;"
+        "if (!resource.ok || type !== 'application/octet-stream' || !length)"
+        " throw Error('PDF resource did not load: ' + path + ' (' + [resource.status, type, length] + ')');"
+        "}"
         "location.href = 'morrow://local/renderer/index.html';"
         "await new Promise(r => setTimeout(r, 100));"
         "if (!location.pathname.endsWith('/receipt-pdf-preview.html')) throw Error('PDF navigated to the shell');"
