@@ -849,6 +849,34 @@ function scheduledQuitTime(when) {
   }
 }
 
+async function checkpointSyntheticMailboxOnQuit() {
+  const file = mailDataFile();
+  const directory = path.dirname(file);
+  const name = path.basename(directory);
+  const temp = fs.realpathSync(os.tmpdir());
+  const db = require("./mail/db");
+  if (!path.isAbsolute(directory) || !/^morrow-dev-profile-[a-zA-Z0-9_-]+$/.test(name) ||
+      fs.realpathSync(directory) !== path.join(temp, name) || fs.lstatSync(directory).isSymbolicLink() ||
+      fs.realpathSync(app.getPath("userData")) !== path.join(temp, name) ||
+      process.env.MORROW_MAIL_SECRETS !== "memory") {
+    throw new Error("Use an isolated synthetic mailbox and matching Electron user data directory.");
+  }
+  await updateGate.prepare();
+  const accounts = db.listAccountRows();
+  if (!accounts.length || accounts.some(({ id, email }) => email !== id + "@example.invalid")) {
+    throw new Error("Only synthetic example.invalid mailboxes can be handed off.");
+  }
+  await db.checkpoint();
+  await db.close();
+  for (const suffix of [".journal", ".journal.pending", ".live", ".tmp", "-journal", "-wal", "-shm"]) {
+    const sidecar = fs.lstatSync(file + suffix, { throwIfNoEntry: false });
+    if (sidecar && !(suffix === ".journal" && sidecar.isFile() && sidecar.size === 0)) {
+      throw new Error("The mailbox still needs recovery in Electron.");
+    }
+  }
+  console.log("morrow-dev-checkpoint-ready");
+}
+
 const quitController = quitScheduled.createQuitController({
   listRows: listScheduledRows,
   requestChoice: requestQuitChoice,
@@ -864,6 +892,9 @@ const quitController = quitScheduled.createQuitController({
     try { await require("./mail/engine").stopIdle(); } catch { /* mail is not open */ }
     if (!bootFinished) {
       try { await require("./mail/db").close(); } catch { /* committed index work remains recoverable */ }
+    } else if (!forUpdate && !app.isPackaged && process.env.MORROW_DEV_CHECKPOINT_ON_QUIT === "1") {
+      try { await checkpointSyntheticMailboxOnQuit(); }
+      catch (error) { console.error("morrow-dev-checkpoint-failed:", error.message); }
     }
   },
   platform: process.platform,
