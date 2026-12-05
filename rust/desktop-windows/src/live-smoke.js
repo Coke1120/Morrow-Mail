@@ -123,6 +123,11 @@ assert(await morrow.invoke("morrow:configSetAccent", "#112233") === "#112233", "
 assert(await morrow.invoke("morrow:configSetUndoSendDelaySeconds", 15) === 15, "setUndoSendDelaySeconds failed");
 assert(await morrow.invoke("morrow:configSetTranslateTargetLanguage", "Japanese") === "ja", "setTranslateTargetLanguage failed");
 assert(await morrow.invoke("morrow:configSetChangelogSeen", "2.4.1") === "2.4.1", "setChangelogSeen failed");
+const sec01String = "a\u2028b\u2029c</script><tag>&amp;";
+const sec01Onboarding = await morrow.invoke("morrow:configSetOnboarding", {
+  status: "active", step: 1, accountId: sec01String,
+});
+assert(sec01Onboarding?.accountId === sec01String, "SEC-01 onboarding round-trip corrupted separators/HTML");
 assert(await rejection("config:setTheme", "neon") === "Theme must be light or dark", "Invalid theme admitted");
 assert(await rejection("morrow:configSetUndoSendDelaySeconds", 99) === "Undo send delay must be 0 to 30 seconds", "Invalid undo delay admitted");
 assert(await rejection("morrow:configSetChangelogSeen", "1.2") === "Changelog version must look like 1.2.3", "Invalid changelogSeen semver admitted");
@@ -191,6 +196,14 @@ assert(startedTr?.success === true && startedTr.data?.batches >= 1 && startedTr.
 const cancelledTr = await morrow.invoke("mail:translateCancel", { reqId: "tr-live" });
 assert(cancelledTr?.success === true && cancelledTr.cancelled === true, "mail:translateCancel failed");
 await wait(() => translateEvents.some(e => e.reqId === "tr-live" && e.type === "error"), "Translate cancel event missing");
+const sec01TrReqId = "tr-sec01-\u2028\u2029</script>&>";
+const startedSec01Tr = await morrow.invoke("mail:translateStart", {
+  reqId: sec01TrReqId, targetLanguage: "en", nodes: [{ node_id: "n1", text: "Hello" }],
+});
+assert(startedSec01Tr?.success === true && startedSec01Tr.data?.reqId === sec01TrReqId, "SEC-01 translateStart failed");
+const cancelledSec01Tr = await morrow.invoke("mail:translateCancel", { reqId: sec01TrReqId });
+assert(cancelledSec01Tr?.success === true && cancelledSec01Tr.cancelled === true, "SEC-01 translateCancel failed");
+await wait(() => translateEvents.some(e => e.reqId === sec01TrReqId && e.type === "error"), "SEC-01 translate cancel event missing");
 offTr();
 
 const noContentSummary = await morrow.invoke("mail:prepareSummary", {

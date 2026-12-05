@@ -887,11 +887,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let child = receipt.as_ref().filter(|child| payload["id"] == child.generation);
                             if let Some(child) = child.filter(|_| payload["exercise"] == true) {
                                 let exercise = include_str!("receipt-smoke-window.js");
-                                let expected = json!(SAVE_UNAVAILABLE);
-                                if let Err(error) = child.webview.evaluate_script(&format!("({exercise})({expected});")) {
-                                    result = Err(error.to_string());
-                                    *control = ControlFlow::Exit;
-                                    return;
+                                match js_json_arg(&json!(SAVE_UNAVAILABLE)) {
+                                    Ok(expected) => {
+                                        if let Err(error) = child.webview.evaluate_script(&format!("({exercise})({expected});")) {
+                                            result = Err(error.to_string());
+                                            *control = ControlFlow::Exit;
+                                            return;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        result = Err(error.to_string());
+                                        *control = ControlFlow::Exit;
+                                        return;
+                                    }
                                 }
                             }
                             json!({ "value": child.and_then(|child| receipts.status(child.generation)) })
@@ -989,8 +997,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(update) = response.remove("translateUpdate") {
                     let target = update["id"].as_u64().and_then(|id| translate_windows.get(&id));
                     if let Some(child) = target {
-                        let snapshot = &update["snapshot"];
-                        let _ = child.webview.evaluate_script(&format!("window.__morrowFixtureTranslateUpdate({snapshot});"));
+                        if let Ok(arg) = js_json_arg(&update["snapshot"]) {
+                            let _ = child.webview.evaluate_script(&format!(
+                                "window.__morrowFixtureTranslateUpdate({arg});"
+                            ));
+                        }
                     }
                 }
                 let translate_event = response.remove("mailTranslateEvent");
@@ -1010,18 +1021,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 if let Some(id) = id {
                     let sync_status = reply.as_object_mut().and_then(|reply| reply.remove("syncStatus"));
-                    let mut script = format!("window.__morrowFixtureReply({id}, {reply});");
-                    if let Some(data) = sync_status {
-                        script.push_str(&format!("window.__morrowFixtureSyncStatus({data});"));
-                    }
-                    if let Some(data) = translate_event {
-                        script.push_str(&format!("window.__morrowLiveTranslateEvent({data});"));
-                    }
-                    if let Some(data) = draft_event {
-                        script.push_str(&format!("window.__morrowLiveDraftWriteEvent({data});"));
-                    }
-                    if let Err(error) = reply_view.evaluate_script(&script) {
-                        result = Err(error.to_string());
+                    let eval_result = build_reply_script(
+                        id,
+                        &reply,
+                        sync_status.as_ref(),
+                        translate_event.as_ref(),
+                        draft_event.as_ref(),
+                    )
+                    .map_err(|error| error.to_string())
+                    .and_then(|script| reply_view.evaluate_script(&script).map_err(|e| e.to_string()));
+                    if let Err(error) = eval_result {
+                        result = Err(error);
                         *control = ControlFlow::Exit;
                     }
                 }
@@ -1090,4 +1100,102 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Serialize a JSON value into a `JSON.parse("...")` argument for `evaluate_script`,
+/// escaping `<`, `>`, `&`, U+2028, and U+2029 so host values cannot break out of
+/// JS string/script contexts or trigger JS object-literal `__proto__` mutation.
+fn js_json_arg(value: &Value) -> Result<String, serde_json::Error> {
+    let raw = serde_json::to_string(value)?;
+    let quoted = serde_json::to_string(&raw)?;
+    let mut escaped = String::with_capacity(quoted.len());
+    for ch in quoted.chars() {
+        match ch {
+            '<' => escaped.push_str("\\u003c"),
+            '>' => escaped.push_str("\\u003e"),
+            '&' => escaped.push_str("\\u0026"),
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
+            _ => escaped.push(ch),
+        }
+    }
+    Ok(format!("JSON.parse({escaped})"))
+}
+
+fn build_reply_script(
+    id: u64,
+    reply: &Value,
+    sync_status: Option<&Value>,
+    translate_event: Option<&Value>,
+    draft_event: Option<&Value>,
+) -> Result<String, serde_json::Error> {
+    let reply_arg = js_json_arg(reply)?;
+    let mut script = format!("window.__morrowFixtureReply({id}, {reply_arg});");
+    for (handler, payload) in [
+        ("__morrowFixtureSyncStatus", sync_status),
+        ("__morrowLiveTranslateEvent", translate_event),
+        ("__morrowLiveDraftWriteEvent", draft_event),
+    ] {
+        if let Some(data) = payload {
+            let arg = js_json_arg(data)?;
+            script.push_str(&format!("window.{handler}({arg});"));
+        }
+    }
+    Ok(script)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_js_json_arg(arg: &str) -> Value {
+        let inner = arg
+            .strip_prefix("JSON.parse(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .expect("JSON.parse(...) wrapper");
+        let raw_json: String = serde_json::from_str(inner).expect("escaped JS string literal");
+        serde_json::from_str(&raw_json).expect("inner JSON payload")
+    }
+
+    #[test]
+    fn js_json_arg_escapes_script_breaks_and_line_separators_losslessly() {
+        let evil = json!({
+            "subject": "Hi </script><img onerror=alert(1)>&\u{2028}\u{2029}",
+            "__proto__": { "polluted": true },
+            "lines": "a\nb\r\nc\"d\\e"
+        });
+        let encoded = js_json_arg(&evil).expect("encode evil payload");
+        assert!(!encoded.contains('<'));
+        assert!(!encoded.contains('>'));
+        assert!(!encoded.contains('&'));
+        assert!(!encoded.contains('\u{2028}'));
+        assert!(!encoded.contains('\u{2029}'));
+        assert!(!encoded.contains("</script>"));
+        assert!(encoded.contains("\\u003c/script\\u003e"));
+        assert!(encoded.contains("\\u0026"));
+        assert!(encoded.contains("\\u2028"));
+        assert!(encoded.contains("\\u2029"));
+        assert_eq!(decode_js_json_arg(&encoded), evil);
+    }
+
+    #[test]
+    fn build_reply_script_safely_encodes_reply_and_all_live_events() {
+        let trap = "x\u{2028}y\u{2029}z</script>&<>";
+        let reply = json!({ "value": { "accountId": trap } });
+        let sync = json!({ "message": trap });
+        let tr = json!({ "reqId": trap, "type": "error" });
+        let draft = json!({ "reqId": trap, "type": "error" });
+
+        let script =
+            build_reply_script(42, &reply, Some(&sync), Some(&tr), Some(&draft)).expect("script");
+        assert!(script.starts_with("window.__morrowFixtureReply(42, JSON.parse("));
+        assert!(script.contains("window.__morrowFixtureSyncStatus(JSON.parse("));
+        assert!(script.contains("window.__morrowLiveTranslateEvent(JSON.parse("));
+        assert!(script.contains("window.__morrowLiveDraftWriteEvent(JSON.parse("));
+        assert!(!script.contains('<'));
+        assert!(!script.contains('>'));
+        assert!(!script.contains('&'));
+        assert!(!script.contains('\u{2028}'));
+        assert!(!script.contains('\u{2029}'));
+    }
 }
