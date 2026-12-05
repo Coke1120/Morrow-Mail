@@ -288,6 +288,55 @@ On `windows-2022`, WebView2 runs a multi-process Chromium tree sharing mapped `m
 
 </details>
 
+## macOS ARM64 `full` + WKWebView `--smoke` post-`#1058` (`rust@094ac79d`)
+
+2026-12-05 UTC at [rust@094ac79d68ae49176b5adb993db64d3d11c458e0](https://github.com/Coke1120/Morrow-Mail/commit/094ac79d68ae49176b5adb993db64d3d11c458e0) (after `#1058` `4f479188` fixed the macOS `--smoke` Reader close bug), Mac mini (Apple M4, arm64), macOS 27.0.1 (26A434). Node v26.13.1, rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew), Node SQLite 3.54.1, Rust SQLite 3.51.1, Electron 33.4.11 (`node 20.18.3`, `chrome 130.0.6723.191`). `node scripts/bench-rust-baseline.cjs` (`full`) exited 0 across all 12 parity pairs (identical SHA-256 outputs), both Electron launches (`fresh` and `restart`), and `morrow-desktop-macos --smoke`, closing the macOS WKWebView `--smoke` gap recorded at `rust@6aaaa42d`.
+
+| Operation | Node median ms / Root MiB / Tree MiB | Rust or opt-in median ms / Root MiB / Tree MiB | Exact comparison SHA-256 |
+| --- | ---: | ---: | --- |
+| mbox-scan | 139.0 / 81.75 / 81.75 | 142.2 / 85.72 / 85.72 | `bf11ae513f146b6ae13b07e71014d9923a6d63584f38f4c4fa1671df9b554dfa` |
+| mbox-archive | 139.8 / 80.92 / 80.92 | 64.9 / 111.14 / 111.14 | `bf11ae513f146b6ae13b07e71014d9923a6d63584f38f4c4fa1671df9b554dfa` |
+| mbox-frame | 111.7 / 101.41 / 101.41 | 9.2 / 8.08 / 8.08 | `0c5c5cedc1195705d8adce0ddf5e6e917111a132f35edaed0a2a2619a341fcd8` |
+| eml | 134.7 / 66.80 / 66.80 | 137.5 / 66.72 / 66.72 | `a1886592e3bc33a6826159bf2980c213326126735c9cb6cde6a56c0eb2049205` |
+| mime | 107.8 / 56.19 / 56.19 | 5.1 / 2.64 / 2.64 | `7b6984fb12a442f04820038cb4ea78068e8c6f87ed6f86baee1028e92dfa2344` |
+| mime-header | 107.7 / 53.84 / 53.84 | 4.6 / 2.05 / 2.05 | `3d10f1a4f77d9704eec569894e845046b9cb0ea888c509bb1b17b5bc93dab2cf` |
+| zip-crc32 | 130.0 / 65.30 / 65.30 | 40.2 / 1.78 / 1.78 | `1907a55a12ff8df9d2d27cf54032154cf880240884d1935c2fa3fe21c4b4faf3` |
+| sqlite-fts | 93.6 / 46.17 / 46.17 | 5.0 / 3.27 / 3.27 | `7db16197b32b864ab95575cf309faf6cc7b0dc3185327d69dbe06cc9aa92bfdc` |
+| sqlite-search | 261.7 / 94.56 / 94.56 | 63.1 / 9.88 / 9.88 | `7a06b01add118b01def4f2f9aa0d81e23abc1ca71188831421fd0aeb97e51ef8` |
+| morrowj1-replay | 136.9 / 63.69 / 63.69 | 25.9 / 5.11 / 5.11 | `c065a9a56df7e4ffc62b2ad79ef00440fcd070ef6473f421d10400e52dfd8009` |
+| timeline | 320.8 / 91.95 / 91.95 | 100.4 / 7.83 / 7.83 | `47944c2c4514b0e2b00d47f7191ec82871b6b6fc27b5a084dd19d33ee815c2cb` |
+| ipc | 94.2 / 45.38 / 45.38 | 4.1 / 1.98 / 1.98 | `a0e0e25d1ea5871cf5a479f7c66e87c0b852c8730e08ebd7df4f564113d9bda0` |
+
+| Desktop scenario (macOS arm64, `rust@094ac79d`) | Launch / timing | Main / Root RSS | Process-tree RSS | Status |
+| --- | ---: | ---: | ---: | --- |
+| Electron fresh disposable profile | 1,204 ms (`did-finish-load`) | 216,875,008 bytes (206.83 MiB) | 567,967,744 bytes (541.66 MiB) | Passed (Browser/GPU/Utility/2×Tab) |
+| Electron restart of that profile | 747 ms (`did-finish-load`) | 220,807,168 bytes (210.58 MiB) | 580,059,136 bytes (553.19 MiB) | Passed (Browser/GPU/Utility/2×Tab) |
+| Rust WKWebView (`--smoke`) | 663 ms (`loadMs`); Templates 257 ms; wall 3,237 ms | 103,530,496 bytes (98.73 MiB) | 106,168,320 bytes (101.25 MiB) | Passed (`Saved theme applied`, `Rust Templates replies=4`, Reader PDF close) |
+
+On macOS ARM64 (`rust@094ac79d`), `morrow-desktop-macos --smoke` reaches initial navigation in `663 ms` (vs `1,204 ms` Electron fresh / `747 ms` restart) with `101.25 MiB` polled process-tree peak RSS across the launcher and `morrow-webview` child (`5.35×` lower than Electron fresh `541.66 MiB`, noting that macOS WKWebView network/web-content XPC services run outside the `ps` parent-PID descendant tree).
+
+<details>
+<summary>Exact macOS full JSONL receipt (rust@094ac79d)</summary>
+
+```jsonl
+{"mode":"full","revision":"094ac79d68ae49176b5adb993db64d3d11c458e0","host":{"platform":"darwin","arch":"arm64","cpu":"Apple M4","node":"v26.13.1","nodeSqlite":"3.54.1","rustSqlite":"3.51.1","rustc":"rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)","os":"27.0.1","osBuild":"26A434"},"fixture":{"mboxMessages":10000,"sqliteRows":10000,"sqliteBytes":466944,"searchRows":10000,"searchBytes":21176320,"searchQueries":9,"morrowJ1Frames":20,"morrowJ1Rows":10000,"morrowJ1Bytes":297785,"zipEntries":16,"zipEntryBytes":1048576,"timelineRequests":128,"archiveRequestBytes":4330907,"bytes":{"mbox-scan":1130000,"mbox-frame":4400000,"eml":110074,"mime":262144,"mime-header":51008,"zip-crc32":16777216,"timeline":1708673,"sqlite-fts":107,"sqlite-search":43853}}}
+{"name":"mbox-scan","sha256":"bf11ae513f146b6ae13b07e71014d9923a6d63584f38f4c4fa1671df9b554dfa","node":[[138.8,87572480],[139.2,85721088],[139,84574208]],"rust":[[174.2,88866816],[140.7,90095616],[142.2,89882624]],"nodeTreeRss":[87572480,85721088,84574208],"rustTreeRss":[88866816,90095616,89882624]}
+{"name":"mbox-archive","sha256":"bf11ae513f146b6ae13b07e71014d9923a6d63584f38f4c4fa1671df9b554dfa","node":[[139.8,85278720],[138.2,83525632],[140,84852736]],"rust":[[124,116490240],[64.9,116539392],[64.5,116572160]],"nodeTreeRss":[85278720,83525632,84852736],"rustTreeRss":[116490240,116539392,116572160]}
+{"name":"mbox-frame","sha256":"0c5c5cedc1195705d8adce0ddf5e6e917111a132f35edaed0a2a2619a341fcd8","node":[[112.1,106233856],[111.7,106381312],[111.3,106332160]],"rust":[[33.9,8470528],[8.2,8470528],[9.2,8470528]],"nodeTreeRss":[106233856,106381312,106332160],"rustTreeRss":[8470528,8470528,8470528]}
+{"name":"eml","sha256":"a1886592e3bc33a6826159bf2980c213326126735c9cb6cde6a56c0eb2049205","node":[[134.7,69730304],[133.4,70041600],[136,70074368]],"rust":[[167,69959680],[137.5,69844992],[133,69992448]],"nodeTreeRss":[69730304,70041600,70074368],"rustTreeRss":[69959680,69844992,69992448]}
+{"name":"mime","sha256":"7b6984fb12a442f04820038cb4ea78068e8c6f87ed6f86baee1028e92dfa2344","node":[[110.2,59375616],[107,58720256],[107.8,58916864]],"rust":[[27.8,2768896],[5.1,2768896],[4.6,2768896]],"nodeTreeRss":[59375616,58720256,58916864],"rustTreeRss":[2768896,2768896,2768896]}
+{"name":"mime-header","sha256":"3d10f1a4f77d9704eec569894e845046b9cb0ea888c509bb1b17b5bc93dab2cf","node":[[107.3,56459264],[107.7,56541184],[109.8,56180736]],"rust":[[4.5,2146304],[4.6,2129920],[4.8,2146304]],"nodeTreeRss":[56459264,56541184,56180736],"rustTreeRss":[2146304,2129920,2146304]}
+{"name":"zip-crc32","sha256":"1907a55a12ff8df9d2d27cf54032154cf880240884d1935c2fa3fe21c4b4faf3","node":[[130.3,68550656],[129.7,68468736],[130,68304896]],"rust":[[64.9,1867776],[38.6,1867776],[40.2,1867776]],"nodeTreeRss":[68550656,68468736,68304896],"rustTreeRss":[1867776,1867776,1867776]}
+{"name":"sqlite-fts","sha256":"7db16197b32b864ab95575cf309faf6cc7b0dc3185327d69dbe06cc9aa92bfdc","node":[[93.6,48414720],[93.8,48545792],[93.1,48414720]],"rust":[[5.2,3407872],[5,3424256],[4.8,3424256]],"nodeTreeRss":[48414720,48545792,48414720],"rustTreeRss":[3407872,3424256,3424256]}
+{"name":"sqlite-search","sha256":"7a06b01add118b01def4f2f9aa0d81e23abc1ca71188831421fd0aeb97e51ef8","node":[[266.3,99074048],[260.4,99336192],[261.7,99155968]],"rust":[[112.1,10354688],[62.6,10354688],[63.1,10338304]],"nodeTreeRss":[99074048,99336192,99155968],"rustTreeRss":[10354688,10354688,10338304]}
+{"name":"morrowj1-replay","sha256":"c065a9a56df7e4ffc62b2ad79ef00440fcd070ef6473f421d10400e52dfd8009","node":[[135,67059712],[136.9,66781184],[141.3,66551808]],"rust":[[25.5,5357568],[25.9,5341184],[26.3,5373952]],"nodeTreeRss":[67059712,66781184,66551808],"rustTreeRss":[5357568,5341184,5373952]}
+{"name":"timeline","sha256":"47944c2c4514b0e2b00d47f7191ec82871b6b6fc27b5a084dd19d33ee815c2cb","node":[[341.3,115703808],[317.6,95043584],[320.8,96419840]],"rust":[[128.6,8208384],[100.4,8224768],[98.7,8126464]],"nodeTreeRss":[115703808,95043584,96419840],"rustTreeRss":[8208384,8224768,8126464]}
+{"name":"ipc","sha256":"a0e0e25d1ea5871cf5a479f7c66e87c0b852c8730e08ebd7df4f564113d9bda0","node":[[93.7,47415296],[94.6,47726592],[94.2,47579136]],"rust":[[31.7,2080768],[3.9,2064384],[4.1,2080768]],"nodeTreeRss":[47415296,47726592,47579136],"rustTreeRss":[2080768,2064384,2080768]}
+{"desktop":{"electron":[{"profile":"fresh","loadMs":1204,"mainRssBytes":216875008,"processes":[{"type":"Browser","workingSetKiB":211792},{"type":"GPU","workingSetKiB":75216},{"type":"Utility","workingSetKiB":44432},{"type":"Tab","workingSetKiB":93040},{"type":"Tab","workingSetKiB":130176}],"versions":{"electron":"33.4.11","node":"20.18.3","chrome":"130.0.6723.191"},"processTreeRssBytes":567967744},{"profile":"restart","loadMs":747,"mainRssBytes":220807168,"processes":[{"type":"Browser","workingSetKiB":215632},{"type":"GPU","workingSetKiB":82560},{"type":"Utility","workingSetKiB":44384},{"type":"Tab","workingSetKiB":93088},{"type":"Tab","workingSetKiB":130800}],"versions":{"electron":"33.4.11","node":"20.18.3","chrome":"130.0.6723.191"},"processTreeRssBytes":580059136}],"native":{"loadMs":663,"templatesMs":257,"elapsedMs":3237,"rssBytes":103530496,"processTreeRssBytes":106168320}}}
+```
+
+</details>
+
 ## Coverage at the pinned revision
 
 | #874 surface | Merged slices at the pin | Coverage and gap |
@@ -301,4 +350,4 @@ On `windows-2022`, WebView2 runs a multi-process Chromium tree sharing mapped `m
 | Bot, CLI and MCP | [#922](https://github.com/Coke1120/Morrow-Mail/pull/922), [#939](https://github.com/Coke1120/Morrow-Mail/pull/939), [#946](https://github.com/Coke1120/Morrow-Mail/pull/946), [#1012](https://github.com/Coke1120/Morrow-Mail/pull/1012), [#1016](https://github.com/Coke1120/Morrow-Mail/pull/1016), [#1020](https://github.com/Coke1120/Morrow-Mail/pull/1020) | Rust negotiation, standalone client, synthetic tool preview and HTTP boundary. Released end-to-end behavior without separately installed Node requires verification. |
 | Distribution | [#932](https://github.com/Coke1120/Morrow-Mail/pull/932), [#935](https://github.com/Coke1120/Morrow-Mail/pull/935), [#938](https://github.com/Coke1120/Morrow-Mail/pull/938), [#941](https://github.com/Coke1120/Morrow-Mail/pull/941), [#999](https://github.com/Coke1120/Morrow-Mail/pull/999) | macOS ARM64 ZIP and Windows x64 NSIS development fixtures and upgrade probes. Production install, signed updates and rollback, portable replacement and dependency audit remain open. |
 
-Re-run the same workload on both sides when promoting a slice. Cross-platform (`darwin/arm64` and `win32/x64`), `100k` synthetic heavy-mail, and process-tree RSS baselines are now recorded; remaining product performance acceptance needs resolving the upstream macOS `morrow-desktop-macos --smoke` Reader PDF hang (`#1044`), matched real multi-account desktop profiles, identical interactive UI flows on both hosts, and full packaged release acceptance.
+Re-run the same workload on both sides when promoting a slice. Cross-platform (`darwin/arm64` and `win32/x64`), `100k` synthetic heavy-mail, process-tree RSS, and both native desktop `--smoke` runs (`morrow-desktop-windows` WebView2 and `morrow-desktop-macos` WKWebView post-`#1058`) are now recorded; remaining product performance acceptance needs matched real multi-account desktop profiles, identical interactive UI flows on both hosts, and full packaged release acceptance.
