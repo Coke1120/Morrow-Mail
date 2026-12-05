@@ -1,0 +1,19 @@
+[package]
+name = "morrow-sqlite-fts"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+# Match the Unicode 15.1 tables shipped with Electron 33.
+icu_casemap = "~1.5.0"
+icu_locid = "~1.5.0"
+icu_properties = "~1.5.0"
+morrow-mail-storage = { path = "../mail-storage" }
+unicode-normalization = "=0.1.23"
+
+[dev-dependencies]
+rusqlite = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
