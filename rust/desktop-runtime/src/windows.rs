@@ -51,7 +51,7 @@ fn text_number(text: &str) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
-fn number(value: &Value) -> f64 {
+pub(crate) fn number(value: &Value) -> f64 {
     match value {
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
         Value::Null => 0.0,

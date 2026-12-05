@@ -3,7 +3,10 @@
 use std::io;
 
 use jiff::Timestamp;
-use morrow_desktop_runtime::{cron, diagnostics, paths, quit, settings, windows};
+use morrow_desktop_runtime::{
+    compose_window, cron, diagnostics, mail_list_table, paths, private_checklist, quit,
+    reader_window, settings, translate_window, windows,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -125,6 +128,113 @@ fn run(row: &Value) -> Value {
         "eventLoop" => {
             let n = |key| row[key].as_f64().unwrap_or(f64::NAN);
             diagnostics::event_loop(n("mean"), n("p99"), n("max"))
+        }
+        "readerWindow" => json!({
+            "title": reader_window::reader_window_title(row["subject"].as_str()),
+            "seed": match reader_window::sanitize_reader_seed(&row["seed"]) {
+                Ok(seed) => json!({ "ok": true, "seed": seed }),
+                Err(error) => json!({ "ok": false, "error": error }),
+            },
+            "bounds": reader_window::reader_window_bounds(
+                row.get("parent").filter(|v| !v.is_null()),
+                row["index"].as_f64().unwrap_or(0.0),
+                &row["saved"],
+                &row["displays"],
+            ),
+            "canonical": reader_window::canonical_reader_bounds(&row["bounds"], &row["originShift"]),
+            "pair": reader_window::reader_pair_bounds(
+                &read(&row["pairLeft"]),
+                &read(&row["pairRight"]),
+                &read(&row["pairArea"]),
+            ),
+        }),
+        "composeWindow" => {
+            let work_area: Option<reader_window::ReaderRect> =
+                row.get("workArea").filter(|v| !v.is_null()).map(read);
+            json!({
+                "title": compose_window::compose_window_title(&row["seed"]),
+                "seed": match compose_window::sanitize_compose_seed(&row["seed"]) {
+                    Ok(seed) => json!({ "ok": true, "seed": seed }),
+                    Err(error) => json!({ "ok": false, "error": error }),
+                },
+                "bounds": compose_window::compose_window_bounds(
+                    row.get("parent").filter(|v| !v.is_null()),
+                    row["index"].as_f64().unwrap_or(0.0),
+                    work_area.as_ref(),
+                ),
+            })
+        }
+        "translateWindow" => {
+            let mut reg = translate_window::TranslateRegistry::default();
+            let opened = reg.open(1, &row["seed"]);
+            let snapshots = if opened.is_ok() {
+                let mut list = vec![reg.pull_seed(1).unwrap()];
+                for ev in row["events"].as_array().into_iter().flatten() {
+                    if let Some(update) = reg.report(ev) {
+                        list.push(json!({ "title": update.title, "snapshot": update.snapshot }));
+                    }
+                }
+                list
+            } else {
+                vec![]
+            };
+            json!({
+                "title": translate_window::translate_window_title(
+                    row["subject"].as_str(),
+                    row["language"].as_str(),
+                ),
+                "seed": match translate_window::sanitize_translate_seed(&row["seed"]) {
+                    Ok(seed) => json!({ "ok": true, "seed": seed }),
+                    Err(error) => json!({ "ok": false, "error": error }),
+                },
+                "bounds": translate_window::translate_window_bounds(
+                    row.get("parent").filter(|v| !v.is_null()),
+                    row["index"].as_f64().unwrap_or(0.0),
+                ),
+                "snapshots": snapshots,
+            })
+        }
+        "mailListTable" => {
+            let (reply, text) = mail_list_table::copy_mail_list_table(&row["rows"], |target| {
+                let epoch = target
+                    .get("bodyEpoch")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-1);
+                if epoch < 0 {
+                    return String::new();
+                }
+                let acct = target["accountId"].as_str().unwrap_or_default();
+                let msg = target["messageId"].as_str().unwrap_or_default();
+                if acct.is_empty() || msg.is_empty() {
+                    String::new()
+                } else {
+                    format!("morrow-message://open/v1/{acct}/{msg}/{epoch}")
+                }
+            });
+            json!({ "reply": reply, "text": text })
+        }
+        "privateChecklist" => {
+            let mut items: Vec<private_checklist::ChecklistItem> = Vec::new();
+            let mut next_idx = 0u64;
+            let mut results = Vec::new();
+            for params in row["actions"].as_array().into_iter().flatten() {
+                let res = private_checklist::parse_action(params).and_then(|action| {
+                    private_checklist::apply_action(items.clone(), action, || {
+                        next_idx += 1;
+                        format!("00000000-0000-4000-8000-{next_idx:012}")
+                    })
+                });
+                match res {
+                    Ok(updated) => {
+                        items = updated;
+                        results.push(json!({ "ok": true, "items": items }));
+                    }
+                    Err(message) => {
+                        results.push(json!({ "ok": false, "message": message }));
+                    }
+                }
+            }
+            json!(results)
         }
         _ => panic!("unknown fixture operation"),
     }

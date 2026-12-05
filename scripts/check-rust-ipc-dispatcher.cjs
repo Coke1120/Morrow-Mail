@@ -175,6 +175,111 @@ async function check(decide) {
   const bytes = Buffer.from("%PDF-fixture");
   const preview = bind("receiptPdf", { handlers: { receiptPdf: { invoke: () => bytes } } });
   assert.equal(await preview.ipc.invoke(preview.event, "receipt-pdf:bytes"), bytes);
+
+  // Exercise Rust EventBus (27 subscriptions, disposer, navigation cleanup, broadcast queue).
+  const mainDoc = (await decide({ request: "bindDocument", window: "main" })).documentId;
+  const readerDoc = (await decide({ request: "bindDocument", window: "reader" })).documentId;
+  const setupDoc = (await decide({ request: "bindDocument", window: "aiSetup" })).documentId;
+  assert.equal((await decide({ request: "subscribe", documentId: setupDoc, channel: "mail:bodyUpdated" })).rejection, "unsupportedChannel");
+  assert.equal((await decide({ request: "subscribe", documentId: mainDoc, channel: "mail:unknown" })).rejection, "unsupportedChannel");
+
+  const subs = [];
+  for (const channel of events) {
+    const sub = await decide({ request: "subscribe", documentId: mainDoc, channel });
+    assert.ok(Number.isInteger(sub.subscriptionId), channel);
+    subs.push([channel, sub.subscriptionId]);
+  }
+  const readerSub = (await decide({ request: "subscribe", documentId: readerDoc, channel: "mail:bodyUpdated" })).subscriptionId;
+  assert.equal((await decide({ request: "unsubscribe", documentId: mainDoc, subscriptionId: subs[0][1] })).unsubscribed, true);
+  assert.equal((await decide({ request: "publish", channel: "mail:bodyUpdated", data: { id: "m1" } })).queued, 2);
+  const mainEvents = (await decide({ request: "drain", documentId: mainDoc })).events;
+  const readerEvents = (await decide({ request: "drain", documentId: readerDoc })).events;
+  assert.equal(mainEvents.length, 1);
+  assert.equal(mainEvents[0].channel, "mail:bodyUpdated");
+  assert.equal(readerEvents.length, 1);
+  assert.equal(readerEvents[0].subscriptionId, readerSub);
+
+  assert.deepEqual(await decide({ request: "navigateDocument", documentId: mainDoc }), { navigated: true, generation: 1 });
+  assert.equal((await decide({ request: "publish", documentId: mainDoc, channel: "host:updateState", data: { state: "idle" } })).queued, 0);
+  assert.equal((await decide({ request: "disposeDocument", documentId: readerDoc })).disposed, true);
+  assert.equal((await decide({ request: "subscribe", documentId: readerDoc, channel: "reader:openFailed" })).rejection, "unsupportedChannel");
+
+  // Exercise Rust dedicated method summary, payload contracts & domain router convergence.
+  const summary = await decide({ request: "inspectDedicated" });
+  assert.equal(summary.renderer.length, 15);
+  assert.equal(summary.aiSetupCount, 15);
+  assert.equal(summary.receiptPdfCount, 4);
+  const dedicatedNames = Object.keys(renderer.api).filter(name => name !== "invoke" && name !== "on");
+  assert.deepEqual(summary.renderer.map(entry => entry.method), dedicatedNames);
+  for (const entry of summary.renderer) {
+    assert.equal(entry.owner, owner.get(entry.channel) || "bus", `dedicated owner for ${entry.method} (${entry.channel})`);
+  }
+
+  assert.deepEqual(
+    await decide({ request: "inspectDedicated", window: "main", operation: "send", channel: "app:quitScheduledShown", arg: { nonce: "q1" } }),
+    { owner: "main", detail: { nonce: "q1" } },
+  );
+  assert.deepEqual(
+    await decide({ request: "inspectDedicated", window: "main", operation: "send", channel: "app:quitScheduledChoice", arg: { nonce: "q1", choice: "view" } }),
+    { owner: "main", detail: { nonce: "q1", choice: "view" } },
+  );
+  assert.equal(
+    (await decide({ request: "inspectDedicated", window: "main", operation: "send", channel: "app:quitScheduledChoice", arg: { nonce: "", choice: "quit" } })).rejection,
+    "invalidPayload",
+  );
+  assert.deepEqual(
+    await decide({ request: "inspectDedicated", window: "compose", operation: "send", channel: "compose:allowClose", argc: 0 }),
+    { owner: "compose", detail: null },
+  );
+  assert.deepEqual(
+    await decide({ request: "inspectDedicated", window: "reader", operation: "invoke", channel: "reader:arrangePair", argc: 0 }),
+    { owner: "reader", detail: null },
+  );
+  assert.deepEqual(
+    await decide({ request: "inspectDedicated", window: "translate", operation: "invoke", channel: "translate:report", arg: { reqId: "tr1", type: "done" } }),
+    { owner: "translate", detail: null },
+  );
+  assert.deepEqual(
+    await decide({ request: "inspectDedicated", window: "main", operation: "invoke", channel: "mail-list:copyAsTable", arg: [] }),
+    { owner: "main", detail: null },
+  );
+  assert.deepEqual(
+    await decide({ request: "inspectDedicated", window: "reader", operation: "invoke", channel: "reader:privateChecklist", arg: { action: "list" } }),
+    { owner: "reader", detail: null },
+  );
+
+  const tplOk = await decide({ request: "inspectDomain", channel: "mail:listTemplates", payload: { accountId: "acc-1" } });
+  assert.equal(tplOk.admitted, true);
+  assert.equal(tplOk.contract.ok, true);
+  const tplErr = await decide({ request: "inspectDomain", channel: "mail:listTemplates", payload: {} });
+  assert.equal(tplErr.contract.success, false);
+  assert.equal(tplErr.contract.error.code, "template_mailbox");
+
+  const attOk = await decide({
+    request: "inspectDomain", channel: "mail:previewAttachmentData",
+    payload: { accountId: "acc-1", emailId: "m-1", attachmentId: "att-1" },
+    seed: { accountId: "acc-1", messageId: "m-1" },
+  });
+  assert.equal(attOk.admitted, true);
+  assert.equal(attOk.contract.ok, true);
+  const attBad = await decide({
+    request: "inspectDomain", channel: "mail:previewAttachmentData",
+    payload: { accountId: "acc-1", emailId: "m-1", attachmentId: "att-1", extra: true },
+  });
+  assert.equal(attBad.contract.error.code, "invalid");
+
+  const bot = await decide({
+    request: "inspectDomain", channel: "bot:getAccess",
+    payload: { accounts: [{ accountId: "syn-1", email: "syn@example.invalid", displayName: "Syn" }] },
+  });
+  assert.equal(bot.admitted, true);
+  assert.equal(bot.contract.snapshot.bindHost, "127.0.0.1");
+  assert.equal(bot.contract.snapshot.port, 47831);
+  assert.equal(bot.contract.snapshot.accounts[0].accountId, "syn-1");
+
+  for (const closed of ["mail:connectImapSmtp", "mail:oauthStatus", "mail:send", "mail:delete", "host:aiTest", "bot:mintGrant"]) {
+    assert.equal((await decide({ request: "inspectDomain", channel: closed })).admitted, false, closed);
+  }
   console.log("Rust dispatcher matches 283 invokes, 27 events and 15/15/4 dedicated methods across six window roles.");
 }
 
