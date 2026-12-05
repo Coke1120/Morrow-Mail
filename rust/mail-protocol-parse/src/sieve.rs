@@ -82,11 +82,15 @@ pub fn parse_vacation(script: &str) -> Option<Vacation> {
         subject = text;
         rest = tail.strip_prefix(' ')?;
     }
-    let message = if let Some(text) = rest.strip_prefix("text:\n") {
+    let message = if let Some(text) = rest
+        .strip_prefix("text:")
+        .filter(|text| text.starts_with('\n'))
+    {
         let (message, tail) = text.split_once("\n.\n;")?;
         if tail != "\n" {
             return None;
         }
+        let message = message.strip_prefix('\n').unwrap_or(message);
         let message = message.strip_suffix('\n').unwrap_or(message);
         message
             .split('\n')

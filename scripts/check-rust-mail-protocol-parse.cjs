@@ -69,6 +69,7 @@ async function main() {
     ['dot-stuffed Unicode', buildVacation({ message: '外出\n.\n..\n謝謝\n' })],
     ['CRLF scheduled script', buildVacation({ start: '2026-12-05T00:00:00.000Z', end: '2026-12-06T08:00:00.000Z', useDate: true, message: 'Away' }).replaceAll('\n', '\r\n')],
     ['end only', buildVacation({ end: '2026-12-06T00:00:00.000Z', useDate: true, message: 'Away' })],
+    ['empty multiline reply with immediate terminator', 'require ["vacation"];\nvacation :days 1 text:\n.\n;\n'],
     ['unterminated quote', 'require ["vacation"];\nvacation :days 1 "away;\n'],
     ['unrecognized extra command', buildVacation({ message: 'Away' }) + 'discard;\n'],
     ['unknown server timezone', buildVacation({ start: '2026-12-05', useDate: true, message: 'Away' }).replace(' :zone "+0000"', '')],
