@@ -1263,6 +1263,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tao",
  "tempfile",
  "unicode-normalization",

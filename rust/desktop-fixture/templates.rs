@@ -205,6 +205,19 @@ impl Desktop {
                 Err("Unknown fixture message")
             }
             "mail:openEmail" => self.open_email(payload, true),
+            "mail:readCachedBody"
+                if self
+                    .isolated_mail
+                    .as_ref()
+                    .is_some_and(isolated_mail::IsolatedMail::is_checkpoint) =>
+            {
+                if payload["accountId"] != seed["accountId"]
+                    || payload["emailId"] != seed["messageId"]
+                {
+                    return Err("Unknown fixture message");
+                }
+                self.invoke(request)
+            }
             "mail:previewAttachmentData" if self.dev_profile.is_some() => {
                 let result = self.preview_attachment(seed, payload);
                 Ok(match result {
@@ -296,6 +309,9 @@ impl Desktop {
             match request.channel.as_str() {
                 "mail:listAccounts" | "mail:listFromCache" | "mail:search" | "mail:searchLocal" => {
                     return mail.invoke(&request.channel, payload).map(success);
+                }
+                "mail:readCachedBody" if mail.is_checkpoint() => {
+                    return mail.invoke(&request.channel, payload);
                 }
                 "mail:listThreadMessages" if mail.is_checkpoint() => {
                     return mail.invoke(&request.channel, payload).map(success);
