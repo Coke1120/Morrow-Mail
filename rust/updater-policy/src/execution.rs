@@ -84,19 +84,58 @@ struct DirIdentity {
     ino: u64,
 }
 
-fn normalized_canonical(path: &Path) -> std::io::Result<PathBuf> {
-    let canonical = fs::canonicalize(path)?;
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
-        let text = canonical.to_string_lossy();
-        let target_text = path.to_string_lossy();
-        if let Some(stripped) = text.strip_prefix(r"\\?\") {
-            if !target_text.starts_with(r"\\?\") {
-                return Ok(PathBuf::from(stripped));
-            }
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
         }
     }
-    Ok(canonical)
+    meta.file_type().is_symlink()
+}
+
+#[cfg(not(windows))]
+fn normalized_canonical(path: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(path)
+}
+
+fn verify_unaliased_dir(path: &Path) -> io::Result<fs::Metadata> {
+    let lstat = fs::symlink_metadata(path)?;
+    if is_reparse_or_symlink(&lstat) || !lstat.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory is a symlink or non-directory",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        for ancestor in path.ancestors() {
+            if ancestor.parent().is_none() {
+                break;
+            }
+            let meta = fs::symlink_metadata(ancestor)?;
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ancestor directory is a symlink or reparse point",
+                ));
+            }
+        }
+        let _ = fs::canonicalize(path)?;
+    }
+    #[cfg(not(windows))]
+    {
+        let canonical = normalized_canonical(path)?;
+        if canonical != path {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory path traverses a symlink",
+            ));
+        }
+    }
+    Ok(lstat)
 }
 
 pub fn ensure_clean_path(path: &Path) -> Result<()> {
@@ -137,20 +176,16 @@ fn current_process_uid(dir: &Path) -> Result<u32> {
 
 fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
     ensure_clean_path(parent)?;
-    let lstat = fs::symlink_metadata(parent).map_err(|_| INVALID_STAGING_LOCATION)?;
-    if lstat.file_type().is_symlink() || !lstat.is_dir() {
-        return Err(Error::coded(
-            "Symlinked installation parent is unsupported. Use Show downloaded update for manual installation; no system permissions will be changed.",
-            "UPDATE_MANUAL_LOCATION",
-        ));
-    }
-    let canonical = normalized_canonical(parent).map_err(|_| INVALID_STAGING_LOCATION)?;
-    if canonical != parent {
-        return Err(Error::coded(
-            "Symlinked installation parent is unsupported. Use Show downloaded update for manual installation; no system permissions will be changed.",
-            "UPDATE_MANUAL_LOCATION",
-        ));
-    }
+    let lstat = verify_unaliased_dir(parent).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidInput {
+            Error::coded(
+                "Symlinked installation parent is unsupported. Use Show downloaded update for manual installation; no system permissions will be changed.",
+                "UPDATE_MANUAL_LOCATION",
+            )
+        } else {
+            INVALID_STAGING_LOCATION
+        }
+    })?;
 
     #[cfg(unix)]
     {
@@ -209,7 +244,7 @@ fn validate_target_and_staging_paths(
 fn ensure_private_dir(dir: &Path, expected_uid: u32) -> Result<()> {
     ensure_clean_path(dir)?;
     let meta = fs::symlink_metadata(dir).map_err(|_| UNSAFE_STAGING_PERMS)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
         return Err(UNSAFE_STAGING_PERMS);
     }
     #[cfg(unix)]
@@ -226,7 +261,7 @@ fn ensure_private_dir(dir: &Path, expected_uid: u32) -> Result<()> {
 fn ensure_private_file(file: &Path, expected_uid: u32, max_bytes: u64) -> Result<fs::Metadata> {
     ensure_clean_path(file)?;
     let meta = fs::symlink_metadata(file).map_err(|_| UNSAFE_STAGING_PERMS)?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > max_bytes {
         return Err(UNSAFE_STAGING_PERMS);
     }
     #[cfg(unix)]
@@ -243,7 +278,7 @@ fn ensure_private_file(file: &Path, expected_uid: u32, max_bytes: u64) -> Result
 fn open_regular_file_nofollow(path: &Path) -> Result<(File, fs::Metadata)> {
     ensure_clean_path(path)?;
     let lmeta = fs::symlink_metadata(path).map_err(|_| UNSAFE_PATH)?;
-    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+    if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
         return Err(UNSAFE_PATH);
     }
 
@@ -272,11 +307,11 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_clean_path(path)?;
     let parent = path.parent().ok_or(UNSAFE_PATH)?;
     let parent_meta = fs::symlink_metadata(parent).map_err(|_| UNSAFE_PATH)?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+    if is_reparse_or_symlink(&parent_meta) || !parent_meta.is_dir() {
         return Err(UNSAFE_PATH);
     }
     if let Ok(existing) = fs::symlink_metadata(path) {
-        if existing.file_type().is_symlink() {
+        if is_reparse_or_symlink(&existing) {
             return Err(UNSAFE_PATH);
         }
     }
@@ -393,14 +428,7 @@ pub fn verify_artifact_file(path: &Path, manifest: &Manifest) -> Result<()> {
 
 fn capture_dir_identity(path: &Path) -> Result<DirIdentity> {
     ensure_clean_path(path)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| IDENTITY_CHANGED)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(IDENTITY_CHANGED);
-    }
-    let canonical = normalized_canonical(path).map_err(|_| IDENTITY_CHANGED)?;
-    if canonical != path {
-        return Err(IDENTITY_CHANGED);
-    }
+    let meta = verify_unaliased_dir(path).map_err(|_| IDENTITY_CHANGED)?;
     Ok(DirIdentity {
         #[cfg(unix)]
         dev: meta.dev(),
@@ -979,7 +1007,7 @@ pub fn recover_interrupted_swap(
 
     let backup = staging.join("previous.app");
     let backup_meta = fs::symlink_metadata(&backup).map_err(|_| RECOVERY_REQUIRED)?;
-    if backup_meta.file_type().is_symlink() || !backup_meta.is_dir() {
+    if is_reparse_or_symlink(&backup_meta) || !backup_meta.is_dir() {
         return Err(RECOVERY_REQUIRED);
     }
     assert_absent(target).map_err(|_| RECOVERY_REQUIRED)?;
@@ -1044,7 +1072,7 @@ where
 
     let mut resume_offset: u64 = 0;
     if let Ok(meta) = fs::symlink_metadata(&staging) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if is_reparse_or_symlink(&meta) || !meta.is_dir() {
             return Err(UNSAFE_STAGING_PERMS);
         }
         ensure_private_dir(&staging, uid)?;
@@ -1066,7 +1094,7 @@ where
 
         let part_path = staging.join("artifact.part");
         if let Ok(part_meta) = fs::symlink_metadata(&part_path) {
-            if part_meta.file_type().is_symlink() || !part_meta.is_file() {
+            if is_reparse_or_symlink(&part_meta) || !part_meta.is_file() {
                 return Err(UNSAFE_STAGING_PERMS);
             }
             ensure_private_file(&part_path, uid, manifest.size())?;

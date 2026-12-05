@@ -16,6 +16,8 @@ const shards = {
       run("check-rust-desktop-windows-live.cjs", 0);
       run("check-rust-windows-package-mcp.cjs", 0);
     }
+    run("check-rust-secrets-store.cjs", 0);
+    run("check-rust-updater-policy.cjs", 0);
     run("check-boot-path.js", 0, ["--inline-checks"]);
   },
 };
