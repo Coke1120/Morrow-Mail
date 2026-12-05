@@ -90,7 +90,7 @@ Previously `mac.identity: null` made electron-builder 25.1.8 return before signi
 
 Ad hoc signing provides local integrity only. It is **not Developer ID signing or notarization**, and does not establish Gatekeeper trust. Do not remove quarantine or disable protections to validate this change.
 
-The macOS pack hook builds `morrow-mime-decode` for the bundle architecture with Cargo and includes it and the Rust standard library notices under `Contents/Resources/morrow-rust/` before signing. Install Cargo, the Rust standard library documentation and the Rust target for the architecture you package.
+The macOS pack hook builds `morrow-mime-decode` for the bundle architecture with Cargo and includes it and the Rust standard library notices under `Contents/Resources/morrow-rust/` before signing. Install Cargo and the Rust target for the architecture you package. If the Rustup toolchain omits the standard library documentation, packaging installs its `rust-docs` component to collect the notices.
 
 Packaged Windows and macOS Electron prefer the bundled MIME helper for supported MIME bodies and encoded headers. Set `MORROW_RUST_MIME_DECODE` to an absolute executable path to override it, or to an empty value to use JavaScript. Missing helpers, unsuccessful or invalid responses, and unsupported inputs use the existing JavaScript decoder. Source runs use JavaScript unless an absolute helper path is set.
 

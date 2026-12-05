@@ -1,9 +1,9 @@
 "use strict";
 
 const { execFileSync } = require("node:child_process");
-const { copyFileSync, cpSync, mkdirSync, rmSync } = require("node:fs");
+const { copyFileSync, mkdirSync, rmSync } = require("node:fs");
 const { join, resolve } = require("node:path");
-const { parseCargoBuild, copyCrateLicenses } = require("./rust-crate-licenses");
+const { parseCargoBuild, copyCrateLicenses, copyRustStandardLibraryNotices } = require("./rust-crate-licenses");
 
 if (process.platform === "win32") {
   const root = resolve(__dirname, "..");
@@ -27,10 +27,5 @@ if (process.platform === "win32") {
     const { artifacts } = parseCargoBuild(output);
     copyCrateLicenses(run, shared, target, artifacts, licenses);
   }
-  const sysroot = execFileSync("rustc", ["--print", "sysroot"], { cwd: root, encoding: "utf8" }).trim();
-  const rustDocs = join(sysroot, "share", "doc", "rust");
-  const notices = join(resources, "rust-standard-library");
-  mkdirSync(notices, { recursive: true });
-  copyFileSync(join(rustDocs, "COPYRIGHT-library.html"), join(notices, "COPYRIGHT-library.html"));
-  cpSync(join(rustDocs, "licenses"), join(notices, "licenses"), { recursive: true });
+  copyRustStandardLibraryNotices(root, join(resources, "rust-standard-library"));
 }
