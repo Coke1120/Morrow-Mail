@@ -10,10 +10,13 @@ use std::{
 const SETTINGS: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 4096;
 
+pub const ISOLATED_MAIL_FLAG: &str = "--isolated-mail-profile";
+
 pub enum LaunchMode {
     Default,
     Smoke,
     DevProfile(PathBuf),
+    IsolatedMail(PathBuf),
 }
 
 impl LaunchMode {
@@ -24,6 +27,10 @@ impl LaunchMode {
             (Some(flag), Some(dir), None) if flag == "--dev-profile" => {
                 let path = PathBuf::from(dir);
                 path.is_absolute().then_some(Self::DevProfile(path))
+            }
+            (Some(flag), Some(dir), None) if flag == ISOLATED_MAIL_FLAG => {
+                let path = PathBuf::from(dir);
+                path.is_absolute().then_some(Self::IsolatedMail(path))
             }
             _ => None,
         }
@@ -196,7 +203,7 @@ pub fn open_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
     let invalid_path = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--dev-profile needs an absolute morrow-dev-profile-* child of the OS temporary directory",
+            "--dev-profile and --isolated-mail-profile need an absolute morrow-dev-profile-* child of the OS temporary directory",
         )
     };
     let name = match directory.strip_prefix(&temp).map(Path::components) {
@@ -232,6 +239,14 @@ pub fn open_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
             | "cached-mail.sqlite-journal"
             | "cached-mail.sqlite-wal"
             | "cached-mail.sqlite-shm"
+            | "mail.sqlite"
+            | "mail.sqlite-journal"
+            | "mail.sqlite-wal"
+            | "mail.sqlite-shm"
+            | "mail.sqlite.journal"
+            | "mail.sqlite.journal.pending"
+            | "mail.sqlite.live"
+            | "mail.sqlite.tmp"
     ) {
         return Err(invalid_file(filename));
     }

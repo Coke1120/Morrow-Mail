@@ -1,5 +1,5 @@
 use crate::{
-    dev_profile::LaunchMode,
+    dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
@@ -209,13 +209,15 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --dev-profile DIRECTORY], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
+    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
     let executable = env::current_exe()?;
     let mut args = env::args_os().skip(1).peekable();
-    let explicit_root = if args
-        .peek()
-        .is_some_and(|arg| arg != "--smoke" && arg != "--dev-profile" && arg != STARTUP_UPGRADE)
-    {
+    let explicit_root = if args.peek().is_some_and(|arg| {
+        arg != "--smoke"
+            && arg != "--dev-profile"
+            && arg != ISOLATED_MAIL_FLAG
+            && arg != STARTUP_UPGRADE
+    }) {
         args.next().map(PathBuf::from)
     } else {
         None
@@ -227,7 +229,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let mode = LaunchMode::parse(args).ok_or(USAGE)?;
-    if upgrade.is_some() && (!packaged || matches!(mode, LaunchMode::DevProfile(_))) {
+    if upgrade.is_some()
+        && (!packaged
+            || matches!(
+                mode,
+                LaunchMode::DevProfile(_) | LaunchMode::IsolatedMail(_)
+            ))
+    {
         return Err(USAGE.into());
     }
     let smoke = matches!(mode, LaunchMode::Smoke);
