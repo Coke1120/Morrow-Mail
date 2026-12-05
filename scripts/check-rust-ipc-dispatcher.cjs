@@ -161,6 +161,16 @@ async function check(decide) {
   assert.deepEqual(await normalizeRustIpcError(decide, "Unreachable"), { success: false, error: {
     code: "ipc-error", message: "Unreachable", status: 0, retryable: false,
   } });
+  for (const [input, message] of [[undefined, "Request failed"], [new Error("Try again"), "Try again"]]) {
+    assert.deepEqual(await normalizeRustIpcError(decide, input), { success: false, error: {
+      code: "ipc-error", message, status: 0, retryable: false,
+    } });
+  }
+  const publicError = Object.assign(new Error(error.message, { cause: new Error("Private cause") }), error);
+  assert.deepEqual(await normalizeRustIpcError(request => {
+    assert.deepEqual(request.error, error, "only public fields cross the JSONL boundary");
+    return decide(request);
+  }, publicError), failure);
   await assert.rejects(bridge.ipc.invoke(bridge.event, "mail:send"), value => value === transportError);
   const bytes = Buffer.from("%PDF-fixture");
   const preview = bind("receiptPdf", { handlers: { receiptPdf: { invoke: () => bytes } } });

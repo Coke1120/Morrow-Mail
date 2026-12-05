@@ -1,5 +1,7 @@
 "use strict";
 
+const { isNativeError } = require("node:util").types;
+
 const OWNERS = new Set(["bus", "main", "reader", "compose", "translate", "aiSetup", "receiptPdf"]);
 
 function payloadShape(channel, args) {
@@ -81,7 +83,11 @@ function bindRustIpc({ window, isCurrent, ownsEvent, decide, handlers }) {
 // Use only after the feature has selected a public error with the standard
 // envelope. Existing Electron replies and transport rejections pass through.
 function normalizeRustIpcError(decide, error) {
-  return decide({ request: "normalizeError", error });
+  if (isNativeError(error)) {
+    const { code, message, status, retryable } = error;
+    return decide({ request: "normalizeError", error: { code, message, status, retryable } });
+  }
+  return decide({ request: "normalizeError", error: error ?? null });
 }
 
 module.exports = { bindRustIpc, normalizeRustIpcError };
