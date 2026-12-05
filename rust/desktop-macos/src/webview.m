@@ -41,6 +41,7 @@
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSWindow *> *translateWindows;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *translateSmoke;
 @property(nonatomic) BOOL shellClosed;
+@property(nonatomic, strong) id<NSObject> smokeActivity;
 @property(nonatomic, copy) NSString *root;
 @property(nonatomic, copy) NSString *preload;
 @property(nonatomic, copy) NSString *smoke;
@@ -135,7 +136,13 @@
     self.webView = [self makeWebView:frame];
     self.window = [self makeWindow:frame view:self.webView kind:@"main"];
     self.window.title = @"Morrow Mail — native fixture";
+    if (self.smoke.length && !self.smokeActivity) {
+        self.smokeActivity = [NSProcessInfo.processInfo
+            beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+            reason:@"Morrow WKWebView smoke"];
+    }
     [self.window makeKeyAndOrderFront:nil];
+    if (self.smoke.length) [self.window orderFrontRegardless];
     [self.webView loadRequest:[NSURLRequest requestWithURL:self.entry]];
     if (self.smoke.length) {
         __weak MorrowWebView *weakSelf = self;
@@ -152,6 +159,7 @@
     [self.readerWindow bind:NSTitleBinding toObject:self.readerView withKeyPath:@"title" options:nil];
     [self.window addChildWindow:self.readerWindow ordered:NSWindowAbove];
     [self.readerWindow makeKeyAndOrderFront:nil];
+    if (self.smoke.length) [self.readerWindow orderFrontRegardless];
     [self.readerView loadRequest:[NSURLRequest requestWithURL:self.readerEntry]];
 }
 
@@ -197,9 +205,43 @@
     [renderView loadHTMLString:html baseURL:nil];
 }
 
+- (void)closeSmokeReader {
+    if (!self.readerWindow) {
+        [self fail:@"Native Reader missing before close"];
+        return;
+    }
+    if ([self windowShouldClose:self.readerWindow]) [self.readerWindow close];
+    if (self.readerWindow) {
+        [self fail:@"Native Reader did not close"];
+        return;
+    }
+    self.smokeReadersClosed++;
+}
+
+- (void)startSmokeReaderPdfPreviewWithAttempt:(NSUInteger)attempt {
+    if (self.shellClosed || !self.readerWindow || !self.readerView) return;
+    if (self.readerView.loading) {
+        if (attempt >= 80) {
+            [self fail:@"Native Reader remained loading before PDF capture"];
+            return;
+        }
+        __weak MorrowWebView *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [weakSelf startSmokeReaderPdfPreviewWithAttempt:attempt + 1];
+        });
+        return;
+    }
+    [self previewReaderPdf:nil];
+}
+
 - (void)previewReaderPdf:(__unused id)sender {
     WKWebView *reader = self.readerView;
-    if (!reader || reader.loading || self.pdfWindow || self.receiptRenderView) return;
+    if (!reader || reader.loading || self.pdfWindow || self.receiptRenderView) {
+        if (self.smoke.length && !self.shellClosed) {
+            [self fail:@"Native Reader PDF preview could not start"];
+        }
+        return;
+    }
     if (self.liveReaderAccountId.length && self.liveReaderMessageId.length) {
         NSDictionary *prepared = [self rustReply:@{@"source": @"prepareReceiptPdf", @"request": @{
             @"accountId": self.liveReaderAccountId,
@@ -241,9 +283,7 @@
             self.firstPdfPageChecked = NO;
             if (self.pdfWindow || !self.readerWindow) { [self fail:@"PDF cancel closed the wrong window"]; return; }
             fprintf(stderr, "WKWebView PDF preview, navigation and cancel passed\n");
-            [self.readerWindow performClose:nil];
-            if (self.readerWindow) { [self fail:@"Native Reader did not close"]; return; }
-            self.smokeReadersClosed++;
+            [self closeSmokeReader];
         }
     } else if ([channel isEqualToString:@"receipt-pdf:save"]) {
         if (!self.pdfReady || self.pdfSaving) {
@@ -392,6 +432,10 @@
 }
 
 - (void)stop {
+    if (self.smokeActivity) {
+        [NSProcessInfo.processInfo endActivity:self.smokeActivity];
+        self.smokeActivity = nil;
+    }
     [NSApp stop:nil];
     // Async WebKit callbacks can close the window while AppKit is waiting for an event.
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
@@ -691,15 +735,10 @@
             }
             if (webView == self.readerView) {
                 if (!self.writerSmoke && self.smokeReadersClosed == 0) {
-                    [self previewReaderPdf:nil];
+                    [self startSmokeReaderPdfPreviewWithAttempt:0];
                     return;
                 }
-                [self.readerWindow performClose:nil];
-                if (self.readerWindow) {
-                    [self fail:@"Native Reader did not close"];
-                    return;
-                }
-                self.smokeReadersClosed++;
+                [self closeSmokeReader];
                 return;
             }
             NSNumber *translateID = [self translateIDForWindow:webView.window];
