@@ -247,7 +247,9 @@ fn scan_startup_recovery(profile_dir: &Path) -> Option<Value> {
                 && !target_path
                     .components()
                     .any(|c| matches!(c, Component::ParentDir))
-                && target_path.parent() == Some(canon_profile.as_path());
+                && target_path
+                    .parent()
+                    .is_some_and(|p| strip_windows_verbatim(p.to_path_buf()) == canon_profile);
             if inside_sandbox {
                 match recover_interrupted_swap(target_path, &staging_dir, "win32") {
                     Ok(outcome) => diagnostics.push(json!({
@@ -4280,7 +4282,7 @@ mod tests {
         let mail_bytes_before = fs::read(dir.path().join(MAIL_DB)).unwrap();
 
         // Seed interrupted swap inside isolated profile dir
-        let canon_dir = fs::canonicalize(dir.path()).unwrap();
+        let canon_dir = strip_windows_verbatim(fs::canonicalize(dir.path()).unwrap());
         let target_dir = canon_dir.join("app-target");
         let staging_dir = canon_dir.join(".morrow-update-0.9.9");
         let backup_dir = staging_dir.join("previous.app");
