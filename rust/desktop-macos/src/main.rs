@@ -9,7 +9,7 @@ mod startup_upgrade;
 #[path = "../../desktop-fixture/templates.rs"]
 mod templates;
 
-use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG};
+use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
 use startup_upgrade::acknowledge_batches;
 use std::{
     env, fs,
@@ -102,7 +102,7 @@ fn upgrade_fixture(directory: &Path, bundle: Option<&Path>, smoke: bool) -> io::
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
+    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --writer-snapshot [--smoke] | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
     let executable = env::current_exe()?.canonicalize()?;
     let bundle_dir = executable
         .parent()
@@ -112,6 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         arg != "--smoke"
             && arg != "--dev-profile"
             && arg != ISOLATED_MAIL_FLAG
+            && arg != WRITER_SNAPSHOT_FLAG
             && arg != STARTUP_UPGRADE
     }) {
         args.next().map(PathBuf::from)
@@ -127,12 +128,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if upgrade.is_some()
         && matches!(
             mode,
-            LaunchMode::DevProfile(_) | LaunchMode::IsolatedMail(_)
+            LaunchMode::DevProfile(_)
+                | LaunchMode::IsolatedMail(_)
+                | LaunchMode::WriterSnapshot { .. }
         )
     {
         return Err(USAGE.into());
     }
-    let smoke = matches!(mode, LaunchMode::Smoke);
+    let writer = matches!(mode, LaunchMode::WriterSnapshot { .. });
+    if writer && bundle_dir.is_some() {
+        return Err(USAGE.into());
+    }
+    let smoke = matches!(
+        mode,
+        LaunchMode::Smoke | LaunchMode::WriterSnapshot { smoke: true }
+    );
     let root = root.ok_or(USAGE)?.canonicalize()?;
     if !root.join("renderer/features-catalog.js").is_file() {
         return Err("Generate the features catalog before opening the renderer".into());
@@ -152,9 +162,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Command::new(adapter);
     host.arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
     if smoke {
-        host.arg("--smoke");
+        host.arg(if writer { "--writer-smoke" } else { "--smoke" });
     }
     let mut host = host.spawn()?;
+    if writer {
+        println!("Synthetic writer snapshot ready");
+    }
     let requests = BufReader::new(host.stdout.take().expect("piped host stdout"));
     let replies = host.stdin.take().expect("piped host stdin");
     let served = serve(&mut desktop, requests, replies);
@@ -164,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let status = host.wait()?;
     served?;
     let (fixture_reads, rust_reads) = desktop.counts();
-    if !status.success() || (smoke && (rust_reads != 4 || fixture_reads == 0)) {
+    if !status.success() || (smoke && !writer && (rust_reads != 4 || fixture_reads == 0)) {
         return Err(io::Error::other(format!(
             "Native check failed (status={status}, fixture={}, Rust={})",
             fixture_reads, rust_reads

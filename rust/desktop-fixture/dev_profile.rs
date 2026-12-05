@@ -10,6 +10,7 @@ use std::{
 const SETTINGS: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 4096;
 
+pub const WRITER_SNAPSHOT_FLAG: &str = "--writer-snapshot";
 pub const ISOLATED_MAIL_FLAG: &str = "--isolated-mail-profile";
 
 pub enum LaunchMode {
@@ -17,6 +18,7 @@ pub enum LaunchMode {
     Smoke,
     DevProfile(PathBuf),
     IsolatedMail(PathBuf),
+    WriterSnapshot { smoke: bool },
 }
 
 impl LaunchMode {
@@ -24,6 +26,13 @@ impl LaunchMode {
         match (args.next().as_deref(), args.next(), args.next()) {
             (None, None, None) => Some(Self::Default),
             (Some(flag), None, None) if flag == "--smoke" => Some(Self::Smoke),
+            (Some(flag), mode, None) if cfg!(debug_assertions) && flag == WRITER_SNAPSHOT_FLAG => {
+                match mode.as_deref() {
+                    None => Some(Self::WriterSnapshot { smoke: false }),
+                    Some(arg) if arg == "--smoke" => Some(Self::WriterSnapshot { smoke: true }),
+                    _ => None,
+                }
+            }
             (Some(flag), Some(dir), None) if flag == "--dev-profile" => {
                 let path = PathBuf::from(dir);
                 path.is_absolute().then_some(Self::DevProfile(path))

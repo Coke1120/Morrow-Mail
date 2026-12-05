@@ -257,7 +257,9 @@
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "--smoke") != 0)) return 1;
+        if (argc < 2 || argc > 3) return 1;
+        BOOL writerSmoke = argc == 3 && strcmp(argv[2], "--writer-smoke") == 0;
+        if (argc == 3 && !writerSmoke && strcmp(argv[2], "--smoke") != 0) return 1;
         signal(SIGPIPE, SIG_IGN);
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -272,7 +274,8 @@ int main(int argc, const char *argv[]) {
         NSString *events = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:@"rust/desktop-fixture/events.js"]
             encoding:NSUTF8StringEncoding error:nil];
         if (argc == 3) {
-            host.smoke = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:@"rust/desktop-fixture/smoke.js"]
+            NSString *smokePath = writerSmoke ? @"rust/desktop-fixture/writer-smoke.js" : @"rust/desktop-fixture/smoke.js";
+            host.smoke = [NSString stringWithContentsOfFile:[host.root stringByAppendingPathComponent:smokePath]
                 encoding:NSUTF8StringEncoding error:nil];
         }
         if (!preload.length || !events.length || (argc == 3 && !host.smoke.length)) {
