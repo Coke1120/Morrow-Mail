@@ -5,7 +5,7 @@ const { isAbsolute } = require("node:path");
 const { setTimeout, clearTimeout } = require("node:timers");
 
 const MAGIC = Buffer.from("MBX1");
-const MAX_CHUNK = 64 * 1024;
+const MAX_CHUNK = 256 * 1024;
 
 function startScanner(executable) {
   if (!executable || !isAbsolute(executable)) return null;

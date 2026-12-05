@@ -4,7 +4,7 @@
 
 use std::io::{self, Read, Write};
 
-const MAX_CHUNK: usize = 64 * 1024;
+const MAX_CHUNK: usize = 256 * 1024;
 
 /// Each request is a little-endian u32 length followed by raw bytes.
 /// Each reply starts with MBX1 and has one bit per byte, set for LF, least-significant bit first.

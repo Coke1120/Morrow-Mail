@@ -6,7 +6,7 @@ const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { test } = require("node:test");
 const { entries } = require("../host/mail/mbox-reader");
-const { startScanner } = require("../host/mail/mbox-rust");
+const { MAX_CHUNK, startScanner } = require("../host/mail/mbox-rust");
 
 const binary = resolve(process.argv[2] || "rust/mbox-scan/target/release/morrow-mbox-scan");
 const delimiter = "From fixtures Thu Nov  5 10:00:00 2026\r\n";
@@ -37,6 +37,9 @@ test("the built scanner handles binary input and consecutive requests", async ()
   try {
     assert.deepEqual(await scanner.newlines(Buffer.from([0, 10, 255, 10]), 12), [13, 15]);
     assert.deepEqual(await scanner.newlines(Buffer.from("EOF"), 0), []);
+    const window = Buffer.alloc(MAX_CHUNK, 65);
+    window[MAX_CHUNK - 1] = 10;
+    assert.deepEqual(await scanner.newlines(window, 0), [MAX_CHUNK - 1]);
   } finally {
     scanner.close();
   }
@@ -48,6 +51,7 @@ test("Rust and JS return the same entries, raw bytes, offsets and failures", asy
   const file = join(dir, "mailbox");
   const cases = [
     { input: fixture, count: 2 },
+    { input: Buffer.concat([first, Buffer.from(("A".repeat(197) + "\n").repeat(1500)), second]), count: 2 },
     { input: fixture, count: 2, options: { variant: "mboxo", limits: { chunk: 1 } } },
     { input: fixture, count: 1, start: first.length },
     { input: Buffer.concat([first, Buffer.alloc(65, 65)]), count: 0,
