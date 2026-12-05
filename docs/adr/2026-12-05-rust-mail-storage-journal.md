@@ -17,11 +17,14 @@ The journal starts each frame with the 80-byte `MORROWJ1` header. It holds
 big-endian payload and JSON lengths and SHA-256 checksums for the header and
 payload. The payload contains the generation, sequence and batched SQL
 bindings as UTF-8 JSON followed by raw BLOBs in binding order. Numeric bindings
-use JavaScript Number semantics. An append syncs the frame before committing
-the working transaction and returning its sequence. If the append or commit
-fails, rewind and sync the journal and roll back SQLite. An uncertain rollback
-requires reopening before more reads or writes. An interruption after a frame
-sync and before acknowledgement can still leave a recoverable transaction.
+use JavaScript Number semantics. SQLite commits to the private working copy
+before the writer appends and syncs the frame. The writer returns the sequence
+only after the sync. A failed SQLite commit leaves the journal untouched. If
+the append or sync fails, the writer truncates and syncs the journal back to its
+previous length and requires reopening before further reads or writes. Reopening
+rebuilds the working copy from the checkpoint and journal. An interruption after
+a complete frame reaches disk and before acknowledgement can still leave a
+recoverable transaction.
 
 Replay checks the sealed journal first, followed by the active journal.
 Records already represented by the checkpoint are skipped. A missing frame,

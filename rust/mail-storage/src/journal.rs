@@ -191,12 +191,8 @@ pub(super) fn replay(storage: &mut Storage, file: &mut File, repair_tail: bool) 
             if sequence != storage.sequence + 1 {
                 return Err(invalid("mail journal has a transaction gap").into());
             }
-            let result = storage.apply(
-                sequence,
-                || execute(storage, record.commands, blobs),
-                || Ok(()),
-            );
-            storage.finish(sequence, result, None)?;
+            storage.apply(sequence, |storage| execute(storage, record.commands, blobs))?;
+            storage.sequence = sequence;
         }
         offset = end;
     }

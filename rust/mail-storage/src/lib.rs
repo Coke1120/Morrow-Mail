@@ -235,9 +235,22 @@ impl Storage {
         Ok(statement.query_row(params, read)?)
     }
 
-    /// Applies the commands, then syncs their frame before committing the live copy.
+    /// Commits the private SQLite copy, then syncs its journal frame.
     /// The returned sequence can be acknowledged to the caller.
     pub fn transact(&mut self, commands: &[Command]) -> Result<u64> {
+        self.transact_with_append(commands, |journal, frame| {
+            for part in frame.parts() {
+                journal.write_all(part)?;
+            }
+            journal.sync_all()
+        })
+    }
+
+    fn transact_with_append(
+        &mut self,
+        commands: &[Command],
+        append: impl FnOnce(&mut File, journal::Frame<'_>) -> io::Result<()>,
+    ) -> Result<u64> {
         self.check_healthy()?;
         if commands.is_empty() {
             return Ok(self.sequence);
@@ -248,38 +261,39 @@ impl Storage {
             .filter(|next| *next <= MAX_SEQUENCE)
             .ok_or_else(|| invalid("mail journal sequence overflow"))?;
         let frame = journal::encode(&self.generation, sequence, commands)?;
-        let mut append_offset = None;
-        let result = self.apply(
-            sequence,
-            || {
-                for command in commands {
-                    let mut stmt = self.db.prepare(&command.sql)?;
-                    for params in &command.bindings {
-                        let values = params
-                            .iter()
-                            .map(journal::sqlite_value)
-                            .map(ToSqlOutput::Borrowed);
-                        stmt.execute(params_from_iter(values))?;
-                    }
+        self.apply(sequence, |storage| {
+            for command in commands {
+                let mut stmt = storage.db.prepare(&command.sql)?;
+                for params in &command.bindings {
+                    let values = params
+                        .iter()
+                        .map(journal::sqlite_value)
+                        .map(ToSqlOutput::Borrowed);
+                    stmt.execute(params_from_iter(values))?;
                 }
-                Ok(())
-            },
-            || {
-                let mut journal = &self.active;
-                append_offset = Some(journal.seek(SeekFrom::End(0))?);
-                for part in frame.parts() {
-                    journal.write_all(part)?;
-                }
-                journal.sync_all()?;
-                Ok(())
-            },
-        );
-        self.finish(sequence, result, append_offset)
+            }
+            Ok(())
+        })?;
+
+        // The private copy is ahead until the journal sync succeeds.
+        self.poisoned = true;
+        let offset = self.active.seek(SeekFrom::End(0))?;
+        if let Err(error) = append(&mut self.active, frame) {
+            journal::truncate(&self.active, offset).map_err(|rewind| {
+                io::Error::other(format!(
+                    "mail journal append failed: {error}; rewind failed: {rewind}"
+                ))
+            })?;
+            return Err(error.into());
+        }
+        self.sequence = sequence;
+        self.poisoned = false;
+        Ok(sequence)
     }
 
     fn check_healthy(&self) -> Result<()> {
         if self.poisoned {
-            return Err(invalid("mail storage rollback uncertain; reopen required").into());
+            return Err(invalid("mail storage requires reopening").into());
         }
         Ok(())
     }
@@ -291,40 +305,23 @@ impl Storage {
         Ok(result?)
     }
 
-    fn apply(
-        &self,
-        sequence: u64,
-        execute: impl FnOnce() -> Result<()>,
-        before_commit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    fn apply(&mut self, sequence: u64, execute: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         self.system_sql("BEGIN", [])?;
-        execute()?;
-        let updated = self.system_sql(
-            "UPDATE morrow_storage SET sequence = ? WHERE id = 1",
-            [sequence as i64],
-        )?;
-        if updated != 1 {
-            return Err(invalid("mail storage checkpoint state is missing").into());
-        }
-        before_commit()?;
-        self.system_sql("COMMIT", [])?;
-        Ok(())
-    }
-
-    fn finish(
-        &mut self,
-        sequence: u64,
-        result: Result<()>,
-        append_offset: Option<u64>,
-    ) -> Result<u64> {
+        let result = (|| -> Result<()> {
+            execute(self)?;
+            let updated = self.system_sql(
+                "UPDATE morrow_storage SET sequence = ? WHERE id = 1",
+                [sequence as i64],
+            )?;
+            if updated != 1 {
+                return Err(invalid("mail storage checkpoint state is missing").into());
+            }
+            self.system_sql("COMMIT", [])?;
+            Ok(())
+        })();
         if let Err(error) = result {
-            let rewind =
-                append_offset.map_or(Ok(()), |offset| journal::truncate(&self.active, offset));
-            let uncertain_commit = append_offset.is_some() && self.db.is_autocommit();
-            let rollback_failed =
-                !self.db.is_autocommit() && self.system_sql("ROLLBACK", []).is_err();
-            self.poisoned = rewind.is_err() || rollback_failed || uncertain_commit;
-            if self.poisoned {
+            if !self.db.is_autocommit() && self.system_sql("ROLLBACK", []).is_err() {
+                self.poisoned = true;
                 return Err(io::Error::other(format!(
                     "mail storage rollback uncertain; reopen required: {error}"
                 ))
@@ -332,8 +329,7 @@ impl Storage {
             }
             return Err(error);
         }
-        self.sequence = sequence;
-        Ok(sequence)
+        Ok(())
     }
 }
 
@@ -364,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_commit_rewinds_synced_append_and_reuses_sequence() -> Result<()> {
+    fn failed_commit_skips_append_and_reuses_sequence() -> Result<()> {
         let (_dir, file) = checkpoint()?;
         let mut store = Storage::open(&file)?;
         store.transact(&[command("INSERT INTO parent VALUES (1)")])?;
@@ -372,7 +368,9 @@ mod tests {
         let saved = fs::read(&journal)?;
 
         let error = store
-            .transact(&[command("INSERT INTO child VALUES (1, 2)")])
+            .transact_with_append(&[command("INSERT INTO child VALUES (1, 2)")], |_, _| {
+                panic!("journal append started before deferred foreign key validation");
+            })
             .unwrap_err();
         assert!(error.to_string().contains("FOREIGN KEY"));
         assert_eq!(fs::read(&journal)?, saved);
@@ -387,6 +385,83 @@ mod tests {
         );
         drop(store);
         assert_eq!(Storage::open(&file)?.sequence(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_append_recovers_acknowledged_rows() -> Result<()> {
+        const CRASH_PROFILE: &str = "MORROW_TEST_APPEND_CRASH_PROFILE";
+        if let Some(file) = std::env::var_os(CRASH_PROFILE) {
+            let mut store = Storage::open(Path::new(&file))?;
+            store.transact_with_append(
+                &[command("INSERT INTO parent VALUES (2)")],
+                |file, frame| {
+                    file.write_all(frame.parts().next().unwrap())?;
+                    file.sync_all()?;
+                    std::process::exit(37);
+                },
+            )?;
+            panic!("fixture did not exit during journal append");
+        }
+
+        let (dir, file) = checkpoint()?;
+        Storage::open(&file)?.transact(&[command("INSERT INTO parent VALUES (1)")])?;
+        let journal = sidecar(&file, ".journal");
+        let saved = fs::read(&journal)?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "tests::incomplete_append_recovers_acknowledged_rows",
+            ])
+            .env(CRASH_PROFILE, &file)
+            .output()?;
+        assert_eq!(child.status.code(), Some(37), "{child:?}");
+        assert!(fs::metadata(&journal)?.len() > saved.len() as u64);
+        let live = Connection::open(dir.path().join(".morrow-storage-live/mail.sqlite"))?;
+        assert_eq!(
+            live.query_row("SELECT sum(id) FROM parent", [], |r| r.get::<_, i64>(0))?,
+            3
+        );
+        drop(live);
+
+        let mut store = Storage::open(&file)?;
+        let parent = |store: &Storage| {
+            store.query_row("SELECT sum(id) FROM parent", [], |r| r.get::<_, i64>(0))
+        };
+        assert_eq!(store.sequence(), 1);
+        assert_eq!(parent(&store)?, 1);
+        assert_eq!(fs::read(&journal)?, saved);
+
+        let error = store
+            .transact_with_append(
+                &[command("INSERT INTO parent VALUES (2)")],
+                |file, frame| {
+                    file.write_all(frame.parts().next().unwrap())?;
+                    Err(io::Error::other("injected append failure"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected append failure");
+        assert_eq!(store.sequence(), 1);
+        assert!(parent(&store)
+            .unwrap_err()
+            .to_string()
+            .contains("reopening"));
+        assert!(store
+            .transact(&[])
+            .unwrap_err()
+            .to_string()
+            .contains("reopening"));
+        assert_eq!(fs::read(&journal)?, saved);
+        drop(store);
+
+        let mut reopened = Storage::open(&file)?;
+        assert_eq!(reopened.sequence(), 1);
+        assert_eq!(parent(&reopened)?, 1);
+        assert_eq!(
+            reopened.transact(&[command("INSERT INTO parent VALUES (2)")])?,
+            2
+        );
         Ok(())
     }
 
