@@ -15,17 +15,31 @@ if (location.search === "?role=reader") {
   const seed = await morrow.pullReaderSeed();
   assert(seed?.accountId === "syn-live" && seed?.messageId === "msg-1", "Live Reader seed mismatch");
   const opened = await morrow.invoke("mail:openEmail", { accountId: "syn-live", emailId: "msg-1" });
-  assert(opened?.success === true && opened.data?.email?.subject?.includes("Quarterly Invoice"), "Live Reader openEmail failed");
+  assert(opened?.success === true && opened.data?.email?.subject?.includes("Quarterly Invoice") &&
+    opened.data?.isThread === false && opened.data?.threadMessages?.length === 0,
+    "Live Reader openEmail or thread isolation failed");
+  assert(await rejection("mail:openEmail", { accountId: "syn-live", emailId: "msg-2" }) === "Unknown message",
+    "Reader allowed cross-seed openEmail");
+  assert(await rejection("mail:prepareSummary", { reqId: "r-x", accountId: "syn-live", emailId: "msg-2", bodyEpoch: 0 }) === "Unknown message",
+    "Reader allowed cross-seed prepareSummary");
+  assert(await rejection("reader:copyLocalMessageLink", { accountId: "syn-live", messageId: "msg-2" }) === "Unknown message",
+    "Reader allowed cross-seed copyLocalMessageLink");
   assert(await rejection("config:setTheme", "light") === "Unsupported channel", "Reader admitted settings write");
   assert(await rejection("mail:send", {}) === "Unsupported channel", "Reader admitted mail:send");
-  const badLink = await morrow.invoke("reader:copyLocalMessageLink", { accountId: "syn-live", messageId: "msg-1", proof: "" });
-  assert(badLink?.ok === false, "Reader accepted empty local link proof");
+  const spoofedLink = await morrow.invoke("reader:copyLocalMessageLink", {
+    accountId: "syn-live", messageId: "msg-1", proof: "a1".repeat(32),
+  });
+  assert(spoofedLink?.ok === false, "Reader accepted untrusted caller proof");
+  const staleLink = await morrow.invoke("reader:copyLocalMessageLink", {
+    accountId: "syn-live", messageId: "msg-1", bodyEpoch: 1,
+  });
+  assert(staleLink?.ok === false, "Reader accepted stale bodyEpoch local link");
   const goodLink = await morrow.invoke("reader:copyLocalMessageLink", {
     accountId: "syn-live",
     messageId: "msg-1",
-    proof: "a1".repeat(32),
+    bodyEpoch: 0,
   });
-  assert(goodLink?.ok === true && goodLink?.target?.messageId === "msg-1", "Reader failed local link validation");
+  assert(goodLink?.ok === true && goodLink?.target?.messageId === "msg-1", "Reader failed host-derived local link validation");
   await morrow.invoke("reader:clearLocalMessageLink");
   return "Live Reader passed";
 }
@@ -58,9 +72,9 @@ if (location.search === "?role=compose") {
 
   const okDraft = await morrow.invoke("aiDraftWrite:start", {
     reqId: "compose-1",
-    body: { mode: "custom", user_prompt: "Confirm invoice #42" },
+    body: { mode: "custom", user_prompt: "Confirm invoice #42. " + "x".repeat(5000) },
   });
-  assert(okDraft?.success === true && okDraft.data?.reqId === "compose-1", "Compose draft start failed");
+  assert(okDraft?.success === true && okDraft.data?.reqId === "compose-1", "Compose >4KB draft start failed");
   const cancelDraft = await morrow.invoke("aiDraftWrite:cancel", { reqId: "compose-1" });
   assert(cancelDraft?.success === true && cancelDraft.cancelled === true, "Compose draft cancel failed");
   await wait(() => draftEvents.some(e => e.reqId === "compose-1" && e.type === "error"), "Compose draft cancel event missing");
@@ -142,9 +156,9 @@ assert(badTrLang?.success === false && badTrLang.error?.code === "translate-lang
 const startedTr = await morrow.invoke("mail:translateStart", {
   reqId: "tr-live",
   targetLanguage: "en",
-  nodes: [{ node_id: "n1", text: "你好世界" }],
+  nodes: [{ node_id: "n1", text: "你好世界 " + "a".repeat(5000) }],
 });
-assert(startedTr?.success === true && startedTr.data?.batches === 1 && startedTr.data?.pieces === 1, "mail:translateStart failed");
+assert(startedTr?.success === true && startedTr.data?.batches >= 1 && startedTr.data?.pieces >= 1, "mail:translateStart >4KB failed");
 const cancelledTr = await morrow.invoke("mail:translateCancel", { reqId: "tr-live" });
 assert(cancelledTr?.success === true && cancelledTr.cancelled === true, "mail:translateCancel failed");
 await wait(() => translateEvents.some(e => e.reqId === "tr-live" && e.type === "error"), "Translate cancel event missing");

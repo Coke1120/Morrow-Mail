@@ -178,6 +178,14 @@
     [self.pdfView loadRequest:[NSURLRequest requestWithURL:self.pdfEntry]];
 }
 
+- (void)clearReceiptRenderView {
+    WKWebView *renderView = self.receiptRenderView;
+    if (!renderView) return;
+    renderView.navigationDelegate = nil;
+    [renderView stopLoading];
+    self.receiptRenderView = nil;
+}
+
 - (void)previewReceiptHtml:(NSString *)html {
     if (!html.length || self.pdfWindow || self.receiptRenderView) return;
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
@@ -191,7 +199,7 @@
 
 - (void)previewReaderPdf:(__unused id)sender {
     WKWebView *reader = self.readerView;
-    if (!reader || reader.loading || self.pdfWindow) return;
+    if (!reader || reader.loading || self.pdfWindow || self.receiptRenderView) return;
     if (self.liveReaderAccountId.length && self.liveReaderMessageId.length) {
         NSDictionary *prepared = [self rustReply:@{@"source": @"prepareReceiptPdf", @"request": @{
             @"accountId": self.liveReaderAccountId,
@@ -201,8 +209,12 @@
         NSString *html = prepared[@"value"][@"html"];
         if ([html isKindOfClass:NSString.class] && html.length) {
             [self previewReceiptHtml:html];
-            return;
+        } else if (self.smoke.length) {
+            [self fail:@"Could not prepare receipt PDF"];
+        } else {
+            NSBeep();
         }
+        return;
     }
     [reader createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData *data, NSError *error) {
         if (reader != self.readerView || self.pdfWindow) return;
@@ -339,6 +351,7 @@
     }
     if (notification.object == self.readerWindow) {
         [self saveWindowState:self.readerWindow kind:@"reader"];
+        [self clearReceiptRenderView];
         [self.pdfWindow close];
         [self.readerWindow unbind:NSTitleBinding];
         [self.window removeChildWindow:self.readerWindow];
@@ -369,6 +382,7 @@
         [self rustReply:@{@"source": @"composeClosed", @"request": identifier}];
     } else {
         [self saveWindowState:self.window kind:@"main"];
+        [self clearReceiptRenderView];
         self.shellClosed = YES;
         [self.readerWindow close];
         [self releaseView:self.webView fromWindow:self.window];
@@ -387,6 +401,7 @@
 - (void)fail:(NSString *)message {
     fprintf(stderr, "%s\n", message.UTF8String);
     self.status = 1;
+    [self clearReceiptRenderView];
     for (ComposeWindow *compose in self.composeWindows.allValues) [compose.window close];
     for (NSWindow *window in self.translateWindows.allValues) [window close];
     if (!self.shellClosed) [self.window close];
@@ -498,7 +513,12 @@
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:nil];
     id channel = message.body[@"channel"];
-    BOOL largePayload = [@[@"compose:open", @"compose:setTitle", @"translate:open", @"translate:report"] containsObject:channel ?: NSNull.null];
+    BOOL largePayload = [@[
+        @"compose:open", @"compose:setTitle",
+        @"translate:open", @"translate:report",
+        @"mail:translateStart", @"compose:translateSelection",
+        @"aiDraftWrite:start"
+    ] containsObject:channel ?: NSNull.null];
     if (!data || data.length > (largePayload ? 31999000 : 4096)) {
         reply(nil, @"Invalid bridge request");
         return;
@@ -594,10 +614,13 @@
         return;
     }
     if ([result[@"openReader"] boolValue]) {
-        id reqPayload = message.body[@"payload"];
-        if (self.liveSmoke && [reqPayload isKindOfClass:NSDictionary.class]) {
-            self.liveReaderAccountId = reqPayload[@"accountId"];
-            self.liveReaderMessageId = reqPayload[@"messageId"];
+        NSDictionary *liveReader = [result[@"liveReader"] isKindOfClass:NSDictionary.class] ? result[@"liveReader"] : nil;
+        if (liveReader) {
+            self.liveReaderAccountId = [liveReader[@"accountId"] isKindOfClass:NSString.class] ? liveReader[@"accountId"] : nil;
+            self.liveReaderMessageId = [liveReader[@"messageId"] isKindOfClass:NSString.class] ? liveReader[@"messageId"] : nil;
+        } else {
+            self.liveReaderAccountId = nil;
+            self.liveReaderMessageId = nil;
         }
         [self openReader];
     }
@@ -636,11 +659,12 @@
 - (void)webView:(WKWebView *)webView didFinishNavigation:(__unused WKNavigation *)navigation {
     if (webView == self.receiptRenderView) {
         [webView createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData *data, NSError *error) {
-            WKWebView *renderView = self.receiptRenderView;
-            renderView.navigationDelegate = nil;
-            self.receiptRenderView = nil;
+            if (webView != self.receiptRenderView) return;
+            [self clearReceiptRenderView];
+            if (!self.readerWindow || self.pdfWindow) return;
             if (error || !data.length) {
                 if (self.smoke.length) [self fail:@"Could not render receipt PDF"];
+                else NSBeep();
                 return;
             }
             [self openPdfPreviewWithData:data];
@@ -720,6 +744,15 @@
 }
 
 - (void)view:(WKWebView *)webView failed:(NSString *)error {
+    if (webView == self.receiptRenderView) {
+        [self clearReceiptRenderView];
+        if (self.smoke.length) [self fail:error];
+        else {
+            fprintf(stderr, "%s\n", error.UTF8String);
+            NSBeep();
+        }
+        return;
+    }
     if (![self entryForView:webView]) return;
     NSNumber *identifier = [self composeIDForWindow:webView.window];
     if (identifier && !self.smoke.length) {
@@ -747,6 +780,13 @@
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(__unused WKNavigation *)navigation
+    withError:(NSError *)error {
+    if (![error.domain isEqualToString:NSURLErrorDomain] || error.code != NSURLErrorCancelled) {
+        [self view:webView failed:error.localizedDescription];
+    }
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(__unused WKNavigation *)navigation
     withError:(NSError *)error {
     if (![error.domain isEqualToString:NSURLErrorDomain] || error.code != NSURLErrorCancelled) {
         [self view:webView failed:error.localizedDescription];
