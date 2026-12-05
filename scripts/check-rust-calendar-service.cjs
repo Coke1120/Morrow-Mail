@@ -28,6 +28,7 @@ function run(command, args, input) {
 }
 
 async function main() {
+  process.env.TZ = "America/New_York";
   const calendarId = " primary ";
   const item = { id: " id ", summary: "Untitled?", location: " Office ", transparency: "transparent",
     description: '<p><a href="https://fixture.invalid">Link</a> <a href="javascript:no">Label</a></p><br/> &amp;lt;\0' };
@@ -129,6 +130,18 @@ async function main() {
   ]) {
     const range = nodeWindow(start, end);
     fixture("query window " + start, { op: "window", start, end }, range && [range.timeMin, range.timeMax]);
+  }
+  for (const [label, start, end, utcStart, utcEnd] of [
+    ["DST gap", "2026-03-08T02:30:00.125", "2026-03-08T04:00", "2026-03-08T07:30:00.125Z", "2026-03-08T08:00:00.000Z"],
+    ["DST fold", "2026-11-01T01:30", "2026-11-01T02:00", "2026-11-01T05:30:00.000Z", "2026-11-01T07:00:00.000Z"],
+  ]) {
+    const draft = { title: label, start, end };
+    const written = calendar.writeEvent(draft);
+    const range = nodeWindow(start, end);
+    assert.deepEqual([written.start, written.end], [utcStart, utcEnd], label);
+    assert.deepEqual([range.timeMin, range.timeMax], [utcStart, utcEnd], label);
+    fixture(label + " draft", { op: "write", draft }, written);
+    fixture(label + " window", { op: "window", start, end }, [range.timeMin, range.timeMax]);
   }
   for (const [provider, status, method, reasons = [], retryAfter = ""] of [
     ["google", 401, "GET"], ["google", 403, "GET", ["insufficientPermissions"]],

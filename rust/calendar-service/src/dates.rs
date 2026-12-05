@@ -1,4 +1,5 @@
-use chrono::{DateTime, Duration, Local, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
+use jiff::tz::TimeZone;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -69,10 +70,7 @@ pub(crate) fn parse(value: &str) -> Option<i64> {
     let millis = match zone {
         "Z" | "z" => time.and_utc().timestamp_millis(),
         "" if parts.get(4).is_none() => time.and_utc().timestamp_millis(),
-        "" => time
-            .and_local_timezone(Local)
-            .earliest()?
-            .timestamp_millis(),
+        "" => local_millis(time)?,
         offset => {
             let digits = offset[1..].replace(':', "");
             let hours: i64 = digits[..2].parse().ok()?;
@@ -85,6 +83,22 @@ pub(crate) fn parse(value: &str) -> Option<i64> {
         }
     };
     Some(millis)
+}
+
+fn local_millis(time: NaiveDateTime) -> Option<i64> {
+    let Ok(civil) = time.to_string().parse() else {
+        // Preserve Chrono's extended-year support outside Jiff's civil range.
+        return time
+            .and_local_timezone(Local)
+            .earliest()
+            .map(|date| date.timestamp_millis());
+    };
+    // JavaScript advances through a gap and picks the earlier instant in a fold.
+    TimeZone::system()
+        .to_ambiguous_timestamp(civil)
+        .compatible()
+        .ok()
+        .map(|timestamp| timestamp.as_millisecond())
 }
 
 pub(crate) fn iso(ms: i64) -> Option<String> {
