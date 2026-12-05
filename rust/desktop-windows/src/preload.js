@@ -1,6 +1,7 @@
 const mainEntry = "https://morrow.localhost/renderer/index.html";
 const readerEntry = mainEntry + "?role=reader";
-if (window === window.top && (location.href === mainEntry || location.href === readerEntry)) {
+const composeEntry = mainEntry + "?role=compose";
+if (window === window.top && (location.href === mainEntry || location.href === readerEntry || location.href === composeEntry)) {
   const pending = new Map();
   let nextId = 0;
 
@@ -22,13 +23,20 @@ if (window === window.top && (location.href === mainEntry || location.href === r
           const body = JSON.stringify({ channel, payload: payload ?? null });
           const message = JSON.stringify([id, body]);
           // Bound the transport in UTF-8; Rust separately checks the request body.
-          if (new TextEncoder().encode(message).length > 8300) {
+          const limit = channel === "compose:open" || channel === "compose:setTitle" ? 32_000_000 : 8300;
+          if (new TextEncoder().encode(message).length > limit) {
             reject(new Error("Invalid bridge request"));
             return;
           }
           window.ipc.postMessage(message);
           pending.set(id, { resolve, reject });
         });
+      },
+      openComposeWindow: seed => window.morrow.invoke("compose:open", seed),
+      pullComposeSeed: () => window.morrow.invoke("compose:pullSeed"),
+      setComposeTitle: title => window.morrow.invoke("compose:setTitle", typeof title === "string" ? title : ""),
+      allowComposeClose() {
+        window.morrow.invoke("compose:allowClose").catch(() => {});
       },
       openReaderWindow: seed => window.morrow.invoke("reader:open", seed),
       pullReaderSeed: () => window.morrow.invoke("reader:pullSeed"),

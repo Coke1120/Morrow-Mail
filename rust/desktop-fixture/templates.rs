@@ -227,30 +227,52 @@ impl Desktop {
                     }),
                 })
             }
-            "mail:listAccounts"
-            | "config:getTheme"
-            | "morrow:configGetAccent"
-            | "morrow:configGetAiWriteAutoOpenOnReply"
-            | "morrow:configGetAutoLoadRemoteImages"
-            | "morrow:configGetCompactMessageList"
-            | "morrow:configGetComposeQuoteWidth"
-            | "morrow:configGetDateFormat"
-            | "morrow:configGetDefaultScheduleDelayMinutes"
-            | "morrow:configGetLayoutPanes"
-            | "morrow:configGetMailNotificationPreview"
-            | "morrow:configGetMailNotificationsEnabled"
-            | "morrow:configGetMarkReadCompletesAgentTodos"
-            | "morrow:configGetShowFolderChips"
-            | "morrow:configGetSidebarAccountFoldersExpanded"
-            | "morrow:configGetSidebarCollapsedFolders"
-            | "morrow:configGetSidebarGmailFoldersExpanded"
-            | "morrow:configGetSidebarOutlookFoldersExpanded"
-            | "morrow:configGetSyncHorizonDays"
-            | "morrow:configGetTimeFormat"
-            | "morrow:configGetTranslateTargetLanguage"
-            | "morrow:configGetUndoSendDelaySeconds" => self.invoke(request),
+            channel if Self::window_boot_read(channel) => self.invoke(request),
             _ => Err("Unsupported channel"),
         }
+    }
+
+    pub fn reply_compose(&mut self, body: &str) -> Value {
+        let result = if body.len() > 4096 {
+            Err("Invalid bridge request")
+        } else {
+            match serde_json::from_str::<Request>(body) {
+                Ok(request) if Self::window_boot_read(&request.channel) => self.invoke(request),
+                _ => Err("Unsupported channel"),
+            }
+        };
+        match result {
+            Ok(value) => json!({ "value": value }),
+            Err(error) => json!({ "error": error }),
+        }
+    }
+
+    fn window_boot_read(channel: &str) -> bool {
+        matches!(
+            channel,
+            "mail:listAccounts"
+                | "config:getTheme"
+                | "morrow:configGetAccent"
+                | "morrow:configGetAiWriteAutoOpenOnReply"
+                | "morrow:configGetAutoLoadRemoteImages"
+                | "morrow:configGetCompactMessageList"
+                | "morrow:configGetComposeQuoteWidth"
+                | "morrow:configGetDateFormat"
+                | "morrow:configGetDefaultScheduleDelayMinutes"
+                | "morrow:configGetLayoutPanes"
+                | "morrow:configGetMailNotificationPreview"
+                | "morrow:configGetMailNotificationsEnabled"
+                | "morrow:configGetMarkReadCompletesAgentTodos"
+                | "morrow:configGetShowFolderChips"
+                | "morrow:configGetSidebarAccountFoldersExpanded"
+                | "morrow:configGetSidebarCollapsedFolders"
+                | "morrow:configGetSidebarGmailFoldersExpanded"
+                | "morrow:configGetSidebarOutlookFoldersExpanded"
+                | "morrow:configGetSyncHorizonDays"
+                | "morrow:configGetTimeFormat"
+                | "morrow:configGetTranslateTargetLanguage"
+                | "morrow:configGetUndoSendDelaySeconds"
+        )
     }
 
     pub fn counts(&self) -> (usize, usize) {

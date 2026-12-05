@@ -1,24 +1,34 @@
 function installFixtureEvents() {
-  const listeners = new Set();
-  window.addEventListener("pagehide", () => listeners.clear(), { once: true });
+  const listeners = new Map([
+    ["mail:syncStatus", new Set()],
+    ["compose:requestClose", new Set()],
+  ]);
+  window.addEventListener("pagehide", () => {
+    for (const handlers of listeners.values()) handlers.clear();
+  }, { once: true });
 
-  Object.defineProperty(window, "__morrowFixtureSyncStatus", {
-    value(data) {
-      for (const listener of [...listeners]) {
-        if (!listeners.has(listener)) continue;
-        try {
-          listener(data);
-        } catch (error) {
-          reportError(error);
-        }
+  function emit(channel, data) {
+    const handlers = listeners.get(channel);
+    for (const listener of [...handlers]) {
+      if (!handlers.has(listener)) continue;
+      try {
+        listener(data);
+      } catch (error) {
+        reportError(error);
       }
-    },
+    }
+  }
+
+  Object.defineProperties(window, {
+    __morrowFixtureSyncStatus: { value: data => emit("mail:syncStatus", data) },
+    __morrowFixtureRequestComposeClose: { value: () => emit("compose:requestClose") },
   });
 
   return (channel, handler) => {
-    if (channel !== "mail:syncStatus" || typeof handler !== "function") return () => {};
+    const handlers = listeners.get(channel);
+    if (!handlers || typeof handler !== "function") return () => {};
     const listener = data => handler(data);
-    listeners.add(listener);
-    return () => listeners.delete(listener);
+    handlers.add(listener);
+    return () => handlers.delete(listener);
   };
 }

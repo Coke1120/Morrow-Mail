@@ -1,7 +1,7 @@
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 const wait = async (predicate, message) => {
   for (let i = 0; i < 160; i++) {
-    const value = predicate();
+    const value = await predicate();
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 50));
   }
@@ -41,7 +41,47 @@ if (location.search === "?role=reader") {
     await rejection("mail:getSyncStatus") === "Unsupported channel", "Reader admitted shell-only reads");
   assert(await morrow.openReaderWindow(readerSeed).then(() => "", error => error.message) === "Unsupported channel",
     "Reader opened another window");
+  assert(await morrow.pullComposeSeed() === null && await morrow.setComposeTitle("Cannot rename") === false,
+    "Reader received Compose-only state");
   return "Standalone Reader passed";
+}
+
+if (location.search === "?role=compose") {
+  const seed = await morrow.pullComposeSeed();
+  const first = seed.subject === "Compose one 🌱";
+  const label = first ? "one" : "two";
+  assert(first || seed.subject === "Compose two 🌱", "Compose received the wrong seed");
+  assert(seed.custom.value === label && seed.custom.detail.length === 5000 && seed.draftBodyEpoch === undefined, "Compose seed copy or draft authority mismatch");
+  seed.custom.value = "changed in child";
+  assert((await morrow.pullComposeSeed()).custom.value === label, "Compose pull exposed a mutable seed");
+  await wait(() => document.documentElement.dataset.window === "compose" &&
+    document.querySelector("#compose").open && !state.composeInitializing,
+    "Standalone Compose dialog did not open");
+  assert(window === window.top && document.querySelector("#compose-subject").value === seed.subject &&
+    document.querySelector("#compose-body").value === "Synthetic draft " + label, "Compose did not render its own seed");
+  assert(await morrow.pullReaderSeed().then(() => "", error => error.message) === "Unsupported channel" &&
+    await rejection("mail:listTemplates", { accountId: "populated" }) === "Unsupported channel" &&
+    await rejection("mail:saveTemplate", {}) === "Unsupported channel", "Compose admitted unrelated channels");
+  assert(await morrow.setComposeTitle({ title: "ignored" }), "Compose title update was refused");
+  assert(await morrow.invoke("compose:smokeWindow") === "New message — Morrow Mail",
+    "Non-string title reached the native caption");
+  let deliveries = 0;
+  const off = morrow.on("compose:requestClose", (...args) => { if (args.length === 1 && args[0] === undefined) deliveries++; });
+  const unsubscribe = morrow.on("compose:requestClose", () => { deliveries += 100; });
+  unsubscribe();
+  await morrow.setComposeTitle("  Ready " + label + "  ");
+  const review = document.querySelector("#compose-close-review");
+  await wait(() => review.open && deliveries === 1, "Native close did not request renderer review exactly once");
+  if (first) {
+    document.querySelector("#draft-close-keep").click();
+    await wait(() => !review.open && !composeWindowClosing, "Keep editing did not settle");
+    assert(document.querySelector("#compose").open, "Keep editing closed Compose");
+    await morrow.setComposeTitle("Kept one");
+    await wait(() => review.open && deliveries === 2, "Second native close did not request review");
+  }
+  off();
+  document.querySelector("#draft-close-discard").click();
+  return "Standalone Compose passed";
 }
 
 assert(document.title === "Morrow Mail" && typeof boot === "function", "Expected the real renderer");
@@ -225,4 +265,33 @@ assert(await rejection("mail:listTemplates", { accountId: "x".repeat(4096) }) ==
   "Oversized bridge request admitted");
 assert(await rejection("mail:saveTemplate", {}) === "Unsupported channel", "Write admitted");
 assert(await rejection("morrow:configGetUnknown", {}) === "Unsupported channel", "Unknown read admitted");
-return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (inline and two native windows, exact Unicode body, rejected child requests, main remained interactive); IMAP/SMTP preset catalog and Settings selections passed";
+assert(await morrow.pullComposeSeed() === null && await morrow.setComposeTitle("Cannot rename") === false,
+  "Main window received Compose-only state");
+assert(morrow.allowComposeClose() === undefined, "Close acknowledgement changed the preload ABI");
+assert(await morrow.openComposeWindow([]).then(() => "", error => error.message) === "Compose could not be opened.",
+  "Invalid Compose seed was admitted");
+const composeSeed = label => ({
+  title: "Initial " + label,
+  subject: "Compose " + label + " 🌱",
+  body: "Synthetic draft " + label,
+  custom: { value: label, detail: "測".repeat(5000) },
+  draftBodyEpoch: 123,
+});
+const original = composeSeed("one");
+const first = await morrow.openComposeWindow(original);
+original.custom.value = "changed in opener";
+const second = await morrow.openComposeWindow(composeSeed("two"));
+assert(first.ok && second.ok && Number.isSafeInteger(first.id) && first.id !== second.id,
+  "Compose open did not return two live window IDs");
+const caption = (id, close = false) => morrow.invoke("compose:smokeWindow", { id, close });
+await wait(async () => (await caption(first.id)) === "Ready one — Morrow Mail" &&
+  (await caption(second.id)) === "Ready two — Morrow Mail", "Both native Compose windows did not become ready");
+await caption(first.id, true);
+await wait(async () => (await caption(first.id)) === "Kept one — Morrow Mail", "Native close ignored Keep editing");
+assert(await caption(second.id) === "Ready two — Morrow Mail", "First Compose close affected the second window");
+await caption(first.id, true);
+await caption(second.id, true);
+await wait(async () => (await caption(first.id)) === null && (await caption(second.id)) === null,
+  "Renderer close acknowledgements did not close both native Compose windows");
+assert(await morrow.invoke("config:getTheme") === "dark", "Main window stopped responding after Compose closed");
+return "Saved theme applied; sync status delivered and unsubscribed; Templates rows, Unicode/HTML preview, empty list, mailbox errors and rejected unsupported channels; Reader fixture passed (inline and two native windows, exact Unicode body, rejected child requests, main remained interactive); IMAP/SMTP presets, and Compose passed (two native windows, copied seeds, titles, role isolation, Keep editing and Discard)";

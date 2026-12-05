@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "../../desktop-fixture/compose.rs"]
+mod compose;
 #[path = "../../desktop-fixture/dev_profile.rs"]
 mod dev_profile;
 #[path = "../../startup-upgrade-fixture/src/run_directory.rs"]
@@ -9,6 +11,7 @@ mod startup_upgrade;
 #[path = "../../desktop-fixture/templates.rs"]
 mod templates;
 
+use compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES};
 use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
 use startup_upgrade::acknowledge_batches;
 use std::{
@@ -29,18 +32,33 @@ enum HostRequest {
     Main(serde_json::Value),
     Reader(serde_json::Value),
     ReaderClosed,
+    Compose { id: u64, body: serde_json::Value },
+    ComposeClosed(u64),
 }
 
 fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut compose = ComposeWindows::default();
     for request in input.lines() {
-        let response = match serde_json::from_str(&request?) {
-            Ok(HostRequest::Main(body)) => desktop.reply(&body.to_string()),
-            Ok(HostRequest::Reader(body)) => desktop.reply_reader(&body.to_string()),
+        let request = request?;
+        let response = match serde_json::from_str(&request) {
+            Ok(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => compose
+                .reply(Origin::Main, &body)
+                .unwrap_or_else(|| desktop.reply(&body.to_string())),
+            Ok(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => compose
+                .reply(Origin::Reader, &body)
+                .unwrap_or_else(|| desktop.reply_reader(&body.to_string())),
+            Ok(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => compose
+                .reply(Origin::Compose(id), &body)
+                .unwrap_or_else(|| desktop.reply_compose(&body.to_string())),
             Ok(HostRequest::ReaderClosed) => {
                 desktop.close_reader();
                 serde_json::json!({ "value": null })
             }
-            Err(_) => serde_json::json!({ "error": "Invalid bridge request" }),
+            Ok(HostRequest::ComposeClosed(id)) => {
+                compose.remove(id);
+                serde_json::json!({ "value": null })
+            }
+            _ => serde_json::json!({ "error": "Invalid bridge request" }),
         };
         writeln!(output, "{response}")?;
         output.flush()?;
