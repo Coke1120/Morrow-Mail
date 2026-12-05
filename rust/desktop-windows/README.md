@@ -12,6 +12,8 @@ cargo build --locked --target x86_64-pc-windows-msvc --manifest-path rust/deskto
 
 The smoke reads the saved theme from the checked-in synthetic `rust/desktop-fixture/profile/settings.json` and checks that the renderer applies it. It checks sync event delivery and unsubscribe, then opens Templates and checks the rendered order, Unicode subject and formatted HTML. It also checks the empty mailbox, mailbox errors and rejected oversized, unknown and write requests. Success requires closing the native window and receiving exactly four replies from the Rust helper. Omit `--smoke` to explore the fixture manually. Keep both executables beside each other. Regular app startup still uses Electron.
 
+Use `--receipt-pdf-fixture` in place of `--smoke` to open the bundled Receipt PDF preview with a one-page synthetic sample. Save reports that file writes are disabled. Cancel or close the preview to return to the fixture shell. The regular smoke renders the PDF twice, exercises Save and Cancel, and checks that the retired preview cannot affect its replacement. The Electron host owns real message export and its save dialog.
+
 To open a development window with a synthetic saved theme, use `--dev-profile` on its own:
 
 The launcher checks the path against Rust's `std::env::temp_dir()`. Rust and .NET can spell the same Windows directory differently, so use the path returned by Rust directly when building the profile path.
