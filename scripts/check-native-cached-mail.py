@@ -44,14 +44,15 @@ def seed(profile, conversation="default", time_format="default", reading_layout=
         db.execute("""CREATE TABLE messages (
             id TEXT PRIMARY KEY, account_id TEXT COLLATE NOCASE, folder_path TEXT COLLATE NOCASE,
             subject TEXT, from_addr TEXT, date_iso TEXT, list_sort_ts INTEGER,
-            unread INTEGER, has_body INTEGER, text_body TEXT
+            unread INTEGER, has_body INTEGER, text_body TEXT, from_display_name TEXT
         )""")
-        db.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        db.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
             (message_id, account, folder, subject,
              {"b": "Sales desk", "inbox-message": "Alice Chan <ALICE@example.test>"}.get(message_id, "sender@example.test"),
              date, stamp, unread, 1,
              {"a": "First archived body — 歸檔 📬", "b": "Earlier filed body — 次序 📬", "c": "Latest archived body — 最近",
-              "inbox-message": "Inbox body — 收件匣 🌱"}.get(message_id, "Hidden body"))
+              "inbox-message": "Inbox body — 收件匣 🌱"}.get(message_id, "Hidden body"),
+             {"a": "alpha", "b": "", "c": "ALPHA"}.get(message_id))
             for message_id, account, folder, subject, date, stamp, unread in [
                 ("a", "populated", "fixture-archive", "First", "2026-01-01T00:00:00Z", 1767225600000, 0),
                 ("b", "populated", "fixture-archive", "次序 📬", "2026-01-02T00:00:00Z", 1767312000000, 1),
