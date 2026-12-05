@@ -21,6 +21,16 @@
 @property(nonatomic, strong) WKWebView *readerView;
 @property(nonatomic, strong) NSURL *readerEntry;
 @property(nonatomic) NSUInteger smokeReadersClosed;
+@property(nonatomic, strong) NSWindow *pdfWindow;
+@property(nonatomic, strong) WKWebView *pdfView;
+@property(nonatomic, strong) NSURL *pdfEntry;
+@property(nonatomic, strong) NSData *pdfData;
+@property(nonatomic) BOOL pdfNavigationStarted;
+@property(nonatomic) BOOL pdfDelivered;
+@property(nonatomic) BOOL pdfReady;
+@property(nonatomic) BOOL pdfSaving;
+@property(nonatomic) BOOL writerSmoke;
+@property(nonatomic) BOOL firstPdfPageChecked;
 @property(nonatomic, strong) NSURL *composeEntry;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, ComposeWindow *> *composeWindows;
 @property(nonatomic, strong) NSURL *translateEntry;
@@ -54,6 +64,20 @@
 }
 
 - (NSWindow *)makeWindow:(NSRect)frame view:(WKWebView *)view {
+    NSMutableArray *displays = [NSMutableArray new];
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect area = screen.visibleFrame;
+        [displays addObject:@{@"workArea": @{
+            @"x": @(area.origin.x), @"y": @(area.origin.y),
+            @"width": @(area.size.width), @"height": @(area.size.height)
+        }}];
+    }
+    NSDictionary *placement = [self rustReply:@{@"source": @"placeWindow", @"request": @{
+        @"width": @(frame.size.width), @"height": @(frame.size.height), @"displays": displays
+    }}][@"value"][@"bounds"];
+    if (placement) {
+        frame.size = NSMakeSize([placement[@"width"] doubleValue], [placement[@"height"] doubleValue]);
+    }
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -72,6 +96,15 @@
     self.translateEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=translate"]];
     self.translateWindows = [NSMutableDictionary new];
     self.translateSmoke = [NSMutableDictionary new];
+    self.pdfEntry = [NSURL URLWithString:@"morrow://local/renderer/receipt-pdf-preview.html"];
+    NSMenu *menuBar = [NSMenu new];
+    NSMenuItem *file = [NSMenuItem new];
+    file.submenu = [[NSMenu alloc] initWithTitle:@"File"];
+    NSMenuItem *preview = [file.submenu addItemWithTitle:@"Preview Reader as PDF…"
+        action:@selector(previewReaderPdf:) keyEquivalent:@""];
+    preview.target = self;
+    [menuBar addItem:file];
+    NSApp.mainMenu = menuBar;
     NSRect frame = NSMakeRect(0, 0, 1160, 760);
     self.webView = [self makeWebView:frame];
     self.window = [self makeWindow:frame view:self.webView];
@@ -81,7 +114,7 @@
     if (self.smoke.length) {
         __weak MorrowWebView *weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (weakSelf.webView || weakSelf.composeWindows.count || weakSelf.translateWindows.count) [weakSelf fail:@"WKWebView smoke timed out"];
+            if (weakSelf.webView || weakSelf.pdfWindow || weakSelf.composeWindows.count || weakSelf.translateWindows.count) [weakSelf fail:@"WKWebView smoke timed out"];
         });
     }
 }
@@ -94,6 +127,75 @@
     [self.window addChildWindow:self.readerWindow ordered:NSWindowAbove];
     [self.readerWindow makeKeyAndOrderFront:nil];
     [self.readerView loadRequest:[NSURLRequest requestWithURL:self.readerEntry]];
+}
+
+- (BOOL)validateMenuItem:(__unused NSMenuItem *)item {
+    return self.readerWindow && NSApp.keyWindow == self.readerWindow && !self.pdfWindow
+        && !self.readerView.loading;
+}
+
+- (void)previewReaderPdf:(__unused id)sender {
+    WKWebView *reader = self.readerView;
+    if (!reader || reader.loading || self.pdfWindow) return;
+    [reader createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData *data, NSError *error) {
+        if (reader != self.readerView || self.pdfWindow) return;
+        if (error || !data.length || data.length > 8 * 1024 * 1024) {
+            if (self.smoke.length) [self fail:@"Could not capture the synthetic Reader PDF"];
+            else NSBeep();
+            return;
+        }
+        self.pdfData = data;
+        NSRect frame = NSMakeRect(0, 0, 860, 760);
+        self.pdfView = [self makeWebView:frame];
+        self.pdfWindow = [self makeWindow:frame view:self.pdfView];
+        self.pdfWindow.title = @"Message PDF preview";
+        [self.readerWindow addChildWindow:self.pdfWindow ordered:NSWindowAbove];
+        [self.pdfWindow makeKeyAndOrderFront:nil];
+        [self.pdfView loadRequest:[NSURLRequest requestWithURL:self.pdfEntry]];
+    }];
+}
+
+- (void)handlePdf:(NSString *)channel reply:(void (^)(id, NSString *))reply {
+    if ([channel isEqualToString:@"receipt-pdf:bytes"]) {
+        reply(self.pdfDelivered ? NSNull.null : [self.pdfData base64EncodedStringWithOptions:0], nil);
+        self.pdfDelivered = YES;
+    } else if ([channel isEqualToString:@"receipt-pdf:ready"]) {
+        self.pdfReady = self.pdfDelivered;
+        reply(@(self.pdfReady), nil);
+    } else if ([channel isEqualToString:@"receipt-pdf:cancel"]) {
+        reply(NSNull.null, nil);
+        [self.pdfWindow close];
+        if (self.firstPdfPageChecked) {
+            self.firstPdfPageChecked = NO;
+            if (self.pdfWindow || !self.readerWindow) { [self fail:@"PDF cancel closed the wrong window"]; return; }
+            fprintf(stderr, "WKWebView PDF preview, navigation and cancel passed\n");
+            [self.readerWindow performClose:nil];
+            if (self.readerWindow) { [self fail:@"Native Reader did not close"]; return; }
+            self.smokeReadersClosed++;
+        }
+    } else if ([channel isEqualToString:@"receipt-pdf:save"]) {
+        if (!self.pdfReady || self.pdfSaving) {
+            reply(@{}, nil);
+            return;
+        }
+        self.pdfSaving = YES;
+        NSWindow *window = self.pdfWindow;
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        panel.nameFieldStringValue = @"message-receipt.pdf";
+        [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+            if (window != self.pdfWindow) { reply(@{}, nil); return; }
+            self.pdfSaving = NO;
+            if (response != NSModalResponseOK || !panel.URL.isFileURL) { reply(@{}, nil); return; }
+            if (![self.pdfData writeToURL:panel.URL options:NSDataWritingAtomic error:nil]) {
+                reply(@{@"error": @"The PDF could not be saved. Try again."}, nil);
+                return;
+            }
+            reply(@{}, nil);
+            [window close];
+        }];
+    } else {
+        reply(nil, @"Unsupported channel");
+    }
 }
 
 - (void)openCompose:(NSDictionary *)info {
@@ -160,7 +262,22 @@
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
+    if (notification.object == self.pdfWindow) {
+        NSWindow *window = self.pdfWindow;
+        [self.readerWindow removeChildWindow:window];
+        [self releaseView:self.pdfView fromWindow:window];
+        self.pdfView = nil;
+        self.pdfWindow = nil;
+        self.pdfData = nil;
+        self.pdfNavigationStarted = NO;
+        self.pdfDelivered = NO;
+        self.pdfReady = NO;
+        self.pdfSaving = NO;
+        if (window.attachedSheet) [window endSheet:window.attachedSheet returnCode:NSModalResponseCancel];
+        return;
+    }
     if (notification.object == self.readerWindow) {
+        [self.pdfWindow close];
         [self.readerWindow unbind:NSTitleBinding];
         [self.window removeChildWindow:self.readerWindow];
         [self releaseView:self.readerView fromWindow:self.readerWindow];
@@ -215,6 +332,7 @@
     if (!view) return nil;
     if (view == self.webView) return self.entry;
     if (view == self.readerView) return self.readerEntry;
+    if (view == self.pdfView) return self.pdfEntry;
     if ([self translateIDForWindow:view.window]) return self.translateEntry;
     if ([self composeIDForWindow:view.window]) return self.composeEntry;
     return nil;
@@ -223,10 +341,14 @@
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     BOOL trusted = action.targetFrame.mainFrame && [action.request.URL isEqual:[self entryForView:webView]];
+    if (trusted && webView == self.pdfView) {
+        trusted = !self.pdfNavigationStarted;
+        self.pdfNavigationStarted = YES;
+    }
     decide(trusted ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 
-- (void)webView:(__unused WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task {
+- (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task {
     NSURL *url = task.request.URL;
     NSString *path = url.path;
     NSDictionary *mimeTypes = @{
@@ -241,7 +363,18 @@
     BOOL asset = [file hasPrefix:[self.root stringByAppendingString:@"/renderer/"]]
         || [file hasPrefix:[self.root stringByAppendingString:@"/shared/"]]
         || [file hasPrefix:[self.root stringByAppendingString:@"/resources/"]];
+    NSArray *pdfPaths = @[@"/renderer/receipt-pdf-preview.html", @"/renderer/receipt-pdf-preview.css",
+                          @"/renderer/receipt-pdf-preview.js", @"/renderer/pdf-preview.bundle.js"];
     NSString *mime = mimeTypes[file.pathExtension];
+    BOOL pdfResourceRequest = webView == self.pdfView && ![pdfPaths containsObject:path];
+    if (pdfResourceRequest) {
+        NSString *pdfResource = @"\\A/renderer/vendor/pdfjs/(?:cmaps/[A-Za-z0-9_-]+\\.bcmap|standard_fonts/[A-Za-z0-9_-]+\\.(?:pfb|ttf))\\z";
+        asset = asset && path
+            && [path rangeOfString:pdfResource options:NSRegularExpressionSearch].location != NSNotFound
+            && [file isEqualToString:[self.root stringByAppendingString:path]];
+        mime = @"application/octet-stream";
+    }
+    if (webView != self.pdfView && [url isEqual:self.pdfEntry]) asset = NO;
     BOOL local = [url.host isEqualToString:@"local"] && !url.user && !url.password
         && !url.port && (!url.query || [url isEqual:self.readerEntry] || [url isEqual:self.composeEntry] || [url isEqual:self.translateEntry])
         && [task.request.HTTPMethod isEqualToString:@"GET"];
@@ -251,8 +384,12 @@
             userInfo:nil]];
         return;
     }
-    [task didReceiveResponse:[[NSURLResponse alloc] initWithURL:url MIMEType:mime
-        expectedContentLength:(NSInteger)data.length textEncodingName:nil]];
+    NSURLResponse *response = pdfResourceRequest
+        ? [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:nil
+            headerFields:@{@"Content-Type": mime}]
+        : [[NSURLResponse alloc] initWithURL:url MIMEType:mime
+            expectedContentLength:(NSInteger)data.length textEncodingName:nil];
+    [task didReceiveResponse:response];
     [task didReceiveData:data];
     [task didFinish];
 }
@@ -279,7 +416,8 @@
 - (void)userContentController:(__unused WKUserContentController *)controller
     didReceiveScriptMessage:(WKScriptMessage *)message replyHandler:(void (^)(id, NSString *))reply {
     NSURL *entry = [self entryForView:message.webView];
-    if (!entry || !message.frameInfo.mainFrame || ![message.frameInfo.request.URL isEqual:entry]) {
+    if (!entry || !message.frameInfo.mainFrame || ![message.frameInfo.request.URL isEqual:entry]
+        || ![message.webView.URL isEqual:entry]) {
         reply(nil, @"Unsupported channel");
         return;
     }
@@ -296,14 +434,21 @@
         return;
     }
     BOOL reader = message.webView == self.readerView;
+    BOOL pdf = message.webView == self.pdfView;
     NSNumber *identifier = [self composeIDForWindow:message.webView.window];
     NSNumber *translateID = [self translateIDForWindow:message.webView.window];
     BOOL main = message.webView == self.webView;
-    if (main && self.smoke.length && [channel isEqual:@"reader:smokeStatus"]) {
+    BOOL invoke = [message.body[@"operation"] isEqual:@"invoke"];
+    if (pdf && invoke && self.smoke.length && [channel isEqual:@"pdf:smokeReady"]) {
+        self.firstPdfPageChecked = YES;
+        reply(@YES, nil);
+        return;
+    }
+    if (main && invoke && self.smoke.length && [channel isEqual:@"reader:smokeStatus"]) {
         reply(@(self.smokeReadersClosed), nil);
         return;
     }
-    if ((main || identifier) && self.smoke.length && [channel isEqual:@"compose:smokeWindow"]) {
+    if ((main || identifier) && invoke && self.smoke.length && [channel isEqual:@"compose:smokeWindow"]) {
         id payload = message.body[@"payload"];
         if (identifier || [payload isKindOfClass:NSDictionary.class]) {
             NSNumber *target = identifier ?: payload[@"id"];
@@ -313,7 +458,7 @@
             return;
         }
     }
-    if (self.smoke.length && [channel isEqual:@"translate:smokeWindow"]) {
+    if (invoke && self.smoke.length && [channel isEqual:@"translate:smokeWindow"]) {
         id payload = message.body[@"payload"];
         if (translateID) {
             self.translateSmoke[translateID] = @"ready";
@@ -329,9 +474,13 @@
     }
     NSNumber *childID = translateID ?: identifier;
     NSDictionary *result = [self rustReply:@{
-        @"source": translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main")),
+        @"source": pdf ? @"receiptPdf" : (translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main"))),
         @"request": childID ? @{@"id": childID, @"body": message.body} : message.body
     }];
+    if (pdf && result[@"pdfAction"]) {
+        [self handlePdf:result[@"pdfAction"] reply:reply];
+        return;
+    }
     if (!result[@"value"] && !result[@"error"]) {
         reply(nil, @"Rust bridge failed");
         return;
@@ -365,6 +514,10 @@
         if (compose.closeRequested) [self requestComposeClose:compose];
     }
     if (!self.smoke.length) return;
+    if (webView == self.pdfView) {
+        [self checkPdf:webView];
+        return;
+    }
     [webView callAsyncJavaScript:self.smoke arguments:@{} inFrame:nil inContentWorld:WKContentWorld.pageWorld
         completionHandler:^(id result, NSError *error) {
             if (![self entryForView:webView]) return;
@@ -373,6 +526,10 @@
                 return;
             }
             if (webView == self.readerView) {
+                if (!self.writerSmoke && self.smokeReadersClosed == 0) {
+                    [self previewReaderPdf:nil];
+                    return;
+                }
                 [self.readerWindow performClose:nil];
                 if (self.readerWindow) {
                     [self fail:@"Native Reader did not close"];
@@ -393,6 +550,35 @@
         }];
 }
 
+- (void)checkPdf:(WKWebView *)webView {
+    // The preview script calls cancel from the actual Close button.
+    NSString *script =
+        @"const raw = window.webkit.messageHandlers.morrow;"
+        "if (window.morrow || !window.receiptPdf) throw Error('PDF preload is not isolated');"
+        "let refused = false;"
+        "try { await raw.postMessage({operation:'invoke', channel:'receipt-pdf:bytes', payload:{}}); }"
+        "catch (error) { refused = String(error.message ?? error) === 'Invalid payload'; }"
+        "if (!refused) throw Error('PDF accepted an invalid payload');"
+        "while (document.querySelector('#save').disabled) await new Promise(r => setTimeout(r, 25));"
+        "if (!document.querySelector('canvas') || await receiptPdf.bytes() !== null) throw Error('PDF bytes or rendering did not round-trip');"
+        "for (const path of ['cmaps/Adobe-CNS1-UCS2.bcmap', 'standard_fonts/LiberationSans-Regular.ttf']) {"
+        "const resource = await fetch('./vendor/pdfjs/' + path);"
+        "const type = resource.headers.get('content-type');"
+        "const length = (await resource.arrayBuffer()).byteLength;"
+        "if (!resource.ok || type !== 'application/octet-stream' || !length)"
+        " throw Error('PDF resource did not load: ' + path + ' (' + [resource.status, type, length] + ')');"
+        "}"
+        "location.href = 'morrow://local/renderer/index.html';"
+        "await new Promise(r => setTimeout(r, 100));"
+        "if (!location.pathname.endsWith('/receipt-pdf-preview.html')) throw Error('PDF navigated to the shell');"
+        "await raw.postMessage({operation:'invoke', channel:'pdf:smokeReady'});"
+        "document.querySelector('#cancel').click();";
+    [webView callAsyncJavaScript:script arguments:@{} inFrame:nil inContentWorld:WKContentWorld.pageWorld
+        completionHandler:^(__unused id result, NSError *error) {
+            if (error && webView == self.pdfView) [self fail:error.userInfo[@"WKJavaScriptExceptionMessage"] ?: error.localizedDescription];
+        }];
+}
+
 - (void)view:(WKWebView *)webView failed:(NSString *)error {
     if (![self entryForView:webView]) return;
     NSNumber *identifier = [self composeIDForWindow:webView.window];
@@ -407,6 +593,11 @@
         [self.translateWindows[translateID] close];
         return;
     }
+    if (webView == self.pdfView && !self.smoke.length) {
+        fprintf(stderr, "%s\n", error.UTF8String);
+        [self.pdfWindow close];
+        return;
+    }
     if (webView == self.readerView && !self.smoke.length) {
         fprintf(stderr, "%s\n", error.UTF8String);
         [self.readerWindow close];
@@ -417,7 +608,9 @@
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(__unused WKNavigation *)navigation
     withError:(NSError *)error {
-    [self view:webView failed:error.localizedDescription];
+    if (![error.domain isEqualToString:NSURLErrorDomain] || error.code != NSURLErrorCancelled) {
+        [self view:webView failed:error.localizedDescription];
+    }
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
@@ -433,7 +626,7 @@ int main(int argc, const char *argv[]) {
         if (argc == 3 && !writerSmoke && strcmp(argv[2], "--smoke") != 0) return 1;
         signal(SIGPIPE, SIG_IGN);
         NSApplication *app = NSApplication.sharedApplication;
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [app setActivationPolicy:argc == 3 ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         MorrowWebView *host = [MorrowWebView new];
         NSString *root = [NSFileManager.defaultManager stringWithFileSystemRepresentation:argv[1]
             length:strlen(argv[1])];
@@ -455,6 +648,7 @@ int main(int argc, const char *argv[]) {
         }
         host.preload = [NSString stringWithFormat:@"(() => {\n%@\n%@\n})();", events, preload];
         host.status = argc == 3 ? 1 : 0;
+        host.writerSmoke = writerSmoke;
         app.delegate = host;
         [app run];
         return host.status;
