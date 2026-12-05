@@ -8,6 +8,7 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
+const { copyCrateLicenses } = require("./rust-crate-licenses");
 const { API_VERSION, CALL_PATH, HOST, PORT } = require("../host/bot/constants");
 const catalog = require("../host/bot/catalog");
 const { toolsFor, uuid } = require("../host/bot/mcp-catalog");
@@ -54,6 +55,37 @@ function checkPackagingContracts() {
     /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize)\b/,
     "native-dev.nsi must not install or uninstall morrow-mcp.cjs or morrow-mcp-initialize.exe",
   );
+
+  // Verify copyCrateLicenses rejects unapproved crates missing bundled license files.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-crate-lic-test-"));
+  try {
+    const crateDir = path.join(tmp, "crate");
+    const outDir = path.join(tmp, "out");
+    fs.mkdirSync(crateDir, { recursive: true });
+    fs.writeFileSync(path.join(crateDir, "Cargo.toml"), '[package]\nname = "unapproved-crate"\nversion = "0.1.0"\n');
+    assert.throws(
+      () => copyCrateLicenses(
+        () => JSON.stringify({
+          packages: [{
+            id: "unapproved-id",
+            name: "unapproved-crate",
+            version: "0.1.0",
+            source: "registry+https://github.com/rust-lang/crates.io-index",
+            manifest_path: path.join(crateDir, "Cargo.toml"),
+            license: "MIT",
+            license_file: null,
+          }],
+        }),
+        [],
+        target,
+        [{ package_id: "unapproved-id" }],
+        outDir,
+      ),
+      /Missing license for unapproved-crate/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 function checkNotices(licensesDir) {
@@ -85,7 +117,7 @@ function checkNotices(licensesDir) {
   const noticeDirs = fs.readdirSync(licensesDir);
   const cargoChecks = [
     ["rust/morrow-mcp-native/Cargo.toml", ["tokio", "hyper", "hyper-util", "http-body-util", "bytes", "serde_json", "uuid"]],
-    ["rust/desktop-windows/Cargo.toml", ["rusqlite", "libsqlite3-sys", "windows-sys"]],
+    ["rust/desktop-windows/Cargo.toml", ["rusqlite", "libsqlite3-sys", "windows-sys", "webview2-com", "webview2-com-macros", "webview2-com-sys"]],
   ];
   for (const [manifestRel, expectedCrates] of cargoChecks) {
     const metadata = JSON.parse(execFileSync("cargo", [
@@ -99,6 +131,14 @@ function checkNotices(licensesDir) {
       assert.ok(noticeDirs.includes(dirName), `Missing bundled Cargo license notice dir for ${dirName}`);
       const pkgNotice = path.join(licensesDir, dirName, "package-license.txt");
       assert.ok(fs.statSync(pkgNotice, { throwIfNoEntry: false })?.isFile(), `Missing ${pkgNotice}`);
+      if (pkgName.startsWith("webview2-com")) {
+        const lic = path.join(licensesDir, dirName, "LICENSE");
+        assert.ok(
+          fs.statSync(lic, { throwIfNoEntry: false })?.isFile()
+            && fs.readFileSync(lic, "utf8").includes("Copyright (c) 2021 Bill Avery"),
+          `Missing MIT license file for ${dirName}`,
+        );
+      }
       if (pkgName === "libsqlite3-sys") {
         assert.ok(
           fs.readFileSync(pkgNotice, "utf8").includes("Bundled SQLite core: public domain"),
