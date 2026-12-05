@@ -31,18 +31,25 @@ impl SecretKey {
 
     /// Compatibility lookup only. Historical filenames can collide and cannot
     /// serve as a unique identity or as a naming scheme for a new store.
-    pub fn legacy_dpapi_filename(&self) -> String {
+    /// Delegate non-ASCII IDs to the Windows host: PowerShell's regex uses
+    /// culture-sensitive case folding.
+    pub fn legacy_dpapi_filename(&self) -> Option<String> {
+        if !self.0.is_ascii() {
+            return None;
+        }
         // PowerShell receives two apostrophes for each apostrophe in the ID.
-        // Its regex replaces each disallowed UTF-16 code unit separately.
-        format!("{SERVICE}:{}", self.0.replace('\'', "''"))
-            .encode_utf16()
-            .map(|unit| match u8::try_from(unit) {
-                Ok(byte) if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) => {
-                    char::from(byte)
-                }
-                _ => '_',
-            })
-            .collect()
+        Some(
+            format!("{SERVICE}:{}", self.0.replace('\'', "''"))
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || "._-".contains(ch) {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect(),
+        )
     }
 }
 

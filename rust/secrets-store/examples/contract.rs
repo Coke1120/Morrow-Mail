@@ -67,7 +67,7 @@ fn main() {
     ]
     .map(|(status, provider_error)| refresh_failure(status, provider_error));
 
-    let filenames = ["", "fixture:calendar", "a/b'😀"]
+    let filenames = ["", "fixture:calendar", "a/b'", "a/b'😀", "İ"]
         .map(|id| SecretKey::new(id.into()).unwrap().legacy_dpapi_filename());
     println!(
         "{}",

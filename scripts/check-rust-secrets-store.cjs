@@ -124,16 +124,36 @@ async function main() {
   });
   assert.throws(() => mac.getPassword("bad\0key"), { code: "ERR_INVALID_ARG_VALUE" });
   assert.equal(rust.invalidKey, true);
+  const expressions = [];
   const filenames = [];
   const win = backend("win", (_command, args) => {
     const pathExpression = args.at(-1).match(/\('((?:''|[^'])*)' -replace '([^']+)','_'\)/);
     assert.ok(pathExpression, "Missing legacy DPAPI path expression");
-    const [, target, disallowed] = pathExpression;
-    filenames.push(target.replace(/''/g, "'").replace(new RegExp(disallowed, "g"), "_"));
+    const [expression, target, disallowed] = pathExpression;
+    expressions.push(expression);
+    filenames.push(/^[\x00-\x7f]*$/.test(target)
+      ? target.replace(/''/g, "'").replace(new RegExp(disallowed, "g"), "_")
+      : null);
     return { status: 2 };
   });
-  for (const id of ["", "fixture:calendar", "a/b'😀"]) assert.equal(win.getPassword(id), null);
-  assert.deepEqual(rust.filenames, filenames);
+  for (const id of ["", "fixture:calendar", "a/b'", "a/b'😀", "İ"]) {
+    assert.equal(win.getPassword(id), null);
+  }
+  assert.deepEqual(rust.filenames, filenames, "DPAPI ASCII mapping and non-ASCII host delegation");
+  if (process.platform === "win32") {
+    // Evaluate only the expressions built from fixture IDs, without touching DPAPI or files.
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('en-US')",
+      "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+      ...expressions.map(expression => `[Console]::WriteLine(${expression})`),
+    ].join("\n");
+    const actual = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+      Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: 10000 });
+    assert.equal(actual.status, 0, "Windows PowerShell filename check");
+    assert.deepEqual(actual.stdout.trimEnd().split(/\r?\n/),
+      [...rust.filenames.slice(0, 3), "morrow-mail_a_b____", "morrow-mail_İ"], "Windows PowerShell filename check");
+  }
 
   process.env.MORROW_MAIL_SECRETS = "memory";
   const secrets = require("../host/mail/secrets");
@@ -156,7 +176,8 @@ async function main() {
 main().catch(error => {
   // Assertions and child errors can contain credential data. Keep failure output fixed.
   const phase = ["Storage read outcomes", "OAuth access decisions", "OAuth failure classification",
-    "Rust contract fixture exited unsuccessfully"].find(label => error.message === label);
+    "Rust contract fixture exited unsuccessfully", "DPAPI ASCII mapping and non-ASCII host delegation",
+    "Windows PowerShell filename check"].find(label => error.message === label);
   console.error("rust-secrets-store: parity check failed" + (phase ? " (" + phase + ")" : ""));
   process.exitCode = 1;
 });
