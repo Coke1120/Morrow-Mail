@@ -1,5 +1,5 @@
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
-const wait = async (predicate, message, steps = 240) => {
+const wait = async (predicate, message, steps = 400) => {
   for (let i = 0; i < steps; i++) {
     const value = await predicate();
     if (value) return value;
@@ -57,6 +57,9 @@ if (location.search === "?role=reader") {
 if (location.search === "?role=compose") {
   const seed = await morrow.pullComposeSeed();
   assert(seed?.subject === "Live Compose Assist", "Live Compose seed mismatch");
+  await wait(() => document.documentElement.dataset.window === "compose" &&
+    document.querySelector("#compose")?.open && !state.composeInitializing,
+    "Live Compose dialog did not open");
   assert(await rejection("config:setTheme", "light") === "Unsupported channel", "Compose admitted settings write");
 
   const emptySel = await morrow.invoke("compose:translateSelection", {

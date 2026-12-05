@@ -51,6 +51,7 @@ pub enum WindowKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 enum ReceiptPhase {
     Pending,
     Delivered,
