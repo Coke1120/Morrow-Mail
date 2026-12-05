@@ -614,10 +614,10 @@
         return;
     }
     if ([result[@"openReader"] boolValue]) {
-        NSDictionary *liveReader = [result[@"liveReader"] isKindOfClass:NSDictionary.class] ? result[@"liveReader"] : nil;
-        if (liveReader) {
-            self.liveReaderAccountId = [liveReader[@"accountId"] isKindOfClass:NSString.class] ? liveReader[@"accountId"] : nil;
-            self.liveReaderMessageId = [liveReader[@"messageId"] isKindOfClass:NSString.class] ? liveReader[@"messageId"] : nil;
+        NSDictionary *target = [result[@"readerTarget"] isKindOfClass:NSDictionary.class] ? result[@"readerTarget"] : nil;
+        if (target) {
+            self.liveReaderAccountId = [target[@"accountId"] isKindOfClass:NSString.class] ? target[@"accountId"] : nil;
+            self.liveReaderMessageId = [target[@"messageId"] isKindOfClass:NSString.class] ? target[@"messageId"] : nil;
         } else {
             self.liveReaderAccountId = nil;
             self.liveReaderMessageId = nil;
@@ -661,7 +661,7 @@
         [webView createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData *data, NSError *error) {
             if (webView != self.receiptRenderView) return;
             [self clearReceiptRenderView];
-            if (!self.readerWindow || self.pdfWindow) return;
+            if (!self.readerWindow || self.pdfWindow || self.shellClosed) return;
             if (error || !data.length) {
                 if (self.smoke.length) [self fail:@"Could not render receipt PDF"];
                 else NSBeep();

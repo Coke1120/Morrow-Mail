@@ -377,7 +377,7 @@ impl LiveProfile {
             return json!({
                 "value": { "ok": true },
                 "openReader": true,
-                "liveReader": {
+                "readerTarget": {
                     "accountId": account_id,
                     "messageId": message_id,
                 }
@@ -1480,7 +1480,7 @@ impl LiveProfile {
     fn handle_copy_local_link(&mut self, payload: &Value) -> Value {
         self.live_reads += 1;
         let unavailable = || json!({ "value": { "ok": false, "message": "That local message link is unavailable." } });
-        if payload.get("link").is_some() || payload.get("proof").is_some() {
+        if payload.get("link").is_some() {
             return unavailable();
         }
         let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
@@ -1496,6 +1496,13 @@ impl LiveProfile {
                 None => return unavailable(),
             },
         };
+        let caller_proof = match payload.get("proof") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(proof) => Some(proof),
+                None => return unavailable(),
+            },
+        };
         let Ok(db) = self.open_mail_db() else {
             return unavailable();
         };
@@ -1504,8 +1511,9 @@ impl LiveProfile {
         else {
             return unavailable();
         };
-        let raw_payload =
-            serde_json::to_vec(&json!([account_id, message_id, host_proof])).unwrap_or_default();
+        let candidate_proof = caller_proof.unwrap_or(host_proof.as_str());
+        let raw_payload = serde_json::to_vec(&json!([account_id, message_id, candidate_proof]))
+            .unwrap_or_default();
         let resolved = local_link::resolve_authenticated(&raw_payload, |acct, msg, _| {
             Self::derive_db_local_link_proof(&db, acct, msg, None)
         });
@@ -1809,8 +1817,8 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "subject": row.get::<_, String>(3)?,
         "from": from,
         "date": row.get::<_, String>(7)?,
-        "unread": row.get::<_, i64>(8)? != 0,
-        "hasBody": row.get::<_, i64>(9)? != 0,
+        "unread": row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+        "hasBody": row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
         "threadId": row.get::<_, Option<String>>(10)?,
         "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
         "listSortTs": row.get::<_, i64>(12)?,
@@ -2266,8 +2274,7 @@ fn validate_setting_value(
         },
         "changelogSeen" => {
             let text = payload.as_str().map(str::trim).unwrap_or_default();
-            let valid_chars = text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
-            if !text.is_empty() && text.len() <= 32 && valid_chars && text.contains('.') {
+            if is_changelog_semver(text) {
                 Ok(json!(text))
             } else {
                 Err("Changelog version must look like 1.2.3")
@@ -2337,6 +2344,36 @@ fn validate_setting_value(
     }
 }
 
+fn is_changelog_semver(text: &str) -> bool {
+    if text.is_empty() || text.len() > 32 {
+        return false;
+    }
+    let (core, suffix) = match text.find(['-', '+']) {
+        Some(idx) => (&text[..idx], Some(&text[idx + 1..])),
+        None => (text, None),
+    };
+    if let Some(suffix) = suffix {
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return false;
+        }
+    }
+    let mut parts = core.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(major), Some(minor), Some(patch), None)
+            if !major.is_empty()
+                && !minor.is_empty()
+                && !patch.is_empty()
+                && [major, minor, patch]
+                    .iter()
+                    .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2374,6 +2411,12 @@ mod tests {
                'thr-1', 'Invoice attached', 'Please review invoice #42.', '<p>Please review invoice #42.</p>',
                '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<m1@example.invalid>', NULL
              );
+             INSERT INTO messages VALUES (
+               'm-null', 'syn-1', 'Archive', 'Nullable Flags', 'sender@example.invalid', 'sender@example.invalid', 'Alice',
+               '2026-07-09T10:00:00Z', 'header', 1783591200000, NULL, NULL, 0, '',
+               'thr-2', NULL, NULL, NULL,
+               '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<mnull@example.invalid>', NULL
+             );
              INSERT INTO message_fts VALUES ('quarterly', 'm-1', 'subject');
              INSERT INTO message_fts VALUES ('invoice', 'm-1', 'subject');
              INSERT INTO message_fts VALUES ('42', 'm-1', 'body');",
@@ -2398,6 +2441,27 @@ mod tests {
             &json!({ "channel": "config:setTheme", "payload": "neon" }),
         );
         assert_eq!(bad_theme["error"], "Theme must be light or dark");
+        let bad_changelog = live.reply(
+            Window::Main,
+            &json!({ "channel": "morrow:configSetChangelogSeen", "payload": "1.2" }),
+        );
+        assert_eq!(
+            bad_changelog["error"],
+            "Changelog version must look like 1.2.3"
+        );
+        let bad_changelog_dash = live.reply(
+            Window::Main,
+            &json!({ "channel": "morrow:configSetChangelogSeen", "payload": "1.2.3-" }),
+        );
+        assert_eq!(
+            bad_changelog_dash["error"],
+            "Changelog version must look like 1.2.3"
+        );
+        let ok_changelog = live.reply(
+            Window::Main,
+            &json!({ "channel": "morrow:configSetChangelogSeen", "payload": "1.2.3-rc.1" }),
+        );
+        assert_eq!(ok_changelog["value"], "1.2.3-rc.1");
         let reader_denied = live.reply(
             Window::Reader,
             &json!({ "channel": "config:setTheme", "payload": "light" }),
@@ -2426,6 +2490,14 @@ mod tests {
         );
         assert_eq!(listed["value"]["success"], true);
         assert_eq!(listed["value"]["data"]["emails"][0]["id"], "m-1");
+        let archive = live.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listFromCache", "payload": { "accountId": "syn-1", "folderId": "Archive" } }),
+        );
+        assert_eq!(archive["value"]["success"], true);
+        assert_eq!(archive["value"]["data"]["emails"][0]["id"], "m-null");
+        assert_eq!(archive["value"]["data"]["emails"][0]["unread"], false);
+        assert_eq!(archive["value"]["data"]["emails"][0]["hasBody"], false);
 
         let searched = live.reply(
             Window::Main,
@@ -2488,8 +2560,8 @@ mod tests {
             &json!({ "channel": "reader:open", "payload": { "accountId": "syn-1", "messageId": "m-1" } }),
         );
         assert_eq!(opened_reader["openReader"], true);
-        assert_eq!(opened_reader["liveReader"]["accountId"], "syn-1");
-        assert_eq!(opened_reader["liveReader"]["messageId"], "m-1");
+        assert_eq!(opened_reader["readerTarget"]["accountId"], "syn-1");
+        assert_eq!(opened_reader["readerTarget"]["messageId"], "m-1");
 
         let reader_same = live.reply(
             Window::Reader,
