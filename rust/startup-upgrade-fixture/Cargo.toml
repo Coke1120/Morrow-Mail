@@ -12,3 +12,8 @@ cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
 dirs = "7"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+morrow-desktop-runtime = { path = "../desktop-runtime" }
+morrow-sqlite-fts = { path = "../sqlite-fts" }
+tempfile = "3"
