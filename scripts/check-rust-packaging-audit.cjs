@@ -75,7 +75,7 @@ function checkDesktop(load, binaries, files) {
       assert.ok(binaries.get(path.join(root, "rust", crate, "Cargo.toml"))?.includes(name),
         `Missing native Cargo binary: ${crate}/${name}`);
       if (crate !== "desktop-windows" && crate !== "mcp-initialize") assertIncludes(macPack, `"${name}"`);
-      if (crate !== "desktop-macos" && crate !== "morrow-mcp-native") {
+      if (crate !== "desktop-macos" && crate !== "mcp-initialize") {
         assertIncludes(winStage, `'${name}.exe'`);
         const installed = {
           "morrow-desktop-windows": "${LAUNCHER}",
@@ -88,6 +88,13 @@ function checkDesktop(load, binaries, files) {
 
   assert.doesNotMatch(macPack, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize|bundle-mcp)\b/,
     "macOS dev packager must bundle morrow-mcp-native without Node morrow-mcp.cjs or morrow-mcp-initialize");
+  assert.doesNotMatch(winStage, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize|bundle-mcp)\b/,
+    "Windows dev packager must bundle morrow-mcp-native without Node morrow-mcp.cjs or morrow-mcp-initialize");
+  assert.doesNotMatch(nsis, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize)\b/,
+    "Windows dev installer must bundle morrow-mcp-native without Node morrow-mcp.cjs or morrow-mcp-initialize");
+  assertIncludes(winStage, "copyCrateLicenses");
+  assertIncludes(winStage, "copyRustStandardLibraryNotices");
+  assertIncludes(nsis, 'File /r "${STAGE_DIR}\\licenses"');
 
   assertIncludes(macPack, "<key>CFBundleExecutable</key><string>morrow-desktop-macos</string>");
   assertIncludes(macPack, 'copy(path.join(host.out_dir, "morrow-webview"), path.join(macos, "morrow-webview"))');
