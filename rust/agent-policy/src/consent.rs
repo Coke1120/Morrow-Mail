@@ -359,6 +359,8 @@ impl<'a> Request<'a> {
 #[must_use]
 pub struct Permit(String);
 
+/// Match the request against the initial saved snapshot, then perform the first
+/// cancellation and freshness check. The caller rechecks the permit after waits.
 pub fn acquire(
     initial: &Snapshot,
     request: Request<'_>,

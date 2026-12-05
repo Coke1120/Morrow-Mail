@@ -2,6 +2,8 @@
 
 //! Policies over captured Agent and Email Brain inputs. The host owns explicit
 //! user actions, current-state reads, storage, cancellation and provider I/O.
+//! JSON inputs are decoded by the caller. Clipped output carries UTF-16 code
+//! units where JavaScript slicing can split a surrogate pair.
 
 pub mod config;
 pub mod consent;

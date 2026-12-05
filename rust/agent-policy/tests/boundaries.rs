@@ -50,3 +50,14 @@ fn provider_diagnostics_drop_untrusted_message_values() {
         .contains("private fixture text"));
     assert_eq!(error.param, "model");
 }
+
+#[test]
+fn equivalent_json_numbers_do_not_change_the_target_fingerprint() {
+    let first = json!({ "baseUrl": "https://policy.example.invalid/v1", "model": 1 });
+    let second =
+        serde_json::from_str(r#"{"baseUrl":"https://policy.example.invalid/v1","model":1.0}"#)
+            .unwrap();
+    let first = consent::target(&first, &Value::Null, None).unwrap();
+    let second = consent::target(&second, &Value::Null, None).unwrap();
+    assert_eq!(first.fingerprint(), second.fingerprint());
+}
