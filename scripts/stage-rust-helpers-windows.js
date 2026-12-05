@@ -15,7 +15,7 @@ if (process.platform === "win32") {
   });
 
   rmSync(licenses, { recursive: true, force: true });
-  for (const name of ["eml-header", "mboxrd-frame", "mbox-scan", "calendar-dates"]) {
+  for (const name of ["eml-header", "mboxrd-frame", "mbox-scan", "calendar-dates", "mime-decode"]) {
     const crate = join(root, "rust", name);
     const targetDir = join(crate, "target");
     const helper = `morrow-${name}.exe`;
