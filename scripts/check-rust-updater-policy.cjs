@@ -449,20 +449,23 @@ function buildStoredZip(entries) {
   return Buffer.concat([...locals, central, end]);
 }
 
+function runCargoExample(cargoManifest, example, input) {
+  const args = ['run', '--quiet', '--locked', '--manifest-path', cargoManifest, '--example', example];
+  const options = { input: JSON.stringify(input), encoding: 'utf8', timeout: 300_000 };
+  let res = spawnSync(process.env.CARGO || 'cargo', [...args, '--offline'], options);
+  if (res.status !== 0 && /using offline mode|attempting to make an HTTP request, but --offline|offline mode/i.test(res.stderr ?? '')) {
+    res = spawnSync(process.env.CARGO || 'cargo', args, options);
+  }
+  assert.ifError(res.error);
+  assert.equal(res.status, 0, res.stderr);
+  return JSON.parse(res.stdout);
+}
+
 function executionE2E(cargoManifest) {
   const e2eRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-updater-exec-e2e-')));
   if (process.platform !== 'win32') fs.chmodSync(e2eRoot, 0o700);
 
-  const runExec = payload => {
-    const res = spawnSync('cargo', ['run', '--quiet', '--offline', '--locked', '--manifest-path', cargoManifest, '--example', 'execution_e2e'], {
-      input: JSON.stringify(payload),
-      encoding: 'utf8',
-      timeout: 120_000,
-    });
-    assert.ifError(res.error);
-    assert.equal(res.status, 0, res.stderr);
-    return JSON.parse(res.stdout);
-  };
+  const runExec = payload => runCargoExample(cargoManifest, 'execution_e2e', payload);
 
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
   const wrongKey = crypto.generateKeyPairSync('ed25519').publicKey;
@@ -875,14 +878,7 @@ async function main() {
   await launcherRules();
 
   const cargoManifest = path.join(__dirname, '../rust/updater-policy/Cargo.toml');
-  const rust = spawnSync('cargo', ['run', '--quiet', '--offline', '--locked', '--manifest-path', cargoManifest, '--example', 'parity'], {
-    input: JSON.stringify(cases.map(({ input }) => input)),
-    encoding: 'utf8',
-    timeout: 120_000,
-  });
-  assert.ifError(rust.error);
-  assert.equal(rust.status, 0, rust.stderr);
-  const actual = JSON.parse(rust.stdout);
+  const actual = runCargoExample(cargoManifest, 'parity', cases.map(({ input }) => input));
   assert.equal(actual.length, cases.length);
   cases.forEach(({ label, expected }, index) => assert.deepEqual(actual[index], structuredClone(expected), label));
   console.log(`Rust updater policy matches the Node host (${cases.length} synthetic cases).`);

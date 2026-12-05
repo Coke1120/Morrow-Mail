@@ -109,13 +109,29 @@ async function failures() {
   }));
 }
 
+function redactOutput(text) {
+  return String(text ?? "")
+    .replaceAll(sentinel, "[redacted]")
+    .replaceAll("synthetic-sec02", "[redacted]");
+}
+
+function assertChildSuccess(label, result) {
+  if (result.error || result.status !== 0) {
+    if (result.error) console.error(`[${label}] error: ${redactOutput(result.error.message)}`);
+    if (result.stdout) console.error(`[${label}] stdout:\n${redactOutput(result.stdout)}`);
+    if (result.stderr) console.error(`[${label}] stderr:\n${redactOutput(result.stderr)}`);
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, label);
+  }
+}
+
 async function main() {
   const fixture = spawnSync("cargo", ["run", "--quiet", "--locked", "--manifest-path",
     path.join(repo, "rust/secrets-store/Cargo.toml"), "--example", "contract"], { encoding: "utf8" });
   if (fixture.stdout?.includes(sentinel) || fixture.stderr?.includes(sentinel)) {
     throw new Error("Rust process emitted fixture secret");
   }
-  assert.equal(fixture.status, 0, "Rust contract fixture exited unsuccessfully");
+  assertChildSuccess("Rust contract fixture exited unsuccessfully", fixture);
   const rust = JSON.parse(fixture.stdout);
   const mac = backend("mac", (_command, args) => {
     assert.equal(args[2], "morrow-mail");
@@ -145,13 +161,13 @@ async function main() {
     const script = [
       "$ErrorActionPreference = 'Stop'",
       "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('en-US')",
-      "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+      "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
       ...expressions.map(expression => `[Console]::WriteLine(${expression})`),
     ].join("\n");
     const actual = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-      Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: 10000 });
-    assert.equal(actual.status, 0, "Windows PowerShell filename check");
-    assert.deepEqual(actual.stdout.trimEnd().split(/\r?\n/),
+      Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: 30000 });
+    assertChildSuccess("Windows PowerShell filename check", actual);
+    assert.deepEqual(actual.stdout.replace(/^\uFEFF/, "").trimEnd().split(/\r?\n/),
       [...rust.filenames.slice(0, 3), "morrow-mail_a_b____", "morrow-mail_İ"], "Windows PowerShell filename check");
   }
 
@@ -170,14 +186,47 @@ async function main() {
   assert.deepEqual(rust.reads, await Promise.all([reads("mac"), reads("win")]), "Storage read outcomes");
   assert.deepEqual(rust.access, await access(), "OAuth access decisions");
   assert.deepEqual(rust.failures, await failures(), "OAuth failure classification");
-  console.log("rust-secrets-store-ok: namespace, records, storage reads, OAuth expiry and failures, redaction");
+
+  // Verify SEC-02 collision-free DPAPI naming and native FFI adapter invariants.
+  assert.equal(rust.dpapiFilenames.length, 7);
+  assert.equal(new Set(rust.dpapiFilenames).size, rust.dpapiFilenames.length, "Collision-free DPAPI filenames");
+  for (const name of rust.dpapiFilenames) {
+    assert.match(name, /^v2-[0-9a-f]{64}\.dpapi$/, "Collision-free DPAPI filename format");
+  }
+
+  const libSrc = readFileSync(path.join(repo, "rust/secrets-store/src/lib.rs"), "utf8");
+  const ffiSrc = readFileSync(path.join(repo, "rust/secrets-store/src/os_ffi.rs"), "utf8");
+  for (const src of [libSrc, ffiSrc]) {
+    assert.doesNotMatch(src, /\bCommand\s*::\s*new\b/, "Native secrets-store must not spawn CLI processes");
+    assert.doesNotMatch(src, /\b(?:add-generic-password|find-generic-password|powershell\.exe)\b/,
+      "Native secrets-store must not pass secrets via CLI");
+  }
+  for (const required of [
+    "SecItemAdd", "SecItemCopyMatching", "SecItemUpdate", "SecItemDelete",
+    "CryptProtectData", "CryptUnprotectData", "CRYPTPROTECT_UI_FORBIDDEN", "LocalFree", "Zeroizing",
+  ]) {
+    assert.ok(ffiSrc.includes(required), `Missing native OS FFI symbol/guard: ${required}`);
+  }
+
+  const unit = spawnSync("cargo", [
+    "test", "--locked", "--manifest-path", path.join(repo, "rust/secrets-store/Cargo.toml"),
+  ], { encoding: "utf8" });
+  if (unit.stdout?.includes("synthetic-sec02") || unit.stderr?.includes("synthetic-sec02")) {
+    throw new Error("Rust test process emitted synthetic secret");
+  }
+  assertChildSuccess("Rust secrets-store unit and native OS tests", unit);
+
+  console.log("rust-secrets-store-ok: namespace, records, storage reads, OAuth expiry and failures, redaction, native OS adapters");
 }
 
 main().catch(error => {
-  // Assertions and child errors can contain credential data. Keep failure output fixed.
+  // Redact fixture sentinels while preserving real compiler/test diagnostics.
+  const msg = redactOutput(error?.message || error);
   const phase = ["Storage read outcomes", "OAuth access decisions", "OAuth failure classification",
     "Rust contract fixture exited unsuccessfully", "DPAPI ASCII mapping and non-ASCII host delegation",
-    "Windows PowerShell filename check"].find(label => error.message === label);
+    "Windows PowerShell filename check", "Collision-free DPAPI filenames",
+    "Rust secrets-store unit and native OS tests"].find(label => msg.includes(label));
   console.error("rust-secrets-store: parity check failed" + (phase ? " (" + phase + ")" : ""));
+  if (msg) console.error(msg);
   process.exitCode = 1;
 });

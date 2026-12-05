@@ -28,7 +28,10 @@ function listTrackedRustTree() {
   )].sort();
 }
 
-/** Verify every Rust crate entrypoint enforces #![forbid(unsafe_code)] and contains no raw unsafe blocks. */
+const ALLOWED_UNSAFE_FFI_MODULE = "rust/secrets-store/src/os_ffi.rs";
+const ALLOWED_DENY_UNSAFE_ENTRYPOINT = "rust/secrets-store/src/lib.rs";
+
+/** Verify every Rust crate entrypoint enforces #![forbid(unsafe_code)] (except the single audited secrets-store FFI boundary) and contains no unauthorized unsafe blocks. */
 function checkNoUnsafeRust(rustFiles, load = readText) {
   const roots = rustFiles.filter((file) => (
     /\/src\/(?:lib|main)\.rs$/.test(file)
@@ -39,11 +42,47 @@ function checkNoUnsafeRust(rustFiles, load = readText) {
 
   for (const file of roots) {
     const src = load(file);
-    assert.match(src, /^#!\[forbid\(unsafe_code\)\]/m, `Missing #![forbid(unsafe_code)] in ${file}`);
+    if (file === ALLOWED_DENY_UNSAFE_ENTRYPOINT) {
+      assert.match(src, /^#!\[deny\(unsafe_code\)\]/m, `Missing #![deny(unsafe_code)] in ${file}`);
+      const allowMatches = src.match(/#\[\s*allow\s*\(\s*unsafe_code\s*\)\s*\]/g) || [];
+      assert.equal(
+        allowMatches.length,
+        1,
+        `${file} may only allow unsafe_code on its single os_ffi module`,
+      );
+      assert.match(
+        src,
+        /^#\[allow\(unsafe_code\)\]\s*\nmod os_ffi;$/m,
+        `${file} must restrict #[allow(unsafe_code)] strictly to mod os_ffi;`,
+      );
+    } else {
+      assert.match(src, /^#!\[forbid\(unsafe_code\)\]/m, `Missing #![forbid(unsafe_code)] in ${file}`);
+    }
   }
 
   for (const file of rustFiles.filter((item) => item.endsWith(".rs"))) {
     const src = load(file);
+    if (file === ALLOWED_UNSAFE_FFI_MODULE) {
+      assert.match(src, /\bZeroizing\b/, `${file} must zeroize sensitive OS buffers`);
+      assert.doesNotMatch(
+        src,
+        /\b(?:Command::new|NSTask|posix_spawnp?|execve|CreateProcess[AW]?|ShellExecute[AW]?)\b/,
+        `Forbidden process spawn in audited OS FFI module ${file}`,
+      );
+      assert.doesNotMatch(
+        src,
+        /(?:["']security["']|["']powershell(?:\.exe)?["']|["']PowerShell(?:\.exe)?["']|\b(?:add-generic-password|find-generic-password|delete-generic-password)\b)/,
+        `Forbidden CLI secret fallback in audited OS FFI module ${file}`,
+      );
+      continue;
+    }
+    if (file !== ALLOWED_DENY_UNSAFE_ENTRYPOINT) {
+      assert.doesNotMatch(
+        src,
+        /#\[\s*allow\s*\(\s*unsafe_code\s*\)\s*\]/,
+        `Forbidden #[allow(unsafe_code)] in ${file}`,
+      );
+    }
     assert.doesNotMatch(
       src,
       /\bunsafe\s*(?:\{|(?:fn|impl|trait|extern)\b)/,
@@ -189,6 +228,46 @@ function runSelfTests(rustFiles) {
         : readText(rel)
     )),
     /Forbidden unsafe block/,
+  );
+  assert.throws(
+    () => checkNoUnsafeRust(rustFiles, (rel) => (
+      rel === ALLOWED_DENY_UNSAFE_ENTRYPOINT
+        ? readText(rel).replace("#![deny(unsafe_code)]", "// removed")
+        : readText(rel)
+    )),
+    /Missing #!\[deny\(unsafe_code\)\]/,
+  );
+  assert.throws(
+    () => checkNoUnsafeRust(rustFiles, (rel) => (
+      rel === ALLOWED_DENY_UNSAFE_ENTRYPOINT
+        ? `${readText(rel)}\n#[allow(unsafe_code)]\nmod extra {}\n`
+        : readText(rel)
+    )),
+    /may only allow unsafe_code on its single os_ffi module/,
+  );
+  assert.throws(
+    () => checkNoUnsafeRust(rustFiles, (rel) => (
+      rel === ALLOWED_DENY_UNSAFE_ENTRYPOINT
+        ? `${readText(rel)}\nfn bad() { unsafe { } }\n`
+        : readText(rel)
+    )),
+    /Forbidden unsafe block/,
+  );
+  assert.throws(
+    () => checkNoUnsafeRust(rustFiles, (rel) => (
+      rel === ALLOWED_UNSAFE_FFI_MODULE
+        ? `${readText(rel)}\nfn bad() { let _ = Command::new("security"); }\n`
+        : readText(rel)
+    )),
+    /Forbidden process spawn in audited OS FFI module/,
+  );
+  assert.throws(
+    () => checkNoUnsafeRust(rustFiles, (rel) => (
+      rel === ALLOWED_UNSAFE_FFI_MODULE
+        ? `${readText(rel)}\nconst CLI: &str = "powershell.exe";\n`
+        : readText(rel)
+    )),
+    /Forbidden CLI secret fallback in audited OS FFI module/,
   );
   assert.throws(
     () => checkLoopbackAndTokenSecurity((rel) => (
