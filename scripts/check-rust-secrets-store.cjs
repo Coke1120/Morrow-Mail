@@ -170,14 +170,45 @@ async function main() {
   assert.deepEqual(rust.reads, await Promise.all([reads("mac"), reads("win")]), "Storage read outcomes");
   assert.deepEqual(rust.access, await access(), "OAuth access decisions");
   assert.deepEqual(rust.failures, await failures(), "OAuth failure classification");
-  console.log("rust-secrets-store-ok: namespace, records, storage reads, OAuth expiry and failures, redaction");
+
+  // Verify SEC-02 collision-free DPAPI naming and native FFI adapter invariants.
+  assert.equal(rust.dpapiFilenames.length, 7);
+  assert.equal(new Set(rust.dpapiFilenames).size, rust.dpapiFilenames.length, "Collision-free DPAPI filenames");
+  for (const name of rust.dpapiFilenames) {
+    assert.match(name, /^v2-[0-9a-f]{64}\.dpapi$/, "Collision-free DPAPI filename format");
+  }
+
+  const libSrc = readFileSync(path.join(repo, "rust/secrets-store/src/lib.rs"), "utf8");
+  const ffiSrc = readFileSync(path.join(repo, "rust/secrets-store/src/os_ffi.rs"), "utf8");
+  for (const src of [libSrc, ffiSrc]) {
+    assert.doesNotMatch(src, /\bCommand\s*::\s*new\b/, "Native secrets-store must not spawn CLI processes");
+    assert.doesNotMatch(src, /\b(?:add-generic-password|find-generic-password|powershell\.exe)\b/,
+      "Native secrets-store must not pass secrets via CLI");
+  }
+  for (const required of [
+    "SecItemAdd", "SecItemCopyMatching", "SecItemUpdate", "SecItemDelete",
+    "CryptProtectData", "CryptUnprotectData", "CRYPTPROTECT_UI_FORBIDDEN", "LocalFree", "Zeroizing",
+  ]) {
+    assert.ok(ffiSrc.includes(required), `Missing native OS FFI symbol/guard: ${required}`);
+  }
+
+  const unit = spawnSync("cargo", [
+    "test", "--locked", "--manifest-path", path.join(repo, "rust/secrets-store/Cargo.toml"),
+  ], { encoding: "utf8" });
+  if (unit.stdout?.includes("synthetic-sec02") || unit.stderr?.includes("synthetic-sec02")) {
+    throw new Error("Rust test process emitted synthetic secret");
+  }
+  assert.equal(unit.status, 0, "Rust secrets-store unit and native OS tests");
+
+  console.log("rust-secrets-store-ok: namespace, records, storage reads, OAuth expiry and failures, redaction, native OS adapters");
 }
 
 main().catch(error => {
   // Assertions and child errors can contain credential data. Keep failure output fixed.
   const phase = ["Storage read outcomes", "OAuth access decisions", "OAuth failure classification",
     "Rust contract fixture exited unsuccessfully", "DPAPI ASCII mapping and non-ASCII host delegation",
-    "Windows PowerShell filename check"].find(label => error.message === label);
+    "Windows PowerShell filename check", "Collision-free DPAPI filenames",
+    "Rust secrets-store unit and native OS tests"].find(label => error.message === label);
   console.error("rust-secrets-store: parity check failed" + (phase ? " (" + phase + ")" : ""));
   process.exitCode = 1;
 });

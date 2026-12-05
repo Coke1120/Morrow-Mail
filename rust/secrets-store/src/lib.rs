@@ -1,13 +1,30 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-//! Pure credential storage contracts. The host owns native I/O, grant and
-//! provider validation, account revisions, and persistence of renewed tokens.
+//! Native OS credential adapters (`Security.framework` on macOS, DPAPI on Windows),
+//! collision-free storage naming, and credential policy contracts.
+//!
+//! No secrets are passed via child process `argv`, logged, or included in error text.
 
-use std::{collections::HashMap, fmt};
+#[allow(unsafe_code)]
+mod os_ffi;
+
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 use zeroize::Zeroizing;
 
 pub const SERVICE: &str = "morrow-mail";
 pub const MEMORY_SERVICE: &str = "memory";
+pub const MAX_SECRET_BYTES: usize = 1024 * 1024;
+pub const MAX_CIPHERTEXT_BYTES: usize = 2 * 1024 * 1024;
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub struct SecretKey(String);
@@ -17,7 +34,7 @@ pub struct InvalidKey;
 
 impl SecretKey {
     /// Accepts legacy IDs verbatim, including an empty ID. NUL cannot be passed
-    /// in a native command argument.
+    /// in a native command argument or CFString key safely.
     pub fn new(account: String) -> Result<Self, InvalidKey> {
         if account.contains('\0') {
             return Err(InvalidKey);
@@ -34,12 +51,17 @@ impl SecretKey {
     /// Delegate non-ASCII IDs to the Windows host: PowerShell's regex uses
     /// culture-sensitive case folding.
     pub fn legacy_dpapi_filename(&self) -> Option<String> {
-        if !self.0.is_ascii() {
+        self.legacy_dpapi_filename_for(SERVICE)
+    }
+
+    /// Compatibility lookup for a specific service prefix. Strictly read-only.
+    pub fn legacy_dpapi_filename_for(&self, service: &str) -> Option<String> {
+        if !self.0.is_ascii() || !service.is_ascii() {
             return None;
         }
         // PowerShell receives two apostrophes for each apostrophe in the ID.
         Some(
-            format!("{SERVICE}:{}", self.0.replace('\'', "''"))
+            format!("{service}:{}", self.0.replace('\'', "''"))
                 .chars()
                 .map(|ch| {
                     if ch.is_ascii_alphanumeric() || "._-".contains(ch) {
@@ -51,15 +73,44 @@ impl SecretKey {
                 .collect(),
         )
     }
+
+    /// Collision-free DPAPI storage filename under the default `morrow-mail` service.
+    pub fn dpapi_filename(&self) -> String {
+        self.dpapi_filename_for(SERVICE)
+    }
+
+    /// Collision-free DPAPI storage filename using a length-prefixed SHA-256 digest
+    /// of `(service, account)`. Safe across punctuation, non-ASCII UTF-8, Windows
+    /// reserved device names, and long account identifiers.
+    pub fn dpapi_filename_for(&self, service: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"morrow-secrets-store:dpapi-v2\0");
+        hasher.update((service.len() as u64).to_le_bytes());
+        hasher.update(service.as_bytes());
+        hasher.update((self.0.len() as u64).to_le_bytes());
+        hasher.update(self.0.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        format!("v2-{hex}.dpapi")
+    }
 }
 
 /// Owns the existing serialized record (password text or OAuth JSON) verbatim.
 /// Debugging never includes the value. Zeroization applies to this owned buffer.
+#[derive(Clone)]
 pub struct VaultRecord(Zeroizing<String>);
 
 impl VaultRecord {
     pub fn from_storage(serialized: String) -> Self {
         Self(Zeroizing::new(serialized))
+    }
+
+    pub fn from_zeroizing(serialized: Zeroizing<String>) -> Self {
+        Self(serialized)
     }
 
     /// Use only at the credential boundary. This does not copy the record.
@@ -71,6 +122,768 @@ impl VaultRecord {
 impl fmt::Debug for VaultRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("VaultRecord([redacted])")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreErrorKind {
+    InvalidService,
+    InvalidKey,
+    SecretTooLarge,
+    InvalidUtf8,
+    Unavailable,
+    AccessDenied,
+    CorruptRecord,
+    UnsafePath,
+    Io,
+    UnsupportedPlatform,
+}
+
+/// Redacted storage error. Never contains credential values, account names, or raw paths.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoreError {
+    kind: StoreErrorKind,
+    os_status: Option<i32>,
+    context: &'static str,
+}
+
+impl StoreError {
+    pub const fn new(kind: StoreErrorKind, context: &'static str) -> Self {
+        Self {
+            kind,
+            os_status: None,
+            context,
+        }
+    }
+
+    pub const fn with_status(kind: StoreErrorKind, os_status: i32, context: &'static str) -> Self {
+        Self {
+            kind,
+            os_status: Some(os_status),
+            context,
+        }
+    }
+
+    pub const fn kind(&self) -> StoreErrorKind {
+        self.kind
+    }
+
+    pub const fn os_status(&self) -> Option<i32> {
+        self.os_status
+    }
+}
+
+impl fmt::Debug for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreError")
+            .field("kind", &self.kind)
+            .field("os_status", &self.os_status)
+            .field("context", &self.context)
+            .finish()
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.os_status {
+            Some(status) => write!(f, "{} (status {status})", self.context),
+            None => f.write_str(self.context),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// Uniform credential storage interface implemented by native OS backends.
+pub trait SecretStore {
+    fn service(&self) -> &str;
+    fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError>;
+    fn set(&self, key: &SecretKey, record: &VaultRecord) -> Result<(), StoreError>;
+    fn delete(&self, key: &SecretKey) -> Result<bool, StoreError>;
+}
+
+fn validate_service(service: &str) -> Result<(), StoreError> {
+    if service.is_empty()
+        || service.len() > 256
+        || service.contains('\0')
+        || service.contains('/')
+        || service.contains('\\')
+    {
+        return Err(StoreError::new(
+            StoreErrorKind::InvalidService,
+            "Invalid credential store service identifier",
+        ));
+    }
+    Ok(())
+}
+
+fn decode_utf8_record(bytes: Zeroizing<Vec<u8>>) -> Result<VaultRecord, StoreError> {
+    if bytes.len() > MAX_SECRET_BYTES {
+        return Err(StoreError::new(
+            StoreErrorKind::SecretTooLarge,
+            "Credential record exceeds maximum allowed size",
+        ));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::InvalidUtf8,
+            "Credential record is not valid UTF-8",
+        )
+    })?;
+    Ok(VaultRecord::from_zeroizing(Zeroizing::new(text.to_owned())))
+}
+
+/// Native macOS Keychain adapter using Security.framework `SecItem*` C APIs directly
+/// (never spawning the `security` CLI or passing secrets on process `argv`).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+pub struct KeychainStore {
+    service: String,
+}
+
+#[cfg(target_os = "macos")]
+impl KeychainStore {
+    pub fn new(service: impl Into<String>) -> Result<Self, StoreError> {
+        let service = service.into();
+        validate_service(&service)?;
+        Ok(Self { service })
+    }
+
+    pub fn default_store() -> Self {
+        Self {
+            service: SERVICE.to_owned(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SecretStore for KeychainStore {
+    fn service(&self) -> &str {
+        &self.service
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
+        match os_ffi::keychain_get(&self.service, key.account())? {
+            Some(bytes) => decode_utf8_record(bytes).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn set(&self, key: &SecretKey, record: &VaultRecord) -> Result<(), StoreError> {
+        let bytes = record.as_storage().as_bytes();
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(StoreError::new(
+                StoreErrorKind::SecretTooLarge,
+                "Credential record exceeds maximum allowed size",
+            ));
+        }
+        os_ffi::keychain_set(&self.service, key.account(), bytes)
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<bool, StoreError> {
+        os_ffi::keychain_delete(&self.service, key.account())
+    }
+}
+
+/// Sealing codec abstraction used by `FileSecretStore` (backed by Windows DPAPI in production).
+pub trait SealCodec {
+    fn seal(&self, plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError>;
+    fn unseal(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError>;
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DpapiCodec;
+
+#[cfg(windows)]
+impl SealCodec for DpapiCodec {
+    fn seal(&self, plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        os_ffi::dpapi_protect(plaintext)
+    }
+
+    fn unseal(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        os_ffi::dpapi_unprotect(ciphertext)
+    }
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn validate_dir_shape(dir: &Path) -> Result<(), StoreError> {
+    if dir.as_os_str().is_empty()
+        || dir
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Invalid secret store directory path",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_safe_existing_dir(dir: &Path) -> Result<(), StoreError> {
+    validate_dir_shape(dir)?;
+    let meta = fs::symlink_metadata(dir).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            StoreError::new(
+                StoreErrorKind::Unavailable,
+                "Secret store directory missing",
+            )
+        } else {
+            StoreError::new(
+                StoreErrorKind::UnsafePath,
+                "Secret store directory metadata unavailable",
+            )
+        }
+    })?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Secret store directory must be a regular non-symlink directory",
+        ));
+    }
+    Ok(())
+}
+
+fn create_safe_dir_all(dir: &Path) -> Result<(), StoreError> {
+    validate_dir_shape(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                return Err(StoreError::new(
+                    StoreErrorKind::UnsafePath,
+                    "Secret store directory must be a regular non-symlink directory",
+                ));
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(StoreError::new(
+                StoreErrorKind::Io,
+                "Unable to inspect secret store directory",
+            ));
+        }
+    }
+
+    let mut missing = Vec::new();
+    let mut cursor = dir.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                    return Err(StoreError::new(
+                        StoreErrorKind::UnsafePath,
+                        "Secret store ancestor cannot be a symlink or non-directory",
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(parent) = cursor.parent().map(Path::to_path_buf) else {
+                    return Err(StoreError::new(
+                        StoreErrorKind::UnsafePath,
+                        "Secret store root path does not exist",
+                    ));
+                };
+                missing.push(cursor);
+                cursor = parent;
+            }
+            Err(_) => {
+                return Err(StoreError::new(
+                    StoreErrorKind::Io,
+                    "Unable to inspect secret store ancestor",
+                ));
+            }
+        }
+    }
+
+    for part in missing.into_iter().rev() {
+        match fs::create_dir(&part) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(&part, fs::Permissions::from_mode(0o700)).map_err(
+                        |_| {
+                            StoreError::new(
+                                StoreErrorKind::Io,
+                                "Unable to restrict secret store directory permissions",
+                            )
+                        },
+                    )?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => {
+                return Err(StoreError::new(
+                    StoreErrorKind::Io,
+                    "Unable to create secret store directory",
+                ));
+            }
+        }
+        verify_safe_existing_dir(&part)?;
+    }
+
+    verify_safe_existing_dir(dir)
+}
+
+#[cfg(unix)]
+fn open_regular_file_for_read(dir: &Path, filename: &str) -> Result<Option<File>, StoreError> {
+    use rustix::{
+        fs::{open, openat, Mode, OFlags},
+        io::Errno,
+    };
+    use std::os::unix::fs::MetadataExt as _;
+
+    let path = dir.join(filename);
+    let link_meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(StoreError::new(
+                StoreErrorKind::Io,
+                "Unable to stat secret file",
+            ))
+        }
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Secret file must be a regular non-symlink file",
+        ));
+    }
+
+    let dir_fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Unable to open secret store directory safely",
+        )
+    })?;
+    let owned = match openat(
+        &dir_fd,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => {
+            return Err(StoreError::new(
+                StoreErrorKind::UnsafePath,
+                "Secret file symlink rejected",
+            ))
+        }
+        Err(_) => {
+            return Err(StoreError::new(
+                StoreErrorKind::UnsafePath,
+                "Unable to open secret file safely",
+            ))
+        }
+    };
+    let file = File::from(owned);
+    let meta = file
+        .metadata()
+        .map_err(|_| StoreError::new(StoreErrorKind::Io, "Unable to read secret file metadata"))?;
+    if !meta.is_file() || meta.nlink() != 1 || (meta.mode() & 0o077) != 0 {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Secret file failed regular-file or permission invariants",
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_CIPHERTEXT_BYTES as u64 {
+        return Err(StoreError::new(
+            StoreErrorKind::CorruptRecord,
+            "Secret file size is out of bounds",
+        ));
+    }
+    Ok(Some(file))
+}
+
+#[cfg(windows)]
+fn open_regular_file_for_read(dir: &Path, filename: &str) -> Result<Option<File>, StoreError> {
+    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
+    use cap_std::fs::{Dir, MetadataExt as _, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let path = dir.join(filename);
+    let link_meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(StoreError::new(
+                StoreErrorKind::Io,
+                "Unable to stat secret file",
+            ))
+        }
+    };
+    if link_meta.file_type().is_symlink()
+        || !link_meta.file_type().is_file()
+        || link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Secret file must be a regular non-reparse file",
+        ));
+    }
+
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+        .map_err(|_| {
+            StoreError::new(
+                StoreErrorKind::UnsafePath,
+                "Unable to open secret store directory safely",
+            )
+        })?;
+    let dir_meta = dir_file.metadata().map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Unable to inspect secret store directory",
+        )
+    })?;
+    if !dir_meta.is_dir() || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Secret store directory must not be a reparse point",
+        ));
+    }
+
+    let cap_dir = Dir::from_std_file(dir_file);
+    let file = match cap_dir.open_with(
+        filename,
+        CapOpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .follow(FollowSymlinks::No)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+    ) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(StoreError::new(
+                StoreErrorKind::UnsafePath,
+                "Unable to open secret file safely",
+            ))
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|_| StoreError::new(StoreErrorKind::Io, "Unable to read secret file metadata"))?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || meta.nlink() != 1
+    {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Secret file failed regular-file invariants",
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_CIPHERTEXT_BYTES as u64 {
+        return Err(StoreError::new(
+            StoreErrorKind::CorruptRecord,
+            "Secret file size is out of bounds",
+        ));
+    }
+    Ok(Some(file.into_std()))
+}
+
+fn read_regular_secret_bytes(dir: &Path, filename: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(file) = open_regular_file_for_read(dir, filename)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    let read_res = file
+        .take((MAX_CIPHERTEXT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes);
+    if read_res.is_err() {
+        return Err(StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to read sealed secret file",
+        ));
+    }
+    if bytes.is_empty() || bytes.len() > MAX_CIPHERTEXT_BYTES {
+        return Err(StoreError::new(
+            StoreErrorKind::CorruptRecord,
+            "Sealed secret file size is out of bounds",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn verify_safe_target_for_write_or_delete(dest: &Path) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                return Err(StoreError::new(
+                    StoreErrorKind::UnsafePath,
+                    "Destination secret entry must be a regular non-symlink file",
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to inspect destination secret entry",
+        )),
+    }
+}
+
+fn write_atomic_secret_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), StoreError> {
+    let dest = dir.join(filename);
+    verify_safe_target_for_write_or_delete(&dest)?;
+
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{filename}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let mut file = opts.open(&tmp).map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to create temporary sealed secret file",
+        )
+    })?;
+    if file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .is_err()
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to write temporary sealed secret file",
+        ));
+    }
+    drop(file);
+    if fs::rename(&tmp, &dest).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to atomically publish sealed secret file",
+        ));
+    }
+    Ok(())
+}
+
+/// Collision-free file-backed credential store with strict symlink/reparse-point
+/// guards and strictly read-only `legacy_dpapi_filename` compatibility fallback.
+#[derive(Debug, Clone)]
+pub struct FileSecretStore<C> {
+    dir: PathBuf,
+    service: String,
+    codec: C,
+}
+
+impl<C: SealCodec> FileSecretStore<C> {
+    pub fn open_or_create(
+        dir: impl AsRef<Path>,
+        service: impl Into<String>,
+        codec: C,
+    ) -> Result<Self, StoreError> {
+        let service = service.into();
+        validate_service(&service)?;
+        let dir = dir.as_ref().to_path_buf();
+        create_safe_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            service,
+            codec,
+        })
+    }
+
+    pub fn open_existing(
+        dir: impl AsRef<Path>,
+        service: impl Into<String>,
+        codec: C,
+    ) -> Result<Self, StoreError> {
+        let service = service.into();
+        validate_service(&service)?;
+        let dir = dir.as_ref().to_path_buf();
+        verify_safe_existing_dir(&dir)?;
+        Ok(Self {
+            dir,
+            service,
+            codec,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Migrates an existing strictly read-only legacy DPAPI file (if present and no
+    /// collision-free `v2` file exists yet) into the collision-free `v2` filename.
+    /// Leaves the legacy file untouched.
+    pub fn migrate_legacy(&self, key: &SecretKey) -> Result<bool, StoreError> {
+        verify_safe_existing_dir(&self.dir)?;
+        let v2_name = key.dpapi_filename_for(&self.service);
+        if verify_safe_target_for_write_or_delete(&self.dir.join(&v2_name))? {
+            return Ok(false);
+        }
+        let Some(legacy_name) = key.legacy_dpapi_filename_for(&self.service) else {
+            return Ok(false);
+        };
+        let Some(sealed) = read_regular_secret_bytes(&self.dir, &legacy_name)? else {
+            return Ok(false);
+        };
+        let plaintext = self.codec.unseal(&sealed)?;
+        let record = decode_utf8_record(plaintext)?;
+        let re_sealed = self.codec.seal(record.as_storage().as_bytes())?;
+        write_atomic_secret_file(&self.dir, &v2_name, &re_sealed)?;
+        Ok(true)
+    }
+}
+
+impl<C: SealCodec> SecretStore for FileSecretStore<C> {
+    fn service(&self) -> &str {
+        &self.service
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
+        verify_safe_existing_dir(&self.dir)?;
+        let v2_name = key.dpapi_filename_for(&self.service);
+        if let Some(sealed) = read_regular_secret_bytes(&self.dir, &v2_name)? {
+            let plaintext = self.codec.unseal(&sealed)?;
+            return decode_utf8_record(plaintext).map(Some);
+        }
+        let Some(legacy_name) = key.legacy_dpapi_filename_for(&self.service) else {
+            return Ok(None);
+        };
+        if let Some(sealed) = read_regular_secret_bytes(&self.dir, &legacy_name)? {
+            let plaintext = self.codec.unseal(&sealed)?;
+            return decode_utf8_record(plaintext).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn set(&self, key: &SecretKey, record: &VaultRecord) -> Result<(), StoreError> {
+        let bytes = record.as_storage().as_bytes();
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(StoreError::new(
+                StoreErrorKind::SecretTooLarge,
+                "Credential record exceeds maximum allowed size",
+            ));
+        }
+        verify_safe_existing_dir(&self.dir)?;
+        let v2_name = key.dpapi_filename_for(&self.service);
+        let sealed = self.codec.seal(bytes)?;
+        write_atomic_secret_file(&self.dir, &v2_name, &sealed)
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<bool, StoreError> {
+        verify_safe_existing_dir(&self.dir)?;
+        let v2_name = key.dpapi_filename_for(&self.service);
+        let dest = self.dir.join(v2_name);
+        if !verify_safe_target_for_write_or_delete(&dest)? {
+            return Ok(false);
+        }
+        fs::remove_file(&dest).map_err(|_| {
+            StoreError::new(StoreErrorKind::Io, "Unable to delete sealed secret file")
+        })?;
+        Ok(true)
+    }
+}
+
+/// Native Windows DPAPI credential store using `CryptProtectData` / `CryptUnprotectData`
+/// (`CRYPTPROTECT_UI_FORBIDDEN`), collision-free hashed filenames, and strictly read-only
+/// `legacy_dpapi_filename` compatibility fallback.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct DpapiStore(FileSecretStore<DpapiCodec>);
+
+#[cfg(windows)]
+impl DpapiStore {
+    pub fn default_dir() -> Result<PathBuf, StoreError> {
+        let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+            StoreError::new(
+                StoreErrorKind::Unavailable,
+                "LOCALAPPDATA environment variable is unavailable",
+            )
+        })?;
+        let base = PathBuf::from(local_app_data);
+        validate_dir_shape(&base)?;
+        Ok(base.join(SERVICE).join("secrets"))
+    }
+
+    pub fn open_or_create(
+        dir: impl AsRef<Path>,
+        service: impl Into<String>,
+    ) -> Result<Self, StoreError> {
+        FileSecretStore::open_or_create(dir, service, DpapiCodec).map(Self)
+    }
+
+    pub fn open_existing(
+        dir: impl AsRef<Path>,
+        service: impl Into<String>,
+    ) -> Result<Self, StoreError> {
+        FileSecretStore::open_existing(dir, service, DpapiCodec).map(Self)
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.0.dir()
+    }
+
+    pub fn migrate_legacy(&self, key: &SecretKey) -> Result<bool, StoreError> {
+        self.0.migrate_legacy(key)
+    }
+}
+
+#[cfg(windows)]
+impl SecretStore for DpapiStore {
+    fn service(&self) -> &str {
+        self.0.service()
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
+        self.0.get(key)
+    }
+
+    fn set(&self, key: &SecretKey, record: &VaultRecord) -> Result<(), StoreError> {
+        self.0.set(key, record)
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<bool, StoreError> {
+        self.0.delete(key)
     }
 }
 
@@ -86,8 +899,8 @@ impl MemoryStore {
         self.0.get(key)
     }
 
-    pub fn delete(&mut self, key: &SecretKey) {
-        self.0.remove(key);
+    pub fn delete(&mut self, key: &SecretKey) -> Option<VaultRecord> {
+        self.0.remove(key)
     }
 }
 
@@ -173,6 +986,42 @@ pub fn refresh_failure(status: Option<u16>, provider_error: Option<&str>) -> (&'
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    #[derive(Debug)]
+    struct SyntheticXorCodec;
+
+    impl SealCodec for SyntheticXorCodec {
+        fn seal(&self, plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+            let mut out = Vec::with_capacity(4 + plaintext.len());
+            out.extend_from_slice(b"SYN1");
+            out.extend(plaintext.iter().map(|b| b ^ 0x5A));
+            Ok(Zeroizing::new(out))
+        }
+
+        fn unseal(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+            let Some(payload) = ciphertext.strip_prefix(b"SYN1") else {
+                return Err(StoreError::new(
+                    StoreErrorKind::CorruptRecord,
+                    "synthetic codec header mismatch",
+                ));
+            };
+            let out: Vec<u8> = payload.iter().map(|b| b ^ 0x5A).collect();
+            Ok(Zeroizing::new(out))
+        }
+    }
+
+    fn write_fixture_file(path: &Path, bytes: &[u8]) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
 
     #[test]
     fn legacy_collision_does_not_alias_memory_records() {
@@ -196,6 +1045,264 @@ mod tests {
         assert_eq!(
             access_decision(i64::MIN, Some(i64::MIN), true, true, false, false),
             AccessDecision::Refresh
+        );
+    }
+
+    #[test]
+    fn collision_free_dpapi_filenames_distinguish_all_variants() {
+        let ids = [
+            "",
+            "id:calendar",
+            "id_calendar",
+            "a/b'",
+            "a_b__",
+            "a'b",
+            "a''b",
+            "a/b'😀",
+            "İ",
+            "CON",
+        ];
+        let mut seen = HashSet::new();
+        for id in ids {
+            let key = SecretKey::new(id.into()).unwrap();
+            let name = key.dpapi_filename();
+            assert!(name.starts_with("v2-") && name.ends_with(".dpapi"));
+            assert_eq!(name.len(), 73);
+            assert!(seen.insert(name), "collision detected for synthetic id");
+        }
+        let k = SecretKey::new("id:calendar".into()).unwrap();
+        assert_ne!(
+            k.dpapi_filename_for("morrow-mail"),
+            k.dpapi_filename_for("other-service")
+        );
+    }
+
+    #[test]
+    fn error_and_record_redaction_never_leak_secrets() {
+        let secret = "super-secret-synthetic-token";
+        let record = VaultRecord::from_storage(secret.to_owned());
+        assert_eq!(format!("{record:?}"), "VaultRecord([redacted])");
+
+        let bad_utf8 = Zeroizing::new(vec![0xff, 0xfe, 0x61, 0x62]);
+        let err = decode_utf8_record(bad_utf8).unwrap_err();
+        assert_eq!(err.kind(), StoreErrorKind::InvalidUtf8);
+        assert!(!format!("{err:?}").contains("ab"));
+        assert!(!format!("{err}").contains("ab"));
+    }
+
+    #[test]
+    fn file_store_legacy_fallback_migration_and_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
+
+        let colon = SecretKey::new("id:calendar".into()).unwrap();
+        let underscore = SecretKey::new("id_calendar".into()).unwrap();
+        store
+            .set(&colon, &VaultRecord::from_storage("colon-secret".into()))
+            .unwrap();
+        store
+            .set(
+                &underscore,
+                &VaultRecord::from_storage("underscore-secret".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get(&colon).unwrap().unwrap().as_storage(),
+            "colon-secret"
+        );
+        assert_eq!(
+            store.get(&underscore).unwrap().unwrap().as_storage(),
+            "underscore-secret"
+        );
+        assert!(store.delete(&colon).unwrap());
+        assert!(store.get(&colon).unwrap().is_none());
+        assert_eq!(
+            store.get(&underscore).unwrap().unwrap().as_storage(),
+            "underscore-secret"
+        );
+
+        // Strictly read-only legacy fallback & explicit migration without modifying legacy file.
+        let legacy_key = SecretKey::new("legacy:account".into()).unwrap();
+        let legacy_name = legacy_key.legacy_dpapi_filename().unwrap();
+        let legacy_path = dir.path().join(&legacy_name);
+        let legacy_blob = SyntheticXorCodec.seal(b"legacy-token").unwrap();
+        write_fixture_file(&legacy_path, &legacy_blob);
+        assert_eq!(
+            store.get(&legacy_key).unwrap().unwrap().as_storage(),
+            "legacy-token"
+        );
+        assert!(store.migrate_legacy(&legacy_key).unwrap());
+        assert!(!store.migrate_legacy(&legacy_key).unwrap());
+        assert!(dir.path().join(legacy_key.dpapi_filename()).is_file());
+        assert_eq!(
+            fs::read(&legacy_path).unwrap().as_slice(),
+            legacy_blob.as_slice()
+        );
+
+        // Corrupt v2 file fails closed without falling back to legacy.
+        let v2_path = dir.path().join(legacy_key.dpapi_filename());
+        fs::write(&v2_path, b"corrupt-bytes").unwrap();
+        let err = store.get(&legacy_key).unwrap_err();
+        assert_eq!(err.kind(), StoreErrorKind::CorruptRecord);
+
+        // ParentDir traversal is rejected.
+        let parent_err = FileSecretStore::open_or_create(
+            dir.path().join("../escape"),
+            SERVICE,
+            SyntheticXorCodec,
+        )
+        .unwrap_err();
+        assert_eq!(parent_err.kind(), StoreErrorKind::UnsafePath);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_store_rejects_symlinks_and_loose_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
+
+        let sym_target = dir.path().join("outside-target");
+        write_fixture_file(&sym_target, &SyntheticXorCodec.seal(b"trap").unwrap());
+        let sym_key = SecretKey::new("symlink-key".into()).unwrap();
+        symlink(&sym_target, dir.path().join(sym_key.dpapi_filename())).unwrap();
+        let sym_err = store.get(&sym_key).unwrap_err();
+        assert_eq!(sym_err.kind(), StoreErrorKind::UnsafePath);
+        assert_eq!(
+            store.delete(&sym_key).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+
+        // Group/other readable secret file must be rejected on Unix.
+        let loose_key = SecretKey::new("loose-perm-key".into()).unwrap();
+        let loose_path = dir.path().join(loose_key.dpapi_filename());
+        write_fixture_file(&loose_path, &SyntheticXorCodec.seal(b"secret").unwrap());
+        fs::set_permissions(&loose_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            store.get(&loose_key).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keychain_synthetic_roundtrip_and_cleanup() {
+        struct Cleanup<'a> {
+            store: &'a KeychainStore,
+            keys: Vec<SecretKey>,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                for key in &self.keys {
+                    let _ = self.store.delete(key);
+                }
+            }
+        }
+
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let service = format!("morrow-mail-sec02-test-{}-{seq}", std::process::id());
+        let store = KeychainStore::new(service).unwrap();
+
+        let key_main = SecretKey::new("synthetic:account'1@example.com".into()).unwrap();
+        let key_empty = SecretKey::new("synthetic-empty".into()).unwrap();
+        let mut cleanup = Cleanup {
+            store: &store,
+            keys: vec![
+                SecretKey::new(key_main.account().to_owned()).unwrap(),
+                SecretKey::new(key_empty.account().to_owned()).unwrap(),
+            ],
+        };
+
+        // Ensure clean initial state.
+        let _ = store.delete(&key_main);
+        let _ = store.delete(&key_empty);
+        assert!(store.get(&key_main).unwrap().is_none());
+        assert!(!store.delete(&key_main).unwrap());
+
+        // Empty secret roundtrip.
+        store
+            .set(&key_empty, &VaultRecord::from_storage(String::new()))
+            .unwrap();
+        assert_eq!(store.get(&key_empty).unwrap().unwrap().as_storage(), "");
+
+        // Initial write + read + update (SecItemUpdate path) + delete.
+        let first = r#"{"refreshToken":"synthetic-sec02-v1","note":"line\nquote'"}"#;
+        store
+            .set(&key_main, &VaultRecord::from_storage(first.to_owned()))
+            .unwrap();
+        assert_eq!(store.get(&key_main).unwrap().unwrap().as_storage(), first);
+
+        let updated = r#"{"refreshToken":"synthetic-sec02-v2","unicode":"鑰匙"}"#;
+        store
+            .set(&key_main, &VaultRecord::from_storage(updated.to_owned()))
+            .unwrap();
+        assert_eq!(store.get(&key_main).unwrap().unwrap().as_storage(), updated);
+
+        assert!(store.delete(&key_main).unwrap());
+        assert!(store.get(&key_main).unwrap().is_none());
+        assert!(!store.delete(&key_main).unwrap());
+
+        assert!(store.delete(&key_empty).unwrap());
+        cleanup.keys.clear();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dpapi_real_roundtrip_migration_and_tamper_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DpapiStore::open_or_create(dir.path(), SERVICE).unwrap();
+
+        let k1 = SecretKey::new("id:calendar".into()).unwrap();
+        let k2 = SecretKey::new("id_calendar".into()).unwrap();
+        assert!(store.get(&k1).unwrap().is_none());
+
+        store
+            .set(&k1, &VaultRecord::from_storage(String::new()))
+            .unwrap();
+        assert_eq!(store.get(&k1).unwrap().unwrap().as_storage(), "");
+
+        let payload1 = r#"{"refreshToken":"synthetic-win-1"}"#;
+        let payload2 = r#"{"refreshToken":"synthetic-win-2"}"#;
+        store
+            .set(&k1, &VaultRecord::from_storage(payload1.to_owned()))
+            .unwrap();
+        store
+            .set(&k2, &VaultRecord::from_storage(payload2.to_owned()))
+            .unwrap();
+        assert_eq!(store.get(&k1).unwrap().unwrap().as_storage(), payload1);
+        assert_eq!(store.get(&k2).unwrap().unwrap().as_storage(), payload2);
+
+        // Corrupt 1 bit of ciphertext -> must fail closed.
+        let p1 = dir.path().join(k1.dpapi_filename());
+        let mut raw = fs::read(&p1).unwrap();
+        raw[raw.len() / 2] ^= 0x01;
+        fs::write(&p1, &raw).unwrap();
+        assert_eq!(
+            store.get(&k1).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+        assert!(store.delete(&k1).unwrap());
+        assert!(store.get(&k1).unwrap().is_none());
+
+        // Legacy DPAPI file read-only compatibility & migration.
+        let legacy_key = SecretKey::new("legacy:win@example.com".into()).unwrap();
+        let legacy_name = legacy_key.legacy_dpapi_filename().unwrap();
+        let legacy_path = dir.path().join(&legacy_name);
+        let sealed_legacy = DpapiCodec.seal(b"legacy-win-secret").unwrap();
+        fs::write(&legacy_path, &*sealed_legacy).unwrap();
+        assert_eq!(
+            store.get(&legacy_key).unwrap().unwrap().as_storage(),
+            "legacy-win-secret"
+        );
+        assert!(store.migrate_legacy(&legacy_key).unwrap());
+        assert!(!store.migrate_legacy(&legacy_key).unwrap());
+        assert!(dir.path().join(legacy_key.dpapi_filename()).is_file());
+        assert_eq!(
+            fs::read(&legacy_path).unwrap().as_slice(),
+            sealed_legacy.as_slice()
         );
     }
 }

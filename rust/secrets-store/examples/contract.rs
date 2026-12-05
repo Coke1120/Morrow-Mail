@@ -69,11 +69,22 @@ fn main() {
 
     let filenames = ["", "fixture:calendar", "a/b'", "a/b'😀", "İ"]
         .map(|id| SecretKey::new(id.into()).unwrap().legacy_dpapi_filename());
+    let dpapi_filenames = [
+        "",
+        "id:calendar",
+        "id_calendar",
+        "a/b'",
+        "a_b__",
+        "a/b'😀",
+        "İ",
+    ]
+    .map(|id| SecretKey::new(id.into()).unwrap().dpapi_filename());
     println!(
         "{}",
         json!({
             "services": [SERVICE, MEMORY_SERVICE],
             "filenames": filenames,
+            "dpapiFilenames": dpapi_filenames,
             "invalidKey": SecretKey::new("bad\0key".into()).is_err(),
             "memory": [missing, empty, round_trip, redacted, memory.get(&key()).is_none()],
             "reads": reads,
