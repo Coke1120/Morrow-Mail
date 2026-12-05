@@ -4,6 +4,7 @@
 mod compose;
 #[path = "../../desktop-fixture/dev_profile.rs"]
 mod dev_profile;
+mod live;
 #[path = "../../startup-upgrade-fixture/src/run_directory.rs"]
 mod run_directory;
 #[path = "../../desktop-fixture/startup_upgrade.rs"]
@@ -15,6 +16,7 @@ mod translate;
 
 use compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES};
 use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
+use live::{LiveProfile, WindowKind};
 use morrow_desktop_runtime::windows::{place, Size};
 use morrow_ipc_bridge::EventChannel;
 use morrow_ipc_dispatcher::{normalize_error, route, Operation, Owner, Payload, Rejection, Window};
@@ -30,8 +32,14 @@ use templates::Desktop;
 use translate::{reply_translate_boot, TranslateOrigin, TranslateWindows};
 
 const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
+const LIVE_PROFILE: &str = "--live-profile";
 const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
+
+enum Backend {
+    Fixture(Desktop),
+    Live(LiveProfile),
+}
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "source", content = "request", rename_all = "camelCase")]
@@ -51,10 +59,27 @@ enum HostRequest {
     TranslateClosed(u64),
     ReceiptPdf(Value),
     PlaceWindow {
+        #[serde(default)]
+        kind: Option<WindowKind>,
         width: f64,
         height: f64,
         displays: Value,
     },
+    SaveWindowState {
+        kind: WindowKind,
+        patch: Value,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrepareReceiptPdf {
+        account_id: String,
+        email_id: String,
+        presentation: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    StartReceiptPreview {
+        byte_len: usize,
+    },
+    CancelReceiptPreview,
 }
 
 fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Value) -> Value {
@@ -76,18 +101,25 @@ fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Va
     };
     match route(window, operation, channel, payload) {
         Ok(Owner::Event) => {
-            // The fixture only has publishers for these document-scoped events.
             let supported = matches!(
                 (window, EventChannel::try_from(channel)),
-                (Window::Main, Ok(EventChannel::MailSyncStatus))
-                    | (Window::Compose, Ok(EventChannel::ComposeRequestClose))
+                (
+                    Window::Main,
+                    Ok(EventChannel::MailSyncStatus
+                        | EventChannel::MailTranslateEvent
+                        | EventChannel::AiDraftWriteEvent)
+                ) | (Window::Reader, Ok(EventChannel::MailTranslateEvent))
+                    | (
+                        Window::Compose,
+                        Ok(EventChannel::ComposeRequestClose | EventChannel::AiDraftWriteEvent)
+                    )
                     | (Window::Translate, Ok(EventChannel::TranslateUpdate))
             );
             json!({ "value": supported })
         }
         Ok(owner) => {
             let mut reply = handle(owner, channel);
-            if channel == "mail:previewAttachmentData" && reply["value"]["success"] == false {
+            if reply["value"]["success"] == false && reply["value"]["error"].is_object() {
                 reply["value"] = json!(normalize_error(&reply["value"]["error"]));
             }
             reply
@@ -97,9 +129,26 @@ fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Va
     }
 }
 
-fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+#[allow(dead_code)]
+fn serve(desktop: &mut Desktop, input: impl BufRead, output: impl Write) -> io::Result<()> {
     let mut compose = ComposeWindows::default();
     let mut translate = TranslateWindows::default();
+    let mut backend = BackendRef::Fixture(desktop);
+    serve_loop(&mut backend, &mut compose, &mut translate, input, output)
+}
+
+enum BackendRef<'a> {
+    Fixture(&'a mut Desktop),
+    Live(&'a mut LiveProfile),
+}
+
+fn serve_loop(
+    backend: &mut BackendRef<'_>,
+    compose: &mut ComposeWindows,
+    translate: &mut TranslateWindows,
+    input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
     for request in input.lines() {
         let request = request?;
         let response = match serde_json::from_str(&request) {
@@ -110,7 +159,10 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> 
                         Owner::Compose => compose.reply(Origin::Main, &body),
                         _ => None,
                     }
-                    .unwrap_or_else(|| desktop.reply(&body.to_string()))
+                    .unwrap_or_else(|| match backend {
+                        BackendRef::Fixture(desktop) => desktop.reply(&body.to_string()),
+                        BackendRef::Live(live) => live.reply(Window::Main, &body),
+                    })
                 })
             }
             Ok(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => {
@@ -120,7 +172,10 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> 
                         Owner::Compose => compose.reply(Origin::Reader, &body),
                         _ => None,
                     }
-                    .unwrap_or_else(|| desktop.reply_reader(&body.to_string()))
+                    .unwrap_or_else(|| match backend {
+                        BackendRef::Fixture(desktop) => desktop.reply_reader(&body.to_string()),
+                        BackendRef::Live(live) => live.reply(Window::Reader, &body),
+                    })
                 })
             }
             Ok(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
@@ -130,7 +185,10 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> 
                         Owner::Translate => translate.reply(TranslateOrigin::Other, &body),
                         _ => None,
                     }
-                    .unwrap_or_else(|| desktop.reply_compose(&body.to_string()))
+                    .unwrap_or_else(|| match backend {
+                        BackendRef::Fixture(desktop) => desktop.reply_compose(&body.to_string()),
+                        BackendRef::Live(live) => live.reply(Window::Compose, &body),
+                    })
                 })
             }
             Ok(HostRequest::Translate { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
@@ -139,28 +197,67 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> 
                         Owner::Translate => translate.reply(TranslateOrigin::Translate(id), &body),
                         _ => None,
                     }
-                    .unwrap_or_else(|| reply_translate_boot(desktop, &body))
+                    .unwrap_or_else(|| match backend {
+                        BackendRef::Fixture(desktop) => reply_translate_boot(desktop, &body),
+                        BackendRef::Live(live) => live.reply(Window::Translate, &body),
+                    })
                 })
             }
             Ok(HostRequest::ReceiptPdf(body)) => {
                 dispatch(Window::ReceiptPdf, &body, |owner, channel| match owner {
-                    Owner::ReceiptPdf => json!({ "pdfAction": channel }),
+                    Owner::ReceiptPdf => match backend {
+                        BackendRef::Fixture(_) => json!({ "pdfAction": channel }),
+                        BackendRef::Live(live) => live.reply_receipt_pdf(channel),
+                    },
                     _ => json!({ "error": "Unsupported channel" }),
                 })
             }
             Ok(HostRequest::PlaceWindow {
+                kind,
                 width,
                 height,
                 displays,
-            }) => {
-                json!({ "value": place(&Value::Null, &displays, Some(Size { width, height })) })
+            }) => match backend {
+                BackendRef::Fixture(_) => {
+                    json!({ "value": place(&Value::Null, &displays, Some(Size { width, height })) })
+                }
+                BackendRef::Live(live) => {
+                    live.place_window(kind.unwrap_or(WindowKind::Other), width, height, &displays)
+                }
+            },
+            Ok(HostRequest::SaveWindowState { kind, patch }) => match backend {
+                BackendRef::Fixture(_) => json!({ "value": Value::Null }),
+                BackendRef::Live(live) => live.save_window_state(kind, &patch),
+            },
+            Ok(HostRequest::PrepareReceiptPdf {
+                account_id,
+                email_id,
+                presentation,
+            }) => match backend {
+                BackendRef::Fixture(_) => json!({ "error": "Unsupported in fixture mode" }),
+                BackendRef::Live(live) => {
+                    live.prepare_receipt_pdf(&account_id, &email_id, &presentation)
+                }
+            },
+            Ok(HostRequest::StartReceiptPreview { byte_len }) => match backend {
+                BackendRef::Fixture(_) => json!({ "value": { "id": 1 } }),
+                BackendRef::Live(live) => live.start_receipt_preview(byte_len),
+            },
+            Ok(HostRequest::CancelReceiptPreview) => {
+                if let BackendRef::Live(live) = backend {
+                    live.cancel_receipt_preview();
+                }
+                json!({ "value": null })
             }
             Ok(HostRequest::TranslateClosed(id)) => {
                 translate.remove(id);
                 serde_json::json!({ "value": null })
             }
             Ok(HostRequest::ReaderClosed) => {
-                desktop.close_reader();
+                match backend {
+                    BackendRef::Fixture(desktop) => desktop.close_reader(),
+                    BackendRef::Live(live) => live.close_reader(),
+                }
                 serde_json::json!({ "value": null })
             }
             Ok(HostRequest::ComposeClosed(id)) => {
@@ -229,7 +326,7 @@ fn upgrade_fixture(directory: &Path, bundle: Option<&Path>, smoke: bool) -> io::
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --writer-snapshot [--smoke] | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
+    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --writer-snapshot [--smoke] | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
     let executable = env::current_exe()?.canonicalize()?;
     let bundle_dir = executable
         .parent()
@@ -239,6 +336,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         arg != "--smoke"
             && arg != "--dev-profile"
             && arg != ISOLATED_MAIL_FLAG
+            && arg != LIVE_PROFILE
             && arg != WRITER_SNAPSHOT_FLAG
             && arg != STARTUP_UPGRADE
     }) {
@@ -246,41 +344,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         bundle_dir.map(|dir| dir.join("../Resources"))
     };
-    let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
-        Some(PathBuf::from(args.next().ok_or(USAGE)?))
+
+    let (mut backend, smoke, writer) = if args.next_if(|arg| arg == LIVE_PROFILE).is_some() {
+        let dir = PathBuf::from(args.next().ok_or(USAGE)?);
+        let smoke = match args.next().as_deref() {
+            None => false,
+            Some(flag) if flag == "--smoke" && args.next().is_none() => true,
+            _ => return Err(USAGE.into()),
+        };
+        let live = LiveProfile::new(dir)?;
+        (Backend::Live(live), smoke, false)
     } else {
-        None
-    };
-    let mode = LaunchMode::parse(args).ok_or(USAGE)?;
-    if upgrade.is_some()
-        && matches!(
+        let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
+            Some(PathBuf::from(args.next().ok_or(USAGE)?))
+        } else {
+            None
+        };
+        let mode = LaunchMode::parse(args).ok_or(USAGE)?;
+        if upgrade.is_some()
+            && matches!(
+                mode,
+                LaunchMode::DevProfile(_)
+                    | LaunchMode::IsolatedMail(_)
+                    | LaunchMode::WriterSnapshot { .. }
+            )
+        {
+            return Err(USAGE.into());
+        }
+        let writer = matches!(mode, LaunchMode::WriterSnapshot { .. });
+        if writer && bundle_dir.is_some() {
+            return Err(USAGE.into());
+        }
+        let smoke = matches!(
             mode,
-            LaunchMode::DevProfile(_)
-                | LaunchMode::IsolatedMail(_)
-                | LaunchMode::WriterSnapshot { .. }
-        )
-    {
-        return Err(USAGE.into());
-    }
-    let writer = matches!(mode, LaunchMode::WriterSnapshot { .. });
-    if writer && bundle_dir.is_some() {
-        return Err(USAGE.into());
-    }
-    let smoke = matches!(
-        mode,
-        LaunchMode::Smoke | LaunchMode::WriterSnapshot { smoke: true }
-    );
+            LaunchMode::Smoke | LaunchMode::WriterSnapshot { smoke: true }
+        );
+        let root_check = root.as_deref().ok_or(USAGE)?.canonicalize()?;
+        let templates = executable.with_file_name("morrow-template-list");
+        if !templates.is_file() {
+            return Err("Build both binaries in rust/desktop-macos".into());
+        }
+        let desktop = Desktop::new(templates, &root_check, mode)?;
+        if let Some(directory) = upgrade {
+            upgrade_fixture(&directory, bundle_dir, smoke)?;
+        }
+        (Backend::Fixture(desktop), smoke, writer)
+    };
+
     let root = root.ok_or(USAGE)?.canonicalize()?;
     if !root.join("renderer/features-catalog.js").is_file() {
         return Err("Generate the features catalog before opening the renderer".into());
-    }
-    let templates = executable.with_file_name("morrow-template-list");
-    if !templates.is_file() {
-        return Err("Build both binaries in rust/desktop-macos".into());
-    }
-    let mut desktop = Desktop::new(templates, &root, mode)?;
-    if let Some(directory) = upgrade {
-        upgrade_fixture(&directory, bundle_dir, smoke)?;
     }
     let adapter = match bundle_dir {
         Some(dir) => dir.join("morrow-webview"),
@@ -289,7 +402,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Command::new(adapter);
     host.arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
     if smoke {
-        host.arg(if writer { "--writer-smoke" } else { "--smoke" });
+        host.arg(if matches!(backend, Backend::Live(_)) {
+            "--live-smoke"
+        } else if writer {
+            "--writer-smoke"
+        } else {
+            "--smoke"
+        });
     }
     let mut host = host.spawn()?;
     if writer {
@@ -297,24 +416,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let requests = BufReader::new(host.stdout.take().expect("piped host stdout"));
     let replies = host.stdin.take().expect("piped host stdin");
-    let served = serve(&mut desktop, requests, replies);
+    let served = {
+        let mut compose = ComposeWindows::default();
+        let mut translate = TranslateWindows::default();
+        let mut backend_ref = match &mut backend {
+            Backend::Fixture(desktop) => BackendRef::Fixture(desktop),
+            Backend::Live(live) => BackendRef::Live(live),
+        };
+        serve_loop(
+            &mut backend_ref,
+            &mut compose,
+            &mut translate,
+            requests,
+            replies,
+        )
+    };
     if served.is_err() {
         let _ = host.kill();
     }
     let status = host.wait()?;
     served?;
-    let (fixture_reads, rust_reads) = desktop.counts();
-    if !status.success() || (smoke && !writer && (rust_reads != 4 || fixture_reads == 0)) {
-        return Err(io::Error::other(format!(
-            "Native check failed (status={status}, fixture={}, Rust={})",
-            fixture_reads, rust_reads
-        ))
-        .into());
+    match &backend {
+        Backend::Fixture(desktop) => {
+            let (fixture_reads, rust_reads) = desktop.counts();
+            if !status.success() || (smoke && !writer && (rust_reads != 4 || fixture_reads == 0)) {
+                return Err(io::Error::other(format!(
+                    "Native check failed (status={status}, fixture={}, Rust={})",
+                    fixture_reads, rust_reads
+                ))
+                .into());
+            }
+            println!(
+                "WKWebView closed; fixture replies={}, Rust Templates replies={}",
+                fixture_reads, rust_reads
+            );
+        }
+        Backend::Live(live) => {
+            let live_reads = live.counts();
+            if !status.success() || (smoke && live_reads == 0) {
+                return Err(io::Error::other(format!(
+                    "Native live check failed (status={status}, live={live_reads})"
+                ))
+                .into());
+            }
+            println!("WKWebView closed; live Rust replies={live_reads}");
+        }
     }
-    println!(
-        "WKWebView closed; fixture replies={}, Rust Templates replies={}",
-        fixture_reads, rust_reads
-    );
     Ok(())
 }
 

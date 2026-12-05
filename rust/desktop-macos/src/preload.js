@@ -23,7 +23,37 @@ if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
   });
 } else if (rendererEntries.includes(location.href)) {
   const invoke = (channel, ...args) => request("invoke", channel, args);
-  const subscribe = installFixtureEvents();
+  const baseSubscribe = installFixtureEvents();
+  const liveListeners = new Map([
+    ["mail:translate:event", new Set()],
+    ["aiDraftWrite:event", new Set()],
+  ]);
+  window.addEventListener("pagehide", () => {
+    for (const handlers of liveListeners.values()) handlers.clear();
+  }, { once: true });
+  const emitLive = (channel, data) => {
+    const handlers = liveListeners.get(channel);
+    if (!handlers) return;
+    for (const listener of [...handlers]) {
+      if (!handlers.has(listener)) continue;
+      try {
+        listener(data);
+      } catch (error) {
+        reportError(error);
+      }
+    }
+  };
+  Object.defineProperties(window, {
+    __morrowLiveTranslateEvent: { value: data => emitLive("mail:translate:event", data) },
+    __morrowLiveDraftWriteEvent: { value: data => emitLive("aiDraftWrite:event", data) },
+  });
+  const subscribe = (channel, handler) => {
+    const handlers = liveListeners.get(channel);
+    if (!handlers || typeof handler !== "function") return baseSubscribe(channel, handler);
+    const listener = data => handler(data);
+    handlers.add(listener);
+    return () => handlers.delete(listener);
+  };
   let documentActive = true;
   window.addEventListener("pagehide", () => { documentActive = false; }, { once: true });
   Object.defineProperty(window, "morrow", {
