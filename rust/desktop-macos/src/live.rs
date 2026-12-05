@@ -1639,7 +1639,12 @@ fn validate_profile_dir_under(directory: &Path, temp: &Path) -> io::Result<PathB
     {
         return Err(invalid());
     }
-    let base_meta = fs::symlink_metadata(matched_base)?;
+    let base_is_system_alias = matched_base == Path::new("/tmp") || matched_base == Path::new("/var");
+    let base_meta = if base_is_system_alias {
+        fs::metadata(matched_base)?
+    } else {
+        fs::symlink_metadata(matched_base)?
+    };
     if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
         return Err(invalid());
     }
@@ -2039,6 +2044,7 @@ fn decode_basic_entities(input: &str) -> String {
 fn find_tag_end(slice: &str) -> Option<usize> {
     let bytes = slice.as_bytes();
     let mut quote: Option<u8> = None;
+    let mut after_eq = false;
     for (idx, &byte) in bytes.iter().enumerate() {
         if let Some(q) = quote {
             if byte == q {
@@ -2047,9 +2053,14 @@ fn find_tag_end(slice: &str) -> Option<usize> {
             continue;
         }
         match byte {
-            b'"' | b'\'' => quote = Some(byte),
             b'>' => return Some(idx),
-            _ => {}
+            b'=' => after_eq = true,
+            b if b.is_ascii_whitespace() => {}
+            b'"' | b'\'' if after_eq => {
+                quote = Some(byte);
+                after_eq = false;
+            }
+            _ => after_eq = false,
         }
     }
     None
@@ -2064,7 +2075,10 @@ fn parse_tag_attributes(raw_attrs: &str) -> (bool, Option<String>, Option<String
     let mut rowspan = None;
 
     while idx < bytes.len() {
-        while idx < bytes.len() && (bytes[idx].is_ascii_whitespace() || bytes[idx] == b'/') {
+        let iter_start = idx;
+        while idx < bytes.len()
+            && (bytes[idx].is_ascii_whitespace() || matches!(bytes[idx], b'/' | b'>'))
+        {
             idx += 1;
         }
         if idx >= bytes.len() {
@@ -2114,6 +2128,9 @@ fn parse_tag_attributes(raw_attrs: &str) -> (bool, Option<String>, Option<String
             "colspan" if colspan.is_none() => colspan = value,
             "rowspan" if rowspan.is_none() => rowspan = value,
             _ => {}
+        }
+        if idx == iter_start {
+            idx += 1;
         }
     }
     (hidden, style, colspan, rowspan)
@@ -2913,6 +2930,21 @@ mod tests {
         let _ = fs::remove_file(&inter_link);
         assert!(inter_res.is_err());
 
+        // Accept /tmp/morrow-dev-profile-* when /tmp is a macOS system symlink, while rejecting non-system symlinks.
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let tmp_name = tmp_dir.path().file_name().unwrap();
+        let via_system_tmp = Path::new("/tmp").join(tmp_name);
+        assert!(validate_profile_dir_under(&via_system_tmp, Path::new("/tmp")).is_ok());
+
+        let non_sys_link = Path::new("/tmp").join(format!("morrow-dev-profile-nonsys-{}", std::process::id()));
+        symlink(tmp_dir.path(), &non_sys_link).unwrap();
+        let non_sys_res = validate_profile_dir_under(&non_sys_link, Path::new("/tmp"));
+        let _ = fs::remove_file(&non_sys_link);
+        assert!(non_sys_res.is_err());
+
         // Verify monotonic atomic sequence advances across sequential writes.
         let live = LiveProfile::new(dir.path().to_owned()).unwrap();
         let before = NEXT_TMP_SEQ.load(Ordering::Relaxed);
@@ -2946,7 +2978,7 @@ mod tests {
                'm-sec06', 'syn-1', 'INBOX', 'HTML Edge Cases', 'sender@example.invalid', 'sender@example.invalid', 'Alice',
                '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
                'thr-1', '', 'fallback',
-               '<div title=\"a>b\" style=\"display:none\">hidden-secret</div><!-- a > b --><script>if (1 < 2 && 3 > 1) { alert(1); }</script><p class=\"hidden\"><img src=\"x\">Visible &amp; Safe</p><script>unclosed-tail',
+               '<div title=\"a>b\" style=\"display:none\">hidden-secret</div><!-- a > b --><div a=x\"y>z\">unquoted-quote</div><div a\"b>c\">bare-quote</div><div data-note=don''t>apostrophe-safe</div><script>if (1 < 2 && 3 > 1) { alert(1); }</script><p class=\"hidden\"><img src=\"x\">Visible &amp; Safe</p><script>unclosed-tail',
                '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<msec06@example.invalid>', NULL
              );",
         )
@@ -2957,9 +2989,17 @@ mod tests {
         let out = live.prepare_receipt_pdf("syn-1", "m-sec06", "html");
         let html = out["value"]["html"].as_str().expect("receipt html");
         assert!(html.contains("Visible &amp; Safe"), "expected visible text in {html}");
+        assert!(html.contains("unquoted-quote"), "a=x\"y>z\" broke subsequent HTML in {html}");
+        assert!(html.contains("bare-quote"), "a\"b>c\" broke subsequent HTML in {html}");
+        assert!(html.contains("apostrophe-safe"), "data-note=don't swallowed subsequent HTML in {html}");
         assert!(!html.contains("hidden-secret"), "display:none leaked into {html}");
         assert!(!html.contains("b\" style="), "quoted '>' broke tag parsing in {html}");
         assert!(!html.contains("alert(1)"), "script text leaked into {html}");
         assert!(!html.contains("unclosed-tail"), "unclosed script leaked into {html}");
+
+        // Exercise parse_tag_attributes directly with '>' in raw_attrs to guarantee forward progress (no DoS loop).
+        let (hidden, style, _, _) = parse_tag_attributes("a=x>y> hidden style=\"color:red\"");
+        assert!(hidden);
+        assert_eq!(style.as_deref(), Some("color:red"));
     }
 }
