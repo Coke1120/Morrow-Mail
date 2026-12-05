@@ -1,5 +1,6 @@
 use crate::{address, addresses, headers, or, rows, string, trim, truthy};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 const INVALID_NAME: &str =
@@ -38,17 +39,29 @@ pub fn domain(input: &str) -> String {
     }
 }
 
-fn entries(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
-    value.as_object().into_iter().flatten()
+fn entries(value: &Value) -> impl Iterator<Item = (Cow<'_, str>, &Value)> {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (Cow::Borrowed(key.as_str()), value))
+        .chain(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, value)| (Cow::Owned(index.to_string()), value)),
+        )
 }
 
 fn address_map(input: &Value, label: &str) -> Result<Map<String, Value>, String> {
-    if entries(input).count() > 100 {
+    if entries(input).take(101).count() > 100 {
         return Err(format!("Use at most 100 {label} domains."));
     }
     let mut result = Map::new();
     for (key, value) in entries(input) {
-        let key = domain(key);
+        let key = domain(&key);
         let values = value
             .as_array()
             .filter(|rows| !key.is_empty() && rows.len() <= 100)
@@ -78,14 +91,14 @@ pub fn normalize_settings(input: &Value) -> Result<Value, String> {
     }
     let cc = address_map(&input["ccByDomain"], "CC")?;
     let bcc = address_map(&input["bccByDomain"], "BCC")?;
-    if entries(&input["accounts"]).count() > 100 {
+    if entries(&input["accounts"]).take(101).count() > 100 {
         return Err("Too many mailbox mappings.".into());
     }
     let mut accounts = Map::new();
     for (id, value) in entries(&input["accounts"]) {
         if id.is_empty()
             || id.encode_utf16().count() > 200
-            || matches!(id.as_str(), "__proto__" | "constructor" | "prototype")
+            || matches!(id.as_ref(), "__proto__" | "constructor" | "prototype")
             || !(value.is_object() || value.is_array())
         {
             return Err("Invalid mailbox mapping.".into());
@@ -140,7 +153,7 @@ pub fn normalize_settings(input: &Value) -> Result<Value, String> {
             }
             mapping["senderNames"] = normalized.into();
         }
-        accounts.insert(id.clone(), mapping);
+        accounts.insert(id.into_owned(), mapping);
     }
     Ok(json!({ "ccByDomain": cc, "bccByDomain": bcc, "accounts": accounts }))
 }

@@ -95,6 +95,7 @@ preferences = policy.normalizeSettings(settingsInput);
 
 function checkIdentity(message) {
   for (const input of [settingsInput, null, [], { accounts: { constructor: {} } },
+    { bccByDomain: ["archive@example.invalid"] }, { accounts: [{ aliases: [{ address: alias }] }] },
     { ccByDomain: { "bad_domain": [] } }, { ccByDomain: { "a.invalid": [], "A.INVALID": [] } },
     { bccByDomain: { "b.invalid": ["bad"] } }, { accounts: { a: { aliases: [{ address: "bad" }] } } },
     { accounts: { a: { senderNames: { [owner]: "😀".repeat(101) } } } },
