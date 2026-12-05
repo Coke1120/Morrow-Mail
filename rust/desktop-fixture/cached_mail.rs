@@ -330,6 +330,11 @@ pub(super) fn thread(
     } else {
         "body_complete, from_address, from_display_name, date_source, body_warning, draft_pending, uid"
     };
+    let recipients = if fixture {
+        "NULL, NULL, NULL"
+    } else {
+        "to_json, cc_json, bcc_json"
+    };
     let filter = match scope {
         MessageScope::Fixture => {
             "thread_id COLLATE BINARY = ?2 AND folder_path COLLATE BINARY IN (?3, ?4)"
@@ -341,7 +346,7 @@ pub(super) fn thread(
     };
     let mut statement = db.prepare(&format!(
         "SELECT id, folder_path, subject, from_addr, date_iso, list_sort_ts, unread,
-                has_body, snippet, gmail_id, thread_id, {metadata}, {bodies}
+                has_body, snippet, gmail_id, thread_id, {metadata}, {bodies}, {recipients}
          FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND {filter}
          ORDER BY list_sort_ts ASC, rowid ASC"
     ))?;
@@ -392,6 +397,14 @@ pub(super) fn thread(
             || text.iter().chain(&html).any(|body| !body.trim().is_empty()),
             |flag| flag == 1,
         );
+        let recipient_list = |index| -> rusqlite::Result<Vec<Value>> {
+            Ok(row
+                .get_ref(index)?
+                .as_str()
+                .ok()
+                .and_then(|json| serde_json::from_str(json).ok())
+                .unwrap_or_default())
+        };
         let mut message = json!({
             "id": id, "accountId": query.account_id, "threadId": thread_id,
             "conversationId": thread_id, "folderId": folder, "folders": [folder],
@@ -400,7 +413,8 @@ pub(super) fn thread(
             "listSortTs": row.get::<_, i64>(5)?, "snippet": row.get::<_, String>(8)?,
             "unread": unread, "isRead": !unread, "isStarred": false, "isDraft": false,
             "replied": null, "forwarded": null, "actionGeneration": 0,
-            "to": [], "cc": [], "bcc": [], "received": received, "recipientHeaders": {}, "replyTo": [],
+            "to": recipient_list(20)?, "cc": recipient_list(21)?, "bcc": recipient_list(22)?,
+            "received": received, "recipientHeaders": {}, "replyTo": [],
             "messageId": null, "inReplyTo": null, "unsubscribe": null, "unsubscribeChecked": row.get::<_, i64>(17)? <= 0,
             "attachments": [], "hasAttachments": false, "unifiedCategory": "primary",
             "providerCategory": "primary", "platform": "imap",

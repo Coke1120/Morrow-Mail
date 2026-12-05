@@ -34,6 +34,15 @@ const engine = require("../host/mail/engine");
 const accountId = "selected";
 const archive = { accountId, folderId: "Archive" };
 const thread = { accountId, threadId: "conversation" };
+const sentRecipients = {
+  to: ["First Recipient <first@example.invalid>", "second@example.invalid"],
+  cc: ["copy@example.invalid"],
+  bcc: ["blind-copy@example.invalid"],
+};
+
+function assertSentRecipients({ to, cc, bcc }) {
+  assert.deepEqual({ to, cc, bcc }, sentRecipients);
+}
 
 function rows(emails) {
   return emails.map(({ id, accountId, folderId, subject, from, date, unread, hasBody }) =>
@@ -76,7 +85,7 @@ async function baseline() {
         sent: { from: "SENDER@example.invalid", fromDisplayName: "Sent Sender" },
       }[id] ?? { from: "sender@example.invalid" };
       db.insertMessage({ id, accountId: owner, folderPath, subject, textBody, listSortTs,
-        ...sender, htmlBody: id === "sent" ? "<p>Sent body</p>" : null,
+        ...sender, ...(id === "sent" ? sentRecipients : {}), htmlBody: id === "sent" ? "<p>Sent body</p>" : null,
         threadId: thread.threadId, date: new Date(listSortTs).toISOString(),
         dateSource: id === "sent" ? "header" : "received",
         uid: index + 1, unread: index % 2 === 0, bodyComplete: id !== "body" });
@@ -139,6 +148,10 @@ async function baseline() {
       assert.equal(data.isThread, ids.length > 1);
       assert.deepEqual(data.threadMessages.map(row => row.id), ids);
       assert.ok(data.threadMessages.every(row => !Object.hasOwn(row, "textBody")));
+      if (params.emailId === "sent") {
+        assertSentRecipients(data.email);
+        assertSentRecipients(data.threadMessages[0]);
+      }
       cases.push({ channel: "mail:openEmail", params, expected: data });
     }
     for (const headersOnly of [true, false]) {
@@ -152,6 +165,7 @@ async function baseline() {
       ]);
       assert.deepEqual(data.map(row => [row.hasBody, row.bodyComplete]), [[true, true], [true, false], [false, true]]);
       assert.ok(data.every(row => Object.hasOwn(row, "textBody") === !headersOnly));
+      assertSentRecipients(data[0]);
       cases.push({ channel: "mail:listThreadMessages", params, expected: data });
     }
     await db.checkpoint();
