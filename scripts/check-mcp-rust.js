@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn, spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -186,9 +186,24 @@ async function main() {
     assert.deepEqual(calls, versions.flatMap(() => ["bridge.describe", "bridge.describe", "health.get", "health.get"]));
     const oversized = Buffer.alloc(MAX_INPUT + 1, "x");
     for (const [command, args] of [[process.execPath, nodeArgs], [binary, []]]) {
-      const run = spawnSync(command, args, { input: oversized, timeout: 5000, encoding: "utf8", cwd: dir, env: {} });
-      assert.equal(run.status, 0, String(run.error || run.stderr));
-      assert.equal(JSON.parse(run.stdout).error.code, -32600);
+      const child = spawn(command, args, { cwd: dir, env: {} });
+      const closed = once(child, "close");
+      const reader = createInterface({ input: child.stdout });
+      const deadline = setTimeout(() => child.kill("SIGKILL"), 5000);
+      try {
+        const lines = reader[Symbol.asyncIterator]();
+        child.stdin.write(oversized);
+        const { value } = await lines.next();
+        assert.ok(value, "Oversized input must be rejected before EOF.");
+        assert.equal(JSON.parse(value).error.code, -32600);
+        child.stdin.end();
+        assert.deepEqual(await closed, [0, null]);
+      } finally {
+        child.kill();
+        await closed;
+        clearTimeout(deadline);
+        reader.close();
+      }
     }
     console.log("MCP stdio parity passed for four protocol negotiations, two synthetic tools, validation, framing and EOF.");
   } finally {

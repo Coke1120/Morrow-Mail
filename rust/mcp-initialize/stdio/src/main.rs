@@ -169,9 +169,9 @@ fn main() -> io::Result<()> {
     let mut line = Vec::new();
     loop {
         line.clear();
-        // One extra byte for the delimiter and one to detect an oversized frame.
+        // The first byte past the limit must be the delimiter.
         (&mut stdin)
-            .take((MAX_INPUT + 2) as u64)
+            .take((MAX_INPUT + 1) as u64)
             .read_until(b'\n', &mut line)?;
         let complete = line.last() == Some(&b'\n');
         if complete {
