@@ -303,8 +303,22 @@ fn search(
             _ => ch,
         })
         .collect();
-    let query: String = compatible
-        .to_lowercase()
+    let mut lowercase = compatible.to_lowercase();
+    if compatible.contains('Σ') && compatible.contains(['ʕ', '\u{1171e}']) {
+        // For final sigma, Unicode 15.1 treats ʕ as cased and the Ahom mark as case-ignorable.
+        let context = compatible
+            .replace('ʕ', "a")
+            .replace('\u{1171e}', "\u{0301}");
+        lowercase = lowercase
+            .chars()
+            .zip(context.to_lowercase().chars())
+            .map(|(original, adjusted)| match original {
+                'σ' | 'ς' => adjusted,
+                _ => original,
+            })
+            .collect();
+    }
+    let query: String = lowercase
         .nfd()
         .filter(|&ch| !is_combining_mark(ch))
         .collect();

@@ -60,7 +60,7 @@ async function baseline() {
       ]);
     }
     for (const [index, [id, owner, folderPath, subject, textBody]] of [
-      ["subject", accountId, "Archive", "東京 Update Café", "Plain"],
+      ["subject", accountId, "Archive", "東京 Update Café ʕς ΑΣ\u{1171E}Α", "Plain"],
       ["body", accountId, "Archive", "Other", "東京 updates"],
       ["sent", accountId, "Sent", "東京 updates", "Sent body"],
       ["inbox", accountId, "INBOX", "東京 alone", "Inbox body"],
@@ -105,6 +105,7 @@ async function baseline() {
       [{ ...archive, query: "Cafe\u0301" }, ["subject"]],
       [{ ...archive, query: "Ca\u0903fé\uA7CB🅰" }, ["subject"]],
       [{ ...archive, query: "JOSEﬁNE" }, ["subject"]],
+      [{ ...archive, query: "ʕΣ ΑΣ\u{1171E}Α" }, ["subject"]],
     ]) {
       const { success, data } = await engine.answer("mail:searchLocal", [params]);
       assert.equal(success, true);
