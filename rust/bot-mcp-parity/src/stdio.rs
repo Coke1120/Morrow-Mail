@@ -24,7 +24,7 @@ pub fn parse_request(line: &[u8]) -> Result<Value, RpcError> {
             message: "MCP input limit exceeded.",
         });
     }
-    let message = strict_json::parse(line, 16).map_err(|_| RpcError {
+    let mut message = strict_json::parse(line, 16).map_err(|_| RpcError {
         code: -32700,
         message: "Invalid MCP JSON.",
     })?;
@@ -46,6 +46,10 @@ pub fn parse_request(line: &[u8]) -> Result<Value, RpcError> {
             code: -32600,
             message: "Invalid MCP request.",
         });
+    }
+    // JSON-RPC numeric IDs share one JS identity across integer, exponent and decimal notation.
+    if let Some(id) = message["id"].as_f64() {
+        message["id"] = json!(id as i64);
     }
     Ok(message)
 }

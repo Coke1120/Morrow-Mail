@@ -136,6 +136,7 @@ function rpcChecks() {
   const ping = id => JSON.stringify({ jsonrpc: "2.0", method: "ping", id });
   const padded = ping(1).padEnd(adapter.MAX_INPUT);
   const inputs = [ping("😀".repeat(64)), ping("😀".repeat(65)), ping(2 ** 53 - 1), ping(2 ** 53), ping(null),
+    '{"jsonrpc":"2.0","method":"ping","id":-0}',
     '{"jsonrpc":"2.0","method":"ping","id":1,"i\\u0064":2}',
     '{"jsonrpc":"2.0","method":"ping","id":1,"extra":true}', "{oops", Buffer.from([255]), padded, padded + " "];
   const buffers = inputs.map(value => Buffer.from(value));
