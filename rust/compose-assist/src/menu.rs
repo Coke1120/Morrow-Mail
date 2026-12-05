@@ -51,7 +51,8 @@ impl Target<'_> {
         ) && self.editable()
     }
 
-    /// Renderer comparisons are passed as flags. Text and context stay there.
+    /// Recheck a captured target. The renderer compares its text and context
+    /// and passes only the comparison results.
     pub fn current(&self, review: &Freshness) -> bool {
         self.editable()
             && review.alive_before

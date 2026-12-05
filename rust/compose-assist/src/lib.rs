@@ -2,13 +2,13 @@
 
 //! Pure policies for already captured compose and message inputs.
 //! The host retains the renderer content, review state and provider access.
-//! Summary input takes decoded plain text and the stored date. Convert HTML to
-//! plain text before calling the summary planner.
 
 pub mod draft;
 pub mod menu;
 pub mod translate;
 
+/// Provide the stored date and convert the HTML fallback to plain text.
+/// The shared core clips a date header at Unicode scalar boundaries.
 pub use morrow_timeline_ai_core::{
     message_input, summary_input, validate_summary, Headers, Mail, Summary, SummaryInput,
 };
