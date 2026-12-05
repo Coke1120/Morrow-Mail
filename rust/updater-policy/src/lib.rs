@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod download;
+pub mod execution;
 pub mod launcher;
 pub mod manifest;
 pub mod quiescence;
