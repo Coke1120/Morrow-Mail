@@ -23,6 +23,9 @@
 @property(nonatomic) NSUInteger smokeReadersClosed;
 @property(nonatomic, strong) NSURL *composeEntry;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, ComposeWindow *> *composeWindows;
+@property(nonatomic, strong) NSURL *translateEntry;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSWindow *> *translateWindows;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *translateSmoke;
 @property(nonatomic) BOOL shellClosed;
 @property(nonatomic, copy) NSString *root;
 @property(nonatomic, copy) NSString *preload;
@@ -66,6 +69,9 @@
     self.readerEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=reader"]];
     self.composeEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=compose"]];
     self.composeWindows = [NSMutableDictionary new];
+    self.translateEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=translate"]];
+    self.translateWindows = [NSMutableDictionary new];
+    self.translateSmoke = [NSMutableDictionary new];
     NSRect frame = NSMakeRect(0, 0, 1160, 760);
     self.webView = [self makeWebView:frame];
     self.window = [self makeWindow:frame view:self.webView];
@@ -75,7 +81,7 @@
     if (self.smoke.length) {
         __weak MorrowWebView *weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (weakSelf.webView || weakSelf.composeWindows.count) [weakSelf fail:@"WKWebView smoke timed out"];
+            if (weakSelf.webView || weakSelf.composeWindows.count || weakSelf.translateWindows.count) [weakSelf fail:@"WKWebView smoke timed out"];
         });
     }
 }
@@ -101,6 +107,26 @@
     self.composeWindows[info[@"id"]] = compose;
     [compose.window makeKeyAndOrderFront:nil];
     [compose.view loadRequest:[NSURLRequest requestWithURL:self.composeEntry]];
+}
+
+- (void)openTranslate:(NSDictionary *)info {
+    if ([info[@"previous"] isKindOfClass:NSNumber.class]) [self.translateWindows[info[@"previous"]] close];
+    NSRect visible = NSScreen.mainScreen.visibleFrame;
+    NSRect frame = NSMakeRect(0, 0, MIN(1100, visible.size.width), MIN(760, visible.size.height));
+    WKWebView *view = [self makeWebView:frame];
+    NSWindow *window = [self makeWindow:frame view:view];
+    window.contentMinSize = NSMakeSize(MIN(760, frame.size.width), MIN(480, frame.size.height));
+    window.title = info[@"title"];
+    self.translateWindows[info[@"id"]] = window;
+    [window makeKeyAndOrderFront:nil];
+    [view loadRequest:[NSURLRequest requestWithURL:self.translateEntry]];
+}
+
+- (NSNumber *)translateIDForWindow:(NSWindow *)window {
+    for (NSNumber *identifier in self.translateWindows) {
+        if (self.translateWindows[identifier] == window) return identifier;
+    }
+    return nil;
 }
 
 - (NSNumber *)composeIDForWindow:(NSWindow *)window {
@@ -144,6 +170,16 @@
         if (!self.shellClosed) [self.window makeKeyWindow];
         return;
     }
+    NSNumber *translateID = [self translateIDForWindow:notification.object];
+    if (translateID) {
+        NSWindow *window = self.translateWindows[translateID];
+        [self.translateWindows removeObjectForKey:translateID];
+        [self.translateSmoke removeObjectForKey:translateID];
+        [self releaseView:(WKWebView *)window.contentView fromWindow:window];
+        [self rustReply:@{@"source": @"translateClosed", @"request": translateID}];
+        if (self.shellClosed && !self.composeWindows.count && !self.translateWindows.count) [self stop];
+        return;
+    }
     NSNumber *identifier = [self composeIDForWindow:notification.object];
     if (identifier) {
         ComposeWindow *compose = self.composeWindows[identifier];
@@ -156,7 +192,7 @@
         [self releaseView:self.webView fromWindow:self.window];
         self.webView = nil;
     }
-    if (self.shellClosed && !self.composeWindows.count) [self stop];
+    if (self.shellClosed && !self.composeWindows.count && !self.translateWindows.count) [self stop];
 }
 
 - (void)stop {
@@ -170,6 +206,7 @@
     fprintf(stderr, "%s\n", message.UTF8String);
     self.status = 1;
     for (ComposeWindow *compose in self.composeWindows.allValues) [compose.window close];
+    for (NSWindow *window in self.translateWindows.allValues) [window close];
     if (!self.shellClosed) [self.window close];
     else [self stop];
 }
@@ -178,6 +215,7 @@
     if (!view) return nil;
     if (view == self.webView) return self.entry;
     if (view == self.readerView) return self.readerEntry;
+    if ([self translateIDForWindow:view.window]) return self.translateEntry;
     if ([self composeIDForWindow:view.window]) return self.composeEntry;
     return nil;
 }
@@ -205,7 +243,7 @@
         || [file hasPrefix:[self.root stringByAppendingString:@"/resources/"]];
     NSString *mime = mimeTypes[file.pathExtension];
     BOOL local = [url.host isEqualToString:@"local"] && !url.user && !url.password
-        && !url.port && (!url.query || [url isEqual:self.readerEntry] || [url isEqual:self.composeEntry])
+        && !url.port && (!url.query || [url isEqual:self.readerEntry] || [url isEqual:self.composeEntry] || [url isEqual:self.translateEntry])
         && [task.request.HTTPMethod isEqualToString:@"GET"];
     NSData *data = local && asset && mime ? [NSData dataWithContentsOfFile:file] : nil;
     if (!data) {
@@ -252,18 +290,20 @@
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:nil];
     id channel = message.body[@"channel"];
-    BOOL composePayload = [channel isEqual:@"compose:open"] || [channel isEqual:@"compose:setTitle"];
-    if (!data || data.length > (composePayload ? 31999000 : 4096)) {
+    BOOL largePayload = [@[@"compose:open", @"compose:setTitle", @"translate:open", @"translate:report"] containsObject:channel ?: NSNull.null];
+    if (!data || data.length > (largePayload ? 31999000 : 4096)) {
         reply(nil, @"Invalid bridge request");
         return;
     }
     BOOL reader = message.webView == self.readerView;
     NSNumber *identifier = [self composeIDForWindow:message.webView.window];
-    if (!reader && !identifier && self.smoke.length && [channel isEqual:@"reader:smokeStatus"]) {
+    NSNumber *translateID = [self translateIDForWindow:message.webView.window];
+    BOOL main = message.webView == self.webView;
+    if (main && self.smoke.length && [channel isEqual:@"reader:smokeStatus"]) {
         reply(@(self.smokeReadersClosed), nil);
         return;
     }
-    if (!reader && self.smoke.length && [channel isEqual:@"compose:smokeWindow"]) {
+    if ((main || identifier) && self.smoke.length && [channel isEqual:@"compose:smokeWindow"]) {
         id payload = message.body[@"payload"];
         if (identifier || [payload isKindOfClass:NSDictionary.class]) {
             NSNumber *target = identifier ?: payload[@"id"];
@@ -273,9 +313,24 @@
             return;
         }
     }
+    if (self.smoke.length && [channel isEqual:@"translate:smokeWindow"]) {
+        id payload = message.body[@"payload"];
+        if (translateID) {
+            self.translateSmoke[translateID] = @"ready";
+            reply(@YES, nil);
+            return;
+        }
+        if (main && [payload isKindOfClass:NSDictionary.class] && [payload[@"id"] isKindOfClass:NSNumber.class]) {
+            NSNumber *target = payload[@"id"];
+            if ([payload[@"close"] isEqual:@YES]) [self.translateWindows[target] performClose:nil];
+            reply(self.translateSmoke[target] ?: (self.translateWindows[target] ? @"loading" : NSNull.null), nil);
+            return;
+        }
+    }
+    NSNumber *childID = translateID ?: identifier;
     NSDictionary *result = [self rustReply:@{
-        @"source": identifier ? @"compose" : (reader ? @"reader" : @"main"),
-        @"request": identifier ? @{@"id": identifier, @"body": message.body} : message.body
+        @"source": translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main")),
+        @"request": childID ? @{@"id": childID, @"body": message.body} : message.body
     }];
     if (!result[@"value"] && !result[@"error"]) {
         reply(nil, @"Rust bridge failed");
@@ -284,7 +339,15 @@
     if ([result[@"openReader"] boolValue]) [self openReader];
     if (result[@"openCompose"]) [self openCompose:result[@"openCompose"]];
     if (result[@"composeTitle"] && identifier) self.composeWindows[identifier].window.title = result[@"composeTitle"];
+    if (result[@"openTranslate"]) [self openTranslate:result[@"openTranslate"]];
     reply(result[@"value"], result[@"error"]);
+    NSDictionary *update = result[@"translateUpdate"];
+    if (update) {
+        WKWebView *target = (WKWebView *)self.translateWindows[update[@"id"]].contentView;
+        [target callAsyncJavaScript:@"window.__morrowFixtureTranslateUpdate(data)"
+            arguments:@{@"data": update[@"snapshot"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
     // Programmatic close bypasses windowShouldClose after the renderer acknowledges.
     if (identifier && [result[@"closeCompose"] isEqual:identifier]) [self.composeWindows[identifier].window close];
     if (result[@"syncStatus"]) {
@@ -318,6 +381,11 @@
                 self.smokeReadersClosed++;
                 return;
             }
+            NSNumber *translateID = [self translateIDForWindow:webView.window];
+            if (translateID) {
+                self.translateSmoke[translateID] = @"passed";
+                return;
+            }
             if (identifier) return;
             self.status = 0;
             fprintf(stderr, "WKWebView %s\n", [result description].UTF8String);
@@ -331,6 +399,12 @@
     if (identifier && !self.smoke.length) {
         fprintf(stderr, "%s\n", error.UTF8String);
         [self.composeWindows[identifier].window close];
+        return;
+    }
+    NSNumber *translateID = [self translateIDForWindow:webView.window];
+    if (translateID && !self.smoke.length) {
+        fprintf(stderr, "%s\n", error.UTF8String);
+        [self.translateWindows[translateID] close];
         return;
     }
     if (webView == self.readerView && !self.smoke.length) {

@@ -10,6 +10,8 @@ mod run_directory;
 mod startup_upgrade;
 #[path = "../../desktop-fixture/templates.rs"]
 mod templates;
+#[path = "../../desktop-fixture/translate.rs"]
+mod translate;
 
 use compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES};
 use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
@@ -21,6 +23,7 @@ use std::{
     process::{Command, Stdio},
 };
 use templates::Desktop;
+use translate::{reply_translate_boot, TranslateOrigin, TranslateWindows};
 
 const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
 const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
@@ -34,22 +37,39 @@ enum HostRequest {
     ReaderClosed,
     Compose { id: u64, body: serde_json::Value },
     ComposeClosed(u64),
+    Translate { id: u64, body: serde_json::Value },
+    TranslateClosed(u64),
 }
 
 fn serve(desktop: &mut Desktop, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut compose = ComposeWindows::default();
+    let mut translate = TranslateWindows::default();
     for request in input.lines() {
         let request = request?;
         let response = match serde_json::from_str(&request) {
-            Ok(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => compose
-                .reply(Origin::Main, &body)
+            Ok(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => translate
+                .reply(TranslateOrigin::Producer, &body)
+                .or_else(|| compose.reply(Origin::Main, &body))
                 .unwrap_or_else(|| desktop.reply(&body.to_string())),
-            Ok(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => compose
-                .reply(Origin::Reader, &body)
+            Ok(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => translate
+                .reply(TranslateOrigin::Producer, &body)
+                .or_else(|| compose.reply(Origin::Reader, &body))
                 .unwrap_or_else(|| desktop.reply_reader(&body.to_string())),
-            Ok(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => compose
-                .reply(Origin::Compose(id), &body)
-                .unwrap_or_else(|| desktop.reply_compose(&body.to_string())),
+            Ok(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
+                translate
+                    .reply(TranslateOrigin::Other, &body)
+                    .or_else(|| compose.reply(Origin::Compose(id), &body))
+                    .unwrap_or_else(|| desktop.reply_compose(&body.to_string()))
+            }
+            Ok(HostRequest::Translate { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
+                translate
+                    .reply(TranslateOrigin::Translate(id), &body)
+                    .unwrap_or_else(|| reply_translate_boot(desktop, &body))
+            }
+            Ok(HostRequest::TranslateClosed(id)) => {
+                translate.remove(id);
+                serde_json::json!({ "value": null })
+            }
             Ok(HostRequest::ReaderClosed) => {
                 desktop.close_reader();
                 serde_json::json!({ "value": null })

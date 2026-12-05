@@ -111,17 +111,26 @@ function checkCensus(load) {
     ticked(section(main, "| Channel |", "\n\n")));
   const readerCount = equalNames("Native Reader invokes", readerInvokes,
     ticked(section(reader, "| Reader channel |", "\n\n")));
+  const translate = read("docs/adr/2026-12-05-rust-translate-window.md");
+  const translateChannels = ticked(section(translate, "| Translate channel |", "\n\n"));
+  const nativeTranslate = section(read("rust/desktop-fixture/translate.rs"), "pub fn reply(", "\n    }");
+  const translateCount = equalNames("Native Translate channels", quoted(nativeTranslate), translateChannels);
+  for (const platform of ["macos", "windows"]) {
+    equalNames(`Native Translate preload (${platform})`,
+      quoted(read(`rust/desktop-${platform}/src/preload.js`)).filter(name => name.startsWith("translate:")),
+      translateChannels);
+  }
   const nativeEvents = quoted(read("rust/desktop-fixture/events.js"));
   const nativeEventCount = equalNames("Native events", nativeEvents,
-    ticked(section(development, "| Event |", "\n\n")));
+    [...ticked(section(development, "| Event |", "\n\n")), ...ticked(section(translate, "| Event |", "\n\n"))]);
   assert.ok(nativeEvents.every(name => events.includes(name)), "Native event outside bundled ABI");
   const bundledChannels = new Set([...invokes, ...shellHelpers.map(helper => helper.split("=")[2])]);
-  assert.ok([...mainInvokes, ...readerInvokes, ...composeChannels].every(name => bundledChannels.has(name)),
+  assert.ok([...mainInvokes, ...readerInvokes, ...composeChannels, ...translateChannels].every(name => bundledChannels.has(name)),
     "Native invoke outside bundled ABI");
 
   return `Desktop bridge census matches: ${invokeCount} invokes, ${eventCount} events, ` +
     `${helperCount}/${childCounts.join("/")} dedicated methods (shell/setup/PDF), ` +
-    `${mainCount}/${readerCount} native invokes (main/Reader), ${composeCount} Compose channels, ${nativeEventCount} native events.`;
+    `${mainCount}/${readerCount} native invokes (main/Reader), ${composeCount} Compose channels, ${translateCount} Translate channels, ${nativeEventCount} native events.`;
 }
 
 // Feed mutations in memory so the source and ADR are never edited by the check.

@@ -15,6 +15,9 @@ mod startup_upgrade;
 #[cfg(windows)]
 #[path = "../../desktop-fixture/templates.rs"]
 mod templates;
+#[cfg(windows)]
+#[path = "../../desktop-fixture/translate.rs"]
+mod translate;
 
 #[cfg(windows)]
 mod webview;
