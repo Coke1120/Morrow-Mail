@@ -75,6 +75,13 @@ async function check() {
   assert.deepEqual(await busy, expected);
 
   const missing = executable + ".missing";
+  const nameAtLimit = { name: "é".repeat(2048), data: Buffer.alloc(0) };
+  const longName = { ...nameAtLimit, name: nameAtLimit.name + "a" };
+  const atLimit = await rust.zipFilesAsync([nameAtLimit], { executable });
+  assert.equal((await rust.unzipFilesAsync(atLimit, { executable }))[0].name, "é".repeat(120));
+  await assert.rejects(rust.zipFilesAsync([...files, longName], { executable }), { code: "too-large" });
+  assert.deepEqual(entriesAndCrc(await rust.zipFilesAsync([longName], { executable: missing })),
+    entriesAndCrc(zipFiles([longName])));
   assert.deepEqual(entriesAndCrc(await rust.zipFilesAsync(files, { executable: missing })), expected);
   assert.deepEqual(entriesAndCrc(await rust.zipFilesAsync(files, { executable: "" })), expected);
   await assert.rejects(rust.unzipFilesAsync(legacy, { executable: missing }), { code: "zip-unavailable" });

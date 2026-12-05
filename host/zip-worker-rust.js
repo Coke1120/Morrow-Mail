@@ -89,7 +89,7 @@ async function zipFilesAsync(files, {
 
   const report = progressReporter(onProgress, signal);
   const names = isHelper(executable) && files.map(file => String(file.name || ""));
-  if (names && names.every(name => Buffer.byteLength(name) <= MAX_NAME)) {
+  if (names) {
     const d = new Date();
     const date = ((Math.min(2107, Math.max(1980, d.getFullYear())) - 1980) << 9)
       | ((d.getMonth() + 1) << 5) | d.getDate();
@@ -98,9 +98,12 @@ async function zipFilesAsync(files, {
       yield word(((date << 16) | time) >>> 0);
       yield word(files.length);
       for (const [index, { data }] of files.entries()) {
-        const name = Buffer.from(names[index]);
-        yield word(name.length);
-        yield name;
+        const name = names[index];
+        const length = Buffer.byteLength(name);
+        yield word(length);
+        // The helper rejects the length without needing the oversized name bytes.
+        if (length > MAX_NAME) return;
+        yield Buffer.from(name);
         yield word(data.byteLength);
         yield data;
       }

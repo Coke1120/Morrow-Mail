@@ -36,13 +36,15 @@ fn u32_from(input: &mut impl Read) -> Result<u32> {
     Ok(u32::from_le_bytes(word))
 }
 
-fn frame(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
+fn frame(input: &mut impl Read, limit: usize, wire_remaining: &mut usize) -> Result<Vec<u8>> {
+    let payload_budget = wire_remaining.checked_sub(4).ok_or(Error::TooLarge)?;
     let size = u32_from(input)? as usize;
-    if size > limit {
+    if size > limit || size > payload_budget {
         return Err(Error::TooLarge);
     }
     let mut data = vec![0; size];
     input.read_exact(&mut data).map_err(|_| Error::Invalid)?;
+    *wire_remaining = payload_budget - size;
     Ok(data)
 }
 
@@ -137,7 +139,8 @@ fn progress(done: usize, total: usize) {
     eprintln!("{done} {total}");
 }
 
-fn export(mut input: impl Read, mut output: impl Write) -> Result<()> {
+fn export(mut input: impl Read, mut output: impl Write, wire_limit: usize) -> Result<()> {
+    let mut wire_remaining = wire_limit.checked_sub(8).ok_or(Error::TooLarge)?;
     let timestamp = u32_from(&mut input)?;
     let date = DateTime::try_from_msdos((timestamp >> 16) as u16, timestamp as u16)
         .map_err(|_| Error::Invalid)?;
@@ -155,8 +158,8 @@ fn export(mut input: impl Read, mut output: impl Write) -> Result<()> {
     let mut used = HashSet::new();
     let mut next = HashMap::new();
     for index in 0..count {
-        let name = frame(&mut input, NAME_INPUT)?;
-        let data = frame(&mut input, remaining.min(FILE))?;
+        let name = frame(&mut input, NAME_INPUT, &mut wire_remaining)?;
+        let data = frame(&mut input, remaining.min(FILE), &mut wire_remaining)?;
         remaining -= data.len();
         let name = export_name(&String::from_utf8_lossy(&name), &mut used, &mut next);
         archive.start_file(name, options).map_err(|_| Error::Io)?;
@@ -289,7 +292,7 @@ fn main() -> ExitCode {
     let input = BufReader::new(io::stdin().lock());
     let mut output = BufWriter::new(io::stdout().lock());
     let result = match std::env::args().nth(1).as_deref() {
-        Some("export") => export(input, &mut output),
+        Some("export") => export(input, &mut output, WIRE),
         Some("import") => import(input, &mut output),
         _ => Err(Error::Invalid),
     }
@@ -305,6 +308,28 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_wire_budget_counts_headers_and_utf8_names() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&0x0021_0000u32.to_le_bytes());
+        input.extend_from_slice(&2u32.to_le_bytes());
+        for (name, data) in [("報.txt", &b"data"[..]), ("b", &b""[..])] {
+            for bytes in [name.as_bytes(), data] {
+                input.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                input.extend_from_slice(bytes);
+            }
+        }
+
+        let mut output = Vec::new();
+        assert!(matches!(
+            export(&input[..], &mut output, input.len() - 1),
+            Err(Error::TooLarge)
+        ));
+        assert!(output.is_empty());
+        export(&input[..], &mut output, input.len()).unwrap();
+        assert_eq!(ZipArchive::new(Cursor::new(output)).unwrap().len(), 2);
+    }
 
     #[test]
     fn names_are_flat_portable_and_unique() {
