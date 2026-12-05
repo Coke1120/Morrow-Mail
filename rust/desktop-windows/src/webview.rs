@@ -2,7 +2,8 @@ use crate::{
     compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES},
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
     fixture_ipc::{admit, large_request},
-    receipt::{ReceiptWindows, SAVE_UNAVAILABLE},
+    live::{LiveProfile, WindowKind},
+    receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
@@ -26,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
     platform::{
@@ -51,10 +52,90 @@ const RECEIPT_FIXTURE: &str = "--receipt-pdf-fixture";
 const EVENTS: &str = include_str!("../../desktop-fixture/events.js");
 const PRELOAD: &str = include_str!("preload.js");
 const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
+const LIVE_SMOKE: &str = include_str!("live-smoke.js");
 const RECEIPT_SMOKE: &str = include_str!("receipt-smoke.js");
 const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
+const LIVE_PROFILE: &str = "--live-profile";
 const WRITER: &str = "morrow-startup-upgrade-fixture.exe";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
+
+enum Backend {
+    Fixture(Desktop),
+    Live(LiveProfile),
+}
+
+fn monitor_displays(target: &EventLoopWindowTarget<HostEvent>) -> Value {
+    let monitors: Vec<Value> = target
+        .available_monitors()
+        .map(|monitor| {
+            let scale = monitor.scale_factor();
+            let pos = monitor.position().to_logical::<f64>(scale);
+            let size = monitor.size().to_logical::<f64>(scale);
+            json!({
+                "workArea": {
+                    "x": pos.x,
+                    "y": pos.y,
+                    "width": size.width,
+                    "height": size.height,
+                }
+            })
+        })
+        .collect();
+    Value::Array(monitors)
+}
+
+fn save_window_state(window: &Window, kind: WindowKind, backend: &Backend) {
+    if let Backend::Live(live) = backend {
+        let scale = window.scale_factor();
+        let size = window.inner_size().to_logical::<f64>(scale);
+        let mut patch = json!({ "width": size.width, "height": size.height });
+        if let Ok(pos) = window.outer_position() {
+            let pos = pos.to_logical::<f64>(scale);
+            patch["x"] = json!(pos.x);
+            patch["y"] = json!(pos.y);
+        }
+        let _ = live.save_window_state(kind, &patch);
+    }
+}
+
+fn apply_placement(
+    builder: WindowBuilder,
+    backend: &Backend,
+    kind: WindowKind,
+    default_w: f64,
+    default_h: f64,
+    displays: &Value,
+) -> (WindowBuilder, f64, f64) {
+    let bounds = match backend {
+        Backend::Fixture(_) => {
+            place(
+                &Value::Null,
+                &Value::Null,
+                Some(Size {
+                    width: default_w,
+                    height: default_h,
+                }),
+            )
+            .bounds
+        }
+        Backend::Live(live) => {
+            let placed = live.place_window(kind, default_w, default_h, displays);
+            let b = &placed["value"]["bounds"];
+            let width = b["width"].as_f64().unwrap_or(default_w);
+            let height = b["height"].as_f64().unwrap_or(default_h);
+            let mut builder = builder.with_inner_size(LogicalSize::new(width, height));
+            if let (Some(x), Some(y)) = (b["x"].as_f64(), b["y"].as_f64()) {
+                builder = builder.with_position(LogicalPosition::new(x, y));
+            }
+            return (builder, width, height);
+        }
+    };
+    (
+        builder.with_inner_size(LogicalSize::new(bounds.width, bounds.height)),
+        bounds.width,
+        bounds.height,
+    )
+}
 
 fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, Vec<u8>)> {
     let uri = request.uri();
@@ -240,7 +321,9 @@ fn build_webview(
         })
         .with_url(entry.replacen("https://morrow.", "morrow://", 1));
     if receipt {
-        builder.with_download_started_handler(|_, _| false).build(window)
+        builder
+            .with_download_started_handler(|_, _| false)
+            .build(window)
     } else {
         builder.build(window)
     }
@@ -304,13 +387,14 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --receipt-pdf-fixture | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
+    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --receipt-pdf-fixture | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
     let executable = env::current_exe()?;
     let mut args = env::args_os().skip(1).peekable();
     let explicit_root = if args.peek().is_some_and(|arg| {
         arg != "--smoke"
             && arg != "--dev-profile"
             && arg != ISOLATED_MAIL_FLAG
+            && arg != LIVE_PROFILE
             && arg != WRITER_SNAPSHOT_FLAG
             && arg != STARTUP_UPGRADE
             && arg != RECEIPT_FIXTURE
@@ -321,34 +405,54 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let packaged = explicit_root.is_none();
     let receipt_fixture = args.next_if(|arg| arg == RECEIPT_FIXTURE).is_some();
-    let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
+    let live_arg = args.next_if(|arg| arg == LIVE_PROFILE).is_some();
+    let (live_dir, live_smoke_flag) = if live_arg {
+        let dir = PathBuf::from(args.next().ok_or(USAGE)?);
+        let smoke = match args.next().as_deref() {
+            None => false,
+            Some(flag) if flag == "--smoke" && args.next().is_none() => true,
+            _ => return Err(USAGE.into()),
+        };
+        (Some(dir), smoke)
+    } else {
+        (None, false)
+    };
+    let upgrade = if !live_arg && args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
         Some(PathBuf::from(args.next().ok_or(USAGE)?))
     } else {
         None
     };
-    let mode = LaunchMode::parse(args).ok_or(USAGE)?;
-    if receipt_fixture && (upgrade.is_some() || !matches!(mode, LaunchMode::Default)) {
-        return Err(USAGE.into());
-    }
-    if upgrade.is_some()
-        && (!packaged
-            || matches!(
-                mode,
-                LaunchMode::DevProfile(_)
-                    | LaunchMode::IsolatedMail(_)
-                    | LaunchMode::WriterSnapshot { .. }
-            ))
-    {
-        return Err(USAGE.into());
-    }
-    let writer = matches!(mode, LaunchMode::WriterSnapshot { .. });
-    if writer && packaged {
-        return Err(USAGE.into());
-    }
-    let smoke = matches!(
-        mode,
-        LaunchMode::Smoke | LaunchMode::WriterSnapshot { smoke: true }
-    );
+    let (mode, smoke, writer) = if let Some(dir) = live_dir.as_ref() {
+        if receipt_fixture || upgrade.is_some() || !dir.is_absolute() {
+            return Err(USAGE.into());
+        }
+        (LaunchMode::Default, live_smoke_flag, false)
+    } else {
+        let mode = LaunchMode::parse(args).ok_or(USAGE)?;
+        if receipt_fixture && (upgrade.is_some() || !matches!(mode, LaunchMode::Default)) {
+            return Err(USAGE.into());
+        }
+        if upgrade.is_some()
+            && (!packaged
+                || matches!(
+                    mode,
+                    LaunchMode::DevProfile(_)
+                        | LaunchMode::IsolatedMail(_)
+                        | LaunchMode::WriterSnapshot { .. }
+                ))
+        {
+            return Err(USAGE.into());
+        }
+        let writer = matches!(mode, LaunchMode::WriterSnapshot { .. });
+        if writer && packaged {
+            return Err(USAGE.into());
+        }
+        let smoke = matches!(
+            mode,
+            LaunchMode::Smoke | LaunchMode::WriterSnapshot { smoke: true }
+        );
+        (mode, smoke, writer)
+    };
     let receipt_smoke = smoke && !writer && upgrade.is_none();
     let root = explicit_root.unwrap_or_else(|| executable.with_file_name("app"));
     let root = root.canonicalize().map_err(|error| {
@@ -372,37 +476,49 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let templates = executable.with_file_name("morrow-template-list.exe");
     let local_folders = executable.with_file_name("morrow-local-folder-list.exe");
-    for (helper, required) in [(&templates, true), (&local_folders, packaged)] {
-        if required && !helper.is_file() {
-            return Err(format!(
-                "Missing helper {}. Place it beside the launcher.",
-                helper.display()
-            )
-            .into());
+    let mut backend = if let Some(dir) = live_dir {
+        Backend::Live(LiveProfile::new(dir)?)
+    } else {
+        for (helper, required) in [(&templates, true), (&local_folders, packaged)] {
+            if required && !helper.is_file() {
+                return Err(format!(
+                    "Missing helper {}. Place it beside the launcher.",
+                    helper.display()
+                )
+                .into());
+            }
         }
-    }
-
-    let mut desktop = Desktop::new(templates, &root, mode)?;
-    if writer {
-        println!("Synthetic writer snapshot ready");
-    }
-    if let Some(directory) = upgrade {
-        upgrade_fixture(&executable, &directory, smoke)?;
-    }
+        let desktop = Desktop::new(templates, &root, mode)?;
+        if writer {
+            println!("Synthetic writer snapshot ready");
+        }
+        if let Some(directory) = upgrade {
+            upgrade_fixture(&executable, &directory, smoke)?;
+        }
+        Backend::Fixture(desktop)
+    };
+    let live_mode = matches!(backend, Backend::Live(_));
+    let live_smoke = smoke && live_mode;
     let mut event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
-    let bounds = place(
-        &Value::Null,
-        &Value::Null,
-        Some(Size {
-            width: 1160.0,
-            height: 760.0,
-        }),
-    )
-    .bounds;
-    let minimum = shell_minimum_size(&bounds, Platform::Win32);
-    let window = WindowBuilder::new()
-        .with_title("Morrow Mail — native fixture")
-        .with_inner_size(LogicalSize::new(bounds.width, bounds.height))
+    let displays = monitor_displays(&event_loop);
+    let (main_builder, bounds_w, bounds_h) = apply_placement(
+        WindowBuilder::new().with_title("Morrow Mail — native fixture"),
+        &backend,
+        WindowKind::Main,
+        1160.0,
+        760.0,
+        &displays,
+    );
+    let minimum = shell_minimum_size(
+        &morrow_desktop_runtime::windows::Frame {
+            x: None,
+            y: None,
+            width: bounds_w,
+            height: bounds_h,
+        },
+        Platform::Win32,
+    );
+    let window = main_builder
         .with_min_inner_size(LogicalSize::new(
             minimum["minWidth"].as_f64().expect("minimum width"),
             minimum["minHeight"].as_f64().expect("minimum height"),
@@ -415,7 +531,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut context = WebContext::new(Some(profile.path().to_owned()));
     let proxy = event_loop.create_proxy();
     let writer_script;
-    let smoke_script = if smoke && writer {
+    let smoke_script = if live_smoke {
+        format!("async function runTemplatesSmoke() {{\n{LIVE_SMOKE}\n}}")
+    } else if smoke && writer {
         writer_script = std::fs::read_to_string(root.join("rust/desktop-fixture/writer-smoke.js"))?;
         format!("async function runTemplatesSmoke() {{\n{writer_script}\n}}")
     } else if receipt_smoke {
@@ -443,57 +561,84 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut receipt = None;
     let open_receipt = |context: &mut WebContext,
                         target: &EventLoopWindowTarget<HostEvent>,
-                        receipts: &mut ReceiptWindows|
+                        receipts: &mut ReceiptWindows,
+                        backend: &mut Backend|
      -> Result<ReceiptWindow, Box<dyn std::error::Error>> {
+        if let Backend::Live(live) = backend {
+            let started = live.start_receipt_preview(sample_pdf_len());
+            if let Some(err) = started["error"].as_str() {
+                return Err(err.into());
+            }
+        }
         let generation = receipts
             .start()
             .ok_or("A fixture receipt is already open")?;
         let opened = (|| {
-            let window = WindowBuilder::new()
+            let child_window = WindowBuilder::new()
                 .with_owner_window(window.hwnd())
                 .with_title("Message PDF preview — synthetic fixture")
                 .with_inner_size(LogicalSize::new(840, 680))
                 .build(target)?;
-            let webview = build_webview(
+            let child_webview = build_webview(
                 context,
-                &window,
+                &child_window,
                 root.clone(),
                 &preload,
                 proxy.clone(),
                 Source::ReceiptPdf(generation),
             )?;
-            window.set_focus();
+            child_window.set_focus();
             Ok(ReceiptWindow {
                 generation,
-                webview,
-                window,
+                webview: child_webview,
+                window: child_window,
             })
         })();
         if opened.is_err() {
             receipts.cancel(generation);
+            if let Backend::Live(live) = backend {
+                live.cancel_receipt_preview();
+            }
         }
         opened
     };
     if receipt_fixture {
-        receipt = Some(open_receipt(&mut context, &event_loop, &mut receipts)?);
+        receipt = Some(open_receipt(
+            &mut context,
+            &event_loop,
+            &mut receipts,
+            &mut backend,
+        )?);
     }
-    let close_receipt = |receipt: &mut Option<ReceiptWindow>, receipts: &mut ReceiptWindows| {
+    let close_receipt = |receipt: &mut Option<ReceiptWindow>,
+                         receipts: &mut ReceiptWindows,
+                         backend: &mut Backend| {
         if let Some(child) = receipt.take() {
             receipts.cancel(child.generation);
+            if let Backend::Live(live) = backend {
+                live.cancel_receipt_preview();
+            }
             drop(child);
         }
     };
     let mut shell_closed = false;
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
-    let close_reader = |reader: &mut Option<Reader>, desktop: &mut Desktop| {
-        drop(reader.take());
-        desktop.close_reader();
+    let close_reader = |reader: &mut Option<Reader>, backend: &mut Backend| {
+        if let Some(child) = reader.take() {
+            save_window_state(&child.window, WindowKind::Reader, backend);
+            drop(child);
+        }
+        match backend {
+            Backend::Fixture(desktop) => desktop.close_reader(),
+            Backend::Live(live) => live.close_reader(),
+        }
         window.set_focus();
         let _ = webview.focus();
     };
     println!("WebView2 Runtime: {}", wry::webview_version()?);
-    let deadline = smoke.then(|| Instant::now() + Duration::from_secs(if receipt_smoke { 45 } else { 30 }));
+    let deadline =
+        smoke.then(|| Instant::now() + Duration::from_secs(if receipt_smoke { 45 } else { 30 }));
     let mut result: Result<String, String> =
         Err("WebView2 window closed before smoke completed".to_owned());
     let exit_code = event_loop.run_return(|event, target, control| {
@@ -509,8 +654,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 window_id,
                 ..
             } if window_id == window.id() => {
-                close_reader(&mut reader, &mut desktop);
-                close_receipt(&mut receipt, &mut receipts);
+                save_window_state(&window, WindowKind::Main, &backend);
+                close_reader(&mut reader, &mut backend);
+                close_receipt(&mut receipt, &mut receipts, &mut backend);
                 shell_closed = true;
                 window.set_visible(false);
                 if compose_windows.is_empty() && translate_windows.is_empty() {
@@ -522,11 +668,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 window_id,
                 ..
             } if reader.as_ref().is_some_and(|child| child.window.id() == window_id) => {
-                close_reader(&mut reader, &mut desktop);
+                close_reader(&mut reader, &mut backend);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
                 if receipt.as_ref().is_some_and(|child| child.window.id() == window_id) {
-                    close_receipt(&mut receipt, &mut receipts);
+                    close_receipt(&mut receipt, &mut receipts, &mut backend);
                     window.set_focus();
                     let _ = webview.focus();
                     return;
@@ -578,7 +724,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outcome: Result<String, String> = serde_json::from_str(&body)
                             .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
                         if matches!(source, Source::Reader(_)) && outcome.is_ok() {
-                            close_reader(&mut reader, &mut desktop);
+                            close_reader(&mut reader, &mut backend);
                             smoke_readers_closed += 1;
                         } else if let Source::Translate(id) = source {
                             if outcome.is_err() {
@@ -602,7 +748,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         | (Source::Main | Source::Compose(_), "compose:smokeWindow")
                         | (Source::Main | Source::Translate(_), "translate:smokeWindow"))
                     || receipt_smoke && id.is_some() && request["operation"] == "invoke"
-                        && matches!((source, channel), (Source::Main, "receipt-pdf:smokeWindow"));
+                        && matches!((source, channel), (Source::Main, "receipt-pdf:smokeWindow"))
+                    || live_smoke && id.is_some() && request["operation"] == "invoke"
+                        && matches!((source, channel), (Source::Main, "live:smokeWindowAction"));
                 let admission = if body.len() > 4096 && !large_request(channel) {
                     Err("Invalid bridge request")
                 } else if smoke_hook {
@@ -617,14 +765,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Err(error) => json!({ "error": error }),
                     Ok(Some(Owner::Compose)) => origin
                         .and_then(|origin| compose.reply(origin, &request))
-                        .unwrap_or_else(unsupported),
+                        .unwrap_or_else(|| match &mut backend {
+                            Backend::Fixture(_) => unsupported(),
+                            Backend::Live(live) => live.reply(source.window(), &request),
+                        }),
                     Ok(Some(Owner::Translate)) => {
                         let origin = match source {
                             Source::Main | Source::Reader(_) => TranslateOrigin::Producer,
                             Source::Translate(id) => TranslateOrigin::Translate(id),
                             _ => TranslateOrigin::Other,
                         };
-                        translate.reply(origin, &request).unwrap_or_else(unsupported)
+                        translate.reply(origin, &request).unwrap_or_else(|| match &mut backend {
+                            Backend::Fixture(_) => unsupported(),
+                            Backend::Live(live) => live.reply(source.window(), &request),
+                        })
                     }
                     Ok(Some(Owner::ReceiptPdf)) => {
                         let Source::ReceiptPdf(generation) = source else { return };
@@ -632,11 +786,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         cancel_receipt = command == InvokeChannel::ReceiptPdfCancel;
                         json!({ "value": receipts.reply(generation, command).expect("current receipt") })
                     }
-                    Ok(Some(Owner::Bus | Owner::Main | Owner::Reader)) => match origin {
-                        Some(Origin::Main) => desktop.reply(&body),
-                        Some(Origin::Reader) => desktop.reply_reader(&body),
-                        Some(Origin::Compose(_)) => desktop.reply_compose(&body),
-                        None => reply_translate_boot(&mut desktop, &request),
+                    Ok(Some(Owner::Bus | Owner::Main | Owner::Reader)) => match &mut backend {
+                        Backend::Fixture(desktop) => match origin {
+                            Some(Origin::Main) => desktop.reply(&body),
+                            Some(Origin::Reader) => desktop.reply_reader(&body),
+                            Some(Origin::Compose(_)) => desktop.reply_compose(&body),
+                            None => reply_translate_boot(desktop, &request),
+                        },
+                        Backend::Live(live) => live.reply(source.window(), &request),
                     },
                     Ok(None) if channel == "translate:smokeWindow" => {
                     if let Source::Translate(id) = source {
@@ -674,10 +831,51 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 serde_json::json!({ "value": null })
                             }
                     }
+                    Ok(None) if channel == "live:smokeWindowAction" => {
+                        let payload = &request["payload"];
+                        let action = payload["action"].as_str().unwrap_or_default();
+                        match (action, &mut backend) {
+                            ("saveMainBounds", Backend::Live(_)) => {
+                                if let (Some(w), Some(h)) = (payload["width"].as_f64(), payload["height"].as_f64()) {
+                                    window.set_inner_size(LogicalSize::new(w, h));
+                                }
+                                save_window_state(&window, WindowKind::Main, &backend);
+                                match &backend {
+                                    Backend::Live(live) => live.place_window(WindowKind::Main, 1160.0, 760.0, &Value::Null),
+                                    Backend::Fixture(_) => unreachable!(),
+                                }
+                            }
+                            ("saveReaderBounds", Backend::Live(_)) => {
+                                if let Some(child) = reader.as_ref() {
+                                    if let (Some(w), Some(h)) = (payload["width"].as_f64(), payload["height"].as_f64()) {
+                                        child.window.set_inner_size(LogicalSize::new(w, h));
+                                    }
+                                    save_window_state(&child.window, WindowKind::Reader, &backend);
+                                    json!({ "value": true })
+                                } else {
+                                    json!({ "value": false })
+                                }
+                            }
+                            ("prepareReceiptHtml", Backend::Live(live)) => {
+                                let acct = payload["accountId"].as_str().unwrap_or_default();
+                                let email = payload["emailId"].as_str().unwrap_or_default();
+                                let pres = payload["presentation"].as_str().unwrap_or("plain");
+                                live.prepare_receipt_pdf(acct, email, pres)
+                            }
+                            ("receiptState", Backend::Live(_)) => json!({
+                                "value": {
+                                    "readerOpen": reader.is_some(),
+                                    "pdfOpen": receipt.is_some(),
+                                    "readersClosed": smoke_readers_closed,
+                                }
+                            }),
+                            _ => unsupported(),
+                        }
+                    }
                     Ok(None) if channel == "receipt-pdf:smokeWindow" => {
                         let payload = &request["payload"];
                         if payload["open"] == true {
-                            match open_receipt(&mut context, target, &mut receipts) {
+                            match open_receipt(&mut context, target, &mut receipts, &mut backend) {
                                 Ok(child) => {
                                     let generation = child.generation;
                                     receipt = Some(child);
@@ -754,23 +952,33 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 } else if response.remove("openReader").is_some() {
                     generation += 1;
+                    let reader_displays = monitor_displays(target);
                     let opened = (|| -> Result<Reader, Box<dyn std::error::Error>> {
-                        let window = WindowBuilder::new()
-                            .with_owner_window(window.hwnd())
-                            .with_title("Message — Morrow Mail")
-                            .with_inner_size(LogicalSize::new(900, 680))
-                            .build(target)?;
-                        let webview = build_webview(
-                            &mut context, &window, root.clone(), &preload, proxy.clone(),
+                        let (reader_builder, _, _) = apply_placement(
+                            WindowBuilder::new()
+                                .with_owner_window(window.hwnd())
+                                .with_title("Message — Morrow Mail"),
+                            &backend,
+                            WindowKind::Reader,
+                            900.0,
+                            680.0,
+                            &reader_displays,
+                        );
+                        let child_window = reader_builder.build(target)?;
+                        let child_webview = build_webview(
+                            &mut context, &child_window, root.clone(), &preload, proxy.clone(),
                             Source::Reader(generation),
                         )?;
-                        window.set_focus();
-                        Ok(Reader { generation, webview, window })
+                        child_window.set_focus();
+                        Ok(Reader { generation, webview: child_webview, window: child_window })
                     })();
                     match opened {
                         Ok(child) => reader = Some(child),
                         Err(error) => {
-                            desktop.close_reader();
+                            match &mut backend {
+                                Backend::Fixture(desktop) => desktop.close_reader(),
+                                Backend::Live(live) => live.close_reader(),
+                            }
                             reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
                         }
                     }
@@ -785,6 +993,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = child.webview.evaluate_script(&format!("window.__morrowFixtureTranslateUpdate({snapshot});"));
                     }
                 }
+                let translate_event = response.remove("mailTranslateEvent");
+                let draft_event = response.remove("aiDraftWriteEvent");
                 let reply_view = match source {
                     Source::Main => &webview,
                     Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
@@ -804,13 +1014,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(data) = sync_status {
                         script.push_str(&format!("window.__morrowFixtureSyncStatus({data});"));
                     }
+                    if let Some(data) = translate_event {
+                        script.push_str(&format!("window.__morrowLiveTranslateEvent({data});"));
+                    }
+                    if let Some(data) = draft_event {
+                        script.push_str(&format!("window.__morrowLiveDraftWriteEvent({data});"));
+                    }
                     if let Err(error) = reply_view.evaluate_script(&script) {
                         result = Err(error.to_string());
                         *control = ControlFlow::Exit;
                     }
                 }
                 if cancel_receipt {
-                    close_receipt(&mut receipt, &mut receipts);
+                    close_receipt(&mut receipt, &mut receipts, &mut backend);
                     window.set_focus();
                     let _ = webview.focus();
                 }
@@ -837,24 +1053,41 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(window);
     drop(context);
 
-    let (fixture_reads, rust_reads) = desktop.counts();
     if exit_code != 0 {
         return Err(format!("Native window exited with status {exit_code}").into());
     }
-    if smoke {
-        println!("WebView2 {}", result?);
-        if receipt_smoke {
-            println!("WebView2 synthetic Receipt PDF passed (render, Save refusal, cancel, reopen)");
+    match &backend {
+        Backend::Fixture(desktop) => {
+            let (fixture_reads, rust_reads) = desktop.counts();
+            if smoke {
+                println!("WebView2 {}", result?);
+                if receipt_smoke {
+                    println!("WebView2 synthetic Receipt PDF passed (render, Save refusal, cancel, reopen)");
+                }
+                if !writer && (rust_reads != 4 || fixture_reads == 0) {
+                    return Err(format!(
+                        "Native reply counts differ (fixture={fixture_reads}, Rust={rust_reads})"
+                    )
+                    .into());
+                }
+            }
+            println!(
+                "WebView2 closed; fixture replies={fixture_reads}, Rust Templates replies={rust_reads}"
+            );
         }
-        if !writer && (rust_reads != 4 || fixture_reads == 0) {
-            return Err(format!(
-                "Native reply counts differ (fixture={fixture_reads}, Rust={rust_reads})"
-            )
-            .into());
+        Backend::Live(live) => {
+            let live_reads = live.counts();
+            if smoke {
+                println!("WebView2 {}", result?);
+                if receipt_smoke {
+                    println!("WebView2 synthetic Receipt PDF passed (render, Save refusal, cancel, reopen)");
+                }
+                if live_reads == 0 {
+                    return Err("Native live check failed (live=0)".into());
+                }
+            }
+            println!("WebView2 closed; live Rust replies={live_reads}");
         }
     }
-    println!(
-        "WebView2 closed; fixture replies={fixture_reads}, Rust Templates replies={rust_reads}"
-    );
     Ok(())
 }
