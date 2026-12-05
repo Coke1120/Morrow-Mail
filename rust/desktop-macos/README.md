@@ -137,3 +137,31 @@ A nonempty active or rotated journal produces a Mail status message asking for
 replay. Unsafe paths, SQLite sidecars and an inconsistent checkpoint also
 produce a Mail status message. Use a fresh checkpoint before trying again.
 Launching without arguments continues to show the development demo.
+
+### Hand off a running Electron development mailbox
+
+Start the Electron checkout with a disposable `morrow-dev-profile-*` directory
+directly under the OS temporary directory. Use synthetic accounts whose
+addresses are `<account-id>@example.invalid`. Set `profile` to the absolute
+path of that existing directory as spelled under `$TMPDIR` on macOS. All
+profile paths must resolve to the same directory and the secrets store must be
+in memory. Invalid settings stop startup before Electron opens the mailbox.
+
+```sh
+(
+  : "${profile:?Set profile to the disposable directory first}"
+  MORROW_MAIL_DIR="$profile" MORROW_USER_DATA="$profile" MORROW_AI_CONFIG_DIR="$profile" \
+    MORROW_MAIL_SECRETS=memory MORROW_DEV_CHECKPOINT_ON_QUIT=1 \
+    npm start -- --user-data-dir="$profile"
+)
+```
+
+Quit normally and wait for the process to exit with the
+`morrow-dev-checkpoint-ready` log line. The existing checkpoint folds committed
+journal entries into `mail.sqlite` before Electron closes its working copy.
+Then open the same directory with `--isolated-mail-profile`. Close the native
+reader before reopening the directory in Electron. If Electron was interrupted
+or the checkpoint failed, reopen it with the same command so it can replay its
+journal, then quit normally and wait for a new receipt. Keep the mailbox and
+its journal files together throughout. Use this path only for the synthetic
+Inbox supported by the Rust development launcher, including its 8 MiB limit.
