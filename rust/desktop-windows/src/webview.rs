@@ -1,5 +1,5 @@
 use crate::{
-    dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG},
+    dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
@@ -209,13 +209,14 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
+    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
     let executable = env::current_exe()?;
     let mut args = env::args_os().skip(1).peekable();
     let explicit_root = if args.peek().is_some_and(|arg| {
         arg != "--smoke"
             && arg != "--dev-profile"
             && arg != ISOLATED_MAIL_FLAG
+            && arg != WRITER_SNAPSHOT_FLAG
             && arg != STARTUP_UPGRADE
     }) {
         args.next().map(PathBuf::from)
@@ -233,12 +234,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         && (!packaged
             || matches!(
                 mode,
-                LaunchMode::DevProfile(_) | LaunchMode::IsolatedMail(_)
+                LaunchMode::DevProfile(_)
+                    | LaunchMode::IsolatedMail(_)
+                    | LaunchMode::WriterSnapshot { .. }
             ))
     {
         return Err(USAGE.into());
     }
-    let smoke = matches!(mode, LaunchMode::Smoke);
+    let writer = matches!(mode, LaunchMode::WriterSnapshot { .. });
+    if writer && packaged {
+        return Err(USAGE.into());
+    }
+    let smoke = matches!(
+        mode,
+        LaunchMode::Smoke | LaunchMode::WriterSnapshot { smoke: true }
+    );
     let root = explicit_root.unwrap_or_else(|| executable.with_file_name("app"));
     let root = root.canonicalize().map_err(|error| {
         format!("Cannot open resource root {}: {error}. Stage the development package or supply RESOURCE_ROOT.", root.display())
@@ -272,6 +282,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut desktop = Desktop::new(templates, &root, mode)?;
+    if writer {
+        println!("Synthetic writer snapshot ready");
+    }
     if let Some(directory) = upgrade {
         upgrade_fixture(&executable, &directory, smoke)?;
     }
@@ -286,7 +299,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("WebView2 fixture profile: {}", profile.path().display());
     let mut context = WebContext::new(Some(profile.path().to_owned()));
     let proxy = event_loop.create_proxy();
-    let smoke_script = if smoke {
+    let writer_script;
+    let smoke_script = if smoke && writer {
+        writer_script = std::fs::read_to_string(root.join("rust/desktop-fixture/writer-smoke.js"))?;
+        format!("async function runTemplatesSmoke() {{\n{writer_script}\n}}")
+    } else if smoke {
         format!("async function runTemplatesSmoke() {{\n{SMOKE}\n}}")
     } else {
         String::new()
@@ -422,7 +439,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if smoke {
         println!("WebView2 {}", result?);
-        if rust_reads != 4 || fixture_reads == 0 {
+        if !writer && (rust_reads != 4 || fixture_reads == 0) {
             return Err(format!(
                 "Native reply counts differ (fixture={fixture_reads}, Rust={rust_reads})"
             )
