@@ -1,10 +1,10 @@
 "use strict";
 
-// macOS arm64. Run npm ci with Node 24+, then run this file with Node.
+// macOS arm64 & Windows x64. Run npm ci with Node 24+, then run this file with Node.
 // --smoke uses small fixtures and skips graphical desktop launches.
 // --scale 100k runs 100,000-message synthetic heavy-mail workloads (skips desktop launches).
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { execFile, spawn, spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -13,8 +13,10 @@ const vm = require("node:vm");
 const { performance } = require("node:perf_hooks");
 
 const root = path.resolve(__dirname, "..");
+const isWindows = process.platform === "win32";
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
-const binary = (crate, name = "morrow-" + crate) => path.join(root, "rust", crate, "target/release", name);
+const binary = (crate, name = "morrow-" + crate) =>
+  path.join(root, "rust", crate, "target/release", name + (isWindows ? ".exe" : ""));
 const json = data => Buffer.from(JSON.stringify(data));
 const u32 = value => {
   const bytes = Buffer.alloc(4);
@@ -31,6 +33,31 @@ function run(label, command, args, options = {}) {
     throw new Error(`${label} failed (${result.error?.code || result.signal || result.status})`);
   }
   return result;
+}
+
+function buildBenchEnv(dir) {
+  if (!isWindows) {
+    return { PATH: process.env.PATH, TMPDIR: os.tmpdir(), HOME: dir, TZ: "UTC" };
+  }
+  const env = {};
+  for (const key of [
+    "PATH", "Path", "SystemRoot", "SYSTEMROOT", "SystemDrive", "ComSpec", "COMSPEC", "WINDIR",
+    "PATHEXT", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+    "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "CommonProgramFiles(x86)",
+  ]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return {
+    ...env,
+    TMPDIR: os.tmpdir(),
+    TMP: os.tmpdir(),
+    TEMP: os.tmpdir(),
+    HOME: dir,
+    USERPROFILE: dir,
+    APPDATA: dir,
+    LOCALAPPDATA: dir,
+    TZ: "UTC",
+  };
 }
 
 const SEARCH_ACCOUNT = "fixture'account";
@@ -159,45 +186,629 @@ function build(crate, example) {
     "--target-dir", path.join(target, "target"), ...(example ? ["--example", example] : ["--bins"])]);
 }
 
-function sample(label, command, args, options) {
-  const start = performance.now();
-  const { stdout, stderr } = run(label, "/usr/bin/time", ["-lp", command, ...args], options);
-  const elapsedMs = Math.round((performance.now() - start) * 10) / 10;
-  const diagnostics = stderr.toString();
-  const rssBytes = Number(diagnostics.match(/^\s*(\d+)\s+maximum resident set size$/m)?.[1]);
-  assert.ok(rssBytes > 0, "Missing macOS RSS receipt");
-  return { elapsedMs, rssBytes, stdout, diagnostics };
+function readMacProcessTreeBytes(rootPid) {
+  return new Promise(resolve => {
+    execFile("ps", ["-axo", "pid=,ppid=,rss="], { timeout: 1000, maxBuffer: 4 * 1024 ** 2 }, (error, stdout) => {
+      if (error) { resolve(0); return; }
+      const children = new Map();
+      const rssByPid = new Map();
+      for (const line of stdout.trim().split("\n")) {
+        const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)$/);
+        if (!match) continue;
+        const pid = Number(match[1]);
+        const ppid = Number(match[2]);
+        const rss = Number(match[3]) * 1024;
+        rssByPid.set(pid, rss);
+        if (!children.has(ppid)) children.set(ppid, []);
+        children.get(ppid).push(pid);
+      }
+      // Exclude /usr/bin/time (rootPid) itself; sum the timed command and its descendants.
+      const queue = [...(children.get(rootPid) || [])];
+      let total = 0;
+      const seen = new Set();
+      while (queue.length) {
+        const current = queue.shift();
+        if (seen.has(current)) continue;
+        seen.add(current);
+        total += rssByPid.get(current) || 0;
+        for (const next of children.get(current) || []) queue.push(next);
+      }
+      resolve(total);
+    });
+  });
 }
 
-function desktop(dir, env) {
-  const electronPath = require("electron");
-  run("Electron SQLite ABI (run electron-builder install-app-deps if this fails)", electronPath,
-    ["-e", 'new (require("better-sqlite3"))(":memory:").close()'], { env: { ...env, ELECTRON_RUN_AS_NODE: "1" } });
-  const staged = path.join(dir, "native");
-  for (const file of ["renderer", "rust/desktop-fixture", "rust/desktop-macos/src/preload.js"]) {
-    const destination = path.join(staged, file);
-    fs.mkdirSync(path.dirname(destination), { recursive: true });
-    fs.cpSync(path.join(root, file), destination, { recursive: true });
+function sampleMac(label, command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const start = performance.now();
+    const child = spawn("/usr/bin/time", ["-lp", command, ...args], {
+      cwd: root, stdio: ["pipe", "pipe", "pipe"], env: options.env,
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    child.stdout.on("data", chunk => stdoutChunks.push(chunk));
+    child.stderr.on("data", chunk => stderrChunks.push(chunk));
+    let sampledTreePeakBytes = 0;
+    let polling = false;
+    let interval;
+    const delayTimer = setTimeout(() => {
+      const tick = () => {
+        if (polling) return;
+        polling = true;
+        readMacProcessTreeBytes(child.pid).then(bytes => {
+          if (bytes > sampledTreePeakBytes) sampledTreePeakBytes = bytes;
+        }).finally(() => { polling = false; });
+      };
+      tick();
+      interval = setInterval(tick, 25);
+    }, 15);
+    const timeout = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`${label} timed out`));
+    }, 300_000);
+    child.once("error", error => {
+      clearTimeout(delayTimer);
+      clearInterval(interval);
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(delayTimer);
+      clearInterval(interval);
+      clearTimeout(timeout);
+      const elapsedMs = Math.round((performance.now() - start) * 10) / 10;
+      if (code !== 0) {
+        reject(new Error(`${label} failed (${signal || code})`));
+        return;
+      }
+      const stdout = Buffer.concat(stdoutChunks);
+      const diagnostics = Buffer.concat(stderrChunks).toString();
+      const rssBytes = Number(diagnostics.match(/^\s*(\d+)\s+maximum resident set size$/m)?.[1]);
+      if (!(rssBytes > 0)) {
+        reject(new Error("Missing macOS RSS receipt"));
+        return;
+      }
+      const processTreeRssBytes = Math.max(rssBytes, sampledTreePeakBytes);
+      resolve({ elapsedMs, rssBytes, processTreeRssBytes, stdout, diagnostics });
+    });
+    if (options.input !== undefined) child.stdin.write(options.input);
+    child.stdin.end();
+  });
+}
+
+function createWindowsRunner(dir) {
+  const script = `
+Add-Type -AssemblyName System.Web.Extensions
+$code = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace MorrowBench {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct SECURITY_ATTRIBUTES {
+    public int nLength;
+    public IntPtr lpSecurityDescriptor;
+    public int bInheritHandle;
   }
-  const script = path.join(staged, "rust/desktop-fixture/smoke.js");
-  const source = fs.readFileSync(script, "utf8");
-  assert.ok(source.includes("rail.click();") && source.includes("assert(rows.map") &&
-    source.includes('return "Saved theme applied'), "Native smoke markers changed");
-  fs.writeFileSync(script, source.replace("rail.click();", "const templatesStarted = performance.now();\nrail.click();")
-    .replace("assert(rows.map", "const templatesMs = performance.now() - templatesStarted;\nassert(rows.map")
-    .replace('return "Saved theme applied', 'return `BENCH ${JSON.stringify({ didFinishEpochMs, templatesMs })}` + "; Saved theme applied')
-    .replace(/^/, "const didFinishEpochMs = performance.timeOrigin + performance.now();\n"));
-  const electron = run("Electron startup", process.execPath, ["scripts/check-electron-startup.cjs"], {
-    env: { ...env, MORROW_BASELINE: "1" },
-  }).stdout.toString().trim().split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
-  assert.deepEqual(electron.map(row => row.profile), ["fresh", "restart"]);
-  const launchEpochMs = Date.now();
-  const { elapsedMs, rssBytes, diagnostics, stdout } = sample("WKWebView smoke", binary("desktop-macos"), [staged, "--smoke"], { env });
-  const metrics = JSON.parse(diagnostics.match(/^WKWebView BENCH (\{[^\n]+?\}); Saved theme applied/m)?.[1] || "null");
-  assert.ok(metrics?.didFinishEpochMs > launchEpochMs && metrics.templatesMs > 0, "Missing native renderer timings");
-  assert.match(stdout.toString(), /Rust Templates replies=4/);
-  return { electron, native: { loadMs: Math.round(metrics.didFinishEpochMs - launchEpochMs),
-    templatesMs: Math.round(metrics.templatesMs * 10) / 10, elapsedMs, rssBytes } };
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFOW {
+    public int cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public int dwX;
+    public int dwY;
+    public int dwXSize;
+    public int dwYSize;
+    public int dwXCountChars;
+    public int dwYCountChars;
+    public int dwFillAttribute;
+    public int dwFlags;
+    public short wShowWindow;
+    public short cbReserved2;
+    public IntPtr lpReserved2;
+    public IntPtr hStdInput;
+    public IntPtr hStdOutput;
+    public IntPtr hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION {
+    public IntPtr hProcess;
+    public IntPtr hThread;
+    public int dwProcessId;
+    public int dwThreadId;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit;
+    public long PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize;
+    public UIntPtr MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass;
+    public uint SchedulingClass;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct IO_COUNTERS {
+    public ulong ReadOperationCount;
+    public ulong WriteOperationCount;
+    public ulong OtherOperationCount;
+    public ulong ReadTransferCount;
+    public ulong WriteTransferCount;
+    public ulong OtherTransferCount;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit;
+    public UIntPtr JobMemoryLimit;
+    public UIntPtr PeakProcessMemoryUsed;
+    public UIntPtr PeakJobMemoryUsed;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_MEMORY_COUNTERS_EX {
+    public uint cb;
+    public uint PageFaultCount;
+    public UIntPtr PeakWorkingSetSize;
+    public UIntPtr WorkingSetSize;
+    public UIntPtr QuotaPeakPagedPoolUsage;
+    public UIntPtr QuotaPagedPoolUsage;
+    public UIntPtr QuotaPeakNonPagedPoolUsage;
+    public UIntPtr QuotaNonPagedPoolUsage;
+    public UIntPtr PagefileUsage;
+    public UIntPtr PeakPagefileUsage;
+    public UIntPtr PrivateUsage;
+  }
+
+  public static class Runner {
+    static readonly IntPtr INVALID_HANDLE = new IntPtr(-1);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(
+      string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+      ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition,
+      uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(
+      string lpApplicationName, StringBuilder lpCommandLine,
+      IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+      bool bInheritHandles, uint dwCreationFlags,
+      IntPtr lpEnvironment, string lpCurrentDirectory,
+      ref STARTUPINFOW lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr hProcess, out int lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(
+      IntPtr hJob, int JobObjectInfoClass, IntPtr lpJobObjectInfo,
+      uint cbJobObjectInfoLength, out uint lpReturnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool K32GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS_EX ppsmemCounters, uint cb);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+
+    static bool IsValidHandle(IntPtr h) {
+      return h != IntPtr.Zero && h != INVALID_HANDLE;
+    }
+
+    static string QuoteArg(string arg) {
+      if (arg == null) return "\\"\\"";
+      if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\\t', '\\n', '\\v', '"' }) == -1) return arg;
+      var sb = new StringBuilder();
+      sb.Append('"');
+      for (int i = 0; ; i++) {
+        int backslashes = 0;
+        while (i < arg.Length && arg[i] == '\\\\') { i++; backslashes++; }
+        if (i == arg.Length) {
+          sb.Append('\\\\', backslashes * 2);
+          break;
+        }
+        if (arg[i] == '"') {
+          sb.Append('\\\\', backslashes * 2 + 1);
+          sb.Append('"');
+        } else {
+          sb.Append('\\\\', backslashes);
+          sb.Append(arg[i]);
+        }
+      }
+      sb.Append('"');
+      return sb.ToString();
+    }
+
+    static IntPtr BuildEnvBlock(Dictionary<string, object> envDict) {
+      if (envDict == null) return IntPtr.Zero;
+      var sorted = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var kv in envDict) sorted[kv.Key] = Convert.ToString(kv.Value) ?? "";
+      var sb = new StringBuilder();
+      foreach (var kv in sorted) {
+        sb.Append(kv.Key).Append('=').Append(kv.Value).Append('\\0');
+      }
+      if (sb.Length == 0) sb.Append('\\0');
+      sb.Append('\\0');
+      byte[] bytes = Encoding.Unicode.GetBytes(sb.ToString());
+      IntPtr ptr = Marshal.AllocHGlobal(bytes.Length);
+      Marshal.Copy(bytes, 0, ptr, bytes.Length);
+      return ptr;
+    }
+
+    static ulong ReadProcessWorkingSet(IntPtr hProcess, bool peak) {
+      PROCESS_MEMORY_COUNTERS_EX pmc;
+      uint cb = (uint)Marshal.SizeOf(typeof(PROCESS_MEMORY_COUNTERS_EX));
+      pmc.cb = cb;
+      if (!K32GetProcessMemoryInfo(hProcess, out pmc, cb)) return 0;
+      return peak ? pmc.PeakWorkingSetSize.ToUInt64() : pmc.WorkingSetSize.ToUInt64();
+    }
+
+    static ulong SampleJobWorkingSet(IntPtr hJob, IntPtr pidBuf, int bufBytes) {
+      uint returned;
+      if (!QueryInformationJobObject(hJob, 3, pidBuf, (uint)bufBytes, out returned)) return 0;
+      int count = Marshal.ReadInt32(pidBuf, 4);
+      ulong sum = 0;
+      for (int i = 0; i < count; i++) {
+        int pid = Marshal.ReadIntPtr(pidBuf, 8 + i * IntPtr.Size).ToInt32();
+        IntPtr hProc = OpenProcess(0x1000, false, pid);
+        if (hProc == IntPtr.Zero) continue;
+        try {
+          sum += ReadProcessWorkingSet(hProc, false);
+        } finally {
+          CloseHandle(hProc);
+        }
+      }
+      return sum;
+    }
+
+    public static void Loop() {
+      var json = new JavaScriptSerializer();
+      json.MaxJsonLength = 16 * 1024 * 1024;
+      Console.Out.WriteLine("READY");
+      Console.Out.Flush();
+      IntPtr pidBuf = Marshal.AllocHGlobal(4096);
+      try {
+        string line;
+        while ((line = Console.In.ReadLine()) != null) {
+          if (line.Length == 0) continue;
+          var req = json.Deserialize<Dictionary<string, object>>(line);
+          string command = (string)req["command"];
+          var rawArgs = (System.Collections.ArrayList)req["args"];
+          var cmdLine = new StringBuilder(QuoteArg(command));
+          foreach (object item in rawArgs) cmdLine.Append(' ').Append(QuoteArg(Convert.ToString(item)));
+          string cwd = (string)req["cwd"];
+          string stdinPath = req.ContainsKey("stdinPath") ? (string)req["stdinPath"] : null;
+          string stdoutPath = (string)req["stdoutPath"];
+          string stderrPath = (string)req["stderrPath"];
+          int timeoutMs = req.ContainsKey("timeoutMs") ? Convert.ToInt32(req["timeoutMs"]) : 300000;
+          var envDict = (req.ContainsKey("env") && req["env"] != null) ? (Dictionary<string, object>)req["env"] : null;
+
+          var sa = new SECURITY_ATTRIBUTES {
+            nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+            lpSecurityDescriptor = IntPtr.Zero,
+            bInheritHandle = 1,
+          };
+          IntPtr hIn = INVALID_HANDLE, hOut = INVALID_HANDLE, hErr = INVALID_HANDLE;
+          IntPtr envPtr = IntPtr.Zero;
+          IntPtr hJob = CreateJobObjectW(IntPtr.Zero, null);
+          if (hJob == IntPtr.Zero) throw new Exception("CreateJobObjectW failed");
+          var pi = new PROCESS_INFORMATION();
+          try {
+            hIn = CreateFileW(
+              string.IsNullOrEmpty(stdinPath) ? "NUL" : stdinPath,
+              0x80000000u, 3u, ref sa, 3u, 0u, IntPtr.Zero);
+            if (!IsValidHandle(hIn)) throw new Exception("CreateFileW stdin failed: " + Marshal.GetLastWin32Error());
+            hOut = CreateFileW(stdoutPath, 0x40000000u, 3u, ref sa, 2u, 0u, IntPtr.Zero);
+            if (!IsValidHandle(hOut)) throw new Exception("CreateFileW stdout failed: " + Marshal.GetLastWin32Error());
+            hErr = CreateFileW(stderrPath, 0x40000000u, 3u, ref sa, 2u, 0u, IntPtr.Zero);
+            if (!IsValidHandle(hErr)) throw new Exception("CreateFileW stderr failed: " + Marshal.GetLastWin32Error());
+
+            var si = new STARTUPINFOW {
+              cb = Marshal.SizeOf(typeof(STARTUPINFOW)),
+              dwFlags = 0x00000100,
+              hStdInput = hIn,
+              hStdOutput = hOut,
+              hStdError = hErr,
+            };
+            envPtr = BuildEnvBlock(envDict);
+            uint flags = 0x00000004u | 0x00000400u | 0x08000000u;
+            var sw = Stopwatch.StartNew();
+            if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, true, flags, envPtr, cwd, ref si, out pi)) {
+              throw new Exception("CreateProcessW failed: " + Marshal.GetLastWin32Error());
+            }
+            CloseHandle(hIn); hIn = INVALID_HANDLE;
+            CloseHandle(hOut); hOut = INVALID_HANDLE;
+            CloseHandle(hErr); hErr = INVALID_HANDLE;
+            AssignProcessToJobObject(hJob, pi.hProcess);
+            ResumeThread(pi.hThread);
+            CloseHandle(pi.hThread); pi.hThread = IntPtr.Zero;
+
+            ulong sampledPeakTreeRss = 0;
+            while (WaitForSingleObject(pi.hProcess, 20u) == 0x00000102u) {
+              ulong tree = SampleJobWorkingSet(hJob, pidBuf, 4096);
+              if (tree > sampledPeakTreeRss) sampledPeakTreeRss = tree;
+              if (sw.ElapsedMilliseconds > timeoutMs) {
+                TerminateJobObject(hJob, 1u);
+                throw new Exception("Process timed out");
+              }
+            }
+            sw.Stop();
+            int exitCode = -1;
+            GetExitCodeProcess(pi.hProcess, out exitCode);
+            ulong rootPeakRss = ReadProcessWorkingSet(pi.hProcess, true);
+
+            ulong peakJobCommit = 0;
+            int extSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr extBuf = Marshal.AllocHGlobal(extSize);
+            try {
+              uint retLen;
+              if (QueryInformationJobObject(hJob, 9, extBuf, (uint)extSize, out retLen)) {
+                var info = (JOBOBJECT_EXTENDED_LIMIT_INFORMATION)Marshal.PtrToStructure(
+                  extBuf, typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+                peakJobCommit = info.PeakJobMemoryUsed.ToUInt64();
+              }
+            } finally {
+              Marshal.FreeHGlobal(extBuf);
+            }
+            ulong treePeak = Math.Max(rootPeakRss, sampledPeakTreeRss);
+            double elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds * 10.0) / 10.0;
+            Console.Out.WriteLine(json.Serialize(new Dictionary<string, object> {
+              { "status", exitCode },
+              { "elapsedMs", elapsedMs },
+              { "rssBytes", rootPeakRss },
+              { "processTreeRssBytes", treePeak },
+              { "peakJobCommitBytes", peakJobCommit },
+            }));
+            Console.Out.Flush();
+          } finally {
+            if (IsValidHandle(hIn)) CloseHandle(hIn);
+            if (IsValidHandle(hOut)) CloseHandle(hOut);
+            if (IsValidHandle(hErr)) CloseHandle(hErr);
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
+            CloseHandle(hJob);
+          }
+        }
+      } finally {
+        Marshal.FreeHGlobal(pidBuf);
+      }
+    }
+  }
+}
+'@
+Add-Type -TypeDefinition $code -ReferencedAssemblies System.Web.Extensions
+[MorrowBench.Runner]::Loop()
+`;
+
+  const ps = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"], {
+    cwd: root, stdio: ["pipe", "pipe", "pipe"],
+  });
+  let buffer = "";
+  let stderr = "";
+  const waiters = [];
+  ps.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  ps.stdout.setEncoding("utf8").on("data", chunk => {
+    buffer += chunk;
+    let nl;
+    while ((nl = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line) continue;
+      const waiter = waiters.shift();
+      if (waiter) waiter.resolve(line);
+    }
+  });
+  ps.once("exit", (code, signal) => {
+    while (waiters.length) {
+      waiters.shift().reject(new Error(`Windows runner exited (${signal || code}): ${stderr.trim()}`));
+    }
+  });
+  const nextLine = () => new Promise((resolve, reject) => { waiters.push({ resolve, reject }); });
+  ps.stdin.write(script + "\n");
+  const ready = nextLine().then(line => {
+    assert.equal(line, "READY", `Unexpected Windows runner bootstrap: ${line}`);
+  });
+  const stdinPath = path.join(dir, "win-sample-stdin.bin");
+  const stdoutPath = path.join(dir, "win-sample-stdout.bin");
+  const stderrPath = path.join(dir, "win-sample-stderr.bin");
+
+  return {
+    async sample(label, command, args, options = {}) {
+      await ready;
+      if (options.input !== undefined) fs.writeFileSync(stdinPath, options.input);
+      else fs.rmSync(stdinPath, { force: true });
+      ps.stdin.write(JSON.stringify({
+        command,
+        args,
+        cwd: options.cwd || root,
+        env: options.env || null,
+        stdinPath: options.input !== undefined ? stdinPath : null,
+        stdoutPath,
+        stderrPath,
+        timeoutMs: options.timeout || 300_000,
+      }) + "\n");
+      const receipt = JSON.parse(await nextLine());
+      if (receipt.status !== 0) {
+        const errText = fs.existsSync(stderrPath) ? fs.readFileSync(stderrPath, "utf8").trim() : "";
+        throw new Error(`${label} failed (${receipt.status})${errText ? ": " + errText.slice(0, 500) : ""}`);
+      }
+      assert.ok(receipt.rssBytes > 0, `Missing Windows RSS receipt for ${label}`);
+      return {
+        elapsedMs: receipt.elapsedMs,
+        rssBytes: receipt.rssBytes,
+        processTreeRssBytes: receipt.processTreeRssBytes,
+        peakJobCommitBytes: receipt.peakJobCommitBytes,
+        stdout: fs.readFileSync(stdoutPath),
+        diagnostics: fs.readFileSync(stderrPath, "utf8"),
+      };
+    },
+    close() {
+      try { ps.stdin.end(); } catch {}
+      try { ps.kill(); } catch {}
+    },
+  };
+}
+
+function createSampler(dir) {
+  if (!isWindows) return { sample: sampleMac, close() {} };
+  return createWindowsRunner(dir);
+}
+
+const nativeSqlitePath = path.join(root, "node_modules/better-sqlite3/build/Release/better_sqlite3.node");
+
+function testBetterSqlite(exe, env) {
+  return spawnSync(exe, ["-e", 'new (require("better-sqlite3"))(":memory:").close()'], {
+    cwd: root, env, timeout: 30_000, encoding: "utf8",
+  }).status === 0;
+}
+
+function copyNativeAddon(src, dest) {
+  // Unlink before copying so APFS creates a fresh inode instead of reusing stale code-signature state.
+  fs.rmSync(dest, { force: true });
+  fs.copyFileSync(src, dest);
+}
+
+function ensureNodeBetterSqlite(dir, env) {
+  if (testBetterSqlite(process.execPath, env)) return null;
+  const savedElectron = path.join(dir, "better_sqlite3.electron.node");
+  if (fs.existsSync(nativeSqlitePath)) copyNativeAddon(nativeSqlitePath, savedElectron);
+  run("Node better-sqlite3 rebuild", "npm", ["rebuild", "better-sqlite3"], { shell: isWindows, env: process.env });
+  assert.ok(testBetterSqlite(process.execPath, env), "Failed to restore Node better-sqlite3 ABI");
+  return savedElectron;
+}
+
+function hasWebView2() {
+  if (!isWindows) return false;
+  if (process.env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER) return true;
+  const client = "\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+  return ["HKLM\\SOFTWARE\\WOW6432Node", "HKCU\\SOFTWARE"].some(key => {
+    const result = spawnSync("reg.exe", ["query", key + client, "/v", "pv"], { encoding: "utf8", timeout: 5_000 });
+    if (result.error || (result.status !== 0 && result.status !== 1)) return false;
+    const version = result.stdout.match(/\bpv\s+REG_SZ\s+(\d+(?:\.\d+){3})/i)?.[1];
+    return result.status === 0 && !!version && version !== "0.0.0.0";
+  });
+}
+
+async function desktop(dir, env, sampler, savedElectron) {
+  const electronPath = require("electron");
+  const savedHost = path.join(dir, "better_sqlite3.host.node");
+  if (fs.existsSync(nativeSqlitePath)) copyNativeAddon(nativeSqlitePath, savedHost);
+  try {
+    if (savedElectron && fs.existsSync(savedElectron)) copyNativeAddon(savedElectron, nativeSqlitePath);
+    if (!testBetterSqlite(electronPath, { ...env, ELECTRON_RUN_AS_NODE: "1" })) {
+      run("electron-builder install-app-deps", "npx", ["--no-install", "electron-builder", "install-app-deps"], {
+        shell: isWindows, env: process.env,
+      });
+    }
+    if (!testBetterSqlite(electronPath, { ...env, ELECTRON_RUN_AS_NODE: "1" })) {
+      run("@electron/rebuild better-sqlite3", "npx", ["--no-install", "@electron/rebuild", "-f", "-w", "better-sqlite3"], {
+        shell: isWindows, env: process.env,
+      });
+    }
+    run("Electron SQLite ABI (run electron-builder install-app-deps if this fails)", electronPath,
+      ["-e", 'new (require("better-sqlite3"))(":memory:").close()'], { env: { ...env, ELECTRON_RUN_AS_NODE: "1" } });
+
+    const electronRun = await sampler.sample("Electron startup", process.execPath, ["scripts/check-electron-startup.cjs"], {
+      env: { ...env, MORROW_BASELINE: "1" },
+    });
+    const electron = electronRun.stdout.toString().trim().split("\n")
+      .filter(line => line.startsWith("{")).map(line => {
+        const row = JSON.parse(line);
+        const processTreeRssBytes = (row.processes || []).reduce((sum, proc) => sum + (proc.workingSetKiB || 0) * 1024, 0);
+        return { ...row, processTreeRssBytes };
+      });
+    assert.deepEqual(electron.map(row => row.profile), ["fresh", "restart"]);
+
+    if (isWindows && !hasWebView2()) {
+      return { electron, native: { skipped: "WebView2 Evergreen Runtime unavailable" } };
+    }
+
+    const desktopCrate = isWindows ? "desktop-windows" : "desktop-macos";
+    build(desktopCrate);
+    const staged = path.join(dir, "native");
+    for (const file of ["renderer", "rust/desktop-fixture", `rust/${desktopCrate}/src/preload.js`]) {
+      const destination = path.join(staged, file);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.cpSync(path.join(root, file), destination, { recursive: true });
+    }
+    const script = path.join(staged, "rust/desktop-fixture/smoke.js");
+    const source = fs.readFileSync(script, "utf8");
+    assert.ok(source.includes("rail.click();") && source.includes("assert(rows.map") &&
+      source.includes('return "Saved theme applied'), "Native smoke markers changed");
+    fs.writeFileSync(script, source.replace("rail.click();", "const templatesStarted = performance.now();\nrail.click();")
+      .replace("assert(rows.map", "const templatesMs = performance.now() - templatesStarted;\nassert(rows.map")
+      .replace('return "Saved theme applied', 'return `BENCH ${JSON.stringify({ didFinishEpochMs, templatesMs })}` + "; Saved theme applied')
+      .replace(/^/, "const didFinishEpochMs = performance.timeOrigin + performance.now();\n"));
+
+    const launchEpochMs = Date.now();
+    let nativeResult;
+    try {
+      const { elapsedMs, rssBytes, processTreeRssBytes, peakJobCommitBytes, diagnostics, stdout } =
+        await sampler.sample("Native WebView smoke", binary(desktopCrate), [staged, "--smoke"], { env });
+      const combined = diagnostics + "\n" + stdout.toString();
+      const metrics = JSON.parse(combined.match(/^(?:WKWebView|WebView2) BENCH (\{[^\n]+?\}); Saved theme applied/m)?.[1] || "null");
+      assert.match(combined, /Rust Templates replies=4/);
+      if (metrics) {
+        assert.ok(metrics.didFinishEpochMs > launchEpochMs && metrics.templatesMs > 0, "Missing native renderer timings");
+        nativeResult = {
+          loadMs: Math.round(metrics.didFinishEpochMs - launchEpochMs),
+          templatesMs: Math.round(metrics.templatesMs * 10) / 10,
+          elapsedMs,
+          rssBytes,
+          processTreeRssBytes,
+          ...(peakJobCommitBytes !== undefined ? { peakJobCommitBytes } : {}),
+        };
+      } else {
+        // desktop-windows embeds smoke.js via include_str! at compile time, so staged instrumentation is not injected.
+        assert.ok(isWindows && /^(?:WebView2 )?Saved theme applied/m.test(combined), "Missing native renderer timings");
+        nativeResult = {
+          elapsedMs,
+          rssBytes,
+          processTreeRssBytes,
+          ...(peakJobCommitBytes !== undefined ? { peakJobCommitBytes } : {}),
+        };
+      }
+    } catch (error) {
+      console.log(JSON.stringify({ desktop: { electron, native: { error: error.message } } }));
+      throw error;
+    }
+    return { electron, native: nativeResult };
+  } finally {
+    if (fs.existsSync(savedHost)) copyNativeAddon(savedHost, nativeSqlitePath);
+  }
 }
 
 async function seedMailSearchFixture(searchDbFile, count) {
@@ -303,12 +914,36 @@ async function seedMorrowJ1Fixture(dir, frames, rowsPerFrame) {
   };
 }
 
+function collectHostInfo(rustSqlite) {
+  const base = {
+    platform: process.platform,
+    arch: process.arch,
+    cpu: os.cpus()[0].model,
+    node: process.version,
+    nodeSqlite: process.versions.sqlite,
+    rustSqlite,
+    rustc: run("Rust version", "rustc", ["--version"]).stdout.toString().trim(),
+  };
+  if (isWindows) {
+    return { ...base, os: os.release(), osVersion: os.version() };
+  }
+  return {
+    ...base,
+    os: run("macOS version", "/usr/bin/sw_vers", ["-productVersion"]).stdout.toString().trim(),
+    osBuild: run("macOS build", "/usr/bin/sw_vers", ["-buildVersion"]).stdout.toString().trim(),
+  };
+}
+
 async function bench(mode) {
-  assert.equal(`${process.platform}/${process.arch}`, "darwin/arm64", "Requires macOS arm64 for comparable RSS");
+  const platformKey = `${process.platform}/${process.arch}`;
+  assert.ok(platformKey === "darwin/arm64" || platformKey === "win32/x64",
+    "Requires macOS arm64 or Windows x64 for comparable RSS");
   const { DatabaseSync } = require("node:sqlite");
   const { dateBounds } = require("../host/mail/search-date-range");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-rust-bench-"));
-  const env = { PATH: process.env.PATH, TMPDIR: os.tmpdir(), HOME: dir, TZ: "UTC" };
+  const env = buildBenchEnv(dir);
+  const savedElectron = ensureNodeBetterSqlite(dir, env);
+  const sampler = createSampler(dir);
   try {
     const scale = {
       smoke: {
@@ -358,8 +993,9 @@ async function bench(mode) {
       db.close();
     }
     const searchDbFile = path.join(dir, "mail-search.sqlite");
-    await seedMailSearchFixture(searchDbFile, count);
-    const { rustJournal, journalBytes } = await seedMorrowJ1Fixture(dir, scale.replayFrames, scale.replayBatch);
+    const { rustJournal, journalBytes } = JSON.parse(run("Seed SQLite/MORROWJ1 fixtures",
+      process.execPath, [__filename, "--seed", dir, String(count), String(scale.replayFrames), String(scale.replayBatch)],
+      { env }).stdout.toString());
 
     const searchCases = [
       { query: '東京* "Café"' },
@@ -392,7 +1028,6 @@ async function bench(mode) {
     build("sqlite-fts", "parity");
     build("timeline-ai-core", "parity");
     build("ipc-bridge", "inventory");
-    if (mode === "full") build("desktop-macos");
     const asNode = (name, arg = "") => [process.execPath, [__filename, "--worker", name, dir, arg]];
     const cases = [
       ["mbox-scan", asNode("mbox-scan"), { MORROW_MBOX_SCAN: binary("mbox-scan") }],
@@ -412,9 +1047,7 @@ async function bench(mode) {
     const [[rustSqlite]] = JSON.parse(run("Rust SQLite version", binary("cached-mail-page"), [dbFile],
       { input: json({ sql: "SELECT sqlite_version()", bindings: [] }), env }).stdout);
     console.log(JSON.stringify({ mode, revision: run("Git revision", "git", ["rev-parse", "HEAD"]).stdout.toString().trim(),
-      host: { os: run("macOS version", "/usr/bin/sw_vers", ["-productVersion"]).stdout.toString().trim(),
-        osBuild: run("macOS build", "/usr/bin/sw_vers", ["-buildVersion"]).stdout.toString().trim(), cpu: os.cpus()[0].model, arch: process.arch, node: process.version, nodeSqlite: process.versions.sqlite, rustSqlite,
-        rustc: run("Rust version", "rustc", ["--version"]).stdout.toString().trim() },
+      host: collectHostInfo(rustSqlite),
       fixture: { mboxMessages: count, sqliteRows: count, sqliteBytes: fs.statSync(dbFile).size,
         searchRows: count, searchBytes: fs.statSync(searchDbFile).size, searchQueries: searchCases.length,
         morrowJ1Frames: scale.replayFrames, morrowJ1Rows: scale.replayFrames * scale.replayBatch, morrowJ1Bytes: journalBytes,
@@ -422,11 +1055,12 @@ async function bench(mode) {
         archiveRequestBytes: archive.length, bytes: Object.fromEntries(Object.entries(source).map(([name, bytes]) => [name, bytes.length])) } }));
     for (const [name, [exe, args, input], extraEnv] of cases) {
       const node = [], rust = [];
+      const nodeTreeRss = [], rustTreeRss = [];
       let hash;
       for (let index = 0; index < scale.iterations; index++) {
         const [nodeExe, nodeArgs] = asNode(name, zipSize);
-        const left = sample(name + " Node", nodeExe, nodeArgs, { env });
-        const right = sample(name + " Rust", exe, args, { input, env: { ...env, ...extraEnv } });
+        const left = await sampler.sample(name + " Node", nodeExe, nodeArgs, { env });
+        const right = await sampler.sample(name + " Rust", exe, args, { input, env: { ...env, ...extraEnv } });
         let comparable = right.stdout;
         if (name === "ipc") {
           const { invoke, events } = JSON.parse(right.stdout);
@@ -458,11 +1092,15 @@ async function bench(mode) {
         assert.equal(digest(comparable), hash, `${name} Rust output differs`);
         node.push([left.elapsedMs, left.rssBytes]);
         rust.push([right.elapsedMs, right.rssBytes]);
+        nodeTreeRss.push(left.processTreeRssBytes);
+        rustTreeRss.push(right.processTreeRssBytes);
       }
-      console.log(JSON.stringify({ name, sha256: hash, node, rust }));
+      console.log(JSON.stringify({ name, sha256: hash, node, rust, nodeTreeRss, rustTreeRss }));
     }
-    if (mode === "full") console.log(JSON.stringify({ desktop: desktop(dir, env) }));
+    if (mode === "full") console.log(JSON.stringify({ desktop: await desktop(dir, env, sampler, savedElectron) }));
   } finally {
+    sampler.close();
+    if (savedElectron && fs.existsSync(savedElectron)) copyNativeAddon(savedElectron, nativeSqlitePath);
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 }
@@ -479,6 +1117,10 @@ async function main() {
   const [option, ...args] = process.argv.slice(2);
   if (option === "--worker") {
     process.stdout.write(await nodeWork(...args));
+  } else if (option === "--seed") {
+    const [dir, countRaw, framesRaw, batchRaw] = args;
+    await seedMailSearchFixture(path.join(dir, "mail-search.sqlite"), Number(countRaw));
+    process.stdout.write(JSON.stringify(await seedMorrowJ1Fixture(dir, Number(framesRaw), Number(batchRaw))));
   } else {
     await bench(parseMode(process.argv.slice(2)));
   }
