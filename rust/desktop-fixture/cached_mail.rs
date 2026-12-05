@@ -57,7 +57,7 @@ pub(super) fn page(snapshot: &[u8], payload: &Value) -> Result<Value, &'static s
     read_page(snapshot, page).map_err(|_| "Invalid cached mail snapshot")
 }
 
-fn open_snapshot(snapshot: &[u8]) -> rusqlite::Result<Connection> {
+pub(super) fn open_snapshot(snapshot: &[u8]) -> rusqlite::Result<Connection> {
     if snapshot.get(18..20) != Some(&[1, 1]) {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -104,6 +104,7 @@ pub(super) fn body(
     account_id: &str,
     message_id: &str,
     reader: bool,
+    product_inbox: bool,
 ) -> rusqlite::Result<Option<Value>> {
     let db = open_snapshot(snapshot)?;
     let thread = if has_threads(&db)? {
@@ -111,12 +112,17 @@ pub(super) fn body(
     } else {
         "NULL"
     };
+    let (folders, complete) = if product_inbox {
+        (["INBOX"; 2], "AND body_complete = 1")
+    } else {
+        ([INBOX_ID, ARCHIVE_ID], "")
+    };
     let mut email = db
         .query_row(
             &format!("SELECT subject, from_addr, date_iso, unread, text_body, folder_path, {thread} FROM main.messages
          WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2
-           AND folder_path COLLATE BINARY IN (?3, ?4) AND has_body = 1 AND text_body IS NOT NULL"),
-            params![account_id, message_id, INBOX_ID, ARCHIVE_ID],
+           AND folder_path COLLATE BINARY IN (?3, ?4) AND has_body = 1 AND text_body IS NOT NULL {complete}"),
+            params![account_id, message_id, folders[0], folders[1]],
             |row| {
                 let mut email = json!({
                     "id": message_id, "accountId": account_id, "folderId": row.get::<_, String>(5)?,

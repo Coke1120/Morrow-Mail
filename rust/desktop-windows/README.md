@@ -82,3 +82,16 @@ For the read-only Reader ZIP preview, use the same
 [synthetic ZIP check](../desktop-macos/README.md#read-only-reader-zip-preview)
 with the Windows launcher path and Rust temporary directory as the two script
 arguments. Verify the **ZIP Reader PASS** title and the SHA-256 receipt.
+
+
+### Open a checkpointed synthetic mailbox
+
+Pass `--isolated-mail-profile DIRECTORY` to the packaged launcher. Use an
+absolute `morrow-dev-profile-*` child of the OS temporary directory containing
+a stopped synthetic mailbox's `mail.sqlite`. The existing Mail list and Reader
+show complete plain-text bodies from `INBOX` for synthetic accounts named
+`<account-id>@example.invalid`. The source files are opened read-only.
+A nonempty active or rotated journal produces a Mail status message asking for
+replay. Unsafe paths, SQLite sidecars and an inconsistent checkpoint also
+produce a Mail status message. Use a fresh checkpoint before trying again.
+Launching without arguments continues to show the development demo.
