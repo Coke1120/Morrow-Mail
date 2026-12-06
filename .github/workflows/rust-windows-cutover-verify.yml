@@ -73,11 +73,13 @@ jobs:
           cargo --version
           rustup target add x86_64-pc-windows-msvc
           rustup component add rust-docs
-          if [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]; then
-            "/c/Program Files (x86)/NSIS/makensis.exe" /VERSION
-          else
-            makensis /VERSION
-          fi
+          node -e "
+            const { execFileSync } = require('node:child_process');
+            const fs = require('node:fs');
+            const standard = 'C:\\\\Program Files (x86)\\\\NSIS\\\\makensis.exe';
+            const bin = process.env.MAKENSIS || (fs.existsSync(standard) ? standard : 'makensis');
+            execFileSync(bin, ['/VERSION'], { stdio: 'inherit' });
+          "
           for manifest in rust/*/Cargo.toml; do
             cargo fetch --locked --manifest-path "$manifest"
           done
