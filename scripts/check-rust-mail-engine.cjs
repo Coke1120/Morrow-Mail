@@ -1,8 +1,9 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
 const vm = require("node:vm");
 const { discover } = require("../host/mail/discovery");
@@ -244,6 +245,84 @@ async function actionCases() {
   }
 }
 
+async function sec07LoopbackCase(manifest) {
+  let tokenCalls = 0;
+  let apiCalls = 0;
+  const tokenServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => {
+      tokenCalls += 1;
+      const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+      assert.equal(form.get("grant_type"), "refresh_token");
+      assert.equal(form.get("refresh_token"), "rt-1");
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ access_token: "access-refreshed", expires_in: 3600 }));
+    });
+  });
+  const apiServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => {
+      apiCalls += 1;
+      res.setHeader("Content-Type", "application/json");
+      if (apiCalls === 1) {
+        assert.equal(req.method, "GET");
+        assert.equal(req.headers.authorization, "Bearer access-stale");
+        res.statusCode = 401;
+        res.end(JSON.stringify({ error: "expired" }));
+        return;
+      }
+      if (apiCalls === 2) {
+        assert.equal(req.method, "GET");
+        assert.equal(req.headers.authorization, "Bearer access-refreshed");
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (apiCalls === 3) {
+        assert.equal(req.method, "POST");
+        assert.equal(req.headers.authorization, "Bearer access-refreshed");
+        res.statusCode = 401;
+        res.end(JSON.stringify({ error: "insufficient_scope" }));
+        return;
+      }
+      assert.equal(req.method, "POST");
+      res.statusCode = 503;
+      res.end(JSON.stringify({ error: "unavailable" }));
+    });
+  });
+  await new Promise(resolve => tokenServer.listen(0, "127.0.0.1", resolve));
+  await new Promise(resolve => apiServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const child = spawn("cargo", ["run", "--quiet", "--locked", "--manifest-path", manifest, "--example", "parity", "--", "--sec07-loopback"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.end(JSON.stringify({ tokenPort: tokenServer.address().port, apiPort: apiServer.address().port }));
+    const stdout = await new Promise((resolve, reject) => {
+      let out = "";
+      let err = "";
+      child.stdout.on("data", chunk => { out += chunk; });
+      child.stderr.on("data", chunk => { err += chunk; });
+      child.on("error", reject);
+      child.on("close", code => (code === 0 ? resolve(out) : reject(new Error(err || `exit ${code}`))));
+    });
+    const result = JSON.parse(stdout);
+    assert.equal(result.compensatedOk, true);
+    assert.equal(result.uncertainOk, true);
+    assert.equal(result.getStatus, 200);
+    assert.equal(result.getBody, "{\"ok\":true}");
+    assert.equal(result.persistedAccessToken, "access-refreshed");
+    assert.equal(result.post401Code, "scope_missing");
+    assert.equal(result.post503Code, "unknown_mutation");
+    assert.equal(result.staleIncarnationCode, "account_removed");
+    assert.equal(tokenCalls, 1);
+    assert.equal(apiCalls, 4);
+  } finally {
+    await new Promise(resolve => tokenServer.close(resolve));
+    await new Promise(resolve => apiServer.close(resolve));
+  }
+}
+
 async function main() {
   await discoveryCases();
   await idleCase();
@@ -251,8 +330,9 @@ async function main() {
   foldersCases();
   await queueCase();
   await actionCases();
+  const manifest = path.join(__dirname, "../rust/mail-engine/Cargo.toml");
   const rust = spawnSync("cargo", ["run", "--quiet", "--locked", "--manifest-path",
-    path.join(__dirname, "../rust/mail-engine/Cargo.toml"), "--example", "parity"], {
+    manifest, "--example", "parity"], {
     input: JSON.stringify(cases.map(item => item.request)), encoding: "utf8",
   });
   if (rust.error) throw rust.error;
@@ -262,7 +342,8 @@ async function main() {
   for (const [i, { request, expected }] of cases.entries()) {
     assert.deepEqual(results[i], expected, `${request.op} fixture ${i + 1}`);
   }
-  console.log(`rust-mail-engine parity ok (${cases.length} fixtures)`);
+  await sec07LoopbackCase(manifest);
+  console.log(`rust-mail-engine parity ok (${cases.length} fixtures + SEC-07 127.0.0.1:0 loopback)`);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
