@@ -20,14 +20,13 @@ use serde_json::{json, Value};
 use crate::{mail_list_table, private_checklist, settings};
 
 use super::{
-    db, ClipboardOutput, ExternalUrlOutput, LiveCore, PlatformEffects, SummaryPlan,
-    CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    db, ClipboardOutput, LiveCore, PlatformEffects, SummaryPlan, CHECKLISTS_FILE,
+    LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
 };
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) core: &'a mut LiveCore<E>,
     pub(super) window: Window,
-    pub(super) pending_external_url: Option<String>,
 }
 
 impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
@@ -69,13 +68,7 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
 
     fn open_external_url(&mut self, url: &str) -> Result<(), String> {
         let validated = validate_external_url(url)?;
-        match self.core.effects.open_external_url(validated)? {
-            ExternalUrlOutput::Recorded => {}
-            ExternalUrlOutput::NativeBrowser(external) => {
-                self.pending_external_url = Some(external);
-            }
-        }
-        Ok(())
+        self.core.effects.open_external_url(validated).map(|_| ())
     }
 
     fn probe_https_get(
@@ -545,11 +538,7 @@ fn dispatch_spoke<E: PlatformEffects>(
     channel: &str,
     payload: &Value,
 ) -> Option<Value> {
-    let mut host = CoreSpokeHost {
-        core,
-        window,
-        pending_external_url: None,
-    };
+    let mut host = CoreSpokeHost { core, window };
     let dispatches: [SpokeDispatch; 13] = [
         morrow_mbox_archive::ipc::dispatch,
         morrow_attachment_store::ipc::dispatch,
@@ -575,12 +564,7 @@ pub(super) fn dispatch_spoke_with<E: PlatformEffects>(
     payload: &Value,
 ) -> Option<Value> {
     for handler in dispatches {
-        if let Some(mut reply) = handler(host, channel, payload) {
-            if let Some(url) = host.pending_external_url.take() {
-                if let Some(obj) = reply.as_object_mut() {
-                    obj.entry("externalUrl").or_insert(Value::String(url));
-                }
-            }
+        if let Some(reply) = handler(host, channel, payload) {
             host.core.live_reads += 1;
             return Some(reply);
         }

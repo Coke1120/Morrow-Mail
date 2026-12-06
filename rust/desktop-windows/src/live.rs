@@ -44,6 +44,9 @@ impl ClipboardSink for MemoryClipboardSink {
 
 pub trait ExternalUrlSink {
     fn open_url(&mut self, url: &str) -> Result<(), String>;
+    fn is_native(&self) -> bool {
+        false
+    }
     fn smoke_urls(&self) -> &[String] {
         &[]
     }
@@ -152,7 +155,11 @@ impl PlatformEffects for WindowsEffects {
     fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
         let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
         self.external_urls.open_url(validated)?;
-        Ok(ExternalUrlOutput::Recorded)
+        if self.external_urls.is_native() {
+            Ok(ExternalUrlOutput::Launched)
+        } else {
+            Ok(ExternalUrlOutput::Recorded)
+        }
     }
 
     fn smoke_external_urls(&self) -> &[String] {
@@ -647,5 +654,27 @@ mod tests {
         );
         live.set_external_url_sink(Box::new(MemoryExternalUrlSink::default()));
         assert!(live.smoke_external_urls().is_empty());
+
+        struct NativeMockSink(Vec<String>);
+        impl ExternalUrlSink for NativeMockSink {
+            fn open_url(&mut self, url: &str) -> Result<(), String> {
+                if !url.starts_with("https://") {
+                    return Err("https required".to_owned());
+                }
+                self.0.push(url.to_owned());
+                Ok(())
+            }
+            fn is_native(&self) -> bool {
+                true
+            }
+        }
+        effects.external_urls = Box::new(NativeMockSink(Vec::new()));
+        assert!(effects
+            .open_external_url("http://127.0.0.1:4321/callback?code=1")
+            .is_err());
+        assert_eq!(
+            effects.open_external_url("https://auth.openai.com/oauth/authorize"),
+            Ok(ExternalUrlOutput::Launched)
+        );
     }
 }
