@@ -10,7 +10,7 @@ use morrow_desktop_runtime::live_core::{
     is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, LiveCore,
     MemorySandboxSecrets, PlatformEffects, RecoveryScan,
 };
-use morrow_ipc_dispatcher::{session::WindowKey, Window};
+use morrow_ipc_dispatcher::session::WindowKey;
 use morrow_secrets_store::{StoreError, StoreErrorKind, SERVICE as SECRETS_SERVICE};
 use serde_json::{json, Value};
 
@@ -413,11 +413,6 @@ impl LiveProfile {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn cancel_receipt_preview(&mut self) {
         self.core.cancel_receipt_preview();
-    }
-
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn reply(&mut self, window: Window, body: &Value) -> Value {
-        self.core.reply(window, body)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]

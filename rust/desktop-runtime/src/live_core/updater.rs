@@ -53,8 +53,18 @@ fn read_bounded_journal_json(journal_path: &Path) -> Option<(SystemTime, Value)>
     Some((modified, value))
 }
 
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if !raw.starts_with("UNC\\") {
+            return PathBuf::from(raw);
+        }
+    }
+    path
+}
+
 pub fn scan_startup_recovery(base_dir: &Path, platform: &str) -> RecoveryScan {
-    let Ok(canon_base) = fs::canonicalize(base_dir) else {
+    let Ok(canon_base) = fs::canonicalize(base_dir).map(strip_windows_verbatim) else {
         return RecoveryScan::default();
     };
     let Ok(entries) = fs::read_dir(&canon_base) else {
@@ -95,30 +105,33 @@ pub fn scan_startup_recovery(base_dir: &Path, platform: &str) -> RecoveryScan {
         let mut msg = None;
         if state == "swapping" {
             let target_str = journal["target"].as_str().unwrap_or_default();
-            let target_path = Path::new(target_str);
+            let target_path = strip_windows_verbatim(PathBuf::from(target_str));
+            let target_name = target_path.file_name().and_then(|s| s.to_str());
             let valid_target = target_path.is_absolute()
                 && !target_path
                     .components()
                     .any(|c| matches!(c, Component::ParentDir))
-                && target_path
-                    .parent()
-                    .is_some_and(|p| fs::canonicalize(p).ok().as_ref() == Some(&canon_base))
-                && target_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|name| {
-                        !name.is_empty()
-                            && !matches!(
-                                name,
-                                MAIL_DB
-                                    | SETTINGS_FILE
-                                    | SHELL_STATE_FILE
-                                    | READER_STATE_FILE
-                                    | local_link::KEY_FILE
-                            )
-                    });
+                && target_path.parent().is_some_and(|p| {
+                    fs::canonicalize(p)
+                        .map(strip_windows_verbatim)
+                        .ok()
+                        .as_ref()
+                        == Some(&canon_base)
+                })
+                && target_name.is_some_and(|name| {
+                    !name.is_empty()
+                        && !matches!(
+                            name,
+                            MAIL_DB
+                                | SETTINGS_FILE
+                                | SHELL_STATE_FILE
+                                | READER_STATE_FILE
+                                | local_link::KEY_FILE
+                        )
+                });
             if valid_target {
-                match recover_interrupted_swap(target_path, &staging, platform) {
+                let resolved_target = canon_base.join(target_name.unwrap_or_default());
+                match recover_interrupted_swap(&resolved_target, &staging, platform) {
                     Ok(outcome) => {
                         let recovered = outcome.status == ExecutionStatus::RecoveredRollback;
                         if index == 0 {

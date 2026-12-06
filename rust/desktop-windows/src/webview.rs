@@ -1557,6 +1557,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         *control = ControlFlow::Exit;
                     }
                 }
+                if matches!(&backend, Backend::Live(_)) {
+                    let _ = proxy.send_event(HostEvent::FlushEvents);
+                }
                 if cancel_receipt {
                     close_receipt(&mut receipt, &mut receipts, &mut backend);
                     window.set_focus();
