@@ -359,7 +359,7 @@ assert(zipMissing?.success === false && zipMissing.error?.code === "not-found",
   "mail:previewAttachmentData macOS parity check failed");
 
 const botAccess = await morrow.invoke("bot:getAccess");
-assert(Array.isArray(botAccess?.accounts) && botAccess.accounts.length === 2 && botAccess.bindHost === "127.0.0.1",
+assert(botAccess?.success === true && Array.isArray(botAccess.data?.accounts) && botAccess.data.accounts.length === 2 && botAccess.data.bindHost === "127.0.0.1",
   "bot:getAccess macOS parity check failed");
 
 const debugLog = await morrow.invoke("host:getDebugLog", { limit: 50 });

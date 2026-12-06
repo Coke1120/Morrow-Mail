@@ -517,7 +517,7 @@ pub fn handle_bot_get_access(effects: &dyn PlatformEffects, directory: &Path) ->
             .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
-    json!({ "value": domain::bot_get_access_snapshot(accounts) })
+    json!({ "value": { "success": true, "data": domain::bot_get_access_snapshot(accounts) } })
 }
 
 pub fn handle_list_templates(

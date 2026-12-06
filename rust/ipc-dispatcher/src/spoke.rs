@@ -4,6 +4,13 @@ use serde_json::Value;
 
 use crate::Window;
 
+/// Result of a bounded, no-redirect HTTPS GET transport probe performed by the desktop host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpsProbeTransport {
+    Response { status_code: u16, body: String },
+    Failed { reason: &'static str },
+}
+
 /// Host services exposed by the shared desktop runtime to domain Spoke crates during IPC dispatch.
 pub trait SpokeHost {
     fn profile_dir(&self) -> Option<&Path>;
@@ -21,6 +28,17 @@ pub trait SpokeHost {
 
     fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
         Err("External browser unavailable in stub host".to_owned())
+    }
+
+    fn probe_https_get(
+        &mut self,
+        _endpoint: &str,
+        _timeout_ms: u64,
+        _max_bytes: usize,
+    ) -> HttpsProbeTransport {
+        HttpsProbeTransport::Failed {
+            reason: "unreachable",
+        }
     }
 }
 
@@ -138,6 +156,12 @@ mod tests {
         let mut host = MinimalStubHost;
         assert!(host.list_accounts().is_err());
         assert!(host.open_external_url("https://example.com").is_err());
+        assert_eq!(
+            host.probe_https_get("https://example.com/api/bot/v1/call", 5000, 8192),
+            HttpsProbeTransport::Failed {
+                reason: "unreachable"
+            }
+        );
     }
 
     #[test]

@@ -4,14 +4,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use morrow_ipc_dispatcher::{session::WindowKey, spoke::SpokeHost as _, Window};
+use morrow_ipc_dispatcher::{
+    session::WindowKey,
+    spoke::{HttpsProbeTransport, SpokeHost as _},
+    Window,
+};
 use morrow_receipt_pdf::document;
 use morrow_secrets_store::{SecretKey, SecretStore, VaultRecord, MEMORY_SERVICE};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use super::{
-    handlers::{dispatch_spoke_with, CoreSpokeHost, SpokeDispatch},
+    handlers::{dispatch_spoke_with, spoke_or, CoreSpokeHost, SpokeDispatch},
     html, is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
     MemorySandboxSecrets, PlatformEffects, MAIL_DB, TEMPLATES_DB,
 };
@@ -223,7 +227,8 @@ fn live_core_parity_and_six_system_channels_and_event_bus_work() {
     assert_eq!(zip["value"]["data"]["entries"][0]["name"], "hello.txt");
 
     let bot = core.reply(Window::Main, &json!({ "channel": "bot:getAccess" }));
-    assert_eq!(bot["value"]["accounts"][0]["accountId"], "syn-1");
+    assert_eq!(bot["value"]["success"], true);
+    assert_eq!(bot["value"]["data"]["accounts"][0]["accountId"], "syn-1");
 
     // 6 system channels + arrangePair
     let log = core.reply(
@@ -493,4 +498,134 @@ fn spoke_host_open_external_url_records_in_sandbox_and_propagates_in_native_mode
         "https://auth.openai.com/oauth/authorize"
     );
     assert!(native_core.smoke_external_urls().is_empty());
+}
+
+#[test]
+fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let mut host = CoreSpokeHost {
+        core: &mut core,
+        window: Window::Main,
+        pending_external_url: None,
+    };
+
+    for invalid in [
+        "http://127.0.0.1:4321/api/bot/v1/call",
+        "file:///etc/passwd",
+        "https://user:pass@127.0.0.1/api/bot/v1/call",
+        "https://127.0.0.1/api/bot/v1/call\n",
+    ] {
+        assert_eq!(
+            host.probe_https_get(invalid, 500, 8192),
+            HttpsProbeTransport::Failed {
+                reason: "unreachable"
+            },
+            "expected unreachable for {invalid}"
+        );
+    }
+
+    // Closed port -> unreachable
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{closed_port}/api/bot/v1/call"),
+            500,
+            8192
+        ),
+        HttpsProbeTransport::Failed {
+            reason: "unreachable"
+        }
+    );
+
+    // Non-TLS plaintext server response during TLS handshake -> tls
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let tls_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = tls_listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{tls_port}/api/bot/v1/call"),
+            500,
+            8192
+        ),
+        HttpsProbeTransport::Failed { reason: "tls" }
+    );
+    let _ = tls_thread.join();
+
+    // Slow silent socket -> timeout
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_port = slow_listener.local_addr().unwrap().port();
+    let slow_thread = std::thread::spawn(move || {
+        if let Ok((stream, _)) = slow_listener.accept() {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(stream);
+        }
+    });
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{slow_port}/api/bot/v1/call"),
+            50,
+            8192
+        ),
+        HttpsProbeTransport::Failed { reason: "timeout" }
+    );
+    let _ = slow_thread.join();
+}
+
+#[test]
+fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    for channel in [
+        "bot:getAccess",
+        "mail:listScheduled",
+        "mail:localFolders",
+        "mail:listSnoozed",
+        "mail:getSyncStatus",
+        "mail:getBodySyncStatus",
+        "mail:takeNotificationTarget",
+    ] {
+        let reply = spoke_or(
+            &mut core,
+            Window::Main,
+            channel,
+            &Value::Null,
+            |_| json!({ "value": { "fallback": channel } }),
+        );
+        assert_eq!(reply["value"]["fallback"], channel);
+    }
+
+    let mut host = CoreSpokeHost {
+        core: &mut core,
+        window: Window::Main,
+        pending_external_url: None,
+    };
+    fn override_handler(
+        _host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
+        channel: &str,
+        _payload: &Value,
+    ) -> Option<Value> {
+        Some(json!({ "value": { "spokeHandled": channel } }))
+    }
+    let dispatches: [SpokeDispatch; 1] = [override_handler];
+    let spoke_reply =
+        dispatch_spoke_with(&mut host, &dispatches, "bot:getAccess", &Value::Null).unwrap();
+    assert_eq!(spoke_reply["value"]["spokeHandled"], "bot:getAccess");
 }

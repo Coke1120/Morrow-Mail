@@ -179,8 +179,8 @@ const badTpl = await morrow.invoke("mail:listTemplates", { accountId: "unknown" 
 assert(badTpl?.success === false && badTpl.error?.code === "template_mailbox", "Templates unknown mailbox error envelope mismatch");
 
 const botStatus = await morrow.invoke("bot:getAccess");
-assert(botStatus?.enabled === false && Array.isArray(botStatus.grants) && botStatus.grants.length === 0 &&
-  botStatus.accounts?.length === 2, "Read-only bot status mismatch");
+assert(botStatus?.success === true && botStatus.data?.enabled === false && Array.isArray(botStatus.data.grants) && botStatus.data.grants.length === 0 &&
+  botStatus.data.accounts?.length === 2, "Read-only bot status mismatch");
 
 // 4. Compose-assist: translateStart/Cancel + prepareSummary/summarizeEmail/cancelSummary
 const translateEvents = [];

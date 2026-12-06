@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use morrow_compose_assist::{
     draft::{draft_block_reason, draft_request},
@@ -9,7 +9,7 @@ use morrow_compose_assist::{
 use morrow_ipc_dispatcher::{
     domain, normalize_error,
     session::WindowKey,
-    spoke::{validate_external_url, SpokeHost},
+    spoke::{validate_external_url, HttpsProbeTransport, SpokeHost},
     Window,
 };
 use morrow_receipt_pdf::local_link;
@@ -77,6 +77,131 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
         }
         Ok(())
     }
+
+    fn probe_https_get(
+        &mut self,
+        endpoint: &str,
+        timeout_ms: u64,
+        max_bytes: usize,
+    ) -> HttpsProbeTransport {
+        probe_https_get_impl(endpoint, timeout_ms, max_bytes)
+    }
+}
+
+pub(super) fn probe_https_get_impl(
+    endpoint: &str,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> HttpsProbeTransport {
+    if !endpoint.starts_with("https://") || validate_external_url(endpoint).is_err() {
+        return HttpsProbeTransport::Failed {
+            reason: "unreachable",
+        };
+    }
+    let url = endpoint.to_owned();
+    let timeout = Duration::from_millis(timeout_ms.clamp(1, 30_000));
+    let run_probe = move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return HttpsProbeTransport::Failed {
+                reason: "unreachable",
+            };
+        };
+        rt.block_on(async move {
+            let Ok(client) = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(timeout)
+                .timeout(timeout)
+                .user_agent("MorrowBotProbe")
+                .build()
+            else {
+                return HttpsProbeTransport::Failed {
+                    reason: "unreachable",
+                };
+            };
+            let work = async {
+                let mut resp = match client
+                    .get(&url)
+                    .header(reqwest::header::ACCEPT, "application/json, text/html;q=0.1")
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        return HttpsProbeTransport::Failed {
+                            reason: classify_reqwest_error(&err),
+                        };
+                    }
+                };
+                let status_code = resp.status().as_u16();
+                let mut body = Vec::with_capacity(max_bytes.min(8192));
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if body.len().saturating_add(chunk.len()) > max_bytes {
+                                return HttpsProbeTransport::Failed {
+                                    reason: "unreachable",
+                                };
+                            }
+                            body.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            return HttpsProbeTransport::Failed {
+                                reason: classify_reqwest_error(&err),
+                            };
+                        }
+                    }
+                }
+                HttpsProbeTransport::Response {
+                    status_code,
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                }
+            };
+            match tokio::time::timeout(timeout, work).await {
+                Ok(result) => result,
+                Err(_) => HttpsProbeTransport::Failed { reason: "timeout" },
+            }
+        })
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run_probe)
+            .join()
+            .unwrap_or(HttpsProbeTransport::Failed {
+                reason: "unreachable",
+            })
+    } else {
+        run_probe()
+    }
+}
+
+fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        return "timeout";
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(current) = source {
+        let msg = current.to_string().to_ascii_lowercase();
+        if msg.contains("timed out") || msg.contains("deadline has elapsed") {
+            return "timeout";
+        }
+        if msg.contains("certificate")
+            || msg.contains("rustls")
+            || msg.contains("tls")
+            || msg.contains("ssl")
+            || msg.contains("handshake")
+            || msg.contains("webpki")
+            || msg.contains("invalid peer")
+            || msg.contains("unknown issuer")
+            || msg.contains("corrupt message")
+        {
+            return "tls";
+        }
+        source = current.source();
+    }
+    "unreachable"
 }
 
 pub fn reply_with_key<E: PlatformEffects>(
@@ -200,8 +325,10 @@ fn reply_reader<E: PlatformEffects>(
         }
         "reader:privateChecklist" => handle_private_checklist(core, Some(&seed), payload),
         "mail:localFolders" | "mail:listSnoozed" => {
-            core.live_reads += 1;
-            json!({ "value": { "success": true, "data": null } })
+            spoke_or(core, Window::Reader, channel, payload, |core| {
+                core.live_reads += 1;
+                json!({ "value": { "success": true, "data": null } })
+            })
         }
         "mail:openEmail" => {
             if !matches_reader_email(&seed, payload, "emailId") {
@@ -331,31 +458,33 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
             let res = db::handle_suggest_recipients(&core.effects, &core.directory, payload);
             core.wrap_result(res)
         }
-        "mail:listSnoozed" => {
+        "mail:listSnoozed" => spoke_or(core, Window::Main, channel, payload, |core| {
             let res = db::handle_list_snoozed(&core.effects, &core.directory, payload);
             core.wrap_result(res)
-        }
+        }),
         "mail-list:copyAsTable" => handle_mail_list_copy_as_table(core, payload),
         "reader:privateChecklist" => handle_private_checklist(core, None, payload),
-        "mail:localFolders" => {
+        "mail:localFolders" => spoke_or(core, Window::Main, channel, payload, |core| {
             core.live_reads += 1;
             json!({ "value": { "success": true, "data": null } })
-        }
-        "mail:getSyncStatus" => {
+        }),
+        "mail:getSyncStatus" => spoke_or(core, Window::Main, channel, payload, |core| {
             core.live_reads += 1;
             json!({
                 "value": { "success": true, "data": null },
                 "syncStatus": { "accountId": "synthetic", "state": "done", "message": "Isolated profile checked" }
             })
-        }
+        }),
         "mail:getBodySyncStatus" | "mail:takeNotificationTarget" | "mail:listScheduled" => {
-            core.live_reads += 1;
-            json!({ "value": { "success": true, "data": null } })
+            spoke_or(core, Window::Main, channel, payload, |core| {
+                core.live_reads += 1;
+                json!({ "value": { "success": true, "data": null } })
+            })
         }
-        "bot:getAccess" => {
+        "bot:getAccess" => spoke_or(core, Window::Main, channel, payload, |core| {
             core.live_reads += 1;
             db::handle_bot_get_access(&core.effects, &core.directory)
-        }
+        }),
         "mail:prepareSummary" => handle_prepare_summary(core, payload, false),
         "mail:summarizeEmail" => handle_summarize_email(core, payload, false),
         "mail:cancelSummary" => handle_cancel_summary(core, payload, false),
@@ -396,6 +525,16 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
         _ => dispatch_spoke(core, Window::Main, channel, payload)
             .unwrap_or_else(|| json!({ "error": "Unsupported channel" })),
     }
+}
+
+pub(super) fn spoke_or<E: PlatformEffects>(
+    core: &mut LiveCore<E>,
+    window: Window,
+    channel: &str,
+    payload: &Value,
+    fallback: impl FnOnce(&mut LiveCore<E>) -> Value,
+) -> Value {
+    dispatch_spoke(core, window, channel, payload).unwrap_or_else(|| fallback(core))
 }
 
 pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
