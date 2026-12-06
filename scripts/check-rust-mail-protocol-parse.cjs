@@ -169,6 +169,12 @@ async function main() {
   const actual = JSON.parse(rust.stdout);
   assert.equal(actual.length, cases.length);
   cases.forEach(({ label, expected }, i) => assert.deepEqual(actual[i], expected, label));
+  const unit = spawnSync('cargo', ['test', '--locked', '--offline', '--manifest-path', manifest, '--lib', 'ipc::tests'], {
+    encoding: 'utf8',
+    timeout: 120_000,
+  });
+  assert.ifError(unit.error);
+  assert.equal(unit.status, 0, unit.stderr || unit.stdout);
   console.log(`Mail protocol Rust/Node parity passed (${cases.length} synthetic cases).`);
 }
 

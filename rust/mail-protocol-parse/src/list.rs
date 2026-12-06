@@ -145,7 +145,7 @@ fn mailto(value: &str) -> Option<String> {
     (url.len() <= MAX_URL).then_some(url)
 }
 
-fn safe_uri(raw: &str) -> Option<String> {
+fn safe_uri_inner(raw: &str, allow_loopback: bool) -> Option<String> {
     if !safe_text(raw, MAX_URL)
         || raw
             .chars()
@@ -173,15 +173,22 @@ fn safe_uri(raw: &str) -> Option<String> {
         return None;
     }
     let url = Url::parse(raw).ok()?;
+    let loopback_http = allow_loopback
+        && url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "::1"))
+        && url.port().is_some();
     if !url.username().is_empty()
         || url.password().is_some()
-        || url.port().is_some()
-        || !public_host(url.host()?)
+        || (!loopback_http && (url.port().is_some() || !public_host(url.host()?)))
         || url.as_str().encode_utf16().count() > MAX_URL
     {
         return None;
     }
     Some(url.into())
+}
+
+pub(crate) fn safe_uri(raw: &str) -> Option<String> {
+    safe_uri_inner(raw, false)
 }
 
 fn list_uris(value: &str) -> Option<Vec<String>> {
@@ -291,7 +298,7 @@ fn one<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
     }
 }
 
-fn list_metadata(source: &[u8]) -> Option<Metadata> {
+fn list_metadata(source: &[u8], allow_loopback: bool) -> Option<Metadata> {
     let prefix = String::from_utf8_lossy(&source[..source.len().min(HEADER_LIMIT + 4)]);
     let end = prefix
         .as_bytes()
@@ -315,7 +322,10 @@ fn list_metadata(source: &[u8]) -> Option<Metadata> {
     let fields = fields(&header, false)?;
     let candidates = list_uris(one(&fields, "list-unsubscribe")?)?;
     let mut urls = Vec::new();
-    for uri in candidates.iter().filter_map(|v| safe_uri(v)) {
+    for uri in candidates
+        .iter()
+        .filter_map(|v| safe_uri_inner(v, allow_loopback))
+    {
         if !urls.contains(&uri) {
             urls.push(uri);
         }
@@ -325,9 +335,15 @@ fn list_metadata(source: &[u8]) -> Option<Metadata> {
             .is_some_and(|(name, _)| name.eq_ignore_ascii_case(expected))
     };
     let one_click = one(&fields, "list-unsubscribe-post") == Some(ONE_CLICK)
-        && candidates.iter().filter(|v| scheme(v, "https")).count() == 1
-        && !candidates.iter().any(|v| scheme(v, "http"))
-        && urls.iter().any(|v| v.starts_with("https:"));
+        && ((candidates.iter().filter(|v| scheme(v, "https")).count() == 1
+            && !candidates.iter().any(|v| scheme(v, "http"))
+            && urls.iter().any(|v| v.starts_with("https:")))
+            || (allow_loopback
+                && candidates
+                    .iter()
+                    .filter(|v| v.starts_with("http://127.0.0.1:"))
+                    .count()
+                    == 1));
     Some(Metadata {
         version: 1,
         urls,
@@ -335,17 +351,25 @@ fn list_metadata(source: &[u8]) -> Option<Metadata> {
     })
 }
 
-/// Extract display metadata from a complete raw header block.
-pub fn parse_headers(source: &[u8]) -> Metadata {
-    list_metadata(source).unwrap_or(Metadata {
+pub(crate) fn parse_headers_with_loopback(source: &[u8], allow_loopback: bool) -> Metadata {
+    list_metadata(source, allow_loopback).unwrap_or(Metadata {
         version: 1,
         urls: Vec::new(),
         one_click: false,
     })
 }
 
+/// Extract display metadata from a complete raw header block.
+pub fn parse_headers(source: &[u8]) -> Metadata {
+    parse_headers_with_loopback(source, false)
+}
+
 /// Return the HTTPS candidate eligible for subsequent DKIM verification.
 pub fn dkim_candidate(source: &[u8]) -> Option<String> {
+    dkim_candidate_with_loopback(source, false)
+}
+
+pub(crate) fn dkim_candidate_with_loopback(source: &[u8], allow_loopback: bool) -> Option<String> {
     if source.len() > 64 * 1024 * 1024 {
         return None;
     }
@@ -371,16 +395,15 @@ pub fn dkim_candidate(source: &[u8]) -> Option<String> {
     let candidates = list_uris(one(&fields, "list-unsubscribe")?)?;
     let urls: Vec<_> = candidates
         .iter()
-        .map(|uri| safe_uri(uri))
+        .map(|uri| safe_uri_inner(uri, allow_loopback))
         .collect::<Option<_>>()?;
+    let is_web = |url: &String| {
+        url.starts_with("https:") || (allow_loopback && url.starts_with("http://127.0.0.1:"))
+    };
     match urls.as_slice() {
-        [url] if url.starts_with("https:") => Some(url.clone()),
-        [first, second] if first.starts_with("https:") && second.starts_with("mailto:") => {
-            Some(first.clone())
-        }
-        [first, second] if second.starts_with("https:") && first.starts_with("mailto:") => {
-            Some(second.clone())
-        }
+        [url] if is_web(url) => Some(url.clone()),
+        [first, second] if is_web(first) && second.starts_with("mailto:") => Some(first.clone()),
+        [first, second] if is_web(second) && first.starts_with("mailto:") => Some(second.clone()),
         _ => None,
     }
 }

@@ -1,0 +1,1452 @@
+//! Local mail state actions, undo-op CAS journaling, Unread deferred-removal generation
+//! tracking, and snooze timestamp bounds in `mail.sqlite`.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::{json, Value};
+
+const SNOOZE_MAX_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone)]
+pub struct StateError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl StateError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MessageRow {
+    id: String,
+    account_id: String,
+    folder_path: String,
+    uid: i64,
+    uid_validity: i64,
+    rfc_message_id: String,
+    gmail_id: String,
+    unread: i64,
+    starred: i64,
+    is_draft: i64,
+}
+
+#[derive(Debug, Clone)]
+struct ActionRow {
+    id: String,
+    #[allow(dead_code)]
+    batch_id: String,
+    message_id: String,
+    account_id: String,
+    generation: i64,
+    intent: Value,
+    prior: Value,
+    prior_row: Option<Value>,
+    phase: String,
+    receipt: Option<String>,
+}
+
+fn next_id(prefix: &str) -> String {
+    static COUNTER: OnceLock<Mutex<u64>> = OnceLock::new();
+    let seq = {
+        let mut guard = COUNTER.get_or_init(|| Mutex::new(1)).lock().unwrap();
+        let val = *guard;
+        *guard += 1;
+        val
+    };
+    let ts = now_millis();
+    format!("{prefix}-{ts:x}-{seq}")
+}
+
+fn next_clock() -> i64 {
+    static CLOCK: OnceLock<Mutex<i64>> = OnceLock::new();
+    let mut guard = CLOCK.get_or_init(|| Mutex::new(0)).lock().unwrap();
+    *guard += 1;
+    *guard
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
+    let path = profile_dir.join("mail.sqlite");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(StateError::new(
+                "mail_db",
+                "Synthetic database is unavailable.",
+            ));
+        }
+    } else {
+        return Err(StateError::new(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ));
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| StateError::new("mail_db", "Synthetic database could not be opened."))?;
+    let _ = conn.pragma_update(None, "busy_timeout", 2500);
+    let _ = conn.pragma_update(None, "trusted_schema", false);
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS snooze (
+            account_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            until_iso TEXT NOT NULL,
+            PRIMARY KEY (account_id, thread_id)
+        );
+        CREATE TABLE IF NOT EXISTS ops (
+            id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS mail_actions (
+            id TEXT PRIMARY KEY,
+            batch_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            intent_json TEXT NOT NULL,
+            prior_json TEXT NOT NULL,
+            prior_row_json TEXT,
+            source_json TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            receipt TEXT,
+            error TEXT,
+            undo_op_id TEXT,
+            created_at INTEGER NOT NULL
+        );",
+    )
+    .map_err(|_| StateError::new("mail_db", "Mailbox state schema initialization failed."))?;
+    Ok(conn)
+}
+
+fn column_exists(conn: &Connection, table: &str, col: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return false;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        if row.get::<_, String>(1).ok().as_deref() == Some(col) {
+            return true;
+        }
+    }
+    false
+}
+
+fn account_exists(conn: &Connection, account_id: &str) -> Result<Option<String>, StateError> {
+    let has_transport = column_exists(conn, "accounts", "mail_transport");
+    let sql = format!(
+        "SELECT {} FROM accounts WHERE id = ?1",
+        if has_transport {
+            "COALESCE(mail_transport, 'imap')"
+        } else {
+            "'imap'"
+        }
+    );
+    conn.query_row(&sql, [account_id], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(|_| StateError::new("mail_db", "Account lookup failed."))
+}
+
+fn load_message(conn: &Connection, id: &str) -> Result<Option<MessageRow>, StateError> {
+    let has_rfc = column_exists(conn, "messages", "rfc_message_id");
+    let has_gmail = column_exists(conn, "messages", "gmail_id");
+    let sql =
+        format!(
+        "SELECT id, account_id, folder_path, uid, uid_validity, {}, {}, unread, starred, is_draft
+         FROM messages WHERE id = ?1",
+        if has_rfc { "COALESCE(rfc_message_id, '')" } else { "''" },
+        if has_gmail { "COALESCE(gmail_id, '')" } else { "''" },
+    );
+    conn.query_row(&sql, [id], |r| {
+        Ok(MessageRow {
+            id: r.get(0)?,
+            account_id: r.get(1)?,
+            folder_path: r.get(2)?,
+            uid: r.get(3)?,
+            uid_validity: r.get(4)?,
+            rfc_message_id: r.get(5)?,
+            gmail_id: r.get(6)?,
+            unread: r.get(7)?,
+            starred: r.get(8)?,
+            is_draft: r.get(9)?,
+        })
+    })
+    .optional()
+    .map_err(|_| StateError::new("mail_db", "Message lookup failed."))
+}
+
+fn folder_by_path(conn: &Connection, account_id: &str, path: &str) -> Option<(String, String)> {
+    conn.query_row(
+        "SELECT path, COALESCE(well_known, '') FROM folders WHERE account_id = ?1 AND path = ?2",
+        params![account_id, path],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .ok()
+}
+
+fn folder_by_well_known(
+    conn: &Connection,
+    account_id: &str,
+    well_known: &str,
+) -> Option<(String, String)> {
+    let aliases: &[&str] = match well_known {
+        "deleteditems" => &["deleteditems", "trash"],
+        "junkemail" => &["junkemail", "spam", "junk"],
+        "archive" => &["archive"],
+        "all" => &["all"],
+        "inbox" => &["inbox"],
+        other => return conn
+            .query_row(
+                "SELECT path, COALESCE(well_known, '') FROM folders WHERE account_id = ?1 AND LOWER(well_known) = LOWER(?2) LIMIT 1",
+                params![account_id, other],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok(),
+    };
+    for candidate in aliases {
+        if let Ok(found) = conn.query_row(
+            "SELECT path, COALESCE(well_known, '') FROM folders WHERE account_id = ?1 AND LOWER(well_known) = ?2 LIMIT 1",
+            params![account_id, candidate],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn load_actions_for_message(conn: &Connection, message_id: &str) -> Vec<ActionRow> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, phase, receipt
+         FROM mail_actions WHERE message_id = ?1 ORDER BY generation DESC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([message_id], |r| {
+        Ok(ActionRow {
+            id: r.get(0)?,
+            batch_id: r.get(1)?,
+            message_id: r.get(2)?,
+            account_id: r.get(3)?,
+            generation: r.get(4)?,
+            intent: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+            prior: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
+            prior_row: r
+                .get::<_, Option<String>>(7)?
+                .and_then(|s| serde_json::from_str(&s).ok()),
+            phase: r.get(8)?,
+            receipt: r.get(9)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+fn max_action_generation(conn: &Connection, message_id: &str) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(MAX(generation), 0) FROM mail_actions WHERE message_id = ?1",
+        [message_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+}
+
+fn prior_of(msg: &MessageRow) -> Value {
+    json!({
+        "folderPath": msg.folder_path,
+        "uid": msg.uid,
+        "uidValidity": msg.uid_validity,
+        "unread": if msg.unread != 0 { 1 } else { 0 },
+        "starred": if msg.starred != 0 { 1 } else { 0 },
+        "isDraft": if msg.is_draft != 0 { 1 } else { 0 },
+    })
+}
+
+fn source_of(msg: &MessageRow) -> Value {
+    json!({
+        "folderPath": msg.folder_path,
+        "uid": msg.uid,
+        "uidValidity": msg.uid_validity,
+        "confirmed": true,
+    })
+}
+
+fn display_of(msg: Option<&MessageRow>) -> Value {
+    let Some(m) = msg else { return Value::Null };
+    json!({
+        "isStarred": m.starred == 1,
+        "unread": m.unread == 1,
+        "isRead": m.unread != 1,
+        "folderId": m.folder_path,
+    })
+}
+
+fn changes_unread_to_read(prior: &Value, intent: &Value) -> bool {
+    intent.get("kind").and_then(Value::as_str) == Some("read")
+        && intent.get("unread").and_then(Value::as_i64) == Some(0)
+        && prior.get("unread").and_then(Value::as_i64) == Some(1)
+}
+
+fn intent_matches_prior(prior: &Value, intent: &Value) -> bool {
+    match intent.get("kind").and_then(Value::as_str) {
+        Some("star") => {
+            prior.get("starred").and_then(Value::as_i64)
+                == intent.get("starred").and_then(Value::as_i64)
+        }
+        Some("read") => {
+            prior.get("unread").and_then(Value::as_i64)
+                == intent.get("unread").and_then(Value::as_i64)
+        }
+        Some("remove") if intent.get("permanent").and_then(Value::as_bool) != Some(true) => {
+            prior.get("folderPath").and_then(Value::as_str)
+                == intent.get("destPath").and_then(Value::as_str)
+        }
+        _ => false,
+    }
+}
+
+fn assert_identity_ready(conn: &Connection, message_id: &str) -> Result<(), String> {
+    let mut ids = vec![message_id.to_string()];
+    if let Ok(Some(msg)) = load_message(conn, message_id) {
+        if account_exists(conn, &msg.account_id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("gmail_api")
+            && !msg.gmail_id.is_empty()
+        {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT id FROM messages WHERE account_id = ?1 AND gmail_id = ?2")
+            {
+                if let Ok(rows) = stmt.query_map(params![msg.account_id, msg.gmail_id], |r| {
+                    r.get::<_, String>(0)
+                }) {
+                    for id in rows.flatten() {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for id in ids {
+        for action in load_actions_for_message(conn, &id) {
+            let kind = action.intent.get("kind").and_then(Value::as_str);
+            if matches!(kind, Some("remove" | "undo"))
+                && (matches!(action.phase.as_str(), "accepted" | "publishing")
+                    || matches!(action.receipt.as_deref(), Some("unknown" | "superseded")))
+            {
+                return Err(if action.phase == "closed" {
+                    "The previous move or delete was not confirmed. Refresh the source and destination folders and select a confirmed server copy before acting again."
+                } else {
+                    "This message is moving or being deleted. Wait for server confirmation, then try again."
+                }
+                .to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
+    let kind = intent.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "star" => {
+            let val = intent.get("starred").and_then(Value::as_i64).unwrap_or(0);
+            let _ = conn.execute(
+                "UPDATE messages SET starred = ?1 WHERE id = ?2",
+                params![val, message_id],
+            );
+        }
+        "read" => {
+            let val = intent.get("unread").and_then(Value::as_i64).unwrap_or(0);
+            let _ = conn.execute(
+                "UPDATE messages SET unread = ?1 WHERE id = ?2",
+                params![val, message_id],
+            );
+        }
+        "remove" if intent.get("permanent").and_then(Value::as_bool) == Some(true) => {
+            let _ = conn.execute("DELETE FROM messages WHERE id = ?1", [message_id]);
+        }
+        "remove" => {
+            let dest_path = intent.get("destPath").and_then(Value::as_str).unwrap_or("");
+            let is_draft = if intent.get("destWell").and_then(Value::as_str) == Some("drafts") {
+                1
+            } else {
+                0
+            };
+            let _ = conn.execute(
+                "UPDATE messages SET folder_path = ?1, is_draft = ?2 WHERE id = ?3",
+                params![dest_path, is_draft, message_id],
+            );
+        }
+        "undo" => {
+            if let Some(restore) = intent.get("restore") {
+                let fp = restore
+                    .get("folderPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let uid = restore.get("uid").and_then(Value::as_i64).unwrap_or(0);
+                let uv = restore
+                    .get("uidValidity")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let is_draft = restore.get("isDraft").and_then(Value::as_i64).unwrap_or(0);
+                let _ = conn.execute(
+                    "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
+                    params![fp, uid, uv, is_draft, message_id],
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn write_prior(conn: &Connection, action: &ActionRow) {
+    let kind = action
+        .intent
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if kind == "undo" {
+        return;
+    }
+    if kind == "read" {
+        let unread = action
+            .prior
+            .get("unread")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let _ = conn.execute(
+            "UPDATE messages SET unread = ?1 WHERE id = ?2",
+            params![unread, action.message_id],
+        );
+        return;
+    }
+    if kind == "star" {
+        let starred = action
+            .prior
+            .get("starred")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let _ = conn.execute(
+            "UPDATE messages SET starred = ?1 WHERE id = ?2",
+            params![starred, action.message_id],
+        );
+        return;
+    }
+    if action.intent.get("permanent").and_then(Value::as_bool) == Some(true) {
+        let _ = action.prior_row.as_ref();
+        return;
+    }
+    let fp = action
+        .prior
+        .get("folderPath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let uid = action.prior.get("uid").and_then(Value::as_i64).unwrap_or(0);
+    let uv = action
+        .prior
+        .get("uidValidity")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let is_draft = action
+        .prior
+        .get("isDraft")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let _ = conn.execute(
+        "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
+        params![fp, uid, uv, is_draft, action.message_id],
+    );
+}
+
+#[derive(Clone)]
+struct Command {
+    message_id: String,
+    op_id: Option<String>,
+    error: Option<(String, bool)>,
+    intent: Value,
+    source: Option<Value>,
+    stop_batch: bool,
+}
+
+fn ids_from(conn: &Connection, channel: &str, params: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if matches!(
+        channel,
+        "mail:threadArchive" | "mail:threadTrash" | "mail:threadMove"
+    ) {
+        if let (Some(account_id), Some(thread_id)) = (
+            params.get("accountId").and_then(Value::as_str),
+            params.get("threadId").and_then(Value::as_str),
+        ) {
+            let source_folder = params
+                .get("sourceFolderId")
+                .or_else(|| params.get("folderId"))
+                .and_then(Value::as_str);
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, folder_path FROM messages WHERE account_id = ?1 AND thread_id = ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![account_id, thread_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (id, fp) in rows.flatten() {
+                        if channel != "mail:threadMove" || source_folder.is_none_or(|sf| sf == fp) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(items) = params.get("items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = item
+                .get("emailId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    if let Some(id) = params.get("emailId").and_then(Value::as_str) {
+        ids.push(id.to_string());
+    }
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .collect()
+}
+
+fn build_remove_command(
+    conn: &Connection,
+    message_id: &str,
+    mut well: Option<&str>,
+    target_path: Option<&str>,
+    mut permanent: bool,
+) -> Command {
+    let Ok(Some(row)) = load_message(conn, message_id) else {
+        return Command {
+            message_id: message_id.to_string(),
+            op_id: None,
+            error: Some(("Message or account is no longer available.".into(), true)),
+            intent: json!({ "kind": "remove" }),
+            source: None,
+            stop_batch: true,
+        };
+    };
+    let Ok(Some(transport)) = account_exists(conn, &row.account_id) else {
+        return Command {
+            message_id: message_id.to_string(),
+            op_id: None,
+            error: Some(("Message or account is no longer available.".into(), true)),
+            intent: json!({ "kind": "remove" }),
+            source: None,
+            stop_batch: true,
+        };
+    };
+    let is_gmail = transport == "gmail_api";
+    if permanent && is_gmail {
+        permanent = false;
+        well = Some("deleteditems");
+    }
+    if permanent {
+        let in_trash =
+            folder_by_path(conn, &row.account_id, &row.folder_path).is_some_and(|(_, wk)| {
+                matches!(wk.to_ascii_lowercase().as_str(), "deleteditems" | "trash")
+            });
+        if !in_trash {
+            return Command {
+                message_id: message_id.to_string(),
+                op_id: None,
+                error: Some((
+                    "This message is no longer in Trash. Refresh before deleting permanently."
+                        .into(),
+                    false,
+                )),
+                intent: json!({ "kind": "remove" }),
+                source: None,
+                stop_batch: true,
+            };
+        }
+        return Command {
+            message_id: message_id.to_string(),
+            op_id: None,
+            error: None,
+            intent: json!({
+                "kind": "remove",
+                "permanent": true,
+                "destPath": row.folder_path,
+            }),
+            source: None,
+            stop_batch: true,
+        };
+    }
+    let folder = if let Some(tp) = target_path {
+        folder_by_path(conn, &row.account_id, tp)
+    } else if let Some(wk) = well {
+        folder_by_well_known(conn, &row.account_id, wk).or_else(|| {
+            if wk == "archive" && is_gmail {
+                folder_by_well_known(conn, &row.account_id, "all")
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let Some((dest_path, dest_well)) = folder else {
+        return Command {
+            message_id: message_id.to_string(),
+            op_id: None,
+            error: Some(("That folder is not on this account.".into(), false)),
+            intent: json!({ "kind": "remove" }),
+            source: None,
+            stop_batch: true,
+        };
+    };
+    Command {
+        message_id: message_id.to_string(),
+        op_id: None,
+        error: None,
+        intent: json!({
+            "kind": "remove",
+            "permanent": false,
+            "destPath": dest_path,
+            "destWell": dest_well,
+            "well": well,
+        }),
+        source: None,
+        stop_batch: true,
+    }
+}
+
+fn undo_commands(conn: &Connection, op_ids: &[String]) -> Vec<Command> {
+    let mut commands = Vec::new();
+    for op_id in op_ids {
+        let payload_raw: Option<String> = conn
+            .query_row("SELECT payload_json FROM ops WHERE id = ?1", [op_id], |r| {
+                r.get(0)
+            })
+            .ok();
+        let saved: Value = payload_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let moves = saved.get("moves").and_then(Value::as_array);
+        if moves.is_none_or(|m| m.is_empty()) {
+            commands.push(Command {
+                message_id: String::new(),
+                op_id: Some(op_id.clone()),
+                error: Some(("This Undo is no longer available.".into(), false)),
+                intent: json!({ "kind": "undo" }),
+                source: None,
+                stop_batch: false,
+            });
+            continue;
+        }
+        for snap in moves.unwrap() {
+            let id = snap.get("id").and_then(Value::as_str).unwrap_or("");
+            let acc = snap.get("accountId").and_then(Value::as_str).unwrap_or("");
+            let dest = &snap["destination"];
+            let d_path = dest.get("folderPath").and_then(Value::as_str).unwrap_or("");
+            let d_uid = dest.get("uid").and_then(Value::as_i64).unwrap_or(-1);
+            let d_uv = dest
+                .get("uidValidity")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            let row = load_message(conn, id).ok().flatten();
+            let valid = row.as_ref().is_some_and(|r| {
+                r.account_id == acc
+                    && r.folder_path == d_path
+                    && r.uid == d_uid
+                    && r.uid_validity == d_uv
+            });
+            if !valid {
+                commands.push(Command {
+                    message_id: id.to_string(),
+                    op_id: Some(op_id.clone()),
+                    error: Some((
+                        "Message changed since this operation. Refresh before acting again.".into(),
+                        false,
+                    )),
+                    intent: json!({ "kind": "undo" }),
+                    source: None,
+                    stop_batch: false,
+                });
+                continue;
+            }
+            commands.push(Command {
+                message_id: id.to_string(),
+                op_id: Some(op_id.clone()),
+                error: None,
+                intent: json!({
+                    "kind": "undo",
+                    "opId": op_id,
+                    "restore": {
+                        "folderPath": snap["folderPath"],
+                        "uid": snap["uid"],
+                        "uidValidity": snap["uidValidity"],
+                        "isDraft": snap["isDraft"].as_i64().unwrap_or(0),
+                    },
+                    "providerUndo": snap.get("providerUndo").cloned().unwrap_or(Value::Null),
+                }),
+                source: Some(dest.clone()),
+                stop_batch: false,
+            });
+        }
+    }
+    commands
+}
+
+fn can_restore_read(conn: &Connection, msg: &MessageRow, generation: i64) -> bool {
+    let actions = load_actions_for_message(conn, &msg.id);
+    let Some(latest_read) = actions
+        .into_iter()
+        .find(|a| a.intent.get("kind").and_then(Value::as_str) == Some("read"))
+    else {
+        return false;
+    };
+    latest_read.generation == generation
+        && latest_read.account_id == msg.account_id
+        && (matches!(latest_read.phase.as_str(), "accepted" | "publishing")
+            || latest_read.receipt.as_deref() == Some("completed"))
+        && changes_unread_to_read(&latest_read.prior, &latest_read.intent)
+}
+
+fn remember_move_op(
+    conn: &Connection,
+    msg: &MessageRow,
+    source: &Value,
+    prior: &Value,
+    dest_path: &str,
+    dest_uv: i64,
+) -> Option<String> {
+    let op_id = next_id("op");
+    let payload = json!({
+        "moves": [{
+            "id": msg.id,
+            "accountId": msg.account_id,
+            "folderPath": source["folderPath"],
+            "uid": source["uid"],
+            "uidValidity": source["uidValidity"],
+            "isDraft": if prior["isDraft"].as_i64().unwrap_or(0) != 0 { 1 } else { 0 },
+            "destination": {
+                "folderPath": dest_path,
+                "uid": 0,
+                "uidValidity": dest_uv,
+            }
+        }]
+    });
+    conn.execute(
+        "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, ?2)",
+        params![op_id, payload.to_string()],
+    )
+    .ok()
+    .map(|_| op_id)
+}
+
+fn accept_all(
+    conn: &Connection,
+    commands: Vec<Command>,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Value {
+    let batch_id = next_id("batch");
+    let mut pending = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut stopped = false;
+    let mut gmail_seen = HashSet::new();
+
+    for cmd in commands {
+        if let Ok(Some(row)) = load_message(conn, &cmd.message_id) {
+            let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
+            if cmd.error.is_none()
+                && matches!(kind, "remove" | "undo")
+                && account_exists(conn, &row.account_id)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("gmail_api")
+            {
+                let ident = if !row.gmail_id.is_empty() {
+                    format!("id:{}", row.gmail_id)
+                } else if row.uid > 0 && !row.rfc_message_id.is_empty() {
+                    format!("rfc:{}", row.rfc_message_id)
+                } else {
+                    String::new()
+                };
+                if !ident.is_empty()
+                    && !gmail_seen.insert((row.account_id.clone(), kind.to_string(), ident))
+                {
+                    continue;
+                }
+            }
+        }
+
+        if let Some((err_msg, _)) = cmd.error {
+            outcomes.push(json!({
+                "id": if cmd.message_id.is_empty() { cmd.op_id.unwrap_or_default() } else { cmd.message_id },
+                "status": "failed",
+                "error": err_msg,
+                "kind": cmd.intent.get("kind").and_then(Value::as_str).unwrap_or(""),
+            }));
+            continue;
+        }
+        if stopped {
+            outcomes.push(json!({
+                "id": cmd.message_id,
+                "status": "not_attempted",
+                "kind": cmd.intent.get("kind").and_then(Value::as_str).unwrap_or(""),
+            }));
+            continue;
+        }
+        let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
+        let row = load_message(conn, &cmd.message_id).ok().flatten();
+        if row.is_none() && kind != "undo" {
+            stopped = true;
+            outcomes.push(json!({
+                "id": cmd.message_id,
+                "status": "failed",
+                "error": "Message or account is no longer available.",
+                "kind": kind,
+            }));
+            continue;
+        }
+        if let Err(err_msg) = assert_identity_ready(conn, &cmd.message_id) {
+            let proj = display_of(row.as_ref());
+            outcomes.push(json!({
+                "id": cmd.message_id,
+                "status": "failed",
+                "kind": kind,
+                "error": err_msg,
+                "projection": proj,
+                "generation": max_action_generation(conn, &cmd.message_id),
+            }));
+            continue;
+        }
+
+        let current = row.unwrap();
+        let transport = account_exists(conn, &current.account_id).ok().flatten();
+        let gmail_archive = transport.as_deref() == Some("gmail_api")
+            && kind == "remove"
+            && matches!(
+                cmd.intent.get("well").and_then(Value::as_str),
+                Some("archive")
+            );
+        let actions = load_actions_for_message(conn, &cmd.message_id);
+        let open = actions
+            .into_iter()
+            .find(|a| matches!(a.phase.as_str(), "accepted" | "publishing"));
+
+        if let Some(open_row) = open {
+            if open_row.phase == "accepted"
+                && open_row.intent.get("kind").and_then(Value::as_str) == Some(kind)
+            {
+                let new_gen = open_row.generation + 1;
+                let _ = conn.execute(
+                    "UPDATE mail_actions SET generation = ?1, intent_json = ?2 WHERE id = ?3",
+                    params![new_gen, cmd.intent.to_string(), open_row.id],
+                );
+                if intent_matches_prior(&open_row.prior, &cmd.intent) && !gmail_archive {
+                    let restored = ActionRow {
+                        intent: cmd.intent.clone(),
+                        generation: new_gen,
+                        ..open_row
+                    };
+                    write_prior(conn, &restored);
+                    let _ = conn.execute(
+                        "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1",
+                        [restored.id.clone()],
+                    );
+                    let fresh_row = load_message(conn, &cmd.message_id).ok().flatten();
+                    outcomes.push(json!({
+                        "id": cmd.message_id,
+                        "actionId": restored.id,
+                        "generation": new_gen,
+                        "status": "completed",
+                        "kind": kind,
+                        "projection": display_of(fresh_row.as_ref()),
+                    }));
+                    continue;
+                }
+                project_intent(conn, &cmd.message_id, &cmd.intent);
+                let fresh_row = load_message(conn, &cmd.message_id).ok().flatten();
+                pending.push(json!({
+                    "id": cmd.message_id,
+                    "actionId": open_row.id,
+                    "generation": new_gen,
+                    "readUndoable": changes_unread_to_read(&open_row.prior, &cmd.intent),
+                    "projection": display_of(fresh_row.as_ref()),
+                }));
+                continue;
+            }
+        }
+
+        let prior = prior_of(&current);
+        let source = cmd.source.clone().unwrap_or_else(|| source_of(&current));
+        let generation = max_action_generation(conn, &cmd.message_id) + 1;
+        let act_id = next_id("act");
+        let created_at = next_clock();
+        let source_uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+        let has_account = transport.is_some();
+
+        let settle_local = source_uid == 0 || !has_account;
+        if kind != "undo" || settle_local {
+            project_intent(conn, &cmd.message_id, &cmd.intent);
+        }
+
+        let mut undo_op_id: Option<String> = None;
+        if settle_local {
+            if kind == "undo" {
+                if let Some(op_id) = cmd.intent.get("opId").and_then(Value::as_str) {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, '{\"moves\":[]}')",
+                        [op_id],
+                    );
+                }
+            } else if kind == "remove"
+                && cmd.intent.get("permanent").and_then(Value::as_bool) != Some(true)
+            {
+                let dest_path = cmd
+                    .intent
+                    .get("destPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let src_path = source
+                    .get("folderPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let same_gmail = transport.as_deref() == Some("gmail_api") && src_path == dest_path;
+                if !same_gmail {
+                    undo_op_id = remember_move_op(
+                        conn,
+                        &current,
+                        &source,
+                        &prior,
+                        dest_path,
+                        source
+                            .get("uidValidity")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                    );
+                }
+            }
+        }
+
+        let phase = if settle_local { "closed" } else { "accepted" };
+        let receipt = if settle_local {
+            Some("completed")
+        } else {
+            None
+        };
+        let _ = conn.execute(
+            "INSERT INTO mail_actions (id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, NULL, ?11, ?12)",
+            params![
+                act_id,
+                batch_id,
+                cmd.message_id,
+                current.account_id,
+                generation,
+                cmd.intent.to_string(),
+                prior.to_string(),
+                source.to_string(),
+                phase,
+                receipt,
+                undo_op_id,
+                created_at,
+            ],
+        );
+
+        let fresh_row = load_message(conn, &cmd.message_id).ok().flatten();
+        if settle_local {
+            outcomes.push(json!({
+                "id": cmd.message_id,
+                "actionId": act_id,
+                "generation": generation,
+                "status": "completed",
+                "kind": kind,
+                "readUndoable": if kind == "read" { Value::Bool(changes_unread_to_read(&prior, &cmd.intent)) } else { Value::Null },
+                "opId": undo_op_id,
+                "projection": display_of(fresh_row.as_ref()),
+            }));
+        } else {
+            let mut p = json!({
+                "id": cmd.message_id,
+                "actionId": act_id,
+                "generation": generation,
+                "projection": display_of(fresh_row.as_ref()),
+            });
+            if changes_unread_to_read(&prior, &cmd.intent) {
+                p["readUndoable"] = json!(true);
+            }
+            pending.push(p);
+        }
+        if cmd.stop_batch && outcomes.last().is_some_and(|o| o["status"] == "failed") {
+            stopped = true;
+        }
+    }
+
+    let op_ids: Vec<String> = outcomes
+        .iter()
+        .filter(|o| o["status"] == "completed")
+        .filter_map(|o| o["opId"].as_str().map(String::from))
+        .collect();
+    if !pending.is_empty() || !outcomes.is_empty() {
+        emit("mail:accountsUpdated", json!({ "source": "local" }));
+    }
+    if !outcomes.is_empty() {
+        emit(
+            "mail:actionsSettled",
+            json!({ "outcomes": outcomes, "opIds": op_ids }),
+        );
+    }
+    json!({
+        "pending": pending,
+        "outcomes": outcomes,
+        "opIds": op_ids,
+    })
+}
+
+pub fn handle_action(
+    profile_dir: &Path,
+    channel: &str,
+    payload: &Value,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
+    let conn = open_rw_mail_db(profile_dir)?;
+    let single = !channel.ends_with("Batch") && !channel.starts_with("mail:thread");
+    let _ = single;
+
+    match channel {
+        "mail:snoozeThread" => handle_snooze(&conn, payload, emit),
+        "mail:unsnoozeThread" => handle_unsnooze(&conn, payload, emit),
+        "mail:markRead" | "mail:markReadBatch" => {
+            if channel == "mail:markReadBatch"
+                && payload.get("restoreRead").and_then(Value::as_bool) == Some(true)
+            {
+                let mut commands = Vec::new();
+                if let Some(items) = payload.get("items").and_then(Value::as_array) {
+                    for item in items {
+                        let Some(id) = item
+                            .get("emailId")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let Ok(Some(row)) = load_message(&conn, id) else {
+                            continue;
+                        };
+                        if let Some(acc) = item.get("accountId").and_then(Value::as_str) {
+                            if row.account_id != acc {
+                                continue;
+                            }
+                        }
+                        let Some(gen) = item.get("generation").and_then(Value::as_i64) else {
+                            continue;
+                        };
+                        if !can_restore_read(&conn, &row, gen) {
+                            continue;
+                        }
+                        commands.push(Command {
+                            message_id: id.to_string(),
+                            op_id: None,
+                            error: None,
+                            intent: json!({ "kind": "read", "unread": 1 }),
+                            source: None,
+                            stop_batch: true,
+                        });
+                    }
+                }
+                return Ok(accept_all(&conn, commands, emit));
+            }
+            if channel == "mail:markRead"
+                && payload.get("isRead").and_then(Value::as_bool).is_none()
+            {
+                return Ok(json!({ "pending": [], "outcomes": [], "opIds": [] }));
+            }
+            let is_read = if channel == "mail:markRead" {
+                payload["isRead"].as_bool().unwrap()
+            } else {
+                payload.get("isRead").and_then(Value::as_bool) != Some(false)
+            };
+            if channel == "mail:markRead" {
+                let Some(id) = payload.get("emailId").and_then(Value::as_str) else {
+                    return Err(StateError::new(
+                        "email-gone",
+                        "That message is no longer in the mailbox.",
+                    ));
+                };
+                if load_message(&conn, id)?.is_none() {
+                    return Err(StateError::new(
+                        "email-gone",
+                        "That message is no longer in the mailbox.",
+                    ));
+                }
+            }
+            let ids = ids_from(&conn, channel, payload);
+            let unread = if is_read { 0 } else { 1 };
+            let commands = ids
+                .into_iter()
+                .map(|message_id| Command {
+                    message_id,
+                    op_id: None,
+                    error: None,
+                    intent: json!({ "kind": "read", "unread": unread }),
+                    source: None,
+                    stop_batch: true,
+                })
+                .collect();
+            Ok(accept_all(&conn, commands, emit))
+        }
+        "mail:toggleStar" | "mail:toggleStarBatch" => {
+            if channel == "mail:toggleStar" {
+                let Some(id) = payload.get("emailId").and_then(Value::as_str) else {
+                    return Err(StateError::new(
+                        "email-gone",
+                        "That message is no longer in the mailbox.",
+                    ));
+                };
+                if load_message(&conn, id)?.is_none() {
+                    return Err(StateError::new(
+                        "email-gone",
+                        "That message is no longer in the mailbox.",
+                    ));
+                }
+                if payload.get("isStarred").and_then(Value::as_bool).is_none() {
+                    return Err(StateError::new(
+                        "flags",
+                        "Star needs a true or false value.",
+                    ));
+                }
+            }
+            let starred = payload.get("isStarred").and_then(Value::as_bool) == Some(true);
+            let ids = ids_from(&conn, channel, payload);
+            let commands = ids
+                .into_iter()
+                .map(|message_id| Command {
+                    message_id,
+                    op_id: None,
+                    error: None,
+                    intent: json!({ "kind": "star", "starred": if starred { 1 } else { 0 } }),
+                    source: None,
+                    stop_batch: true,
+                })
+                .collect();
+            let mut data = accept_all(&conn, commands, emit);
+            if channel == "mail:toggleStar" {
+                data["isStarred"] = json!(starred);
+            }
+            Ok(data)
+        }
+        "mail:undoRemoval" => {
+            let op_ids: Vec<String> = payload
+                .get("opIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let commands = undo_commands(&conn, &op_ids);
+            Ok(accept_all(&conn, commands, emit))
+        }
+        "mail:archive" | "mail:archiveBatch" | "mail:threadArchive" | "mail:delete"
+        | "mail:deleteBatch" | "mail:threadTrash" | "mail:moveToFolder" => {
+            if channel == "mail:moveToFolder" {
+                let target = payload
+                    .get("targetFolderId")
+                    .or_else(|| payload.get("destination"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(
+                    target,
+                    crate::virtual_folders::STARRED_ID
+                        | crate::virtual_folders::UNREAD_ID
+                        | "__morrow_all__"
+                        | "__morrow_attention__"
+                        | "__morrow_snoozed__"
+                        | "__morrow_recent__"
+                ) || target.starts_with("__morrow_")
+                {
+                    return Err(StateError::new(
+                        "move",
+                        "Choose a real folder. Filtered views cannot receive moved messages.",
+                    ));
+                }
+                if target.is_empty() {
+                    return Err(StateError::new("move", "Choose a folder."));
+                }
+            }
+
+            let mut check_targets = Vec::new();
+            if let Some(items) = payload.get("items").and_then(Value::as_array) {
+                for item in items {
+                    check_targets.push((
+                        item.get("accountId")
+                            .or_else(|| payload.get("accountId"))
+                            .and_then(Value::as_str),
+                        item.get("emailId")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str),
+                    ));
+                }
+            }
+            if let Some(id) = payload.get("emailId").and_then(Value::as_str) {
+                check_targets.push((payload.get("accountId").and_then(Value::as_str), Some(id)));
+            }
+            for (hint_acc, msg_id) in check_targets {
+                if let (Some(acc), Some(id)) = (hint_acc, msg_id) {
+                    if let Some(row) = load_message(&conn, id)? {
+                        if row.account_id != acc {
+                            return Err(StateError::new(
+                                "email-gone",
+                                "That message is no longer in this mailbox.",
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let ids = ids_from(&conn, channel, payload);
+            if ids.is_empty() {
+                return Ok(json!({ "pending": [], "outcomes": [], "opIds": [] }));
+            }
+            if payload.get("moveToTrashOnly").and_then(Value::as_bool) == Some(true) {
+                if !matches!(
+                    channel,
+                    "mail:delete" | "mail:threadTrash" | "mail:deleteBatch"
+                ) {
+                    return Err(StateError::new(
+                        "invalid",
+                        "Choose the Move to Trash action.",
+                    ));
+                }
+                for id in &ids {
+                    if let Some(row) = load_message(&conn, id)? {
+                        let wk = folder_by_path(&conn, &row.account_id, &row.folder_path)
+                            .map(|(_, w)| w)
+                            .unwrap_or_default();
+                        let trash_path =
+                            folder_by_well_known(&conn, &row.account_id, "deleteditems")
+                                .map(|(p, _)| p);
+                        if matches!(wk.to_ascii_lowercase().as_str(), "deleteditems" | "trash")
+                            || trash_path.as_deref() == Some(row.folder_path.as_str())
+                        {
+                            return Err(StateError::new(
+                                "already-trash",
+                                "A selected message is already in Trash. Refresh and use Move to folder to restore it. No message was deleted.",
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let folder_well = payload
+                .get("folderWellKnownName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let permanent = channel == "mail:deleteBatch"
+                && payload.get("moveToTrashOnly").and_then(Value::as_bool) != Some(true)
+                && matches!(folder_well, "deleteditems" | "trash");
+            let (well, target_path) = if channel == "mail:moveToFolder" {
+                (
+                    None,
+                    payload
+                        .get("targetFolderId")
+                        .or_else(|| payload.get("destination"))
+                        .and_then(Value::as_str),
+                )
+            } else if !permanent {
+                let wk = if matches!(
+                    channel,
+                    "mail:delete" | "mail:threadTrash" | "mail:deleteBatch"
+                ) {
+                    "deleteditems"
+                } else {
+                    "archive"
+                };
+                (Some(wk), None)
+            } else {
+                (None, None)
+            };
+
+            let commands = ids
+                .into_iter()
+                .map(|id| build_remove_command(&conn, &id, well, target_path, permanent))
+                .collect();
+            Ok(accept_all(&conn, commands, emit))
+        }
+        _ => Err(StateError::new("unsupported", "Unsupported channel.")),
+    }
+}
+
+fn handle_snooze(
+    conn: &Connection,
+    payload: &Value,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
+    let raw_until = payload
+        .get("snoozedUntil")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let now = now_millis();
+    let Some(when) = parse_iso8601_millis(raw_until) else {
+        return Err(StateError::new(
+            "snoozed_until_in_past",
+            "Pick a time in the future.",
+        ));
+    };
+    if when <= now + 1000 {
+        return Err(StateError::new(
+            "snoozed_until_in_past",
+            "Pick a time in the future.",
+        ));
+    }
+    if when - now > SNOOZE_MAX_MS {
+        return Err(StateError::new(
+            "snoozed_until_too_far",
+            "Snooze stays within a year.",
+        ));
+    }
+    let account_id = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
+    let iso = format_iso8601_millis(when);
+    conn.execute(
+        "INSERT OR REPLACE INTO snooze (account_id, thread_id, until_iso) VALUES (?1, ?2, ?3)",
+        params![account_id, thread_id, iso],
+    )
+    .map_err(|_| StateError::new("mail_db", "Snooze update failed."))?;
+    emit("mail:accountsUpdated", json!({ "source": "local" }));
+    Ok(json!({ "snoozedUntil": iso }))
+}
+
+fn handle_unsnooze(
+    conn: &Connection,
+    payload: &Value,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
+    if let (Some(account_id), Some(thread_id)) = (
+        payload.get("accountId").and_then(Value::as_str),
+        payload.get("threadId").and_then(Value::as_str),
+    ) {
+        let _ = conn.execute(
+            "DELETE FROM snooze WHERE account_id = ?1 AND thread_id = ?2",
+            params![account_id, thread_id],
+        );
+    }
+    emit("mail:accountsUpdated", json!({ "source": "local" }));
+    Ok(Value::Bool(true))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+fn parse_iso8601_millis(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let (date_part, rest) = s.split_once('T')?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (time_part, offset_ms): (&str, i64) = if let Some(t) = rest.strip_suffix('Z') {
+        (t, 0)
+    } else {
+        let idx = rest.rfind(['+', '-'])?;
+        let (t, off) = rest.split_at(idx);
+        let sign: i64 = if off.starts_with('+') { 1 } else { -1 };
+        let (oh, om) = off[1..].split_once(':')?;
+        let h: i64 = oh.parse().ok()?;
+        let m: i64 = om.parse().ok()?;
+        if h > 23 || m > 59 {
+            return None;
+        }
+        (t, sign * (h * 3600 + m * 60) * 1000)
+    };
+
+    let (hms, ms_str) = time_part.split_once('.').unwrap_or((time_part, "0"));
+    let mut t = hms.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let min: i64 = t.next()?.parse().ok()?;
+    let sec: i64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let ms_padded = format!("{:0<3}", &ms_str[..ms_str.len().min(3)]);
+    let ms: i64 = ms_padded.parse().ok()?;
+
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
+    Some(secs * 1000 + ms - offset_ms)
+}
+
+pub fn format_iso8601_millis(epoch_ms: i64) -> String {
+    let total_secs = epoch_ms.div_euclid(1000);
+    let ms = epoch_ms.rem_euclid(1000);
+    let days = total_secs.div_euclid(86_400);
+    let rem = total_secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let h = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{ms:03}Z")
+}
