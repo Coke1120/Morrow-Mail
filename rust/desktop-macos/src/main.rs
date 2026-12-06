@@ -89,6 +89,7 @@ enum HostRequest {
         url: Option<String>,
     },
     SmokeClipboard,
+    SmokeExternalUrls,
     SmokeSecretsService,
 }
 
@@ -343,6 +344,10 @@ fn serve_loop(
             },
             Ok(HostRequest::SmokeClipboard) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.smoke_clipboard_text() }),
+                BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
+            },
+            Ok(HostRequest::SmokeExternalUrls) if smoke => match backend {
+                BackendRef::Live(live) => json!({ "value": live.smoke_external_urls() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
             },
             Ok(HostRequest::SmokeSecretsService) if smoke => match backend {

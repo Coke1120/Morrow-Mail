@@ -658,6 +658,11 @@
             reply(clip[@"value"] ?: NSNull.null, nil);
             return;
         }
+        if ([action isEqual:@"readExternalUrls"]) {
+            NSDictionary *urls = [self rustReply:@{@"source": @"smokeExternalUrls"}];
+            reply(urls[@"value"] ?: @[], nil);
+            return;
+        }
         if ([action isEqual:@"secretsService"]) {
             NSDictionary *svc = [self rustReply:@{@"source": @"smokeSecretsService"}];
             reply(svc[@"value"] ?: NSNull.null, nil);
@@ -777,6 +782,13 @@
         NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
         [pasteboard clearContents];
         [pasteboard setString:clipboardText forType:NSPasteboardTypeString];
+    }
+    NSString *externalUrl = [result[@"externalUrl"] isKindOfClass:NSString.class] ? result[@"externalUrl"] : nil;
+    if (externalUrl.length && !self.smoke.length) {
+        NSURL *nsUrl = [NSURL URLWithString:externalUrl];
+        if (nsUrl && [nsUrl.scheme.lowercaseString isEqualToString:@"https"]) {
+            [NSWorkspace.sharedWorkspace openURL:nsUrl];
+        }
     }
     reply(result[@"value"], result[@"error"]);
     BOOL deliveredViaBus = [result[@"events"] isKindOfClass:NSArray.class];

@@ -179,8 +179,8 @@ const badTpl = await morrow.invoke("mail:listTemplates", { accountId: "unknown" 
 assert(badTpl?.success === false && badTpl.error?.code === "template_mailbox", "Templates unknown mailbox error envelope mismatch");
 
 const botStatus = await morrow.invoke("bot:getAccess");
-assert(botStatus?.enabled === false && Array.isArray(botStatus.grants) && botStatus.grants.length === 0 &&
-  botStatus.accounts?.length === 2, "Read-only bot status mismatch");
+assert(botStatus?.success === true && botStatus.data?.enabled === false && Array.isArray(botStatus.data.grants) && botStatus.data.grants.length === 0 &&
+  botStatus.data.accounts?.length === 2, "Read-only bot status mismatch");
 
 // 4. Compose-assist: translateStart/Cancel + prepareSummary/summarizeEmail/cancelSummary
 const translateEvents = [];
@@ -347,7 +347,27 @@ const checklistAdd = await morrow.invoke("reader:privateChecklist", {
 });
 assert(checklistAdd?.ok === true && checklistAdd.items?.length === 1, "reader:privateChecklist add failed");
 
-// 7. Sensitive / credential / destructive boundaries remain unwired
+// 7. Unknown channels remain rejected, and credential / destructive boundaries fail closed
+for (const [channel, payload] of [
+  ["mail:doesNotExist", {}],
+  ["receipt-pdf:save", {}],
+  ["host:updatePrepared", {}],
+]) {
+  assert(await rejection(channel, payload) === "Unsupported channel", `Unsupported channel leaked: ${channel}`);
+}
+
+const assertFailClosedOrUnwired = async (channel, payload) => {
+  try {
+    const res = await morrow.invoke(channel, payload);
+    assert(
+      res && (res.success === false || res.ok === false),
+      `Credential/destructive boundary did not fail closed: ${channel}`,
+    );
+  } catch (error) {
+    assert(String(error?.message ?? error) === "Unsupported channel", `Unexpected error on ${channel}: ${error?.message ?? error}`);
+  }
+};
+
 for (const [channel, payload] of [
   ["mail:connectImapSmtp", {}],
   ["mail:addAccount", {}],
@@ -355,10 +375,20 @@ for (const [channel, payload] of [
   ["mail:send", {}],
   ["mail:delete", {}],
   ["host:aiTest", {}],
-  ["mail:oauthStatus", {}],
   ["bot:mintGrant", {}],
 ]) {
-  assert(await rejection(channel, payload) === "Unsupported channel", `Credential/destructive boundary leaked: ${channel}`);
+  await assertFailClosedOrUnwired(channel, payload);
+}
+
+try {
+  const oauth = await morrow.invoke("mail:oauthStatus", {});
+  const text = JSON.stringify(oauth);
+  assert(
+    oauth && typeof oauth.success === "boolean" && !/refresh_token|access_token|client_secret/i.test(text),
+    "mail:oauthStatus leaked credential material or invalid envelope",
+  );
+} catch (error) {
+  assert(String(error?.message ?? error) === "Unsupported channel", `Unexpected error on mail:oauthStatus: ${error?.message ?? error}`);
 }
 
 return "Live non-credential Rust IPC handlers passed in WebView2";
