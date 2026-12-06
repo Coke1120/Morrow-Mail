@@ -42,6 +42,15 @@ function run(command, ...args) {
   });
 }
 
+function runCleanDitto(...args) {
+  return execFileSync("/usr/bin/ditto", args, {
+    cwd: ROOT,
+    env: { ...process.env, COPYFILE_DISABLE: "1" },
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+}
+
 function copyFile(source, destination) {
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.copyFileSync(source, destination);
@@ -222,6 +231,9 @@ async function packNativeMacos(options = {}) {
     fs.writeFileSync(plistPath, buildInfoPlist(version), "utf8");
     run("/usr/bin/plutil", "-lint", plistPath);
 
+    // Strip extended attributes/AppleDouble metadata before sealing with ad-hoc codesign.
+    run("/usr/bin/xattr", "-cr", app);
+
     // Sign nested binaries inside-out before sealing the outer .app bundle.
     for (const binPath of binaries) {
       if (path.basename(binPath) === EXECUTABLE_NAME) continue;
@@ -232,7 +244,7 @@ async function packNativeMacos(options = {}) {
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app);
 
     const scratchZip = path.join(scratch, zipName);
-    run("/usr/bin/ditto", "-c", "-k", "--keepParent", "--rsrc", "--extattr", app, scratchZip);
+    runCleanDitto("-c", "-k", "--keepParent", "--norsrc", "--noextattr", app, scratchZip);
 
     fs.mkdirSync(outDir, { recursive: true });
     const zipPath = path.join(outDir, zipName);
@@ -249,7 +261,7 @@ async function packNativeMacos(options = {}) {
       appOutPath = path.join(macAppDir, APP_BUNDLE_NAME);
       fs.rmSync(appOutPath, { recursive: true, force: true });
       fs.mkdirSync(macAppDir, { recursive: true });
-      run("/usr/bin/ditto", "-x", "-k", "--rsrc", "--extattr", zipPath, macAppDir);
+      runCleanDitto("-x", "-k", "--norsrc", "--noextattr", zipPath, macAppDir);
       run("/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", appOutPath);
     }
 

@@ -21,12 +21,14 @@ const {
 const {
   INSTALLED_LAUNCHER,
   PORTABLE_NAME,
+  PRODUCT_NAME,
   SETUP_NAME,
   UNINSTALL_REG_KEY,
   WEBVIEW2_CLIENT_GUID,
+  bakeWindowsCandidateExecutable,
   packNativeWindows,
 } = require("./pack-native-windows");
-const { verifyBundle } = require("../host/update-installer");
+const { extractZip, verifyBundle } = require("../host/update-installer");
 const { macZipName, verifyManifest, validateArtifact } = require("../host/update-manifest");
 
 const ROOT = path.resolve(__dirname, "..");
@@ -150,11 +152,48 @@ async function verifyWindowsContracts(version) {
     "production.nsi must define un.CheckTree reparse-point guard");
   assert.ok(dry.productionNsi.includes("IntOp $1 $1 & 0x410"),
     "production.nsi un.CheckTree must check FILE_ATTRIBUTE_REPARSE_POINT (0x400) | DIRECTORY (0x10)");
+  assert.ok(
+    dry.productionNsi.includes('ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"')
+      && dry.productionNsi.includes('${OrIf} $INSTDIR != "$0"')
+      && dry.productionNsi.includes('${OrIf} $EXEPATH != "$0\\${UNINSTALLER}"')
+      && dry.productionNsi.includes('${OrIf} $0 == "$LOCALAPPDATA"'),
+    "production.nsi un.onInit must verify InstallLocation and executable path before uninstall",
+  );
   assert.ok(dry.productionNsi.includes(UNINSTALL_REG_KEY), "production.nsi must register standard per-user Uninstall key");
   assert.equal(dry.portableNsi.includes("UninstallString"), false, "portable.nsi must not register Uninstall keys");
   assert.equal(dry.portableNsi.includes("morrow-message"), false, "portable.nsi must not hijack morrow-message protocol");
+  assert.ok(
+    dry.portableNsi.includes('SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_FILE", w "$EXEPATH")')
+      && dry.portableNsi.includes('SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_DIR", w "$EXEDIR")'),
+    "portable.nsi must export PORTABLE_EXECUTABLE_FILE and PORTABLE_EXECUTABLE_DIR before launching",
+  );
   assert.ok(dry.portableNsi.includes("$PLUGINSDIR\\portable"), "portable.nsi must extract into per-run temp directory");
-  return { setupName: SETUP_NAME, portableName: PORTABLE_NAME };
+
+  let peVersionBake = "skipped (resedit not installed)";
+  let hasResedit = false;
+  try {
+    require.resolve("pe-library/cjs");
+    require.resolve("resedit/cjs");
+    hasResedit = true;
+  } catch {}
+  if (hasResedit) {
+    const PE = await require("pe-library/cjs").load();
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-win-pe-bake-"));
+    try {
+      const dummyExe = path.join(scratch, INSTALLED_LAUNCHER);
+      fs.writeFileSync(dummyExe, Buffer.from(PE.NtExecutable.createEmpty(true).generate()));
+      await bakeWindowsCandidateExecutable(dummyExe, path.join(ROOT, "build/icon.ico"), {
+        version,
+        productName: PRODUCT_NAME,
+        companyName: "Leo Ho",
+        copyright: "Copyright (c) 2026 Leo Ho / HWL-HK",
+      });
+      peVersionBake = "verified-empty-rt-version";
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+  return { setupName: SETUP_NAME, portableName: PORTABLE_NAME, peVersionBake };
 }
 
 function runNegativeSelfTests() {
@@ -192,9 +231,19 @@ async function verifyMacosGateA(version) {
   const packed = await packNativeMacos({ outDir, version, testManifest: true });
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-macos-gate-a-"));
   try {
+    const zipEntries = execFileSync("/usr/bin/zipinfo", ["-1", packed.zipPath], { encoding: "utf8" })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    for (const entry of zipEntries) {
+      assert.equal(
+        entry.startsWith("__MACOSX/") || path.posix.basename(entry).startsWith("._"),
+        false,
+        `Unexpected AppleDouble/resource-fork entry in macOS ZIP: ${entry}`,
+      );
+    }
+
     const extractDir = path.join(scratch, "extracted");
-    fs.mkdirSync(extractDir, { recursive: true });
-    execFileSync("/usr/bin/ditto", ["-x", "-k", "--rsrc", "--extattr", packed.zipPath, extractDir], { stdio: "inherit" });
+    await extractZip(packed.zipPath, extractDir);
     const extractedApp = path.join(extractDir, APP_BUNDLE_NAME);
 
     await verifyBundle(extractedApp, { version, arch: "arm64", appId: APP_ID });

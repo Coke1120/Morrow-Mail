@@ -167,8 +167,12 @@ SectionEnd
 Function un.onInit
   !insertmacro Init
   ReadRegStr $0 HKCU "\${UNINSTALL_KEY}" "InstallLocation"
-  \${If} $0 != ""
-    StrCpy $INSTDIR "$0"
+  \${If} $0 == ""
+  \${OrIf} $INSTDIR == ""
+  \${OrIf} $0 == "$LOCALAPPDATA"
+  \${OrIf} $INSTDIR != "$0"
+  \${OrIf} $EXEPATH != "$0\\\${UNINSTALLER}"
+    !insertmacro Fail "Refusing to uninstall \${PRODUCT} outside its registered installation directory."
   \${EndIf}
 FunctionEnd
 
@@ -222,13 +226,37 @@ Section "Uninstall"
   Delete "$INSTDIR\\\${UPGRADE_WRITER}"
   Delete "$INSTDIR\\icon.ico"
   Delete "$INSTDIR\\icon.png"
+  \${If} \${Errors}
+    !insertmacro Fail "Could not remove \${PRODUCT} application binaries from $INSTDIR."
+  \${EndIf}
+  ClearErrors
   IfFileExists "$INSTDIR\\app\\." 0 +2
     RMDir /r "$INSTDIR\\app"
+  \${If} \${Errors}
+    !insertmacro Fail "Could not remove \${PRODUCT} application assets from $INSTDIR\\app."
+  \${EndIf}
+  ClearErrors
   IfFileExists "$INSTDIR\\licenses\\." 0 +2
     RMDir /r "$INSTDIR\\licenses"
+  \${If} \${Errors}
+    !insertmacro Fail "Could not remove \${PRODUCT} license notices from $INSTDIR\\licenses."
+  \${EndIf}
+  ClearErrors
   Delete "$INSTDIR\\\${UNINSTALLER}"
+  \${If} \${Errors}
+    !insertmacro Fail "Could not remove \${PRODUCT} uninstaller from $INSTDIR."
+  \${EndIf}
+  ClearErrors
   RMDir "$INSTDIR"
+  \${If} \${Errors}
+    WriteUninstaller "$INSTDIR\\\${UNINSTALLER}"
+    !insertmacro Fail "Could not remove installation directory $INSTDIR because unexpected files remain."
+  \${EndIf}
+  ClearErrors
   DeleteRegKey HKCU "\${UNINSTALL_KEY}"
+  \${If} \${Errors}
+    !insertmacro Fail "Removed \${PRODUCT} files, but could not clear uninstall registry registration."
+  \${EndIf}
 SectionEnd
 `;
 }
@@ -287,6 +315,14 @@ Section "PortableRun"
   File "\${STAGE_DIR}\\icon.png"
   File /r "\${STAGE_DIR}\\app"
   File /r "\${STAGE_DIR}\\licenses"
+  System::Call 'kernel32::SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_FILE", w "$EXEPATH") i.r1'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_DIR", w "$EXEDIR") i.r2'
+  \${If} $1 == 0
+  \${OrIf} $2 == 0
+    MessageBox MB_OK|MB_ICONSTOP "Could not initialize \${PRODUCT} Portable environment." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  \${EndIf}
   \${GetParameters} $R0
   ExecWait '"$PLUGINSDIR\\portable\\\${LAUNCHER}" $R0' $0
   SetErrorLevel $0
@@ -376,6 +412,59 @@ function stageWindowsCandidate({ stageDir, binDir, cargoTargetDir }) {
 }
 
 /**
+ * Embed the application icon and VS_VERSIONINFO into a Cargo-built Windows
+ * executable (creating RT_VERSION if absent) and verify the result.
+ */
+async function bakeWindowsCandidateExecutable(exePath, iconPath, metadata = {}) {
+  const PE = await require("pe-library/cjs").load();
+  const ResEdit = await require("resedit/cjs").load();
+  const { verifyWindowsIcon } = require("./windows-icon");
+
+  const version = metadata.version || "1.0.0";
+  const productName = metadata.productName || PRODUCT_NAME;
+  const companyName = metadata.companyName || "Leo Ho";
+  const copyright = metadata.copyright || "Copyright (c) 2026 Leo Ho / HWL-HK";
+  const quadParts = toWindowsVersionQuad(version).split(".").map(Number);
+
+  const exe = PE.NtExecutable.from(fs.readFileSync(exePath));
+  const res = PE.NtExecutableResource.from(exe);
+  const iconFile = ResEdit.Data.IconFile.from(fs.readFileSync(iconPath));
+
+  ResEdit.Resource.IconGroupEntry.replaceIconsForResource(
+    res.entries,
+    1,
+    1033,
+    iconFile.icons.map((item) => item.data),
+  );
+
+  const existingVi = ResEdit.Resource.VersionInfo.fromEntries(res.entries);
+  const vi = existingVi[0] || ResEdit.Resource.VersionInfo.createEmpty();
+  vi.lang = 1033;
+  vi.fixedInfo.fileOS = ResEdit.Resource.VersionFileOS.NT_WINDOWS32;
+  vi.fixedInfo.fileType = ResEdit.Resource.VersionFileType.Application;
+  vi.setFileVersion(quadParts[0], quadParts[1], quadParts[2], quadParts[3], 1033);
+  vi.setProductVersion(quadParts[0], quadParts[1], quadParts[2], quadParts[3], 1033);
+  vi.setStringValues(
+    { lang: 1033, codepage: 1200 },
+    {
+      CompanyName: companyName,
+      FileDescription: productName,
+      FileVersion: version,
+      InternalName: productName,
+      LegalCopyright: copyright,
+      OriginalFilename: path.basename(exePath),
+      ProductName: productName,
+      ProductVersion: version,
+    },
+  );
+  vi.outputToResourceEntries(res.entries);
+  res.outputResource(exe);
+  fs.writeFileSync(exePath, Buffer.from(exe.generate()));
+
+  await verifyWindowsIcon(exePath, iconPath, { version, productName, companyName });
+}
+
+/**
  * Package native Windows x64 candidate artifacts (Morrow-Mail-Setup.exe,
  * Morrow-Mail-Setup.exe.blockmap, Morrow-Mail.exe Portable, and latest.yml).
  */
@@ -412,17 +501,12 @@ async function packNativeWindows(options = {}) {
     stageWindowsCandidate({ stageDir, binDir: options.binDir, cargoTargetDir });
 
     const launcherPath = path.join(stageDir, INSTALLED_LAUNCHER);
-    try {
-      const { editWindowsIcon } = require("./windows-icon");
-      await editWindowsIcon(launcherPath, iconPath, {
-        version,
-        productName: PRODUCT_NAME,
-        companyName: typeof pkg.author === "object" ? pkg.author.name : pkg.author || "Leo Ho",
-        copyright,
-      });
-    } catch (error) {
-      if (error?.code !== "MODULE_NOT_FOUND") throw error;
-    }
+    await bakeWindowsCandidateExecutable(launcherPath, iconPath, {
+      version,
+      productName: PRODUCT_NAME,
+      companyName: typeof pkg.author === "object" ? pkg.author.name : pkg.author || "Leo Ho",
+      copyright,
+    });
 
     fs.mkdirSync(outDir, { recursive: true });
     const setupPath = path.join(outDir, SETUP_NAME);
@@ -504,6 +588,7 @@ module.exports = {
   WEBVIEW2_CLIENT_GUID,
   WINDOWS_CRATES,
   WIN_TARGET,
+  bakeWindowsCandidateExecutable,
   generatePortableNsis,
   generateProductionNsis,
   packNativeWindows,
