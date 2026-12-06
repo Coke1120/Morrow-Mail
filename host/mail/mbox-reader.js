@@ -33,7 +33,8 @@ async function* lines(handle, start, { check = () => {}, progress = () => {}, li
   try {
     for (;;) {
       check();
-      const chunk = Buffer.allocUnsafe(limits.chunk);
+      const window = executable && limits.chunk === LIMITS.chunk ? MAX_CHUNK : limits.chunk;
+      const chunk = Buffer.allocUnsafe(window);
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
       if (!bytesRead) break;
       position += bytesRead;
