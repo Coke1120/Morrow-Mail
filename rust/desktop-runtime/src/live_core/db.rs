@@ -663,6 +663,88 @@ pub fn handle_list_accounts(
     Ok(json!(out))
 }
 
+fn sqlite_ref_to_json(val: rusqlite::types::ValueRef<'_>) -> Value {
+    use rusqlite::types::ValueRef;
+    match val {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => json!(i),
+        ValueRef::Real(f) => json!(f),
+        ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => Value::Array(bytes.iter().map(|b| json!(b)).collect()),
+    }
+}
+
+/// Read sanitized account rows from `main.accounts` for Spoke crates, supporting both
+/// minimal 4-column test fixtures and full 18-column production schemas.
+pub fn list_spoke_accounts(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+) -> Result<Value, String> {
+    let db = open_mail_db(effects, directory).map_err(|envelope| {
+        let code = envelope["error"]["code"].as_str().unwrap_or("mail_db");
+        let message = envelope["error"]["message"]
+            .as_str()
+            .unwrap_or("Synthetic database is unavailable.");
+        format!("{code}: {message}")
+    })?;
+    let mut stmt = db
+        .prepare("SELECT * FROM main.accounts")
+        .map_err(|_| "mail_db: Accounts query failed.".to_owned())?;
+    let columns: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let mut rows = stmt
+        .query([])
+        .map_err(|_| "mail_db: Accounts query failed.".to_owned())?;
+    let mut records: Vec<(i64, String, Value)> = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|_| "mail_db: Accounts query failed.".to_owned())?
+    {
+        let mut map = serde_json::Map::new();
+        for (idx, col) in columns.iter().enumerate() {
+            let value = sqlite_ref_to_json(
+                row.get_ref(idx)
+                    .map_err(|_| "mail_db: Accounts query failed.".to_owned())?,
+            );
+            map.insert(col.clone(), value);
+        }
+        let get_or_null = |key: &str| map.get(key).cloned().unwrap_or(Value::Null);
+        let non_empty_str_or = |key: &str, default: &str| -> Value {
+            match map.get(key).and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => Value::String(s.to_owned()),
+                _ => Value::String(default.to_owned()),
+            }
+        };
+        let created_at = map.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+        let id_val = get_or_null("id");
+        let sort_id = id_val.as_str().unwrap_or_default().to_owned();
+        let entry = json!({
+            "id": id_val,
+            "email": get_or_null("email"),
+            "username": get_or_null("username"),
+            "profile": get_or_null("profile"),
+            "label": get_or_null("label"),
+            "display_name": get_or_null("display_name"),
+            "auth_kind": non_empty_str_or("auth_kind", "password"),
+            "mail_transport": non_empty_str_or("mail_transport", "imap"),
+            "gmail_generation": get_or_null("gmail_generation"),
+            "imap_host": get_or_null("imap_host"),
+            "imap_port": get_or_null("imap_port"),
+            "imap_tls": get_or_null("imap_tls"),
+            "smtp_host": get_or_null("smtp_host"),
+            "smtp_port": get_or_null("smtp_port"),
+            "smtp_tls": get_or_null("smtp_tls"),
+            "delimiter": non_empty_str_or("delimiter", "/"),
+            "auth_error": get_or_null("auth_error"),
+            "created_at": created_at,
+        });
+        records.push((created_at, sort_id, entry));
+    }
+    records.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(Value::Array(
+        records.into_iter().map(|(_, _, entry)| entry).collect(),
+    ))
+}
+
 pub fn handle_list_from_cache(
     effects: &dyn PlatformEffects,
     directory: &Path,

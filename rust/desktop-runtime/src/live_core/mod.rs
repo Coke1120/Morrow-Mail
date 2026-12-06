@@ -126,12 +126,20 @@ pub enum ClipboardOutput {
     NativePasteboard(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalUrlOutput {
+    Recorded,
+    NativeBrowser(String),
+}
+
 pub trait PlatformEffects {
     fn platform_tag(&self) -> &'static str;
     fn update_nonce_prefix(&self) -> &'static str;
     fn manual_update_message(&self) -> &'static str;
     fn write_clipboard(&mut self, text: &str) -> Result<ClipboardOutput, String>;
     fn smoke_clipboard_text(&self) -> Option<&str>;
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String>;
+    fn smoke_external_urls(&self) -> &[String];
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf>;
     fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File>;
     fn read_secret(&self, account: &str) -> Result<Option<String>, String>;
@@ -322,6 +330,10 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub fn smoke_clipboard_text(&self) -> Option<&str> {
         self.effects.smoke_clipboard_text()
+    }
+
+    pub fn smoke_external_urls(&self) -> &[String] {
+        self.effects.smoke_external_urls()
     }
 
     pub fn secrets_service(&self) -> &str {

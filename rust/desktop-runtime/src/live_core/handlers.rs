@@ -7,7 +7,10 @@ use morrow_compose_assist::{
     validate_summary, Mail, Summary,
 };
 use morrow_ipc_dispatcher::{
-    domain, normalize_error, session::WindowKey, spoke::SpokeHost, Window,
+    domain, normalize_error,
+    session::WindowKey,
+    spoke::{validate_external_url, SpokeHost},
+    Window,
 };
 use morrow_receipt_pdf::local_link;
 use morrow_updater_policy::quiescence;
@@ -17,13 +20,14 @@ use serde_json::{json, Value};
 use crate::{mail_list_table, private_checklist, settings};
 
 use super::{
-    db, ClipboardOutput, LiveCore, PlatformEffects, SummaryPlan, CHECKLISTS_FILE,
-    LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    db, ClipboardOutput, ExternalUrlOutput, LiveCore, PlatformEffects, SummaryPlan,
+    CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
 };
 
-struct CoreSpokeHost<'a, E: PlatformEffects> {
-    core: &'a mut LiveCore<E>,
-    window: Window,
+pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
+    pub(super) core: &'a mut LiveCore<E>,
+    pub(super) window: Window,
+    pub(super) pending_external_url: Option<String>,
 }
 
 impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
@@ -57,6 +61,21 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
 
     fn diagnostics_note(&mut self, stage: &str, message: &str) {
         self.core.push_debug_line(stage, message);
+    }
+
+    fn list_accounts(&self) -> Result<Value, String> {
+        db::list_spoke_accounts(&self.core.effects, &self.core.directory)
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<(), String> {
+        let validated = validate_external_url(url)?;
+        match self.core.effects.open_external_url(validated)? {
+            ExternalUrlOutput::Recorded => {}
+            ExternalUrlOutput::NativeBrowser(external) => {
+                self.pending_external_url = Some(external);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -379,7 +398,7 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
     }
 }
 
-type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
+pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
 
 fn dispatch_spoke<E: PlatformEffects>(
     core: &mut LiveCore<E>,
@@ -387,7 +406,11 @@ fn dispatch_spoke<E: PlatformEffects>(
     channel: &str,
     payload: &Value,
 ) -> Option<Value> {
-    let mut host = CoreSpokeHost { core, window };
+    let mut host = CoreSpokeHost {
+        core,
+        window,
+        pending_external_url: None,
+    };
     let dispatches: [SpokeDispatch; 13] = [
         morrow_mbox_archive::ipc::dispatch,
         morrow_attachment_store::ipc::dispatch,
@@ -403,9 +426,23 @@ fn dispatch_spoke<E: PlatformEffects>(
         morrow_calendar_dates::ipc::dispatch,
         morrow_bot_server::ipc::dispatch,
     ];
+    dispatch_spoke_with(&mut host, &dispatches, channel, payload)
+}
+
+pub(super) fn dispatch_spoke_with<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    dispatches: &[SpokeDispatch],
+    channel: &str,
+    payload: &Value,
+) -> Option<Value> {
     for handler in dispatches {
-        if let Some(reply) = handler(&mut host, channel, payload) {
-            core.live_reads += 1;
+        if let Some(mut reply) = handler(host, channel, payload) {
+            if let Some(url) = host.pending_external_url.take() {
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.entry("externalUrl").or_insert(Value::String(url));
+                }
+            }
+            host.core.live_reads += 1;
             return Some(reply);
         }
     }
