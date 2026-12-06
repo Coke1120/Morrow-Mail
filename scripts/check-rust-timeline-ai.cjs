@@ -184,7 +184,13 @@ async function main() {
   for (let index = 0; index < outputs.length; index++) {
     assert.deepEqual(outputs[index], expected[index], `${requests[index].op} fixture ${index + 1}`);
   }
-  console.log(`Rust timeline and AI preprocessing matched ${outputs.length} Node fixtures.`);
+  const unit = spawnSync(process.env.CARGO || "cargo", ["test", "--locked", "--offline",
+    "--manifest-path", manifest, "ipc::tests"], {
+    encoding: "utf8", timeout: 120_000,
+  });
+  if (unit.error) throw unit.error;
+  assert.equal(unit.status, 0, unit.stderr || unit.stdout);
+  console.log(`Rust timeline and AI preprocessing matched ${outputs.length} Node fixtures and verified 11 timeline:* IPC channels.`);
 }
 
 main().catch(error => {
