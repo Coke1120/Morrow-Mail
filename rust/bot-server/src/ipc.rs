@@ -10,30 +10,36 @@ use std::path::PathBuf;
 /// Handles IPC channels owned by this domain spoke.
 /// Returns `None` when the channel belongs elsewhere or is not yet migrated.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
-    if host.window() != Window::Main {
+    if !is_bot_channel(channel) {
         return None;
+    }
+    if host.window() != Window::Main {
+        return Some(wrap_live_result(Err(error_envelope(
+            "bot",
+            "Bot access is managed only from Morrow Settings.",
+        ))));
     }
 
     let profile_dir = match require_profile_dir(host) {
         Ok(dir) => dir,
         Err(msg) => {
-            return is_bot_channel(channel)
-                .then(|| wrap_live_result(Err(error_envelope("bot", &msg))));
+            return Some(wrap_live_result(Err(error_envelope("bot", &msg))));
         }
     };
 
     let result = match channel {
-        "bot:setupText" => manage::setup_text(&profile_dir, payload),
-        "bot:setEnabled" => manage::set_enabled(&profile_dir, payload),
-        "bot:setServeHost" => manage::set_serve_host(&profile_dir, payload),
-        "bot:mintGrant" => manage::mint_grant(&profile_dir, payload),
+        "bot:getAccess" => Ok(manage::snapshot(host, &profile_dir)),
+        "bot:setupText" => manage::setup_text(host, &profile_dir, payload),
+        "bot:setEnabled" => manage::set_enabled(host, &profile_dir, payload),
+        "bot:setServeHost" => manage::set_serve_host(host, &profile_dir, payload),
+        "bot:mintGrant" => manage::mint_grant(host, &profile_dir, payload),
         "bot:configureProactive" => manage::configure_proactive(host, &profile_dir, payload),
-        "bot:rotateGrant" => manage::rotate_grant(&profile_dir, payload),
+        "bot:rotateGrant" => manage::rotate_grant(host, &profile_dir, payload),
         "bot:revokeGrant" => manage::revoke_or_delete_grant(host, &profile_dir, payload, false),
         "bot:deleteGrant" => manage::revoke_or_delete_grant(host, &profile_dir, payload, true),
-        "bot:probeServe" => Ok(manage::probe_serve(&profile_dir)),
+        "bot:probeServe" => Ok(manage::probe_serve(host, &profile_dir)),
         "bot:draftComposeSeed" => manage::draft_compose_seed(&profile_dir, payload),
-        "bot:dismissDraftProposal" => manage::dismiss_draft_proposal(&profile_dir, payload),
+        "bot:dismissDraftProposal" => manage::dismiss_draft_proposal(host, &profile_dir, payload),
         _ => return None,
     };
 
@@ -46,7 +52,8 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
 fn is_bot_channel(channel: &str) -> bool {
     matches!(
         channel,
-        "bot:setupText"
+        "bot:getAccess"
+            | "bot:setupText"
             | "bot:setEnabled"
             | "bot:setServeHost"
             | "bot:mintGrant"
@@ -69,6 +76,7 @@ fn require_profile_dir(host: &dyn SpokeHost) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use morrow_ipc_dispatcher::spoke::HttpsProbeTransport;
     use rusqlite::Connection;
     use serde_json::json;
     use std::{
@@ -114,6 +122,9 @@ mod tests {
         profile: PathBuf,
         window: Window,
         secrets: HashMap<String, String>,
+        accounts: Option<Result<Value, String>>,
+        probe_transport: Option<HttpsProbeTransport>,
+        last_probe: Option<(String, u64, usize)>,
     }
 
     impl TestHost {
@@ -122,6 +133,9 @@ mod tests {
                 profile: profile.to_path_buf(),
                 window,
                 secrets: HashMap::new(),
+                accounts: None,
+                probe_transport: None,
+                last_probe: None,
             }
         }
 
@@ -153,6 +167,25 @@ mod tests {
             Ok(self.secrets.remove(account).is_some())
         }
         fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn list_accounts(&self) -> Result<Value, String> {
+            match &self.accounts {
+                Some(res) => res.clone(),
+                None => Err("Account listing unavailable in stub host".to_owned()),
+            }
+        }
+        fn probe_https_get(
+            &mut self,
+            endpoint: &str,
+            timeout_ms: u64,
+            max_bytes: usize,
+        ) -> HttpsProbeTransport {
+            self.last_probe = Some((endpoint.to_owned(), timeout_ms, max_bytes));
+            self.probe_transport
+                .clone()
+                .unwrap_or(HttpsProbeTransport::Failed {
+                    reason: "unreachable",
+                })
+        }
     }
 
     #[test]
@@ -394,15 +427,194 @@ mod tests {
         )
         .unwrap();
 
-        let snap = manage::snapshot(&profile.0);
+        let snap = manage::snapshot(&TestHost::new(&profile.0, Window::Main), &profile.0);
         let audit = snap["audit"].as_array().unwrap();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0]["auditId"], "a1");
 
         let mut reader = TestHost::new(&profile.0, Window::Reader);
-        assert!(dispatch(&mut reader, "bot:setEnabled", &json!({ "enabled": false })).is_none());
+        let reader_denied = dispatch(&mut reader, "bot:setEnabled", &json!({ "enabled": false }))
+            .expect("bot channel in non-main window must fail closed");
+        assert_eq!(reader_denied["value"]["success"], false);
+        assert_eq!(reader_denied["value"]["error"]["code"], "bot");
+        assert_eq!(
+            reader_denied["value"]["error"]["message"],
+            "Bot access is managed only from Morrow Settings."
+        );
+        let reader_get_access = dispatch(&mut reader, "bot:getAccess", &Value::Null)
+            .expect("bot:getAccess in non-main window must fail closed");
+        assert_eq!(reader_get_access["value"]["success"], false);
+        assert_eq!(reader_get_access["value"]["error"]["code"], "bot");
+        assert!(dispatch(&mut reader, "mail:listMessages", &Value::Null).is_none());
 
         let mut main_host = TestHost::new(&profile.0, Window::Main);
         assert!(dispatch(&mut main_host, "bot:unknownChannel", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn get_access_maps_spoke_host_accounts_without_direct_sqlite() {
+        let profile = TempProfile::new("spoke-accounts");
+        fs::remove_file(profile.0.join("mail.sqlite")).unwrap();
+
+        let mut host = TestHost::new(&profile.0, Window::Main);
+        host.accounts = Some(Ok(json!([
+            { "id": "acct-a", "email": "a@example.invalid", "display_name": "Work A", "label": "Ignored" },
+            { "id": "acct-b", "email": "b@example.invalid", "display_name": null, "label": "Fallback Label" }
+        ])));
+
+        let access = host.call("bot:getAccess", Value::Null);
+        assert_eq!(access["value"]["success"], true);
+        assert_eq!(access["value"]["data"]["bindHost"], "127.0.0.1");
+        assert_eq!(access["value"]["data"]["port"], 47831);
+        assert_eq!(
+            access["value"]["data"]["accounts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            access["value"]["data"]["accounts"][0]["accountId"],
+            "acct-a"
+        );
+        assert_eq!(
+            access["value"]["data"]["accounts"][0]["displayName"],
+            "Work A"
+        );
+        assert_eq!(
+            access["value"]["data"]["accounts"][1]["accountId"],
+            "acct-b"
+        );
+        assert_eq!(
+            access["value"]["data"]["accounts"][1]["displayName"],
+            "Fallback Label"
+        );
+
+        let minted = host.call(
+            "bot:mintGrant",
+            json!({
+                "label": "Via SpokeHost",
+                "platform": "grok_bot",
+                "accountIds": ["acct-a"],
+            }),
+        );
+        assert_eq!(minted["value"]["success"], true);
+        assert_eq!(
+            minted["value"]["data"]["access"]["accounts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn probe_serve_classifies_transport_failures_morrow_gateway_and_foreign_titles() {
+        let profile = TempProfile::new("probe-classify");
+        let mut host = TestHost::new(&profile.0, Window::Main);
+
+        for unsafe_host in [
+            "localhost:8443",
+            "box.localhost",
+            "printer.local",
+            "127.0.0.1:8443",
+            "999.1.1.1",
+            "singlelabel",
+        ] {
+            host.call("bot:setServeHost", json!({ "serveHost": unsafe_host }));
+            let unsafe_res = host.call("bot:probeServe", Value::Null);
+            assert_eq!(
+                unsafe_res["value"]["data"]["reason"], "unsafe",
+                "failed for {unsafe_host}"
+            );
+            assert!(
+                host.last_probe.is_none(),
+                "unsafe host must never invoke probe_https_get"
+            );
+        }
+
+        host.call(
+            "bot:setServeHost",
+            json!({ "serveHost": "mba.tailnet.ts.net:443" }),
+        );
+        host.probe_transport = Some(HttpsProbeTransport::Failed { reason: "tls" });
+        let tls_fail = host.call("bot:probeServe", Value::Null);
+        assert_eq!(tls_fail["value"]["data"]["state"], "not_checked");
+        assert_eq!(tls_fail["value"]["data"]["reason"], "tls");
+        assert_eq!(
+            host.last_probe.as_ref().unwrap(),
+            &(
+                "https://mba.tailnet.ts.net/api/bot/v1/call".to_owned(),
+                5000,
+                8192
+            )
+        );
+
+        host.probe_transport = Some(HttpsProbeTransport::Failed { reason: "timeout" });
+        let timeout_fail = host.call("bot:probeServe", Value::Null);
+        assert_eq!(timeout_fail["value"]["data"]["reason"], "timeout");
+
+        host.probe_transport = Some(HttpsProbeTransport::Response {
+            status_code: 401,
+            body: json!({
+                "apiVersion": "1.0",
+                "ok": false,
+                "error": { "code": "UNAUTHENTICATED", "message": "Auth required" },
+                "meta": { "source": "host" }
+            })
+            .to_string(),
+        });
+        let morrow_ok = host.call("bot:probeServe", Value::Null);
+        assert_eq!(morrow_ok["value"]["data"]["state"], "morrow");
+        assert_eq!(morrow_ok["value"]["data"]["statusCode"], 401);
+        assert_eq!(morrow_ok["value"]["data"]["snippet"], "HTTP 401");
+
+        host.probe_transport = Some(HttpsProbeTransport::Response {
+            status_code: 502,
+            body: "<html><title>502 Bad Gateway</title></html>".to_owned(),
+        });
+        let gateway = host.call("bot:probeServe", Value::Null);
+        assert_eq!(gateway["value"]["data"]["state"], "not_checked");
+        assert_eq!(gateway["value"]["data"]["reason"], "inconclusive");
+        assert_eq!(
+            gateway["value"]["data"]["snippet"],
+            "HTTP 502 · 502 Bad Gateway"
+        );
+
+        host.probe_transport = Some(HttpsProbeTransport::Response {
+            status_code: 503,
+            body: "   ".to_owned(),
+        });
+        let blank_5xx = host.call("bot:probeServe", Value::Null);
+        assert_eq!(blank_5xx["value"]["data"]["state"], "not_checked");
+        assert_eq!(blank_5xx["value"]["data"]["reason"], "inconclusive");
+        assert_eq!(blank_5xx["value"]["data"]["snippet"], "HTTP 503");
+
+        host.probe_transport = Some(HttpsProbeTransport::Response {
+            status_code: 200,
+            body: "<title>Bearer secret token title</title>".to_owned(),
+        });
+        let redacted_foreign = host.call("bot:probeServe", Value::Null);
+        assert_eq!(redacted_foreign["value"]["data"]["state"], "foreign");
+        assert_eq!(redacted_foreign["value"]["data"]["snippet"], "HTTP 200");
+
+        host.probe_transport = Some(HttpsProbeTransport::Response {
+            status_code: 200,
+            body: "<title>Other &amp; App</title>".to_owned(),
+        });
+        let foreign = host.call("bot:probeServe", Value::Null);
+        assert_eq!(foreign["value"]["data"]["state"], "foreign");
+        assert_eq!(
+            foreign["value"]["data"]["snippet"],
+            "HTTP 200 · Other & App"
+        );
+
+        host.probe_transport = Some(HttpsProbeTransport::Response {
+            status_code: 302,
+            body: String::new(),
+        });
+        let redirect = host.call("bot:probeServe", Value::Null);
+        assert_eq!(redirect["value"]["data"]["state"], "foreign");
+        assert_eq!(redirect["value"]["data"]["snippet"], "HTTP 302");
     }
 }

@@ -306,7 +306,7 @@ async function main() {
     path.join(root, "rust/morrow-mcp-native/Cargo.toml"), "--target-dir", target], { stdio: "inherit" });
   execFileSync("cargo", ["check", "--offline", "--locked", "--manifest-path",
     path.join(root, "rust/desktop-runtime/Cargo.toml"), "--target-dir", target], { stdio: "inherit" });
-  console.log("Rust bot-server IPC spoke (11 channels), clippy, morrow-mcp-native build, and desktop-runtime check passed.");
+  console.log("Rust bot-server IPC spoke (12 channels), clippy, morrow-mcp-native build, and desktop-runtime check passed.");
 }
 
 main().catch(error => {

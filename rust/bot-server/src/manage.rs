@@ -1,4 +1,5 @@
-use morrow_ipc_dispatcher::spoke::SpokeHost;
+use crate::{is_known_error_code, API_VERSION};
+use morrow_ipc_dispatcher::spoke::{validate_external_url, HttpsProbeTransport, SpokeHost};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -6,10 +7,10 @@ use std::{
     collections::{BTreeSet, HashSet},
     fs::{self, OpenOptions},
     io::Write,
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    net::Ipv4Addr,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -24,6 +25,8 @@ const AUDIT_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 const DEFAULT_EXPIRY_DAYS: i64 = 7;
 const MAX_EXPIRY_DAYS: i64 = 30;
 const MAX_ACCOUNTS: usize = 5;
+const PROBE_TIMEOUT_MS: u64 = 5000;
+const PROBE_MAX_BYTES: usize = 8192;
 
 const DEFAULT_CAPABILITIES: [&str; 4] = [
     "accounts.read",
@@ -529,9 +532,29 @@ fn marker_json() -> String {
     json!({ SERVE_CAPABILITY: [{ "readBridge": true }] }).to_string()
 }
 
-fn list_mail_accounts(profile_dir: &Path) -> Vec<Value> {
+fn list_mail_accounts(host: &dyn SpokeHost, profile_dir: &Path) -> Vec<Value> {
+    if let Ok(Value::Array(rows)) = host.list_accounts() {
+        return rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = row["id"].as_str()?.to_owned();
+                let email = row["email"].as_str().unwrap_or_default().to_owned();
+                let display_name = row["display_name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| row["label"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                Some(json!({
+                    "accountId": id,
+                    "email": email,
+                    "displayName": display_name,
+                }))
+            })
+            .collect();
+    }
     let mail_db = profile_dir.join("mail.sqlite");
-    if !mail_db.exists() {
+    if !fs::symlink_metadata(&mail_db).is_ok_and(|m| m.is_file()) {
         return Vec::new();
     }
     let Ok(conn) = Connection::open_with_flags(&mail_db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
@@ -553,9 +576,18 @@ fn list_mail_accounts(profile_dir: &Path) -> Vec<Value> {
     rows.filter_map(Result::ok).collect()
 }
 
-fn account_exists_in_mail_db(profile_dir: &Path, account_id: &str) -> Result<bool, String> {
+fn account_exists_in_mail_db(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    account_id: &str,
+) -> Result<bool, String> {
+    if let Ok(Value::Array(rows)) = host.list_accounts() {
+        return Ok(rows
+            .iter()
+            .any(|row| row["id"].as_str() == Some(account_id)));
+    }
     let mail_db = profile_dir.join("mail.sqlite");
-    if !mail_db.exists() {
+    if !fs::symlink_metadata(&mail_db).is_ok_and(|m| m.is_file()) {
         return Err(bot_err("Morrow mail storage is not open."));
     }
     let conn = Connection::open_with_flags(&mail_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -704,7 +736,7 @@ fn drafts_list_local(profile_dir: &Path) -> (bool, Vec<Value>) {
     (true, rows)
 }
 
-pub(crate) fn snapshot(profile_dir: &Path) -> Value {
+pub(crate) fn snapshot(host: &dyn SpokeHost, profile_dir: &Path) -> Value {
     let loaded = load_store(profile_dir);
     let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     let today = today_utc();
@@ -766,7 +798,7 @@ pub(crate) fn snapshot(profile_dir: &Path) -> Value {
             "minimumNodeMajor": 20,
             "remoteMcp": false,
         },
-        "accounts": list_mail_accounts(profile_dir),
+        "accounts": list_mail_accounts(host, profile_dir),
         "grants": grants,
         "platforms": {
             "grok_bot": "Grok Bot",
@@ -782,7 +814,11 @@ pub(crate) fn snapshot(profile_dir: &Path) -> Value {
     })
 }
 
-pub(crate) fn set_enabled(profile_dir: &Path, payload: &Value) -> Result<Value, String> {
+pub(crate) fn set_enabled(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    payload: &Value,
+) -> Result<Value, String> {
     let enabled = payload["enabled"]
         .as_bool()
         .ok_or_else(|| bot_err("Say whether the bridge is on."))?;
@@ -795,22 +831,26 @@ pub(crate) fn set_enabled(profile_dir: &Path, payload: &Value) -> Result<Value, 
     }
     store["enabled"] = Value::Bool(enabled);
     save_store(profile_dir, &store)?;
-    Ok(snapshot(profile_dir))
+    Ok(snapshot(host, profile_dir))
 }
 
-pub(crate) fn set_serve_host(profile_dir: &Path, payload: &Value) -> Result<Value, String> {
-    let host = payload["serveHost"]
+pub(crate) fn set_serve_host(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    payload: &Value,
+) -> Result<Value, String> {
+    let serve_host = payload["serveHost"]
         .as_str()
         .map(str::trim)
         .unwrap_or("")
         .to_ascii_lowercase();
-    if host.len() > 253 {
+    if serve_host.len() > 253 {
         return Err(bot_err("That Serve host is too long."));
     }
-    if !host.is_empty() {
-        let (name_part, port_part) = match host.rsplit_once(':') {
+    if !serve_host.is_empty() {
+        let (name_part, port_part) = match serve_host.rsplit_once(':') {
             Some((n, p)) => (n, Some(p)),
-            None => (host.as_str(), None),
+            None => (serve_host.as_str(), None),
         };
         if name_part.is_empty()
             || !name_part
@@ -829,22 +869,26 @@ pub(crate) fn set_serve_host(profile_dir: &Path, payload: &Value) -> Result<Valu
         }
         // Reject wildcards/dot anomalies and any non-loopback raw IPv4 bind address (e.g. 0.0.0.0, 192.168.x.x).
         let is_raw_ipv4 = name_part.parse::<Ipv4Addr>().is_ok();
-        if host.starts_with('.')
-            || host.contains("..")
-            || host.contains('*')
-            || host.starts_with("0.0.0.0")
+        if serve_host.starts_with('.')
+            || serve_host.contains("..")
+            || serve_host.contains('*')
+            || serve_host.starts_with("0.0.0.0")
             || (is_raw_ipv4 && name_part != "127.0.0.1")
         {
             return Err(bot_err("That Serve host is not allowed."));
         }
     }
     let mut store = ensure_store(profile_dir)?;
-    store["serveHost"] = Value::String(host);
+    store["serveHost"] = Value::String(serve_host);
     save_store(profile_dir, &store)?;
-    Ok(snapshot(profile_dir))
+    Ok(snapshot(host, profile_dir))
 }
 
-pub(crate) fn mint_grant(profile_dir: &Path, payload: &Value) -> Result<Value, String> {
+pub(crate) fn mint_grant(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    payload: &Value,
+) -> Result<Value, String> {
     let label = payload["label"].as_str().map(str::trim).unwrap_or("");
     if label.is_empty() || label.encode_utf16().count() > 60 {
         return Err(bot_err("Name the client in 1 to 60 characters."));
@@ -863,7 +907,7 @@ pub(crate) fn mint_grant(profile_dir: &Path, payload: &Value) -> Result<Value, S
     let expiry = parse_expiry(&payload["expiry"])?;
 
     for id in &account_ids {
-        if !account_exists_in_mail_db(profile_dir, id)? {
+        if !account_exists_in_mail_db(host, profile_dir, id)? {
             return Err(bot_err("Choose a connected account."));
         }
     }
@@ -905,11 +949,15 @@ pub(crate) fn mint_grant(profile_dir: &Path, payload: &Value) -> Result<Value, S
     Ok(json!({
         "secret": secret,
         "grant": pub_g,
-        "access": snapshot(profile_dir),
+        "access": snapshot(host, profile_dir),
     }))
 }
 
-pub(crate) fn rotate_grant(profile_dir: &Path, payload: &Value) -> Result<Value, String> {
+pub(crate) fn rotate_grant(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    payload: &Value,
+) -> Result<Value, String> {
     let client_id = payload["clientId"].as_str().unwrap_or("");
     let mut store = ensure_store(profile_dir)?;
     let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
@@ -934,7 +982,7 @@ pub(crate) fn rotate_grant(profile_dir: &Path, payload: &Value) -> Result<Value,
     Ok(json!({
         "secret": secret,
         "grant": pub_g,
-        "access": snapshot(profile_dir),
+        "access": snapshot(host, profile_dir),
     }))
 }
 
@@ -979,7 +1027,7 @@ pub(crate) fn revoke_or_delete_grant(
     if let Some(secret_key) = proactive_secret_key {
         let _ = host.delete_secret(&secret_key);
     }
-    Ok(snapshot(profile_dir))
+    Ok(snapshot(host, profile_dir))
 }
 
 pub(crate) fn configure_proactive(
@@ -1011,7 +1059,7 @@ pub(crate) fn configure_proactive(
         }
         g["revision"] = json!(g["revision"].as_i64().unwrap_or(1) + 1);
         save_store(profile_dir, &store)?;
-        return Ok(snapshot(profile_dir));
+        return Ok(snapshot(host, profile_dir));
     }
 
     let enabled = payload["enabled"].as_bool().ok_or_else(|| {
@@ -1088,7 +1136,7 @@ pub(crate) fn configure_proactive(
         ));
     }
     for id in &account_ids {
-        if !account_exists_in_mail_db(profile_dir, id)? {
+        if !account_exists_in_mail_db(host, profile_dir, id)? {
             return Err(bot_err("Select connected mailboxes."));
         }
     }
@@ -1165,10 +1213,216 @@ pub(crate) fn configure_proactive(
     if !old_key.is_empty() && old_key != new_key {
         let _ = host.delete_secret(&old_key);
     }
-    Ok(snapshot(profile_dir))
+    Ok(snapshot(host, profile_dir))
 }
 
-pub(crate) fn probe_serve(profile_dir: &Path) -> Value {
+fn serve_host_parts(raw: &str) -> Option<(&str, Option<u16>)> {
+    if let Some((name, port_str)) = raw.split_once(':') {
+        let valid_port = (1..=5).contains(&port_str.len())
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|port| port >= 1);
+        if !valid_port {
+            return None;
+        }
+        return Some((name, port_str.parse::<u16>().ok()));
+    }
+    Some((raw, None))
+}
+
+fn is_dotted_ipv4_digits(name: &str) -> bool {
+    let mut count = 0usize;
+    for part in name.split('.') {
+        count += 1;
+        if !(1..=3).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    count == 4
+}
+
+fn safe_serve_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.contains('.')
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name != "localhost"
+        && !name.ends_with(".localhost")
+        && !name.ends_with(".local")
+        && name.parse::<Ipv4Addr>().is_err()
+        && !is_dotted_ipv4_digits(name)
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+}
+
+fn looks_like_morrow(value: Option<&Value>) -> bool {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return false;
+    };
+    if obj.get("apiVersion").and_then(Value::as_str) != Some(API_VERSION)
+        || obj.get("ok").and_then(Value::as_bool) != Some(false)
+    {
+        return false;
+    }
+    let Some(code) = obj
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    if !is_known_error_code(code) {
+        return false;
+    }
+    obj.get("meta")
+        .and_then(|m| m.get("source"))
+        .and_then(Value::as_str)
+        == Some("host")
+}
+
+fn extract_title(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut idx = 0usize;
+    while idx + 6 <= bytes.len() {
+        if body.is_char_boundary(idx) && bytes[idx..idx + 6].eq_ignore_ascii_case(b"<title") {
+            let after_tag = idx + 6;
+            if after_tag == bytes.len()
+                || matches!(bytes[after_tag], b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+            {
+                let Some(gt_rel) = body[after_tag..].find('>') else {
+                    break;
+                };
+                let content_start = after_tag + gt_rel + 1;
+                let rest = &body[content_start..];
+                let mut inner_len = 0usize;
+                let mut units = 0usize;
+                let mut hit_lt = false;
+                for ch in rest.chars() {
+                    if ch == '<' {
+                        hit_lt = true;
+                        break;
+                    }
+                    let u = ch.len_utf16();
+                    if units + u > 200 {
+                        break;
+                    }
+                    units += u;
+                    inner_len += ch.len_utf8();
+                }
+                if hit_lt
+                    && rest.as_bytes()[inner_len..].len() >= 8
+                    && rest.as_bytes()[inner_len..inner_len + 8].eq_ignore_ascii_case(b"</title>")
+                {
+                    return rest[..inner_len]
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&#39;", "'")
+                        .replace("&apos;", "'");
+                }
+            }
+        }
+        idx += 1;
+    }
+    String::new()
+}
+
+fn clean_title(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\u{0000}'..='\u{001f}' | '\u{007f}') {
+            normalized.push(' ');
+        } else {
+            normalized.push(ch);
+        }
+    }
+    let text = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text.encode_utf16().count() > 80 {
+        return String::new();
+    }
+    let lower = text.to_ascii_lowercase();
+    if ["bearer", "mmb_v1_", "password", "secret", "token"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return String::new();
+    }
+    let allowed = text.chars().all(|ch| {
+        ch.is_alphabetic()
+            || ch.is_numeric()
+            || matches!(
+                ch,
+                ' ' | '.' | ',' | ':' | ';' | '\'' | '"' | '(' | ')' | '&' | '+' | '/' | '_' | '-'
+            )
+    });
+    if allowed {
+        text
+    } else {
+        String::new()
+    }
+}
+
+fn is_gateway_title(title: &str) -> bool {
+    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        collapsed.to_ascii_lowercase().as_str(),
+        "bad gateway"
+            | "502 bad gateway"
+            | "503 service unavailable"
+            | "504 gateway timeout"
+            | "service unavailable"
+            | "gateway timeout"
+    )
+}
+
+fn safe_status(status_code: u16) -> String {
+    format!("HTTP {status_code}")
+}
+
+fn safe_snippet(status_code: u16, title: &str) -> String {
+    let status = safe_status(status_code);
+    let cleaned = clean_title(title);
+    if cleaned.is_empty() {
+        status
+    } else {
+        format!("{status} · {cleaned}")
+    }
+}
+
+fn classify_probe_response(status_code: u16, body: &str) -> (&'static str, &'static str, String) {
+    if (300..400).contains(&status_code) {
+        return ("foreign", "", safe_status(status_code));
+    }
+    let trimmed = body.trim();
+    let parsed = if trimmed.starts_with('{') {
+        serde_json::from_str::<Value>(trimmed).ok()
+    } else {
+        None
+    };
+    if looks_like_morrow(parsed.as_ref()) {
+        return ("morrow", "", safe_status(status_code));
+    }
+    let title = extract_title(body);
+    if !title.is_empty() && is_gateway_title(&title) {
+        return (
+            "not_checked",
+            "inconclusive",
+            safe_snippet(status_code, &title),
+        );
+    }
+    if status_code >= 500
+        && title.is_empty()
+        && trimmed.encode_utf16().count() < 200
+        && parsed.is_none()
+    {
+        return ("not_checked", "inconclusive", safe_status(status_code));
+    }
+    ("foreign", "", safe_snippet(status_code, &title))
+}
+
+pub(crate) fn probe_serve(host: &mut dyn SpokeHost, profile_dir: &Path) -> Value {
     let raw = load_store(profile_dir)
         .store
         .and_then(|s| s["serveHost"].as_str().map(str::to_owned))
@@ -1187,25 +1441,26 @@ pub(crate) fn probe_serve(profile_dir: &Path) -> Value {
             "commands": commands,
         });
     }
-    let (name_part, port_opt) = match raw.rsplit_once(':') {
-        Some((n, p)) => (n, p.parse::<u16>().ok()),
-        None => (raw.as_str(), None),
+    let Some((name_part, port_opt)) = serve_host_parts(&raw) else {
+        return json!({
+            "state": "not_checked",
+            "reason": "unsafe",
+            "serveHost": raw,
+            "statusCode": Value::Null,
+            "snippet": "",
+            "endpoint": "",
+            "commands": commands,
+        });
     };
-    let is_safe_name = !name_part.is_empty()
-        && name_part.contains('.')
-        && !name_part.starts_with('.')
-        && !name_part.ends_with('.')
-        && !name_part.contains("..")
-        && name_part != "localhost"
-        && !name_part.ends_with(".localhost")
-        && !name_part.ends_with(".local")
-        && name_part.parse::<Ipv4Addr>().is_err()
-        && name_part
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'));
-    let endpoint = format!("https://{raw}{CALL_PATH}");
-    let url_ok = validate_https_serve_endpoint(&endpoint, name_part);
-    if !is_safe_name || !url_ok || port_opt == Some(0) {
+    let normalized_authority = match port_opt {
+        Some(443) | None => name_part.to_owned(),
+        Some(port) => format!("{name_part}:{port}"),
+    };
+    let endpoint = format!("https://{normalized_authority}{CALL_PATH}");
+    let url_ok = safe_serve_name(name_part)
+        && validate_https_serve_endpoint(&endpoint, name_part)
+        && validate_external_url(&endpoint).is_ok();
+    if !url_ok {
         return json!({
             "state": "not_checked",
             "reason": "unsafe",
@@ -1216,31 +1471,50 @@ pub(crate) fn probe_serve(profile_dir: &Path) -> Value {
             "commands": commands,
         });
     }
-    // Check if local bridge is listening only when testing loopback; external Tailnet HTTPS is reported unreachable cleanly offline.
-    let target_port = port_opt.unwrap_or(443);
-    let _ = SocketAddr::from(([127, 0, 0, 1], target_port));
-    let _ = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], PORT)),
-        Duration::from_millis(50),
-    );
-    json!({
-        "state": "not_checked",
-        "reason": "unreachable",
-        "serveHost": raw,
-        "statusCode": Value::Null,
-        "snippet": "",
-        "endpoint": endpoint,
-        "commands": commands,
-    })
+
+    match host.probe_https_get(&endpoint, PROBE_TIMEOUT_MS, PROBE_MAX_BYTES) {
+        HttpsProbeTransport::Failed { reason } => {
+            let clean_reason = match reason {
+                "timeout" => "timeout",
+                "tls" => "tls",
+                _ => "unreachable",
+            };
+            json!({
+                "state": "not_checked",
+                "reason": clean_reason,
+                "serveHost": raw,
+                "statusCode": Value::Null,
+                "snippet": "",
+                "endpoint": endpoint,
+                "commands": commands,
+            })
+        }
+        HttpsProbeTransport::Response { status_code, body } => {
+            let (state, reason, snippet) = classify_probe_response(status_code, &body);
+            json!({
+                "state": state,
+                "reason": reason,
+                "serveHost": raw,
+                "statusCode": status_code,
+                "snippet": snippet,
+                "endpoint": endpoint,
+                "commands": commands,
+            })
+        }
+    }
 }
 
-pub(crate) fn setup_text(profile_dir: &Path, payload: &Value) -> Result<Value, String> {
+pub(crate) fn setup_text(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    payload: &Value,
+) -> Result<Value, String> {
     let target = if payload["target"] == "serve" {
         "serve"
     } else {
         "local"
     };
-    let snap = snapshot(profile_dir);
+    let snap = snapshot(host, profile_dir);
     let req_client = payload["clientId"].as_str().filter(|s| !s.is_empty());
     let grant = req_client.and_then(|cid| {
         snap["grants"]
@@ -1395,7 +1669,11 @@ pub(crate) fn draft_compose_seed(profile_dir: &Path, payload: &Value) -> Result<
     Ok(seed)
 }
 
-pub(crate) fn dismiss_draft_proposal(profile_dir: &Path, payload: &Value) -> Result<Value, String> {
+pub(crate) fn dismiss_draft_proposal(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    payload: &Value,
+) -> Result<Value, String> {
     let proposal_id = payload["proposalId"].as_str().unwrap_or("");
     let mut store = load_drafts_store(profile_dir)?;
     let row = store["proposals"]
@@ -1408,7 +1686,7 @@ pub(crate) fn dismiss_draft_proposal(profile_dir: &Path, payload: &Value) -> Res
     row["status"] = json!("dismissed");
     row["revision"] = json!(row["revision"].as_i64().unwrap_or(1) + 1);
     save_drafts_store(profile_dir, &store)?;
-    Ok(snapshot(profile_dir))
+    Ok(snapshot(host, profile_dir))
 }
 
 fn find_grant_mut<'a>(store: &'a mut Value, client_id: &str) -> Result<&'a mut Value, String> {
