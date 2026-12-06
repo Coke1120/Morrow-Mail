@@ -1,8 +1,2243 @@
-use morrow_ipc_dispatcher::spoke::SpokeHost;
-use serde_json::Value;
+use crate::{
+    content_key, export, import,
+    mime::{
+        envelope_metadata, frame_mboxrd_message, new_uuid, parse_archive, recognize_eml_headers,
+        sha256_hex, SourceHint,
+    },
+    reader,
+    store::{
+        sync_dir, ImportErrorRecord, ImportFileRecord, ImportJobRecord, ImportSnapshot, LocalStore,
+        StoreError, ACCOUNT_ID,
+    },
+};
+use morrow_ipc_dispatcher::{
+    domain::{error_envelope, wrap_live_result},
+    spoke::SpokeHost,
+    Window,
+};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+const CHUNK_SIZE: usize = 64 * 1024;
+const LINE_LIMIT: usize = 256 * 1024;
+
+type HandlerResult = Result<Value, HandlerError>;
+
+#[derive(Debug)]
+struct HandlerError {
+    code: &'static str,
+    message: String,
+}
+
+impl HandlerError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<StoreError> for HandlerError {
+    fn from(err: StoreError) -> Self {
+        Self::new(err.code, err.message)
+    }
+}
+
+impl From<rusqlite::Error> for HandlerError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::new("local_archive", err.to_string())
+    }
+}
+
+fn wrap_outcome(result: HandlerResult) -> Value {
+    match result {
+        Ok(data) => wrap_live_result(Ok(data)),
+        Err(err) => wrap_live_result(Err(error_envelope(err.code, &err.message))),
+    }
+}
 
 /// Handles IPC channels owned by this domain spoke.
 /// Returns `None` when the channel belongs elsewhere or is not yet migrated.
-pub fn dispatch(_host: &mut dyn SpokeHost, _channel: &str, _payload: &Value) -> Option<Value> {
-    None
+pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    if !matches!(host.window(), Window::Main | Window::Reader) {
+        return None;
+    }
+    let result = match channel {
+        "mail:mboxPick" => handle_pick(host, payload, import::Format::Mbox),
+        "mail:emlPick" => handle_pick(host, payload, import::Format::Eml),
+        "mail:mboxJobs" => handle_mbox_jobs(host),
+        "mail:mboxStatus" => handle_mbox_status(host, payload),
+        "mail:mboxStart" => handle_mbox_start(host, payload),
+        "mail:mboxCancel" => handle_mbox_cancel(host, payload),
+        "mail:mboxDiscard" => handle_mbox_discard(host, payload),
+        "mail:manageLocalFolder" => handle_manage_local_folder(host, payload),
+        "mail:transferToLocal" => handle_transfer_to_local(host, payload),
+        "mail:moveLocalMessage" => handle_move_local_message(host, payload),
+        "mail:exportLocalMessage" => handle_export_local_message(host, payload),
+        "mail:exportLocalMbox" => handle_export_local_mbox(host, payload),
+        "mail:getIncompleteBodyTarget" => handle_incomplete_body_target(host, payload),
+        _ => return None,
+    };
+    Some(wrap_outcome(result))
+}
+
+fn require_profile_dir(host: &dyn SpokeHost) -> Result<PathBuf, HandlerError> {
+    host.profile_dir()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| HandlerError::new("local_archive", "Profile directory is unavailable."))
+}
+
+fn emit_local_folders(host: &mut dyn SpokeHost, store: &LocalStore) {
+    if let Ok(account) = store.account() {
+        host.emit_event("mail:localFoldersUpdated", json!({ "account": account }));
+        host.emit_event("mail:emailsUpdated", json!({ "accountId": ACCOUNT_ID }));
+    }
+}
+
+fn handle_pick(host: &dyn SpokeHost, payload: &Value, format: import::Format) -> HandlerResult {
+    let profile_dir = require_profile_dir(host)?;
+    let eml = format == import::Format::Eml;
+    if payload["cancelled"].as_bool() == Some(true) || payload["canceled"].as_bool() == Some(true) {
+        return Ok(json!({ "cancelled": true }));
+    }
+    let raw_paths = payload.get("paths").or_else(|| payload.get("filePaths"));
+    let Some(path_array) = raw_paths.and_then(Value::as_array) else {
+        if raw_paths.is_none_or(Value::is_null) {
+            return Ok(json!({ "cancelled": true }));
+        }
+        return Err(HandlerError::new(
+            "mbox_files",
+            format!(
+                "Choose 1–20 {} files.",
+                if eml { "EML" } else { "MBOX mailbox" }
+            ),
+        ));
+    };
+
+    let mut path_strings = Vec::with_capacity(path_array.len());
+    let mut stamps = Vec::with_capacity(path_array.len());
+    let mut candidates = Vec::with_capacity(path_array.len());
+    for item in path_array {
+        let Some(p) = item.as_str().filter(|s| !s.is_empty()) else {
+            return Err(HandlerError::new(
+                "mbox_read",
+                "A selected file could not be inspected. Choose files that are still available.",
+            ));
+        };
+        let path = Path::new(p);
+        let (observed, stamp) = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                (import::ObservedFile::Regular(meta.len()), file_stamp(&meta))
+            }
+            Ok(_) => (import::ObservedFile::Other, String::new()),
+            Err(_) => (import::ObservedFile::Unavailable, String::new()),
+        };
+        let canonical_str = fs::canonicalize(path)
+            .map(|pb| pb.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_owned());
+        path_strings.push((
+            canonical_str,
+            path.file_name()
+                .map_or_else(|| p.to_owned(), |n| n.to_string_lossy().into_owned()),
+            stamp,
+        ));
+        stamps.push(p.to_owned());
+        candidates.push(import::Candidate {
+            path: p.to_owned(),
+            observed,
+        });
+    }
+
+    let selected =
+        import::select(format, &candidates).map_err(|err| map_import_select_error(err, eml))?;
+    let mut files = Vec::with_capacity(selected.len());
+    let mut seen_idx = HashSet::new();
+    for (sel_path, size) in selected {
+        if let Some(pos) = stamps.iter().position(|orig| orig == sel_path) {
+            if seen_idx.insert(pos) {
+                let (source, name, source_stamp) = path_strings[pos].clone();
+                files.push(ImportFileRecord {
+                    source,
+                    name,
+                    size,
+                    source_stamp,
+                    offset: 0,
+                    snapshot: None,
+                    processed: None,
+                });
+            }
+        }
+    }
+
+    let store = LocalStore::open(&profile_dir)?;
+    let job = ImportJobRecord {
+        id: new_uuid(),
+        status: "review".to_owned(),
+        format: if eml { "eml".into() } else { "mbox".into() },
+        destination: None,
+        variant: None,
+        files,
+        imported: 0,
+        skipped: 0,
+        failed: 0,
+        expunged: 0,
+        detail: if eml {
+            "Review the files and destination before importing."
+        } else {
+            "Review the files, format and destination before importing."
+        }
+        .to_owned(),
+        errors: Vec::new(),
+    };
+    store.job_write(&job)?;
+    Ok(public_job(&job, &profile_dir.join("mbox-imports")))
+}
+
+fn handle_mbox_jobs(host: &dyn SpokeHost) -> HandlerResult {
+    let profile_dir = require_profile_dir(host)?;
+    let store = LocalStore::open(&profile_dir)?;
+    let root = profile_dir.join("mbox-imports");
+    let mut jobs = store.job_list()?;
+    for job in &mut jobs {
+        if matches!(job.status.as_str(), "staging" | "verifying" | "importing") {
+            job.status = "interrupted".to_owned();
+            job.detail = if job.format == "eml" {
+                "Import was interrupted. Continue starts with the next unprocessed file."
+            } else {
+                "Import was interrupted. Continue verifies the saved snapshot before using its committed offset."
+            }
+            .to_owned();
+            store.job_write(job)?;
+        }
+    }
+    Ok(Value::Array(
+        jobs.iter().map(|job| public_job(job, &root)).collect(),
+    ))
+}
+
+fn handle_mbox_status(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
+    let profile_dir = require_profile_dir(host)?;
+    let store = LocalStore::open(&profile_dir)?;
+    let job_id = payload["jobId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HandlerError::new("local_archive", "That import is no longer available."))?;
+    let mut job = store.job_read(job_id)?;
+    if matches!(job.status.as_str(), "staging" | "verifying" | "importing") {
+        job.status = "interrupted".to_owned();
+        job.detail = "Import stopped before saving its final status. Counts reflect the last durable checkpoint. Check storage before continuing.".to_owned();
+        store.job_write(&job)?;
+    }
+    Ok(public_job(&job, &profile_dir.join("mbox-imports")))
+}
+
+fn handle_mbox_start(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult {
+    let profile_dir = require_profile_dir(host)?;
+    let mut store = LocalStore::open(&profile_dir)?;
+    let job_id = payload["jobId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HandlerError::new("local_archive", "That import is no longer available."))?;
+    let mut job = store.job_read(job_id)?;
+
+    if matches!(
+        job.status.as_str(),
+        "completed" | "completed_with_errors" | "discarded" | "discarding"
+    ) {
+        return Err(HandlerError::new(
+            "mbox_finished",
+            if job.status == "discarding" {
+                "Snapshot removal has started. Finish removing it or select the original files for a new import."
+            } else {
+                "This job is finished. Select files again for a separate import."
+            },
+        ));
+    }
+
+    let format = parse_format(&job.format);
+    let saved_target = job
+        .destination
+        .as_deref()
+        .filter(|_| job.status != "review")
+        .map(|dest| import::Target {
+            destination: dest,
+            variant: job.variant.as_deref().and_then(parse_variant),
+        });
+    let dest_arg = payload["folderId"].as_str();
+    let var_arg = payload["variant"].as_str();
+    let target =
+        import::target(format, saved_target, dest_arg, var_arg).map_err(map_import_target_error)?;
+    let destination = target.destination.to_owned();
+    let variant = target.variant;
+
+    store.ensure_folder(&destination)?;
+    job.destination = Some(destination.clone());
+    job.variant = variant.map(|v| match v {
+        import::Variant::Mboxrd => "mboxrd".to_owned(),
+        import::Variant::Mboxo => "mboxo".to_owned(),
+    });
+    job.status = "staging".to_owned();
+    store.job_write(&job)?;
+
+    let root = profile_dir.join("mbox-imports");
+    let run_outcome = if format == import::Format::Eml {
+        run_eml_import(&mut store, &mut job)
+    } else {
+        run_mbox_import(
+            &mut store,
+            &mut job,
+            &root,
+            variant.unwrap_or(import::Variant::Mboxrd),
+        )
+    };
+
+    match run_outcome {
+        Ok(()) => {
+            job.status = if job.failed > 0 {
+                "completed_with_errors"
+            } else {
+                "completed"
+            }
+            .to_owned();
+            job.detail = if job.failed > 0 {
+                if format == import::Format::Eml {
+                    "Finished with failed files. The source files were unchanged."
+                } else {
+                    "Finished with failed entries. Their bytes remain in the retained source snapshots; review the error offsets."
+                }
+            } else {
+                "Import complete. Local messages and attachments are saved; sources were unchanged."
+            }
+            .to_owned();
+            store.job_write(&job)?;
+        }
+        Err(err) => {
+            if let Ok(latest) = store.job_read(&job.id) {
+                job = latest;
+            }
+            job.status = match err.code {
+                "mbox_cancelled" => "cancelled",
+                "mbox_budget" => "paused",
+                _ => "failed",
+            }
+            .to_owned();
+            job.detail = if err.code.starts_with("mbox_") {
+                err.message
+            } else if format == import::Format::Eml {
+                "Storage or read failed. Continue to retry from the last durable file boundary; original files must still be available.".to_owned()
+            } else {
+                "Storage or read failed. Keep the archive and snapshots. Continue verifies durable progress before retrying.".to_owned()
+            };
+            store.job_write(&job)?;
+        }
+    }
+
+    emit_local_folders(host, &store);
+    Ok(public_job(&job, &root))
+}
+
+fn handle_mbox_cancel(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
+    let profile_dir = require_profile_dir(host)?;
+    let store = LocalStore::open(&profile_dir)?;
+    let job_id = payload["jobId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HandlerError::new("local_archive", "That import is no longer available."))?;
+    let mut job = store.job_read(job_id)?;
+    if matches!(
+        job.status.as_str(),
+        "staging" | "verifying" | "importing" | "paused" | "interrupted"
+    ) {
+        job.status = "cancelled".to_owned();
+        job.detail = "Import cancelled. Previously committed messages were retained.".to_owned();
+        store.job_write(&job)?;
+    }
+    Ok(public_job(&job, &profile_dir.join("mbox-imports")))
+}
+
+fn handle_mbox_discard(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
+    if payload["confirmed"].as_bool() != Some(true) {
+        return Err(HandlerError::new(
+            "confirmation_required",
+            "Review removal of private import snapshots first. Local messages and original sources are retained.",
+        ));
+    }
+    let profile_dir = require_profile_dir(host)?;
+    let store = LocalStore::open(&profile_dir)?;
+    let job_id = payload["jobId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HandlerError::new("local_archive", "That import is no longer available."))?;
+    let mut job = store.job_read(job_id)?;
+    if job.format == "eml" {
+        return Err(HandlerError::new(
+            "mbox_format",
+            "EML import does not create private snapshots.",
+        ));
+    }
+    let root = profile_dir.join("mbox-imports");
+    if job.status == "discarded" {
+        return Ok(public_job(&job, &root));
+    }
+    job.status = "discarding".to_owned();
+    job.detail =
+        "Snapshot removal started. If it was interrupted, choose Remove snapshots again to finish."
+            .to_owned();
+    store.job_write(&job)?;
+
+    let job_dir = root.join(&job.id);
+    if job_dir.exists() {
+        fs::remove_dir_all(&job_dir)
+            .map_err(|e| HandlerError::new("mbox_discard", e.to_string()))?;
+    }
+    if root.exists() {
+        sync_dir(&root);
+    }
+    job.status = "discarded".to_owned();
+    job.detail =
+        "Private import snapshots removed. Local messages and original source files were retained."
+            .to_owned();
+    store.job_write(&job)?;
+    Ok(public_job(&job, &root))
+}
+
+fn handle_manage_local_folder(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult {
+    let profile_dir = require_profile_dir(host)?;
+    let mut store = LocalStore::open(&profile_dir)?;
+    let action = payload["action"].as_str().unwrap_or("");
+    let result = store.manage_folder(
+        action,
+        payload["folderId"].as_str(),
+        payload["parentId"].as_str(),
+        payload["name"].as_str(),
+    )?;
+    emit_local_folders(host, &store);
+    Ok(result)
+}
+
+fn handle_move_local_message(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult {
+    let mode = payload["mode"].as_str().unwrap_or("");
+    if !matches!(mode, "copy" | "move") {
+        return Err(HandlerError::new("invalid", "Choose Copy or Move locally."));
+    }
+    if payload["accountId"].as_str() != Some(ACCOUNT_ID) {
+        return Err(HandlerError::new("invalid", "Choose Local Folders."));
+    }
+    let destination = payload["folderId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HandlerError::new(
+                "local_archive",
+                "That local folder is no longer available. Choose a folder again.",
+            )
+        })?;
+    let ids = if let Some(items) = payload.get("items").and_then(Value::as_array) {
+        items
+            .iter()
+            .filter_map(|item| item["emailId"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    } else if let Some(single) = payload["emailId"]
+        .as_str()
+        .or_else(|| payload["messageId"].as_str())
+    {
+        vec![single.to_owned()]
+    } else {
+        Vec::new()
+    };
+    if ids.is_empty() || ids.len() > 200 || ids.iter().any(|id| !id.starts_with("local-message:")) {
+        return Err(HandlerError::new(
+            "invalid",
+            "Choose up to 200 local messages.",
+        ));
+    }
+
+    let profile_dir = require_profile_dir(host)?;
+    let mut store = LocalStore::open(&profile_dir)?;
+    let result = store.move_or_copy_messages(mode, destination, &ids)?;
+    emit_local_folders(host, &store);
+    Ok(result)
+}
+
+fn handle_transfer_to_local(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult {
+    let mode = payload["mode"].as_str().unwrap_or("");
+    if !matches!(mode, "copy" | "move") {
+        return Err(HandlerError::new(
+            "invalid",
+            "Choose Copy or Move to Local Folders.",
+        ));
+    }
+    let account_id = payload["accountId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HandlerError::new(
+                "email-gone",
+                "That server message is no longer in this mailbox.",
+            )
+        })?;
+    let email_id = payload["emailId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HandlerError::new(
+                "email-gone",
+                "That server message is no longer in this mailbox.",
+            )
+        })?;
+    let destination = payload["folderId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HandlerError::new(
+                "local_archive",
+                "That local folder is no longer available. Choose a folder again.",
+            )
+        })?;
+
+    let profile_dir = require_profile_dir(host)?;
+    let mut store = LocalStore::open(&profile_dir)?;
+    store.ensure_folder(destination)?;
+
+    let mail_db_path = profile_dir.join("mail.sqlite");
+    if !mail_db_path.exists() {
+        return Err(HandlerError::new(
+            "email-gone",
+            "That server message is no longer in this mailbox.",
+        ));
+    }
+    let mail_db = Connection::open_with_flags(&mail_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let source = lookup_transfer_source(&mail_db, account_id, email_id)?;
+    let source_key = compute_transfer_source_key(&mail_db, &source)?;
+    let move_mode = mode == "move";
+
+    let prior_source = store.source_receipt(&source_key)?;
+    let mut saved = store.receipt(&source_key, destination)?;
+    let mut mutated = false;
+    if saved.is_none() {
+        if let Some(prior) = &prior_source {
+            let raw = store.raw(&prior.message_id)?;
+            let archive = parse_archive(
+                &raw,
+                &SourceHint {
+                    date: source.date_iso.clone(),
+                    date_source: source.date_source.clone().unwrap_or_default(),
+                    folder_id: source.folder_path.clone(),
+                    account_email: source.account_email.clone(),
+                    replied: source.replied,
+                    forwarded: source.forwarded,
+                    imported_from_mbox: false,
+                },
+            )
+            .map_err(|e| HandlerError::new(e.code, e.message))?;
+            saved = Some(store.save_message(
+                &source_key,
+                destination,
+                &archive,
+                source.unread,
+                source.starred,
+                None,
+            )?);
+            mutated = true;
+        } else {
+            return Err(HandlerError::new(
+                "local_copy",
+                "This server message cannot be downloaded offline. Connect to the mail server or copy while online.",
+            ));
+        }
+    }
+
+    let mut receipt = saved.unwrap();
+    store.verify(&receipt.message_id)?;
+    if move_mode {
+        if let Some(prior) = &prior_source {
+            if matches!(prior.status.as_str(), "moved" | "remote_unknown") {
+                receipt =
+                    store.set_receipt(&source_key, destination, &prior.status, &prior.detail)?;
+                mutated = true;
+            }
+        }
+    }
+    if !move_mode || matches!(receipt.status.as_str(), "moved" | "remote_unknown") {
+        if mutated {
+            emit_local_folders(host, &store);
+        }
+        return Ok(json!({
+            "localId": receipt.message_id,
+            "status": receipt.status,
+            "detail": receipt.detail,
+        }));
+    }
+
+    // Offline boundary: never fabricate remote Trash success without provider confirmation.
+    let updated = store.set_receipt(
+        &source_key,
+        destination,
+        "remote_failed",
+        "Local copy saved. The server original could not be moved to Trash while offline; check the account and retry explicitly.",
+    )?;
+    emit_local_folders(host, &store);
+    Ok(json!({
+        "localId": updated.message_id,
+        "status": updated.status,
+        "detail": updated.detail,
+    }))
+}
+
+fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
+    if let Some(acct) = payload["accountId"].as_str() {
+        if acct != ACCOUNT_ID {
+            return Err(HandlerError::new(
+                "email-gone",
+                "That local message does not belong to this mailbox.",
+            ));
+        }
+    }
+    let email_id = payload["emailId"]
+        .as_str()
+        .filter(|s| s.starts_with("local-message:"))
+        .ok_or_else(|| {
+            HandlerError::new("local_export", "That local message is no longer available.")
+        })?;
+    let profile_dir = require_profile_dir(host)?;
+    let store = LocalStore::open(&profile_dir)?;
+    let raw = store.raw(email_id)?;
+
+    if payload["cancelled"].as_bool() == Some(true) || payload["canceled"].as_bool() == Some(true) {
+        return Ok(json!({ "cancelled": true }));
+    }
+    let dest = payload
+        .get("filePath")
+        .or_else(|| payload.get("destination"))
+        .or_else(|| payload.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let Some(dest_path) = dest else {
+        return Ok(json!({ "cancelled": true }));
+    };
+
+    let target = Path::new(dest_path);
+    if fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(HandlerError::new(
+            "local_export",
+            "Refusing to write to a symbolic link.",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(target)
+        .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    file.write_all(&raw)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    Ok(json!({ "saved": true }))
+}
+
+fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
+    if payload["accountId"].as_str() != Some(ACCOUNT_ID) {
+        return Err(HandlerError::new(
+            "invalid",
+            "Choose messages from Local Folders.",
+        ));
+    }
+    let profile_dir = require_profile_dir(host)?;
+    let store = LocalStore::open(&profile_dir)?;
+    let action = payload["action"].as_str().unwrap_or("");
+    let raw_sources = payload
+        .get("sources")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            HandlerError::new(
+                "local_mbox_export",
+                "Select 1–50 messages from Local Folders.",
+            )
+        })?;
+
+    let mut sources = Vec::with_capacity(raw_sources.len());
+    let mut originals = Vec::with_capacity(raw_sources.len());
+    for item in raw_sources {
+        let source = export::Source {
+            id: item["id"].as_str().unwrap_or("").to_owned(),
+            folder_id: item["folderId"].as_str().unwrap_or("").to_owned(),
+        };
+        let orig = store.export_original_for(&source.id)?;
+        sources.push(source);
+        originals.push(orig);
+    }
+
+    let review = export::review(&sources, &originals).map_err(map_export_error)?;
+    if action == "review" {
+        return Ok(json!({
+            "items": review.items(),
+            "proof": review.proof(),
+            "totalBytes": review.total_bytes(),
+            "overLimit": false,
+        }));
+    }
+    if action != "save" {
+        return Err(HandlerError::new(
+            "invalid",
+            "Review the selection before saving.",
+        ));
+    }
+
+    let proof = payload["proof"].as_str().unwrap_or("");
+    let plan = review.authorize(proof).map_err(map_export_error)?;
+    if payload["cancelled"].as_bool() == Some(true) || payload["canceled"].as_bool() == Some(true) {
+        return Ok(json!({ "cancelled": true }));
+    }
+    let dest = payload
+        .get("filePath")
+        .or_else(|| payload.get("destination"))
+        .or_else(|| payload.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let Some(dest_path) = dest else {
+        return Ok(json!({ "cancelled": true }));
+    };
+
+    // Re-check review before staging bytes (TOCTOU guard matching mbox-export.js line 83).
+    let rechecked_originals: Vec<_> = sources
+        .iter()
+        .map(|s| store.export_original_for(&s.id))
+        .collect::<Result<_, _>>()?;
+    let rechecked = export::review(&sources, &rechecked_originals).map_err(map_export_error)?;
+    if rechecked.proof() != proof {
+        return Err(HandlerError::new(
+            "local_mbox_export",
+            "The selected originals changed. Review your selection again.",
+        ));
+    }
+
+    let destination = Path::new(dest_path);
+    let parent = destination.parent().ok_or_else(|| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The archive could not be saved safely. Choose a different local destination.",
+        )
+    })?;
+    let staged_dir = parent.join(format!(".morrow-mbox-{}", new_uuid()));
+    fs::create_dir(&staged_dir).map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The selected originals or destination could not be accessed.",
+        )
+    })?;
+    let _cleanup = StagedDirGuard(staged_dir.clone());
+    let temp_archive = staged_dir.join("archive");
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut temp_file = opts.open(&temp_archive).map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The selected originals or destination could not be accessed.",
+        )
+    })?;
+
+    for (index, source) in sources.iter().enumerate() {
+        let latest = store.export_original_for(&source.id)?;
+        let raw = store.raw(&source.id)?;
+        let framed = plan
+            .frame(index, latest.as_ref(), &raw)
+            .map_err(map_export_error)?;
+        let _ = framed.body();
+        let bytes = frame_mboxrd_message(&raw).ok_or_else(|| {
+            HandlerError::new(
+                "local_mbox_export",
+                format!(
+                    "Message {} cannot round-trip through mboxrd. Save its original EML separately or select other messages.",
+                    index + 1
+                ),
+            )
+        })?;
+        temp_file.write_all(&bytes).map_err(|_| {
+            HandlerError::new(
+                "local_mbox_export",
+                "The selected originals or destination could not be accessed.",
+            )
+        })?;
+    }
+    temp_file.sync_all().map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The selected originals or destination could not be accessed.",
+        )
+    })?;
+    temp_file.seek(SeekFrom::Start(0)).map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The selected originals or destination could not be accessed.",
+        )
+    })?;
+
+    let mut verified_inputs = Vec::with_capacity(sources.len());
+    let lines = PhysicalLines::new(&temp_file);
+    for (idx, entry_res) in reader::entries(lines, 0, import::Variant::Mboxrd).enumerate() {
+        let entry = entry_res.map_err(|_| map_export_error(export::Error::Unsupported(idx)))?;
+        let Some(entry_raw) = entry.raw else {
+            return Err(map_export_error(export::Error::Unsupported(idx)));
+        };
+        let meta = envelope_metadata(&entry_raw)
+            .map_err(|_| map_export_error(export::Error::Unsupported(idx)))?;
+        let flags_clear = !meta.partial && !meta.expunged;
+        verified_inputs.push((entry_raw, flags_clear));
+    }
+    plan.verify(verified_inputs.into_iter().map(Ok))
+        .map_err(map_export_error)?;
+
+    match fs::hard_link(&temp_archive, destination) {
+        Ok(()) => Ok(json!({ "saved": true, "count": sources.len() })),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(HandlerError::new(
+            "local_mbox_export",
+            "That destination already exists. Choose a new filename.",
+        )),
+        Err(_) => Err(HandlerError::new(
+            "local_mbox_export",
+            "The archive could not be saved safely. Choose a different local destination.",
+        )),
+    }
+}
+
+fn handle_incomplete_body_target(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
+    let Some(account_id) = payload["accountId"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 512)
+    else {
+        return Ok(Value::Null);
+    };
+    let profile_dir = require_profile_dir(host)?;
+    let mail_db_path = profile_dir.join("mail.sqlite");
+    if !mail_db_path.exists() {
+        return Ok(Value::Null);
+    }
+    let mail_db = Connection::open_with_flags(&mail_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let account_exists: Option<i64> = mail_db
+        .query_row(
+            "SELECT 1 FROM accounts WHERE id = ?1",
+            params![account_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if account_exists.is_none() {
+        return Ok(Value::Null);
+    }
+    let has_retry_blocked = table_has_column(&mail_db, "messages", "body_retry_blocked")?;
+    let sql = if has_retry_blocked {
+        "SELECT id FROM messages
+         WHERE account_id = ?1 AND uid > 0
+           AND COALESCE(is_draft, 0) = 0
+           AND COALESCE(draft_pending, 0) = 0
+           AND COALESCE(body_complete, 0) != 1
+           AND COALESCE(body_retry_blocked, 0) = 0
+         ORDER BY list_sort_ts DESC, id DESC LIMIT 1"
+    } else {
+        "SELECT id FROM messages
+         WHERE account_id = ?1 AND uid > 0
+           AND COALESCE(is_draft, 0) = 0
+           AND COALESCE(draft_pending, 0) = 0
+           AND COALESCE(body_complete, 0) != 1
+         ORDER BY list_sort_ts DESC, id DESC LIMIT 1"
+    };
+    let message_id: Option<String> = mail_db
+        .query_row(sql, params![account_id], |row| row.get(0))
+        .optional()?;
+    Ok(match message_id {
+        Some(id) => json!({ "accountId": account_id, "messageId": id }),
+        None => Value::Null,
+    })
+}
+
+fn run_eml_import(store: &mut LocalStore, job: &mut ImportJobRecord) -> Result<(), HandlerError> {
+    let started = Instant::now();
+    job.status = "importing".to_owned();
+    job.detail = "Saving complete EML originals one file at a time.".to_owned();
+    store.job_write(job)?;
+
+    let destination = job
+        .destination
+        .clone()
+        .ok_or_else(|| HandlerError::new("mbox_checkpoint", "Destination folder missing."))?;
+    for index in 0..job.files.len() {
+        if job.files[index].processed == Some(true) {
+            continue;
+        }
+        let source_path = PathBuf::from(&job.files[index].source);
+        let source_size = job.files[index].size;
+        let expected_stamp = job.files[index].source_stamp.clone();
+        match read_eml_bytes(&source_path, source_size, &expected_stamp) {
+            EmlReadResult::Bytes(raw) => {
+                let key = content_key(&raw);
+                let mut archived_ok = true;
+                if let Some(existing) = store.receipt(&key, &destination)? {
+                    store.verify(&existing.message_id)?;
+                    job.skipped += 1;
+                } else {
+                    match parse_archive(
+                        &raw,
+                        &SourceHint {
+                            date: None,
+                            date_source: "unknown".to_owned(),
+                            folder_id: String::new(),
+                            account_email: String::new(),
+                            replied: None,
+                            forwarded: None,
+                            imported_from_mbox: false,
+                        },
+                    ) {
+                        Ok(archive) => {
+                            job.imported += 1;
+                            job.files[index].offset = source_size;
+                            job.files[index].processed = Some(true);
+                            store.save_message(
+                                &key,
+                                &destination,
+                                &archive,
+                                true,
+                                false,
+                                Some(job),
+                            )?;
+                            archived_ok = false;
+                        }
+                        Err(err) => {
+                            push_job_error(job, index, 0, source_size, &err.message);
+                        }
+                    }
+                }
+                if archived_ok {
+                    job.files[index].offset = source_size;
+                    job.files[index].processed = Some(true);
+                    store.job_write(job)?;
+                }
+            }
+            EmlReadResult::Failure(msg) => {
+                push_job_error(job, index, 0, source_size, &msg);
+                job.files[index].offset = source_size;
+                job.files[index].processed = Some(true);
+                store.job_write(job)?;
+            }
+        }
+        if started.elapsed().as_millis() > 10 * 60 * 1000
+            && job.files.iter().any(|f| f.processed != Some(true))
+        {
+            return Err(HandlerError::new(
+                "mbox_budget",
+                "Import paused at its time limit. Continue starts with the next unprocessed file.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+enum EmlReadResult {
+    Bytes(Vec<u8>),
+    Failure(String),
+}
+
+fn read_eml_bytes(path: &Path, expected_size: u64, expected_stamp: &str) -> EmlReadResult {
+    let Ok(source) = import::EmlSource::new(expected_size, expected_stamp) else {
+        let msg = if expected_size == 0 {
+            "Invalid or incomplete EML headers. The source file was unchanged."
+        } else {
+            "EML exceeds the 32 MiB message limit."
+        };
+        return EmlReadResult::Failure(msg.to_owned());
+    };
+    let Ok(lmeta) = fs::symlink_metadata(path) else {
+        return EmlReadResult::Failure(
+            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+        );
+    };
+    if source.check(lmeta.is_file(), &file_stamp(&lmeta)).is_err() {
+        return EmlReadResult::Failure(
+            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+        );
+    }
+    let Ok(mut file) = File::open(path) else {
+        return EmlReadResult::Failure(
+            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+        );
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return EmlReadResult::Failure(
+            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+        );
+    };
+    if source.check(fmeta.is_file(), &file_stamp(&fmeta)).is_err() {
+        return EmlReadResult::Failure(
+            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+        );
+    }
+    let mut raw = Vec::with_capacity(expected_size as usize);
+    if file.read_to_end(&mut raw).is_err() || raw.len() as u64 != expected_size {
+        return EmlReadResult::Failure(
+            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+        );
+    }
+    let Ok(after_meta) = fs::symlink_metadata(path) else {
+        return EmlReadResult::Failure(
+            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+        );
+    };
+    if source
+        .check(after_meta.is_file(), &file_stamp(&after_meta))
+        .is_err()
+    {
+        return EmlReadResult::Failure(
+            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+        );
+    }
+    let preview_end = raw.len().min(crate::HEADER_LIMIT);
+    if !recognize_eml_headers(&raw[..preview_end], preview_end == raw.len()) {
+        return EmlReadResult::Failure(
+            "Invalid or incomplete EML headers. The source file was unchanged.".to_owned(),
+        );
+    }
+    EmlReadResult::Bytes(raw)
+}
+
+fn run_mbox_import(
+    store: &mut LocalStore,
+    job: &mut ImportJobRecord,
+    root: &Path,
+    variant: import::Variant,
+) -> Result<(), HandlerError> {
+    let destination = job
+        .destination
+        .clone()
+        .ok_or_else(|| HandlerError::new("mbox_checkpoint", "Destination folder missing."))?;
+    let started = Instant::now();
+    let starting_bytes: u64 = job.files.iter().map(|f| f.offset).sum();
+
+    for index in 0..job.files.len() {
+        store.ensure_folder(&destination)?;
+        if job.files[index].offset == job.files[index].size && job.files[index].snapshot.is_some() {
+            continue;
+        }
+        if job.files[index].snapshot.is_none() {
+            stage_snapshot(store, job, root, index)?;
+        }
+        let (handle, verified_stamp) = verify_snapshot_file(store, job, root, index)?;
+        let start_offset = job.files[index].offset;
+        job.status = "importing".to_owned();
+        job.detail =
+            "Importing complete messages one at a time. Counts acknowledge durable commits."
+                .to_owned();
+        store.job_write(job)?;
+
+        let lines = PhysicalLines::new(&handle);
+        for entry_res in reader::entries(lines, start_offset, variant) {
+            let entry = entry_res.map_err(map_reader_error)?;
+            let current_meta = handle
+                .metadata()
+                .map_err(|_| HandlerError::new("mbox_snapshot", "The saved snapshot changed during import. The current message was not acknowledged."))?;
+            if file_stamp(&current_meta) != verified_stamp {
+                return Err(HandlerError::new(
+                    "mbox_snapshot",
+                    "The saved snapshot changed during import. The current message was not acknowledged.",
+                ));
+            }
+            commit_mbox_entry(store, job, index, &destination, entry)?;
+            let checkpoints: Vec<_> = job.files.iter().map(file_to_checkpoint).collect();
+            if let Ok(prog) = import::progress(import::Format::Mbox, &checkpoints) {
+                if prog.should_pause(
+                    import::Format::Mbox,
+                    starting_bytes,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                ) == Ok(true)
+                {
+                    return Err(HandlerError::new(
+                        "mbox_budget",
+                        "Import paused at its byte/time budget. Continue verifies the snapshot and resumes after the last committed message.",
+                    ));
+                }
+            }
+        }
+
+        if job.files[index].offset != job.files[index].size {
+            return Err(HandlerError::new(
+                "mbox_snapshot",
+                "The saved snapshot ended before all input was committed. The last durable checkpoint was retained.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn commit_mbox_entry(
+    store: &mut LocalStore,
+    job: &mut ImportJobRecord,
+    index: usize,
+    destination: &str,
+    entry: reader::Entry,
+) -> Result<(), HandlerError> {
+    if let Some(failure) = entry.failure {
+        push_job_error(job, index, entry.start, entry.end, failure.message());
+        job.files[index].offset = entry.end;
+        store.job_write(job)?;
+        return Ok(());
+    }
+    let Some(raw) = entry.raw else {
+        push_job_error(job, index, entry.start, entry.end, "Missing message bytes.");
+        job.files[index].offset = entry.end;
+        store.job_write(job)?;
+        return Ok(());
+    };
+    let flags = match envelope_metadata(&raw) {
+        Ok(f) => f,
+        Err(err) => {
+            push_job_error(job, index, entry.start, entry.end, &err.message);
+            job.files[index].offset = entry.end;
+            store.job_write(job)?;
+            return Ok(());
+        }
+    };
+    if flags.expunged {
+        job.skipped += 1;
+        job.expunged += 1;
+        job.files[index].offset = entry.end;
+        store.job_write(job)?;
+        return Ok(());
+    }
+    if flags.partial {
+        push_job_error(
+            job,
+            index,
+            entry.start,
+            entry.end,
+            "Thunderbird marks this message incomplete (Partial). Download/export the complete message and import again; original retained in the source snapshot.",
+        );
+        job.files[index].offset = entry.end;
+        store.job_write(job)?;
+        return Ok(());
+    }
+
+    let key = content_key(&raw);
+    if let Some(prior) = store.receipt(&key, destination)? {
+        store.verify(&prior.message_id)?;
+        job.skipped += 1;
+        job.files[index].offset = entry.end;
+        store.job_write(job)?;
+        return Ok(());
+    }
+
+    match parse_archive(
+        &raw,
+        &SourceHint {
+            date: (!flags.original_date.is_empty()).then_some(flags.original_date.clone()),
+            date_source: if flags.original_date.is_empty() {
+                "unknown".to_owned()
+            } else {
+                "header".to_owned()
+            },
+            folder_id: String::new(),
+            account_email: String::new(),
+            replied: flags.replied,
+            forwarded: flags.forwarded,
+            imported_from_mbox: true,
+        },
+    ) {
+        Ok(archive) => {
+            job.imported += 1;
+            job.files[index].offset = entry.end;
+            store.save_message(
+                &key,
+                destination,
+                &archive,
+                flags.unread,
+                flags.is_starred,
+                Some(job),
+            )?;
+        }
+        Err(err) => {
+            push_job_error(job, index, entry.start, entry.end, &err.message);
+            job.files[index].offset = entry.end;
+            store.job_write(job)?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_snapshot(
+    store: &LocalStore,
+    job: &mut ImportJobRecord,
+    root: &Path,
+    index: usize,
+) -> Result<(), HandlerError> {
+    job.status = "staging".to_owned();
+    job.detail =
+        "Making a private source snapshot. No messages from this file are acknowledged yet."
+            .to_owned();
+    store.job_write(job)?;
+
+    let job_dir = root.join(&job.id);
+    fs::create_dir_all(&job_dir).map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&job_dir, fs::Permissions::from_mode(0o700));
+    }
+    if let Some(parent) = root.parent() {
+        sync_dir(parent);
+    }
+    sync_dir(root);
+
+    let temp = job_dir.join(format!("{index}.mbox.partial"));
+    let target = job_dir.join(format!("{index}.mbox"));
+    let _ = fs::remove_file(&temp);
+
+    let source_path = Path::new(&job.files[index].source);
+    let source_size = job.files[index].size;
+    let source_stamp = &job.files[index].source_stamp;
+
+    let lmeta = fs::symlink_metadata(source_path).map_err(|_| {
+        HandlerError::new(
+            "mbox_changed",
+            "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
+        )
+    })?;
+    if !lmeta.is_file() || file_stamp(&lmeta) != *source_stamp {
+        return Err(HandlerError::new(
+            "mbox_changed",
+            "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
+        ));
+    }
+    let mut input = File::open(source_path).map_err(|_| {
+        HandlerError::new(
+            "mbox_changed",
+            "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
+        )
+    })?;
+    let imeta = input.metadata().map_err(|_| {
+        HandlerError::new(
+            "mbox_changed",
+            "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
+        )
+    })?;
+    if !imeta.is_file() || file_stamp(&imeta) != *source_stamp {
+        return Err(HandlerError::new(
+            "mbox_changed",
+            "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
+        ));
+    }
+
+    let mut out_opts = OpenOptions::new();
+    out_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        out_opts.mode(0o600);
+    }
+    let mut output = out_opts.open(&temp).map_err(|_| {
+        HandlerError::new(
+            "mbox_write",
+            "Snapshot write made no progress. Check free space and permissions.",
+        )
+    })?;
+
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut pos: u64 = 0;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    while pos < source_size {
+        let to_read =
+            usize::try_from((source_size - pos).min(CHUNK_SIZE as u64)).unwrap_or(CHUNK_SIZE);
+        let n = input.read(&mut buf[..to_read]).map_err(|_| {
+            let _ = fs::remove_file(&temp);
+            HandlerError::new(
+                "mbox_changed",
+                "The source was truncated while making its snapshot. Select a stopped/exported mailbox again.",
+            )
+        })?;
+        if n == 0 {
+            let _ = fs::remove_file(&temp);
+            return Err(HandlerError::new(
+                "mbox_changed",
+                "The source was truncated while making its snapshot. Select a stopped/exported mailbox again.",
+            ));
+        }
+        hasher.update(&buf[..n]);
+        output.write_all(&buf[..n]).map_err(|_| {
+            let _ = fs::remove_file(&temp);
+            HandlerError::new(
+                "mbox_write",
+                "Snapshot write made no progress. Check free space and permissions.",
+            )
+        })?;
+        pos += n as u64;
+    }
+
+    let after_in = input.metadata().ok().map(|m| file_stamp(&m));
+    let after_lstat = fs::symlink_metadata(source_path)
+        .ok()
+        .map(|m| file_stamp(&m));
+    if after_in.as_deref() != Some(source_stamp.as_str())
+        || after_lstat.as_deref() != Some(source_stamp.as_str())
+    {
+        let _ = fs::remove_file(&temp);
+        return Err(HandlerError::new(
+            "mbox_changed",
+            "The source changed or was replaced during snapshot creation. Its snapshot was rejected; select a quiescent export again.",
+        ));
+    }
+
+    output
+        .sync_all()
+        .map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
+    drop(output);
+    fs::rename(&temp, &target).map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
+    sync_dir(&job_dir);
+
+    let digest = hasher.finalize();
+    let mut sha = String::with_capacity(64);
+    for b in digest {
+        sha.push_str(&format!("{b:02x}"));
+    }
+    let snap_meta = fs::symlink_metadata(&target)
+        .map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
+    job.files[index].snapshot = Some(ImportSnapshot {
+        sha,
+        stamp: file_stamp(&snap_meta),
+    });
+    store.job_write(job)?;
+    Ok(())
+}
+
+fn verify_snapshot_file(
+    store: &LocalStore,
+    job: &mut ImportJobRecord,
+    root: &Path,
+    index: usize,
+) -> Result<(File, String), HandlerError> {
+    job.status = "verifying".to_owned();
+    job.detail =
+        "Verifying the entire saved snapshot before reading its committed offset.".to_owned();
+    store.job_write(job)?;
+
+    let target = root.join(&job.id).join(format!("{index}.mbox"));
+    let lmeta = fs::symlink_metadata(&target).map_err(|_| {
+        HandlerError::new(
+            "mbox_snapshot",
+            "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
+        )
+    })?;
+    if !lmeta.is_file() {
+        return Err(HandlerError::new(
+            "mbox_snapshot",
+            "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
+        ));
+    }
+    let mut file = File::open(&target).map_err(|_| {
+        HandlerError::new(
+            "mbox_snapshot",
+            "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
+        )
+    })?;
+    let before = file
+        .metadata()
+        .map(|m| file_stamp(&m))
+        .map_err(|_| HandlerError::new("mbox_snapshot", "Snapshot verification failed."))?;
+
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut pos: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|_| {
+            HandlerError::new(
+                "mbox_snapshot",
+                "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        pos += n as u64;
+    }
+    let after = file
+        .metadata()
+        .map(|m| file_stamp(&m))
+        .map_err(|_| HandlerError::new("mbox_snapshot", "Snapshot verification failed."))?;
+    let digest = hasher.finalize();
+    let mut sha = String::with_capacity(64);
+    for b in digest {
+        sha.push_str(&format!("{b:02x}"));
+    }
+
+    let snap_ref = job.files[index].snapshot.as_ref().ok_or_else(|| {
+        HandlerError::new(
+            "mbox_snapshot",
+            "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
+        )
+    })?;
+    let cp = file_to_checkpoint(&job.files[index]);
+    let verified = import::verify_snapshot(
+        cp,
+        &snap_ref.sha,
+        import::SnapshotEvidence {
+            size: pos,
+            sha: &sha,
+            before: &before,
+            after: &after,
+        },
+    )
+    .map_err(|_| {
+        HandlerError::new(
+            "mbox_snapshot",
+            "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
+        )
+    })?;
+    let resume_offset = verified.offset;
+    let verified_stamp = before.clone();
+
+    if let Some(snap) = &mut job.files[index].snapshot {
+        snap.stamp = verified_stamp.clone();
+    }
+    store.job_write(job)?;
+    file.seek(SeekFrom::Start(resume_offset)).map_err(|_| {
+        HandlerError::new(
+            "mbox_snapshot",
+            "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
+        )
+    })?;
+    Ok((file, verified_stamp))
+}
+
+struct PhysicalLines<'a> {
+    file: &'a File,
+    buf: Vec<u8>,
+    finished: bool,
+}
+
+impl<'a> PhysicalLines<'a> {
+    fn new(file: &'a File) -> Self {
+        Self {
+            file,
+            buf: Vec::with_capacity(CHUNK_SIZE),
+            finished: false,
+        }
+    }
+}
+
+impl Iterator for PhysicalLines<'_> {
+    type Item = Result<Vec<u8>, reader::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=nl).collect();
+                return if line.len() > LINE_LIMIT {
+                    self.finished = true;
+                    Some(Err(reader::Error::Line))
+                } else {
+                    Some(Ok(line))
+                };
+            }
+            if self.buf.len() > LINE_LIMIT {
+                self.finished = true;
+                return Some(Err(reader::Error::Line));
+            }
+            if self.finished {
+                if self.buf.is_empty() {
+                    return None;
+                }
+                let tail = std::mem::take(&mut self.buf);
+                return Some(Ok(tail));
+            }
+            let mut chunk = [0u8; CHUNK_SIZE];
+            match self.file.read(&mut chunk) {
+                Ok(0) => {
+                    self.finished = true;
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => {
+                    self.finished = true;
+                    return Some(Err(reader::Error::Input));
+                }
+            }
+        }
+    }
+}
+
+struct StagedDirGuard(PathBuf);
+
+impl Drop for StagedDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TransferSourceRow {
+    account_id: String,
+    account_created_at: String,
+    username: String,
+    imap_host: String,
+    imap_port: i64,
+    imap_tls: i64,
+    mail_transport: String,
+    gmail_generation: Option<i64>,
+    account_email: String,
+    folder_path: String,
+    uid: i64,
+    uid_validity: i64,
+    rfc_message_id: String,
+    gmail_id: Option<String>,
+    date_iso: Option<String>,
+    date_source: Option<String>,
+    unread: bool,
+    starred: bool,
+    replied: Option<bool>,
+    forwarded: Option<bool>,
+}
+
+fn lookup_transfer_source(
+    mail_db: &Connection,
+    account_id: &str,
+    email_id: &str,
+) -> Result<TransferSourceRow, HandlerError> {
+    let row = mail_db
+        .query_row(
+            "SELECT m.account_id, m.folder_path, m.uid, m.uid_validity, m.rfc_message_id,
+                    m.gmail_id, m.date_iso, m.date_source, m.unread, m.starred, m.replied, m.forwarded,
+                    m.is_draft, m.draft_pending,
+                    a.created_at, a.username, a.imap_host, a.imap_port, a.imap_tls, a.mail_transport,
+                    a.gmail_generation, a.email
+             FROM messages m
+             JOIN accounts a ON a.id = m.account_id
+             WHERE m.id = ?1",
+            params![email_id],
+            |row| {
+                let row_acct: String = row.get(0)?;
+                let is_draft: i64 = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
+                let draft_pending: i64 = row.get::<_, Option<i64>>(13)?.unwrap_or(0);
+                Ok((
+                    row_acct,
+                    is_draft,
+                    draft_pending,
+                    TransferSourceRow {
+                        account_id: row.get(0)?,
+                        folder_path: row.get(1)?,
+                        uid: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        uid_validity: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                        rfc_message_id: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        gmail_id: row.get(5)?,
+                        date_iso: row.get(6)?,
+                        date_source: row.get(7)?,
+                        unread: row.get::<_, Option<i64>>(8)?.unwrap_or(0) == 1,
+                        starred: row.get::<_, Option<i64>>(9)?.unwrap_or(0) == 1,
+                        replied: row.get::<_, Option<i64>>(10)?.map(|v| v != 0),
+                        forwarded: row.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                        account_created_at: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                        username: row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+                        imap_host: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
+                        imap_port: row.get::<_, Option<i64>>(17)?.unwrap_or(0),
+                        imap_tls: row.get::<_, Option<i64>>(18)?.unwrap_or(0),
+                        mail_transport: row.get::<_, Option<String>>(19)?.unwrap_or_default(),
+                        gmail_generation: row.get(20)?,
+                        account_email: row.get::<_, Option<String>>(21)?.unwrap_or_default(),
+                    },
+                ))
+            },
+        )
+        .optional()?;
+    let Some((row_acct, is_draft, draft_pending, source)) = row else {
+        return Err(HandlerError::new(
+            "email-gone",
+            "That server message is no longer in this mailbox.",
+        ));
+    };
+    if row_acct != account_id {
+        return Err(HandlerError::new(
+            "email-gone",
+            "That server message is no longer in this mailbox.",
+        ));
+    }
+    if is_draft != 0 || draft_pending != 0 || !(source.uid > 0 && source.uid_validity > 0) {
+        return Err(HandlerError::new(
+            "unsupported",
+            "Sync and choose a saved server message. Drafts cannot be archived here.",
+        ));
+    }
+    Ok(source)
+}
+
+fn compute_transfer_source_key(
+    mail_db: &Connection,
+    source: &TransferSourceRow,
+) -> Result<String, HandlerError> {
+    let mut gmail_id = source.gmail_id.clone();
+    if gmail_id.is_none() && source.mail_transport == "gmail_api" {
+        gmail_id = mail_db
+            .query_row(
+                "SELECT provider_id FROM gmail_aliases WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4",
+                params![source.account_id, source.folder_path, source.uid, source.uid_validity],
+                |r| r.get(0),
+            )
+            .optional()?;
+    }
+    let tail = if let Some(gid) = gmail_id {
+        json!(["gmail", gid])
+    } else {
+        json!([
+            source.folder_path,
+            source.uid_validity,
+            source.uid,
+            source.rfc_message_id
+        ])
+    };
+    let key_payload = json!([
+        source.account_id,
+        source.account_created_at,
+        source.username,
+        source.imap_host,
+        source.imap_port,
+        source.imap_tls,
+        source.mail_transport,
+        source.gmail_generation,
+        tail
+    ]);
+    let encoded = serde_json::to_vec(&key_payload)
+        .map_err(|e| HandlerError::new("local_copy", e.to_string()))?;
+    Ok(sha256_hex(&encoded))
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn file_to_checkpoint(file: &ImportFileRecord) -> import::FileCheckpoint {
+    import::FileCheckpoint {
+        size: file.size,
+        offset: file.offset,
+        staged: file.snapshot.is_some(),
+        processed: file.processed.unwrap_or(false),
+    }
+}
+
+fn parse_format(raw: &str) -> import::Format {
+    if raw == "eml" {
+        import::Format::Eml
+    } else {
+        import::Format::Mbox
+    }
+}
+
+fn parse_variant(raw: &str) -> Option<import::Variant> {
+    match raw {
+        "mboxrd" => Some(import::Variant::Mboxrd),
+        "mboxo" => Some(import::Variant::Mboxo),
+        _ => None,
+    }
+}
+
+fn public_job(job: &ImportJobRecord, _root: &Path) -> Value {
+    let total_bytes: u64 = job.files.iter().map(|f| f.size).sum();
+    let consumed_bytes: u64 = job.files.iter().map(|f| f.offset).sum();
+    let files: Vec<Value> = job
+        .files
+        .iter()
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "size": f.size,
+                "offset": f.offset,
+                "staged": f.snapshot.is_some(),
+            })
+        })
+        .collect();
+    let can_continue = !matches!(
+        job.status.as_str(),
+        "review" | "completed" | "completed_with_errors" | "discarding" | "discarded"
+    );
+    json!({
+        "id": job.id,
+        "status": job.status,
+        "destination": job.destination,
+        "variant": job.variant,
+        "format": job.format,
+        "space": Value::Null,
+        "files": files,
+        "totalBytes": total_bytes,
+        "consumedBytes": consumed_bytes,
+        "imported": job.imported,
+        "skipped": job.skipped,
+        "failed": job.failed,
+        "expunged": job.expunged,
+        "detail": job.detail,
+        "errors": job.errors,
+        "phaseBytes": 0,
+        "canContinue": can_continue,
+        "running": false,
+    })
+}
+
+fn push_job_error(job: &mut ImportJobRecord, file_idx: usize, start: u64, end: u64, detail: &str) {
+    job.failed += 1;
+    if job.errors.len() < 50 {
+        job.errors.push(ImportErrorRecord {
+            file: job.files[file_idx].name.clone(),
+            start,
+            end,
+            detail: detail.to_owned(),
+        });
+    }
+}
+
+fn map_import_select_error(err: import::Error, eml: bool) -> HandlerError {
+    match err {
+        import::Error::Files => HandlerError::new(
+            "mbox_files",
+            format!(
+                "Choose 1–20 {} files.",
+                if eml { "EML" } else { "MBOX mailbox" }
+            ),
+        ),
+        import::Error::Format => HandlerError::new(
+            "mbox_format",
+            if eml {
+                "Choose regular EML files with an .eml extension."
+            } else {
+                "Choose regular mailbox files (not .msf/.sbd indexes or links)."
+            },
+        ),
+        import::Error::Read => HandlerError::new(
+            "mbox_read",
+            "A selected file could not be inspected. Choose files that are still available.",
+        ),
+        import::Error::Size => HandlerError::new(
+            "mbox_size",
+            "The selected sources exceed the 100 GiB import-job limit. Import smaller batches.",
+        ),
+        _ => HandlerError::new("mbox_import", "Could not inspect selected files."),
+    }
+}
+
+fn map_import_target_error(err: import::Error) -> HandlerError {
+    match err {
+        import::Error::Variant => {
+            HandlerError::new("mbox_variant", "Choose mboxrd or mboxo explicitly.")
+        }
+        import::Error::Frozen => HandlerError::new(
+            "mbox_frozen",
+            "A started import keeps its reviewed destination and format. Select files again to change them.",
+        ),
+        _ => HandlerError::new("mbox_checkpoint", "Invalid import target configuration."),
+    }
+}
+
+fn map_reader_error(err: reader::Error) -> HandlerError {
+    let message = match err {
+        reader::Error::Line => {
+            "A line exceeds the 256 KiB import limit. Import stopped without guessing its boundaries."
+        }
+        reader::Error::Headers => {
+            "Message headers exceed the 256 KiB import limit. Import stopped; source bytes were retained."
+        }
+        reader::Error::Variant => {
+            "Content-Length framing (mboxcl/mboxcl2) is unsupported. Export as mboxrd or mboxo first."
+        }
+        reader::Error::Format => {
+            "Expected a ctime-style From separator at the start of the mailbox. EML, Maildir and other MBOX variants are unsupported."
+        }
+        reader::Error::Ambiguous => {
+            "A possible From separator has malformed or truncated headers. Import stopped before the ambiguous message; no boundary was guessed."
+        }
+        reader::Error::Input => "Snapshot read failed.",
+        reader::Error::Cancelled => "Import cancelled. Previously committed messages were retained.",
+    };
+    HandlerError::new(err.code(), message)
+}
+
+fn map_export_error(err: export::Error) -> HandlerError {
+    let msg = match err {
+        export::Error::Selection => "Select 1–50 messages from Local Folders.".to_owned(),
+        export::Error::Originals | export::Error::Unavailable | export::Error::Changed => {
+            "A selected original is unavailable or changed. Review your selection again.".to_owned()
+        }
+        export::Error::Limit => {
+            "Export supports up to 32 MiB per message and 64 MiB of originals per archive.".to_owned()
+        }
+        export::Error::ReviewChanged => {
+            "The selected originals changed. Review your selection again.".to_owned()
+        }
+        export::Error::Unsupported(index) => format!(
+            "Message {} cannot round-trip through mboxrd. Save its original EML separately or select other messages.",
+            index + 1
+        ),
+    };
+    HandlerError::new("local_mbox_export", msg)
+}
+
+fn file_stamp(meta: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mtime_ms = meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000;
+        let ctime_ms = meta.ctime() * 1000 + meta.ctime_nsec() / 1_000_000;
+        json!([meta.dev(), meta.ino(), meta.size(), mtime_ms, ctime_ms]).to_string()
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as i64);
+        json!([0, 0, meta.len(), mtime_ms, 0]).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{ARCHIVE_ID, TRASH_ID};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempProfile {
+        dir: PathBuf,
+    }
+
+    impl TempProfile {
+        fn new(label: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-mbox-ipc-test-{}-{}-{}",
+                std::process::id(),
+                n,
+                label
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct TestHost {
+        profile: PathBuf,
+        events: Vec<(String, Value)>,
+    }
+
+    impl TestHost {
+        fn new(profile: &Path) -> Self {
+            Self {
+                profile: profile.to_path_buf(),
+                events: Vec::new(),
+            }
+        }
+
+        fn call(&mut self, channel: &str, payload: Value) -> Value {
+            dispatch(self, channel, &payload).expect("channel should be handled")
+        }
+    }
+
+    impl SpokeHost for TestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            self.events.push((channel.to_owned(), payload));
+        }
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn mbox_and_eml_import_lifecycle_and_resume_cancel_discard() {
+        let profile = TempProfile::new("lifecycle");
+        let mut host = TestHost::new(&profile.dir);
+
+        let mbox_file = profile.dir.join("sample.mbox");
+        let mbox_bytes = concat!(
+            "From sender@fixture.invalid Thu Jan  1 00:00:00 1970\n",
+            "From: Alice <alice@example.invalid>\n",
+            "Subject: First MBOX\n",
+            "Date: Mon, 01 Jan 2024 12:00:00 +0000\n",
+            "\n",
+            "Hello body\n",
+            ">From escaped line\n",
+            "From second@fixture.invalid Thu Jan  1 00:00:01 1970\n",
+            "From: Bob <bob@example.invalid>\n",
+            "Subject: Second MBOX\n",
+            "\n",
+            "Second body\n"
+        );
+        fs::write(&mbox_file, mbox_bytes).unwrap();
+
+        // Pick MBOX & start import.
+        let picked = host.call("mail:mboxPick", json!({ "paths": [mbox_file] }));
+        assert_eq!(picked["value"]["success"], true);
+        let job_id = picked["value"]["data"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(picked["value"]["data"]["status"], "review");
+
+        let started = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": job_id, "folderId": ARCHIVE_ID, "variant": "mboxrd" }),
+        );
+        assert_eq!(started["value"]["success"], true);
+        assert_eq!(started["value"]["data"]["status"], "completed");
+        assert_eq!(started["value"]["data"]["imported"], 2);
+        assert!(!host.events.is_empty());
+
+        // Discard requires explicit confirmation, then removes snapshot dir.
+        let unconfirmed = host.call("mail:mboxDiscard", json!({ "jobId": job_id }));
+        assert_eq!(unconfirmed["value"]["success"], false);
+        assert_eq!(
+            unconfirmed["value"]["error"]["code"],
+            "confirmation_required"
+        );
+
+        let discarded = host.call(
+            "mail:mboxDiscard",
+            json!({ "jobId": job_id, "confirmed": true }),
+        );
+        assert_eq!(discarded["value"]["success"], true);
+        assert_eq!(discarded["value"]["data"]["status"], "discarded");
+        assert!(!profile.dir.join("mbox-imports").join(&job_id).exists());
+
+        // Interrupted checkpoint recovery + resume skips already-committed message and cancels cleanly before start.
+        let picked2 = host.call("mail:mboxPick", json!({ "paths": [mbox_file] }));
+        let job2_id = picked2["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let store = LocalStore::open(&profile.dir).unwrap();
+        let mut job2 = store.job_read(&job2_id).unwrap();
+        job2.status = "importing".to_owned();
+        job2.destination = Some(ARCHIVE_ID.to_owned());
+        job2.variant = Some("mboxrd".to_owned());
+        store.job_write(&job2).unwrap();
+        drop(store);
+
+        let jobs = host.call("mail:mboxJobs", Value::Null);
+        assert_eq!(jobs["value"]["success"], true);
+        let listed = jobs["value"]["data"].as_array().unwrap();
+        assert!(listed
+            .iter()
+            .any(|j| j["id"] == job2_id && j["status"] == "interrupted"));
+
+        let cancelled = host.call("mail:mboxCancel", json!({ "jobId": job2_id }));
+        assert_eq!(cancelled["value"]["data"]["status"], "cancelled");
+
+        // EML pick + start deduplicates against already-imported content_key.
+        let eml_file = profile.dir.join("dup.eml");
+        fs::write(
+            &eml_file,
+            "From: Alice <alice@example.invalid>\r\nSubject: First MBOX\r\nDate: Mon, 01 Jan 2024 12:00:00 +0000\r\n\r\nHello body\r\n",
+        )
+        .unwrap();
+        let eml_pick = host.call("mail:emlPick", json!({ "paths": [eml_file] }));
+        let eml_id = eml_pick["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let eml_start = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": eml_id, "folderId": ARCHIVE_ID }),
+        );
+        assert_eq!(eml_start["value"]["data"]["status"], "completed");
+        assert_eq!(eml_start["value"]["data"]["imported"], 1);
+        let eml_discard = host.call(
+            "mail:mboxDiscard",
+            json!({ "jobId": eml_id, "confirmed": true }),
+        );
+        assert_eq!(eml_discard["value"]["error"]["code"], "mbox_format");
+    }
+
+    #[test]
+    fn local_folder_crud_and_message_move_copy() {
+        let profile = TempProfile::new("folders");
+        let mut host = TestHost::new(&profile.dir);
+
+        let created = host.call(
+            "mail:manageLocalFolder",
+            json!({ "action": "create", "name": "Projects" }),
+        );
+        assert_eq!(created["value"]["success"], true);
+        let folder_id = created["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+        let renamed = host.call(
+            "mail:manageLocalFolder",
+            json!({ "action": "rename", "folderId": folder_id, "name": "Projects 2026" }),
+        );
+        assert_eq!(renamed["value"]["success"], true);
+
+        let sys_delete = host.call(
+            "mail:manageLocalFolder",
+            json!({ "action": "delete", "folderId": ARCHIVE_ID }),
+        );
+        assert_eq!(sys_delete["value"]["success"], false);
+
+        // Import one EML into created folder, copy to Archive, verify non-empty delete refused, then move & delete.
+        let eml_file = profile.dir.join("item.eml");
+        fs::write(
+            &eml_file,
+            "From: a@example.invalid\nSubject: Local Move\n\nBody\n",
+        )
+        .unwrap();
+        let pick = host.call("mail:emlPick", json!({ "paths": [eml_file] }));
+        let job_id = pick["value"]["data"]["id"].as_str().unwrap().to_owned();
+        host.call(
+            "mail:mboxStart",
+            json!({ "jobId": job_id, "folderId": folder_id }),
+        );
+
+        let store = LocalStore::open(&profile.dir).unwrap();
+        let account = store.account().unwrap();
+        let proj = account["folders"]["primary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == folder_id)
+            .unwrap();
+        assert_eq!(proj["totalCount"], 1);
+        drop(store);
+
+        let non_empty_del = host.call(
+            "mail:manageLocalFolder",
+            json!({ "action": "delete", "folderId": folder_id }),
+        );
+        assert_eq!(non_empty_del["value"]["success"], false);
+
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let msg_id: String = conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        let copied = host.call(
+            "mail:moveLocalMessage",
+            json!({ "mode": "copy", "accountId": ACCOUNT_ID, "folderId": TRASH_ID, "emailId": msg_id }),
+        );
+        assert_eq!(copied["value"]["success"], true);
+
+        let moved = host.call(
+            "mail:moveLocalMessage",
+            json!({ "mode": "move", "accountId": ACCOUNT_ID, "folderId": ARCHIVE_ID, "emailId": msg_id }),
+        );
+        assert_eq!(moved["value"]["success"], true);
+
+        let deleted = host.call(
+            "mail:manageLocalFolder",
+            json!({ "action": "delete", "folderId": folder_id }),
+        );
+        assert_eq!(deleted["value"]["success"], true);
+    }
+
+    #[test]
+    fn export_local_message_and_mboxrd_roundtrip() {
+        let profile = TempProfile::new("export");
+        let mut host = TestHost::new(&profile.dir);
+
+        let eml_file = profile.dir.join("msg.eml");
+        let raw_eml = b"From: sender@example.invalid\nSubject: Exportable\n\nFrom body line\n>>From double quote\n";
+        fs::write(&eml_file, raw_eml).unwrap();
+        let pick = host.call("mail:emlPick", json!({ "paths": [eml_file] }));
+        let job_id = pick["value"]["data"]["id"].as_str().unwrap().to_owned();
+        host.call(
+            "mail:mboxStart",
+            json!({ "jobId": job_id, "folderId": ARCHIVE_ID }),
+        );
+
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let msg_id: String = conn
+            .query_row("SELECT id FROM messages LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        let out_eml = profile.dir.join("exported.eml");
+        let eml_res = host.call(
+            "mail:exportLocalMessage",
+            json!({ "accountId": ACCOUNT_ID, "emailId": msg_id, "filePath": out_eml }),
+        );
+        assert_eq!(eml_res["value"]["success"], true);
+        assert_eq!(fs::read(&out_eml).unwrap(), raw_eml);
+
+        let review = host.call(
+            "mail:exportLocalMbox",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "action": "review",
+                "sources": [{ "id": msg_id, "folderId": ARCHIVE_ID }]
+            }),
+        );
+        assert_eq!(review["value"]["success"], true);
+        let proof = review["value"]["data"]["proof"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let bad_save = host.call(
+            "mail:exportLocalMbox",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "action": "save",
+                "proof": "bad-proof",
+                "sources": [{ "id": msg_id, "folderId": ARCHIVE_ID }],
+                "filePath": profile.dir.join("bad.mbox")
+            }),
+        );
+        assert_eq!(bad_save["value"]["success"], false);
+
+        let out_mbox = profile.dir.join("archive.mbox");
+        let saved = host.call(
+            "mail:exportLocalMbox",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "action": "save",
+                "proof": proof,
+                "sources": [{ "id": msg_id, "folderId": ARCHIVE_ID }],
+                "filePath": out_mbox
+            }),
+        );
+        assert_eq!(saved["value"]["success"], true);
+        assert_eq!(saved["value"]["data"]["count"], 1);
+        let exported = fs::read(&out_mbox).unwrap();
+        let f = File::open(&out_mbox).unwrap();
+        let roundtrip: Vec<_> = reader::entries(PhysicalLines::new(&f), 0, import::Variant::Mboxrd)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(roundtrip.len(), 1);
+        assert_eq!(roundtrip[0].raw.as_deref(), Some(raw_eml.as_slice()));
+        assert!(!exported.is_empty());
+    }
+
+    #[test]
+    fn transfer_to_local_offline_boundary_and_existing_receipt() {
+        let profile = TempProfile::new("transfer");
+        let mut host = TestHost::new(&profile.dir);
+
+        let mail_db = Connection::open(profile.dir.join("mail.sqlite")).unwrap();
+        mail_db
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at TEXT, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, mail_transport TEXT, gmail_generation INTEGER, email TEXT);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, date_iso TEXT, date_source TEXT, unread INTEGER, starred INTEGER, replied INTEGER, forwarded INTEGER, is_draft INTEGER, draft_pending INTEGER, body_complete INTEGER, body_retry_blocked INTEGER, list_sort_ts INTEGER);",
+            )
+            .unwrap();
+        mail_db
+            .execute(
+                "INSERT INTO accounts VALUES('acct-1','2026','u','imap.invalid',993,1,'imap',NULL,'u@example.invalid')",
+                [],
+            )
+            .unwrap();
+        mail_db
+            .execute(
+                "INSERT INTO messages VALUES('m1','acct-1','INBOX',42,99,'<m1@example.invalid>',NULL,'2026-01-01T00:00:00Z','header',1,0,0,0,0,0,0,0,100)",
+                [],
+            )
+            .unwrap();
+        mail_db
+            .execute(
+                "INSERT INTO messages VALUES('m-draft','acct-1','Drafts',0,0,'<draft@example.invalid>',NULL,'2026-01-01T00:00:00Z','header',0,0,0,0,1,0,1,0,90)",
+                [],
+            )
+            .unwrap();
+
+        let draft_res = host.call(
+            "mail:transferToLocal",
+            json!({ "mode": "copy", "accountId": "acct-1", "emailId": "m-draft", "folderId": ARCHIVE_ID }),
+        );
+        assert_eq!(draft_res["value"]["error"]["code"], "unsupported");
+
+        let offline_res = host.call(
+            "mail:transferToLocal",
+            json!({ "mode": "copy", "accountId": "acct-1", "emailId": "m1", "folderId": ARCHIVE_ID }),
+        );
+        assert_eq!(offline_res["value"]["error"]["code"], "local_copy");
+    }
+
+    #[test]
+    fn get_incomplete_body_target_validates_mail_db() {
+        let profile = TempProfile::new("incomplete");
+        let mut host = TestHost::new(&profile.dir);
+
+        assert_eq!(
+            host.call(
+                "mail:getIncompleteBodyTarget",
+                json!({ "accountId": "acct-1" })
+            )["value"]["data"],
+            Value::Null
+        );
+
+        let mail_db = Connection::open(profile.dir.join("mail.sqlite")).unwrap();
+        mail_db
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, uid INTEGER, is_draft INTEGER, draft_pending INTEGER, body_complete INTEGER, body_retry_blocked INTEGER, list_sort_ts INTEGER);",
+            )
+            .unwrap();
+        mail_db
+            .execute("INSERT INTO accounts VALUES('acct-1')", [])
+            .unwrap();
+        mail_db
+            .execute(
+                "INSERT INTO messages VALUES('m-incomplete','acct-1',10,0,0,0,0,500)",
+                [],
+            )
+            .unwrap();
+        mail_db
+            .execute(
+                "INSERT INTO messages VALUES('m-blocked','acct-1',11,0,0,0,1,900)",
+                [],
+            )
+            .unwrap();
+
+        let found = host.call(
+            "mail:getIncompleteBodyTarget",
+            json!({ "accountId": "acct-1" }),
+        );
+        assert_eq!(
+            found["value"]["data"],
+            json!({ "accountId": "acct-1", "messageId": "m-incomplete" })
+        );
+    }
 }

@@ -7,7 +7,9 @@
 pub mod export;
 pub mod import;
 pub mod ipc;
+mod mime;
 pub mod reader;
+mod store;
 
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
