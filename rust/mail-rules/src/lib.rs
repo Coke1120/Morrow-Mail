@@ -2,6 +2,7 @@
 
 //! Pure inbox rules, vacation settings and scheduled-send transitions.
 
+pub mod confirmed_writes;
 pub mod drafts;
 pub mod imap;
 pub mod queue;

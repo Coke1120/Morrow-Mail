@@ -1,7 +1,12 @@
-use morrow_mail_engine::{actions, discovery, idle, provider, queue};
+use morrow_mail_client::oauth_flow::{Provider, ResourceTarget, StoredOAuthGrant};
+use morrow_mail_client::redacted_diag::{RedactedError, SafeErrorCode, SafeOp};
+use morrow_mail_engine::{actions, credential_commit, discovery, idle, provider, queue};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+};
 
 #[derive(Deserialize)]
 struct Xml {
@@ -190,7 +195,244 @@ fn run(case: Case) -> Value {
     }
 }
 
+#[derive(Default)]
+struct MemoryStores {
+    grants: HashMap<String, StoredOAuthGrant>,
+    accounts: HashMap<String, credential_commit::AccountIdentity>,
+    fail_sqlite: bool,
+    fail_delete: bool,
+}
+
+impl credential_commit::SecretCommitStore for MemoryStores {
+    fn read_grant(&self, slot_id: &str) -> Result<Option<StoredOAuthGrant>, RedactedError> {
+        Ok(self.grants.get(slot_id).cloned())
+    }
+
+    fn write_grant(
+        &mut self,
+        slot_id: &str,
+        grant: &StoredOAuthGrant,
+    ) -> Result<(), RedactedError> {
+        self.grants.insert(slot_id.to_owned(), grant.clone());
+        Ok(())
+    }
+
+    fn delete_grant(&mut self, slot_id: &str) -> Result<(), RedactedError> {
+        if self.fail_delete {
+            return Err(RedactedError::new(
+                SafeErrorCode::SecureStorageWrite,
+                SafeOp::CredentialStore,
+            ));
+        }
+        self.grants.remove(slot_id);
+        Ok(())
+    }
+}
+
+impl credential_commit::SqliteAccountStore for MemoryStores {
+    fn current_identity(&self, account_id: &str) -> Option<credential_commit::AccountIdentity> {
+        self.accounts.get(account_id).cloned()
+    }
+
+    fn commit_transition(
+        &mut self,
+        account_id: &str,
+        expected_incarnation: u64,
+        new_login_type: credential_commit::LoginType,
+        new_google_client_id: Option<&str>,
+    ) -> Result<credential_commit::AccountIdentity, RedactedError> {
+        if self.fail_sqlite {
+            return Err(RedactedError::new(
+                SafeErrorCode::Conflict,
+                SafeOp::CredentialStore,
+            ));
+        }
+        let entry = self
+            .accounts
+            .get_mut(account_id)
+            .filter(|acct| acct.incarnation == expected_incarnation)
+            .ok_or_else(|| {
+                RedactedError::new(SafeErrorCode::AccountRemoved, SafeOp::CredentialStore)
+            })?;
+        entry.login_type = new_login_type;
+        entry.credential_revision += 1;
+        entry.google_client_id = new_google_client_id.map(str::to_owned);
+        Ok(entry.clone())
+    }
+}
+
+fn run_sec07_loopback() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Input {
+        token_port: u16,
+        api_port: u16,
+    }
+    let input: Input = serde_json::from_reader(io::stdin().lock())?;
+
+    let mut reads = credential_commit::InFlightCredentialReads::default();
+    assert_eq!(reads.cached_count(), 0);
+    let key = credential_commit::InFlightKey {
+        slot_id: "acct-1".to_owned(),
+        incarnation: 1,
+        credential_revision: 1,
+    };
+    let leader = reads.begin_or_join(key.clone());
+    assert!(matches!(leader, credential_commit::ReadJoin::Leader(_)));
+    assert!(matches!(
+        reads.begin_or_join(key.clone()),
+        credential_commit::ReadJoin::Coalesced(_)
+    ));
+    reads.invalidate_slot("acct-1");
+    assert_eq!(reads.cached_count(), 0);
+
+    assert_eq!(
+        credential_commit::verify_profile_email("owner@example.test", "other@example.test")
+            .unwrap_err()
+            .code,
+        SafeErrorCode::Conflict
+    );
+
+    let identity = credential_commit::AccountIdentity {
+        account_id: "acct-1".to_owned(),
+        incarnation: 1,
+        login_type: credential_commit::LoginType::OAuthGoogle,
+        credential_revision: 1,
+        google_client_id: Some("cid-1.apps.googleusercontent.com".to_owned()),
+        email: "owner@example.test".to_owned(),
+    };
+    let initial_grant = StoredOAuthGrant {
+        access_token: "access-stale".to_owned(),
+        refresh_token: "rt-1".to_owned(),
+        expires_at_ms: 500_000,
+        granted_scopes: "https://www.googleapis.com/auth/gmail.modify".to_owned(),
+        google_client_id: Some("cid-1.apps.googleusercontent.com".to_owned()),
+    };
+
+    let mut comp_secrets = MemoryStores::default();
+    let mut comp_sqlite = MemoryStores {
+        fail_sqlite: true,
+        ..MemoryStores::default()
+    };
+    comp_sqlite
+        .accounts
+        .insert("acct-1".to_owned(), identity.clone());
+    let comp = credential_commit::commit_with_compensation(
+        &mut comp_secrets,
+        &mut comp_sqlite,
+        &mut reads,
+        &identity,
+        "acct-1",
+        &initial_grant,
+        credential_commit::LoginType::OAuthGoogle,
+    );
+    let compensated_ok = matches!(comp, credential_commit::CommitResult::Compensated { .. })
+        && comp_secrets.grants.is_empty();
+
+    let mut double_fail_secrets = MemoryStores {
+        fail_delete: true,
+        ..MemoryStores::default()
+    };
+    let double_fail = credential_commit::commit_with_compensation(
+        &mut double_fail_secrets,
+        &mut comp_sqlite,
+        &mut reads,
+        &identity,
+        "acct-1",
+        &initial_grant,
+        credential_commit::LoginType::OAuthGoogle,
+    );
+    let uncertain_ok = matches!(
+        double_fail,
+        credential_commit::CommitResult::UncertainReconnectRequired { .. }
+    );
+
+    let mut live_secrets = MemoryStores::default();
+    let mut live_sqlite = MemoryStores::default();
+    live_secrets
+        .grants
+        .insert("acct-1".to_owned(), initial_grant);
+    live_sqlite
+        .accounts
+        .insert("acct-1".to_owned(), identity.clone());
+
+    let ctx = credential_commit::GuardedHttpContext {
+        provider: Provider::Google,
+        target: ResourceTarget::GoogleMail,
+        slot_id: "acct-1",
+        pinned: &identity,
+        configured_google_client_id: Some("cid-1.apps.googleusercontent.com"),
+        microsoft_client_id: "ms-cid",
+        google_client_secret: None,
+        token_port: input.token_port,
+        api_port: input.api_port,
+        now_ms: 10_000,
+    };
+
+    let get_resp = credential_commit::execute_http_with_guarded_token(
+        &mut live_secrets,
+        &live_sqlite,
+        &ctx,
+        "GET",
+        "/gmail/messages",
+        None,
+    )?;
+    let persisted_after_get = live_secrets
+        .grants
+        .get("acct-1")
+        .map(|g| g.access_token.clone())
+        .unwrap_or_default();
+
+    let post_401 = credential_commit::execute_http_with_guarded_token(
+        &mut live_secrets,
+        &live_sqlite,
+        &ctx,
+        "POST",
+        "/gmail/send",
+        Some("{\"raw\":\"a\"}"),
+    )
+    .unwrap_err();
+    let post_503 = credential_commit::execute_http_with_guarded_token(
+        &mut live_secrets,
+        &live_sqlite,
+        &ctx,
+        "POST",
+        "/gmail/send",
+        Some("{\"raw\":\"b\"}"),
+    )
+    .unwrap_err();
+
+    live_sqlite.accounts.get_mut("acct-1").unwrap().incarnation = 2;
+    let stale_incarnation = credential_commit::execute_http_with_guarded_token(
+        &mut live_secrets,
+        &live_sqlite,
+        &ctx,
+        "GET",
+        "/gmail/messages",
+        None,
+    )
+    .unwrap_err();
+
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &json!({
+            "compensatedOk": compensated_ok,
+            "uncertainOk": uncertain_ok,
+            "getStatus": get_resp.status,
+            "getBody": get_resp.body,
+            "persistedAccessToken": persisted_after_get,
+            "post401Code": post_401.code,
+            "post503Code": post_503.code,
+            "staleIncarnationCode": stale_incarnation.code,
+        }),
+    )?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--sec07-loopback") {
+        return run_sec07_loopback();
+    }
     let cases: Vec<Case> = serde_json::from_reader(io::stdin().lock())?;
     let answers: Vec<_> = cases.into_iter().map(run).collect();
     serde_json::to_writer(io::stdout().lock(), &answers)?;

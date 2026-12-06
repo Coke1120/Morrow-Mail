@@ -4,7 +4,9 @@ pub mod date;
 pub mod gmail;
 pub mod gmail_sync;
 pub mod imap;
+pub mod oauth_flow;
 pub mod provider;
+pub mod redacted_diag;
 
 const MIB: f64 = 1_048_576.0;
 
