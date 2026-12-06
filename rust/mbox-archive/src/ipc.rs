@@ -1811,7 +1811,7 @@ fn file_stamp(meta: &fs::Metadata) -> String {
         let mtime_ms = meta
             .modified()
             .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_millis() as i64);
         json!([0, 0, meta.len(), mtime_ms, 0]).to_string()
     }
