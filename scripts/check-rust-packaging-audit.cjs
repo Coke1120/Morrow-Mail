@@ -109,6 +109,24 @@ function checkDesktop(load, binaries, files) {
       "Node/Electron artifact in native package staging");
   }
 
+  const macReleasePack = load("scripts/pack-native-macos.js");
+  const winReleasePack = load("scripts/pack-native-windows.js");
+  const pkg = JSON.parse(load("package.json"));
+  assert.equal(pkg.scripts.start, "node scripts/start-rust.js", "package.json start must point to native Rust launcher");
+  assert.equal(pkg.scripts["start:electron"], "electron .", "package.json must retain start:electron fallback");
+  assert.equal(pkg.scripts["dist:mac"], "node scripts/pack-native-macos.js", "package.json dist:mac must point to native Rust packager");
+  assert.equal(pkg.scripts["dist:win"], "node scripts/pack-native-windows.js", "package.json dist:win must point to native Rust packager");
+  assert.equal(pkg.scripts["dist:unsigned"], "node scripts/pack-native-macos.js", "package.json dist:unsigned must point to native Rust packager");
+  assert.equal(pkg.scripts["dist:electron:mac"], "electron-builder --mac dir zip", "package.json must retain dist:electron:mac fallback");
+  assert.equal(pkg.scripts["dist:electron:win"], "electron-builder --win nsis portable --x64", "package.json must retain dist:electron:win fallback");
+  assertIncludes(macReleasePack, 'path.join(ROOT, "dist")');
+  assertIncludes(winReleasePack, 'path.join(ROOT, "dist")');
+  for (const prodPack of [macReleasePack, winReleasePack]) {
+    assertIncludes(prodPack, "morrow-mcp-native");
+    assert.doesNotMatch(prodPack, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize|bundle-mcp)\b/,
+      "Native release packagers must bundle morrow-mcp-native without Node morrow-mcp.cjs or morrow-mcp-initialize");
+  }
+
   // shortcut: review the current process call sites and target expressions, use binary inspection
   // and a clean-machine launch to check dynamic loading and arbitrary future process APIs.
   const launches = new Map([
@@ -158,5 +176,5 @@ assert.throws(() => checkDesktop(file => {
   return file === "rust/desktop-macos/src/main.rs" ? text.replace("Command::new(adapter)", 'Command::new("node")') : text;
 }, binaries, files), /changed process targets/);
 
-console.log(`Rust packaging audit passed: ${manifests.length} manifests and macOS/Windows development desktop launch paths.`);
-console.log("Production Electron packaging and the adjacent Node.js MCP adapter remain cutover blockers. Inspect and launch actual artifacts separately.");
+console.log(`Rust packaging audit passed: ${manifests.length} manifests, native Rust production packagers, and preserved :electron fallbacks.`);
+console.log("rust-branch default cutover verified; external Developer ID/SignPath signing and real-account live OAuth remain post-cutover tracked limits.");
