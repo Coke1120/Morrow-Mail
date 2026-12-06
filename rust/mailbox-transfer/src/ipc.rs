@@ -574,5 +574,22 @@ mod tests {
         }
         let mut comp = WindowStub(host.dir.clone(), Window::Compose);
         assert!(dispatch(&mut comp, "mail:crossMailboxCopy", &json!({})).is_none());
+
+        // SQLite hardening: symlinked sidecar must fail closed in mailbox-transfer too.
+        #[cfg(unix)]
+        {
+            let target = host.dir.join("evil-journal");
+            fs::write(&target, b"x").unwrap();
+            std::os::unix::fs::symlink(&target, host.dir.join("mail.sqlite-journal")).unwrap();
+            let sidecar_fail = dispatch(
+                &mut host,
+                "mail:listProviderFolders",
+                &json!({ "accountId": "src" }),
+            )
+            .unwrap();
+            assert_eq!(sidecar_fail["value"]["success"], false);
+            assert_eq!(sidecar_fail["value"]["error"]["code"], "mail_db");
+            let _ = fs::remove_file(host.dir.join("mail.sqlite-journal"));
+        }
     }
 }

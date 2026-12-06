@@ -4,9 +4,10 @@
 use std::{
     collections::HashSet,
     fs,
+    io::ErrorKind,
     path::Path,
     sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -84,39 +85,121 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    let _ = meta;
+    false
+}
+
+fn is_safe_regular_file(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_file() || is_reparse_point(meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
 fn open_mail_db_raw(profile_dir: &Path, flags: OpenFlags) -> Result<Connection, StateError> {
-    let path = profile_dir.join("mail.sqlite");
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+    match fs::symlink_metadata(profile_dir) {
+        Ok(dir_meta) => {
+            if !dir_meta.is_dir()
+                || dir_meta.file_type().is_symlink()
+                || is_reparse_point(&dir_meta)
+            {
+                return Err(StateError::new(
+                    "mail_db",
+                    "Synthetic database is unavailable.",
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(StateError::new(
+                "mail_not_ready",
+                "Local mail is still opening. Try again when the mailbox is ready.",
+            ));
+        }
+        Err(_) => {
             return Err(StateError::new(
                 "mail_db",
                 "Synthetic database is unavailable.",
             ));
         }
-    } else {
-        return Err(StateError::new(
-            "mail_not_ready",
-            "Local mail is still opening. Try again when the mailbox is ready.",
-        ));
     }
-    let conn = Connection::open_with_flags(&path, flags)
+    let canonical_dir = fs::canonicalize(profile_dir)
+        .map_err(|_| StateError::new("mail_db", "Synthetic database is unavailable."))?;
+    let path = canonical_dir.join("mail.sqlite");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !is_safe_regular_file(&meta) {
+                return Err(StateError::new(
+                    "mail_db",
+                    "Synthetic database is unavailable.",
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(StateError::new(
+                "mail_not_ready",
+                "Local mail is still opening. Try again when the mailbox is ready.",
+            ));
+        }
+        Err(_) => {
+            return Err(StateError::new(
+                "mail_db",
+                "Synthetic database is unavailable.",
+            ));
+        }
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = canonical_dir.join(format!("mail.sqlite{suffix}"));
+        match fs::symlink_metadata(&sidecar) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Ok(meta) if is_safe_regular_file(&meta) => {}
+            _ => {
+                return Err(StateError::new(
+                    "mail_db",
+                    "Synthetic database is unavailable.",
+                ));
+            }
+        }
+    }
+    let conn = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .map_err(|_| StateError::new("mail_db", "Synthetic database could not be opened."))?;
-    let _ = conn.pragma_update(None, "busy_timeout", 2500);
-    let _ = conn.pragma_update(None, "trusted_schema", false);
+    conn.busy_timeout(Duration::from_millis(2500))
+        .map_err(|_| StateError::new("mail_db", "Synthetic database configuration failed."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| StateError::new("mail_db", "Synthetic database configuration failed."))?;
     Ok(conn)
 }
 
 fn open_ro_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
     open_mail_db_raw(
         profile_dir,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
 }
 
 fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
     let conn = open_mail_db_raw(
         profile_dir,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS snooze (

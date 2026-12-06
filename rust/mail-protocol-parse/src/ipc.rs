@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn web_fallback_calls_open_external_url_and_maps_error_to_uncertain() {
         let mut host = TestHost::new("web-fallback");
-        let web_url = "https://unsubscribe.example.com/exit?token=abc";
+        let web_url = "https://8.8.8.8/exit?token=abc";
         let raw_mail = format!(
             "From: list@example.com\r\nList-Unsubscribe: <{web_url}>\r\n\r\nUnsubscribe body\r\n"
         );
@@ -455,7 +455,7 @@ mod tests {
         .unwrap();
         assert_eq!(opened["value"]["success"], true);
         assert_eq!(opened["value"]["data"]["status"], "opened");
-        assert_eq!(opened["value"]["data"]["url"], web_url);
+        assert!(opened["value"]["data"].get("url").is_none());
         assert_eq!(host.opened_urls, vec![web_url.to_string()]);
 
         host.open_external_result = Err("browser open failed".to_string());
@@ -467,10 +467,105 @@ mod tests {
         .unwrap();
         assert_eq!(uncertain["value"]["success"], true);
         assert_eq!(uncertain["value"]["data"]["status"], "uncertain");
-        assert_eq!(uncertain["value"]["data"]["url"], web_url);
+        assert!(uncertain["value"]["data"].get("url").is_none());
         assert_eq!(
             host.opened_urls,
             vec![web_url.to_string(), web_url.to_string()]
         );
+    }
+
+    #[test]
+    fn web_fallback_rejects_http_and_private_dns_and_symlinks() {
+        let mut host = TestHost::new("ssrf-and-symlink");
+
+        // Plain http:// web fallback must be rejected (unavailable, never opened).
+        let http_raw =
+            "From: list@example.com\r\nList-Unsubscribe: <http://8.8.8.8/unsub>\r\n\r\nBody\r\n";
+        fs::write(
+            host.dir.join("unsubscribe-sources/msg-http.json"),
+            serde_json::to_vec(&json!({
+                "accountId": "acc-1",
+                "emailId": "msg-http",
+                "accountEmail": "me@example.com",
+                "sender": "list@example.com",
+                "identity": "id-http",
+                "rawMessage": http_raw,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let http_reply = dispatch(
+            &mut host,
+            "mail:unsubscribe",
+            &json!({ "accountId": "acc-1", "emailId": "msg-http" }),
+        )
+        .unwrap();
+        assert_eq!(http_reply["value"]["data"]["status"], "unavailable");
+        assert!(host.opened_urls.is_empty());
+
+        // Loopback/private IP in cached metadata must not open external URL.
+        fs::write(
+            host.dir.join("unsubscribe-sources/msg-priv.json"),
+            serde_json::to_vec(&json!({
+                "accountId": "acc-1",
+                "emailId": "msg-priv",
+                "accountEmail": "me@example.com",
+                "sender": "list@example.com",
+                "identity": "id-priv",
+                "metadata": {
+                    "version": 1,
+                    "urls": ["https://127.0.0.1/unsub", "https://169.254.169.254/latest"],
+                    "oneClick": false,
+                },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let priv_reply = dispatch(
+            &mut host,
+            "mail:unsubscribe",
+            &json!({ "accountId": "acc-1", "emailId": "msg-priv" }),
+        )
+        .unwrap();
+        assert_eq!(priv_reply["value"]["data"]["status"], "error");
+        assert!(host.opened_urls.is_empty());
+
+        // post_one_click rejects private IP and non-https destination without sending.
+        let priv_post =
+            crate::unsubscribe::post_one_click("https://127.0.0.1/unsub", false, || true);
+        assert_eq!(priv_post["status"], "error");
+        assert_eq!(priv_post["issued"], false);
+
+        // Symlinked source JSON and symlinked rawPath must be rejected by no-follow reader.
+        #[cfg(unix)]
+        {
+            let target = host.dir.join("outside-raw.eml");
+            fs::write(&target, http_raw).unwrap();
+            std::os::unix::fs::symlink(&target, host.dir.join("unsubscribe-sources/msg-sym.json"))
+                .unwrap();
+            assert!(crate::unsubscribe::load_source(&host.dir, "acc-1", "msg-sym").is_err());
+
+            std::os::unix::fs::symlink(&target, host.dir.join("raw-link.eml")).unwrap();
+            fs::write(
+                host.dir.join("unsubscribe-sources/msg-raw-link.json"),
+                serde_json::to_vec(&json!({
+                    "accountId": "acc-1",
+                    "emailId": "msg-raw-link",
+                    "accountEmail": "me@example.com",
+                    "sender": "list@example.com",
+                    "identity": "id-raw-link",
+                    "rawPath": "raw-link.eml",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let sym_reply = dispatch(
+                &mut host,
+                "mail:unsubscribe",
+                &json!({ "accountId": "acc-1", "emailId": "msg-raw-link" }),
+            )
+            .unwrap();
+            assert_eq!(sym_reply["value"]["data"]["status"], "unavailable");
+        }
     }
 }

@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -26,6 +27,7 @@ use crate::{
 
 const MAX_COPY_COUNT: usize = 50;
 const MAX_COPY_BATCH_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const REVIEW_TTL_SECS: u64 = 120;
 const LABEL_GRACE_MS: i64 = 30_000;
 
@@ -150,21 +152,74 @@ fn next_id(prefix: &str) -> String {
     })
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    let _ = meta;
+    false
+}
+
+fn is_safe_regular_file(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_file() || is_reparse_point(meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
 fn open_rw_sqlite(path: &Path) -> Result<Connection, OpError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(OpError::new("mail_db", "Synthetic database is invalid."));
+    let dir = path
+        .parent()
+        .ok_or_else(|| OpError::new("mail_db", "Synthetic database is invalid."))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| OpError::new("mail_db", "Synthetic database is invalid."))?;
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|_| OpError::new("mail_db", "Synthetic database is invalid."))?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() || is_reparse_point(&dir_meta) {
+        return Err(OpError::new("mail_db", "Synthetic database is invalid."));
+    }
+    let canonical_dir = fs::canonicalize(dir)
+        .map_err(|_| OpError::new("mail_db", "Synthetic database is invalid."))?;
+    let canonical_path = canonical_dir.join(file_name);
+    match fs::symlink_metadata(&canonical_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Ok(meta) if is_safe_regular_file(&meta) => {}
+        _ => return Err(OpError::new("mail_db", "Synthetic database is invalid.")),
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = canonical_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(Path::new(&sidecar)) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Ok(meta) if is_safe_regular_file(&meta) => {}
+            _ => return Err(OpError::new("mail_db", "Synthetic database is invalid.")),
         }
     }
     let conn = Connection::open_with_flags(
-        path,
+        &canonical_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| OpError::new("mail_db", "Synthetic database could not be opened."))?;
-    let _ = conn.pragma_update(None, "busy_timeout", 2500);
-    let _ = conn.pragma_update(None, "trusted_schema", false);
+    conn.busy_timeout(Duration::from_millis(2500))
+        .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
     Ok(conn)
 }
 
@@ -410,18 +465,42 @@ fn http_json(method: &str, url: &str, token: &str, payload: Option<&Value>) -> H
             req = req.header("content-type", "application/json").body(bytes);
         }
         match req.send().await {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status().as_u16();
-                let bytes = match resp.bytes().await {
-                    Ok(b) => b,
-                    Err(_) => {
-                        return HttpOutcome {
-                            issued: true,
-                            status: None,
-                            body: None,
+                if resp
+                    .content_length()
+                    .is_some_and(|len| len > MAX_PROVIDER_RESPONSE_BYTES as u64)
+                {
+                    return HttpOutcome {
+                        issued: true,
+                        status: None,
+                        body: None,
+                    };
+                }
+                let mut bytes = Vec::new();
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len().saturating_add(chunk.len()) > MAX_PROVIDER_RESPONSE_BYTES
+                            {
+                                return HttpOutcome {
+                                    issued: true,
+                                    status: None,
+                                    body: None,
+                                };
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            return HttpOutcome {
+                                issued: true,
+                                status: None,
+                                body: None,
+                            };
                         }
                     }
-                };
+                }
                 let body = serde_json::from_slice::<Value>(&bytes).ok();
                 HttpOutcome {
                     issued: true,
@@ -2762,4 +2841,37 @@ pub fn sha256_hex(data: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    #[test]
+    fn http_json_rejects_oversized_streaming_response_over_2mib() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"data\":\"",
+                );
+                let chunk = vec![b'a'; 64 * 1024];
+                for _ in 0..34 {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"\"}");
+            }
+        });
+        let outcome = http_json("GET", &format!("http://127.0.0.1:{port}/test"), "", None);
+        assert!(outcome.issued);
+        assert!(outcome.status.is_none());
+        assert!(outcome.body.is_none());
+    }
 }

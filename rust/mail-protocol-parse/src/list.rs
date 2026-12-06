@@ -3,7 +3,11 @@ use crate::{dot_atom, header_name, js_whitespace, valid_domain, HEADER_LIMIT};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde::Serialize;
-use std::{collections::HashMap, net::Ipv4Addr, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::LazyLock,
+};
 use url::{Host, Url};
 
 const MAX_URL: usize = 4096;
@@ -30,7 +34,7 @@ fn safe_text(value: &str, max: usize) -> bool {
         })
 }
 
-fn public_ipv4(address: Ipv4Addr) -> bool {
+pub(crate) fn public_ipv4(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
     !(matches!(a, 0 | 10 | 127 | 224..=255)
         || a == 100 && (64..=127).contains(&b)
@@ -41,26 +45,26 @@ fn public_ipv4(address: Ipv4Addr) -> bool {
         || a == 203 && b == 0 && c == 113)
 }
 
+pub(crate) fn public_ipv6(address: Ipv6Addr) -> bool {
+    // Allow only global unicast; exclude mapped, special-use, documentation, and 6to4.
+    let [a, b, ..] = address.segments();
+    (0x2000..=0x3fff).contains(&a)
+        && !(a == 0x2001 && (b <= 0x1ff || b == 0xdb8))
+        && a != 0x2002
+        && !(a == 0x3fff && b <= 0x0fff)
+}
+
+pub(crate) fn public_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => public_ipv4(v4),
+        IpAddr::V6(v6) => public_ipv6(v6),
+    }
+}
+
 fn public_host(host: Host<&str>) -> bool {
     match host {
         Host::Ipv4(address) => public_ipv4(address),
-        Host::Ipv6(address) => {
-            // Use the second serialized group, including an omitted zero.
-            let formatted = Host::<&str>::Ipv6(address).to_string();
-            let mut groups = formatted.trim_matches(['[', ']']).split(':');
-            let a = groups
-                .next()
-                .and_then(|s| u16::from_str_radix(s, 16).ok())
-                .unwrap_or_default();
-            let b = groups
-                .next()
-                .and_then(|s| u16::from_str_radix(s, 16).ok())
-                .unwrap_or_default();
-            (0x2000..=0x3fff).contains(&a)
-                && !(a == 0x2001 && (b <= 0x1ff || b == 0xdb8))
-                && a != 0x2002
-                && !(a == 0x3fff && b <= 0x0fff)
-        }
+        Host::Ipv6(address) => public_ipv6(address),
         Host::Domain(host) => {
             if let Ok(ip) = host.parse::<Ipv4Addr>() {
                 return public_ipv4(ip);

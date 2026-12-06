@@ -2,20 +2,27 @@
 
 use std::{
     fs,
-    path::{Path, PathBuf},
+    io::Read,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    path::{Component, Path, PathBuf},
+    sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use url::{Host, Url};
 
 use crate::list::{self, Metadata};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SOURCE_JSON_BYTES: usize = MAX_SOURCE_BYTES + 1024 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_DNS_ANSWERS: usize = 64;
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const ONE_CLICK_BODY: &str = "List-Unsubscribe=One-Click";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -77,6 +84,116 @@ fn safe_text(value: &str, max: usize) -> bool {
         })
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    let _ = meta;
+    false
+}
+
+fn apply_nofollow_open_flags(opts: &mut fs::OpenOptions) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+}
+
+fn read_regular_nofollow_bounded(
+    base_dir: &Path,
+    rel_path: &Path,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let base_meta = fs::symlink_metadata(base_dir).ok()?;
+    if !base_meta.is_dir() || base_meta.file_type().is_symlink() || is_reparse_point(&base_meta) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(seg) => parts.push(seg),
+            _ => return None,
+        }
+    }
+    let (file_part, dir_parts) = parts.split_last()?;
+    let mut cur = base_dir.to_path_buf();
+    for dir_part in dir_parts {
+        cur.push(dir_part);
+        let dmeta = fs::symlink_metadata(&cur).ok()?;
+        if !dmeta.is_dir() || dmeta.file_type().is_symlink() || is_reparse_point(&dmeta) {
+            return None;
+        }
+    }
+    cur.push(file_part);
+    let lmeta = fs::symlink_metadata(&cur).ok()?;
+    if !lmeta.is_file()
+        || lmeta.file_type().is_symlink()
+        || is_reparse_point(&lmeta)
+        || lmeta.len() > max_bytes as u64
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if lmeta.nlink() != 1 {
+            return None;
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    apply_nofollow_open_flags(&mut opts);
+    let file = opts.open(&cur).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || is_reparse_point(&fmeta) || fmeta.len() > max_bytes as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    if fmeta.len() != lmeta.len() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() <= max_bytes).then_some(buf)
+}
+
 pub fn load_source(
     profile_dir: &Path,
     account_id: &str,
@@ -87,9 +204,9 @@ pub fn load_source(
             "Select a message in its owning mailbox.",
         ));
     }
-    let dir = profile_dir.join("unsubscribe-sources");
-    let path = dir.join(format!("{email_id}.json"));
-    let Ok(bytes) = fs::read(&path) else {
+    let rel = PathBuf::from("unsubscribe-sources").join(format!("{email_id}.json"));
+    let Some(bytes) = read_regular_nofollow_bounded(profile_dir, &rel, MAX_SOURCE_JSON_BYTES)
+    else {
         return Err(UnsubscribeError::Unavailable(
             "This message has no supported unsubscribe option.",
         ));
@@ -119,27 +236,7 @@ fn resolve_raw_bytes(profile_dir: &Path, record: &SourceRecord) -> Option<Vec<u8
         return (bytes.len() <= MAX_SOURCE_BYTES).then(|| bytes.to_vec());
     }
     let rel = record.raw_path.as_deref()?;
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute()
-        || rel_path.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::RootDir
-            )
-        })
-    {
-        return None;
-    }
-    let base: PathBuf = profile_dir.canonicalize().ok()?;
-    let candidate = profile_dir.join(rel_path).canonicalize().ok()?;
-    if !candidate.starts_with(&base) {
-        return None;
-    }
-    let meta = fs::metadata(&candidate).ok()?;
-    if !meta.is_file() || meta.len() as usize > MAX_SOURCE_BYTES {
-        return None;
-    }
-    fs::read(&candidate).ok()
+    read_regular_nofollow_bounded(profile_dir, Path::new(rel), MAX_SOURCE_BYTES)
 }
 
 pub fn source_stamp(record: &SourceRecord) -> String {
@@ -358,6 +455,127 @@ fn canonicalize_body(body: &[u8], mode: &str) -> Option<Vec<u8>> {
     }
 }
 
+async fn read_bounded_response(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Some(buf),
+            Err(_) => return None,
+        }
+    }
+}
+
+fn system_dns_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, ()> {
+    let target = (host.to_string(), port);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = target
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(DNS_TIMEOUT) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        _ => Err(()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DnsPreflight {
+    LoopbackTest,
+    Pinned {
+        host: String,
+        port: u16,
+        ip: IpAddr,
+        is_domain: bool,
+    },
+}
+
+fn check_public_dns_with<F>(
+    raw_url: &str,
+    allow_loopback_url: bool,
+    lookup: F,
+) -> Result<DnsPreflight, ()>
+where
+    F: FnOnce(&str, u16) -> Result<Vec<SocketAddr>, ()>,
+{
+    if allow_loopback_url && is_loopback_http(raw_url) {
+        return Ok(DnsPreflight::LoopbackTest);
+    }
+    if list::safe_uri(raw_url).is_none() || !raw_url.starts_with("https://") {
+        return Err(());
+    }
+    let parsed = Url::parse(raw_url).map_err(|_| ())?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    match parsed.host().ok_or(())? {
+        Host::Ipv4(v4) => {
+            let ip = IpAddr::V4(v4);
+            if !list::public_ip(ip) {
+                return Err(());
+            }
+            Ok(DnsPreflight::Pinned {
+                host: v4.to_string(),
+                port,
+                ip,
+                is_domain: false,
+            })
+        }
+        Host::Ipv6(v6) => {
+            let ip = IpAddr::V6(v6);
+            if !list::public_ip(ip) {
+                return Err(());
+            }
+            Ok(DnsPreflight::Pinned {
+                host: v6.to_string(),
+                port,
+                ip,
+                is_domain: false,
+            })
+        }
+        Host::Domain(domain) => {
+            let answers = lookup(domain, port)?;
+            if answers.is_empty() || answers.len() > MAX_DNS_ANSWERS {
+                return Err(());
+            }
+            for addr in &answers {
+                if let SocketAddr::V6(v6) = addr {
+                    if v6.scope_id() != 0 {
+                        return Err(());
+                    }
+                }
+                if !list::public_ip(addr.ip()) {
+                    return Err(());
+                }
+            }
+            Ok(DnsPreflight::Pinned {
+                host: domain.to_string(),
+                port,
+                ip: answers[0].ip(),
+                is_domain: true,
+            })
+        }
+    }
+}
+
+fn check_public_dns(raw_url: &str, allow_loopback_url: bool) -> Result<DnsPreflight, ()> {
+    check_public_dns_with(raw_url, allow_loopback_url, system_dns_lookup)
+}
+
 fn verify_signature_loopback(
     endpoint: &str,
     domain: &str,
@@ -405,12 +623,9 @@ fn verify_signature_loopback(
         if !resp.status().is_success() {
             return false;
         }
-        let Ok(bytes) = resp.bytes().await else {
+        let Some(bytes) = read_bounded_response(resp, MAX_RESPONSE_BYTES).await else {
             return false;
         };
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return false;
-        }
         serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|v| v.get("valid").and_then(Value::as_bool))
@@ -424,9 +639,9 @@ pub fn post_one_click(
     check_current: impl Fn() -> bool,
 ) -> Value {
     let safe = if allow_loopback_url {
-        url.starts_with("http://127.0.0.1:") || url.starts_with("https:")
+        is_loopback_http(url) || (list::safe_uri(url).is_some() && url.starts_with("https://"))
     } else {
-        list::safe_uri(url).is_some() && url.starts_with("https:")
+        list::safe_uri(url).is_some() && url.starts_with("https://")
     };
     if !safe {
         return json!({
@@ -436,6 +651,14 @@ pub fn post_one_click(
             "message": "The request was stopped before it was sent. Reopen the message to review again."
         });
     }
+    let Ok(dns) = check_public_dns(url, allow_loopback_url) else {
+        return json!({
+            "status": "error",
+            "issued": false,
+            "reason": "unsafe-dns",
+            "message": "The request was stopped before it was sent. Reopen the message to review again."
+        });
+    };
     if !check_current() {
         return json!({
             "status": "stale",
@@ -454,13 +677,21 @@ pub fn post_one_click(
             "message": "Could not initialize HTTP runtime."
         });
     };
-    let Ok(client) = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
-        .no_proxy()
-        .build()
-    else {
+        .no_proxy();
+    if let DnsPreflight::Pinned {
+        host,
+        port,
+        ip,
+        is_domain: true,
+    } = dns
+    {
+        client_builder = client_builder.resolve(&host, SocketAddr::new(ip, port));
+    }
+    let Ok(client) = client_builder.build() else {
         return json!({
             "status": "error",
             "issued": false,
@@ -489,17 +720,16 @@ pub fn post_one_click(
         {
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                let bytes = match resp.bytes().await {
-                    Ok(b) if b.len() <= MAX_RESPONSE_BYTES => b,
-                    _ => {
-                        return json!({
-                            "status": "uncertain",
-                            "issued": true,
-                            "message": "The request may have reached the sender. No retry or fallback was made; removal is not confirmed."
-                        });
-                    }
-                };
-                let _ = bytes;
+                if read_bounded_response(resp, MAX_RESPONSE_BYTES)
+                    .await
+                    .is_none()
+                {
+                    return json!({
+                        "status": "uncertain",
+                        "issued": true,
+                        "message": "The request may have reached the sender. No retry or fallback was made; removal is not confirmed."
+                    });
+                }
                 if (200..300).contains(&code) {
                     json!({
                         "status": "requested",
@@ -629,23 +859,33 @@ pub fn execute_unsubscribe(
     let web_url = meta
         .urls
         .iter()
-        .find(|u| u.starts_with("https:") || u.starts_with("http:"))
+        .find(|u| u.starts_with("https://") || (allow_loopback_url && is_loopback_http(u)))
         .ok_or(UnsubscribeError::Unavailable(
             "This message has no supported unsubscribe option.",
         ))?;
+    if check_public_dns(web_url, allow_loopback_url).is_err() {
+        return Ok(json!({
+            "status": "error",
+            "message": "Could not safely open this unsubscribe option. Nothing was sent by Morrow."
+        }));
+    }
+    if !check_current() {
+        return Ok(json!({
+            "status": "stale",
+            "message": "The mailbox or message changed. Reopen it before trying again."
+        }));
+    }
     if open_external(web_url).is_err() {
         return Ok(json!({
             "status": "uncertain",
-            "url": web_url,
-            "secure": web_url.starts_with("https:"),
+            "secure": web_url.starts_with("https://"),
             "fallbackReason": fallback_reason,
             "message": "The browser may have opened. Check it before trying again; unsubscribe completion is not confirmed."
         }));
     }
     Ok(json!({
         "status": "opened",
-        "url": web_url,
-        "secure": web_url.starts_with("https:"),
+        "secure": web_url.starts_with("https://"),
         "fallbackReason": fallback_reason,
         "message": "Opened the unsubscribe website. It may require more steps or may not support manual unsubscribe. Completion is not confirmed."
     }))
@@ -674,8 +914,15 @@ fn parse_mailto_fields(mailto: &str) -> (String, String, String) {
     (to, subject, body)
 }
 
-fn is_loopback_http(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:")
+fn is_loopback_http(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]" | "::1"))
+        && parsed.port().is_some()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -820,4 +1067,76 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
         digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     digest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    #[test]
+    fn public_dns_preflight_blocks_private_loopback_and_mixed_answers() {
+        assert!(
+            check_public_dns_with("https://example.net/u", false, |_, port| {
+                Ok(vec![SocketAddr::from(([8, 8, 8, 8], port))])
+            })
+            .is_ok()
+        );
+
+        for bad_ip in [
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from([10, 0, 0, 5]),
+            IpAddr::from([169, 254, 169, 254]),
+            IpAddr::from([172, 16, 0, 1]),
+            IpAddr::from([192, 168, 1, 1]),
+            "::1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        ] {
+            assert!(
+                check_public_dns_with("https://example.net/u", false, |_, port| {
+                    Ok(vec![
+                        SocketAddr::from(([8, 8, 8, 8], port)),
+                        SocketAddr::new(bad_ip, port),
+                    ])
+                })
+                .is_err(),
+                "expected rejection for mixed answer {bad_ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_one_click_and_dkim_verify_enforce_bounded_streaming_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let payload = "x".repeat(MAX_RESPONSE_BYTES + 256);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+
+        let endpoint = format!("http://127.0.0.1:{port}/verify");
+        assert!(!verify_signature_loopback(
+            &endpoint,
+            "example.com",
+            "sel1",
+            "rsa-sha256",
+            "c2ln",
+            "00",
+            "11",
+        ));
+        let post_res = post_one_click(&format!("http://127.0.0.1:{port}/unsub"), true, || true);
+        assert_eq!(post_res["status"], "uncertain");
+        assert_eq!(post_res["issued"], true);
+    }
 }

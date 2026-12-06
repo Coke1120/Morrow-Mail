@@ -67,13 +67,7 @@ fn check_reader_scope(
 ) -> Result<(), StateError> {
     if !matches!(
         channel,
-        "mail:markRead"
-            | "mail:toggleStar"
-            | "mail:archive"
-            | "mail:delete"
-            | "mail:moveToFolder"
-            | "mail:snoozeThread"
-            | "mail:unsnoozeThread"
+        "mail:markRead" | "mail:toggleStar" | "mail:archive" | "mail:delete" | "mail:moveToFolder"
     ) {
         return Err(StateError::new("invalid", "Unsupported window."));
     }
@@ -92,19 +86,6 @@ fn check_reader_scope(
                 "Action does not belong to this reader.",
             ));
         }
-    }
-    if matches!(channel, "mail:snoozeThread" | "mail:unsnoozeThread") {
-        let req_acc = payload
-            .get("accountId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if req_acc != seed_account {
-            return Err(StateError::new(
-                "invalid",
-                "Action does not belong to this reader.",
-            ));
-        }
-        return Ok(());
     }
     let req_msg = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
     if req_msg != seed_message {
@@ -370,6 +351,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cross_del["value"]["success"], false);
+
+        // Reader must reject snoozeThread / unsnoozeThread (even for its own accountId/threadId).
+        let reader_snooze = dispatch(
+            &mut reader_host,
+            "mail:snoozeThread",
+            &json!({ "accountId": "a1", "threadId": "t1", "snoozedUntil": valid_iso }),
+        )
+        .unwrap();
+        assert_eq!(reader_snooze["value"]["success"], false);
+        assert_eq!(reader_snooze["value"]["error"]["code"], "invalid");
+
+        let reader_unsnooze = dispatch(
+            &mut reader_host,
+            "mail:unsnoozeThread",
+            &json!({ "accountId": "a1", "threadId": "t1" }),
+        )
+        .unwrap();
+        assert_eq!(reader_unsnooze["value"]["success"], false);
+        assert_eq!(reader_unsnooze["value"]["error"]["code"], "invalid");
+
+        // SQLite hardening: symlinked sidecar must fail closed.
+        #[cfg(unix)]
+        {
+            let target = host.dir.join("evil-wal");
+            fs::write(&target, b"x").unwrap();
+            std::os::unix::fs::symlink(&target, host.dir.join("mail.sqlite-wal")).unwrap();
+            let sidecar_fail = dispatch(
+                &mut host,
+                "mail:markRead",
+                &json!({ "emailId": "m_uid0", "isRead": true }),
+            )
+            .unwrap();
+            assert_eq!(sidecar_fail["value"]["success"], false);
+            assert_eq!(sidecar_fail["value"]["error"]["code"], "mail_db");
+            let _ = fs::remove_file(host.dir.join("mail.sqlite-wal"));
+        }
     }
 
     struct StubWindowHost {
