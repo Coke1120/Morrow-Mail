@@ -418,6 +418,130 @@ function checkForward(archive, sources) {
   }
 }
 
+function invokeB23(profileDir, calls) {
+  const result = spawnSync("cargo", [
+    "run", "--quiet", "--locked", "--manifest-path",
+    "rust/compose-reply/Cargo.toml", "--example", "parity", "--", "--b2-3-ipc",
+  ], {
+    cwd: root,
+    input: JSON.stringify({ profileDir, calls }),
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout).map(row => row.reply);
+}
+
+function checkB23Ipc(b23Dir, parsed) {
+  const mailDb = new Database(path.join(b23Dir, "mail.sqlite"));
+  mailDb.exec(`
+    CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap');
+    CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, PRIMARY KEY (account_id, path));
+    CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT, disposition_json TEXT, gmail_id TEXT);
+    CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+    CREATE TABLE mail_templates (account_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, subject TEXT NOT NULL, html_body TEXT NOT NULL, PRIMARY KEY (account_id, id));
+    CREATE TABLE signatures (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, body_text TEXT, body_html TEXT, is_default INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE signature_domains (account_id TEXT NOT NULL, domain TEXT NOT NULL, signature_id TEXT NOT NULL, PRIMARY KEY (account_id, domain));
+    CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload_json TEXT NOT NULL, send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT, message_id TEXT, receipt_json TEXT, summary_json TEXT, created_at INTEGER NOT NULL);
+    CREATE TABLE sent_followups (account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, due_at INTEGER NOT NULL, source_json TEXT NOT NULL, PRIMARY KEY (account_id, rfc_id));
+    CREATE TABLE personal_followups (account_id TEXT NOT NULL, message_id TEXT NOT NULL, due_at INTEGER NOT NULL, label TEXT NOT NULL, source_json TEXT NOT NULL, PRIMARY KEY (account_id, message_id));
+    CREATE TABLE sent_followup_history (account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, cleared_at INTEGER NOT NULL, subject TEXT NOT NULL, reply_json TEXT NOT NULL, PRIMARY KEY (account_id, rfc_id));
+  `);
+  mailDb.prepare(`INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name, send_as_json)
+    VALUES ('a', ?, ?, 'custom', 'imap.example.invalid', 993, 1, 'smtp.example.invalid', 587, 1, 1000, 'Owner Name', ?)`).run(
+    owner, owner, JSON.stringify({ email: owner, identities: [{ email: owner, name: "Owner Name", verified: true }] })
+  );
+  mailDb.prepare("INSERT INTO folders (account_id, path, name, well_known) VALUES ('a', 'INBOX', 'Inbox', 'inbox'), ('a', 'Drafts', 'Drafts', 'drafts'), ('a', 'Sent', 'Sent', 'sentitems')").run();
+
+  const b23Local = local.createLocalStore(path.join(b23Dir, "local-folders.sqlite"));
+  let b23Sources;
+  try {
+    b23Sources = parsed.map(({ raw }, i) => ({
+      id: b23Local.save(local.digest(raw), local.ARCHIVE_ID, parsed[i]).message_id,
+      folderId: local.ARCHIVE_ID,
+    }));
+  } finally {
+    b23Local.close();
+  }
+
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, from_address, from_display_name, to_json, date_iso, date_source, list_sort_ts, text_body, attachments_json, body_complete, dsn_redraft_json)
+    VALUES ('sent-orig', 'a', 'Sent', 10, 1, 'sent-orig', '<orig@example.invalid>', 'Agreement', ?, ?, 'Owner Name', '["bad@typo.invalid"]', '2026-01-01T00:00:00Z', 'header', 1000, 'Hello body', '[]', 1, '{"kind":"original","body":"text","recipients":["bad@typo.invalid"]}'),
+           ('dsn-rep', 'a', 'INBOX', 11, 1, 'dsn-rep', '<dsn@mailer.invalid>', 'Bounce', 'postmaster@mailer.invalid', 'postmaster@mailer.invalid', '', ?, '2026-01-02T00:00:00Z', 'received', 2000, 'Bounce body', '[]', 1, ?)`)
+    .run(owner, owner, JSON.stringify([owner]), JSON.stringify({ kind: "report", id: "<orig@example.invalid>", failed: "bad@typo.invalid", notified: owner }));
+
+  const future = Date.now() + 180_000;
+  const phase1 = invokeB23(b23Dir, [
+    { channel: "mail:reviewForwardOriginals", payload: { accountId: local.ACCOUNT_ID, sources: b23Sources } },
+    { channel: "mail:getComposeContext", payload: { accountId: "a", kind: "new" } },
+    { channel: "mail:getComposeContext", payload: { accountId: "a", kind: "new", fromAddress: "spoof@evil.invalid" } },
+    { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: "spoof@evil.invalid", to: ["x@y.invalid"], subject: "S", body: "<p>B</p>" } },
+    { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: owner, to: ["x@y.invalid"], subject: "Draft 1", body: "<p>Wording</p>" } },
+    { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: ["x@y.invalid"], subject: "Sched", body: "<p>Later</p>", sendAt: future } },
+    { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Xss", subject: "S", htmlBody: "<p onclick=\"alert(1)\">bad</p>" } },
+    { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Good", subject: "Greeting", htmlBody: "<p>Hi</p>" } },
+    { channel: "mail:upsertSignature", payload: { accountId: "a", name: "Main", text: "-- Owner", isDefault: true, domains: ["work.invalid"] } },
+    { channel: "mail:listSignatures", payload: { accountId: "a" } },
+    { channel: "mail:dsnRedraft", payload: { action: "review", accountId: "a", emailId: "dsn-rep", bodyEpoch: 0 } },
+    { channel: "mail:sentFollowups", payload: { action: "save", accountId: "a", emailId: "sent-orig", messageId: "<orig@example.invalid>", dueAt: future, expectedDueAt: null } },
+  ]);
+
+  assert.equal(phase1[0].value.success, true);
+  assert.equal(phase1[1].value.success, true);
+  assert.equal(phase1[2].value.error.code, "invalid_from");
+  assert.equal(phase1[3].value.error.code, "invalid_from");
+  assert.equal(phase1[4].value.success, true);
+  assert.equal(phase1[5].value.success, true);
+  assert.equal(phase1[6].value.error.code, "template_markup");
+  assert.equal(phase1[7].value.success, true);
+  assert.equal(phase1[8].value.success, true);
+  assert.equal(phase1[9].value.data.defaultSignatureId, phase1[8].value.data.id);
+  assert.equal(phase1[10].value.success, true);
+  assert.equal(phase1[11].value.data, true);
+
+  const forwardProof = phase1[0].value.data.proof;
+  const draftId = phase1[4].value.data.draftId;
+  const draftRev = phase1[4].value.data.draftRevision;
+  const schedId = phase1[5].value.data.id;
+  const tplId = phase1[7].value.data.id;
+  const sigId = phase1[8].value.data.id;
+  const dsnReview = phase1[10].value.data.review;
+
+  const phase2 = invokeB23(b23Dir, [
+    { channel: "mail:stageForwardOriginals", payload: { accountId: local.ACCOUNT_ID, sources: b23Sources, proof: forwardProof } },
+    { channel: "mail:prepareDraft", payload: { emailId: draftId, draftRevision: draftRev } },
+    { channel: "mail:readDraftWording", payload: { accountId: "a", emailId: draftId, bodyEpoch: 0, purpose: "reuse" } },
+    { channel: "mail:cancelScheduled", payload: { id: schedId } },
+    { channel: "mail:dsnRedraft", payload: { action: "save", accountId: "a", emailId: "dsn-rep", bodyEpoch: 0, review: dsnReview, to: "fixed@good.invalid", confirmed: true } },
+    { channel: "mail:sentFollowups", payload: { action: "overview" } },
+    { channel: "mail:deleteTemplate", payload: { accountId: "a", id: tplId } },
+    { channel: "mail:deleteSignature", payload: { accountId: "a", id: sigId } },
+  ]);
+  assert.equal(phase2[0].value.success, true);
+  const stagedAtt = phase2[0].value.data.attachments[0];
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, attachments_json, body_complete)
+    VALUES ('fwd-src', 'a', 'INBOX', 12, 1, 'fwd-src', 'Src', '2026-01-02T00:00:00Z', 2500, ?, 1)`).run(JSON.stringify([stagedAtt]));
+
+  const phase3 = invokeB23(b23Dir, [
+    { channel: "mail:prepareForward", payload: { emailId: "fwd-src", attachmentIds: [stagedAtt.id] } },
+    { channel: "mail:restoreScheduled", payload: { snapshot: phase2[3].value.data.snapshot } },
+    { channel: "mail:editScheduled", payload: { id: schedId } },
+  ]);
+  assert.equal(phase2[1].value.data.email.id, draftId);
+  assert.equal(phase2[2].value.data.revision, draftRev);
+  assert.equal(phase2[4].value.success, true);
+  assert.equal(phase2[5].value.data.sent.length, 1);
+  assert.equal(phase2[6].value.data, true);
+  assert.equal(phase2[7].value.data, true);
+  assert.equal(phase3[0].value.success, true);
+  assert.equal(phase3[1].value.success, true);
+  assert.equal(phase3[2].value.success, true);
+
+  const journal = fs.readFileSync(path.join(b23Dir, "mail-writes.morrowj1"));
+  assert.equal(journal.subarray(0, 8).toString("utf8"), "MORROWJ1");
+  mailDb.close();
+}
+
 async function main() {
   const raw = [rawFixture(), rawFixture(true)];
   const parsed = await Promise.all(raw.map(bytes => local.parseArchive(bytes)));
@@ -465,7 +589,14 @@ async function main() {
       assert.deepEqual(actual[i], expected, `case ${i + 1} (${request.op})`);
       if (wire) assert.deepEqual(await wireFields(actual[i]), wire, `case ${i + 1} (emitted MIME)`);
     }
-    console.log(`Rust compose/reply parity passed (${cases.length} cases, ${store ? "SQLite archive" : "parsed MIME fixture archive"}).`);
+    let b23Ran = false;
+    if (directory) {
+      const b23Dir = path.join(directory, "b23-profile");
+      fs.mkdirSync(b23Dir, { recursive: true });
+      checkB23Ipc(b23Dir, parsed);
+      b23Ran = true;
+    }
+    console.log(`Rust compose/reply parity passed (${cases.length} cases, ${store ? "SQLite archive" : "parsed MIME fixture archive"}${b23Ran ? ", 18 B2-3 IPC channels + MORROWJ1" : ""}).`);
   } finally {
     store?.close();
     if (directory) fs.rmSync(directory, { recursive: true, force: true });

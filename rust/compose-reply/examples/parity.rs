@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 
 //! Batched JSON adapter for the production Node differential check.
-use morrow_compose_reply::{self as core, forward, headers, identity, list, reply};
+use morrow_compose_reply::{self as core, forward, headers, identity, ipc, list, reply};
+use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 fn field<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key].as_str().unwrap_or("")
@@ -81,7 +86,74 @@ fn answer(row: &Value) -> Value {
     }
 }
 
+struct ParityHost {
+    profile: PathBuf,
+    events: Vec<(String, Value)>,
+}
+
+impl SpokeHost for ParityHost {
+    fn profile_dir(&self) -> Option<&Path> {
+        Some(&self.profile)
+    }
+    fn window(&self) -> Window {
+        Window::Main
+    }
+    fn reader_seed(&self) -> Option<&Value> {
+        None
+    }
+    fn emit_event(&mut self, channel: &str, payload: Value) {
+        self.events.push((channel.to_owned(), payload));
+    }
+    fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+}
+
+fn run_b23_ipc() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Call {
+        channel: String,
+        payload: Value,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RequestBatch {
+        profile_dir: PathBuf,
+        calls: Vec<Call>,
+    }
+    let batch: RequestBatch = serde_json::from_reader(io::stdin().lock())?;
+    let mut host = ParityHost {
+        profile: batch.profile_dir,
+        events: Vec::new(),
+    };
+    let results: Vec<Value> = batch
+        .calls
+        .iter()
+        .map(|call| {
+            host.events.clear();
+            let reply = ipc::dispatch(&mut host, &call.channel, &call.payload);
+            json!({
+                "reply": reply,
+                "events": host.events.clone(),
+            })
+        })
+        .collect();
+    serde_json::to_writer(io::stdout().lock(), &results)?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--b2-3-ipc") {
+        return run_b23_ipc();
+    }
     let input: Vec<Value> = serde_json::from_reader(io::stdin().lock())?;
     let output: Vec<_> = input.iter().map(answer).collect();
     serde_json::to_writer(io::stdout().lock(), &output)?;
