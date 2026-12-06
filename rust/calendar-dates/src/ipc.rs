@@ -1,6 +1,9 @@
 use std::{cell::RefCell, collections::HashMap, path::Path};
 
-use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::{
+    spoke::{validate_external_url, SpokeHost},
+    Window,
+};
 use serde_json::{json, Value};
 
 use crate::{
@@ -31,11 +34,126 @@ pub trait CalendarHost {
     }
 }
 
-/// Handles IPC channels owned by this domain spoke.
-/// Returns `None` when the channel belongs elsewhere or until `SpokeHost`
-/// exposes `list_accounts` / `open_external_url` (or `rusqlite` is approved).
-pub fn dispatch(_host: &mut dyn SpokeHost, _channel: &str, _payload: &Value) -> Option<Value> {
-    None
+struct SpokeCalendarAdapter<'a>(&'a mut dyn SpokeHost);
+
+impl CalendarHost for SpokeCalendarAdapter<'_> {
+    fn profile_dir(&self) -> Option<&Path> {
+        self.0.profile_dir()
+    }
+
+    fn list_accounts(&self) -> Result<Vec<AccountRow>, String> {
+        let raw = self.0.list_accounts()?;
+        let arr = raw
+            .as_array()
+            .ok_or_else(|| "Account list must be an array".to_owned())?;
+        arr.iter().map(parse_spoke_account).collect()
+    }
+
+    fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+        self.0.read_secret(account)
+    }
+
+    fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+        self.0.write_secret(account, secret_json)
+    }
+
+    fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+        self.0.delete_secret(account)
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<(), String> {
+        let validated = validate_external_url(url)?;
+        self.0.open_external_url(validated)
+    }
+}
+
+fn parse_spoke_account(value: &Value) -> Result<AccountRow, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "Account row must be an object".to_owned())?;
+    let str_field = |snake: &str, camel: &str| -> String {
+        obj.get(snake)
+            .or_else(|| obj.get(camel))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let id = str_field("id", "id");
+    if id.is_empty() {
+        return Err("Account row missing id".to_owned());
+    }
+    let auth_kind = {
+        let v = str_field("auth_kind", "authKind");
+        if v.is_empty() {
+            "password".to_owned()
+        } else {
+            v
+        }
+    };
+    let mail_transport = {
+        let v = str_field("mail_transport", "mailTransport");
+        if v.is_empty() {
+            "imap".to_owned()
+        } else {
+            v
+        }
+    };
+    let gmail_generation = obj
+        .get("gmail_generation")
+        .or_else(|| obj.get("gmailGeneration"))
+        .and_then(Value::as_i64);
+    let created_at = obj
+        .get("created_at")
+        .or_else(|| obj.get("createdAt"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Ok(AccountRow {
+        id,
+        email: str_field("email", "email"),
+        username: str_field("username", "username"),
+        profile: str_field("profile", "profile"),
+        auth_kind,
+        mail_transport,
+        gmail_generation,
+        imap_host: str_field("imap_host", "imapHost"),
+        smtp_host: str_field("smtp_host", "smtpHost"),
+        created_at,
+    })
+}
+
+fn is_calendar_channel(channel: &str) -> bool {
+    matches!(
+        channel,
+        "calendar:status"
+            | "calendar:connect"
+            | "calendar:list"
+            | "calendar:createEvent"
+            | "calendar:updateEvent"
+            | "calendar:deleteEvent"
+    )
+}
+
+fn window_admits_calendar_channel(window: Window, channel: &str) -> bool {
+    match window {
+        Window::Main => is_calendar_channel(channel),
+        // Compose uses `calendar:list` for the reply slot picker (`host/main.js` preload parity).
+        Window::Compose => channel == "calendar:list",
+        Window::Reader | Window::Translate | Window::AiSetup | Window::ReceiptPdf => false,
+    }
+}
+
+/// Handles IPC channels owned by this domain spoke (`calendar:*`) via `SpokeHost`.
+/// Enforces `host.window()` isolation: `Window::Main` for all 6 channels, `Window::Compose`
+/// for `calendar:list` only, and fails closed with `Unsupported channel` for other windows.
+pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    if !is_calendar_channel(channel) {
+        return None;
+    }
+    if !window_admits_calendar_channel(host.window(), channel) {
+        return Some(json!({ "error": "Unsupported channel" }));
+    }
+    let mut adapter = SpokeCalendarAdapter(host);
+    dispatch_with_host(&mut adapter, channel, payload)
 }
 
 pub fn dispatch_with_host(
@@ -1014,5 +1132,133 @@ mod tests {
         .unwrap();
         assert_eq!(deleted["value"]["success"], true);
         assert_eq!(deleted["value"]["data"]["deleted"], true);
+    }
+
+    struct FakeSpokeHost {
+        dir: tempfile_dir::TempDir,
+        window: Window,
+        accounts: Value,
+        secrets: HashMap<String, String>,
+        opened_urls: Vec<String>,
+    }
+
+    impl SpokeHost for FakeSpokeHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir.0)
+        }
+        fn window(&self) -> Window {
+            self.window
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.secrets.get(account).cloned())
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets
+                .insert(account.to_owned(), secret_json.to_owned());
+            Ok(())
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            Ok(self.secrets.remove(account).is_some())
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn list_accounts(&self) -> Result<Value, String> {
+            Ok(self.accounts.clone())
+        }
+        fn open_external_url(&mut self, url: &str) -> Result<(), String> {
+            self.opened_urls.push(url.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn spoke_host_dispatch_enforces_window_isolation_and_bridges_accounts() {
+        let mut host = FakeSpokeHost {
+            dir: tempfile_dir::TempDir::new("spoke"),
+            window: Window::Main,
+            accounts: json!([{
+                "id": "g1",
+                "email": "alice@example.invalid",
+                "username": "alice@example.invalid",
+                "profile": "gmail",
+                "auth_kind": "oauth2",
+                "mail_transport": "gmail_api",
+                "gmail_generation": 1,
+                "imap_host": "imap.gmail.com",
+                "smtp_host": "smtp.gmail.com",
+                "created_at": 1000,
+            }]),
+            secrets: HashMap::new(),
+            opened_urls: Vec::new(),
+        };
+
+        // Non-calendar channel returns None so other spokes can handle it.
+        assert!(dispatch(&mut host, "mail:listInboxRules", &json!({})).is_none());
+
+        // Main window admits calendar:status and parses snake_case CoreSpokeHost rows.
+        let status = dispatch(&mut host, "calendar:status", &json!({})).unwrap();
+        assert_eq!(status["value"]["success"], true);
+        assert_eq!(status["value"]["data"]["accounts"][0]["provider"], "google");
+        assert_eq!(
+            status["value"]["data"]["accounts"][0]["mailTransport"],
+            "gmail_api"
+        );
+
+        // SpokeCalendarAdapter validates external URLs and bridges open_external_url.
+        {
+            let mut adapter = SpokeCalendarAdapter(&mut host);
+            assert!(adapter
+                .open_external_url("https://accounts.google.com/o/oauth2/v2/auth")
+                .is_ok());
+            assert!(adapter.open_external_url("javascript:alert(1)").is_err());
+        }
+        assert_eq!(
+            host.opened_urls,
+            vec!["https://accounts.google.com/o/oauth2/v2/auth".to_owned()]
+        );
+
+        // Compose window admits calendar:list (needs_auth when ungranted) and rejects other 5 channels.
+        host.window = Window::Compose;
+        let compose_list = dispatch(&mut host, "calendar:list", &json!({})).unwrap();
+        assert_eq!(compose_list["value"]["success"], true);
+        assert_eq!(compose_list["value"]["data"]["reason"], "needs_auth");
+        for blocked in [
+            "calendar:status",
+            "calendar:connect",
+            "calendar:createEvent",
+            "calendar:updateEvent",
+            "calendar:deleteEvent",
+        ] {
+            assert_eq!(
+                dispatch(&mut host, blocked, &json!({})),
+                Some(json!({ "error": "Unsupported channel" }))
+            );
+        }
+
+        // Reader, Translate, AiSetup, ReceiptPdf reject all 6 calendar:* channels.
+        for disallowed in [
+            Window::Reader,
+            Window::Translate,
+            Window::AiSetup,
+            Window::ReceiptPdf,
+        ] {
+            host.window = disallowed;
+            for ch in [
+                "calendar:status",
+                "calendar:connect",
+                "calendar:list",
+                "calendar:createEvent",
+                "calendar:updateEvent",
+                "calendar:deleteEvent",
+            ] {
+                assert_eq!(
+                    dispatch(&mut host, ch, &json!({})),
+                    Some(json!({ "error": "Unsupported channel" }))
+                );
+            }
+        }
     }
 }
