@@ -539,9 +539,10 @@ while ($true) {
 $pids = @($seen | ForEach-Object { $_ })
 Write-Output ('{"peakBytes":' + $peak + ',"pids":[' + ($pids -join ',') + ']}')
 `;
+  const encodedScript = Buffer.from(script, "utf16le").toString("base64");
   const ps = spawn(
     WINDOWS_POWERSHELL,
-    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedScript],
     { cwd: ROOT, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
   );
   let stdout = "";
@@ -577,7 +578,6 @@ Write-Output ('{"peakBytes":' + $peak + ',"pids":[' + ($pids -join ',') + ']}')
       rejectReady(new Error(`Windows process-tree sampler exited early (${code}): ${stderr}`));
     }
   });
-  ps.stdin.write(`${script}\n`);
   await readyPromise;
 
   return {
@@ -1188,16 +1188,34 @@ async function runWindowsGateB() {
     }
     const expectedProtocolCmd = existingProtocolCmd ?? sentinelCmd;
 
-    seedSyntheticLiveProfile(portableProfileDir, "windows");
-    seedStartupRecoveryFixture(portableProfileDir, "windows");
-    const portableLaunch = await launchBundledAppAndMeasure(
+    const portableDbPath = seedSyntheticLiveProfile(portableProfileDir, "windows");
+    const beforePortableMailSha = sha256File(portableDbPath);
+    const {
+      targetApp: portableTargetApp,
+      markerRel: portableMarkerRel,
+    } = seedStartupRecoveryFixture(portableProfileDir, "windows");
+    await launchBundledAppAndMeasure(
       portableExe,
       ["--live-profile", portableProfileDir, "--smoke"],
       env,
     );
-    assert.ok(
-      portableLaunch.stdout.includes("WebView2 Live non-credential Rust IPC handlers passed in WebView2"),
-      `Portable Windows EXE did not pass WebView2 live smoke: ${portableLaunch.stdout}\n${portableLaunch.stderr}`,
+    assert.equal(
+      fs.readFileSync(path.join(portableTargetApp, portableMarkerRel), "utf8"),
+      "restored-bundle",
+      "Portable Windows EXE did not restore interrupted swap backup",
+    );
+    const portableSettings = JSON.parse(
+      fs.readFileSync(path.join(portableProfileDir, "settings.json"), "utf8"),
+    );
+    assert.equal(portableSettings.theme, "dark", "Portable Windows EXE did not persist live smoke theme");
+    const portableReaderState = JSON.parse(
+      fs.readFileSync(path.join(portableProfileDir, "reader-window-state.json"), "utf8"),
+    );
+    assert.equal(portableReaderState.width, 900, "Portable Windows EXE did not persist live reader bounds");
+    assert.equal(
+      sha256File(portableDbPath),
+      beforePortableMailSha,
+      "Portable Windows EXE live smoke mutated synthetic mail.sqlite",
     );
     assert.equal(
       queryRegistryValue(WINDOWS_PROTOCOL_CMD_REG_KEY, null),
