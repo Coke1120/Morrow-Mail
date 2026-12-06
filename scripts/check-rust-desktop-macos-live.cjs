@@ -19,8 +19,8 @@ const target = path.join(root, crate, "target");
 const env = { ...process.env, CARGO_TARGET_DIR: target };
 const binary = path.join(target, "debug", "morrow-desktop-macos");
 
-function run(file, args) {
-  return execFileSync(file, args, { cwd: root, env, stdio: "inherit" });
+function run(file, args, extraEnv = env) {
+  return execFileSync(file, args, { cwd: root, env: extraEnv, stdio: "inherit" });
 }
 
 function runCaptured(file, args) {
@@ -336,6 +336,45 @@ try {
     "Tampered cold-start morrow-message:// URL did not report generic rejection",
   );
   assert.equal(sha256(mailDb), beforeMailSha, "Invalid cold-start URL check must leave mail.sqlite untouched");
+
+  // Exercise default live smoke path (without --live-profile) using isolated MORROW_USER_DATA + MORROW_MAIL_SECRETS=memory.
+  const defaultProfile = fs.mkdtempSync(path.join(tempRoot, "morrow-default-live-"));
+  const defaultLink = path.join(tempRoot, `morrow-default-live-link-${process.pid}`);
+  try {
+    fs.writeFileSync(
+      path.join(defaultProfile, "settings.json"),
+      JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
+      "utf8",
+    );
+    const defaultDb = path.join(defaultProfile, "mail.sqlite");
+    seedSyntheticMailbox(defaultDb);
+    const beforeDefaultSha = sha256(defaultDb);
+
+    fs.symlinkSync(defaultProfile, defaultLink);
+    const badDefaultLink = spawnSync(binary, [root, "--default-live-smoke"], {
+      cwd: root,
+      env: { ...env, MORROW_USER_DATA: defaultLink, MORROW_MAIL_SECRETS: "memory" },
+      encoding: "utf8",
+    });
+    assert.notEqual(badDefaultLink.status, 0, "Expected symlink MORROW_USER_DATA to be rejected");
+    fs.unlinkSync(defaultLink);
+
+    run(
+      binary,
+      [root, "--default-live-smoke"],
+      {
+        ...env,
+        MORROW_USER_DATA: defaultProfile,
+        MORROW_MAIL_DIR: defaultProfile,
+        MORROW_AI_CONFIG_DIR: defaultProfile,
+        MORROW_MAIL_SECRETS: "memory",
+      },
+    );
+    assert.equal(sha256(defaultDb), beforeDefaultSha, "Default live smoke must leave mail.sqlite untouched");
+  } finally {
+    if (fs.existsSync(defaultLink)) fs.unlinkSync(defaultLink);
+    fs.rmSync(defaultProfile, { recursive: true, force: true });
+  }
 
   console.log("Live non-credential Rust WKWebView check passed.");
 } finally {

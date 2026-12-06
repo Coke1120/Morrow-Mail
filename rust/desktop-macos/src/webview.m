@@ -31,6 +31,7 @@
 @property(nonatomic) BOOL pdfSaving;
 @property(nonatomic) BOOL writerSmoke;
 @property(nonatomic) BOOL liveSmoke;
+@property(nonatomic) BOOL liveMode;
 @property(nonatomic) BOOL firstPdfPageChecked;
 @property(nonatomic, copy) NSString *liveReaderAccountId;
 @property(nonatomic, copy) NSString *liveReaderMessageId;
@@ -145,7 +146,7 @@
     NSRect frame = NSMakeRect(0, 0, 1160, 760);
     self.webView = [self makeWebView:frame];
     self.window = [self makeWindow:frame view:self.webView kind:@"main"];
-    self.window.title = @"Morrow Mail — native fixture";
+    self.window.title = (self.liveMode || self.liveSmoke) ? @"Morrow Mail" : @"Morrow Mail — native fixture";
     if (self.smoke.length && !self.smokeActivity) {
         self.smokeActivity = [NSProcessInfo.processInfo
             beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
@@ -1015,18 +1016,22 @@ int main(int argc, const char *argv[]) {
         BOOL writerSmoke = NO;
         BOOL liveSmoke = NO;
         BOOL fixtureSmoke = NO;
+        BOOL liveMode = NO;
         NSMutableArray<NSString *> *pendingLinks = [NSMutableArray new];
         for (int i = 2; i < argc; i++) {
             const char *arg = argv[i];
             if (strcmp(arg, "--writer-smoke") == 0) {
-                if (writerSmoke || liveSmoke || fixtureSmoke) return 1;
+                if (writerSmoke || liveSmoke || fixtureSmoke || liveMode) return 1;
                 writerSmoke = YES;
             } else if (strcmp(arg, "--live-smoke") == 0) {
-                if (writerSmoke || liveSmoke || fixtureSmoke) return 1;
+                if (writerSmoke || liveSmoke || fixtureSmoke || liveMode) return 1;
                 liveSmoke = YES;
             } else if (strcmp(arg, "--smoke") == 0) {
-                if (writerSmoke || liveSmoke || fixtureSmoke) return 1;
+                if (writerSmoke || liveSmoke || fixtureSmoke || liveMode) return 1;
                 fixtureSmoke = YES;
+            } else if (strcmp(arg, "--live") == 0) {
+                if (writerSmoke || liveSmoke || fixtureSmoke || liveMode) return 1;
+                liveMode = YES;
             } else if (strncasecmp(arg, "morrow-message:", 15) == 0) {
                 NSString *urlString = [NSString stringWithUTF8String:arg];
                 if (urlString.length && pendingLinks.count < 8) [pendingLinks addObject:urlString];
@@ -1067,6 +1072,7 @@ int main(int argc, const char *argv[]) {
         host.status = anySmoke ? 1 : 0;
         host.writerSmoke = writerSmoke;
         host.liveSmoke = liveSmoke;
+        host.liveMode = liveMode;
         app.delegate = host;
         [app run];
         return host.status;

@@ -63,6 +63,8 @@ const LIVE_SMOKE: &str = include_str!("live-smoke.js");
 const RECEIPT_SMOKE: &str = include_str!("receipt-smoke.js");
 const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
 const LIVE_PROFILE: &str = "--live-profile";
+const DEFAULT_LIVE_SMOKE: &str = "--default-live-smoke";
+const LIVE_SMOKE_FLAG: &str = "--live-smoke";
 const WRITER: &str = "morrow-startup-upgrade-fixture.exe";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 
@@ -600,7 +602,7 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --receipt-pdf-fixture | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
+    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --receipt-pdf-fixture | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --default-live-smoke | --live-smoke | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
     let executable = env::current_exe()?;
     let mut message_link_args = Vec::new();
     let mut filtered_args = Vec::new();
@@ -618,6 +620,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             && arg != "--dev-profile"
             && arg != ISOLATED_MAIL_FLAG
             && arg != LIVE_PROFILE
+            && arg != DEFAULT_LIVE_SMOKE
+            && arg != LIVE_SMOKE_FLAG
             && arg != WRITER_SNAPSHOT_FLAG
             && arg != STARTUP_UPGRADE
             && arg != RECEIPT_FIXTURE
@@ -629,6 +633,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let packaged = explicit_root.is_none();
     let receipt_fixture = args.next_if(|arg| arg == RECEIPT_FIXTURE).is_some();
     let live_arg = args.next_if(|arg| arg == LIVE_PROFILE).is_some();
+    let default_live_smoke = !live_arg
+        && !receipt_fixture
+        && args
+            .next_if(|arg| arg == DEFAULT_LIVE_SMOKE || arg == LIVE_SMOKE_FLAG)
+            .is_some();
+    if default_live_smoke && args.next().is_some() {
+        return Err(USAGE.into());
+    }
+    let default_live =
+        !live_arg && !default_live_smoke && !receipt_fixture && args.peek().is_none();
     let (live_dir, live_smoke_flag) = if live_arg {
         let dir = PathBuf::from(args.next().ok_or(USAGE)?);
         let smoke = match args.next().as_deref() {
@@ -640,7 +654,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         (None, false)
     };
-    let upgrade = if !live_arg && args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
+    let upgrade = if !live_arg
+        && !default_live_smoke
+        && !default_live
+        && args.next_if(|arg| arg == STARTUP_UPGRADE).is_some()
+    {
         Some(PathBuf::from(args.next().ok_or(USAGE)?))
     } else {
         None
@@ -650,6 +668,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(USAGE.into());
         }
         (LaunchMode::Default, live_smoke_flag, false)
+    } else if default_live || default_live_smoke {
+        (LaunchMode::Default, default_live_smoke, false)
     } else {
         let mode = LaunchMode::parse(args).ok_or(USAGE)?;
         if receipt_fixture && (upgrade.is_some() || !matches!(mode, LaunchMode::Default)) {
@@ -701,6 +721,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let local_folders = executable.with_file_name("morrow-local-folder-list.exe");
     let mut backend = if let Some(dir) = live_dir {
         Backend::Live(Box::new(LiveProfile::new(dir)?))
+    } else if default_live || default_live_smoke {
+        let dir = crate::live::resolve_default_profile_dir()?;
+        Backend::Live(Box::new(LiveProfile::new_default(dir, default_live_smoke)?))
     } else {
         for (helper, required) in [(&templates, true), (&local_folders, packaged)] {
             if required && !helper.is_file() {
@@ -726,7 +749,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let proxy = event_loop.create_proxy();
     let mut instance_guard: Option<SingleInstanceGuard> = None;
     if let Backend::Live(live) = &mut backend {
-        if !live_smoke {
+        if !live_smoke && !live.is_sandboxed_effects() {
             live.set_clipboard_sink(Box::new(WindowsClipboardSink));
             live.set_external_url_sink(Box::new(WindowsExternalUrlSink));
             if packaged {
@@ -749,8 +772,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let instance_port = instance_guard.as_ref().map(SingleInstanceGuard::port);
     let displays = monitor_displays(&event_loop);
+    let main_title = if live_mode {
+        "Morrow Mail"
+    } else {
+        "Morrow Mail — native fixture"
+    };
     let (main_builder, bounds_w, bounds_h) = apply_placement(
-        WindowBuilder::new().with_title("Morrow Mail — native fixture"),
+        WindowBuilder::new().with_title(main_title),
         &backend,
         WindowKind::Main,
         1160.0,

@@ -150,8 +150,115 @@ pub fn parse_google_desktop_json(raw: &str) -> Result<(String, String), String> 
 
 const MAX_OAUTH_CLIENT_JSON_BYTES: usize = 65_536;
 
-fn read_located_google_client(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BundledOauthCandidate {
+    anchor: PathBuf,
+    path: PathBuf,
+}
+
+fn is_real_non_symlink_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
+}
+
+fn is_safe_bundled_candidate(candidate: &BundledOauthCandidate) -> bool {
+    let Some(parent_dir) = candidate.path.parent() else {
+        return false;
+    };
+    let Ok(rel_parent) = parent_dir.strip_prefix(&candidate.anchor) else {
+        return false;
+    };
+    if !is_real_non_symlink_dir(&candidate.anchor) {
+        return false;
+    }
+    let mut cur = candidate.anchor.clone();
+    for comp in rel_parent.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return false;
+        };
+        cur.push(part);
+        if !is_real_non_symlink_dir(&cur) {
+            return false;
+        }
+    }
+    true
+}
+
+fn bundled_google_oauth_candidates_from_exe(exe: &Path) -> Vec<BundledOauthCandidate> {
+    let mut out = Vec::new();
+    let Some(exe_dir) = exe.parent() else {
+        return out;
+    };
+    if exe_dir.ends_with("Contents/MacOS") {
+        if let Some(contents_dir) = exe_dir.parent() {
+            let res_dir = contents_dir.join("Resources");
+            out.push(BundledOauthCandidate {
+                anchor: contents_dir.to_path_buf(),
+                path: res_dir.join("resources").join("google-oauth.json"),
+            });
+            out.push(BundledOauthCandidate {
+                anchor: contents_dir.to_path_buf(),
+                path: res_dir.join("google-oauth.json"),
+            });
+        }
+    }
+    out.push(BundledOauthCandidate {
+        anchor: exe_dir.to_path_buf(),
+        path: exe_dir
+            .join("app")
+            .join("resources")
+            .join("google-oauth.json"),
+    });
+    out.push(BundledOauthCandidate {
+        anchor: exe_dir.to_path_buf(),
+        path: exe_dir.join("resources").join("google-oauth.json"),
+    });
+    if exe_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| matches!(n, "debug" | "release"))
+    {
+        if let Some(repo_root) = exe_dir
+            .parent()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("target"))
+            .and_then(|p| p.parent())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| matches!(n, "desktop-macos" | "desktop-windows"))
+            })
+            .and_then(|p| p.parent())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("rust"))
+            .and_then(|p| p.parent())
+        {
+            out.push(BundledOauthCandidate {
+                anchor: repo_root.to_path_buf(),
+                path: repo_root.join("resources").join("google-oauth.json"),
+            });
+        }
+    }
+    out
+}
+
+fn bundled_google_oauth_candidates() -> Vec<BundledOauthCandidate> {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| bundled_google_oauth_candidates_from_exe(&exe))
+        .unwrap_or_default()
+}
+
+fn read_located_google_client_with_bundled(
     profile_dir: Option<&Path>,
+    bundled_candidates: &[BundledOauthCandidate],
 ) -> Option<(&'static str, Result<String, ()>)> {
     if let Ok(path) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
         let trimmed = path.trim();
@@ -179,7 +286,28 @@ fn read_located_google_client(
             return Some(("imported", res));
         }
     }
+    for candidate in bundled_candidates {
+        match fs::symlink_metadata(&candidate.path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Some(("bundled", Err(()))),
+            Ok(_) => {
+                if !is_safe_bundled_candidate(candidate) {
+                    return Some(("bundled", Err(())));
+                }
+                let res = read_bounded_regular_file(&candidate.path, MAX_OAUTH_CLIENT_JSON_BYTES)
+                    .map_err(|_| ())
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(|_| ()));
+                return Some(("bundled", res));
+            }
+        }
+    }
     None
+}
+
+fn read_located_google_client(
+    profile_dir: Option<&Path>,
+) -> Option<(&'static str, Result<String, ()>)> {
+    read_located_google_client_with_bundled(profile_dir, &bundled_google_oauth_candidates())
 }
 
 pub fn load_google_client(profile_dir: Option<&Path>) -> Option<GoogleClientConfig> {
@@ -193,11 +321,14 @@ pub fn load_google_client(profile_dir: Option<&Path>) -> Option<GoogleClientConf
     })
 }
 
-pub fn google_oauth_status(profile_dir: Option<&Path>) -> Value {
+fn google_oauth_status_with_bundled(
+    profile_dir: Option<&Path>,
+    bundled_candidates: &[BundledOauthCandidate],
+) -> Value {
     let imported = imported_google_oauth_path(profile_dir).is_some_and(|p| {
         check_regular_file_metadata(&p, false, Some(MAX_OAUTH_CLIENT_JSON_BYTES as u64)).is_ok()
     });
-    match read_located_google_client(profile_dir) {
+    match read_located_google_client_with_bundled(profile_dir, bundled_candidates) {
         None => json!({ "ready": false, "source": "none", "imported": imported }),
         Some((source, Ok(raw))) if parse_google_desktop_json(&raw).is_ok() => {
             json!({ "ready": true, "source": source, "imported": imported })
@@ -209,6 +340,10 @@ pub fn google_oauth_status(profile_dir: Option<&Path>) -> Value {
             "imported": imported,
         }),
     }
+}
+
+pub fn google_oauth_status(profile_dir: Option<&Path>) -> Value {
+    google_oauth_status_with_bundled(profile_dir, &bundled_google_oauth_candidates())
 }
 
 pub fn import_google_desktop_json(profile_dir: Option<&Path>, raw: &str) -> Result<Value, Value> {
@@ -661,4 +796,141 @@ pub fn generate_pkce_state_and_verifier() -> Result<(String, String), Value> {
     let state = try_random_hex(16)?; // 32 chars >= MIN_STATE_LEN (22)
     let verifier = try_random_hex(32)?; // 64 chars in 43..=128
     Ok((state, verifier))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn bundled_google_oauth_fallback_validates_bounds_and_symlinks() {
+        let unique = format!(
+            "morrow-mail-engine-bundled-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let profile = root.join("profile");
+        let mac_exe = root
+            .join("Morrow Mail.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("morrow-desktop-macos");
+        let bundled_dir = root
+            .join("Morrow Mail.app")
+            .join("Contents")
+            .join("Resources")
+            .join("resources");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&bundled_dir).unwrap();
+
+        let candidates = bundled_google_oauth_candidates_from_exe(&mac_exe);
+        assert!(candidates
+            .iter()
+            .any(|c| c.path == bundled_dir.join("google-oauth.json")));
+        // Out-of-bounds parent directory sibling must NOT be searched.
+        assert!(!candidates.iter().any(|c| {
+            c.path
+                == mac_exe
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("google-oauth.json")
+                || c.path
+                    == mac_exe
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join("resources")
+                        .join("google-oauth.json")
+        }));
+        fs::write(
+            mac_exe.parent().unwrap().parent().unwrap().join("google-oauth.json"),
+            r#"{"installed":{"client_id":"oob-parent.apps.googleusercontent.com","client_secret":"sec-oob"}}"#,
+        )
+        .unwrap();
+        let oob_status = google_oauth_status_with_bundled(Some(&profile), &candidates);
+        if oob_status["source"] != "env" {
+            assert_eq!(oob_status["ready"], false);
+            assert_eq!(oob_status["source"], "none");
+        }
+
+        let bundled_file = bundled_dir.join("google-oauth.json");
+        fs::write(
+            &bundled_file,
+            r#"{"installed":{"client_id":"bundled-123.apps.googleusercontent.com","client_secret":"sec-bundled"}}"#,
+        )
+        .unwrap();
+
+        let status = google_oauth_status_with_bundled(Some(&profile), &candidates);
+        assert_eq!(status["ready"], true);
+        assert_eq!(status["source"], "bundled");
+        assert_eq!(status["imported"], false);
+
+        // Imported profile google-oauth.json overrides bundled when env is unset.
+        fs::write(
+            profile.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"imported-456.apps.googleusercontent.com","client_secret":"sec-imported"}}"#,
+        )
+        .unwrap();
+        let imported_status = google_oauth_status_with_bundled(Some(&profile), &candidates);
+        if imported_status["source"] != "env" {
+            assert_eq!(imported_status["source"], "imported");
+            assert_eq!(imported_status["imported"], true);
+        }
+        fs::remove_file(profile.join("google-oauth.json")).unwrap();
+
+        // Oversized (>64 KiB) bundled file must fail closed.
+        fs::write(&bundled_file, vec![b' '; MAX_OAUTH_CLIENT_JSON_BYTES + 1]).unwrap();
+        let oversized = google_oauth_status_with_bundled(Some(&profile), &candidates);
+        if oversized["source"] != "env" {
+            assert_eq!(oversized["ready"], false);
+            assert_eq!(oversized["source"], "invalid");
+            assert_eq!(oversized["invalidSource"], "bundled");
+        }
+
+        // Symlinked bundled file or intermediate directory must fail closed.
+        #[cfg(unix)]
+        {
+            let target = root.join("outside.json");
+            fs::write(
+                &target,
+                r#"{"installed":{"client_id":"outside.apps.googleusercontent.com","client_secret":"sec"}}"#,
+            )
+            .unwrap();
+            fs::remove_file(&bundled_file).unwrap();
+            std::os::unix::fs::symlink(&target, &bundled_file).unwrap();
+            let linked = google_oauth_status_with_bundled(Some(&profile), &candidates);
+            if linked["source"] != "env" {
+                assert_eq!(linked["ready"], false);
+                assert_eq!(linked["source"], "invalid");
+                assert_eq!(linked["invalidSource"], "bundled");
+            }
+
+            // Symlinked intermediate directory (`Contents/Resources`) must fail closed.
+            let outside_res = root.join("outside-res");
+            fs::create_dir_all(outside_res.join("resources")).unwrap();
+            fs::write(
+                outside_res.join("resources").join("google-oauth.json"),
+                r#"{"installed":{"client_id":"dir-link.apps.googleusercontent.com","client_secret":"sec"}}"#,
+            )
+            .unwrap();
+            let contents_dir = root.join("Morrow Mail.app").join("Contents");
+            fs::remove_dir_all(contents_dir.join("Resources")).unwrap();
+            std::os::unix::fs::symlink(&outside_res, contents_dir.join("Resources")).unwrap();
+            let dir_linked = google_oauth_status_with_bundled(Some(&profile), &candidates);
+            if dir_linked["source"] != "env" {
+                assert_eq!(dir_linked["ready"], false);
+                assert_eq!(dir_linked["source"], "invalid");
+                assert_eq!(dir_linked["invalidSource"], "bundled");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
