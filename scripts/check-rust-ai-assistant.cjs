@@ -212,7 +212,22 @@ async function run() {
     assert.deepEqual(output.result, agent.normalizeSkillResult(agent.CATALOG.find(skill => skill.id === "organize-inbox"), model, { messages }));
     assert.deepEqual(output.jobs, { ...jobs, duplicate: true });
     assert.deepEqual(output.timeline, { wrongOwner: "timeline-manifest", replay: "timeline-manifest", unchanged, changed: "timeline-source-changed", unreviewed: "timeline-input", receipt, document, settledProofs });
-    console.log("rust-ai-assistant-ok: consent and scopes, persisted settings and cadence, Agent output, suspension and background work, Timeline receipt");
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.MORROW_AI_CONFIG_DIR;
+    delete cleanEnv.MORROW_AI_BASE_URL;
+    delete cleanEnv.MORROW_AI_MODEL;
+    delete cleanEnv.MORROW_AI_API_KEY;
+    delete cleanEnv.XAI_API_KEY;
+    const ipcResult = spawnSync("cargo", [
+      "test", "--offline", "--locked", "--manifest-path",
+      path.join(__dirname, "../rust/ai-assistant/Cargo.toml"),
+      "--lib", "ipc::tests::",
+    ], { encoding: "utf8", env: cleanEnv, timeout: 120_000 });
+    assert.ifError(ipcResult.error);
+    assert.equal(ipcResult.status, 0, ipcResult.stderr || ipcResult.stdout);
+
+    console.log("rust-ai-assistant-ok: consent and scopes, persisted settings and cadence, Agent output, suspension and background work, Timeline receipt, 43-channel loopback IPC");
   } finally {
     if (previous === undefined) delete process.env.MORROW_AI_CONFIG_DIR;
     else process.env.MORROW_AI_CONFIG_DIR = previous;
