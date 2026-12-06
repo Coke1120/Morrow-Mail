@@ -611,8 +611,15 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
     seed_synthetic_db(dir.path());
     let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
 
+    // bot:getAccess is now owned by morrow-bot-server::ipc::dispatch rather than the baseline stub.
+    let bot_via_spoke = core.reply(Window::Main, &json!({ "channel": "bot:getAccess" }));
+    assert_eq!(bot_via_spoke["value"]["success"], true);
+    assert_eq!(
+        bot_via_spoke["value"]["data"]["serveCapability"],
+        "com.coke1120.morrow-mail/bot-access"
+    );
+
     for channel in [
-        "bot:getAccess",
         "mail:listScheduled",
         "mail:localFolders",
         "mail:listSnoozed",
