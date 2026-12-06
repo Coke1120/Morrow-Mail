@@ -80,6 +80,12 @@ function checkManifestInventoryAndScripts(rustFiles, adrText, fileExists = isReg
   }
 
   const requiredInfraScripts = [
+    "scripts/start-rust.js",
+    "scripts/pack-native-macos.js",
+    "scripts/pack-native-windows.js",
+    "scripts/check-rust-native-installers.cjs",
+    "scripts/check-rust-installed-default.cjs",
+    "scripts/check-rust-security-invariants.cjs",
     "scripts/check-rust-packaging-audit.cjs",
     "scripts/check-boot-path/feature-catalog.js",
     "scripts/bundle-motion.js",
@@ -133,6 +139,20 @@ function checkCargoMetadata(manifests, rustFiles) {
 /** Verify Motion, PDF.js, vendor PDF assets, and THIRD_PARTY_NOTICES.md coverage. */
 function checkFrontendAssetsAndNotices(load = readText, fileExists = isRegularFile) {
   const pkg = JSON.parse(load("package.json"));
+  assert.equal(pkg.scripts.start, "node scripts/start-rust.js", "package.json start must default to native Rust");
+  assert.equal(pkg.scripts["start:electron"], "electron .", "package.json must retain start:electron fallback");
+  assert.equal(pkg.scripts["dist:mac"], "node scripts/pack-native-macos.js", "package.json dist:mac must default to native Rust");
+  assert.equal(pkg.scripts["dist:win"], "node scripts/pack-native-windows.js", "package.json dist:win must default to native Rust");
+  assert.equal(pkg.scripts["dist:unsigned"], "node scripts/pack-native-macos.js", "package.json dist:unsigned must default to native Rust");
+  for (const [key, expected] of [
+    ["pack:electron", "electron-builder --dir"],
+    ["dist:electron", "electron-builder"],
+    ["dist:electron:mac", "electron-builder --mac dir zip"],
+    ["predist:electron:win", "node scripts/stage-rust-helpers-windows.js"],
+    ["dist:electron:win", "electron-builder --win nsis portable --x64"],
+  ]) {
+    assert.equal(pkg.scripts[key], expected, `package.json must retain Electron fallback ${key}`);
+  }
   const lock = JSON.parse(load("package-lock.json"));
   assert.equal(pkg.license, "Apache-2.0", "package.json license must remain Apache-2.0");
   assert.equal(lock.packages[""].license, "Apache-2.0", "package-lock root license must remain Apache-2.0");
@@ -291,11 +311,27 @@ function runSelfTests(rustFiles, adrText) {
   );
   assert.throws(
     () => checkFrontendAssetsAndNotices((rel) => (
+      rel === "package.json"
+        ? readText(rel).replace('"start": "node scripts/start-rust.js"', '"start": "electron ."')
+        : readText(rel)
+    )),
+    /package\.json start must default to native Rust/,
+  );
+  assert.throws(
+    () => checkFrontendAssetsAndNotices((rel) => (
       rel === "THIRD_PARTY_NOTICES.md"
         ? readText(rel).replace("## motion 14.3.0 (MIT)", "## removed-entry")
         : readText(rel)
     )),
     /THIRD_PARTY_NOTICES\.md missing heading: ## motion/,
+  );
+  assert.throws(
+    () => checkFrontendAssetsAndNotices((rel) => (
+      rel === "package.json"
+        ? readText(rel).replace('"start": "node scripts/start-rust.js"', '"start": "electron ."')
+        : readText(rel)
+    )),
+    /package\.json start must default to native Rust/,
   );
   assert.throws(
     () => checkFrontendAssetsAndNotices((rel) => (
@@ -337,8 +373,8 @@ function main() {
     + `${bundledNoticeCount} frontend/vendor notice targets, and zero undeclared Node/Electron runtime edges in dev launchers.`,
   );
   console.log(
-    "Cutover gates remain open for Windows clean-host NSIS/WebView2, macOS Developer ID/notarization, "
-    + "100k+ performance baseline, zero-Node MCP adapter, and security/credential review (Electron remains default).",
+    "Rust default cutover active on rust branch (native Rust start/dist:mac/dist:win with :electron fallbacks retained; "
+    + "dual-OS Gate A-F 10k+100k verified; real-account live OAuth and external Developer ID/SignPath signing remain tracked limits).",
   );
 }
 

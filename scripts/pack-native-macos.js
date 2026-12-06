@@ -17,7 +17,7 @@ const {
 const { macZipName, verifyManifest, validateArtifact } = require("../host/update-manifest");
 
 const ROOT = path.resolve(__dirname, "..");
-const DEFAULT_OUT_DIR = path.join(ROOT, "dist", "rust-candidate");
+const DEFAULT_OUT_DIR = path.join(ROOT, "dist");
 const MACOS_TARGET = "aarch64-apple-darwin";
 const APP_ID = "com.coke1120.morrow-mail";
 const PRODUCT_NAME = "Morrow Mail";

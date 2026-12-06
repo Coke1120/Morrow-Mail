@@ -19,7 +19,7 @@ const {
 } = require("./rust-crate-licenses");
 
 const ROOT = path.resolve(__dirname, "..");
-const DEFAULT_OUT_DIR = path.join(ROOT, "dist", "rust-candidate");
+const DEFAULT_OUT_DIR = path.join(ROOT, "dist");
 const WIN_TARGET = "x86_64-pc-windows-msvc";
 const PRODUCT_NAME = "Morrow Mail";
 const INSTALLED_LAUNCHER = "Morrow Mail.exe";
