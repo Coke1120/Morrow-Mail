@@ -166,6 +166,7 @@ Section "Install"
   File "\${STAGE_DIR}\\icon.ico"
   File "\${STAGE_DIR}\\icon.png"
   File /r "\${STAGE_DIR}\\app"
+  CreateDirectory "$INSTDIR\\app\\resources"
   File /r "\${STAGE_DIR}\\licenses"
   SetOutPath "$INSTDIR"
   File "\${STAGE_DIR}\\\${LAUNCHER}"
@@ -327,6 +328,7 @@ Section "PortableRun"
   File "\${STAGE_DIR}\\icon.ico"
   File "\${STAGE_DIR}\\icon.png"
   File /r "\${STAGE_DIR}\\app"
+  CreateDirectory "$PLUGINSDIR\\portable\\app\\resources"
   File /r "\${STAGE_DIR}\\licenses"
   System::Call 'kernel32::SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_FILE", w "$EXEPATH") i.r1'
   System::Call 'kernel32::SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_DIR", w "$EXEDIR") i.r2'
@@ -412,6 +414,7 @@ function stageWindowsCandidate({ stageDir, binDir, cargoTargetDir }) {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(path.join(ROOT, file), dest);
   }
+  fs.mkdirSync(path.join(appDir, "resources"), { recursive: true });
   stageOptionalGoogleOauth(ROOT, appDir);
   generateFeatureCatalog(
     path.join(appDir, "renderer/features"),
