@@ -2,9 +2,10 @@
 
 use crate::net::{api_json, AccountRow, ApiError, TestLoopbackEndpoints};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +14,43 @@ const MAX_LOCAL_RULES: i64 = 100;
 const MAX_REMOTE_RULES: usize = 200;
 static RULE_NONCE: AtomicU64 = AtomicU64::new(1);
 
+fn is_unsafe_path_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn check_regular_db_file(path: &Path, allow_missing: bool) -> Result<bool, ApiError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_unsafe_path_meta(&meta) || !meta.is_file() {
+                return Err(ApiError::new("mail_db", "Mailbox database path is unsafe."));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(ApiError::new(
+                        "mail_db",
+                        "Mailbox database path has extra links.",
+                    ));
+                }
+            }
+            Ok(true)
+        }
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(ApiError::new(
+            "mail_db",
+            "Mailbox database path could not be checked.",
+        )),
+    }
+}
+
 pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> {
     let dir = profile_dir.ok_or_else(|| {
         ApiError::new(
@@ -20,16 +58,36 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
             "Local mail is still opening. Try again when the mailbox is ready.",
         )
     })?;
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|_| ApiError::new("mail_not_ready", "Local mail directory is unavailable."))?;
+    if is_unsafe_path_meta(&dir_meta) || !dir_meta.is_dir() {
+        return Err(ApiError::new(
+            "mail_db",
+            "Local mail directory path is unsafe.",
+        ));
+    }
     let db_path = dir.join("mail.sqlite");
-    if !db_path.is_file() {
+    if !check_regular_db_file(&db_path, true)? {
         return Err(ApiError::new(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
         ));
     }
-    let conn = Connection::open(&db_path)
-        .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
-    let _ = conn.pragma_update(None, "trusted_schema", false);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        check_regular_db_file(&dir.join(format!("mail.sqlite{suffix}")), true)?;
+    }
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|_| ApiError::new("mail_db", "Local mail directory could not be resolved."))?;
+    let canon_db_path = canon_dir.join("mail.sqlite");
+    let conn = Connection::open_with_flags(
+        &canon_db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
     Ok(conn)
 }
 

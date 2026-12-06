@@ -229,7 +229,7 @@ impl Lookup for LiveLookup {
             } else {
                 resp.url().to_string()
             };
-            let body = resp.text().await.ok()?;
+            let body = read_bounded_text(resp, MAX_HTTP_BODY_BYTES).await.ok()?;
             Some((final_url, body))
         })
     }
@@ -250,6 +250,33 @@ impl Lookup for LiveLookup {
             })
             .unwrap_or_default()
     }
+}
+
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_OAUTH_IMPORT_BYTES: usize = 65_536;
+
+async fn read_bounded_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, &'static str> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err("Response exceeded maximum size.");
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "Failed reading response body.")?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Response exceeded maximum size.");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 pub fn discover_mail(payload: &Value) -> Value {
@@ -891,7 +918,9 @@ fn http_exchange_production(req: &TokenExchangeRequest<'_>) -> Result<StoredOAut
             .await
             .map_err(|_| fail("oauth", "OAuth token exchange failed."))?;
         let st = resp.status().as_u16();
-        let txt = resp.text().await.unwrap_or_default();
+        let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|_| fail("oauth", "OAuth token response exceeded size limit."))?;
         Ok::<(u16, String), Value>((st, txt))
     })?;
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -964,7 +993,9 @@ fn fetch_profile_email(
             .await
             .map_err(|_| fail("oauth", "Could not fetch signed-in mailbox profile."))?;
         let st = resp.status().as_u16();
-        let txt = resp.text().await.unwrap_or_default();
+        let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|_| fail("oauth", "Profile response exceeded size limit."))?;
         Ok::<(u16, String), Value>((st, txt))
     })?;
     if !(200..300).contains(&status) {
@@ -1015,7 +1046,7 @@ fn perform_oauth_signin(
         }
         Provider::Microsoft => (MICROSOFT_CLIENT_ID.to_owned(), None),
     };
-    let (state, verifier) = generate_pkce_state_and_verifier();
+    let (state, verifier) = generate_pkce_state_and_verifier()?;
     let server = LoopbackCallbackServer::bind(provider, purpose, state.clone())
         .map_err(|e| fail_redacted(&e, "Could not start local OAuth callback listener."))?;
     let redirect_uri = server.redirect_uri();
@@ -1954,7 +1985,9 @@ fn ensure_fresh_oauth_token(
                 .await
                 .map_err(|_| fail("oauth", "OAuth token refresh failed."))?;
             let st = resp.status().as_u16();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
+                .await
+                .map_err(|_| fail("oauth", "OAuth token refresh response exceeded size limit."))?;
             Ok::<(u16, String), Value>((st, txt))
         })?;
         let parsed: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
@@ -2109,10 +2142,9 @@ fn sync_gmail_folder(
                 resp.status().as_u16()
             ));
         }
-        let txt = resp
-            .text()
+        let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
             .await
-            .map_err(|_| "Gmail returned invalid message list text.".to_owned())?;
+            .map_err(|_| "Gmail message list response exceeded size limit.".to_owned())?;
         serde_json::from_str::<Value>(&txt)
             .map_err(|_| "Gmail returned invalid message list JSON.".to_owned())
     })?;
@@ -2141,7 +2173,7 @@ fn sync_gmail_folder(
             if !resp.status().is_success() {
                 return None;
             }
-            let txt = resp.text().await.ok()?;
+            let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES).await.ok()?;
             serde_json::from_str::<Value>(&txt).ok()
         }) {
             Some(d) => d,
@@ -2674,7 +2706,9 @@ fn send_via_gmail(
         },
         Ok(r) => {
             let status = r.status().as_u16();
-            let text = rt.block_on(r.text()).unwrap_or_default();
+            let text = rt
+                .block_on(read_bounded_text(r, MAX_HTTP_BODY_BYTES))
+                .unwrap_or_default();
             if !(200..300).contains(&status) {
                 if status == 408 || status == 429 || status >= 500 {
                     return SendOutcome::Unknown {
@@ -2945,19 +2979,19 @@ pub fn import_google_oauth_cmd(host: &dyn SpokeHost, payload: &Value) -> Value {
     let raw = if let Some(s) = payload["json"].as_str().or_else(|| payload["raw"].as_str()) {
         s.to_owned()
     } else if let Some(path) = payload["filePath"].as_str().filter(|s| !s.is_empty()) {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return fail(
-                "invalid_google_oauth",
-                "Choose a Google Desktop OAuth client JSON file.",
-            );
+        let bytes = match crate::storage::read_bounded_regular_file(
+            std::path::Path::new(path),
+            MAX_OAUTH_IMPORT_BYTES,
+        ) {
+            Ok(b) => b,
+            Err(_) => {
+                return fail(
+                    "invalid_google_oauth",
+                    "Choose a Google Desktop OAuth client JSON file.",
+                )
+            }
         };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 65_536 {
-            return fail(
-                "invalid_google_oauth",
-                "Choose a Google Desktop OAuth client JSON file.",
-            );
-        }
-        match std::fs::read_to_string(path) {
+        match String::from_utf8(bytes) {
             Ok(content) => content,
             Err(_) => {
                 return fail(

@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use crate::storage::{fail, random_hex, AccountRecord};
+use crate::storage::{
+    check_regular_file_metadata, fail, random_hex, read_bounded_regular_file, try_random_hex,
+    AccountRecord,
+};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_client::oauth_flow::{self, GoogleClientLease, Provider, Purpose};
 use serde::{Deserialize, Serialize};
@@ -145,13 +148,18 @@ pub fn parse_google_desktop_json(raw: &str) -> Result<(String, String), String> 
     Ok((client_id, client_secret))
 }
 
+const MAX_OAUTH_CLIENT_JSON_BYTES: usize = 65_536;
+
 fn read_located_google_client(
     profile_dir: Option<&Path>,
 ) -> Option<(&'static str, Result<String, ()>)> {
     if let Ok(path) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
-            return Some(("env", fs::read_to_string(trimmed).map_err(|_| ())));
+            let res = read_bounded_regular_file(Path::new(trimmed), MAX_OAUTH_CLIENT_JSON_BYTES)
+                .map_err(|_| ())
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|_| ()));
+            return Some(("env", res));
         }
     }
     if let Ok(raw) = std::env::var("MORROW_GOOGLE_OAUTH_JSON")
@@ -162,8 +170,13 @@ fn read_located_google_client(
         }
     }
     if let Some(imported) = imported_google_oauth_path(profile_dir) {
-        if imported.is_file() {
-            return Some(("imported", fs::read_to_string(&imported).map_err(|_| ())));
+        if check_regular_file_metadata(&imported, false, Some(MAX_OAUTH_CLIENT_JSON_BYTES as u64))
+            .is_ok()
+        {
+            let res = read_bounded_regular_file(&imported, MAX_OAUTH_CLIENT_JSON_BYTES)
+                .map_err(|_| ())
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|_| ()));
+            return Some(("imported", res));
         }
     }
     None
@@ -181,7 +194,9 @@ pub fn load_google_client(profile_dir: Option<&Path>) -> Option<GoogleClientConf
 }
 
 pub fn google_oauth_status(profile_dir: Option<&Path>) -> Value {
-    let imported = imported_google_oauth_path(profile_dir).is_some_and(|p| p.is_file());
+    let imported = imported_google_oauth_path(profile_dir).is_some_and(|p| {
+        check_regular_file_metadata(&p, false, Some(MAX_OAUTH_CLIENT_JSON_BYTES as u64)).is_ok()
+    });
     match read_located_google_client(profile_dir) {
         None => json!({ "ready": false, "source": "none", "imported": imported }),
         Some((source, Ok(raw))) if parse_google_desktop_json(&raw).is_ok() => {
@@ -642,8 +657,8 @@ pub fn missing_grant_message(provider: &str, purpose: &str) -> &'static str {
     }
 }
 
-pub fn generate_pkce_state_and_verifier() -> (String, String) {
-    let state = random_hex(16); // 32 chars >= MIN_STATE_LEN (22)
-    let verifier = random_hex(32); // 64 chars in 43..=128
-    (state, verifier)
+pub fn generate_pkce_state_and_verifier() -> Result<(String, String), Value> {
+    let state = try_random_hex(16)?; // 32 chars >= MIN_STATE_LEN (22)
+    let verifier = try_random_hex(32)?; // 64 chars in 43..=128
+    Ok((state, verifier))
 }

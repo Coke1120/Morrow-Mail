@@ -14,6 +14,110 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const EXPIRY_MARGIN_MS: i64 = 60_000;
 const MICROSOFT_CLIENT_ID: &str = "2ca9ca19-add5-4807-bfa1-c2a7ac3cc6bf";
+const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_OAUTH_JSON_BYTES: usize = 65_536;
+
+fn read_bounded_oauth_file(path: &Path) -> Result<String, ApiError> {
+    let lmeta = std::fs::symlink_metadata(path).map_err(|_| {
+        ApiError::new(
+            "oauth_not_ready",
+            "Google Desktop OAuth configuration is unavailable.",
+        )
+        .retryable(true)
+    })?;
+    if lmeta.file_type().is_symlink()
+        || !lmeta.is_file()
+        || lmeta.len() > MAX_OAUTH_JSON_BYTES as u64
+    {
+        return Err(ApiError::new(
+            "oauth_not_ready",
+            "Google Desktop OAuth configuration path is unsafe.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.nlink() != 1 {
+            return Err(ApiError::new(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration path has extra links.",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (lmeta.file_attributes() & 0x0400) != 0 {
+            return Err(ApiError::new(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration path is unsafe.",
+            ));
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0o100000);
+    }
+    let file = opts.open(path).map_err(|_| {
+        ApiError::new(
+            "oauth_not_ready",
+            "Google Desktop OAuth configuration is unavailable.",
+        )
+        .retryable(true)
+    })?;
+    let fmeta = file.metadata().map_err(|_| {
+        ApiError::new(
+            "oauth_not_ready",
+            "Google Desktop OAuth configuration is unavailable.",
+        )
+    })?;
+    if !fmeta.is_file() {
+        return Err(ApiError::new(
+            "oauth_not_ready",
+            "Google Desktop OAuth configuration path is unsafe.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(ApiError::new(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration changed during open.",
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_OAUTH_JSON_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| {
+            ApiError::new(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration could not be read.",
+            )
+        })?;
+    if buf.len() > MAX_OAUTH_JSON_BYTES {
+        return Err(ApiError::new(
+            "oauth_not_ready",
+            "Google Desktop OAuth configuration exceeded size limit.",
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        ApiError::new(
+            "oauth_not_ready",
+            "Google Desktop OAuth configuration is not valid UTF-8.",
+        )
+    })
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,13 +253,7 @@ pub fn load_google_client(
     let raw = if let Ok(path) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
         let p = path.trim();
         if !p.is_empty() {
-            std::fs::read_to_string(p).map_err(|_| {
-                ApiError::new(
-                    "oauth_not_ready",
-                    "Google Desktop OAuth configuration is unavailable.",
-                )
-                .retryable(true)
-            })?
+            read_bounded_oauth_file(Path::new(p))?
         } else {
             String::new()
         }
@@ -170,10 +268,15 @@ pub fn load_google_client(
         json_str
     } else if let Some(dir) = profile_dir {
         let imported = dir.join("google-oauth.json");
-        if imported.is_file() {
-            std::fs::read_to_string(&imported).unwrap_or_default()
-        } else {
-            String::new()
+        match std::fs::symlink_metadata(&imported) {
+            Ok(_) => read_bounded_oauth_file(&imported)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => {
+                return Err(ApiError::new(
+                    "oauth_not_ready",
+                    "Google Desktop OAuth configuration is unavailable.",
+                ))
+            }
         }
     } else {
         String::new()
@@ -448,9 +551,18 @@ pub fn http_request(
                 ApiError::new("provider", "Failed writing provider request.").retryable(true)
             })?;
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).map_err(|_| {
-            ApiError::new("provider", "Failed reading provider response.").retryable(true)
-        })?;
+        (&mut stream)
+            .take((MAX_HTTP_RESPONSE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|_| {
+                ApiError::new("provider", "Failed reading provider response.").retryable(true)
+            })?;
+        if raw.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(ApiError::new(
+                "provider",
+                "Provider HTTP response exceeded size limit.",
+            ));
+        }
         return parse_http_bytes(&raw);
     }
 
@@ -514,21 +626,35 @@ pub fn http_request(
             tls.write_all(req.as_bytes()).await?;
             tls.flush().await?;
             let mut raw = Vec::new();
-            tls.read_to_end(&mut raw).await?;
+            AsyncReadExt::take(&mut tls, (MAX_HTTP_RESPONSE_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut raw)
+                .await?;
             Ok::<Vec<u8>, std::io::Error>(raw)
         })
         .await
         .map_err(|_| ApiError::new("provider", "Provider request timed out.").retryable(true))?
         .map_err(|_| ApiError::new("provider", "Provider connection closed unexpectedly.").retryable(true))
-        .and_then(|raw| parse_http_bytes(&raw))
+        .and_then(|raw| {
+            if raw.len() > MAX_HTTP_RESPONSE_BYTES {
+                return Err(ApiError::new(
+                    "provider",
+                    "Provider HTTP response exceeded size limit.",
+                ));
+            }
+            parse_http_bytes(&raw)
+        })
     })
 }
 
 fn parse_http_bytes(raw: &[u8]) -> Result<ApiResponse, ApiError> {
-    let raw_str = String::from_utf8_lossy(raw);
-    let (head, body_raw) = raw_str.split_once("\r\n\r\n").ok_or_else(|| {
-        ApiError::new("provider", "Malformed HTTP response from provider.").retryable(true)
-    })?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| {
+            ApiError::new("provider", "Malformed HTTP response from provider.").retryable(true)
+        })?;
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let body_raw = &raw[sep + 4..];
     let status = head
         .lines()
         .next()
@@ -544,33 +670,44 @@ fn parse_http_bytes(raw: &[u8]) -> Result<ApiResponse, ApiError> {
         let lower = l.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
     });
-    let body = if is_chunked {
-        decode_chunked(body_raw)
+    let body_bytes = if is_chunked {
+        decode_chunked_bytes(body_raw)?
     } else {
-        body_raw.to_owned()
+        body_raw.to_vec()
     };
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
     Ok(ApiResponse { status, body })
 }
 
-fn decode_chunked(input: &str) -> String {
-    let mut out = String::new();
+fn decode_chunked_bytes(input: &[u8]) -> Result<Vec<u8>, ApiError> {
+    let mut out = Vec::new();
     let mut rest = input;
-    while let Some((len_line, after)) = rest.split_once("\r\n") {
-        let hex = len_line.split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(hex, 16) else {
-            break;
-        };
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let len_line = &rest[..pos];
+        let hex_bytes = len_line.split(|&b| b == b';').next().unwrap_or(&[]);
+        let hex = std::str::from_utf8(hex_bytes)
+            .map_err(|_| ApiError::new("provider", "Malformed HTTP chunk header."))?
+            .trim();
+        let len = usize::from_str_radix(hex, 16)
+            .map_err(|_| ApiError::new("provider", "Malformed HTTP chunk size."))?;
+        let after = &rest[pos + 2..];
         if len == 0 {
-            break;
+            return Ok(out);
         }
         if after.len() < len {
-            out.push_str(after);
-            break;
+            return Err(ApiError::new("provider", "Truncated HTTP chunked body.").retryable(true));
         }
-        out.push_str(&after[..len]);
-        rest = after[len..].strip_prefix("\r\n").unwrap_or(&after[len..]);
+        out.extend_from_slice(&after[..len]);
+        if out.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(ApiError::new(
+                "provider",
+                "Provider HTTP response exceeded size limit.",
+            ));
+        }
+        let next = &after[len..];
+        rest = next.strip_prefix(b"\r\n").unwrap_or(next);
     }
-    out
+    Ok(out)
 }
 
 pub fn api_json(
@@ -868,4 +1005,38 @@ fn encode_base64(bytes: &[u8]) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_utf8_split_and_nofollow_oauth_file_guards() {
+        // Multi-byte UTF-8 ("世" = E4 B8 96) split across chunk boundaries must decode without panic.
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xe4\xb8\r\n2\r\n\x96!\r\n0\r\n\r\n";
+        let resp = parse_http_bytes(raw).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "世!");
+
+        // Truncated chunk fails closed.
+        let bad = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc\r\n";
+        assert!(parse_http_bytes(bad).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("morrow-b42-net-{nanos}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let real = dir.join("real.json");
+            std::fs::write(&real, br#"{"installed":{"client_id":"a.apps.googleusercontent.com","client_secret":"s"}}"#).unwrap();
+            symlink(&real, dir.join("google-oauth.json")).unwrap();
+            assert!(load_google_client(Some(&dir)).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

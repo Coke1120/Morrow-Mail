@@ -809,6 +809,7 @@ mod tests {
 
     #[test]
     fn non_main_windows_reject_account_channels_and_reader_rejects_send() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
         const ACCOUNT_CHANNELS: [&str; 16] = [
             "mail:discoverMail",
             "mail:connectImapSmtp",

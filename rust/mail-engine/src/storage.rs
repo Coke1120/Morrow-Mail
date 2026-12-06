@@ -2,20 +2,19 @@
 
 use crate::credential_commit::{AccountIdentity, LoginType};
 use morrow_mail_client::redacted_diag::RedactedError;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const INTENT_JOURNAL_MAGIC: &[u8; 8] = b"MORROWJ1";
 const JOURNAL_FILE: &str = "mail-writes.morrowj1";
-static ID_NONCE: AtomicU64 = AtomicU64::new(1);
+const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn ok(data: Value) -> Value {
     json!({ "value": { "success": true, "data": data } })
@@ -64,23 +63,26 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub fn random_hex(bytes: usize) -> String {
-    let seq = ID_NONCE.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos());
-    let mut hasher = Sha256::new();
-    hasher.update(seq.to_le_bytes());
-    hasher.update(pid.to_le_bytes());
-    hasher.update(nanos.to_le_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
+pub fn try_random_hex(bytes: usize) -> Result<String, Value> {
+    if bytes == 0 {
+        return Ok(String::new());
+    }
+    let mut buf = vec![0u8; bytes];
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut buf)
+        .map_err(|_| fail("crypto", "OS random generator is unavailable."))?;
+    let mut out = String::with_capacity(bytes.saturating_mul(2));
+    for b in buf {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
     }
-    out.chars().take(bytes.saturating_mul(2)).collect()
+    Ok(out)
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    try_random_hex(bytes).expect("OS CSPRNG unavailable")
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -115,6 +117,114 @@ pub fn now_iso_utc(ms: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn check_single_link(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    let _ = meta;
+    true
+}
+
+fn apply_nofollow_flags(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0o100000);
+    }
+    let _ = opts;
+}
+
+pub fn check_regular_file_metadata(
+    path: &Path,
+    allow_missing: bool,
+    max_bytes: Option<u64>,
+) -> Result<Option<fs::Metadata>, &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_file() || !check_single_link(&meta) {
+                return Err("Refusing symlink, non-regular, or multi-link file.");
+            }
+            if max_bytes.is_some_and(|cap| meta.len() > cap) {
+                return Err("File exceeds size limit.");
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Failed to inspect file metadata."),
+    }
+}
+
+pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let lmeta = check_regular_file_metadata(path, false, Some(max_bytes as u64))?
+        .ok_or("Missing regular file.")?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_nofollow_flags(&mut opts);
+    let file = opts.open(path).map_err(|_| "Could not open file.")?;
+    let fmeta = file.metadata().map_err(|_| "Could not stat open file.")?;
+    if !fmeta.is_file() || !check_single_link(&fmeta) {
+        return Err("Refusing non-regular or multi-link open file.");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err("File changed during open.");
+        }
+    }
+    let _ = lmeta;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| "Could not read file.")?;
+    if buf.len() > max_bytes {
+        return Err("File exceeds size limit.");
+    }
+    Ok(buf)
+}
+
+fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
+    check_regular_file_metadata(path, true, None)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    apply_nofollow_flags(&mut opts);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| "Could not open journal file.")?;
+    let fmeta = file
+        .metadata()
+        .map_err(|_| "Could not stat journal file.")?;
+    if !fmeta.is_file() || !check_single_link(&fmeta) {
+        return Err("Refusing unsafe journal file.");
+    }
+    Ok(file)
+}
+
 pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
     let dir = profile_dir.ok_or_else(|| {
         fail(
@@ -122,16 +232,38 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
             "Local mail is still opening. Try again when the mailbox is ready.",
         )
     })?;
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|_| fail("mail_not_ready", "Local mail directory is unavailable."))?;
+    if is_reparse_or_symlink(&dir_meta) || !dir_meta.is_dir() {
+        return Err(fail("mail_db", "Local mail directory path is unsafe."));
+    }
     let db_path = dir.join("mail.sqlite");
-    if !db_path.is_file() {
+    if check_regular_file_metadata(&db_path, true, None)
+        .map_err(|_| fail("mail_db", "Mailbox database path is unsafe."))?
+        .is_none()
+    {
         return Err(fail(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
         ));
     }
-    let conn = Connection::open(&db_path)
-        .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
-    let _ = conn.pragma_update(None, "trusted_schema", false);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = dir.join(format!("mail.sqlite{suffix}"));
+        check_regular_file_metadata(&sidecar, true, None)
+            .map_err(|_| fail("mail_db", "Mailbox database sidecar path is unsafe."))?;
+    }
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|_| fail("mail_db", "Local mail directory could not be resolved."))?;
+    let canon_db_path = canon_dir.join("mail.sqlite");
+    let conn = Connection::open_with_flags(
+        &canon_db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
     Ok(conn)
 }
 
@@ -1021,7 +1153,7 @@ impl OutboxJournal {
             return journal;
         };
         let path = dir.join(JOURNAL_FILE);
-        let Ok(bytes) = fs::read(path) else {
+        let Ok(bytes) = read_bounded_regular_file(&path, MAX_JOURNAL_BYTES) else {
             return journal;
         };
         let mut cursor = bytes.as_slice();
@@ -1054,10 +1186,7 @@ impl OutboxJournal {
             .map_err(|_| fail("storage", "Could not encode outbox intent."))?;
         let len = u32::try_from(json.len())
             .map_err(|_| fail("storage", "Outbox intent frame too large."))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(JOURNAL_FILE))
+        let mut file = open_append_regular_file(&dir.join(JOURNAL_FILE))
             .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
         file.write_all(INTENT_JOURNAL_MAGIC)
             .and_then(|()| file.write_all(&len.to_be_bytes()))
@@ -1272,5 +1401,48 @@ pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -
         Some(email_id)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csprng_and_bounded_regular_file_guards() {
+        let a = try_random_hex(32).unwrap();
+        let b = try_random_hex(32).unwrap();
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert_ne!(a, b);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-b42-storage-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let big = dir.join("big.bin");
+        fs::write(&big, vec![b'a'; 128]).unwrap();
+        assert!(read_bounded_regular_file(&big, 64).is_err());
+        assert_eq!(read_bounded_regular_file(&big, 128).unwrap().len(), 128);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_db = dir.join("real.sqlite");
+            Connection::open(&real_db).unwrap();
+            symlink(&real_db, dir.join("mail.sqlite")).unwrap();
+            assert!(open_mail_db(Some(&dir)).is_err());
+            fs::remove_file(dir.join("mail.sqlite")).unwrap();
+            fs::hard_link(&real_db, dir.join("mail.sqlite")).unwrap();
+            assert!(open_mail_db(Some(&dir)).is_err());
+
+            symlink(&big, dir.join(JOURNAL_FILE)).unwrap();
+            assert!(open_append_regular_file(&dir.join(JOURNAL_FILE)).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
