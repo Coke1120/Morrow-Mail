@@ -26,6 +26,12 @@ const ELECTRON_BASELINE_RSS_MIB = {
   macos: 553.75,
   windows: 423.22,
 };
+const ELECTRON_WINDOWS_MAIN_BASELINE_RSS_MIB = 128.76;
+const WINDOWS_WEBVIEW2_SUMMED_WS_CEILING_MIB = 768.0;
+
+function roundMiB(bytes) {
+  return Math.round((bytes / (1024 * 1024)) * 100) / 100;
+}
 const WINDOWS_POWERSHELL = path.join(
   process.env.SystemRoot || "C:\\Windows",
   "System32",
@@ -493,122 +499,480 @@ async function runNsisUninstallerAndWait(uninstallerPath, baseEnv) {
   }
 }
 
-async function startWindowsProcessTreeSampler() {
+async function launchWindowsAppInJob(appExe, args, env, timeoutMs = 45_000) {
+  const launchScratch = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-win-launch-")));
+  const stdoutPath = path.join(launchScratch, "stdout.log");
+  const stderrPath = path.join(launchScratch, "stderr.log");
+  const start = performance.now();
+
   const script = `
-$ErrorActionPreference = 'SilentlyContinue'
-[Console]::Out.WriteLine('READY')
-[Console]::Out.Flush()
-$line = [Console]::In.ReadLine()
-if (-not $line) { exit 0 }
-$rootPid = [int]$line
-$seen = New-Object 'System.Collections.Generic.HashSet[int]'
-$null = $seen.Add($rootPid)
-[uint64]$peak = 0
-while ($true) {
-  $procs = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,WorkingSetSize
-  $byParent = @{}
-  $wsByPid = @{}
-  foreach ($p in $procs) {
-    $pidVal = [int]$p.ProcessId
-    $ppidVal = [int]$p.ParentProcessId
-    $wsByPid[$pidVal] = [uint64]$p.WorkingSetSize
-    if (-not $byParent.ContainsKey($ppidVal)) {
-      $byParent[$ppidVal] = New-Object 'System.Collections.Generic.List[int]'
-    }
-    $byParent[$ppidVal].Add($pidVal)
+$ErrorActionPreference = 'Stop'
+$code = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace MorrowWinGate {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct SECURITY_ATTRIBUTES {
+    public int nLength;
+    public IntPtr lpSecurityDescriptor;
+    public int bInheritHandle;
   }
-  if (-not $wsByPid.ContainsKey($rootPid)) { break }
-  $queue = New-Object 'System.Collections.Generic.Queue[int]'
-  $visited = New-Object 'System.Collections.Generic.HashSet[int]'
-  $queue.Enqueue($rootPid)
-  $null = $visited.Add($rootPid)
-  [uint64]$sum = 0
-  while ($queue.Count -gt 0) {
-    $cur = $queue.Dequeue()
-    $null = $seen.Add($cur)
-    if ($wsByPid.ContainsKey($cur)) { $sum += $wsByPid[$cur] }
-    if ($byParent.ContainsKey($cur)) {
-      foreach ($c in $byParent[$cur]) {
-        if ($visited.Add($c)) { $queue.Enqueue($c) }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFOW {
+    public int cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public int dwX;
+    public int dwY;
+    public int dwXSize;
+    public int dwYSize;
+    public int dwXCountChars;
+    public int dwYCountChars;
+    public int dwFillAttribute;
+    public int dwFlags;
+    public short wShowWindow;
+    public short cbReserved2;
+    public IntPtr lpReserved2;
+    public IntPtr hStdInput;
+    public IntPtr hStdOutput;
+    public IntPtr hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION {
+    public IntPtr hProcess;
+    public IntPtr hThread;
+    public int dwProcessId;
+    public int dwThreadId;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit;
+    public long PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize;
+    public UIntPtr MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass;
+    public uint SchedulingClass;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct IO_COUNTERS {
+    public ulong ReadOperationCount;
+    public ulong WriteOperationCount;
+    public ulong OtherOperationCount;
+    public ulong ReadTransferCount;
+    public ulong WriteTransferCount;
+    public ulong OtherTransferCount;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit;
+    public UIntPtr JobMemoryLimit;
+    public UIntPtr PeakProcessMemoryUsed;
+    public UIntPtr PeakJobMemoryUsed;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_MEMORY_COUNTERS_EX {
+    public uint cb;
+    public uint PageFaultCount;
+    public UIntPtr PeakWorkingSetSize;
+    public UIntPtr WorkingSetSize;
+    public UIntPtr QuotaPeakPagedPoolUsage;
+    public UIntPtr QuotaPagedPoolUsage;
+    public UIntPtr QuotaPeakNonPagedPoolUsage;
+    public UIntPtr QuotaNonPagedPoolUsage;
+    public UIntPtr PagefileUsage;
+    public UIntPtr PeakPagefileUsage;
+    public UIntPtr PrivateUsage;
+  }
+
+  public static class JobLauncher {
+    static readonly IntPtr INVALID_HANDLE = new IntPtr(-1);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(
+      string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+      ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition,
+      uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(
+      string lpApplicationName, StringBuilder lpCommandLine,
+      IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+      bool bInheritHandles, uint dwCreationFlags,
+      IntPtr lpEnvironment, string lpCurrentDirectory,
+      ref STARTUPINFOW lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr hProcess, out int lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(
+      IntPtr hJob, int JobObjectInfoClass, IntPtr lpJobObjectInfo,
+      uint cbJobObjectInfoLength, out uint lpReturnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool K32GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS_EX ppsmemCounters, uint cb);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+
+    static bool IsValidHandle(IntPtr h) {
+      return h != IntPtr.Zero && h != INVALID_HANDLE;
+    }
+
+    static string QuoteArg(string arg) {
+      if (arg == null) return "\\"\\"";
+      if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\\t', '\\n', '\\v', '"' }) == -1) return arg;
+      var sb = new StringBuilder();
+      sb.Append('"');
+      for (int i = 0; ; i++) {
+        int backslashes = 0;
+        while (i < arg.Length && arg[i] == '\\\\') { i++; backslashes++; }
+        if (i == arg.Length) {
+          sb.Append('\\\\', backslashes * 2);
+          break;
+        }
+        if (arg[i] == '"') {
+          sb.Append('\\\\', backslashes * 2 + 1);
+          sb.Append('"');
+        } else {
+          sb.Append('\\\\', backslashes);
+          sb.Append(arg[i]);
+        }
+      }
+      sb.Append('"');
+      return sb.ToString();
+    }
+
+    static IntPtr BuildEnvBlock(Dictionary<string, object> envDict) {
+      if (envDict == null) return IntPtr.Zero;
+      var sorted = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var kv in envDict) sorted[kv.Key] = Convert.ToString(kv.Value) ?? "";
+      var sb = new StringBuilder();
+      foreach (var kv in sorted) {
+        sb.Append(kv.Key).Append('=').Append(kv.Value).Append('\\0');
+      }
+      if (sb.Length == 0) sb.Append('\\0');
+      sb.Append('\\0');
+      byte[] bytes = Encoding.Unicode.GetBytes(sb.ToString());
+      IntPtr ptr = Marshal.AllocHGlobal(bytes.Length);
+      Marshal.Copy(bytes, 0, ptr, bytes.Length);
+      return ptr;
+    }
+
+    static void ReadProcessMemory(IntPtr hProcess, bool peak, out ulong wsBytes, out ulong privateBytes) {
+      PROCESS_MEMORY_COUNTERS_EX pmc;
+      uint cb = (uint)Marshal.SizeOf(typeof(PROCESS_MEMORY_COUNTERS_EX));
+      pmc.cb = cb;
+      if (!K32GetProcessMemoryInfo(hProcess, out pmc, cb)) {
+        wsBytes = 0;
+        privateBytes = 0;
+        return;
+      }
+      wsBytes = peak ? pmc.PeakWorkingSetSize.ToUInt64() : pmc.WorkingSetSize.ToUInt64();
+      privateBytes = pmc.PrivateUsage.ToUInt64();
+    }
+
+    static string ReadProcessName(IntPtr hProcess) {
+      var sb = new StringBuilder(1024);
+      uint sz = (uint)sb.Capacity;
+      if (QueryFullProcessImageNameW(hProcess, 0u, sb, ref sz) && sz > 0) {
+        return Path.GetFileName(sb.ToString(0, (int)sz));
+      }
+      return "unknown";
+    }
+
+    static ulong SampleJobProcesses(
+      IntPtr hJob, IntPtr pidBuf, int bufBytes,
+      HashSet<int> seenPids, out List<Dictionary<string, object>> snapshot
+    ) {
+      snapshot = new List<Dictionary<string, object>>();
+      uint returned;
+      if (!QueryInformationJobObject(hJob, 3, pidBuf, (uint)bufBytes, out returned)) return 0;
+      int count = Marshal.ReadInt32(pidBuf, 4);
+      ulong sum = 0;
+      for (int i = 0; i < count; i++) {
+        int pid = Marshal.ReadIntPtr(pidBuf, 8 + i * IntPtr.Size).ToInt32();
+        seenPids.Add(pid);
+        IntPtr hProc = OpenProcess(0x1000u, false, pid);
+        if (hProc == IntPtr.Zero) continue;
+        try {
+          ulong wsBytes;
+          ulong privBytes;
+          ReadProcessMemory(hProc, false, out wsBytes, out privBytes);
+          sum += wsBytes;
+          snapshot.Add(new Dictionary<string, object> {
+            { "pid", pid },
+            { "name", ReadProcessName(hProc) },
+            { "workingSetBytes", wsBytes },
+            { "privateBytes", privBytes },
+          });
+        } finally {
+          CloseHandle(hProc);
+        }
+      }
+      return sum;
+    }
+
+    public static void Run(string payloadJson) {
+      var json = new JavaScriptSerializer();
+      json.MaxJsonLength = 16 * 1024 * 1024;
+      var req = json.Deserialize<Dictionary<string, object>>(payloadJson);
+      string command = (string)req["command"];
+      var rawArgs = (System.Collections.ArrayList)req["args"];
+      var cmdLine = new StringBuilder(QuoteArg(command));
+      foreach (object item in rawArgs) cmdLine.Append(' ').Append(QuoteArg(Convert.ToString(item)));
+      string cwd = (string)req["cwd"];
+      string stdoutPath = (string)req["stdoutPath"];
+      string stderrPath = (string)req["stderrPath"];
+      int timeoutMs = Convert.ToInt32(req["timeoutMs"]);
+      var envDict = (Dictionary<string, object>)req["env"];
+
+      IntPtr pidBuf = Marshal.AllocHGlobal(8192);
+      var sa = new SECURITY_ATTRIBUTES {
+        nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+        lpSecurityDescriptor = IntPtr.Zero,
+        bInheritHandle = 1,
+      };
+      IntPtr hIn = INVALID_HANDLE, hOut = INVALID_HANDLE, hErr = INVALID_HANDLE;
+      IntPtr envPtr = IntPtr.Zero;
+      IntPtr hJob = CreateJobObjectW(IntPtr.Zero, null);
+      if (hJob == IntPtr.Zero) throw new Exception("CreateJobObjectW failed: " + Marshal.GetLastWin32Error());
+      var pi = new PROCESS_INFORMATION();
+      try {
+        hIn = CreateFileW("NUL", 0x80000000u, 7u, ref sa, 3u, 0u, IntPtr.Zero);
+        if (!IsValidHandle(hIn)) throw new Exception("CreateFileW stdin failed: " + Marshal.GetLastWin32Error());
+        hOut = CreateFileW(stdoutPath, 0x40000000u, 7u, ref sa, 2u, 0x80u, IntPtr.Zero);
+        if (!IsValidHandle(hOut)) throw new Exception("CreateFileW stdout failed: " + Marshal.GetLastWin32Error());
+        hErr = CreateFileW(stderrPath, 0x40000000u, 7u, ref sa, 2u, 0x80u, IntPtr.Zero);
+        if (!IsValidHandle(hErr)) throw new Exception("CreateFileW stderr failed: " + Marshal.GetLastWin32Error());
+
+        var si = new STARTUPINFOW {
+          cb = Marshal.SizeOf(typeof(STARTUPINFOW)),
+          dwFlags = 0x00000100,
+          hStdInput = hIn,
+          hStdOutput = hOut,
+          hStdError = hErr,
+        };
+        envPtr = BuildEnvBlock(envDict);
+        uint flags = 0x00000004u | 0x00000400u | 0x08000000u;
+        var sw = Stopwatch.StartNew();
+        if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, true, flags, envPtr, cwd, ref si, out pi)) {
+          throw new Exception("CreateProcessW failed: " + Marshal.GetLastWin32Error());
+        }
+        CloseHandle(hIn); hIn = INVALID_HANDLE;
+        CloseHandle(hOut); hOut = INVALID_HANDLE;
+        CloseHandle(hErr); hErr = INVALID_HANDLE;
+
+        if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
+          int err = Marshal.GetLastWin32Error();
+          TerminateProcess(pi.hProcess, 1u);
+          throw new Exception("AssignProcessToJobObject failed: " + err);
+        }
+        if (ResumeThread(pi.hThread) == 0xFFFFFFFFu) {
+          int err = Marshal.GetLastWin32Error();
+          TerminateJobObject(hJob, 1u);
+          throw new Exception("ResumeThread failed: " + err);
+        }
+        CloseHandle(pi.hThread); pi.hThread = IntPtr.Zero;
+
+        var seenPids = new HashSet<int>();
+        seenPids.Add(pi.dwProcessId);
+        ulong sampledPeakTreeWs = 0;
+        var peakProcesses = new List<Dictionary<string, object>>();
+        bool timedOut = false;
+
+        while (WaitForSingleObject(pi.hProcess, 25u) == 0x00000102u) {
+          List<Dictionary<string, object>> snap;
+          ulong treeWs = SampleJobProcesses(hJob, pidBuf, 8192, seenPids, out snap);
+          if (treeWs > sampledPeakTreeWs) {
+            sampledPeakTreeWs = treeWs;
+            peakProcesses = snap;
+          }
+          if (sw.ElapsedMilliseconds > timeoutMs) {
+            timedOut = true;
+            TerminateJobObject(hJob, 1u);
+            break;
+          }
+        }
+        sw.Stop();
+        if (timedOut) {
+          throw new Exception("Process timed out after " + timeoutMs + "ms");
+        }
+
+        int exitCode = -1;
+        GetExitCodeProcess(pi.hProcess, out exitCode);
+        ulong mainPeakRssBytes;
+        ulong mainPrivateBytes;
+        ReadProcessMemory(pi.hProcess, true, out mainPeakRssBytes, out mainPrivateBytes);
+        if (peakProcesses.Count == 0) {
+          peakProcesses.Add(new Dictionary<string, object> {
+            { "pid", pi.dwProcessId },
+            { "name", Path.GetFileName(command) },
+            { "workingSetBytes", mainPeakRssBytes },
+            { "privateBytes", mainPrivateBytes },
+          });
+        }
+
+        ulong peakJobCommitBytes = 0;
+        int extSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        IntPtr extBuf = Marshal.AllocHGlobal(extSize);
+        try {
+          uint retLen;
+          if (QueryInformationJobObject(hJob, 9, extBuf, (uint)extSize, out retLen)) {
+            var info = (JOBOBJECT_EXTENDED_LIMIT_INFORMATION)Marshal.PtrToStructure(
+              extBuf, typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            peakJobCommitBytes = info.PeakJobMemoryUsed.ToUInt64();
+          }
+        } finally {
+          Marshal.FreeHGlobal(extBuf);
+        }
+
+        ulong summedWorkingSetBytes = Math.Max(mainPeakRssBytes, sampledPeakTreeWs);
+        var pidsList = new List<int>(seenPids);
+        Console.Out.WriteLine(json.Serialize(new Dictionary<string, object> {
+          { "status", exitCode },
+          { "elapsedMs", Math.Round(sw.Elapsed.TotalMilliseconds * 100.0) / 100.0 },
+          { "mainPeakRssBytes", mainPeakRssBytes },
+          { "peakJobCommitBytes", peakJobCommitBytes },
+          { "summedWorkingSetBytes", summedWorkingSetBytes },
+          { "treePids", pidsList },
+          { "peakProcesses", peakProcesses },
+        }));
+        Console.Out.Flush();
+      } finally {
+        Marshal.FreeHGlobal(pidBuf);
+        if (IsValidHandle(hIn)) CloseHandle(hIn);
+        if (IsValidHandle(hOut)) CloseHandle(hOut);
+        if (IsValidHandle(hErr)) CloseHandle(hErr);
+        if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+        if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+        if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
+        CloseHandle(hJob);
       }
     }
   }
-  if ($sum -gt $peak) { $peak = $sum }
-  Start-Sleep -Milliseconds 50
 }
-$pids = @($seen | ForEach-Object { $_ })
-Write-Output ('{"peakBytes":' + $peak + ',"pids":[' + ($pids -join ',') + ']}')
+'@
+Add-Type -TypeDefinition $code -ReferencedAssemblies System.Web.Extensions
+$payload = [Console]::In.ReadToEnd()
+[MorrowWinGate.JobLauncher]::Run($payload)
 `;
   const encodedScript = Buffer.from(script, "utf16le").toString("base64");
-  const ps = spawn(
-    WINDOWS_POWERSHELL,
-    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedScript],
-    { cwd: ROOT, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
-  );
-  let stdout = "";
-  let stderr = "";
-  let settledReady = false;
-  let resolveReady;
-  let rejectReady;
-  const readyPromise = new Promise((resolve, reject) => {
-    resolveReady = resolve;
-    rejectReady = reject;
+  const payload = JSON.stringify({
+    command: appExe,
+    args,
+    cwd: ROOT,
+    stdoutPath,
+    stderrPath,
+    timeoutMs,
+    env,
   });
-  const closedPromise = once(ps, "close");
 
-  ps.stdout.setEncoding("utf8").on("data", (chunk) => {
-    stdout += chunk;
-    if (!settledReady && stdout.includes("READY")) {
-      settledReady = true;
-      resolveReady();
-    }
-  });
-  ps.stderr.setEncoding("utf8").on("data", (chunk) => {
-    stderr += chunk;
-  });
-  ps.once("error", (err) => {
-    if (!settledReady) {
-      settledReady = true;
-      rejectReady(err);
-    }
-  });
-  ps.once("close", (code) => {
-    if (!settledReady) {
-      settledReady = true;
-      rejectReady(new Error(`Windows process-tree sampler exited early (${code}): ${stderr}`));
-    }
-  });
-  await readyPromise;
+  try {
+    const ps = spawn(
+      WINDOWS_POWERSHELL,
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedScript],
+      { cwd: ROOT, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let psStdout = "";
+    let psStderr = "";
+    ps.stdout.setEncoding("utf8").on("data", (chunk) => { psStdout += chunk; });
+    ps.stderr.setEncoding("utf8").on("data", (chunk) => { psStderr += chunk; });
+    ps.stdin.write(payload);
+    ps.stdin.end();
 
-  return {
-    attachPid(pid) {
-      ps.stdin.write(`${pid}\n`);
-      ps.stdin.end();
-    },
-    async finish() {
-      const result = await Promise.race([
-        closedPromise.then(() => {
-          const line = stdout
-            .split(/\r?\n/)
-            .map((row) => row.trim())
-            .find((row) => row.startsWith("{"));
-          return line ? JSON.parse(line) : { peakBytes: 0, pids: [] };
-        }),
-        new Promise((resolve) => setTimeout(() => resolve(null), 5_000)),
-      ]);
-      if (result === null) {
-        try { ps.kill("SIGKILL"); } catch {}
-        return { peakBytes: 0, pids: [] };
-      }
-      return result;
-    },
-    dispose() {
-      try { ps.stdin.end(); } catch {}
-      if (ps.exitCode === null && ps.signalCode === null) {
-        try { ps.kill("SIGKILL"); } catch {}
-      }
-    },
-  };
+    const closed = once(ps, "close");
+    const killer = setTimeout(() => {
+      try { ps.kill("SIGKILL"); } catch {}
+    }, timeoutMs + 15_000);
+    let psCode;
+    let psSignal;
+    try {
+      [psCode, psSignal] = await closed;
+    } finally {
+      clearTimeout(killer);
+    }
+    const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
+    assert.equal(psSignal, null, `Windows Job launcher terminated by signal ${psSignal}: ${psStderr}`);
+    assert.equal(psCode, 0, `Windows Job launcher failed (${psCode}): ${psStderr}`);
+
+    const jsonLine = psStdout
+      .split(/\r?\n/)
+      .map((row) => row.trim())
+      .find((row) => row.startsWith("{"));
+    assert.ok(jsonLine, `Missing JSON telemetry from Windows Job launcher: ${psStdout}`);
+    const data = JSON.parse(jsonLine);
+
+    const surviving = await waitForProcessTreeExit(data.treePids || [], 5_000);
+    const stdout = fs.existsSync(stdoutPath) ? fs.readFileSync(stdoutPath, "utf8") : "";
+    const stderr = fs.existsSync(stderrPath) ? fs.readFileSync(stderrPath, "utf8") : "";
+
+    assert.equal(data.status, 0, `App exited with status ${data.status}: ${stderr}`);
+    assert.equal(surviving.length, 0, `Orphan process remained after exit: pid=${surviving.join(",")}`);
+
+    const peakJobCommitBytes = Number(data.peakJobCommitBytes) || 0;
+    const mainPeakRssBytes = Number(data.mainPeakRssBytes) || 0;
+    const summedWorkingSetBytes = Number(data.summedWorkingSetBytes) || 0;
+
+    return {
+      elapsedMs: Number(data.elapsedMs) || elapsedMs,
+      peakRssBytes: peakJobCommitBytes,
+      peakRssMiB: roundMiB(peakJobCommitBytes),
+      peakJobCommitBytes,
+      peakJobCommitMiB: roundMiB(peakJobCommitBytes),
+      mainPeakRssBytes,
+      mainPeakRssMiB: roundMiB(mainPeakRssBytes),
+      summedWorkingSetBytes,
+      summedWorkingSetMiB: roundMiB(summedWorkingSetBytes),
+      peakProcesses: Array.isArray(data.peakProcesses) ? data.peakProcesses : [],
+      stdout,
+      stderr,
+    };
+  } finally {
+    fs.rmSync(launchScratch, { recursive: true, force: true, maxRetries: 5 });
+  }
 }
 
 async function waitForProcessTreeExit(pids, timeoutMs = 3_000) {
@@ -636,7 +1000,9 @@ async function waitForProcessTreeExit(pids, timeoutMs = 3_000) {
 }
 
 async function launchBundledAppAndMeasure(appExe, args, env) {
-  const winSampler = process.platform === "win32" ? await startWindowsProcessTreeSampler() : null;
+  if (process.platform === "win32") {
+    return launchWindowsAppInJob(appExe, args, env);
+  }
   const start = performance.now();
   const child = spawn(appExe, args, {
     cwd: ROOT,
@@ -644,9 +1010,6 @@ async function launchBundledAppAndMeasure(appExe, args, env) {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
-  if (winSampler && child.pid) {
-    winSampler.attachPid(child.pid);
-  }
   let stderr = "";
   let stdout = "";
   let peakRssBytes = 0;
@@ -682,15 +1045,6 @@ async function launchBundledAppAndMeasure(appExe, args, env) {
   try {
     const [code, signal] = await once(child, "close");
     const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
-    if (winSampler) {
-      const winSample = await winSampler.finish();
-      if (winSample.peakBytes > peakRssBytes) {
-        peakRssBytes = winSample.peakBytes;
-      }
-      for (const p of winSample.pids || []) {
-        if (!treePids.includes(p)) treePids.push(p);
-      }
-    }
     assert.equal(signal, null, `App terminated with signal ${signal}: ${stderr}`);
     assert.equal(code, 0, `App exited with status ${code}: ${stderr}`);
 
@@ -701,13 +1055,12 @@ async function launchBundledAppAndMeasure(appExe, args, env) {
     return {
       elapsedMs,
       peakRssBytes,
-      peakRssMiB: Math.round((peakRssBytes / (1024 * 1024)) * 100) / 100,
+      peakRssMiB: roundMiB(peakRssBytes),
       stdout,
       stderr,
     };
   } finally {
     if (sampler) clearInterval(sampler);
-    if (winSampler) winSampler.dispose();
     clearTimeout(timeout);
   }
 }
@@ -1275,6 +1628,8 @@ function verifyRealWindowsCurrentUserDpapi(tmpRoot) {
     USERPROFILE: dpapiHome,
     LOCALAPPDATA: dpapiLocalAppData,
     APPDATA: dpapiAppData,
+    CARGO_HOME: process.env.CARGO_HOME || path.join(os.homedir(), ".cargo"),
+    RUSTUP_HOME: process.env.RUSTUP_HOME || path.join(os.homedir(), ".rustup"),
     TMPDIR: tmpRoot,
     TMP: tmpRoot,
     TEMP: tmpRoot,
@@ -1528,22 +1883,103 @@ async function runGateC(targetPlatform, opts) {
       const cold = await launchBundledAppAndMeasure(appExe, ["--smoke"], env);
       const warm = await launchBundledAppAndMeasure(appExe, ["--smoke"], env);
       const baselineMiB = ELECTRON_BASELINE_RSS_MIB[targetPlatform];
-      assert.ok(
-        cold.peakRssBytes > 0 && warm.peakRssBytes > 0,
-        `Expected positive sampled RSS bytes, got cold=${cold.peakRssBytes}, warm=${warm.peakRssBytes}`,
-      );
-      assert.ok(
-        cold.peakRssMiB <= baselineMiB && warm.peakRssMiB <= baselineMiB,
-        `Native RSS (${cold.peakRssMiB}/${warm.peakRssMiB} MiB) exceeded Electron baseline (${baselineMiB} MiB)`,
-      );
-      packagedLaunchMetrics = {
-        coldElapsedMs: cold.elapsedMs,
-        coldPeakRssMiB: cold.peakRssMiB,
-        warmElapsedMs: warm.elapsedMs,
-        warmPeakRssMiB: warm.peakRssMiB,
-        electronBaselineMiB: baselineMiB,
-        zeroOrphanProcesses: true,
-      };
+      if (isWin) {
+        packagedLaunchMetrics = {
+          metricBasis: "win32-job-peak-commit+main-peak-ws+summed-ws-guardrail",
+          coldElapsedMs: cold.elapsedMs,
+          coldPeakRssMiB: cold.peakJobCommitMiB,
+          coldPeakJobCommitBytes: cold.peakJobCommitBytes,
+          coldPeakJobCommitMiB: cold.peakJobCommitMiB,
+          coldMainPeakRssBytes: cold.mainPeakRssBytes,
+          coldMainPeakRssMiB: cold.mainPeakRssMiB,
+          coldSummedWorkingSetBytes: cold.summedWorkingSetBytes,
+          coldSummedWorkingSetMiB: cold.summedWorkingSetMiB,
+          coldPeakProcesses: cold.peakProcesses,
+          warmElapsedMs: warm.elapsedMs,
+          warmPeakRssMiB: warm.peakJobCommitMiB,
+          warmPeakJobCommitBytes: warm.peakJobCommitBytes,
+          warmPeakJobCommitMiB: warm.peakJobCommitMiB,
+          warmMainPeakRssBytes: warm.mainPeakRssBytes,
+          warmMainPeakRssMiB: warm.mainPeakRssMiB,
+          warmSummedWorkingSetBytes: warm.summedWorkingSetBytes,
+          warmSummedWorkingSetMiB: warm.summedWorkingSetMiB,
+          warmPeakProcesses: warm.peakProcesses,
+          electronBaselineMiB: baselineMiB,
+          electronMainBaselineMiB: ELECTRON_WINDOWS_MAIN_BASELINE_RSS_MIB,
+          summedWorkingSetCeilingMiB: WINDOWS_WEBVIEW2_SUMMED_WS_CEILING_MIB,
+          zeroOrphanProcesses: true,
+        };
+        try {
+          assert.ok(
+            cold.peakJobCommitBytes > 0
+              && warm.peakJobCommitBytes > 0
+              && cold.mainPeakRssBytes > 0
+              && warm.mainPeakRssBytes > 0
+              && cold.summedWorkingSetBytes > 0
+              && warm.summedWorkingSetBytes > 0,
+            `Expected positive Windows memory telemetry, got cold=${JSON.stringify({
+              job: cold.peakJobCommitBytes,
+              main: cold.mainPeakRssBytes,
+              ws: cold.summedWorkingSetBytes,
+            })}, warm=${JSON.stringify({
+              job: warm.peakJobCommitBytes,
+              main: warm.mainPeakRssBytes,
+              ws: warm.summedWorkingSetBytes,
+            })}`,
+          );
+          assert.ok(
+            cold.peakJobCommitMiB <= baselineMiB && warm.peakJobCommitMiB <= baselineMiB,
+            `Windows Job peak commit (${cold.peakJobCommitMiB}/${warm.peakJobCommitMiB} MiB) exceeded Electron baseline (${baselineMiB} MiB)`,
+          );
+          assert.ok(
+            cold.mainPeakRssMiB <= ELECTRON_WINDOWS_MAIN_BASELINE_RSS_MIB
+              && warm.mainPeakRssMiB <= ELECTRON_WINDOWS_MAIN_BASELINE_RSS_MIB,
+            `Windows main-process peak RSS (${cold.mainPeakRssMiB}/${warm.mainPeakRssMiB} MiB) exceeded Electron Browser baseline (${ELECTRON_WINDOWS_MAIN_BASELINE_RSS_MIB} MiB)`,
+          );
+          assert.ok(
+            cold.summedWorkingSetMiB <= WINDOWS_WEBVIEW2_SUMMED_WS_CEILING_MIB
+              && warm.summedWorkingSetMiB <= WINDOWS_WEBVIEW2_SUMMED_WS_CEILING_MIB,
+            `Windows WebView2 summed working set (${cold.summedWorkingSetMiB}/${warm.summedWorkingSetMiB} MiB) exceeded guardrail (${WINDOWS_WEBVIEW2_SUMMED_WS_CEILING_MIB} MiB)`,
+          );
+        } catch (err) {
+          err.diagnostics = {
+            scale: opts.scale,
+            kernelChecksumCount: Object.keys(kernelDigests).length,
+            kernelDigests,
+            benchDesktop,
+            packagedLaunchMetrics,
+          };
+          throw err;
+        }
+      } else {
+        packagedLaunchMetrics = {
+          coldElapsedMs: cold.elapsedMs,
+          coldPeakRssMiB: cold.peakRssMiB,
+          warmElapsedMs: warm.elapsedMs,
+          warmPeakRssMiB: warm.peakRssMiB,
+          electronBaselineMiB: baselineMiB,
+          zeroOrphanProcesses: true,
+        };
+        try {
+          assert.ok(
+            cold.peakRssBytes > 0 && warm.peakRssBytes > 0,
+            `Expected positive sampled RSS bytes, got cold=${cold.peakRssBytes}, warm=${warm.peakRssBytes}`,
+          );
+          assert.ok(
+            cold.peakRssMiB <= baselineMiB && warm.peakRssMiB <= baselineMiB,
+            `Native RSS (${cold.peakRssMiB}/${warm.peakRssMiB} MiB) exceeded Electron baseline (${baselineMiB} MiB)`,
+          );
+        } catch (err) {
+          err.diagnostics = {
+            scale: opts.scale,
+            kernelChecksumCount: Object.keys(kernelDigests).length,
+            kernelDigests,
+            benchDesktop,
+            packagedLaunchMetrics,
+          };
+          throw err;
+        }
+      }
       status = "pass";
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 3 });
@@ -2019,6 +2455,67 @@ async function runGateF(opts, targetPlatform = resolveTargetPlatform(opts?.platf
   };
 }
 
+async function executeGates(opts, targetPlatform, runners = {
+  A: () => runGateA(targetPlatform, opts),
+  B: () => runGateB(targetPlatform, opts),
+  C: () => runGateC(targetPlatform, opts),
+  D: () => runGateD(opts, targetPlatform),
+  E: () => runGateE(opts, targetPlatform),
+  F: () => runGateF(opts, targetPlatform),
+}) {
+  const startedAt = new Date().toISOString();
+  const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
+  const results = {};
+  let fatalError = null;
+  let summary = null;
+
+  try {
+    for (const gate of ALL_GATES) {
+      if (!opts.gates.has(gate)) continue;
+      try {
+        results[gate] = await runners[gate]();
+      } catch (err) {
+        fatalError = err;
+        results[gate] = {
+          gate,
+          status: "fail",
+          error: err?.message || String(err),
+          ...(err?.diagnostics ? { diagnostics: err.diagnostics } : {}),
+        };
+        break;
+      }
+    }
+  } finally {
+    const allPassed = !fatalError
+      && [...opts.gates].every((g) => results[g]?.status === "pass" || results[g]?.status === "pass-dry");
+    summary = {
+      ok: allPassed,
+      startedAt,
+      completedAt: new Date().toISOString(),
+      revision,
+      hostPlatform: process.platform,
+      hostArch: process.arch,
+      targetPlatform,
+      dryCheck: opts.dryCheck,
+      gatesRequested: [...opts.gates],
+      ...(fatalError ? { error: fatalError?.message || String(fatalError) } : {}),
+      results,
+    };
+
+    const jsonText = JSON.stringify(summary, null, 2);
+    if (opts.jsonOut) {
+      fs.mkdirSync(path.dirname(opts.jsonOut), { recursive: true });
+      fs.writeFileSync(opts.jsonOut, `${jsonText}\n`, "utf8");
+    }
+    console.log(jsonText);
+    if (!allPassed) {
+      process.exitCode = 1;
+    }
+  }
+
+  return { summary, fatalError };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const targetPlatform = resolveTargetPlatform(opts.platform);
@@ -2028,39 +2525,9 @@ async function main() {
       `Cross-platform --platform ${targetPlatform} without --dry-check cannot run native checks on host ${process.platform}/${process.arch}; pass --dry-check or run on ${targetPlatform}.`,
     );
   }
-  const startedAt = new Date().toISOString();
-  const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
-
-  const results = {};
-  if (opts.gates.has("A")) results.A = await runGateA(targetPlatform, opts);
-  if (opts.gates.has("B")) results.B = await runGateB(targetPlatform, opts);
-  if (opts.gates.has("C")) results.C = await runGateC(targetPlatform, opts);
-  if (opts.gates.has("D")) results.D = await runGateD(opts, targetPlatform);
-  if (opts.gates.has("E")) results.E = await runGateE(opts, targetPlatform);
-  if (opts.gates.has("F")) results.F = await runGateF(opts, targetPlatform);
-
-  const allPassed = Object.values(results).every((item) => item.status === "pass" || item.status === "pass-dry");
-  const summary = {
-    ok: allPassed,
-    startedAt,
-    completedAt: new Date().toISOString(),
-    revision,
-    hostPlatform: process.platform,
-    hostArch: process.arch,
-    targetPlatform,
-    dryCheck: opts.dryCheck,
-    gatesRequested: [...opts.gates],
-    results,
-  };
-
-  const jsonText = JSON.stringify(summary, null, 2);
-  if (opts.jsonOut) {
-    fs.mkdirSync(path.dirname(opts.jsonOut), { recursive: true });
-    fs.writeFileSync(opts.jsonOut, `${jsonText}\n`, "utf8");
-  }
-  console.log(jsonText);
-  if (!allPassed) {
-    process.exitCode = 1;
+  const { fatalError } = await executeGates(opts, targetPlatform);
+  if (fatalError) {
+    throw fatalError;
   }
 }
 
@@ -2074,6 +2541,9 @@ if (require.main === module) {
 module.exports = {
   ALL_GATES,
   ELECTRON_BASELINE_RSS_MIB,
+  ELECTRON_WINDOWS_MAIN_BASELINE_RSS_MIB,
+  WINDOWS_WEBVIEW2_SUMMED_WS_CEILING_MIB,
+  executeGates,
   parseArgs,
   runGateA,
   runGateB,
