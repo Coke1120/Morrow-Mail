@@ -1014,7 +1014,8 @@ mod tests {
         .unwrap();
         assert!(verify_automatic_consent(&host, dir.path(), &cfg).is_ok());
 
-        // ChatGPT mode requires ai:chatgpt_credentials with connected & planEnabled & backgroundAllowed & activeId binding.
+        // ChatGPT mode requires ai:chatgpt_credentials matching host/chatgpt-store.js:
+        // { version: 1, hostId, activeId, registrations: [{ id, connected, scopes, backgroundConsent, accessToken }] }.
         let mut cg_host = TestHost::new(dir.path());
         std::fs::write(
             dir.path().join("ai.json"),
@@ -1051,15 +1052,63 @@ mod tests {
         .unwrap();
         assert!(verify_automatic_consent(&cg_host, dir.path(), &cg_cfg).is_err());
 
+        // Reject missing chatgpt.tokens.use.direct scope.
         cg_host
             .write_secret(
                 "ai:chatgpt_credentials",
                 &json!({
-                    "connected": true,
-                    "pending": false,
-                    "planEnabled": true,
-                    "backgroundAllowed": false,
-                    "activeId": "acct-42"
+                    "version": 1,
+                    "hostId": "host-1",
+                    "activeId": "acct-42",
+                    "registrations": [{
+                        "id": "acct-42",
+                        "connected": true,
+                        "scopes": ["resource.invoke"],
+                        "backgroundConsent": true,
+                        "accessToken": "tok-123"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(verify_automatic_consent(&cg_host, dir.path(), &cg_cfg).is_err());
+
+        // Reject backgroundConsent: false.
+        cg_host
+            .write_secret(
+                "ai:chatgpt_credentials",
+                &json!({
+                    "version": 1,
+                    "hostId": "host-1",
+                    "activeId": "acct-42",
+                    "registrations": [{
+                        "id": "acct-42",
+                        "connected": true,
+                        "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                        "backgroundConsent": false,
+                        "accessToken": "tok-123"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(verify_automatic_consent(&cg_host, dir.path(), &cg_cfg).is_err());
+
+        // Reject empty accessToken or mismatched activeId.
+        cg_host
+            .write_secret(
+                "ai:chatgpt_credentials",
+                &json!({
+                    "version": 1,
+                    "hostId": "host-1",
+                    "activeId": "acct-42",
+                    "registrations": [{
+                        "id": "acct-other",
+                        "connected": true,
+                        "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                        "backgroundConsent": true,
+                        "accessToken": "tok-123"
+                    }]
                 })
                 .to_string(),
             )
@@ -1070,11 +1119,37 @@ mod tests {
             .write_secret(
                 "ai:chatgpt_credentials",
                 &json!({
-                    "connected": true,
-                    "pending": false,
-                    "planEnabled": true,
-                    "backgroundAllowed": true,
-                    "activeId": "acct-42"
+                    "version": 1,
+                    "hostId": "host-1",
+                    "activeId": "acct-42",
+                    "registrations": [{
+                        "id": "acct-42",
+                        "connected": true,
+                        "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                        "backgroundConsent": true,
+                        "accessToken": ""
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(verify_automatic_consent(&cg_host, dir.path(), &cg_cfg).is_err());
+
+        // Valid registration matching activeId passes.
+        cg_host
+            .write_secret(
+                "ai:chatgpt_credentials",
+                &json!({
+                    "version": 1,
+                    "hostId": "host-1",
+                    "activeId": "acct-42",
+                    "registrations": [{
+                        "id": "acct-42",
+                        "connected": true,
+                        "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                        "backgroundConsent": true,
+                        "accessToken": "tok-123"
+                    }]
                 })
                 .to_string(),
             )

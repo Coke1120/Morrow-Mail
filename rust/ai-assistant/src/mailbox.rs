@@ -1,6 +1,6 @@
 use crate::store::open_regular_file_nofollow;
 use rusqlite::{params, Connection, OpenFlags};
-use std::{io, path::Path};
+use std::{fs, io, path::Path};
 
 const MAIL_DB: &str = "mail.sqlite";
 
@@ -44,9 +44,12 @@ fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
     let db_path = profile_dir.join(MAIL_DB);
     let file = open_regular_file_nofollow(&db_path).ok()?;
     drop(file);
+    let canon_db = fs::canonicalize(&db_path).ok()?;
     let db = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .ok()?;
     db.pragma_update(None, "temp_store", "MEMORY").ok()?;

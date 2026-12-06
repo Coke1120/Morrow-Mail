@@ -255,19 +255,38 @@ fn verify_chatgpt_credentials(host: &dyn SpokeHost) -> Result<Value, String> {
         .map_err(|_| AUTO_BLOCKED_MSG.to_owned())?
         .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
     let creds: Value = serde_json::from_str(&raw).map_err(|_| AUTO_BLOCKED_MSG.to_owned())?;
-    if creds["connected"].as_bool() != Some(true)
-        || creds["pending"].as_bool() == Some(true)
-        || creds["planEnabled"].as_bool() != Some(true)
-        || creds["backgroundAllowed"].as_bool() != Some(true)
+    if creds.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err(AUTO_BLOCKED_MSG.into());
+    }
+    let active_id = creds["activeId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
+    let regs = creds["registrations"]
+        .as_array()
+        .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
+    let reg = regs
+        .iter()
+        .find(|entry| entry["id"].as_str().map(str::trim) == Some(active_id))
+        .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
+    let has_required_scopes = reg["scopes"].as_array().is_some_and(|scopes| {
+        scopes.iter().any(|s| s.as_str() == Some("resource.invoke"))
+            && scopes
+                .iter()
+                .any(|s| s.as_str() == Some("chatgpt.tokens.use.direct"))
+    });
+    let has_token = reg["accessToken"]
+        .as_str()
+        .is_some_and(|t| !t.trim().is_empty());
+    if reg["connected"].as_bool() != Some(true)
+        || reg["backgroundConsent"].as_bool() != Some(true)
+        || !has_required_scopes
+        || !has_token
     {
         return Err(AUTO_BLOCKED_MSG.into());
     }
-    let active_id = match creds.get("activeId") {
-        Some(Value::String(s)) if !s.trim().is_empty() => Value::String(s.clone()),
-        Some(Value::Number(n)) => Value::Number(n.clone()),
-        _ => Value::String(String::new()),
-    };
-    Ok(active_id)
+    Ok(Value::String(active_id.to_owned()))
 }
 
 /// Strict automatic/background AI consent gate matching `host/ai-consent.js`.
