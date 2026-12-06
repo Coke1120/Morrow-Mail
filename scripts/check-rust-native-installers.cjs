@@ -1,0 +1,355 @@
+#!/usr/bin/env node
+"use strict";
+
+const assert = require("node:assert/strict");
+const { execFileSync, spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const zlib = require("node:zlib");
+const {
+  APP_BUNDLE_NAME,
+  APP_ID,
+  EXECUTABLE_NAME,
+  MACOS_CRATES,
+  MACOS_TARGET,
+  buildBlockmap,
+  buildUpdateFeed,
+  packNativeMacos,
+} = require("./pack-native-macos");
+const {
+  INSTALLED_LAUNCHER,
+  PORTABLE_NAME,
+  PRODUCT_NAME,
+  SETUP_NAME,
+  UNINSTALL_REG_KEY,
+  WEBVIEW2_CLIENT_GUID,
+  bakeWindowsCandidateExecutable,
+  packNativeWindows,
+} = require("./pack-native-windows");
+const { extractZip, verifyBundle } = require("../host/update-installer");
+const { macZipName, verifyManifest, validateArtifact } = require("../host/update-manifest");
+
+const ROOT = path.resolve(__dirname, "..");
+const ROOT_NOTICES = ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
+const FORBIDDEN_ARTIFACT_NAMES = new Set([
+  "node",
+  "node.exe",
+  "electron",
+  "electron.exe",
+  "app.asar",
+  "Electron Framework",
+  "Electron.framework",
+  "morrow-mcp.cjs",
+  "morrow-mcp-initialize",
+  "morrow-mcp-initialize.exe",
+]);
+
+function walkTree(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    results.push({ full, name: entry.name, isDir: entry.isDirectory(), isSymlink: entry.isSymbolicLink() });
+    if (entry.isDirectory() && !entry.isSymbolicLink()) results.push(...walkTree(full));
+  }
+  return results;
+}
+
+/**
+ * Reject any Node/Electron/legacy-MCP remnants inside a staged or extracted package.
+ */
+function assertZeroNodeOrElectron(rootDir) {
+  const entries = walkTree(rootDir);
+  for (const item of entries) {
+    assert.equal(
+      FORBIDDEN_ARTIFACT_NAMES.has(item.name),
+      false,
+      `Forbidden Node/Electron/legacy artifact found in native package: ${item.full}`,
+    );
+  }
+  return entries.length;
+}
+
+/**
+ * Validate gzipped blockmap v2 JSON structure and SHA-512 updater feed parity.
+ */
+function verifyBlockmapAndFeed({ artifactPath, blockmapPath, feedPath, version, primaryName }) {
+  const rawBlockmap = zlib.gunzipSync(fs.readFileSync(blockmapPath));
+  const blockmap = JSON.parse(rawBlockmap.toString("utf8"));
+  assert.equal(blockmap.version, "2", "Blockmap version must be '2'");
+  assert.ok(Array.isArray(blockmap.files) && blockmap.files.length === 1, "Blockmap must describe 1 primary file");
+  assert.equal(blockmap.files[0].name, primaryName, "Blockmap entry name mismatch");
+  assert.ok(blockmap.files[0].checksums.length > 0, "Blockmap checksums must be non-empty");
+
+  const bytes = fs.readFileSync(artifactPath);
+  const actualHash = crypto.createHash("sha512").update(bytes).digest("base64");
+  const feed = JSON.parse(fs.readFileSync(feedPath, "utf8"));
+  assert.equal(feed.version, version, "Updater feed version mismatch");
+  assert.equal(feed.path, primaryName, "Updater feed path mismatch");
+  assert.equal(feed.sha512, actualHash, "Updater feed top-level sha512 mismatch");
+  assert.ok(Array.isArray(feed.files) && feed.files.length === 1, "Updater feed files[] must have 1 entry");
+  assert.equal(feed.files[0].url, primaryName, "Updater feed files[0].url mismatch");
+  assert.equal(feed.files[0].sha512, actualHash, "Updater feed files[0].sha512 mismatch");
+  assert.equal(feed.files[0].size, bytes.length, "Updater feed files[0].size mismatch");
+  return { size: bytes.length, sha512: actualHash, chunks: blockmap.files[0].checksums.length };
+}
+
+function assertLicensesComplete(licensesDir, crates, targetTriple) {
+  for (const file of ROOT_NOTICES) {
+    const bundled = path.join(licensesDir, file);
+    assert.ok(fs.statSync(bundled, { throwIfNoEntry: false })?.isFile(), `Missing root license file: ${bundled}`);
+    assert.deepEqual(fs.readFileSync(bundled), fs.readFileSync(path.join(ROOT, file)), `Drifted notice file: ${file}`);
+  }
+  const readme = fs.readFileSync(path.join(licensesDir, "README.txt"), "utf8");
+  assert.ok(readme.includes("morrow-mcp-native"), "licenses/README.txt must reference morrow-mcp-native");
+  assert.doesNotMatch(readme, /\bnpm license notices\b/i, "licenses/README.txt must not claim npm MCP notices");
+
+  const stdlibHtml = path.join(licensesDir, "rust-standard-library", "COPYRIGHT-library.html");
+  const stdlibDir = path.join(licensesDir, "rust-standard-library", "licenses");
+  assert.ok(fs.statSync(stdlibHtml, { throwIfNoEntry: false })?.isFile(), `Missing ${stdlibHtml}`);
+  assert.ok(fs.statSync(stdlibDir, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(stdlibDir).length > 0,
+    `Missing Rust stdlib license directory: ${stdlibDir}`);
+
+  const noticeDirs = new Set(fs.readdirSync(licensesDir));
+  let crateNoticeCount = 0;
+  for (const [crate] of crates) {
+    const metadata = JSON.parse(execFileSync("cargo", [
+      "metadata", "--locked", "--offline", "--manifest-path", path.join(ROOT, "rust", crate, "Cargo.toml"),
+      "--format-version", "1", "--filter-platform", targetTriple,
+    ], { cwd: ROOT, encoding: "utf8" }));
+    for (const pkg of metadata.packages.filter((item) => item.source)) {
+      const dirName = `${pkg.name}-${pkg.version}`;
+      if (noticeDirs.has(dirName)) {
+        const pkgNotice = path.join(licensesDir, dirName, "package-license.txt");
+        assert.ok(fs.statSync(pkgNotice, { throwIfNoEntry: false })?.isFile(), `Missing ${pkgNotice}`);
+        crateNoticeCount += 1;
+      }
+    }
+  }
+  assert.ok(crateNoticeCount > 0, "Expected external Cargo crate license directories in licenses/");
+  return crateNoticeCount;
+}
+
+/**
+ * Verify Windows NSIS production & portable contracts cross-platform.
+ */
+async function verifyWindowsContracts(version) {
+  const dry = await packNativeWindows({ dryRun: true, version });
+  for (const [label, script] of [["production.nsi", dry.productionNsi], ["portable.nsi", dry.portableNsi]]) {
+    assert.ok(script.includes(WEBVIEW2_CLIENT_GUID), `${label} must detect WebView2 Evergreen GUID`);
+    assert.ok(script.includes("MORROW_SIMULATE_MISSING_WEBVIEW2"), `${label} must support missing-WebView2 simulation`);
+    assert.ok(script.includes("MessageBox MB_OK|MB_ICONEXCLAMATION"), `${label} must prompt cleanly when WebView2 is absent`);
+    assert.ok(script.includes(INSTALLED_LAUNCHER), `${label} must package ${INSTALLED_LAUNCHER}`);
+    assert.ok(script.includes("morrow-mcp-native.exe"), `${label} must package morrow-mcp-native.exe`);
+    assert.doesNotMatch(
+      script,
+      /\b(?:node\.exe|electron\.exe|app\.asar|Electron\.framework|morrow-mcp\.cjs|morrow-mcp-initialize|bundle-mcp)\b/i,
+      `${label} must not reference Node/Electron/legacy MCP artifacts`,
+    );
+  }
+  assert.ok(dry.productionNsi.includes(`OutFile "\${OUTPUT_FILE}"`) && dry.productionNsi.includes("Function un.CheckTree"),
+    "production.nsi must define un.CheckTree reparse-point guard");
+  assert.ok(dry.productionNsi.includes("IntOp $1 $1 & 0x410"),
+    "production.nsi un.CheckTree must check FILE_ATTRIBUTE_REPARSE_POINT (0x400) | DIRECTORY (0x10)");
+  assert.ok(
+    dry.productionNsi.includes('ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"')
+      && dry.productionNsi.includes('${OrIf} $INSTDIR != "$0"')
+      && dry.productionNsi.includes('${OrIf} $EXEPATH == "$0\\${UNINSTALLER}"')
+      && dry.productionNsi.includes('${OrIf} $0 == "$LOCALAPPDATA"')
+      && dry.productionNsi.includes('GetFileAttributesW(w "$INSTDIR")')
+      && dry.productionNsi.includes('CopyFileW(w "$EXEPATH", w "$INSTDIR\\${UNINSTALLER}"'),
+    "production.nsi must enforce InstallLocation, upgrade reparse-point, and uninstaller restore guards",
+  );
+  assert.ok(dry.productionNsi.includes(UNINSTALL_REG_KEY), "production.nsi must register standard per-user Uninstall key");
+  assert.equal(dry.portableNsi.includes("UninstallString"), false, "portable.nsi must not register Uninstall keys");
+  assert.equal(dry.portableNsi.includes("morrow-message"), false, "portable.nsi must not hijack morrow-message protocol");
+  assert.ok(
+    dry.portableNsi.includes('SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_FILE", w "$EXEPATH")')
+      && dry.portableNsi.includes('SetEnvironmentVariableW(w "PORTABLE_EXECUTABLE_DIR", w "$EXEDIR")'),
+    "portable.nsi must export PORTABLE_EXECUTABLE_FILE and PORTABLE_EXECUTABLE_DIR before launching",
+  );
+  assert.ok(dry.portableNsi.includes("$PLUGINSDIR\\portable"), "portable.nsi must extract into per-run temp directory");
+
+  let peVersionBake = "skipped (resedit not installed)";
+  let hasResedit = false;
+  try {
+    require.resolve("pe-library/cjs");
+    require.resolve("resedit/cjs");
+    hasResedit = true;
+  } catch {}
+  if (hasResedit) {
+    const PE = await require("pe-library/cjs").load();
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-win-pe-bake-"));
+    try {
+      const dummyExe = path.join(scratch, INSTALLED_LAUNCHER);
+      fs.writeFileSync(dummyExe, Buffer.from(PE.NtExecutable.createEmpty(true).generate()));
+      await bakeWindowsCandidateExecutable(dummyExe, path.join(ROOT, "build/icon.ico"), {
+        version,
+        productName: PRODUCT_NAME,
+        companyName: "Leo Ho",
+        copyright: "Copyright (c) 2026 Leo Ho / HWL-HK",
+      });
+      peVersionBake = "verified-empty-rt-version";
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+  return { setupName: SETUP_NAME, portableName: PORTABLE_NAME, peVersionBake };
+}
+
+function runNegativeSelfTests() {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-a-selftest-"));
+  try {
+    const poisoned = path.join(scratch, "poisoned");
+    fs.mkdirSync(path.join(poisoned, "Contents/MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(poisoned, "Contents/MacOS/app.asar"), "bad");
+    assert.throws(() => assertZeroNodeOrElectron(poisoned), /Forbidden Node\/Electron\/legacy artifact/);
+
+    const artifact = path.join(scratch, "Morrow-Mail-Setup.exe");
+    const blockmap = path.join(scratch, "Morrow-Mail-Setup.exe.blockmap");
+    const feed = path.join(scratch, "latest.yml");
+    fs.writeFileSync(artifact, Buffer.from("installer-bytes"));
+    fs.writeFileSync(blockmap, buildBlockmap(artifact, "Morrow-Mail-Setup.exe"));
+    const feedInfo = buildUpdateFeed(artifact, "1.0.0", "Morrow-Mail-Setup.exe");
+    fs.writeFileSync(feed, feedInfo.content.replace(feedInfo.sha512, "0".repeat(88)), "utf8");
+    assert.throws(
+      () => verifyBlockmapAndFeed({
+        artifactPath: artifact,
+        blockmapPath: blockmap,
+        feedPath: feed,
+        version: "1.0.0",
+        primaryName: "Morrow-Mail-Setup.exe",
+      }),
+      /sha512 mismatch/,
+    );
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function verifyMacosGateA(version) {
+  const outDir = path.join(ROOT, "dist", "rust-candidate");
+  const packed = await packNativeMacos({ outDir, version, testManifest: true });
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-macos-gate-a-"));
+  try {
+    const zipEntries = execFileSync("/usr/bin/zipinfo", ["-1", packed.zipPath], { encoding: "utf8" })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    for (const entry of zipEntries) {
+      assert.equal(
+        entry.startsWith("__MACOSX/") || path.posix.basename(entry).startsWith("._"),
+        false,
+        `Unexpected AppleDouble/resource-fork entry in macOS ZIP: ${entry}`,
+      );
+    }
+
+    const extractDir = path.join(scratch, "extracted");
+    await extractZip(packed.zipPath, extractDir);
+    const extractedApp = path.join(extractDir, APP_BUNDLE_NAME);
+
+    await verifyBundle(extractedApp, { version, arch: "arm64", appId: APP_ID });
+    execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", extractedApp], { stdio: "inherit" });
+    const sigRes = spawnSync("/usr/bin/codesign", ["-dv", "--verbose=4", extractedApp], { encoding: "utf8" });
+    assert.equal(sigRes.status, 0, `codesign -dv failed: ${sigRes.stderr}`);
+    const sigText = `${sigRes.stdout || ""}${sigRes.stderr || ""}`;
+    assert.match(sigText, /^Signature=adhoc$/m, "Expected ad-hoc codesign signature");
+    assert.match(sigText, /^TeamIdentifier=not set$/m, "Expected no Apple TeamIdentifier");
+    assert.ok(fs.statSync(path.join(extractedApp, "Contents/MacOS", EXECUTABLE_NAME)).isFile(), "Missing macOS executable");
+
+    const resourcesDir = path.join(extractedApp, "Contents/Resources");
+    for (const relAsset of [
+      "renderer/index.html",
+      "renderer/features-catalog.js",
+      "renderer/motion.bundle.js",
+      "renderer/pdf-preview.bundle.js",
+      "renderer/vendor/pdfjs/cmaps/LICENSE",
+      "renderer/vendor/pdfjs/standard_fonts/LICENSE_FOXIT",
+      "renderer/vendor/pdfjs/standard_fonts/LICENSE_LIBERATION",
+      "icon.icns",
+      "icon.png",
+    ]) {
+      assert.ok(fs.statSync(path.join(resourcesDir, relAsset), { throwIfNoEntry: false })?.isFile(),
+        `Missing bundled macOS resource asset: ${relAsset}`);
+    }
+
+    const macosBinDir = path.join(extractedApp, "Contents/MacOS");
+    const binaries = fs.readdirSync(macosBinDir).map((name) => path.join(macosBinDir, name));
+    for (const bin of binaries) {
+      const otool = execFileSync("/usr/bin/otool", ["-L", bin], { encoding: "utf8" });
+      const deps = otool.trim().split("\n").slice(1).map((line) => line.trim().split(" (", 1)[0]).filter(Boolean);
+      assert.ok(deps.length > 0, `Expected linked system libraries in ${bin}`);
+      for (const dep of deps) {
+        assert.ok(dep.startsWith("/usr/lib/") || dep.startsWith("/System/Library/"),
+          `Non-system dylib dependency in ${bin}: ${dep}`);
+      }
+    }
+
+    const totalEntries = assertZeroNodeOrElectron(extractedApp);
+    const crateNoticeCount = assertLicensesComplete(path.join(extractedApp, "Contents/Resources/licenses"), MACOS_CRATES, MACOS_TARGET);
+    const feedCheck = verifyBlockmapAndFeed({
+      artifactPath: packed.zipPath,
+      blockmapPath: packed.blockmapPath,
+      feedPath: packed.feedPath,
+      version,
+      primaryName: macZipName("arm64"),
+    });
+
+    const manifestBytes = fs.readFileSync(path.join(outDir, "signed-update-manifest/update-manifest-macos-arm64.json"));
+    const signature = fs.readFileSync(path.join(outDir, "signed-update-manifest/update-manifest-macos-arm64.json.sig"), "utf8");
+    const verifiedManifest = verifyManifest(manifestBytes, signature, {
+      publicKey: packed.testPublicKeyPem,
+      currentVersion: "0.0.0",
+      expectedVersion: version,
+      platform: "darwin",
+      arch: "arm64",
+    });
+    await validateArtifact(packed.zipPath, verifiedManifest);
+
+    return {
+      zipPath: packed.zipPath,
+      extractedEntries: totalEntries,
+      binariesChecked: binaries.length,
+      crateNoticeCount,
+      feedChunks: feedCheck.chunks,
+      size: feedCheck.size,
+      sha512: feedCheck.sha512,
+      codesign: "adhoc-strict-verified",
+      teamIdentifier: "not set",
+    };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const windowsContracts = await verifyWindowsContracts(pkg.version);
+  runNegativeSelfTests();
+
+  let macosResult = null;
+  if (process.platform === "darwin" && process.arch === "arm64") {
+    macosResult = await verifyMacosGateA(pkg.version);
+  }
+
+  console.log(JSON.stringify({
+    ok: true,
+    version: pkg.version,
+    windowsContracts,
+    macosGateA: macosResult || "skipped (requires darwin arm64)",
+  }, null, 2));
+}
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = {
+  assertLicensesComplete,
+  assertZeroNodeOrElectron,
+  verifyBlockmapAndFeed,
+  verifyWindowsContracts,
+};
