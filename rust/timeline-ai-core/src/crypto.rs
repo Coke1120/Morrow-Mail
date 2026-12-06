@@ -195,7 +195,7 @@ pub fn ensure_clean_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+fn open_regular_file_verified(path: &Path) -> io::Result<Option<File>> {
     ensure_clean_path(path)?;
     let lmeta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -226,6 +226,25 @@ pub fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<O
             "File identity changed or extra links",
         ));
     }
+    Ok(Some(file))
+}
+
+/// Verifies a regular file without reading its contents (rejecting symlinks and extra hardlinks).
+pub fn verify_regular_file_nofollow(path: &Path) -> io::Result<()> {
+    let Some(file) = open_regular_file_verified(path)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Mailbox database is unavailable.",
+        ));
+    };
+    drop(file);
+    Ok(())
+}
+
+pub fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular_file_verified(path)? else {
+        return Ok(None);
+    };
     let mut out = Vec::new();
     file.take((max_bytes + 1) as u64).read_to_end(&mut out)?;
     if out.len() > max_bytes {

@@ -608,4 +608,27 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_timeline_db_rejects_symlinks_and_extra_hardlinks_without_reading_file() {
+        use std::os::unix::fs::symlink;
+        let profile_sym = TempProfile::new("sym-db");
+        let real_db = profile_sym.path().join("real.sqlite");
+        fs::write(&real_db, b"not-empty").unwrap();
+        symlink(&real_db, profile_sym.path().join("mail.sqlite")).unwrap();
+        let mut sym_host = StubHost::new(profile_sym.path().to_path_buf());
+        let sym_res = dispatch(&mut sym_host, "timeline:list", &json!({})).unwrap();
+        assert_eq!(sym_res["value"]["success"], false);
+        assert_eq!(sym_res["value"]["error"]["code"], "timeline-failed");
+
+        let profile_hl = TempProfile::new("hardlink-db");
+        seed_mail_db(profile_hl.path(), "127.0.0.1:9".parse().unwrap());
+        let hardlink_alias = profile_hl.path().join("mail-alias.sqlite");
+        fs::hard_link(profile_hl.path().join("mail.sqlite"), &hardlink_alias).unwrap();
+        let mut hl_host = StubHost::new(profile_hl.path().to_path_buf());
+        let hl_res = dispatch(&mut hl_host, "timeline:list", &json!({})).unwrap();
+        assert_eq!(hl_res["value"]["success"], false);
+        assert_eq!(hl_res["value"]["error"]["code"], "timeline-failed");
+    }
 }

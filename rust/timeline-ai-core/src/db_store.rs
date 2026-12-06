@@ -4,7 +4,9 @@ use std::path::Path;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::crypto::{new_uuid_v4, read_regular_file_nofollow, sha256_hex};
+use crate::crypto::{
+    new_uuid_v4, read_regular_file_nofollow, sha256_hex, verify_regular_file_nofollow,
+};
 use crate::extract::{hash_json, html_to_plain, validate_document, TimelineError};
 use crate::timeline::date_evidence;
 
@@ -99,26 +101,14 @@ pub struct AccountRow {
 
 pub fn open_timeline_db(profile_dir: &Path) -> Result<Connection, TimelineError> {
     let db_path = profile_dir.join("mail.sqlite");
-    if read_regular_file_nofollow(&db_path, usize::MAX / 2)
-        .map(|o| o.is_none())
-        .unwrap_or(true)
-    {
-        // Reject symlinks explicitly; allow creating fresh DB only if absent?
-        // Actually mail.sqlite should already exist as regular file or return timeline-failed cleanly if symlink.
-        if let Ok(meta) = std::fs::symlink_metadata(&db_path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(TimelineError::new(
-                    "timeline-failed",
-                    "Mailbox database cannot be a symlink.",
-                ));
-            }
+    verify_regular_file_nofollow(&db_path).map_err(|err| {
+        let msg = if err.kind() == std::io::ErrorKind::NotFound {
+            "Mailbox database is unavailable."
         } else {
-            return Err(TimelineError::new(
-                "timeline-failed",
-                "Mailbox database is unavailable.",
-            ));
-        }
-    }
+            "Mailbox database failed safe file verification."
+        };
+        TimelineError::new("timeline-failed", msg)
+    })?;
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
