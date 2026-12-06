@@ -1,0 +1,1311 @@
+#![forbid(unsafe_code)]
+
+use crate::net::{api_json, AccountRow, ApiError, TestLoopbackEndpoints};
+use morrow_ipc_dispatcher::spoke::SpokeHost;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_LOCAL_RULES: i64 = 100;
+const MAX_REMOTE_RULES: usize = 200;
+static RULE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> {
+    let dir = profile_dir.ok_or_else(|| {
+        ApiError::new(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        )
+    })?;
+    let db_path = dir.join("mail.sqlite");
+    if !db_path.is_file() {
+        return Err(ApiError::new(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ));
+    }
+    let conn = Connection::open(&db_path)
+        .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
+    let _ = conn.pragma_update(None, "trusted_schema", false);
+    Ok(conn)
+}
+
+pub fn account_by_id(db: &Connection, id: &str) -> Option<AccountRow> {
+    if id.is_empty() {
+        return None;
+    }
+    let mut stmt = db.prepare("PRAGMA table_info(accounts)").ok()?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()?
+        .filter_map(Result::ok)
+        .collect();
+    if cols.is_empty() {
+        return None;
+    }
+    let col_or = |name: &str, default_expr: &str| -> String {
+        if cols.contains(name) {
+            name.to_owned()
+        } else {
+            format!("{default_expr} AS {name}")
+        }
+    };
+    let sql = format!(
+        "SELECT id, email, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM accounts WHERE id = ?1 LIMIT 1",
+        col_or("username", "email"),
+        col_or("profile", "'custom'"),
+        col_or("auth_kind", "'password'"),
+        col_or("mail_transport", "'imap'"),
+        col_or("imap_host", "''"),
+        col_or("imap_port", "993"),
+        col_or("imap_tls", "1"),
+        col_or("created_at", "0"),
+        col_or("gmail_generation", "NULL"),
+    );
+    db.query_row(&sql, [id], |row| {
+        Ok(AccountRow {
+            id: row.get(0)?,
+            email: row.get(1)?,
+            username: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            profile: row
+                .get::<_, Option<String>>(3)?
+                .unwrap_or_else(|| "custom".into()),
+            auth_kind: row
+                .get::<_, Option<String>>(4)?
+                .unwrap_or_else(|| "password".into()),
+            mail_transport: row
+                .get::<_, Option<String>>(5)?
+                .unwrap_or_else(|| "imap".into()),
+            imap_host: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            imap_port: u16::try_from(row.get::<_, i64>(7).unwrap_or(993).clamp(0, 65535))
+                .unwrap_or(993),
+            imap_tls: row.get::<_, i64>(8).unwrap_or(1) != 0,
+            created_at: row.get::<_, i64>(9).unwrap_or(0),
+            gmail_generation: row.get::<_, Option<i64>>(10)?,
+        })
+    })
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn vacation_identity(
+    db: &Connection,
+    host: &dyn SpokeHost,
+    account: &AccountRow,
+) -> Option<String> {
+    let current = account_by_id(db, &account.id)?;
+    let sec_main = host
+        .read_secret(&account.id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let sec_bundle = host
+        .read_secret(&format!("{}:bundle", account.id))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let sec_vac = host
+        .read_secret(&format!("{}:vacation", account.id))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    Some(format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        current.created_at,
+        current.auth_kind,
+        current.mail_transport,
+        current.imap_host,
+        sec_main,
+        sec_bundle,
+        sec_vac
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderRow {
+    pub path: String,
+    pub name: String,
+    pub well_known: String,
+    pub uid_cursor: i64,
+}
+
+pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
+    let mut stmt = match db.prepare("PRAGMA table_info(folders)") {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let cols: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect();
+    let uid_cursor_expr = if cols.contains("uid_cursor") {
+        "COALESCE(uid_cursor, 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT path, COALESCE(name, path), COALESCE(well_known, ''), {uid_cursor_expr} FROM folders WHERE account_id = ?1 ORDER BY path ASC"
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
+        return Vec::new();
+    };
+    stmt.query_map([account_id], |row| {
+        Ok(FolderRow {
+            path: row.get(0)?,
+            name: row.get(1)?,
+            well_known: row.get(2)?,
+            uid_cursor: row.get(3)?,
+        })
+    })
+    .ok()
+    .into_iter()
+    .flatten()
+    .filter_map(Result::ok)
+    .collect()
+}
+
+pub fn backend_for(account: &AccountRow) -> &'static str {
+    if account.auth_kind != "oauth2" {
+        return "imap";
+    }
+    match account.provider() {
+        "google" => "gmail",
+        "microsoft" => "microsoft",
+        _ => "imap",
+    }
+}
+
+pub fn rules_message(backend: &str) -> &'static str {
+    match backend {
+        "gmail" => "Gmail stores these filters and applies them to mail that arrives after you save. Morrow Mail does not forward mail.",
+        "microsoft" => "Outlook stores these rules on the mailbox and applies them to mail that arrives after you save. Morrow Mail does not forward mail.",
+        _ => "These rules run in Morrow Mail when new Inbox mail is downloaded. They are not stored on the mail server. Mail already stored stays where it is.",
+    }
+}
+
+fn is_gmail_reserved(id: &str) -> bool {
+    matches!(
+        id,
+        "INBOX" | "UNREAD" | "STARRED" | "TRASH" | "SPAM" | "DRAFT" | "IMPORTANT" | "CHAT" | "SENT"
+    )
+}
+
+fn clean_rule_id(raw: &str) -> String {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.len() > 1024
+        || id.chars().any(|c| matches!(c, '\0'..='\u{1f}' | '\u{7f}'))
+    {
+        String::new()
+    } else {
+        id.to_owned()
+    }
+}
+
+fn clean_text(val: &Value, label: &str) -> Result<String, ApiError> {
+    let text = val.as_str().unwrap_or("").trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    if text.chars().count() > 200
+        || text
+            .chars()
+            .any(|c| matches!(c, '\0'..='\u{1f}' | '\u{7f}'))
+    {
+        return Err(ApiError::new(
+            "invalid",
+            &format!("{label} is too long or has unsupported characters."),
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+fn clean_move_id(raw: &str, backend: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let id = clean_rule_id(trimmed);
+    if id.is_empty() {
+        return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
+    }
+    if backend == "imap" && id.split('/').any(|seg| seg == "..") {
+        return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
+    }
+    if backend == "gmail" && (is_gmail_reserved(&id) || id.starts_with("CATEGORY_")) {
+        return Err(ApiError::new(
+            "invalid",
+            "Choose a Gmail label. Star, archive, and trash have their own checkboxes.",
+        ));
+    }
+    Ok(id)
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizedRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub text: String,
+    pub has_attachment: Option<bool>,
+    pub mark_read: bool,
+    pub star: bool,
+    pub archive: bool,
+    pub trash: bool,
+    pub move_to_id: String,
+    pub add_label_ids: Vec<String>,
+    pub stop_processing: bool,
+}
+
+impl NormalizedRule {
+    pub fn match_json(&self) -> Value {
+        json!({
+            "from": self.from,
+            "to": self.to,
+            "subject": self.subject,
+            "text": self.text,
+            "hasAttachment": self.has_attachment,
+        })
+    }
+
+    pub fn actions_json(&self) -> Value {
+        json!({
+            "markRead": self.mark_read,
+            "star": self.star,
+            "archive": self.archive,
+            "trash": self.trash,
+            "moveToId": self.move_to_id,
+            "addLabelIds": self.add_label_ids,
+            "stopProcessing": self.stop_processing,
+        })
+    }
+}
+
+pub fn normalize_draft(input: &Value, backend: &str) -> Result<NormalizedRule, ApiError> {
+    if !matches!(backend, "gmail" | "microsoft" | "imap") {
+        return Err(ApiError::new(
+            "invalid",
+            "This mailbox cannot store that rule.",
+        ));
+    }
+    let name = clean_text(&input["name"], "Name")?;
+    if backend != "gmail" && name.is_empty() {
+        return Err(ApiError::new("invalid", "Add a name for this rule."));
+    }
+    if backend == "gmail" && input["enabled"].as_bool() == Some(false) {
+        return Err(ApiError::new(
+            "invalid",
+            "Gmail filters stay on until you delete them.",
+        ));
+    }
+    let enabled = if backend == "gmail" {
+        true
+    } else {
+        input["enabled"].as_bool() != Some(false)
+    };
+    let id = match input.get("id") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) if s.is_empty() => String::new(),
+        Some(Value::String(s)) => {
+            let cleaned = clean_rule_id(s);
+            if cleaned.is_empty() {
+                return Err(ApiError::new("invalid", "That rule id is not valid."));
+            }
+            cleaned
+        }
+        _ => return Err(ApiError::new("invalid", "That rule id is not valid.")),
+    };
+    let match_src = &input["match"];
+    let has_attachment = match match_src.get("hasAttachment") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::Bool(b)) => Some(*b),
+        _ => {
+            return Err(ApiError::new(
+                "invalid",
+                "Attachment match must be yes, no, or any.",
+            ))
+        }
+    };
+    let from = clean_text(&match_src["from"], "From")?;
+    let to = clean_text(&match_src["to"], "To")?;
+    let subject = clean_text(&match_src["subject"], "Subject")?;
+    let text = clean_text(&match_src["text"], "Text")?;
+    if from.is_empty()
+        && to.is_empty()
+        && subject.is_empty()
+        && text.is_empty()
+        && has_attachment.is_none()
+    {
+        return Err(ApiError::new(
+            "invalid",
+            "Add something for the rule to match.",
+        ));
+    }
+
+    let action_src = &input["actions"];
+    if backend == "microsoft" && action_src["star"].as_bool() == Some(true) {
+        return Err(ApiError::new(
+            "invalid",
+            "Outlook rules cannot star mail. Mark it read, move it, or trash it instead.",
+        ));
+    }
+    let mut add_label_ids = Vec::new();
+    match action_src.get("addLabelIds") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            if items.len() > 5 {
+                return Err(ApiError::new("invalid", "A rule can add up to 5 labels."));
+            }
+            if backend != "gmail" && !items.is_empty() {
+                return Err(ApiError::new(
+                    "invalid",
+                    "Only Gmail rules can add a label.",
+                ));
+            }
+            for item in items {
+                let raw = item.as_str().unwrap_or("");
+                let label = clean_move_id(raw, "gmail")?;
+                if !label.is_empty() && !add_label_ids.contains(&label) {
+                    add_label_ids.push(label);
+                }
+            }
+        }
+        _ => return Err(ApiError::new("invalid", "Labels must be a list.")),
+    }
+
+    let move_to_id = clean_move_id(action_src["moveToId"].as_str().unwrap_or(""), backend)?;
+    if backend == "gmail" {
+        add_label_ids.retain(|l| l != &move_to_id);
+    } else {
+        add_label_ids.clear();
+    }
+
+    let mark_read = action_src["markRead"].as_bool() == Some(true);
+    let star = backend != "microsoft" && action_src["star"].as_bool() == Some(true);
+    let archive = action_src["archive"].as_bool() == Some(true);
+    let trash = action_src["trash"].as_bool() == Some(true);
+    let stop_processing =
+        backend != "gmail" && action_src["stopProcessing"].as_bool() != Some(false);
+
+    if trash && (archive || !move_to_id.is_empty() || !add_label_ids.is_empty()) {
+        return Err(ApiError::new(
+            "invalid",
+            "Trash cannot be combined with move, archive, or label.",
+        ));
+    }
+    if backend != "gmail" && archive && !move_to_id.is_empty() {
+        return Err(ApiError::new(
+            "invalid",
+            "Choose archive or a folder, not both.",
+        ));
+    }
+    if !mark_read
+        && !star
+        && !archive
+        && !trash
+        && move_to_id.is_empty()
+        && add_label_ids.is_empty()
+    {
+        return Err(ApiError::new("invalid", "Choose what the rule should do."));
+    }
+
+    Ok(NormalizedRule {
+        id,
+        name,
+        enabled,
+        from,
+        to,
+        subject,
+        text,
+        has_attachment,
+        mark_read,
+        star,
+        archive,
+        trash,
+        move_to_id,
+        add_label_ids,
+        stop_processing,
+    })
+}
+
+pub fn assert_local_destination(
+    rule: &NormalizedRule,
+    folders: &[FolderRow],
+) -> Result<(), ApiError> {
+    if rule.trash && !folders.iter().any(|f| f.well_known == "deleteditems") {
+        return Err(ApiError::new(
+            "invalid",
+            "This mailbox has no Trash folder for that rule.",
+        ));
+    }
+    if rule.archive && !folders.iter().any(|f| f.well_known == "archive") {
+        return Err(ApiError::new(
+            "invalid",
+            "This mailbox has no Archive folder for that rule.",
+        ));
+    }
+    if !rule.move_to_id.is_empty() {
+        let found = folders.iter().find(|f| f.path == rule.move_to_id);
+        if found.is_none_or(|f| f.well_known == "inbox") {
+            return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_inbox_rules_table(db: &Connection) -> Result<(), ApiError> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inbox_rules (
+            account_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            match_json TEXT NOT NULL,
+            actions_json TEXT NOT NULL,
+            since_uid INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, id)
+        );",
+    )
+    .map_err(|_| ApiError::new("mail_db", "Could not prepare inbox rules table."))
+}
+
+fn decode_local_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let enabled: i64 = row.get(2)?;
+    let match_json: String = row.get(3)?;
+    let actions_json: String = row.get(4)?;
+    let since_uid: i64 = row.get(5)?;
+    let position: i64 = row.get(6)?;
+    let updated_at: String = row.get(7)?;
+    let match_val: Value = serde_json::from_str(&match_json).unwrap_or_else(|_| json!({}));
+    let actions_val: Value = serde_json::from_str(&actions_json).unwrap_or_else(|_| json!({}));
+    Ok(json!({
+        "id": id,
+        "name": name,
+        "enabled": enabled != 0,
+        "editable": true,
+        "unsupported": "",
+        "sinceUid": since_uid,
+        "position": position,
+        "sequence": position,
+        "updatedAt": updated_at,
+        "match": match_val,
+        "actions": actions_val,
+    }))
+}
+
+pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>, ApiError> {
+    ensure_inbox_rules_table(db)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
+             FROM inbox_rules WHERE account_id = ?1 ORDER BY position ASC, id ASC",
+        )
+        .map_err(|_| ApiError::new("mail_db", "Inbox rules query failed."))?;
+    let rows = stmt
+        .query_map([account_id], decode_local_rule)
+        .map_err(|_| ApiError::new("mail_db", "Inbox rules query failed."))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| ApiError::new("mail_db", "Inbox rules query failed."))?;
+    Ok(rows)
+}
+
+fn local_rule_by_id(db: &Connection, account_id: &str, id: &str) -> Option<Value> {
+    db.query_row(
+        "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
+         FROM inbox_rules WHERE account_id = ?1 AND id = ?2",
+        params![account_id, id],
+        decode_local_rule,
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn new_rule_id() -> String {
+    let seq = RULE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    format!("rule-{nanos:x}-{seq}")
+}
+
+fn now_iso_utc() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    crate::vacation::millis_to_iso(ms)
+}
+
+pub fn save_local_rule(
+    db: &Connection,
+    account_id: &str,
+    rule: &NormalizedRule,
+) -> Result<Value, ApiError> {
+    ensure_inbox_rules_table(db)?;
+    let existing = if !rule.id.is_empty() {
+        let found = db
+            .query_row(
+                "SELECT since_uid, position FROM inbox_rules WHERE account_id = ?1 AND id = ?2",
+                params![account_id, rule.id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::new("mail_db", "Inbox rules query failed."))?;
+        if found.is_none() {
+            return Err(ApiError::new(
+                "not-found",
+                "That inbox rule is no longer on this computer.",
+            ));
+        }
+        found
+    } else {
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM inbox_rules WHERE account_id = ?1",
+                [account_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if count >= MAX_LOCAL_RULES {
+            return Err(ApiError::new(
+                "too_many",
+                "This mailbox already has 100 inbox rules.",
+            ));
+        }
+        None
+    };
+
+    let folders = folders_for(db, account_id);
+    assert_local_destination(rule, &folders)?;
+
+    let id = if rule.id.is_empty() {
+        new_rule_id()
+    } else {
+        rule.id.clone()
+    };
+    let now = now_iso_utc();
+    let match_json = serde_json::to_string(&rule.match_json()).unwrap_or_else(|_| "{}".into());
+    let actions_json = serde_json::to_string(&rule.actions_json()).unwrap_or_else(|_| "{}".into());
+
+    if existing.is_some() {
+        db.execute(
+            "UPDATE inbox_rules
+             SET name = ?1, enabled = ?2, match_json = ?3, actions_json = ?4, updated_at = ?5
+             WHERE account_id = ?6 AND id = ?7",
+            params![
+                rule.name,
+                i64::from(rule.enabled),
+                match_json,
+                actions_json,
+                now,
+                account_id,
+                id
+            ],
+        )
+        .map_err(|_| ApiError::new("mail_db", "Could not update inbox rule."))?;
+    } else {
+        let since_uid = folders
+            .iter()
+            .find(|f| f.well_known == "inbox")
+            .map_or(0, |f| f.uid_cursor);
+        let position: i64 = db
+            .query_row(
+                "SELECT COALESCE(MAX(position), 0) + 1 FROM inbox_rules WHERE account_id = ?1",
+                [account_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        db.execute(
+            "INSERT INTO inbox_rules (
+                account_id, id, name, enabled, match_json, actions_json, since_uid, position, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                account_id,
+                id,
+                rule.name,
+                i64::from(rule.enabled),
+                match_json,
+                actions_json,
+                since_uid,
+                position,
+                now
+            ],
+        )
+        .map_err(|_| ApiError::new("mail_db", "Could not save inbox rule."))?;
+    }
+
+    local_rule_by_id(db, account_id, &id)
+        .ok_or_else(|| ApiError::new("mail_db", "Saved inbox rule could not be read back."))
+}
+
+pub fn delete_local_rule(db: &Connection, account_id: &str, id: &str) -> Result<(), ApiError> {
+    ensure_inbox_rules_table(db)?;
+    let changed = db
+        .execute(
+            "DELETE FROM inbox_rules WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id],
+        )
+        .map_err(|_| ApiError::new("mail_db", "Could not delete inbox rule."))?;
+    if changed == 0 {
+        return Err(ApiError::new(
+            "not-found",
+            "That inbox rule is no longer on this computer.",
+        ));
+    }
+    Ok(())
+}
+
+fn gmail_root(overrides: &TestLoopbackEndpoints) -> String {
+    if let Some(port) = overrides.gmail_port {
+        format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+    } else {
+        "https://gmail.googleapis.com/gmail/v1/users/me".to_owned()
+    }
+}
+
+fn graph_root(overrides: &TestLoopbackEndpoints) -> String {
+    if let Some(port) = overrides.graph_port {
+        format!("http://127.0.0.1:{port}/v1.0/me")
+    } else {
+        "https://graph.microsoft.com/v1.0/me".to_owned()
+    }
+}
+
+pub fn gmail_vacation_url(overrides: &TestLoopbackEndpoints) -> String {
+    format!("{}/settings/vacation", gmail_root(overrides))
+}
+
+pub fn graph_vacation_read_url(overrides: &TestLoopbackEndpoints) -> String {
+    format!(
+        "{}/mailboxSettings/automaticRepliesSetting",
+        graph_root(overrides)
+    )
+}
+
+pub fn graph_vacation_write_url(overrides: &TestLoopbackEndpoints) -> String {
+    format!("{}/mailboxSettings", graph_root(overrides))
+}
+
+pub fn list_gmail_destinations(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
+) -> Result<Vec<Value>, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let url = format!("{}/labels", gmail_root(&overrides));
+    let json = api_json(host, account, "rules", &url, "GET", None, check_current)?;
+    let labels = json["labels"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for lbl in labels {
+        let id = lbl["id"].as_str().unwrap_or("");
+        let name = lbl["name"].as_str().unwrap_or("");
+        let label_type = lbl["type"].as_str().unwrap_or("");
+        let editable = lbl["editable"].as_bool().unwrap_or(label_type == "user");
+        if !id.is_empty() && !name.is_empty() && editable && !is_gmail_reserved(id) {
+            out.push(json!({
+                "id": id,
+                "name": name,
+                "wellKnown": "",
+            }));
+        }
+    }
+    Ok(out)
+}
+
+pub fn list_graph_folders(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
+) -> Result<Vec<Value>, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let url = format!("{}/mailFolders?$top=100", graph_root(&overrides));
+    let json = api_json(host, account, "rules", &url, "GET", None, check_current)?;
+    let rows = json["value"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for row in rows {
+        let id = row["id"].as_str().unwrap_or("");
+        let name = row["displayName"].as_str().unwrap_or("");
+        let well_known = row["wellKnownName"].as_str().unwrap_or("");
+        if !id.is_empty() && !name.is_empty() {
+            out.push(json!({
+                "id": id,
+                "name": name,
+                "wellKnown": well_known,
+            }));
+        }
+    }
+    Ok(out)
+}
+
+pub fn from_gmail_filter(filter: &Value) -> Option<Value> {
+    let id = clean_rule_id(filter.get("id")?.as_str()?);
+    if id.is_empty() {
+        return None;
+    }
+    let criteria = &filter["criteria"];
+    let action = &filter["action"];
+    let add: Vec<String> = action["addLabelIds"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let remove: Vec<String> = action["removeLabelIds"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut unsupported = "";
+    if action
+        .get("forward")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        unsupported = "forward";
+    } else if criteria
+        .get("negatedQuery")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        || criteria
+            .get("sizeComparison")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        || criteria
+            .get("size")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        || criteria.get("excludeChats").and_then(Value::as_bool) == Some(false)
+        || add.iter().any(|l| {
+            (is_gmail_reserved(l) && l != "STARRED" && l != "TRASH") || l.starts_with("CATEGORY_")
+        })
+        || remove.iter().any(|l| l != "UNREAD" && l != "INBOX")
+    {
+        unsupported = "custom";
+    }
+
+    let user_adds: Vec<String> = add
+        .iter()
+        .filter(|l| !is_gmail_reserved(l) && !l.starts_with("CATEGORY_"))
+        .cloned()
+        .collect();
+    if unsupported.is_empty() && user_adds.len() > 1 {
+        unsupported = "custom";
+    }
+    if unsupported.is_empty() && add.is_empty() && remove.is_empty() {
+        unsupported = "custom";
+    }
+    let leaves_inbox = remove.iter().any(|l| l == "INBOX");
+    let has_trash = add.iter().any(|l| l == "TRASH");
+
+    Some(json!({
+        "id": id,
+        "name": "",
+        "enabled": true,
+        "editable": unsupported.is_empty(),
+        "unsupported": unsupported,
+        "sequence": 0,
+        "sinceUid": 0,
+        "position": 0,
+        "match": {
+            "from": criteria["from"].as_str().unwrap_or("").trim(),
+            "to": criteria["to"].as_str().unwrap_or("").trim(),
+            "subject": criteria["subject"].as_str().unwrap_or("").trim(),
+            "text": criteria["query"].as_str().unwrap_or("").trim(),
+            "hasAttachment": match criteria.get("hasAttachment").and_then(Value::as_bool) {
+                Some(b) => Value::Bool(b),
+                None => Value::Null,
+            },
+        },
+        "actions": {
+            "markRead": remove.iter().any(|l| l == "UNREAD"),
+            "star": add.iter().any(|l| l == "STARRED"),
+            "archive": leaves_inbox && !has_trash,
+            "trash": has_trash,
+            "moveToId": "",
+            "addLabelIds": user_adds,
+            "stopProcessing": false,
+        }
+    }))
+}
+
+pub fn gmail_body(rule: &NormalizedRule) -> Result<Value, ApiError> {
+    let mut criteria = serde_json::Map::new();
+    criteria.insert("excludeChats".into(), Value::Bool(true));
+    if !rule.from.is_empty() {
+        criteria.insert("from".into(), Value::String(rule.from.clone()));
+    }
+    if !rule.to.is_empty() {
+        criteria.insert("to".into(), Value::String(rule.to.clone()));
+    }
+    if !rule.subject.is_empty() {
+        criteria.insert("subject".into(), Value::String(rule.subject.clone()));
+    }
+    if !rule.text.is_empty() {
+        criteria.insert("query".into(), Value::String(rule.text.clone()));
+    }
+    if let Some(att) = rule.has_attachment {
+        criteria.insert("hasAttachment".into(), Value::Bool(att));
+    }
+
+    let mut add: Vec<String> = Vec::new();
+    let mut remove: Vec<String> = Vec::new();
+    let push_uniq = |list: &mut Vec<String>, item: &str| {
+        if !item.is_empty() && !list.iter().any(|x| x == item) {
+            list.push(item.to_owned());
+        }
+    };
+    if rule.star {
+        push_uniq(&mut add, "STARRED");
+    }
+    if rule.trash {
+        push_uniq(&mut add, "TRASH");
+    }
+    if rule.mark_read {
+        push_uniq(&mut remove, "UNREAD");
+    }
+    if !rule.trash && (rule.archive || !rule.move_to_id.is_empty()) {
+        push_uniq(&mut remove, "INBOX");
+    }
+    if !rule.trash && !rule.move_to_id.is_empty() {
+        push_uniq(&mut add, &rule.move_to_id);
+    }
+    for label in &rule.add_label_ids {
+        if !remove.iter().any(|r| r == label) {
+            push_uniq(&mut add, label);
+        }
+    }
+    if add.is_empty() && remove.is_empty() {
+        return Err(ApiError::new("invalid", "Choose what the rule should do."));
+    }
+    let mut action = serde_json::Map::new();
+    if !add.is_empty() {
+        action.insert(
+            "addLabelIds".into(),
+            Value::Array(add.into_iter().map(Value::String).collect()),
+        );
+    }
+    if !remove.is_empty() {
+        action.insert(
+            "removeLabelIds".into(),
+            Value::Array(remove.into_iter().map(Value::String).collect()),
+        );
+    }
+    Ok(json!({ "criteria": Value::Object(criteria), "action": Value::Object(action) }))
+}
+
+pub fn from_graph_rule(rule: &Value, archive_folder_id: &str) -> Option<Value> {
+    let id = clean_rule_id(rule.get("id")?.as_str()?);
+    if id.is_empty() {
+        return None;
+    }
+    let conditions = &rule["conditions"];
+    let actions = &rule["actions"];
+    let known_conditions = [
+        "senderContains",
+        "recipientContains",
+        "subjectContains",
+        "bodyContains",
+        "hasAttachments",
+    ];
+    let known_actions = [
+        "moveToFolder",
+        "markAsRead",
+        "delete",
+        "stopProcessingRules",
+    ];
+    let filled = |v: &Value| -> bool {
+        match v {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.is_empty(),
+            Value::Array(arr) => arr
+                .iter()
+                .any(|x| !x.as_str().unwrap_or("").trim().is_empty()),
+            _ => true,
+        }
+    };
+    let has_extra = |obj: &Value, known: &[&str]| -> bool {
+        obj.as_object().is_some_and(|map| {
+            map.iter()
+                .any(|(k, v)| !known.contains(&k.as_str()) && filled(v))
+        })
+    };
+    let multi = [
+        "senderContains",
+        "recipientContains",
+        "subjectContains",
+        "bodyContains",
+    ]
+    .iter()
+    .any(|key| {
+        conditions[key].as_array().is_some_and(|arr| {
+            arr.iter()
+                .filter(|x| !x.as_str().unwrap_or("").trim().is_empty())
+                .count()
+                > 1
+        })
+    });
+    let unsupported = rule["isReadOnly"].as_bool() == Some(true)
+        || multi
+        || has_extra(&rule["exceptions"], &[])
+        || has_extra(conditions, &known_conditions)
+        || has_extra(actions, &known_actions);
+
+    let first_str = |key: &str| -> String {
+        conditions[key]
+            .as_array()
+            .and_then(|arr| arr.iter().find_map(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+
+    let move_id = clean_rule_id(actions["moveToFolder"].as_str().unwrap_or(""));
+    let trash = actions["delete"].as_bool() == Some(true);
+    let archive_id = clean_rule_id(archive_folder_id);
+    let archive = !trash && !archive_id.is_empty() && move_id == archive_id;
+    let seq = rule["sequence"].as_i64().unwrap_or(0);
+
+    Some(json!({
+        "id": id,
+        "name": rule["displayName"].as_str().unwrap_or("").trim(),
+        "enabled": rule["isEnabled"].as_bool() != Some(false),
+        "editable": !unsupported,
+        "unsupported": if unsupported { "custom" } else { "" },
+        "sequence": seq,
+        "sinceUid": 0,
+        "position": seq,
+        "match": {
+            "from": first_str("senderContains"),
+            "to": first_str("recipientContains"),
+            "subject": first_str("subjectContains"),
+            "text": first_str("bodyContains"),
+            "hasAttachment": match conditions.get("hasAttachments").and_then(Value::as_bool) {
+                Some(b) => Value::Bool(b),
+                None => Value::Null,
+            },
+        },
+        "actions": {
+            "markRead": actions["markAsRead"].as_bool() == Some(true),
+            "star": false,
+            "archive": archive,
+            "trash": trash,
+            "moveToId": if archive || trash { "" } else { &move_id },
+            "addLabelIds": [],
+            "stopProcessing": actions["stopProcessingRules"].as_bool() != Some(false),
+        }
+    }))
+}
+
+pub fn graph_body(
+    rule: &NormalizedRule,
+    sequence: i64,
+    archive_folder_id: &str,
+) -> Result<Value, ApiError> {
+    let mut conditions = serde_json::Map::new();
+    if !rule.from.is_empty() {
+        conditions.insert("senderContains".into(), json!([rule.from]));
+    }
+    if !rule.to.is_empty() {
+        conditions.insert("recipientContains".into(), json!([rule.to]));
+    }
+    if !rule.subject.is_empty() {
+        conditions.insert("subjectContains".into(), json!([rule.subject]));
+    }
+    if !rule.text.is_empty() {
+        conditions.insert("bodyContains".into(), json!([rule.text]));
+    }
+    if let Some(att) = rule.has_attachment {
+        conditions.insert("hasAttachments".into(), Value::Bool(att));
+    }
+    let archive_id = clean_rule_id(archive_folder_id);
+    if rule.archive && archive_id.is_empty() {
+        return Err(ApiError::new(
+            "invalid",
+            "Outlook has no Archive folder for that rule.",
+        ));
+    }
+    let move_dest = if rule.trash {
+        ""
+    } else if rule.archive {
+        &archive_id
+    } else {
+        &rule.move_to_id
+    };
+    let mut actions = serde_json::Map::new();
+    actions.insert(
+        "stopProcessingRules".into(),
+        Value::Bool(rule.stop_processing),
+    );
+    actions.insert("markAsRead".into(), Value::Bool(rule.mark_read));
+    actions.insert("delete".into(), Value::Bool(rule.trash));
+    if !move_dest.is_empty() {
+        actions.insert("moveToFolder".into(), Value::String(move_dest.to_owned()));
+    }
+    Ok(json!({
+        "displayName": rule.name,
+        "sequence": sequence.max(1),
+        "isEnabled": rule.enabled,
+        "conditions": Value::Object(conditions),
+        "actions": Value::Object(actions),
+    }))
+}
+
+pub fn list_gmail_rules(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<Vec<Value>, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let url = format!("{}/settings/filters", gmail_root(&overrides));
+    let json = api_json(host, account, "rules", &url, "GET", None, check_current)?;
+    if !json.is_object() {
+        return Err(ApiError::new("provider", "Gmail did not return filters."));
+    }
+    if let Some(val) = json.get("filter") {
+        let Some(rows) = val.as_array() else {
+            return Err(ApiError::new("provider", "Gmail did not return filters."));
+        };
+        if rows.len() > MAX_REMOTE_RULES {
+            return Err(ApiError::new(
+                "too_many",
+                "This mailbox has more than 200 filters.",
+            ));
+        }
+        return Ok(rows.iter().filter_map(from_gmail_filter).collect());
+    }
+    Ok(Vec::new())
+}
+
+pub fn save_gmail_rule(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    rule: &NormalizedRule,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<Value, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let base = format!("{}/settings/filters", gmail_root(&overrides));
+    if !rule.id.is_empty() {
+        let get_url = format!("{base}/{}", rule.id);
+        let cur_json = api_json(host, account, "rules", &get_url, "GET", None, check_current)
+            .map_err(|e| {
+                if e.status == 404 {
+                    ApiError::new("not-found", "That inbox rule is no longer on the provider.")
+                } else {
+                    e
+                }
+            })?;
+        let parsed = from_gmail_filter(&cur_json).ok_or_else(|| {
+            ApiError::new("not-found", "That inbox rule is no longer on the provider.")
+        })?;
+        if parsed["editable"].as_bool() != Some(true) {
+            return Err(ApiError::new(
+                "invalid",
+                "That Gmail filter uses an action Morrow Mail does not rewrite. Delete it, then create a new one.",
+            ));
+        }
+    }
+    let body = gmail_body(rule)?;
+    let created_json = api_json(
+        host,
+        account,
+        "rules",
+        &base,
+        "POST",
+        Some(&body),
+        check_current,
+    )?;
+    let created = from_gmail_filter(&created_json)
+        .ok_or_else(|| ApiError::new("provider", "Gmail did not return the new filter."))?;
+    if !rule.id.is_empty() && created["id"].as_str() != Some(rule.id.as_str()) {
+        let del_url = format!("{base}/{}", rule.id);
+        if let Err(err) = api_json(
+            host,
+            account,
+            "rules",
+            &del_url,
+            "DELETE",
+            None,
+            check_current,
+        ) {
+            if err.status != 404 {
+                return Err(ApiError::new(
+                    "partial",
+                    "The new Gmail filter was saved, but the previous one is still there.",
+                ));
+            }
+        }
+    }
+    Ok(created)
+}
+
+pub fn delete_gmail_rule(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    rule_id: &str,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let url = format!("{}/settings/filters/{rule_id}", gmail_root(&overrides));
+    match api_json(host, account, "rules", &url, "DELETE", None, check_current) {
+        Ok(_) => Ok(()),
+        Err(err) if err.status == 404 => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn list_graph_rules(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    archive_folder_id: &str,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<Vec<Value>, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let mut url = format!("{}/mailFolders/inbox/messageRules", graph_root(&overrides));
+    let mut rules = Vec::new();
+    let mut seen = HashSet::new();
+    for _ in 0..10 {
+        let json = api_json(host, account, "rules", &url, "GET", None, check_current)?;
+        let Some(rows) = json["value"].as_array() else {
+            return Err(ApiError::new(
+                "provider",
+                "Outlook did not return inbox rules.",
+            ));
+        };
+        for row in rows {
+            if let Some(parsed) = from_graph_rule(row, archive_folder_id) {
+                let id = parsed["id"].as_str().unwrap_or("").to_owned();
+                if seen.insert(id) {
+                    rules.push(parsed);
+                    if rules.len() >= MAX_REMOTE_RULES {
+                        return Ok(rules);
+                    }
+                }
+            }
+        }
+        let next = json["@odata.nextLink"]
+            .as_str()
+            .filter(|s| {
+                s.starts_with("https://graph.microsoft.com/")
+                    || (overrides.graph_port.is_some() && s.starts_with("http://127.0.0.1:"))
+            })
+            .filter(|s| *s != url)
+            .map(ToOwned::to_owned);
+        match next {
+            Some(n) => url = n,
+            None => break,
+        }
+    }
+    Ok(rules)
+}
+
+pub fn save_graph_rule(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    rule: &NormalizedRule,
+    archive_folder_id: &str,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<Value, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let base = format!("{}/mailFolders/inbox/messageRules", graph_root(&overrides));
+    let sequence = if !rule.id.is_empty() {
+        let get_url = format!("{base}/{}", rule.id);
+        let cur_json = api_json(host, account, "rules", &get_url, "GET", None, check_current)
+            .map_err(|e| {
+                if e.status == 404 {
+                    ApiError::new("not-found", "That inbox rule is no longer on the provider.")
+                } else {
+                    e
+                }
+            })?;
+        let parsed = from_graph_rule(&cur_json, archive_folder_id).ok_or_else(|| {
+            ApiError::new("not-found", "That inbox rule is no longer on the provider.")
+        })?;
+        if parsed["editable"].as_bool() != Some(true) {
+            return Err(ApiError::new(
+                "invalid",
+                "That Outlook rule uses an action Morrow Mail does not rewrite. Delete it, then create a new one.",
+            ));
+        }
+        parsed["sequence"].as_i64().unwrap_or(1).max(1)
+    } else {
+        let listed = list_graph_rules(host, account, archive_folder_id, check_current)?;
+        listed
+            .iter()
+            .filter_map(|r| r["sequence"].as_i64())
+            .max()
+            .unwrap_or(0)
+            + 1
+    };
+
+    let body = graph_body(rule, sequence, archive_folder_id)?;
+    let created_json = api_json(
+        host,
+        account,
+        "rules",
+        &base,
+        "POST",
+        Some(&body),
+        check_current,
+    )?;
+    let created = from_graph_rule(&created_json, archive_folder_id)
+        .ok_or_else(|| ApiError::new("provider", "Outlook did not return the new rule."))?;
+    if !rule.id.is_empty() && created["id"].as_str() != Some(rule.id.as_str()) {
+        let del_url = format!("{base}/{}", rule.id);
+        if let Err(err) = api_json(
+            host,
+            account,
+            "rules",
+            &del_url,
+            "DELETE",
+            None,
+            check_current,
+        ) {
+            if err.status != 404 {
+                return Err(ApiError::new(
+                    "partial",
+                    "The new Outlook rule was saved, but the previous one is still there.",
+                ));
+            }
+        }
+    }
+    Ok(created)
+}
+
+pub fn delete_graph_rule(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    rule_id: &str,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let url = format!(
+        "{}/mailFolders/inbox/messageRules/{rule_id}",
+        graph_root(&overrides)
+    );
+    match api_json(host, account, "rules", &url, "DELETE", None, check_current) {
+        Ok(_) => Ok(()),
+        Err(err) if err.status == 404 => Ok(()),
+        Err(err) => Err(err),
+    }
+}

@@ -1,0 +1,871 @@
+#![forbid(unsafe_code)]
+
+use crate::confirmed_writes;
+use morrow_ipc_dispatcher::spoke::SpokeHost;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const EXPIRY_MARGIN_MS: i64 = 60_000;
+const MICROSOFT_CLIENT_ID: &str = "2ca9ca19-add5-4807-bfa1-c2a7ac3cc6bf";
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestLoopbackEndpoints {
+    pub token_port: Option<u16>,
+    pub gmail_port: Option<u16>,
+    pub graph_port: Option<u16>,
+    pub sieve_port: Option<u16>,
+    pub now_ms: Option<i64>,
+}
+
+impl TestLoopbackEndpoints {
+    pub fn from_env() -> Self {
+        let Ok(raw) = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON") else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+}
+
+pub fn now_ms(overrides: &TestLoopbackEndpoints) -> i64 {
+    overrides.now_ms.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+    pub status: u16,
+    pub retryable: bool,
+}
+
+impl ApiError {
+    pub fn new(code: &str, message: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            status: 0,
+            retryable: false,
+        }
+    }
+
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredGrant {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub expires_at_ms: i64,
+    #[serde(default)]
+    pub granted_scopes: String,
+    #[serde(default)]
+    pub requested_scopes: String,
+    #[serde(default)]
+    pub google_client_id: Option<String>,
+}
+
+impl StoredGrant {
+    pub fn effective_expiry_ms(&self) -> i64 {
+        if self.expires_at_ms > 0 {
+            self.expires_at_ms
+        } else {
+            self.expires_at
+        }
+    }
+
+    pub fn needs_refresh(&self, now: i64) -> bool {
+        self.access_token.is_empty()
+            || now.saturating_add(EXPIRY_MARGIN_MS) >= self.effective_expiry_ms()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRow {
+    pub id: String,
+    pub email: String,
+    pub username: String,
+    pub profile: String,
+    pub auth_kind: String,
+    pub mail_transport: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: bool,
+    pub created_at: i64,
+    pub gmail_generation: Option<i64>,
+}
+
+impl AccountRow {
+    pub fn provider(&self) -> &'static str {
+        let p = self.profile.to_ascii_lowercase();
+        if p == "gmail" || p == "google" {
+            "google"
+        } else if p == "outlook" || p == "microsoft" || p == "office365" {
+            "microsoft"
+        } else {
+            ""
+        }
+    }
+}
+
+pub fn load_google_client(
+    profile_dir: Option<&Path>,
+) -> Result<Option<(String, String)>, ApiError> {
+    let raw = if let Ok(path) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
+        let p = path.trim();
+        if !p.is_empty() {
+            std::fs::read_to_string(p).map_err(|_| {
+                ApiError::new(
+                    "oauth_not_ready",
+                    "Google Desktop OAuth configuration is unavailable.",
+                )
+                .retryable(true)
+            })?
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let raw = if !raw.is_empty() {
+        raw
+    } else if let Ok(json_str) = std::env::var("MORROW_GOOGLE_OAUTH_JSON")
+        .or_else(|_| std::env::var("GOOGLE_DESKTOP_OAUTH_JSON"))
+    {
+        json_str
+    } else if let Some(dir) = profile_dir {
+        let imported = dir.join("google-oauth.json");
+        if imported.is_file() {
+            std::fs::read_to_string(&imported).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
+        ApiError::new(
+            "invalid_google_oauth",
+            "Google Desktop OAuth JSON could not be read.",
+        )
+    })?;
+    if parsed.get("web").is_some() {
+        return Err(ApiError::new(
+            "invalid_google_oauth",
+            "Use a Google Desktop OAuth client JSON (installed), not a web client.",
+        ));
+    }
+    let installed = parsed.get("installed").unwrap_or(&parsed);
+    let client_id = installed["client_id"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let client_secret = installed["client_secret"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if !client_id.ends_with(".apps.googleusercontent.com") || client_secret.is_empty() {
+        return Err(ApiError::new(
+            "invalid_google_oauth",
+            "Google Desktop OAuth JSON is missing client_id or client_secret.",
+        ));
+    }
+    Ok(Some((client_id, client_secret)))
+}
+
+fn normalize_scope_token(scope: &str) -> String {
+    let s = scope.trim();
+    let lower = s.to_ascii_lowercase();
+    let s = if lower == "imap.accessasuser.all" {
+        "https://outlook.office.com/imap.accessasuser.all"
+    } else if lower == "smtp.send" {
+        "https://outlook.office.com/smtp.send"
+    } else if let Some(rest) = lower.strip_prefix("https://graph.microsoft.com/") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("00000003-0000-0000-c000-000000000000/") {
+        rest
+    } else if lower == "https://www.googleapis.com/auth/userinfo.email" {
+        "email"
+    } else {
+        &lower
+    };
+    s.trim_end_matches('/').to_owned()
+}
+
+pub fn has_purpose_scopes(granted: &str, provider: &str, purpose: &str) -> bool {
+    let tokens: std::collections::HashSet<String> = granted
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(normalize_scope_token)
+        .collect();
+    if provider == "google" {
+        let has_gmail_modify = tokens.contains("https://www.googleapis.com/auth/gmail.modify")
+            || tokens.contains("https://mail.google.com");
+        let has_settings = tokens.contains("https://www.googleapis.com/auth/gmail.settings.basic");
+        let has_labels = tokens.contains("https://www.googleapis.com/auth/gmail.labels");
+        match purpose {
+            "vacation" => has_settings,
+            "rules" => has_settings && (has_gmail_modify || has_labels),
+            "organize" | "imap" => has_gmail_modify,
+            _ => false,
+        }
+    } else if provider == "microsoft" {
+        let has_mailbox_settings = tokens.contains("mailboxsettings.readwrite");
+        let has_mail_read = tokens.contains("mail.read") || tokens.contains("mail.readwrite");
+        match purpose {
+            "vacation" => has_mailbox_settings,
+            "rules" => has_mailbox_settings && has_mail_read,
+            "organize" => tokens.contains("mail.readwrite") && tokens.contains("mail.send"),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+pub fn secret_candidates(account: &AccountRow, purpose: &str) -> Vec<String> {
+    if purpose == "imap" {
+        return vec![account.id.clone()];
+    }
+    let provider = account.provider();
+    if provider == "google" && purpose == "calendar" {
+        vec![
+            format!("{}:calendar", account.id),
+            format!("{}:bundle", account.id),
+            account.id.clone(),
+        ]
+    } else if provider == "google" && account.mail_transport == "gmail_api" {
+        vec![
+            account.id.clone(),
+            format!("{}:bundle", account.id),
+            format!("{}:{purpose}", account.id),
+        ]
+    } else if provider == "google" {
+        vec![
+            format!("{}:bundle", account.id),
+            format!("{}:{purpose}", account.id),
+            account.id.clone(),
+        ]
+    } else {
+        vec![
+            format!("{}:bundle", account.id),
+            format!("{}:{purpose}", account.id),
+        ]
+    }
+}
+
+pub fn select_secret_key(
+    host: &dyn SpokeHost,
+    account: &AccountRow,
+    purpose: &str,
+    google_client_id: Option<&str>,
+) -> (String, Option<StoredGrant>) {
+    let provider = account.provider();
+    let candidates = secret_candidates(account, purpose);
+    for key in &candidates {
+        if let Ok(Some(raw)) = host.read_secret(key) {
+            if let Ok(grant) = serde_json::from_str::<StoredGrant>(&raw) {
+                if !grant.refresh_token.is_empty()
+                    && has_purpose_scopes(&grant.granted_scopes, provider, purpose)
+                    && (provider != "google"
+                        || google_client_id
+                            .is_some_and(|cid| grant.google_client_id.as_deref() == Some(cid)))
+                {
+                    return (key.clone(), Some(grant));
+                }
+            }
+        }
+    }
+    for key in &candidates {
+        if let Ok(Some(raw)) = host.read_secret(key) {
+            if let Ok(grant) = serde_json::from_str::<StoredGrant>(&raw) {
+                if !grant.refresh_token.is_empty()
+                    && has_purpose_scopes(&grant.granted_scopes, provider, purpose)
+                {
+                    return (key.clone(), Some(grant));
+                }
+            }
+        }
+    }
+    (format!("{}:{purpose}", account.id), None)
+}
+
+pub fn gate_account(
+    host: &dyn SpokeHost,
+    account: &AccountRow,
+    purpose: &str,
+) -> (bool, &'static str, &'static str, String, String) {
+    let provider = account.provider();
+    if provider != "google" && provider != "microsoft" {
+        let msg = if purpose == "vacation" {
+            "This mailbox uses a server vacation script when the IMAP server offers one. Morrow will not send local automatic replies."
+        } else {
+            "Labels stay on IMAP for this account."
+        };
+        return (false, "imap_only", "", String::new(), msg.to_owned());
+    }
+    let google_client = if provider == "google" {
+        load_google_client(host.profile_dir()).ok().flatten()
+    } else {
+        None
+    };
+    let google_cid = google_client.as_ref().map(|(id, _)| id.as_str());
+    let (_key, grant) = select_secret_key(host, account, purpose, google_cid);
+    let Some(grant) = grant else {
+        let msg = match (provider, purpose) {
+            ("microsoft", "rules") => "Outlook rules need the MailboxSettings.ReadWrite grant.",
+            ("google", "rules") => "Gmail filters need the gmail.settings.basic grant.",
+            ("microsoft", "vacation") => "Automatic replies need the MailboxSettings.ReadWrite grant. The existing mailbox stays connected.",
+            ("google", "vacation") => "Automatic replies need the gmail.settings.basic grant. The existing mailbox stays connected.",
+            _ => "That mail API grant is not saved.",
+        };
+        return (
+            false,
+            "scope_missing",
+            provider,
+            String::new(),
+            msg.to_owned(),
+        );
+    };
+    if provider == "google" {
+        if google_cid.is_none() {
+            return (
+                false,
+                "oauth_not_ready",
+                provider,
+                grant.granted_scopes,
+                "Google Desktop OAuth is not configured. Import a Desktop client JSON in Settings → Accounts.".to_owned(),
+            );
+        }
+        if grant.google_client_id.as_deref() != google_cid {
+            return (
+                false,
+                "google_client_changed",
+                provider,
+                grant.granted_scopes,
+                "This Google grant belongs to a different or unknown Desktop client. Reauthorize this feature in Settings → Accounts. Gmail and Calendar need separate consent; cached work is retained.".to_owned(),
+            );
+        }
+    }
+    (true, "", provider, grant.granted_scopes, String::new())
+}
+
+fn form_encode(pairs: &[(&str, &str)]) -> String {
+    fn enc(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        out
+    }
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub fn http_request(
+    url: &str,
+    method: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<ApiResponse, ApiError> {
+    if let Some(rest) = url.strip_prefix("http://127.0.0.1:") {
+        let (port_str, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| ApiError::new("invalid", "Invalid loopback port"))?;
+        let path = format!("/{path}");
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT).map_err(|_| {
+            ApiError::new("provider", "Could not connect to provider endpoint.").retryable(true)
+        })?;
+        let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+        let payload = body.unwrap_or("");
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(payload);
+        stream
+            .write_all(req.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|_| {
+                ApiError::new("provider", "Failed writing provider request.").retryable(true)
+            })?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).map_err(|_| {
+            ApiError::new("provider", "Failed reading provider response.").retryable(true)
+        })?;
+        return parse_http_bytes(&raw);
+    }
+
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| ApiError::new("invalid", "Provider URLs must use HTTPS."))?;
+    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = host_port
+        .split_once(':')
+        .map_or((host_port, 443u16), |(h, p)| (h, p.parse().unwrap_or(443)));
+    let path = format!("/{path}");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| ApiError::new("provider", "Async runtime error."))?;
+    rt.block_on(async {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ApiError::new("provider", "TLS configuration failed."))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|_| ApiError::new("invalid", "Invalid provider host."))?;
+        let addr = (host, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| {
+                ApiError::new("provider", "Could not resolve provider host.").retryable(true)
+            })?;
+        let tcp = tokio::time::timeout(HTTP_TIMEOUT, tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| ApiError::new("provider", "Provider connection timed out.").retryable(true))?
+            .map_err(|_| ApiError::new("provider", "Could not connect to provider.").retryable(true))?;
+        let mut tls = tokio::time::timeout(HTTP_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| ApiError::new("provider", "TLS handshake timed out.").retryable(true))?
+            .map_err(|_| ApiError::new("provider", "TLS handshake failed."))?;
+
+        let payload = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(payload);
+
+        tokio::time::timeout(HTTP_TIMEOUT, async {
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await?;
+            let mut raw = Vec::new();
+            tls.read_to_end(&mut raw).await?;
+            Ok::<Vec<u8>, std::io::Error>(raw)
+        })
+        .await
+        .map_err(|_| ApiError::new("provider", "Provider request timed out.").retryable(true))?
+        .map_err(|_| ApiError::new("provider", "Provider connection closed unexpectedly.").retryable(true))
+        .and_then(|raw| parse_http_bytes(&raw))
+    })
+}
+
+fn parse_http_bytes(raw: &[u8]) -> Result<ApiResponse, ApiError> {
+    let raw_str = String::from_utf8_lossy(raw);
+    let (head, body_raw) = raw_str.split_once("\r\n\r\n").ok_or_else(|| {
+        ApiError::new("provider", "Malformed HTTP response from provider.").retryable(true)
+    })?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status == 0 {
+        return Err(
+            ApiError::new("provider", "Malformed HTTP status from provider.").retryable(true),
+        );
+    }
+    let is_chunked = head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let body = if is_chunked {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_owned()
+    };
+    Ok(ApiResponse { status, body })
+}
+
+fn decode_chunked(input: &str) -> String {
+    let mut out = String::new();
+    let mut rest = input;
+    while let Some((len_line, after)) = rest.split_once("\r\n") {
+        let hex = len_line.split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(hex, 16) else {
+            break;
+        };
+        if len == 0 {
+            break;
+        }
+        if after.len() < len {
+            out.push_str(after);
+            break;
+        }
+        out.push_str(&after[..len]);
+        rest = after[len..].strip_prefix("\r\n").unwrap_or(&after[len..]);
+    }
+    out
+}
+
+pub fn api_json(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    purpose: &str,
+    url: &str,
+    method: &str,
+    body: Option<&Value>,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
+) -> Result<Value, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let provider = account.provider();
+    let google_client = if provider == "google" {
+        load_google_client(host.profile_dir())?
+    } else {
+        None
+    };
+    let google_cid = google_client.as_ref().map(|(id, _)| id.as_str());
+    let (key, grant_opt) = select_secret_key(host, account, purpose, google_cid);
+    let mut grant = grant_opt.ok_or_else(|| {
+        ApiError::new(
+            "needs_auth",
+            if purpose == "rules" {
+                "Inbox rules need a provider grant."
+            } else {
+                "That mail API grant is not saved."
+            },
+        )
+    })?;
+    if provider == "google" {
+        if google_cid.is_none() {
+            return Err(ApiError::new(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration is unavailable.",
+            )
+            .retryable(true));
+        }
+        if grant.google_client_id.as_deref() != google_cid {
+            return Err(ApiError::new(
+                "google_client_changed",
+                "Google Desktop client changed or the saved grant has no client identity.",
+            ));
+        }
+    }
+
+    let is_get = method.eq_ignore_ascii_case("GET");
+    let mut refreshed_401 = false;
+    loop {
+        check_current(host)?;
+        let now = now_ms(&overrides);
+        if grant.needs_refresh(now) {
+            grant = refresh_and_save(
+                host,
+                account,
+                purpose,
+                &key,
+                &grant,
+                google_client.as_ref(),
+                &overrides,
+                &check_current,
+            )?;
+        }
+        let body_str = body.map(|v| serde_json::to_string(v).unwrap_or_default());
+        let auth = format!("Bearer {}", grant.access_token);
+        let mut hdrs = vec![
+            ("Authorization", auth.as_str()),
+            ("Accept", "application/json"),
+        ];
+        if body_str.is_some() {
+            hdrs.push(("Content-Type", "application/json"));
+        }
+        let resp = http_request(url, method, &hdrs, body_str.as_deref())?;
+        if resp.status == 401 && is_get && !refreshed_401 {
+            refreshed_401 = true;
+            grant = refresh_and_save(
+                host,
+                account,
+                purpose,
+                &key,
+                &grant,
+                google_client.as_ref(),
+                &overrides,
+                &check_current,
+            )?;
+            continue;
+        }
+        if resp.status == 401 || resp.status == 403 {
+            return Err(ApiError::new(
+                "scope_missing",
+                "This feature does not have the required provider permissions.",
+            )
+            .with_status(resp.status));
+        }
+        if resp.status == 404 {
+            return Err(ApiError::new("not-found", "Provider resource not found.").with_status(404));
+        }
+        if resp.status == 429 {
+            return Err(ApiError::new(
+                "rate_limit",
+                "The provider is rate limiting requests. Try again shortly.",
+            )
+            .with_status(429)
+            .retryable(true));
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(ApiError::new(
+                "provider",
+                &format!("Provider returned HTTP {}", resp.status),
+            )
+            .with_status(resp.status)
+            .retryable(resp.status >= 500 || resp.status == 408));
+        }
+        if resp.body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        return serde_json::from_str(&resp.body).map_err(|_| {
+            ApiError::new("provider", "Provider returned invalid JSON.").with_status(resp.status)
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_and_save(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    purpose: &str,
+    key: &str,
+    grant: &StoredGrant,
+    google_client: Option<&(String, String)>,
+    overrides: &TestLoopbackEndpoints,
+    check_current: &impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
+) -> Result<StoredGrant, ApiError> {
+    let provider = account.provider();
+    let token_url = if let Some(port) = overrides.token_port {
+        format!("http://127.0.0.1:{port}/token")
+    } else if provider == "google" {
+        "https://oauth2.googleapis.com/token".to_owned()
+    } else {
+        "https://login.microsoftonline.com/common/oauth2/v2.0/token".to_owned()
+    };
+
+    let mut form_pairs: Vec<(&str, &str)> = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &grant.refresh_token),
+    ];
+    if let Some((cid, csec)) = google_client {
+        form_pairs.push(("client_id", cid));
+        if !csec.is_empty() {
+            form_pairs.push(("client_secret", csec));
+        }
+    } else if provider == "microsoft" {
+        form_pairs.push(("client_id", MICROSOFT_CLIENT_ID));
+        if !grant.granted_scopes.is_empty() {
+            form_pairs.push(("scope", &grant.granted_scopes));
+        }
+    }
+    let body = form_encode(&form_pairs);
+    let resp = http_request(
+        &token_url,
+        "POST",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        Some(&body),
+    )?;
+    check_current(host)?;
+    let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+    if !(200..300).contains(&resp.status) {
+        let code = parsed["error"].as_str().unwrap_or("");
+        if matches!(
+            code,
+            "invalid_grant" | "interaction_required" | "login_required" | "consent_required"
+        ) {
+            return Err(
+                ApiError::new("needs_auth", "Sign in again to reconnect this feature.")
+                    .with_status(resp.status),
+            );
+        }
+        return Err(
+            ApiError::new("oauth", "Could not refresh OAuth access token.")
+                .with_status(resp.status)
+                .retryable(resp.status >= 500 || resp.status == 429),
+        );
+    }
+    let new_access = parsed["access_token"].as_str().unwrap_or("").to_owned();
+    if new_access.is_empty() {
+        return Err(ApiError::new(
+            "oauth",
+            "Could not refresh OAuth access token.",
+        ));
+    }
+    let new_refresh = parsed["refresh_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| grant.refresh_token.clone(), ToOwned::to_owned);
+    let expires_in = parsed["expires_in"].as_i64().unwrap_or(3600).max(1);
+    let granted_scopes = parsed["scope"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| grant.granted_scopes.clone(), ToOwned::to_owned);
+    if !has_purpose_scopes(&granted_scopes, provider, purpose) {
+        return Err(ApiError::new(
+            "scope_missing",
+            "The refreshed token is missing permissions. Enable this feature again.",
+        ));
+    }
+    let now = now_ms(overrides);
+    let updated = StoredGrant {
+        provider: provider.to_owned(),
+        purpose: grant.purpose.clone(),
+        access_token: new_access,
+        refresh_token: new_refresh,
+        expires_at: now.saturating_add(expires_in.saturating_mul(1000)),
+        expires_at_ms: now.saturating_add(expires_in.saturating_mul(1000)),
+        granted_scopes,
+        requested_scopes: grant.requested_scopes.clone(),
+        google_client_id: grant.google_client_id.clone(),
+    };
+    let serialized = serde_json::to_string(&updated)
+        .map_err(|_| ApiError::new("keychain", "Could not serialize refreshed OAuth grant."))?;
+    host.write_secret(key, &serialized)
+        .map_err(|_| ApiError::new("keychain", "Could not save refreshed OAuth grant."))?;
+    Ok(updated)
+}
+
+pub fn run_managesieve(
+    account: &AccountRow,
+    password: &str,
+    op: confirmed_writes::ManageSieveOp<'_>,
+) -> Result<confirmed_writes::ManageSieveSnapshot, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let login = if account.username.is_empty() {
+        &account.email
+    } else {
+        &account.username
+    };
+    if login.len() > 254 || password.len() > 4096 || password.is_empty() {
+        return Err(ApiError::new(
+            "invalid",
+            "This mailbox has no password Morrow can use for a vacation script. Morrow will not send local automatic replies.",
+        ));
+    }
+    let auth_plain = encode_base64(format!("\0{login}\0{password}").as_bytes());
+    let (host, port, allow_loopback) = if let Some(sieve_port) = overrides.sieve_port {
+        ("127.0.0.1", sieve_port, true)
+    } else {
+        (
+            account.imap_host.as_str(),
+            confirmed_writes::DEFAULT_MANAGESIEVE_PORT,
+            false,
+        )
+    };
+    let result = if allow_loopback {
+        confirmed_writes::execute_managesieve_snapshot(host, port, true, &auth_plain, op, Ok)
+    } else {
+        confirmed_writes::execute_managesieve_snapshot(
+            host,
+            port,
+            false,
+            &auth_plain,
+            op,
+            |stream| confirmed_writes::upgrade_starttls_tls(stream, host),
+        )
+    };
+    result.map_err(|e| {
+        let code = match e.code {
+            "sieve_active_conflict" => "conflict",
+            "managesieve_auth_failed" => "scope_missing",
+            _ if e.status == 409 => "conflict",
+            _ if e.status == 403 => "scope_missing",
+            _ => "provider",
+        };
+        ApiError::new(code, e.message).with_status(e.status)
+    })
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
