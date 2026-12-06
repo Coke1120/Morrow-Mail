@@ -15,6 +15,7 @@ use crate::vacation::{
     revision_of_json, SieveChange,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::Window;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -72,6 +73,9 @@ fn fail_crate(err: crate::Error) -> Value {
 /// `mail:vacationGet`, `mail:vacationPut`, `mail:listInboxRules`,
 /// `mail:saveInboxRule`, and `mail:deleteInboxRule`.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    if host.window() != Window::Main {
+        return None;
+    }
     let reply = match channel {
         "mail:vacationGet" => handle_vacation_get(host, payload),
         "mail:vacationPut" => handle_vacation_put(host, payload),
@@ -792,7 +796,6 @@ fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use morrow_ipc_dispatcher::Window;
     use rusqlite::Connection;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -807,6 +810,7 @@ mod tests {
         dir: PathBuf,
         secrets: Mutex<HashMap<String, String>>,
         events: Vec<(String, Value)>,
+        window: Window,
     }
 
     impl TestHost {
@@ -857,6 +861,7 @@ mod tests {
                 dir,
                 secrets: Mutex::new(HashMap::new()),
                 events: Vec::new(),
+                window: Window::Main,
             }
         }
     }
@@ -872,7 +877,7 @@ mod tests {
             Some(&self.dir)
         }
         fn window(&self) -> Window {
-            Window::Main
+            self.window
         }
         fn reader_seed(&self) -> Option<&Value> {
             None
@@ -1291,5 +1296,33 @@ mod tests {
         std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
         t_handle.join().unwrap();
         a_handle.join().unwrap();
+    }
+
+    #[test]
+    fn non_main_windows_are_rejected() {
+        const CHANNELS: [&str; 5] = [
+            "mail:vacationGet",
+            "mail:vacationPut",
+            "mail:listInboxRules",
+            "mail:saveInboxRule",
+            "mail:deleteInboxRule",
+        ];
+
+        let mut host = TestHost::new("window-guard");
+        for blocked in [
+            Window::Reader,
+            Window::Compose,
+            Window::AiSetup,
+            Window::Translate,
+            Window::ReceiptPdf,
+        ] {
+            host.window = blocked;
+            for ch in CHANNELS {
+                assert!(
+                    dispatch(&mut host, ch, &json!({})).is_none(),
+                    "{blocked:?} must reject {ch}"
+                );
+            }
+        }
     }
 }

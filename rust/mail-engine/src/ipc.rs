@@ -8,6 +8,7 @@ use crate::transport::{
     remove_account_cmd, send_mail, set_account_label_cmd, set_online,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::Window;
 use morrow_mail_client::oauth_flow::Purpose;
 use serde_json::{json, Value};
 
@@ -16,6 +17,14 @@ use serde_json::{json, Value};
 /// Google Desktop client management, account lifecycle, online state,
 /// network folder sync, and confirmed delivery (`mail:send`).
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    let window = host.window();
+    if channel == "mail:send" {
+        if !matches!(window, Window::Main | Window::Compose) {
+            return None;
+        }
+    } else if window != Window::Main {
+        return None;
+    }
     let reply = match channel {
         "mail:discoverMail" => discover_mail(payload),
         "mail:connectImapSmtp" => connect_imap_smtp(host, payload),
@@ -49,7 +58,6 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
-    use morrow_ipc_dispatcher::Window;
     use rusqlite::Connection;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -65,6 +73,7 @@ mod tests {
         dir: PathBuf,
         secrets: Mutex<HashMap<String, String>>,
         events: Vec<(String, Value)>,
+        window: Window,
     }
 
     impl TestHost {
@@ -153,6 +162,7 @@ mod tests {
                 dir,
                 secrets: Mutex::new(HashMap::new()),
                 events: Vec::new(),
+                window: Window::Main,
             }
         }
     }
@@ -168,7 +178,7 @@ mod tests {
             Some(&self.dir)
         }
         fn window(&self) -> Window {
-            Window::Main
+            self.window
         }
         fn reader_seed(&self) -> Option<&Value> {
             None
@@ -781,5 +791,56 @@ mod tests {
         std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
         t_handle.join().unwrap();
         a_handle.join().unwrap();
+    }
+
+    #[test]
+    fn non_main_windows_reject_account_channels_and_reader_rejects_send() {
+        const ACCOUNT_CHANNELS: [&str; 16] = [
+            "mail:discoverMail",
+            "mail:connectImapSmtp",
+            "mail:addAccount",
+            "mail:migrateGmail",
+            "mail:cancelOAuth",
+            "mail:oauthStatus",
+            "mail:googleOauthStatus",
+            "mail:importGoogleOauth",
+            "mail:clearGoogleOauth",
+            "mail:removeAccount",
+            "mail:setAccountLabel",
+            "mail:setOnline",
+            "mail:listFromNetwork",
+            "mail:grantOrganize",
+            "mail:grantVacation",
+            "mail:grantRules",
+        ];
+
+        let mut host = TestHost::new("window-guard");
+        for blocked in [
+            Window::Reader,
+            Window::AiSetup,
+            Window::Translate,
+            Window::ReceiptPdf,
+        ] {
+            host.window = blocked;
+            assert!(
+                dispatch(&mut host, "mail:send", &json!({})).is_none(),
+                "{blocked:?} must reject mail:send"
+            );
+            for ch in ACCOUNT_CHANNELS {
+                assert!(
+                    dispatch(&mut host, ch, &json!({})).is_none(),
+                    "{blocked:?} must reject {ch}"
+                );
+            }
+        }
+
+        host.window = Window::Compose;
+        for ch in ACCOUNT_CHANNELS {
+            assert!(
+                dispatch(&mut host, ch, &json!({})).is_none(),
+                "Compose must reject {ch}"
+            );
+        }
+        assert!(dispatch(&mut host, "mail:send", &json!({})).is_some());
     }
 }
