@@ -287,6 +287,11 @@ async function main() {
   const results = JSON.parse(run.stdout);
   assert.equal(results.length, cases.length);
   for (const [i, row] of cases.entries()) assert.deepEqual(results[i], row.expected, `${row.request.op}: ${row.label}`);
+  const unit = spawnSync("cargo", ["test", "--locked", "--offline", "--manifest-path", manifest, "--lib", "ipc::tests"], {
+    encoding: "utf8",
+  });
+  if (unit.error) throw new Error(unit.stderr || unit.error.message, { cause: unit.error });
+  assert.equal(unit.status, 0, unit.stderr || unit.stdout);
   console.log(`Rust mailbox-state matches Node for ${cases.length} scenarios.`);
 }
 
