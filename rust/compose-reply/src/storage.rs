@@ -1,0 +1,771 @@
+#![forbid(unsafe_code)]
+
+use crate::headers::cached_name_matches;
+use crate::identity;
+use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_mail_rules::confirmed_writes::{IntentRecord, MutationState};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const ATTACHMENT_CAP: u64 = 25 * 1024 * 1024;
+pub const LOCAL_ACCOUNT_ID: &str = "__morrow_local__";
+const MAIL_DB: &str = "mail.sqlite";
+const TEMPLATES_DB: &str = "templates.sqlite";
+const LOCAL_FOLDERS_DB: &str = "local-folders.sqlite";
+const SETTINGS_FILE: &str = "settings.json";
+const JOURNAL_FILE: &str = "mail-writes.morrowj1";
+
+static NONCE: AtomicU64 = AtomicU64::new(1);
+
+pub fn ok(data: Value) -> Value {
+    json!({ "value": { "success": true, "data": data } })
+}
+
+pub fn fail(code: &str, message: &str) -> Value {
+    json!({
+        "value": {
+            "success": false,
+            "error": {
+                "code": code,
+                "message": message,
+                "status": 0,
+                "retryable": false
+            }
+        }
+    })
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+pub fn now_iso() -> String {
+    let ms = now_ms().max(0) as u64;
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(seq.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    let digest = hasher.finalize();
+    let hex = encode_hex(&digest);
+    hex.chars().take(bytes.saturating_mul(2)).collect()
+}
+
+pub fn new_uuid() -> String {
+    let h = random_hex(16);
+    format!(
+        "{}-{}-4{}-8{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    )
+}
+
+pub fn rfc_message_id(email: &str) -> String {
+    let domain = email
+        .split('@')
+        .nth(1)
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.contains(['\r', '\n', '>', '<', ' ']))
+        .unwrap_or("morrow.local");
+    format!("<morrow.{}.{}@{domain}>", now_ms(), random_hex(8))
+}
+
+pub fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    encode_hex(&digest)
+}
+
+pub fn parse_timestamp_ms(value: &Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return Some(n);
+    }
+    if let Some(n) = value.as_f64().filter(|f| f.is_finite()) {
+        return Some(n as i64);
+    }
+    let s = value.as_str()?.trim();
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    parse_iso_utc_ms(s)
+}
+
+fn parse_iso_utc_ms(s: &str) -> Option<i64> {
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let (date, time) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let mut dp = date.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: u32 = dp.next()?.parse().ok()?;
+    let day: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
+    let mut tp = hms.split(':');
+    let hour: i64 = tp.next()?.parse().ok()?;
+    let min: i64 = tp.next()?.parse().ok()?;
+    let sec: i64 = tp.next().unwrap_or("0").parse().ok()?;
+    if tp.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
+        return None;
+    }
+    let mut ms_str = frac.chars().take(3).collect::<String>();
+    while ms_str.len() < 3 {
+        ms_str.push('0');
+    }
+    let ms: i64 = ms_str.parse().ok()?;
+    let days = days_from_civil(year, month, day)?;
+    Some(days * 86_400_000 + hour * 3_600_000 + min * 60_000 + sec * 1000 + ms)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let y = year - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (m + if m > 2 { -3 } else { 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
+}
+
+pub fn format_iso_utc(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+pub fn profile_dir(host: &dyn SpokeHost) -> Result<&Path, Value> {
+    host.profile_dir().ok_or_else(|| {
+        fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        )
+    })
+}
+
+pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
+    let db_path = profile.join(MAIL_DB);
+    if !db_path.is_file() {
+        return Err(fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ));
+    }
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    let _ = conn.pragma_update(None, "foreign_keys", false);
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "trusted_schema", false);
+    Ok(conn)
+}
+
+pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
+    let path = profile.join(TEMPLATES_DB);
+    if !path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "trusted_schema", false);
+    Some(conn)
+}
+
+pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
+    let db_path = profile.join(LOCAL_FOLDERS_DB);
+    if !db_path.is_file() {
+        return Err(fail(
+            "local_archive",
+            "Local Folders database is unavailable.",
+        ));
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| {
+        fail(
+            "local_archive",
+            "Local Folders database could not be opened.",
+        )
+    })?;
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "trusted_schema", false);
+    Ok(conn)
+}
+
+pub fn load_settings(profile: &Path) -> Value {
+    let path = profile.join(SETTINGS_FILE);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return json!({});
+    };
+    let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+    let brain = parsed.get("brainCompose").unwrap_or(&parsed);
+    identity::normalize_settings(brain).unwrap_or_else(|_| json!({}))
+}
+
+pub fn append_morrowj1_record(
+    profile: &Path,
+    request_id: &str,
+    account_id: &str,
+    op: &str,
+    payload: &[u8],
+    state: MutationState,
+    receipt_id: Option<String>,
+) -> Result<(), Value> {
+    let record = IntentRecord {
+        request_id: request_id.to_owned(),
+        account_id: account_id.to_owned(),
+        op: op.to_owned(),
+        payload_sha256: sha256_hex(payload),
+        state,
+        receipt_id,
+    };
+    let frame = record
+        .encode_morrowj1()
+        .map_err(|err| fail(err.code, err.message))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(profile.join(JOURNAL_FILE))
+        .map_err(|_| fail("journal_write", "Could not persist MORROWJ1 intent frame."))?;
+    file.write_all(&frame)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| fail("journal_write", "Could not flush MORROWJ1 intent frame."))
+}
+
+pub fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .any(|name| name == col)
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountRow {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub send_as_json: String,
+    pub auth_error: Option<String>,
+    pub mail_transport: String,
+    pub label: Option<String>,
+    pub created_at: i64,
+}
+
+impl AccountRow {
+    pub fn to_identity_input(&self) -> Value {
+        json!({
+            "id": self.id,
+            "email": self.email,
+            "display_name": self.display_name,
+            "send_as_json": self.send_as_json,
+        })
+    }
+
+    pub fn to_view_value(&self) -> Value {
+        let cache: Value = serde_json::from_str(&self.send_as_json).unwrap_or_default();
+        let mut view = json!({
+            "id": self.id,
+            "email": self.email,
+            "senderName": self.display_name,
+        });
+        if cache["email"] == self.email && cache["identities"].is_array() {
+            view["sendAs"] = cache["identities"].clone();
+        }
+        view
+    }
+}
+
+pub fn get_account(conn: &Connection, account_id: &str) -> Option<AccountRow> {
+    if account_id.is_empty() || account_id.len() > 256 {
+        return None;
+    }
+    let has_transport = table_has_column(conn, "accounts", "mail_transport");
+    let has_display = table_has_column(conn, "accounts", "display_name");
+    let has_send_as = table_has_column(conn, "accounts", "send_as_json");
+    let has_label = table_has_column(conn, "accounts", "label");
+    let sql = format!(
+        "SELECT id, email, {display}, {send_as}, auth_error, {transport}, {label}, created_at
+         FROM accounts WHERE id COLLATE BINARY = ?1",
+        display = if has_display {
+            "COALESCE(display_name, '')"
+        } else {
+            "''"
+        },
+        send_as = if has_send_as {
+            "COALESCE(send_as_json, '')"
+        } else {
+            "''"
+        },
+        transport = if has_transport {
+            "COALESCE(mail_transport, 'imap')"
+        } else {
+            "'imap'"
+        },
+        label = if has_label { "label" } else { "NULL" },
+    );
+    conn.query_row(&sql, [account_id], |row| {
+        Ok(AccountRow {
+            id: row.get(0)?,
+            email: row.get(1)?,
+            display_name: row.get(2)?,
+            send_as_json: row.get(3)?,
+            auth_error: row.get(4)?,
+            mail_transport: row.get(5)?,
+            label: row.get(6)?,
+            created_at: row.get(7)?,
+        })
+    })
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn list_accounts(conn: &Connection) -> Vec<AccountRow> {
+    let has_transport = table_has_column(conn, "accounts", "mail_transport");
+    let has_display = table_has_column(conn, "accounts", "display_name");
+    let has_send_as = table_has_column(conn, "accounts", "send_as_json");
+    let has_label = table_has_column(conn, "accounts", "label");
+    let sql = format!(
+        "SELECT id, email, {display}, {send_as}, auth_error, {transport}, {label}, created_at
+         FROM accounts ORDER BY created_at ASC, id ASC",
+        display = if has_display {
+            "COALESCE(display_name, '')"
+        } else {
+            "''"
+        },
+        send_as = if has_send_as {
+            "COALESCE(send_as_json, '')"
+        } else {
+            "''"
+        },
+        transport = if has_transport {
+            "COALESCE(mail_transport, 'imap')"
+        } else {
+            "'imap'"
+        },
+        label = if has_label { "label" } else { "NULL" },
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok(AccountRow {
+            id: row.get(0)?,
+            email: row.get(1)?,
+            display_name: row.get(2)?,
+            send_as_json: row.get(3)?,
+            auth_error: row.get(4)?,
+            mail_transport: row.get(5)?,
+            label: row.get(6)?,
+            created_at: row.get(7)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+pub fn folder_by_well_known(conn: &Connection, account_id: &str, role: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT path FROM folders WHERE account_id = ?1 AND UPPER(COALESCE(well_known, '')) = UPPER(?2) LIMIT 1",
+        params![account_id, role],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageRow {
+    pub id: String,
+    pub account_id: String,
+    pub folder_path: String,
+    pub uid: i64,
+    pub uid_validity: i64,
+    pub thread_id: String,
+    pub rfc_message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub subject: String,
+    pub from_addr: String,
+    pub from_address: String,
+    pub from_display_name: String,
+    pub to_json: String,
+    pub cc_json: String,
+    pub bcc_json: String,
+    pub date_iso: String,
+    pub date_source: Option<String>,
+    pub is_draft: i64,
+    pub has_attachments: i64,
+    pub html_body: Option<String>,
+    pub text_body: Option<String>,
+    pub attachments_json: String,
+    pub body_complete: i64,
+    pub body_warning: Option<String>,
+    pub recipient_headers_json: Option<String>,
+    pub dsn_redraft_json: Option<String>,
+    pub disposition_json: Option<String>,
+    pub gmail_id: Option<String>,
+}
+
+fn col_or_null(conn: &Connection, col: &str, fallback: &str) -> String {
+    if table_has_column(conn, "messages", col) {
+        col.to_owned()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+pub fn message_select_sql(conn: &Connection) -> String {
+    format!(
+        "SELECT id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to,
+                subject, from_addr, {from_address}, {from_display_name},
+                to_json, cc_json, bcc_json, date_iso, {date_source}, is_draft,
+                has_attachments, html_body, text_body, attachments_json, body_complete,
+                {body_warning}, {recipient_headers_json}, {dsn_redraft_json}, {disposition_json}, {gmail_id}
+         FROM messages",
+        from_address = col_or_null(conn, "from_address", "NULL"),
+        from_display_name = col_or_null(conn, "from_display_name", "NULL"),
+        date_source = col_or_null(conn, "date_source", "NULL"),
+        body_warning = col_or_null(conn, "body_warning", "NULL"),
+        recipient_headers_json = col_or_null(conn, "recipient_headers_json", "NULL"),
+        dsn_redraft_json = col_or_null(conn, "dsn_redraft_json", "NULL"),
+        disposition_json = col_or_null(conn, "disposition_json", "NULL"),
+        gmail_id = col_or_null(conn, "gmail_id", "NULL"),
+    )
+}
+
+pub fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRow> {
+    let from_addr: String = row.get(9)?;
+    let from_address_opt: Option<String> = row.get(10)?;
+    Ok(MessageRow {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        folder_path: row.get(2)?,
+        uid: row.get(3)?,
+        uid_validity: row.get(4)?,
+        thread_id: row.get(5)?,
+        rfc_message_id: row.get(6)?,
+        in_reply_to: row.get(7)?,
+        subject: row.get(8)?,
+        from_address: from_address_opt.unwrap_or_else(|| crate::address(&from_addr)),
+        from_addr,
+        from_display_name: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        to_json: row.get(12)?,
+        cc_json: row.get(13)?,
+        bcc_json: row.get(14)?,
+        date_iso: row.get(15)?,
+        date_source: row.get(16)?,
+        is_draft: row.get(17)?,
+        has_attachments: row.get(18)?,
+        html_body: row.get(19)?,
+        text_body: row.get(20)?,
+        attachments_json: row.get(21)?,
+        body_complete: row.get(22)?,
+        body_warning: row.get(23)?,
+        recipient_headers_json: row.get(24)?,
+        dsn_redraft_json: row.get(25)?,
+        disposition_json: row.get(26)?,
+        gmail_id: row.get(27)?,
+    })
+}
+
+pub fn get_message(conn: &Connection, id: &str) -> Option<MessageRow> {
+    if id.is_empty() {
+        return None;
+    }
+    let sql = format!("{} WHERE id = ?1", message_select_sql(conn));
+    conn.query_row(&sql, [id], map_message_row)
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn draft_revision(row: &MessageRow) -> String {
+    if row.is_draft == 0 {
+        return String::new();
+    }
+    let mut parts = vec![
+        json!(row.id),
+        json!(row.account_id),
+        json!(row.folder_path),
+        json!(row.rfc_message_id),
+        json!(row.in_reply_to),
+        json!(row.thread_id),
+        json!(row.subject),
+        json!(row.from_addr),
+        json!(row.to_json),
+        json!(row.cc_json),
+        json!(row.bcc_json),
+        json!(row.html_body),
+        json!(row.text_body),
+        json!(row.attachments_json),
+        json!(row.date_iso),
+    ];
+    // Match `host/mail/db.js:1985` order: thread_id precedes in_reply_to.
+    parts.swap(4, 5);
+    if let Some(disp) = &row.disposition_json {
+        if !disp.is_empty() {
+            parts.push(json!(disp));
+        }
+    }
+    if !row.from_display_name.is_empty() {
+        let row_val = json!({
+            "from_addr": row.from_addr,
+            "from_address": row.from_address,
+            "from_display_name": row.from_display_name,
+        });
+        if !cached_name_matches(&row_val, &[]) {
+            parts.push(json!(row.from_display_name));
+        }
+    }
+    let bytes = serde_json::to_vec(&parts).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+pub fn json_string_array(raw: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+pub fn outgoing_has_file_attachments(attachments: &[Value]) -> bool {
+    attachments
+        .iter()
+        .any(|item| item.is_object() && item.get("contentId").is_none_or(Value::is_null))
+}
+
+pub fn message_detail(row: &MessageRow) -> Value {
+    let attachments = json_string_array(&row.attachments_json);
+    let recipient_headers: Value = row
+        .recipient_headers_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| json!({ "replyTo": [] }));
+    json!({
+        "id": row.id,
+        "accountId": row.account_id,
+        "folderId": row.folder_path,
+        "threadId": row.thread_id,
+        "messageId": row.rfc_message_id,
+        "inReplyTo": row.in_reply_to,
+        "subject": row.subject,
+        "from": row.from_addr,
+        "fromAddress": row.from_address,
+        "fromDisplayName": row.from_display_name,
+        "to": json_string_array(&row.to_json),
+        "cc": json_string_array(&row.cc_json),
+        "bcc": json_string_array(&row.bcc_json),
+        "replyTo": recipient_headers["replyTo"],
+        "date": row.date_iso,
+        "isDraft": row.is_draft != 0,
+        "hasAttachments": outgoing_has_file_attachments(&attachments),
+        "attachments": attachments,
+        "htmlBody": row.html_body,
+        "textBody": row.text_body,
+        "bodyComplete": row.body_complete == 1,
+        "bodyWarning": row.body_warning,
+        "draftRevision": draft_revision(row),
+    })
+}
+
+pub fn strip_html_plain(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn insert_message_row(conn: &Connection, rec: &Value) -> Result<(), Value> {
+    let mut cols = vec![
+        "id",
+        "account_id",
+        "folder_path",
+        "uid",
+        "uid_validity",
+        "thread_id",
+        "rfc_message_id",
+        "in_reply_to",
+        "subject",
+        "snippet",
+        "from_addr",
+        "to_json",
+        "cc_json",
+        "bcc_json",
+        "date_iso",
+        "list_sort_ts",
+        "unread",
+        "starred",
+        "is_draft",
+        "has_attachments",
+        "html_body",
+        "text_body",
+        "attachments_json",
+        "body_complete",
+    ];
+    let mut vals: Vec<rusqlite::types::Value> = vec![
+        text_val(&rec["id"]),
+        text_val(&rec["accountId"]),
+        text_val(&rec["folderPath"]),
+        int_val(rec["uid"].as_i64().unwrap_or(0)),
+        int_val(rec["uidValidity"].as_i64().unwrap_or(0)),
+        text_val(&rec["threadId"]),
+        opt_text_val(&rec["rfcMessageId"]),
+        opt_text_val(&rec["inReplyTo"]),
+        text_val(&rec["subject"]),
+        text_val(&rec["snippet"]),
+        text_val(&rec["from"]),
+        text_val_or(&rec["toJson"], "[]"),
+        text_val_or(&rec["ccJson"], "[]"),
+        text_val_or(&rec["bccJson"], "[]"),
+        text_val(&rec["date"]),
+        int_val(rec["listSortTs"].as_i64().unwrap_or(0)),
+        int_val(i64::from(rec["unread"].as_bool().unwrap_or(false))),
+        int_val(i64::from(rec["starred"].as_bool().unwrap_or(false))),
+        int_val(i64::from(rec["isDraft"].as_bool().unwrap_or(false))),
+        int_val(i64::from(rec["hasAttachments"].as_bool().unwrap_or(false))),
+        opt_text_val(&rec["htmlBody"]),
+        opt_text_val(&rec["textBody"]),
+        text_val_or(&rec["attachmentsJson"], "[]"),
+        int_val(i64::from(rec["bodyComplete"].as_bool().unwrap_or(true))),
+    ];
+    for (col, key, default) in [
+        ("from_address", "from", None),
+        ("from_display_name", "fromDisplayName", None),
+        (
+            "recipient_headers_json",
+            "recipientHeadersJson",
+            Some("{\"replyTo\":[]}"),
+        ),
+        ("draft_pending", "draftPending", Some("1")),
+        ("dsn_redraft_json", "dsnRedraftJson", None),
+        ("disposition_json", "dispositionJson", None),
+    ] {
+        if table_has_column(conn, "messages", col) {
+            cols.push(col);
+            if col == "draft_pending" {
+                vals.push(int_val(i64::from(rec[key].as_bool().unwrap_or(false))));
+            } else if let Some(s) = rec[key].as_str() {
+                vals.push(rusqlite::types::Value::Text(s.to_owned()));
+            } else if let Some(d) = default {
+                vals.push(rusqlite::types::Value::Text(d.to_owned()));
+            } else {
+                vals.push(rusqlite::types::Value::Null);
+            }
+        }
+    }
+    let placeholders = (1..=cols.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "INSERT INTO messages ({}) VALUES ({placeholders})",
+        cols.join(", ")
+    );
+    conn.execute(&sql, rusqlite::params_from_iter(vals))
+        .map_err(|_| fail("mail_db", "Failed to save message record."))?;
+    Ok(())
+}
+
+fn text_val(v: &Value) -> rusqlite::types::Value {
+    rusqlite::types::Value::Text(v.as_str().unwrap_or("").to_owned())
+}
+
+fn text_val_or(v: &Value, default: &str) -> rusqlite::types::Value {
+    rusqlite::types::Value::Text(v.as_str().unwrap_or(default).to_owned())
+}
+
+fn opt_text_val(v: &Value) -> rusqlite::types::Value {
+    v.as_str().map_or(rusqlite::types::Value::Null, |s| {
+        rusqlite::types::Value::Text(s.to_owned())
+    })
+}
+
+fn int_val(i: i64) -> rusqlite::types::Value {
+    rusqlite::types::Value::Integer(i)
+}

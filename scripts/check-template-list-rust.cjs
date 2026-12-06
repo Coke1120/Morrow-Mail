@@ -119,12 +119,31 @@ async function exercise() {
   app.quit();
 }
 
+function checkTemplateValidation() {
+  for (const [candidate, expected] of [
+    [{ name: "Valid", subject: "Subj", htmlBody: "<p><strong>Hi</strong> <a href=\"https://example.test\">Link</a></p>" }, { success: true, data: true }],
+    [{ name: "Bad", subject: "Subj", htmlBody: "<p onclick=\"alert(1)\">X</p>" }, { success: false, error: { code: "template_markup", status: 0, retryable: false } }],
+    [{ name: "XSS", subject: "Subj", htmlBody: "<script>alert(1)</script>" }, { success: false, error: { code: "template_markup", status: 0, retryable: false } }],
+    [{ name: "Line\nBreak", subject: "Subj", htmlBody: "<p>Ok</p>" }, { success: false, error: { code: "template_fields", status: 0, retryable: false } }],
+  ]) {
+    const out = childProcess.spawnSync(binary, ["--validate-template-stdin"], {
+      input: JSON.stringify(candidate),
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    assert.ifError(out.error);
+    assert.equal(out.status, 0, out.stderr);
+    assert.deepEqual(JSON.parse(out.stdout), expected);
+  }
+}
+
 function main() {
   if (process.versions.electron) {
     exercise().catch(error => { console.error(error); require("electron").app.exit(1); });
     return;
   }
   fs.accessSync(binary, fs.constants.X_OK);
+  checkTemplateValidation();
   for (const executable of ["", binary]) {
     const profile = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-template-parity-"));
     try {
