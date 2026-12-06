@@ -899,7 +899,7 @@ Add-Type -TypeDefinition $code -ReferencedAssemblies System.Web.Extensions
 $payload = [Console]::In.ReadToEnd()
 [MorrowWinGate.JobLauncher]::Run($payload)
 `;
-  const encodedScript = Buffer.from(script, "utf16le").toString("base64");
+  const scriptPath = path.join(launchScratch, "job-launcher.ps1");
   const payload = JSON.stringify({
     command: appExe,
     args,
@@ -911,9 +911,10 @@ $payload = [Console]::In.ReadToEnd()
   });
 
   try {
+    fs.writeFileSync(scriptPath, script, "utf8");
     const ps = spawn(
       WINDOWS_POWERSHELL,
-      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedScript],
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
       { cwd: ROOT, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
     );
     let psStdout = "";
