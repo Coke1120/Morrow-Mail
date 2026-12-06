@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ipc;
+mod manage;
 mod strict_json;
 
 use bytes::Bytes;
@@ -28,7 +29,7 @@ use tokio::time::timeout;
 
 pub const PORT: u16 = 47831;
 const PATH: &str = "/api/bot/v1/call";
-const API_VERSION: &str = "1.0";
+pub(crate) const API_VERSION: &str = "1.0";
 const CAPABILITY: &str = "com.coke1120.morrow-mail/bot-access";
 const MAX_TRANSPORT: usize = 48 * 1024;
 const MAX_REQUEST: usize = 8 * 1024;
@@ -66,6 +67,10 @@ fn contract() -> &'static Contract {
     CONTRACT.get_or_init(|| {
         serde_json::from_str(include_str!("../contract.json")).expect("valid bot contract")
     })
+}
+
+pub(crate) fn is_known_error_code(code: &str) -> bool {
+    contract().errors.contains_key(code)
 }
 
 #[derive(Clone)]

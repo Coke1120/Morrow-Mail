@@ -221,6 +221,62 @@ async function main() {
     }
     auth.revoke(grant.clientId);
     await check(request, 401, "UNAUTHENTICATED");
+
+    // Restore account removed by the send denial check before testing bot:* management IPC contracts.
+    db.insertAccount({ ...account, id: accountId, email: `fixture@${domain}` });
+    const manage = require("../host/bot/manage");
+    const audit = require("../host/bot/audit");
+    const settingsEvent = () => ({
+      sender: { getURL: () => "morrow://local/index.html" },
+      senderFrame: { url: "morrow://local/index.html" },
+    });
+    const badServe = await manage.answer("bot:setServeHost", { serveHost: "0.0.0.0:8443" }, settingsEvent());
+    assert.equal(badServe.success, false);
+    const goodServe = await manage.answer("bot:setServeHost", { serveHost: "MBA.Tailnet.ts.net:8443" }, settingsEvent());
+    assert.equal(goodServe.success, true);
+    assert.equal(goodServe.data.serveHost, "mba.tailnet.ts.net:8443");
+
+    const minted = await manage.answer("bot:mintGrant", {
+      label: "IPC Check Bot",
+      platform: "hermes_agent",
+      accountIds: [accountId],
+      capabilities: ["accounts.read", "mail.headers.read", "health.read", "agent.proposals.read", "draft.proposals.create"],
+    }, settingsEvent());
+    assert.equal(minted.success, true);
+    const cid = minted.data.grant.clientId;
+    const oldToken = minted.data.secret;
+    const rotated = await manage.answer("bot:rotateGrant", { clientId: cid }, settingsEvent());
+    assert.equal(rotated.success, true);
+    const newToken = rotated.data.secret;
+    assert.notEqual(newToken, oldToken);
+    assert.equal(rotated.data.grant.revision, 2);
+
+    const oldAuth = await call(rustPort, JSON.stringify({ ...request, operation: "draft.proposals.list", params: { accountId, limit: 1 } }),
+      { ...headers, Authorization: "Bearer " + oldToken });
+    assert.equal(oldAuth.status, 401);
+    const newAuth = await call(rustPort, JSON.stringify({ ...request, operation: "draft.proposals.list", params: { accountId, limit: 1 } }),
+      { ...headers, Authorization: "Bearer " + newToken });
+    assert.equal(newAuth.status, 200);
+
+    const probed = await manage.answer("bot:probeServe", {}, settingsEvent());
+    assert.equal(probed.success, true);
+    const setupText = await manage.answer("bot:setupText", { clientId: cid, target: "serve" }, settingsEvent());
+    assert.equal(setupText.success, true);
+    assert.match(setupText.data.prompt, /Hermes Agent/);
+
+    const seeded = await manage.answer("bot:draftComposeSeed", { proposalId: receipts[0] }, settingsEvent());
+    assert.equal(seeded.success, true);
+    assert.equal(seeded.data.sends, false);
+    const dismissed = await manage.answer("bot:dismissDraftProposal", { proposalId: receipts[0] }, settingsEvent());
+    assert.equal(dismissed.success, true);
+
+    audit.record({ clientId: cid, operation: "accounts.list", code: "OK", auditId: "audit-check-1" });
+    const postAudit = await manage.answer("bot:getAccess", {}, settingsEvent());
+    assert.equal(postAudit.data.audit[0].auditId, "audit-check-1");
+
+    await manage.answer("bot:revokeGrant", { clientId: cid }, settingsEvent());
+    await manage.answer("bot:deleteGrant", { clientId: cid }, settingsEvent());
+
     console.log("Rust/Node loopback parity passed: grant, denial, draft receipt/replay, send errors, size and deadlines.");
   } finally {
     try {
@@ -241,6 +297,16 @@ async function main() {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  execFileSync("cargo", ["test", "--offline", "--locked", "--manifest-path",
+    path.join(rust, "Cargo.toml"), "--target-dir", target], { stdio: "inherit" });
+  execFileSync("cargo", ["clippy", "--offline", "--locked", "--manifest-path",
+    path.join(rust, "Cargo.toml"), "--target-dir", target, "--all-targets", "--", "-D", "warnings"], { stdio: "inherit" });
+  execFileSync("cargo", ["build", "--offline", "--locked", "--manifest-path",
+    path.join(root, "rust/morrow-mcp-native/Cargo.toml"), "--target-dir", target], { stdio: "inherit" });
+  execFileSync("cargo", ["check", "--offline", "--locked", "--manifest-path",
+    path.join(root, "rust/desktop-runtime/Cargo.toml"), "--target-dir", target], { stdio: "inherit" });
+  console.log("Rust bot-server IPC spoke (12 channels), clippy, morrow-mcp-native build, and desktop-runtime check passed.");
 }
 
 main().catch(error => {
