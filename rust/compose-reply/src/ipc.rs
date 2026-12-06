@@ -4,12 +4,20 @@ use crate::drafts_scheduled;
 use crate::forward_dsn_followups;
 use crate::templates_signatures;
 use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::Window;
 use serde_json::Value;
 
 /// Handles all 18 Wave 2 B2-3 IPC channels owned by `morrow-compose-reply`:
 /// forward originals, compose context, sent followups, draft & forward prep,
 /// DSN redraft, draft save & wording, scheduled sends, templates, and signatures.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    let window = host.window();
+    if !matches!(window, Window::Main | Window::Compose) {
+        return None;
+    }
+    if matches!(channel, "mail:saveTemplate" | "mail:deleteTemplate") && window != Window::Main {
+        return None;
+    }
     let reply = match channel {
         "mail:reviewForwardOriginals" => {
             forward_dsn_followups::handle_review_forward_originals(host, payload)
@@ -52,6 +60,7 @@ mod tests {
     struct TestHost {
         dir: PathBuf,
         events: Vec<(String, Value)>,
+        window: Window,
     }
 
     impl Drop for TestHost {
@@ -65,7 +74,7 @@ mod tests {
             Some(&self.dir)
         }
         fn window(&self) -> Window {
-            Window::Main
+            self.window
         }
         fn reader_seed(&self) -> Option<&Value> {
             None
@@ -121,6 +130,7 @@ mod tests {
         TestHost {
             dir,
             events: Vec::new(),
+            window: Window::Main,
         }
     }
 
@@ -462,5 +472,73 @@ mod tests {
             overview["value"]["data"]["sent"].as_array().unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn non_compose_windows_and_compose_template_writes_are_rejected() {
+        const CHANNELS: [&str; 18] = [
+            "mail:reviewForwardOriginals",
+            "mail:stageForwardOriginals",
+            "mail:getComposeContext",
+            "mail:sentFollowups",
+            "mail:prepareDraft",
+            "mail:prepareForward",
+            "mail:dsnRedraft",
+            "mail:upsertDraft",
+            "mail:readDraftWording",
+            "mail:scheduleSend",
+            "mail:cancelScheduled",
+            "mail:restoreScheduled",
+            "mail:editScheduled",
+            "mail:saveTemplate",
+            "mail:deleteTemplate",
+            "mail:listSignatures",
+            "mail:upsertSignature",
+            "mail:deleteSignature",
+        ];
+
+        let mut host = setup_fixture_profile("window-guard");
+        for blocked in [
+            Window::Reader,
+            Window::AiSetup,
+            Window::Translate,
+            Window::ReceiptPdf,
+        ] {
+            host.window = blocked;
+            for ch in CHANNELS {
+                assert!(
+                    dispatch(&mut host, ch, &json!({})).is_none(),
+                    "{blocked:?} should reject {ch}"
+                );
+            }
+        }
+
+        host.window = Window::Compose;
+        for ch in ["mail:saveTemplate", "mail:deleteTemplate"] {
+            assert!(
+                dispatch(&mut host, ch, &json!({})).is_none(),
+                "Compose must reject {ch}"
+            );
+        }
+        assert!(dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1" })
+        )
+        .is_some());
+
+        host.window = Window::Main;
+        assert!(dispatch(
+            &mut host,
+            "mail:saveTemplate",
+            &json!({ "accountId": "acct-1", "name": "Welcome", "subject": "Hi", "htmlBody": "<p>Hi</p>" })
+        )
+        .is_some());
+        assert!(dispatch(
+            &mut host,
+            "mail:deleteTemplate",
+            &json!({ "accountId": "acct-1", "id": "missing" })
+        )
+        .is_some());
     }
 }

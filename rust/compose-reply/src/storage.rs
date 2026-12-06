@@ -203,13 +203,39 @@ pub fn profile_dir(host: &dyn SpokeHost) -> Result<&Path, Value> {
     })
 }
 
+fn ensure_safe_regular_file(path: &Path, allow_missing: bool) -> Result<bool, Value> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(fail("unsafe_path", "Refusing symlink or non-regular file."));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(fail("unsafe_path", "Refusing multi-link file."));
+                }
+            }
+            Ok(true)
+        }
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(fail("unsafe_path", "Path metadata check failed.")),
+    }
+}
+
 pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
     let db_path = profile.join(MAIL_DB);
-    if !db_path.is_file() {
-        return Err(fail(
-            "mail_not_ready",
-            "Local mail is still opening. Try again when the mailbox is ready.",
-        ));
+    match ensure_safe_regular_file(&db_path, true) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(fail(
+                "mail_not_ready",
+                "Local mail is still opening. Try again when the mailbox is ready.",
+            ));
+        }
+        Err(_) => {
+            return Err(fail("mail_db", "Local mail database path is unsafe."));
+        }
     }
     let conn = Connection::open_with_flags(
         &db_path,
@@ -224,7 +250,7 @@ pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
 
 pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
     let path = profile.join(TEMPLATES_DB);
-    if !path.is_file() {
+    if !matches!(ensure_safe_regular_file(&path, true), Ok(true)) {
         return None;
     }
     let conn = Connection::open_with_flags(
@@ -239,7 +265,7 @@ pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
 
 pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
     let db_path = profile.join(LOCAL_FOLDERS_DB);
-    if !db_path.is_file() {
+    if !matches!(ensure_safe_regular_file(&db_path, false), Ok(true)) {
         return Err(fail(
             "local_archive",
             "Local Folders database is unavailable.",
@@ -290,10 +316,18 @@ pub fn append_morrowj1_record(
     let frame = record
         .encode_morrowj1()
         .map_err(|err| fail(err.code, err.message))?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(profile.join(JOURNAL_FILE))
+    let journal_path = profile.join(JOURNAL_FILE);
+    ensure_safe_regular_file(&journal_path, true)
+        .map_err(|_| fail("journal_write", "MORROWJ1 journal path is unsafe."))?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&journal_path)
         .map_err(|_| fail("journal_write", "Could not persist MORROWJ1 intent frame."))?;
     file.write_all(&frame)
         .and_then(|()| file.sync_all())
@@ -768,4 +802,47 @@ fn opt_text_val(v: &Value) -> rusqlite::types::Value {
 
 fn int_val(i: i64) -> rusqlite::types::Value {
     rusqlite::types::Value::Integer(i)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn storage_openers_reject_symlinks_and_hardlinks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-b23-storage-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let real_db = dir.join("real.sqlite");
+        Connection::open(&real_db).unwrap();
+
+        symlink(&real_db, dir.join(MAIL_DB)).unwrap();
+        symlink(&real_db, dir.join(TEMPLATES_DB)).unwrap();
+        symlink(&real_db, dir.join(LOCAL_FOLDERS_DB)).unwrap();
+        symlink(&real_db, dir.join(JOURNAL_FILE)).unwrap();
+
+        assert!(open_mail_rw(&dir).is_err());
+        assert!(open_templates_rw_if_present(&dir).is_none());
+        assert!(open_local_ro(&dir).is_err());
+        assert!(append_morrowj1_record(
+            &dir,
+            "req-1",
+            "acct-1",
+            "test",
+            b"{}",
+            MutationState::Prepared,
+            None,
+        )
+        .is_err());
+
+        fs::remove_file(dir.join(MAIL_DB)).unwrap();
+        fs::hard_link(&real_db, dir.join(MAIL_DB)).unwrap();
+        assert!(open_mail_rw(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
