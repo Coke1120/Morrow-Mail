@@ -1508,12 +1508,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                let translate_event = response.remove("mailTranslateEvent");
-                let draft_event = response.remove("aiDraftWriteEvent");
-                let update_prepare = response.remove("updatePrepareForInstall");
-                let update_resume = response.remove("updateResume");
-                let update_state = response.remove("updateState");
-                let sync_status = response.remove("syncStatus");
+                let is_fixture = matches!(&backend, Backend::Fixture(_));
+                let translate_event = response.remove("mailTranslateEvent").filter(|_| is_fixture);
+                let draft_event = response.remove("aiDraftWriteEvent").filter(|_| is_fixture);
+                let update_prepare = response
+                    .remove("updatePrepareForInstall")
+                    .filter(|_| is_fixture);
+                let update_resume = response.remove("updateResume").filter(|_| is_fixture);
+                let update_state = response.remove("updateState").filter(|_| is_fixture);
+                let sync_status = response.remove("syncStatus").filter(|_| is_fixture);
                 let delivered_events = response.remove("events");
                 let reply_view = match source {
                     Source::Main => &webview,

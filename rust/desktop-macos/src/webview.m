@@ -779,7 +779,8 @@
         [pasteboard setString:clipboardText forType:NSPasteboardTypeString];
     }
     reply(result[@"value"], result[@"error"]);
-    if ([result[@"events"] isKindOfClass:NSArray.class]) {
+    BOOL deliveredViaBus = [result[@"events"] isKindOfClass:NSArray.class];
+    if (deliveredViaBus) {
         [message.webView callAsyncJavaScript:@"window.__morrowDeliverEvents(data)"
             arguments:@{@"data": result[@"events"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
@@ -791,41 +792,41 @@
             arguments:@{@"data": update[@"snapshot"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"mailTranslateEvent"]) {
+    if (!deliveredViaBus && result[@"mailTranslateEvent"]) {
         WKWebView *target = reader && self.readerView ? self.readerView : self.webView;
         [target callAsyncJavaScript:@"window.__morrowLiveTranslateEvent(data)"
             arguments:@{@"data": result[@"mailTranslateEvent"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"aiDraftWriteEvent"]) {
+    if (!deliveredViaBus && result[@"aiDraftWriteEvent"]) {
         WKWebView *target = identifier ? self.composeWindows[identifier].view : self.webView;
         [target callAsyncJavaScript:@"window.__morrowLiveDraftWriteEvent(data)"
             arguments:@{@"data": result[@"aiDraftWriteEvent"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"updateState"]) {
+    if (!deliveredViaBus && result[@"updateState"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateState(data)"
             arguments:@{@"data": result[@"updateState"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"updatePrepareForInstall"]) {
+    if (!deliveredViaBus && result[@"updatePrepareForInstall"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdatePrepareForInstall(data)"
             arguments:@{@"data": result[@"updatePrepareForInstall"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"updateResume"]) {
+    if (!deliveredViaBus && result[@"updateResume"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateResume(data)"
             arguments:@{@"data": result[@"updateResume"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"readerOpenFailed"]) {
+    if (!deliveredViaBus && result[@"readerOpenFailed"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowLiveReaderOpenFailed(data)"
             arguments:@{@"data": result[@"readerOpenFailed"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
     // Programmatic close bypasses windowShouldClose after the renderer acknowledges.
     if (identifier && [result[@"closeCompose"] isEqual:identifier]) [self.composeWindows[identifier].window close];
-    if (result[@"syncStatus"]) {
+    if (!deliveredViaBus && result[@"syncStatus"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowFixtureSyncStatus(data)"
             arguments:@{@"data": result[@"syncStatus"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
