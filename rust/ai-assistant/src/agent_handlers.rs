@@ -1,0 +1,1044 @@
+use crate::{
+    brain_handlers::{execute_skill, fail, ok},
+    consent_client::{
+        chat_completions, extract_json, verify_automatic_consent, AiConfig, CONSENT_REQUIRED_CODE,
+    },
+    learning, mailbox,
+    store::{
+        address_in, append_chat_turn, clip_str, list_home_skills, list_library_skills,
+        mark_read_completes_agent_todos, now_iso, now_ms, parse_iso_opt, read_memory, read_turns,
+        strip_controls, write_memory, AgentStore, BrainCategory, BrainStore, SCHEDULE_NOTE,
+        STALE_MS,
+    },
+};
+use morrow_ipc_dispatcher::spoke::SpokeHost;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+};
+use uuid::Uuid;
+
+fn blank_sections(categories: &[BrainCategory]) -> Vec<Value> {
+    categories
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "name": c.name,
+                "description": c.description,
+                "collapseView": c.collapse_view,
+                "items": [],
+            })
+        })
+        .collect()
+}
+
+fn triage_items_from_snapshot(snapshot: &Value) -> Vec<Value> {
+    if let Some(items) = snapshot.get("items").and_then(Value::as_array) {
+        return items.clone();
+    }
+    let mut out = Vec::new();
+    if let Some(sections) = snapshot.get("sections").and_then(Value::as_array) {
+        for sec in sections {
+            let sec_id = sec["id"].as_str().unwrap_or("");
+            if let Some(items) = sec.get("items").and_then(Value::as_array) {
+                for item in items {
+                    if item["messageId"].as_str().is_some_and(|s| !s.is_empty()) {
+                        let mut cloned = item.clone();
+                        if cloned["categoryId"].as_str().unwrap_or("").is_empty() {
+                            cloned["categoryId"] = json!(sec_id);
+                        }
+                        out.push(cloned);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn project_sections(
+    categories: &[BrainCategory],
+    items: &[Value],
+    todos: &Map<String, Value>,
+    profile_dir: Option<&Path>,
+) -> Vec<Value> {
+    let mut sections = blank_sections(categories);
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for (idx, sec) in sections.iter().enumerate() {
+        if let Some(id) = sec["id"].as_str() {
+            by_id.insert(id.to_owned(), idx);
+        }
+    }
+    let other_idx = sections
+        .iter()
+        .position(|s| {
+            s["id"].as_str() == Some("other")
+                || s["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("other"))
+        })
+        .or_else(|| sections.len().checked_sub(1));
+
+    for item in items {
+        let mid = item["messageId"].as_str().unwrap_or("");
+        if mid.is_empty() {
+            continue;
+        }
+        if let Some(mark) = todos.get(mid) {
+            if matches!(mark["status"].as_str(), Some("done" | "dismissed")) {
+                continue;
+            }
+        }
+        let target_idx = item["categoryId"]
+            .as_str()
+            .and_then(|cid| by_id.get(cid).copied())
+            .or(other_idx);
+        let Some(idx) = target_idx else {
+            continue;
+        };
+        let mut projected = item.clone();
+        let thread_direct = strip_controls(item["threadId"].as_str().unwrap_or(""), false);
+        let thread_clipped = clip_str(&thread_direct, 120);
+        let mut folder_id = String::new();
+        let mut cached_thread = String::new();
+        if let Some(dir) = profile_dir {
+            if let Some(cached) = mailbox::message_by_id(dir, mid) {
+                let item_account = item["accountId"].as_str().unwrap_or("");
+                if item_account == cached.account_id {
+                    folder_id = cached.folder_path;
+                }
+                if item_account.is_empty() || item_account == cached.account_id {
+                    cached_thread = clip_str(&cached.thread_id, 120);
+                }
+            }
+        }
+        projected["threadId"] = json!(if thread_clipped.is_empty() {
+            cached_thread
+        } else {
+            thread_clipped
+        });
+        projected["folderId"] = json!(folder_id);
+        if let Some(arr) = sections[idx]["items"].as_array_mut() {
+            arr.push(projected);
+        }
+    }
+    sections
+}
+
+fn triage_is_stale(snapshot: Option<&Value>) -> bool {
+    let Some(snap) = snapshot else {
+        return true;
+    };
+    if snap["stale"].as_bool() == Some(true) {
+        return true;
+    }
+    let Some(at) = parse_iso_opt(snap["updatedAt"].as_str()) else {
+        return true;
+    };
+    now_ms().saturating_sub(at) > STALE_MS
+}
+
+fn gate(cfg: &AiConfig, profile_dir: &Path) -> Option<(&'static str, &'static str)> {
+    if !cfg.has_key() {
+        return Some((
+            "needs_key",
+            "Choose ChatGPT or add an API key in Morrow Mail -> AI Setup.",
+        ));
+    }
+    if !mailbox::has_accounts(profile_dir) {
+        return Some((
+            "needs_mailbox",
+            "Connect a mailbox. Sample mail is not used.",
+        ));
+    }
+    None
+}
+
+pub fn home_payload(
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+    extra: Option<Map<String, Value>>,
+) -> Value {
+    let brain = BrainStore::load(ai_dir);
+    let store = AgentStore::load(ai_dir);
+    let blocked = gate(cfg, profile_dir);
+    let snapshot = if blocked.is_none() {
+        store.triage.as_ref()
+    } else {
+        None
+    };
+    let sections = match snapshot {
+        Some(snap) => project_sections(
+            &brain.categories,
+            &triage_items_from_snapshot(snap),
+            &store.todos,
+            Some(profile_dir),
+        ),
+        None => blank_sections(&brain.categories),
+    };
+    let reason = if let Some((r, _)) = blocked {
+        r
+    } else {
+        snapshot
+            .and_then(|s| s["reason"].as_str())
+            .unwrap_or("idle")
+    };
+    let error = blocked.map_or("", |(_, e)| e);
+    let updated_at = snapshot
+        .and_then(|s| s["updatedAt"].as_str())
+        .map(ToOwned::to_owned);
+    let stale = blocked.is_none() && triage_is_stale(snapshot);
+    let proposals: Vec<Value> = store
+        .proposals
+        .into_iter()
+        .filter(|p| p["status"].as_str() == Some("pending"))
+        .collect();
+    let runs: Vec<Value> = store.runs.into_iter().take(30).collect();
+
+    let mut payload = json!({
+        "accepted": blocked.is_none(),
+        "reason": reason,
+        "error": error,
+        "updatedAt": updated_at,
+        "stale": stale,
+        "runMode": "on_demand",
+        "schedule": "disabled",
+        "scheduleNote": SCHEDULE_NOTE,
+        "sections": sections,
+        "proposals": proposals,
+        "runs": runs,
+        "learning": learning::view_or_empty(ai_dir),
+    });
+    if let (Some(map), Some(ext)) = (payload.as_object_mut(), extra) {
+        for (k, v) in ext {
+            map.insert(k, v);
+        }
+    }
+    payload
+}
+
+pub fn home_skills(ai_dir: &Path) -> Value {
+    let store = AgentStore::load(ai_dir);
+    ok(Value::Array(list_home_skills(ai_dir, &store)))
+}
+
+pub fn home_library_skills(ai_dir: &Path) -> Value {
+    let store = AgentStore::load(ai_dir);
+    ok(Value::Array(list_library_skills(ai_dir, &store)))
+}
+
+pub fn refresh_taxonomy(ai_dir: &Path, profile_dir: &Path, cfg: &AiConfig) -> Value {
+    let mut store = AgentStore::load(ai_dir);
+    if let Some(triage) = store.triage.as_mut().and_then(Value::as_object_mut) {
+        triage.insert("stale".into(), json!(true));
+        if let Err(e) = store.save(ai_dir) {
+            return fail("ai-error", &e);
+        }
+    }
+    ok(home_payload(ai_dir, profile_dir, cfg, None))
+}
+
+pub fn todo_update(
+    host: &mut dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+    params: &Value,
+) -> Value {
+    let message_id = clip_str(params["messageId"].as_str().unwrap_or(""), 120);
+    let account_id = clip_str(params["accountId"].as_str().unwrap_or(""), 120);
+    let explicit_status = params["status"].as_str().unwrap_or("");
+    let from_mark_read = params["source"].as_str() == Some("markRead")
+        || params["completeOnRead"].as_bool() == Some(true);
+
+    let effective_status = if matches!(explicit_status, "open" | "done" | "dismissed") {
+        explicit_status
+    } else if from_mark_read && explicit_status.is_empty() {
+        if mark_read_completes_agent_todos(profile_dir) {
+            "done"
+        } else {
+            return ok(home_payload(ai_dir, profile_dir, cfg, None));
+        }
+    } else {
+        return fail("ai-error", "That todo needs a message and a status.");
+    };
+
+    if message_id.is_empty() {
+        return fail("ai-error", "That todo needs a message and a status.");
+    }
+
+    let mut store = AgentStore::load(ai_dir);
+    if !account_id.is_empty() {
+        if let Some(snap) = store.triage.as_ref() {
+            if let Some(existing) = triage_items_from_snapshot(snap)
+                .into_iter()
+                .find(|row| row["messageId"].as_str() == Some(&message_id))
+            {
+                let item_acc = clip_str(existing["accountId"].as_str().unwrap_or(""), 120);
+                if !item_acc.is_empty() && item_acc != account_id {
+                    return ok(home_payload(ai_dir, profile_dir, cfg, None));
+                }
+            }
+        }
+    }
+
+    if effective_status == "open" {
+        store.todos.remove(&message_id);
+    } else {
+        store.todos.insert(
+            message_id,
+            json!({ "status": effective_status, "at": now_iso() }),
+        );
+    }
+    if let Err(e) = store.save(ai_dir) {
+        return fail("ai-error", &e);
+    }
+    let payload = home_payload(ai_dir, profile_dir, cfg, None);
+    host.emit_event("nativeAgent:homeUpdated", payload.clone());
+    ok(payload)
+}
+
+pub fn reply_target(ai_dir: &Path, profile_dir: &Path, params: &Value) -> Value {
+    let message_id = clip_str(params["messageId"].as_str().unwrap_or(""), 120);
+    let account_id = clip_str(params["accountId"].as_str().unwrap_or(""), 120);
+    if message_id.is_empty() {
+        return ok(Value::Null);
+    }
+    let brain = BrainStore::load(ai_dir);
+    let store = AgentStore::load(ai_dir);
+    let Some(snap) = store.triage.as_ref() else {
+        return ok(Value::Null);
+    };
+    let sections = project_sections(
+        &brain.categories,
+        &triage_items_from_snapshot(snap),
+        &store.todos,
+        Some(profile_dir),
+    );
+    for sec in sections {
+        let is_reply_pile = sec["id"].as_str() == Some("needs-you")
+            || sec["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("needs you"));
+        if !is_reply_pile {
+            continue;
+        }
+        if let Some(items) = sec["items"].as_array() {
+            for item in items {
+                if item["messageId"].as_str() != Some(&message_id) {
+                    continue;
+                }
+                let item_acc = clip_str(item["accountId"].as_str().unwrap_or(""), 120);
+                if !account_id.is_empty() && !item_acc.is_empty() && account_id != item_acc {
+                    return ok(Value::Null);
+                }
+                return ok(json!({
+                    "messageId": message_id,
+                    "accountId": if item_acc.is_empty() { account_id } else { item_acc },
+                }));
+            }
+        }
+    }
+    ok(Value::Null)
+}
+
+pub fn move_category(
+    host: &mut dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+    params: &Value,
+) -> Value {
+    let message_id = clip_str(params["messageId"].as_str().unwrap_or(""), 120);
+    let to_raw = params
+        .get("toCategoryId")
+        .or_else(|| params.get("to"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(to_id) = learning::pile_id(to_raw) else {
+        return fail(
+            "ai-error",
+            "That move needs a message and Needs You, FYI, or Other.",
+        );
+    };
+    if message_id.is_empty() {
+        return fail(
+            "ai-error",
+            "That move needs a message and Needs You, FYI, or Other.",
+        );
+    }
+    let account_id = clip_str(params["accountId"].as_str().unwrap_or(""), 120);
+    let mut store = AgentStore::load(ai_dir);
+    let Some(triage) = store.triage.as_mut() else {
+        return fail("ai-error", "That message is not in the current triage.");
+    };
+
+    let mut from_id: Option<&'static str> = None;
+    let mut stored_account = String::new();
+    let mut stored_from = String::new();
+    let mut found = false;
+
+    if let Some(items) = triage.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            if item["messageId"].as_str() == Some(&message_id) {
+                found = true;
+                if from_id.is_none() {
+                    from_id = learning::pile_id(item["categoryId"].as_str().unwrap_or(""));
+                }
+                stored_account = clip_str(item["accountId"].as_str().unwrap_or(""), 120);
+                stored_from = item["from"].as_str().unwrap_or("").to_owned();
+                break;
+            }
+        }
+    }
+    if let Some(sections) = triage.get_mut("sections").and_then(Value::as_array_mut) {
+        for sec in sections {
+            let sec_pile = learning::pile_id(sec["id"].as_str().unwrap_or(""))
+                .or_else(|| learning::pile_id(sec["name"].as_str().unwrap_or("")));
+            if let Some(items) = sec.get_mut("items").and_then(Value::as_array_mut) {
+                for item in items {
+                    if item["messageId"].as_str() == Some(&message_id) {
+                        found = true;
+                        if from_id.is_none() {
+                            from_id = learning::pile_id(item["categoryId"].as_str().unwrap_or(""))
+                                .or(sec_pile);
+                        }
+                        if stored_account.is_empty() {
+                            stored_account =
+                                clip_str(item["accountId"].as_str().unwrap_or(""), 120);
+                        }
+                        if stored_from.is_empty() {
+                            stored_from = item["from"].as_str().unwrap_or("").to_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(from_pile) = from_id.filter(|&f| found && f != to_id) else {
+        return fail("ai-error", "Move between Needs You, FYI, and Other.");
+    };
+    if !account_id.is_empty() && !stored_account.is_empty() && account_id != stored_account {
+        return ok(home_payload(ai_dir, profile_dir, cfg, None));
+    }
+
+    if let Some(items) = triage.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            if item["messageId"].as_str() == Some(&message_id) {
+                item["categoryId"] = json!(to_id);
+            }
+        }
+    }
+    if let Some(sections) = triage.get_mut("sections").and_then(Value::as_array_mut) {
+        for sec in sections {
+            if let Some(items) = sec.get_mut("items").and_then(Value::as_array_mut) {
+                for item in items {
+                    if item["messageId"].as_str() == Some(&message_id) {
+                        item["categoryId"] = json!(to_id);
+                    }
+                }
+            }
+        }
+    }
+    if let Err(e) = store.save(ai_dir) {
+        return fail("ai-error", &e);
+    }
+
+    let from_name = clip_str(
+        params["fromName"]
+            .as_str()
+            .unwrap_or(learning::pile_name(from_pile)),
+        40,
+    );
+    let to_name = clip_str(
+        params["toName"]
+            .as_str()
+            .unwrap_or(learning::pile_name(to_id)),
+        40,
+    );
+    let _ = learning::observe(
+        ai_dir,
+        Some(profile_dir),
+        &json!({
+            "kind": "category",
+            "fromCategoryId": from_pile,
+            "toCategoryId": to_id,
+            "fromName": from_name,
+            "toName": to_name,
+            "begunAt": params.get("begunAt").cloned().unwrap_or(Value::Null),
+            "items": [{
+                "messageId": message_id,
+                "accountId": stored_account,
+                "from": stored_from,
+            }],
+        }),
+    );
+
+    let payload = home_payload(ai_dir, profile_dir, cfg, None);
+    host.emit_event("nativeAgent:homeUpdated", payload.clone());
+    ok(payload)
+}
+
+fn sanitize_follow_ups(list: Option<&Value>, message_id: &str) -> Vec<Value> {
+    list.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(4)
+                .filter_map(|item| {
+                    let mid = clip_str(item["messageId"].as_str().unwrap_or(""), 120);
+                    if mid != message_id {
+                        return None;
+                    }
+                    let kind = item["kind"].as_str()?;
+                    let default_label = match kind {
+                        "draft" => "Review reply",
+                        "open" => "Open",
+                        "flag-attachment" => "Attachment",
+                        _ => return None,
+                    };
+                    let raw_label = clip_str(item["label"].as_str().unwrap_or(""), 80);
+                    Some(json!({
+                        "messageId": mid,
+                        "kind": kind,
+                        "label": if raw_label.is_empty() { default_label.to_owned() } else { raw_label },
+                        "body": clip_str(item["body"].as_str().unwrap_or(""), 2000),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn execute_triage(
+    host: &mut dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+    params: &Value,
+) -> Value {
+    let automatic =
+        params["source"].as_str() == Some("open") || params["automatic"].as_bool() == Some(true);
+    if automatic {
+        if let Err(err) = verify_automatic_consent(ai_dir, cfg) {
+            let mut extra = Map::new();
+            extra.insert("accepted".into(), json!(false));
+            extra.insert("reason".into(), json!("consent_required"));
+            extra.insert("errorCode".into(), json!(CONSENT_REQUIRED_CODE));
+            extra.insert("error".into(), json!(err));
+            return home_payload(ai_dir, profile_dir, cfg, Some(extra));
+        }
+    }
+
+    if gate(cfg, profile_dir).is_some() {
+        return home_payload(ai_dir, profile_dir, cfg, None);
+    }
+
+    let brain = BrainStore::load(ai_dir);
+    let categories = &brain.categories;
+    let messages = mailbox::inbox_messages(profile_dir, 24);
+    let updated_at = now_iso();
+
+    if messages.is_empty() {
+        let sections = blank_sections(categories);
+        let mut store = AgentStore::load(ai_dir);
+        store.triage = Some(json!({
+            "reason": "empty",
+            "updatedAt": updated_at,
+            "stale": false,
+            "items": [],
+            "sections": sections,
+        }));
+        store.remember_run(json!({
+            "id": format!("run-{}", Uuid::new_v4().simple()),
+            "kind": "triage",
+            "name": "Inbox triage",
+            "summary": "The inbox cache is empty.",
+            "at": updated_at,
+            "accepted": true,
+        }));
+        let _ = store.save(ai_dir);
+        let payload = home_payload(ai_dir, profile_dir, cfg, None);
+        host.emit_event("nativeAgent:homeUpdated", payload.clone());
+        return payload;
+    }
+
+    let msg_json: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "accountId": m.account_id,
+                "threadId": m.thread_id,
+                "from": m.from,
+                "subject": m.subject,
+                "snippet": m.snippet,
+                "date": m.date,
+                "unread": m.unread,
+                "hasAttachments": m.has_attachments,
+            })
+        })
+        .collect();
+    let user_payload = serde_json::to_string(&json!({
+        "instruction": "Assign each message to one categoryId.",
+        "categories": categories,
+        "writingRules": brain.writing_brief(),
+        "notes": read_memory(ai_dir)["notes"],
+        "messages": msg_json,
+    }))
+    .unwrap_or_default();
+    let prompt = vec![
+        json!({
+            "role": "system",
+            "content": "You triage cached inbox mail into categories. Reply JSON only: {\"items\":[{\"messageId\":string,\"categoryId\":string,\"summary\":string,\"followUps\":[]}]}. Never invent messageIds."
+        }),
+        json!({
+            "role": "user",
+            "content": user_payload
+        }),
+    ];
+
+    match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+        Ok(parsed) => {
+            let mut sections = blank_sections(categories);
+            let mut by_cat: HashMap<String, usize> = HashMap::new();
+            for (idx, sec) in sections.iter().enumerate() {
+                if let Some(id) = sec["id"].as_str() {
+                    by_cat.insert(id.to_owned(), idx);
+                }
+            }
+            let other_idx = sections
+                .iter()
+                .position(|s| {
+                    s["id"].as_str() == Some("other")
+                        || s["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("other"))
+                })
+                .unwrap_or(0);
+            let msg_by_id: BTreeMap<&str, &mailbox::MailboxMessage> =
+                messages.iter().map(|m| (m.id.as_str(), m)).collect();
+            let mut seen = HashSet::new();
+            let mut flat_items = Vec::new();
+
+            for row in parsed["items"].as_array().into_iter().flatten() {
+                let mid = row["messageId"].as_str().unwrap_or("");
+                let Some(m) = msg_by_id.get(mid).copied() else {
+                    continue;
+                };
+                if !seen.insert(m.id.clone()) {
+                    continue;
+                }
+                let cat_idx = row["categoryId"]
+                    .as_str()
+                    .and_then(|cid| by_cat.get(cid).copied())
+                    .unwrap_or(other_idx);
+                let cat_id = sections[cat_idx]["id"]
+                    .as_str()
+                    .unwrap_or("other")
+                    .to_owned();
+                let summary_raw = clip_str(row["summary"].as_str().unwrap_or(""), 280);
+                let summary = if summary_raw.is_empty() {
+                    clip_str(&m.snippet, 280)
+                } else {
+                    summary_raw
+                };
+                let item = json!({
+                    "messageId": m.id,
+                    "accountId": m.account_id,
+                    "threadId": clip_str(&m.thread_id, 120),
+                    "categoryId": cat_id,
+                    "from": m.from,
+                    "subject": m.subject,
+                    "summary": summary,
+                    "date": m.date,
+                    "unread": m.unread,
+                    "hasAttachments": m.has_attachments,
+                    "followUps": sanitize_follow_ups(row.get("followUps"), &m.id),
+                });
+                flat_items.push(item.clone());
+                if let Some(arr) = sections[cat_idx]["items"].as_array_mut() {
+                    arr.push(item);
+                }
+            }
+            for m in &messages {
+                if seen.contains(&m.id) {
+                    continue;
+                }
+                let cat_id = sections[other_idx]["id"]
+                    .as_str()
+                    .unwrap_or("other")
+                    .to_owned();
+                let item = json!({
+                    "messageId": m.id,
+                    "accountId": m.account_id,
+                    "threadId": clip_str(&m.thread_id, 120),
+                    "categoryId": cat_id,
+                    "from": m.from,
+                    "subject": m.subject,
+                    "summary": clip_str(&m.snippet, 280),
+                    "date": m.date,
+                    "unread": m.unread,
+                    "hasAttachments": m.has_attachments,
+                    "followUps": [],
+                });
+                flat_items.push(item.clone());
+                if let Some(arr) = sections[other_idx]["items"].as_array_mut() {
+                    arr.push(item);
+                }
+            }
+
+            let mut store = AgentStore::load(ai_dir);
+            store.triage = Some(json!({
+                "reason": "ready",
+                "updatedAt": updated_at,
+                "stale": false,
+                "items": flat_items,
+                "sections": sections,
+            }));
+            store.remember_run(json!({
+                "id": format!("run-{}", Uuid::new_v4().simple()),
+                "kind": "triage",
+                "name": "Inbox triage",
+                "summary": format!("Sorted {} inbox messages.", flat_items.len()),
+                "at": updated_at,
+                "accepted": true,
+                "sections": sections,
+            }));
+            let _ = store.save(ai_dir);
+            let payload = home_payload(ai_dir, profile_dir, cfg, None);
+            host.emit_event("nativeAgent:homeUpdated", payload.clone());
+            payload
+        }
+        Err(err) => {
+            let mut store = AgentStore::load(ai_dir);
+            store.remember_run(json!({
+                "id": format!("run-{}", Uuid::new_v4().simple()),
+                "kind": "triage",
+                "name": "Inbox triage",
+                "summary": err,
+                "at": now_iso(),
+                "accepted": false,
+            }));
+            let _ = store.save(ai_dir);
+            let mut extra = Map::new();
+            extra.insert("accepted".into(), json!(false));
+            extra.insert("reason".into(), json!("error"));
+            extra.insert("error".into(), json!(err));
+            home_payload(ai_dir, profile_dir, cfg, Some(extra))
+        }
+    }
+}
+
+pub fn triage(
+    host: &mut dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+    params: &Value,
+) -> Value {
+    ok(execute_triage(host, ai_dir, profile_dir, cfg, params))
+}
+
+pub fn history(ai_dir: &Path) -> Value {
+    let store = AgentStore::load(ai_dir);
+    let runs: Vec<Value> = store.runs.into_iter().take(30).collect();
+    ok(json!({ "runs": runs }))
+}
+
+fn route_chat_intent(
+    text: &str,
+    skills: &[Value],
+) -> (&'static str, Option<String>, Option<String>) {
+    let folded = text.trim().to_ascii_lowercase();
+    if matches!(
+        folded.as_str(),
+        "triage" | "triage inbox" | "sort inbox" | "sort my inbox" | "sort the inbox"
+    ) {
+        return ("triage", None, None);
+    }
+    if folded.starts_with("draft a reply") || folded.starts_with("reply to") {
+        return ("draft", None, None);
+    }
+    let contact = address_in(text);
+    for skill in skills {
+        let name = skill["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let sid = skill["id"].as_str().unwrap_or("");
+        if !name.is_empty() && folded.contains(&name) {
+            return (
+                "skill",
+                Some(sid.to_owned()),
+                (!contact.is_empty()).then_some(contact),
+            );
+        }
+    }
+    ("chat", None, None)
+}
+
+pub fn chat(
+    host: &mut dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+    params: &Value,
+) -> Value {
+    let text = clip_str(params["text"].as_str().unwrap_or(""), 2000);
+    if text.is_empty() {
+        return fail("ai-error", "Write a message first.");
+    }
+    let store = AgentStore::load(ai_dir);
+    let skills = list_home_skills(ai_dir, &store);
+    let selected_id = params["skillId"].as_str().unwrap_or("").trim();
+    let selected = (!selected_id.is_empty())
+        .then(|| {
+            skills
+                .iter()
+                .find(|s| s["id"].as_str() == Some(selected_id))
+                .cloned()
+        })
+        .flatten();
+    if !selected_id.is_empty() && selected.is_none() {
+        return fail(
+            "ai-error",
+            "That skill is no longer installed. Refresh Skills before running it.",
+        );
+    }
+
+    let (intent, matched_skill_id, matched_contact) = if let Some(sel) = selected {
+        ("skill", sel["id"].as_str().map(ToOwned::to_owned), None)
+    } else {
+        route_chat_intent(&text, &skills)
+    };
+
+    if let Err(e) = append_chat_turn(
+        ai_dir,
+        json!({ "role": "user", "kind": intent, "text": text }),
+    ) {
+        return fail("ai-error", &e);
+    }
+
+    match intent {
+        "skill" => {
+            let sid = matched_skill_id.unwrap_or_default();
+            let mut skill_params = params.clone();
+            if !skill_params.is_object() {
+                skill_params = json!({});
+            }
+            skill_params["skillId"] = json!(sid);
+            if let Some(c) = matched_contact {
+                skill_params["contactEmail"] = json!(c);
+            }
+            let data = execute_skill(host, ai_dir, profile_dir, cfg, &skill_params).unwrap_or_else(
+                |(_, msg)| json!({ "accepted": false, "skillId": sid, "error": msg }),
+            );
+            let turn_payload = json!({
+                "role": "agent",
+                "kind": "skill",
+                "text": data["text"].as_str().unwrap_or_else(|| data["error"].as_str().unwrap_or("")),
+                "error": data["accepted"].as_bool() == Some(false),
+                "name": data["name"].as_str().unwrap_or(""),
+                "skillId": sid,
+                "note": data["note"].as_str().unwrap_or(""),
+                "sections": data["sections"],
+                "drafts": data["drafts"],
+                "followUps": data["followUps"],
+                "proposals": data["proposals"],
+            });
+            let (turn, turns) = match append_chat_turn(ai_dir, turn_payload) {
+                Ok(pair) => pair,
+                Err(e) => return fail("ai-error", &e),
+            };
+            ok(json!({ "intent": "skill", "turn": turn, "turns": turns, "result": data }))
+        }
+        "triage" => {
+            let triage_data = execute_triage(host, ai_dir, profile_dir, cfg, &json!({}));
+            let turn_payload = json!({
+                "role": "agent",
+                "kind": "triage",
+                "text": triage_data["error"].as_str().filter(|s| !s.is_empty()).unwrap_or("Inbox triage updated."),
+                "error": triage_data["accepted"].as_bool() == Some(false),
+                "triage": triage_data,
+            });
+            let (turn, turns) = match append_chat_turn(ai_dir, turn_payload) {
+                Ok(pair) => pair,
+                Err(e) => return fail("ai-error", &e),
+            };
+            ok(json!({ "intent": "triage", "turn": turn, "turns": turns, "triage": triage_data }))
+        }
+        "draft" => {
+            if let Some((_, err)) = gate(cfg, profile_dir) {
+                let (turn, turns) = append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "draft", "text": err, "error": true }),
+                )
+                .map_err(|e| fail("ai-error", &e))
+                .unwrap_or_else(|v| (v, Vec::new()));
+                return ok(
+                    json!({ "intent": "draft", "turn": turn, "turns": turns, "result": { "accepted": false, "error": err, "drafts": [] } }),
+                );
+            }
+            let mail = mailbox::inbox_messages(profile_dir, 4);
+            let prompt = vec![
+                json!({
+                    "role": "system",
+                    "content": "Draft a short reply for review in compose. Never claim mail was sent. Reply JSON only: {\"to\":string,\"subject\":string,\"body\":string,\"summary\":string}."
+                }),
+                json!({
+                    "role": "user",
+                    "content": serde_json::to_string(&json!({
+                        "instruction": text,
+                        "messages": mail.iter().map(|m| json!({
+                            "id": m.id, "from": m.from, "subject": m.subject, "snippet": m.snippet
+                        })).collect::<Vec<_>>(),
+                    })).unwrap_or_default()
+                }),
+            ];
+            let data = match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+                Ok(parsed) => {
+                    let body = clip_str(parsed["body"].as_str().unwrap_or(""), 2000);
+                    if body.is_empty() {
+                        json!({ "accepted": false, "error": "The model did not return a draft.", "drafts": [] })
+                    } else {
+                        let first = mail.first();
+                        json!({
+                            "accepted": true,
+                            "summary": clip_str(parsed["summary"].as_str().unwrap_or("Draft ready for review in compose."), 400),
+                            "drafts": [{
+                                "messageId": first.map_or("", |m| m.id.as_str()),
+                                "accountId": first.map_or("", |m| m.account_id.as_str()),
+                                "to": clip_str(parsed["to"].as_str().unwrap_or(""), 200),
+                                "subject": clip_str(parsed["subject"].as_str().unwrap_or(""), 200),
+                                "body": body,
+                            }]
+                        })
+                    }
+                }
+                Err(e) => json!({ "accepted": false, "error": e, "drafts": [] }),
+            };
+            let accepted = data["accepted"].as_bool() == Some(true);
+            let (turn, turns) = match append_chat_turn(
+                ai_dir,
+                json!({
+                    "role": "agent",
+                    "kind": "draft",
+                    "text": if accepted { data["summary"].as_str().unwrap_or("") } else { data["error"].as_str().unwrap_or("") },
+                    "error": !accepted,
+                    "drafts": data["drafts"],
+                }),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => return fail("ai-error", &e),
+            };
+            ok(json!({ "intent": "draft", "turn": turn, "turns": turns, "result": data }))
+        }
+        _ => {
+            if !cfg.has_key() {
+                let err = "Choose ChatGPT or add an API key in Morrow Mail -> AI Setup.";
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "chat", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({ "intent": "chat", "turn": turn, "turns": turns }));
+            }
+            let mail: Vec<Value> = mailbox::inbox_messages(profile_dir, 8)
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "from": clip_str(&m.from, 120),
+                        "subject": clip_str(&m.subject, 160),
+                        "snippet": clip_str(&m.snippet, 180),
+                        "date": clip_str(&m.date, 40),
+                    })
+                })
+                .collect();
+            let prompt = vec![
+                json!({
+                    "role": "system",
+                    "content": "You are the local Morrow Mail assistant. Use only the JSON in the user message. Never invent messages, people, or events. Never send mail. Reply in plain text."
+                }),
+                json!({
+                    "role": "user",
+                    "content": serde_json::to_string(&json!({
+                        "memory": read_memory(ai_dir)["notes"],
+                        "question": text,
+                        "messages": mail,
+                    })).unwrap_or_default()
+                }),
+            ];
+            let (reply_text, is_err) = match chat_completions(cfg, prompt, 0.2) {
+                Ok(t) => {
+                    let c = clip_str(&t, 4000);
+                    if c.is_empty() {
+                        (
+                            "I don't have an answer from the cached mail.".to_owned(),
+                            false,
+                        )
+                    } else {
+                        (c, false)
+                    }
+                }
+                Err(e) => (e, true),
+            };
+            let (turn, turns) = match append_chat_turn(
+                ai_dir,
+                json!({ "role": "agent", "kind": "chat", "text": reply_text, "error": is_err }),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => return fail("ai-error", &e),
+            };
+            ok(json!({ "intent": "chat", "turn": turn, "turns": turns }))
+        }
+    }
+}
+
+pub fn chat_history(ai_dir: &Path) -> Value {
+    ok(json!({
+        "turns": read_turns(ai_dir),
+        "memory": read_memory(ai_dir),
+    }))
+}
+
+pub fn chat_show(ai_dir: &Path, params: &Value) -> Value {
+    let run_id = clip_str(params["runId"].as_str().unwrap_or(""), 80);
+    let store = AgentStore::load(ai_dir);
+    let Some(run) = store
+        .runs
+        .iter()
+        .find(|r| r["id"].as_str() == Some(&run_id))
+    else {
+        return fail("ai-error", "That run is not in history.");
+    };
+    let turn_payload = json!({
+        "role": "agent",
+        "kind": run["kind"].as_str().unwrap_or("skill"),
+        "text": run["summary"].as_str().unwrap_or(""),
+        "error": run["accepted"].as_bool() == Some(false),
+        "name": run["name"].as_str().unwrap_or(""),
+        "skillId": run["skillId"].as_str().unwrap_or(""),
+        "note": run["note"].as_str().unwrap_or(""),
+        "sections": run["sections"],
+        "drafts": run["drafts"],
+        "followUps": run["followUps"],
+    });
+    match append_chat_turn(ai_dir, turn_payload) {
+        Ok((turn, turns)) => ok(json!({ "intent": "history", "turn": turn, "turns": turns })),
+        Err(e) => fail("ai-error", &e),
+    }
+}
+
+pub fn memory_get(ai_dir: &Path) -> Value {
+    ok(read_memory(ai_dir))
+}
+
+pub fn memory_set(ai_dir: &Path, params: &Value) -> Value {
+    match write_memory(ai_dir, params["notes"].as_str().unwrap_or("")) {
+        Ok(doc) => ok(doc),
+        Err(e) => fail("ai-error", &e),
+    }
+}
