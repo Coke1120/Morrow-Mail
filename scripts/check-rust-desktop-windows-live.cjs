@@ -393,6 +393,24 @@ function checkWindowsLive() {
         assert.notEqual(badDefaultLink.status, 0, "Expected junction MORROW_USER_DATA to be rejected");
         fs.rmSync(defaultLink, { recursive: true, force: true });
 
+        const defaultCanon = fs.realpathSync.native(defaultProfile);
+        const defaultSwapStaging = path.join(defaultCanon, ".morrow-update-0.9.9");
+        const defaultSwapBackup = path.join(defaultSwapStaging, "previous.app");
+        const defaultSwapTarget = path.join(defaultCanon, "app-target");
+        fs.mkdirSync(defaultSwapBackup, { recursive: true });
+        fs.writeFileSync(path.join(defaultSwapBackup, "sentinel.txt"), "restored-win-default-live", "utf8");
+        fs.writeFileSync(
+          path.join(defaultSwapStaging, "journal.json"),
+          JSON.stringify({
+            state: "swapping",
+            version: "0.9.9",
+            target: defaultSwapTarget,
+            sha256: "0".repeat(64),
+            size: 128,
+          }),
+          "utf8",
+        );
+
         run(
           binary,
           [root, "--default-live-smoke"],
@@ -407,6 +425,11 @@ function checkWindowsLive() {
         );
         assert.equal(sha256(defaultMailDb), beforeDefaultMailSha, "Default live smoke must leave mail.sqlite untouched");
         assert.equal(sha256(defaultTemplatesDb), beforeDefaultTemplatesSha, "Default live smoke must leave templates.sqlite untouched");
+        assert.equal(
+          fs.readFileSync(path.join(defaultSwapTarget, "sentinel.txt"), "utf8"),
+          "restored-win-default-live",
+          "Interrupted swap backup was not restored on default live startup",
+        );
       } finally {
         if (fs.existsSync(defaultLink)) fs.rmSync(defaultLink, { recursive: true, force: true, maxRetries: 3 });
         fs.rmSync(defaultProfile, { recursive: true, force: true, maxRetries: 3 });

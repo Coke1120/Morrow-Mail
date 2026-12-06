@@ -79,6 +79,28 @@ function seedSyntheticSmokeProfile(profileDir) {
       { encoding: "utf8", mode: 0o600 },
     );
   }
+  if (process.platform === "win32") {
+    const canonProfile = fs.realpathSync.native(profileDir);
+    const swapStaging = path.join(canonProfile, ".morrow-update-0.9.9");
+    const journalPath = path.join(swapStaging, "journal.json");
+    if (!fs.existsSync(journalPath)) {
+      const swapBackup = path.join(swapStaging, "previous.app");
+      const swapTarget = path.join(canonProfile, "app-target");
+      fs.mkdirSync(swapBackup, { recursive: true });
+      fs.writeFileSync(path.join(swapBackup, "sentinel.txt"), "restored-start-rust-smoke", "utf8");
+      fs.writeFileSync(
+        journalPath,
+        JSON.stringify({
+          state: "swapping",
+          version: "0.9.9",
+          target: swapTarget,
+          sha256: "0".repeat(64),
+          size: 128,
+        }),
+        "utf8",
+      );
+    }
+  }
   if (fs.existsSync(mailDbPath)) return;
 
   const zipHex = minimalZipHex();

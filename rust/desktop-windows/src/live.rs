@@ -676,7 +676,7 @@ impl LiveProfile {
         self.core.effects.external_urls = sink;
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(test)]
     pub fn smoke_external_urls(&self) -> &[String] {
         self.core.smoke_external_urls()
     }
