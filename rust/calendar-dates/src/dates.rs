@@ -30,7 +30,13 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(y) { 29 } else { 28 },
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
         _ => 0,
     }
 }
@@ -83,10 +89,48 @@ pub fn month_window(time_min: &str, time_max: &str) -> Option<(String, String)> 
     Some((format_iso_ms(start)?, format_iso_ms(end)?))
 }
 
-/// Parse an ISO 8601 / ECMAScript date-time string using the system timezone for
+fn read_tzif_path(path: &std::path::Path, name: &str) -> Option<TimeZone> {
+    let bytes = std::fs::read(path).ok()?;
+    TimeZone::tzif(name, &bytes).ok()
+}
+
+/// Resolve the host local timezone without relying on `jiff/tz-system` or an external tzdb.
+pub fn local_timezone() -> TimeZone {
+    if let Ok(raw_tz) = std::env::var("TZ") {
+        let tz = raw_tz.trim();
+        if !tz.is_empty() {
+            let clean = tz.strip_prefix(':').unwrap_or(tz);
+            if !clean.contains("..") {
+                let candidates = if clean.starts_with('/') {
+                    vec![std::path::PathBuf::from(clean)]
+                } else {
+                    vec![
+                        std::path::Path::new("/usr/share/zoneinfo").join(clean),
+                        std::path::Path::new("/var/db/timezone/zoneinfo").join(clean),
+                    ]
+                };
+                for path in candidates {
+                    if let Some(zone) = read_tzif_path(&path, clean) {
+                        return zone;
+                    }
+                }
+            }
+            if let Ok(zone) = TimeZone::posix(tz) {
+                return zone;
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Some(zone) = read_tzif_path(std::path::Path::new("/etc/localtime"), "localtime") {
+        return zone;
+    }
+    TimeZone::UTC
+}
+
+/// Parse an ISO 8601 / ECMAScript date-time string using the host local timezone for
 /// local timestamps without an explicit offset.
 pub fn parse_ecmascript_date(input: &str) -> Option<i64> {
-    parse_ecmascript_date_in_tz(input, &TimeZone::system())
+    parse_ecmascript_date_in_tz(input, &local_timezone())
 }
 
 /// Parse an ISO 8601 / ECMAScript date-time string using an explicit `jiff::tz::TimeZone`
@@ -118,9 +162,7 @@ pub fn parse_ecmascript_date_in_tz(input: &str, tz: &TimeZone) -> Option<i64> {
         + i64::from(minute) * 60_000
         + i64::from(second) * 1000
         + i64::from(milli);
-    let wall_utc_ms = day_index
-        .checked_mul(MS_PER_DAY)?
-        .checked_add(time_ms)?;
+    let wall_utc_ms = day_index.checked_mul(MS_PER_DAY)?.checked_add(time_ms)?;
 
     if let Some(offset) = offset_secs {
         let fixed = FixedOffset::east_opt(offset)?;
@@ -131,11 +173,7 @@ pub fn parse_ecmascript_date_in_tz(input: &str, tz: &TimeZone) -> Option<i64> {
     let (eff_year, eff_month, eff_day) = civil_from_days(day_index);
     if let (Ok(y32), Some(nd)) = (
         i32::try_from(eff_year),
-        NaiveDate::from_ymd_opt(
-            i32::try_from(eff_year).unwrap_or(0),
-            eff_month,
-            eff_day,
-        ),
+        NaiveDate::from_ymd_opt(i32::try_from(eff_year).unwrap_or(0), eff_month, eff_day),
     ) {
         let _ = y32;
         let naive_time = NaiveTime::from_hms_milli_opt(hour, minute, second, milli)?;
@@ -202,9 +240,7 @@ fn parse_iso_date(s: &str) -> Option<(i32, u32, u32, bool)> {
     let Some(day_str) = parts.next() else {
         return Some((year, month, 1, false));
     };
-    if parts.next().is_some()
-        || day_str.len() != 2
-        || !day_str.bytes().all(|b| b.is_ascii_digit())
+    if parts.next().is_some() || day_str.len() != 2 || !day_str.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
@@ -413,5 +449,8 @@ mod tests {
             format_iso_ms(ECMA_MAX_MS),
             Some("+275760-09-13T00:00:00.000Z".to_owned())
         );
+        // `local_timezone()` resolves without panicking or calling `TimeZone::system()`.
+        let local_tz = local_timezone();
+        assert!(parse_ecmascript_date_in_tz("2026-06-01T12:00:00", &local_tz).is_some());
     }
 }
