@@ -537,6 +537,7 @@ pub fn execute_unsubscribe(
     email_id: &str,
     confirmed: bool,
     allow_loopback_url: bool,
+    open_external: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<Value, UnsubscribeError> {
     let initial = load_source(profile_dir, account_id, email_id)?;
     let initial_raw = resolve_raw_bytes(profile_dir, &initial);
@@ -632,6 +633,15 @@ pub fn execute_unsubscribe(
         .ok_or(UnsubscribeError::Unavailable(
             "This message has no supported unsubscribe option.",
         ))?;
+    if open_external(web_url).is_err() {
+        return Ok(json!({
+            "status": "uncertain",
+            "url": web_url,
+            "secure": web_url.starts_with("https:"),
+            "fallbackReason": fallback_reason,
+            "message": "The browser may have opened. Check it before trying again; unsubscribe completion is not confirmed."
+        }));
+    }
     Ok(json!({
         "status": "opened",
         "url": web_url,

@@ -1,13 +1,14 @@
 use morrow_ipc_dispatcher::{
     domain::{error_envelope, wrap_live_result},
     spoke::SpokeHost,
+    Window,
 };
 use serde_json::Value;
 
 use crate::actions::{handle_action, StateError};
 
-/// Handles all 14 mailbox state IPC channels.
-/// Returns `None` when the channel belongs elsewhere.
+/// Handles all 14 mailbox state IPC channels with window isolation and fail-closed admission.
+/// Returns `None` when the channel belongs elsewhere or comes from a non-mail window.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
     if !matches!(
         channel,
@@ -29,6 +30,18 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         return None;
     }
 
+    match host.window() {
+        Window::Main => {}
+        Window::Reader => {
+            if let Err(StateError { code, message }) = check_reader_scope(host, channel, payload) {
+                return Some(wrap_live_result(Err(error_envelope(code, &message))));
+            }
+        }
+        Window::Compose | Window::Translate | Window::AiSetup | Window::ReceiptPdf => {
+            return None;
+        }
+    }
+
     let Some(profile_dir) = host.profile_dir().map(|p| p.to_path_buf()) else {
         return Some(wrap_live_result(Err(error_envelope(
             "mail_not_ready",
@@ -45,6 +58,62 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
     Some(wrap_live_result(result.map_err(
         |StateError { code, message }| error_envelope(code, &message),
     )))
+}
+
+fn check_reader_scope(
+    host: &dyn SpokeHost,
+    channel: &str,
+    payload: &Value,
+) -> Result<(), StateError> {
+    if !matches!(
+        channel,
+        "mail:markRead"
+            | "mail:toggleStar"
+            | "mail:archive"
+            | "mail:delete"
+            | "mail:moveToFolder"
+            | "mail:snoozeThread"
+            | "mail:unsnoozeThread"
+    ) {
+        return Err(StateError::new("invalid", "Unsupported window."));
+    }
+    let Some(seed) = host.reader_seed() else {
+        return Err(StateError::new("invalid", "Reader window is not bound."));
+    };
+    let seed_account = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let seed_message = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+    if seed_account.is_empty() || seed_message.is_empty() {
+        return Err(StateError::new("invalid", "Reader window is not bound."));
+    }
+    if let Some(req_acc) = payload.get("accountId").and_then(Value::as_str) {
+        if req_acc != seed_account {
+            return Err(StateError::new(
+                "invalid",
+                "Action does not belong to this reader.",
+            ));
+        }
+    }
+    if matches!(channel, "mail:snoozeThread" | "mail:unsnoozeThread") {
+        let req_acc = payload
+            .get("accountId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if req_acc != seed_account {
+            return Err(StateError::new(
+                "invalid",
+                "Action does not belong to this reader.",
+            ));
+        }
+        return Ok(());
+    }
+    let req_msg = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
+    if req_msg != seed_message {
+        return Err(StateError::new(
+            "invalid",
+            "Action does not belong to this reader.",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -263,5 +332,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unsnooze["value"]["success"], true);
+
+        // Destructive/state channels fail closed on empty {} payload (smoke boundary contract)
+        for empty_ch in [
+            "mail:delete",
+            "mail:archive",
+            "mail:markRead",
+            "mail:toggleStar",
+            "mail:deleteBatch",
+            "mail:undoRemoval",
+            "mail:snoozeThread",
+            "mail:unsnoozeThread",
+        ] {
+            let res = dispatch(&mut host, empty_ch, &json!({})).unwrap();
+            assert_eq!(
+                res["value"]["success"], false,
+                "expected fail closed on {empty_ch} {{}}"
+            );
+        }
+
+        // Window isolation: non-Main/Reader windows return None; Reader rejects cross-message/batch
+        let mut ai_host = StubWindowHost {
+            dir: host.dir.clone(),
+            win: Window::AiSetup,
+            seed: None,
+        };
+        assert!(dispatch(&mut ai_host, "mail:delete", &json!({ "emailId": "m_uid0" })).is_none());
+        let mut reader_host = StubWindowHost {
+            dir: host.dir.clone(),
+            win: Window::Reader,
+            seed: Some(json!({ "accountId": "a1", "messageId": "m_uid0" })),
+        };
+        let cross_del = dispatch(
+            &mut reader_host,
+            "mail:delete",
+            &json!({ "emailId": "m_uid5" }),
+        )
+        .unwrap();
+        assert_eq!(cross_del["value"]["success"], false);
+    }
+
+    struct StubWindowHost {
+        dir: PathBuf,
+        win: Window,
+        seed: Option<Value>,
+    }
+
+    impl SpokeHost for StubWindowHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> Window {
+            self.win
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            self.seed.as_ref()
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
     }
 }

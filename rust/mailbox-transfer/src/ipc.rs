@@ -1,6 +1,7 @@
 use morrow_ipc_dispatcher::{
     domain::{error_envelope, wrap_live_result},
     spoke::SpokeHost,
+    Window,
 };
 use serde_json::Value;
 
@@ -11,9 +12,67 @@ use crate::ops::{
     handle_rename_provider_folder, OpError,
 };
 
-/// Handles all 11 mailbox transfer & folder management IPC channels.
-/// Returns `None` when the channel belongs elsewhere.
+/// Handles all 11 mailbox transfer & folder management IPC channels with strict window isolation.
+/// Returns `None` when the channel belongs elsewhere or comes from a non-mail window.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    if !matches!(
+        channel,
+        "mail:deleteProviderFolder"
+            | "mail:listProviderFolders"
+            | "mail:createProviderFolder"
+            | "mail:renameProviderFolder"
+            | "mail:moveProviderFolder"
+            | "mail:folderManagement"
+            | "mail:moveFolder"
+            | "mail:modifyMessageLabels"
+            | "mail:moveProviderMessage"
+            | "mail:crossMailboxCopy"
+            | "mail:crossMailboxMove"
+    ) {
+        return None;
+    }
+
+    match host.window() {
+        Window::Main => {}
+        Window::Reader => {
+            if !matches!(
+                channel,
+                "mail:modifyMessageLabels" | "mail:moveProviderMessage"
+            ) {
+                return Some(wrap_live_result(Err(error_envelope(
+                    "invalid",
+                    "Unsupported window.",
+                ))));
+            }
+            let Some(seed) = host.reader_seed() else {
+                return Some(wrap_live_result(Err(error_envelope(
+                    "invalid",
+                    "Reader window is not bound.",
+                ))));
+            };
+            let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+            let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+            let req_msg = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
+            if seed_acc.is_empty() || seed_msg.is_empty() || req_msg != seed_msg {
+                return Some(wrap_live_result(Err(error_envelope(
+                    "invalid",
+                    "Action does not belong to this reader.",
+                ))));
+            }
+            if let Some(req_acc) = payload.get("accountId").and_then(Value::as_str) {
+                if req_acc != seed_acc {
+                    return Some(wrap_live_result(Err(error_envelope(
+                        "invalid",
+                        "Action does not belong to this reader.",
+                    ))));
+                }
+            }
+        }
+        Window::Compose | Window::Translate | Window::AiSetup | Window::ReceiptPdf => {
+            return None;
+        }
+    }
+
     match channel {
         "mail:deleteProviderFolder" => Some(wrap_live_result(Err(error_envelope(
             "unsupported",
@@ -488,5 +547,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mv_folder["value"]["data"]["id"], "Archive/Projects");
+
+        // Window isolation: non-Main/Reader windows return None
+        struct WindowStub(PathBuf, Window);
+        impl SpokeHost for WindowStub {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.0)
+            }
+            fn window(&self) -> Window {
+                self.1
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _ch: &str, _p: Value) {}
+            fn read_secret(&self, _a: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _a: &str, _s: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _a: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _s: &str, _m: &str) {}
+        }
+        let mut comp = WindowStub(host.dir.clone(), Window::Compose);
+        assert!(dispatch(&mut comp, "mail:crossMailboxCopy", &json!({})).is_none());
     }
 }

@@ -1,16 +1,42 @@
 use morrow_ipc_dispatcher::{
     domain::{error_envelope, wrap_live_result},
     spoke::SpokeHost,
+    Window,
 };
 use serde_json::{json, Value};
 
 use crate::unsubscribe::{execute_unsubscribe, UnsubscribeError};
 
 /// Handles IPC channels owned by `morrow-mail-protocol-parse`.
-/// Returns `None` when the channel belongs elsewhere.
+/// Returns `None` when the channel belongs elsewhere or comes from a non-mail window.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
     if channel != "mail:unsubscribe" {
         return None;
+    }
+    if !matches!(host.window(), Window::Main | Window::Reader) {
+        return None;
+    }
+    if host.window() == Window::Reader {
+        let Some(seed) = host.reader_seed() else {
+            return Some(wrap_live_result(Err(error_envelope(
+                "invalid",
+                "Reader window is not bound.",
+            ))));
+        };
+        let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+        let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+        let req_acc = payload
+            .get("accountId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let req_msg = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
+        if seed_acc.is_empty() || seed_msg.is_empty() || req_acc != seed_acc || req_msg != seed_msg
+        {
+            return Some(wrap_live_result(Err(error_envelope(
+                "invalid",
+                "Action does not belong to this reader.",
+            ))));
+        }
     }
     Some(handle_unsubscribe(host, payload, false))
 }
@@ -52,18 +78,19 @@ pub(crate) fn handle_unsubscribe(
         .get("confirmed")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let Some(profile_dir) = host.profile_dir() else {
+    let Some(profile_dir) = host.profile_dir().map(|p| p.to_path_buf()) else {
         return wrap_live_result(Err(error_envelope(
             "unsubscribe",
             "The unsubscribe action could not be prepared. No automatic retry was made.",
         )));
     };
     match execute_unsubscribe(
-        profile_dir,
+        &profile_dir,
         account_id,
         email_id,
         confirmed,
         allow_loopback_url,
+        &mut |url| host.open_external_url(url),
     ) {
         Ok(outcome) => wrap_live_result(Ok(outcome)),
         Err(UnsubscribeError::Unavailable(msg)) => wrap_live_result(Ok(json!({
@@ -98,6 +125,8 @@ mod tests {
     struct TestHost {
         dir: PathBuf,
         events: Vec<(String, Value)>,
+        opened_urls: Vec<String>,
+        open_external_result: Result<(), String>,
     }
 
     impl TestHost {
@@ -112,6 +141,8 @@ mod tests {
             Self {
                 dir,
                 events: Vec::new(),
+                opened_urls: Vec::new(),
+                open_external_result: Ok(()),
             }
         }
     }
@@ -145,6 +176,10 @@ mod tests {
             Ok(false)
         }
         fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn open_external_url(&mut self, url: &str) -> Result<(), String> {
+            self.opened_urls.push(url.to_string());
+            self.open_external_result.clone()
+        }
     }
 
     fn base64_encode(bytes: &[u8]) -> String {
@@ -357,5 +392,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spoofed["value"]["data"]["status"], "unavailable");
+
+        // Window isolation: non-Main/Reader windows return None
+        struct NonMailHost(PathBuf);
+        impl SpokeHost for NonMailHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.0)
+            }
+            fn window(&self) -> Window {
+                Window::AiSetup
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _ch: &str, _p: Value) {}
+            fn read_secret(&self, _a: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _a: &str, _s: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _a: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _s: &str, _m: &str) {}
+        }
+        let mut nm = NonMailHost(host.dir.clone());
+        assert!(dispatch(
+            &mut nm,
+            "mail:unsubscribe",
+            &json!({ "accountId": "acc-1", "emailId": "msg-302" })
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn web_fallback_calls_open_external_url_and_maps_error_to_uncertain() {
+        let mut host = TestHost::new("web-fallback");
+        let web_url = "https://unsubscribe.example.com/exit?token=abc";
+        let raw_mail = format!(
+            "From: list@example.com\r\nList-Unsubscribe: <{web_url}>\r\n\r\nUnsubscribe body\r\n"
+        );
+        fs::write(
+            host.dir.join("unsubscribe-sources/msg-web.json"),
+            serde_json::to_vec(&json!({
+                "accountId": "acc-1",
+                "emailId": "msg-web",
+                "accountEmail": "me@example.com",
+                "sender": "list@example.com",
+                "identity": "id-web",
+                "rawMessage": raw_mail,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let opened = dispatch(
+            &mut host,
+            "mail:unsubscribe",
+            &json!({ "accountId": "acc-1", "emailId": "msg-web" }),
+        )
+        .unwrap();
+        assert_eq!(opened["value"]["success"], true);
+        assert_eq!(opened["value"]["data"]["status"], "opened");
+        assert_eq!(opened["value"]["data"]["url"], web_url);
+        assert_eq!(host.opened_urls, vec![web_url.to_string()]);
+
+        host.open_external_result = Err("browser open failed".to_string());
+        let uncertain = dispatch(
+            &mut host,
+            "mail:unsubscribe",
+            &json!({ "accountId": "acc-1", "emailId": "msg-web" }),
+        )
+        .unwrap();
+        assert_eq!(uncertain["value"]["success"], true);
+        assert_eq!(uncertain["value"]["data"]["status"], "uncertain");
+        assert_eq!(uncertain["value"]["data"]["url"], web_url);
+        assert_eq!(
+            host.opened_urls,
+            vec![web_url.to_string(), web_url.to_string()]
+        );
     }
 }

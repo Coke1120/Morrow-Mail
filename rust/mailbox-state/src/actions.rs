@@ -84,7 +84,7 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
+fn open_mail_db_raw(profile_dir: &Path, flags: OpenFlags) -> Result<Connection, StateError> {
     let path = profile_dir.join("mail.sqlite");
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -99,13 +99,25 @@ fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
             "Local mail is still opening. Try again when the mailbox is ready.",
         ));
     }
-    let conn = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|_| StateError::new("mail_db", "Synthetic database could not be opened."))?;
+    let conn = Connection::open_with_flags(&path, flags)
+        .map_err(|_| StateError::new("mail_db", "Synthetic database could not be opened."))?;
     let _ = conn.pragma_update(None, "busy_timeout", 2500);
     let _ = conn.pragma_update(None, "trusted_schema", false);
+    Ok(conn)
+}
+
+fn open_ro_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
+    open_mail_db_raw(
+        profile_dir,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
+fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
+    let conn = open_mail_db_raw(
+        profile_dir,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS snooze (
             account_id TEXT NOT NULL,
@@ -772,7 +784,8 @@ fn remember_move_op(
 }
 
 fn accept_all(
-    conn: &Connection,
+    profile_dir: &Path,
+    ro_conn: &Connection,
     commands: Vec<Command>,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Value {
@@ -781,8 +794,10 @@ fn accept_all(
     let mut outcomes = Vec::new();
     let mut stopped = false;
     let mut gmail_seen = HashSet::new();
+    let mut rw_conn: Option<Connection> = None;
 
     for cmd in commands {
+        let conn = rw_conn.as_ref().unwrap_or(ro_conn);
         if let Ok(Some(row)) = load_message(conn, &cmd.message_id) {
             let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
             if cmd.error.is_none()
@@ -862,6 +877,23 @@ fn accept_all(
         let open = actions
             .into_iter()
             .find(|a| matches!(a.phase.as_str(), "accepted" | "publishing"));
+
+        if rw_conn.is_none() {
+            match open_rw_mail_db(profile_dir) {
+                Ok(opened) => rw_conn = Some(opened),
+                Err(err) => {
+                    stopped = true;
+                    outcomes.push(json!({
+                        "id": cmd.message_id,
+                        "status": "failed",
+                        "error": err.message,
+                        "kind": kind,
+                    }));
+                    continue;
+                }
+            }
+        }
+        let conn = rw_conn.as_ref().expect("rw_conn opened");
 
         if let Some(open_row) = open {
             if open_row.phase == "accepted"
@@ -1039,70 +1071,72 @@ pub fn handle_action(
     payload: &Value,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, StateError> {
-    let conn = open_rw_mail_db(profile_dir)?;
+    let conn = open_ro_mail_db(profile_dir)?;
     let single = !channel.ends_with("Batch") && !channel.starts_with("mail:thread");
     let _ = single;
 
     match channel {
-        "mail:snoozeThread" => handle_snooze(&conn, payload, emit),
-        "mail:unsnoozeThread" => handle_unsnooze(&conn, payload, emit),
+        "mail:snoozeThread" => handle_snooze(profile_dir, payload, emit),
+        "mail:unsnoozeThread" => handle_unsnooze(profile_dir, payload, emit),
         "mail:markRead" | "mail:markReadBatch" => {
             if channel == "mail:markReadBatch"
                 && payload.get("restoreRead").and_then(Value::as_bool) == Some(true)
             {
+                let items = payload
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| StateError::new("invalid", "Missing messages to restore."))?;
                 let mut commands = Vec::new();
-                if let Some(items) = payload.get("items").and_then(Value::as_array) {
-                    for item in items {
-                        let Some(id) = item
-                            .get("emailId")
-                            .or_else(|| item.get("id"))
-                            .and_then(Value::as_str)
-                        else {
-                            continue;
-                        };
-                        let Ok(Some(row)) = load_message(&conn, id) else {
-                            continue;
-                        };
-                        if let Some(acc) = item.get("accountId").and_then(Value::as_str) {
-                            if row.account_id != acc {
-                                continue;
-                            }
-                        }
-                        let Some(gen) = item.get("generation").and_then(Value::as_i64) else {
-                            continue;
-                        };
-                        if !can_restore_read(&conn, &row, gen) {
+                for item in items {
+                    let Some(id) = item
+                        .get("emailId")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let Ok(Some(row)) = load_message(&conn, id) else {
+                        continue;
+                    };
+                    if let Some(acc) = item.get("accountId").and_then(Value::as_str) {
+                        if row.account_id != acc {
                             continue;
                         }
-                        commands.push(Command {
-                            message_id: id.to_string(),
-                            op_id: None,
-                            error: None,
-                            intent: json!({ "kind": "read", "unread": 1 }),
-                            source: None,
-                            stop_batch: true,
-                        });
                     }
+                    let Some(gen) = item.get("generation").and_then(Value::as_i64) else {
+                        continue;
+                    };
+                    if !can_restore_read(&conn, &row, gen) {
+                        continue;
+                    }
+                    commands.push(Command {
+                        message_id: id.to_string(),
+                        op_id: None,
+                        error: None,
+                        intent: json!({ "kind": "read", "unread": 1 }),
+                        source: None,
+                        stop_batch: true,
+                    });
                 }
-                return Ok(accept_all(&conn, commands, emit));
+                return Ok(accept_all(profile_dir, &conn, commands, emit));
             }
-            if channel == "mail:markRead"
-                && payload.get("isRead").and_then(Value::as_bool).is_none()
-            {
-                return Ok(json!({ "pending": [], "outcomes": [], "opIds": [] }));
-            }
-            let is_read = if channel == "mail:markRead" {
-                payload["isRead"].as_bool().unwrap()
-            } else {
-                payload.get("isRead").and_then(Value::as_bool) != Some(false)
-            };
             if channel == "mail:markRead" {
-                let Some(id) = payload.get("emailId").and_then(Value::as_str) else {
+                let Some(id) = payload
+                    .get("emailId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
                     return Err(StateError::new(
                         "email-gone",
                         "That message is no longer in the mailbox.",
                     ));
                 };
+                if payload.get("isRead").and_then(Value::as_bool).is_none() {
+                    return Err(StateError::new(
+                        "flags",
+                        "Read state needs a true or false value.",
+                    ));
+                }
                 if load_message(&conn, id)?.is_none() {
                     return Err(StateError::new(
                         "email-gone",
@@ -1110,7 +1144,18 @@ pub fn handle_action(
                     ));
                 }
             }
+            let is_read = if channel == "mail:markRead" {
+                payload["isRead"].as_bool().unwrap()
+            } else {
+                payload
+                    .get("isRead")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            };
             let ids = ids_from(&conn, channel, payload);
+            if ids.is_empty() {
+                return Err(StateError::new("invalid", "Select at least one message."));
+            }
             let unread = if is_read { 0 } else { 1 };
             let commands = ids
                 .into_iter()
@@ -1123,11 +1168,15 @@ pub fn handle_action(
                     stop_batch: true,
                 })
                 .collect();
-            Ok(accept_all(&conn, commands, emit))
+            Ok(accept_all(profile_dir, &conn, commands, emit))
         }
         "mail:toggleStar" | "mail:toggleStarBatch" => {
             if channel == "mail:toggleStar" {
-                let Some(id) = payload.get("emailId").and_then(Value::as_str) else {
+                let Some(id) = payload
+                    .get("emailId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
                     return Err(StateError::new(
                         "email-gone",
                         "That message is no longer in the mailbox.",
@@ -1139,15 +1188,15 @@ pub fn handle_action(
                         "That message is no longer in the mailbox.",
                     ));
                 }
-                if payload.get("isStarred").and_then(Value::as_bool).is_none() {
-                    return Err(StateError::new(
-                        "flags",
-                        "Star needs a true or false value.",
-                    ));
-                }
             }
-            let starred = payload.get("isStarred").and_then(Value::as_bool) == Some(true);
+            let starred = payload
+                .get("isStarred")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| StateError::new("flags", "Star needs a true or false value."))?;
             let ids = ids_from(&conn, channel, payload);
+            if ids.is_empty() {
+                return Err(StateError::new("invalid", "Select at least one message."));
+            }
             let commands = ids
                 .into_iter()
                 .map(|message_id| Command {
@@ -1159,7 +1208,7 @@ pub fn handle_action(
                     stop_batch: true,
                 })
                 .collect();
-            let mut data = accept_all(&conn, commands, emit);
+            let mut data = accept_all(profile_dir, &conn, commands, emit);
             if channel == "mail:toggleStar" {
                 data["isStarred"] = json!(starred);
             }
@@ -1172,15 +1221,44 @@ pub fn handle_action(
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
                         .map(String::from)
                         .collect()
                 })
                 .unwrap_or_default();
+            if op_ids.is_empty() {
+                return Err(StateError::new("invalid", "No operation to undo."));
+            }
             let commands = undo_commands(&conn, &op_ids);
-            Ok(accept_all(&conn, commands, emit))
+            Ok(accept_all(profile_dir, &conn, commands, emit))
         }
         "mail:archive" | "mail:archiveBatch" | "mail:threadArchive" | "mail:delete"
         | "mail:deleteBatch" | "mail:threadTrash" | "mail:moveToFolder" => {
+            if matches!(
+                channel,
+                "mail:archive" | "mail:delete" | "mail:moveToFolder"
+            ) && payload
+                .get("emailId")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err(StateError::new(
+                    "email-gone",
+                    "That message is no longer in the mailbox.",
+                ));
+            }
+            if matches!(channel, "mail:threadArchive" | "mail:threadTrash")
+                && (payload
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                    || payload
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty))
+            {
+                return Err(StateError::new("invalid", "Missing thread."));
+            }
             if channel == "mail:moveToFolder" {
                 let target = payload
                     .get("targetFolderId")
@@ -1238,7 +1316,7 @@ pub fn handle_action(
 
             let ids = ids_from(&conn, channel, payload);
             if ids.is_empty() {
-                return Ok(json!({ "pending": [], "outcomes": [], "opIds": [] }));
+                return Err(StateError::new("invalid", "Select at least one message."));
             }
             if payload.get("moveToTrashOnly").and_then(Value::as_bool) == Some(true) {
                 if !matches!(
@@ -1303,14 +1381,14 @@ pub fn handle_action(
                 .into_iter()
                 .map(|id| build_remove_command(&conn, &id, well, target_path, permanent))
                 .collect();
-            Ok(accept_all(&conn, commands, emit))
+            Ok(accept_all(profile_dir, &conn, commands, emit))
         }
         _ => Err(StateError::new("unsupported", "Unsupported channel.")),
     }
 }
 
 fn handle_snooze(
-    conn: &Connection,
+    profile_dir: &Path,
     payload: &Value,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, StateError> {
@@ -1348,6 +1426,7 @@ fn handle_snooze(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
     let iso = format_iso8601_millis(when);
+    let conn = open_rw_mail_db(profile_dir)?;
     conn.execute(
         "INSERT OR REPLACE INTO snooze (account_id, thread_id, until_iso) VALUES (?1, ?2, ?3)",
         params![account_id, thread_id, iso],
@@ -1358,19 +1437,25 @@ fn handle_snooze(
 }
 
 fn handle_unsnooze(
-    conn: &Connection,
+    profile_dir: &Path,
     payload: &Value,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, StateError> {
-    if let (Some(account_id), Some(thread_id)) = (
-        payload.get("accountId").and_then(Value::as_str),
-        payload.get("threadId").and_then(Value::as_str),
-    ) {
-        let _ = conn.execute(
-            "DELETE FROM snooze WHERE account_id = ?1 AND thread_id = ?2",
-            params![account_id, thread_id],
-        );
-    }
+    let account_id = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
+    let conn = open_rw_mail_db(profile_dir)?;
+    let _ = conn.execute(
+        "DELETE FROM snooze WHERE account_id = ?1 AND thread_id = ?2",
+        params![account_id, thread_id],
+    );
     emit("mail:accountsUpdated", json!({ "source": "local" }));
     Ok(Value::Bool(true))
 }
@@ -1449,4 +1534,84 @@ pub fn format_iso8601_millis(epoch_ms: i64) -> String {
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{ms:03}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn fail_closed_and_rejected_actions_do_not_modify_mail_sqlite() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-state-ro-test-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, kind TEXT);
+                 CREATE TABLE folders (account_id TEXT, path TEXT, well_known TEXT);
+                 CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT,
+                    folder_path TEXT,
+                    thread_id TEXT,
+                    uid INTEGER,
+                    uid_validity INTEGER,
+                    gmail_id TEXT,
+                    rfc_message_id TEXT,
+                    is_read INTEGER,
+                    is_starred INTEGER,
+                    is_draft INTEGER
+                 );",
+            )
+            .unwrap();
+        }
+        let before = fs::read(&db_path).unwrap();
+
+        let empty = json!({});
+        let channels = [
+            "mail:delete",
+            "mail:deleteBatch",
+            "mail:archive",
+            "mail:archiveBatch",
+            "mail:threadArchive",
+            "mail:threadTrash",
+            "mail:moveToFolder",
+            "mail:markRead",
+            "mail:markReadBatch",
+            "mail:toggleStar",
+            "mail:toggleStarBatch",
+            "mail:snoozeThread",
+            "mail:unsnoozeThread",
+            "mail:undoRemoval",
+            "mail:unsupported",
+        ];
+        for ch in channels {
+            let _ = handle_action(&dir, ch, &empty, &mut |_, _| {});
+        }
+        let _ = handle_action(
+            &dir,
+            "mail:delete",
+            &json!({ "emailId": "nonexistent-msg-id" }),
+            &mut |_, _| {},
+        );
+        let _ = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "opIds": ["missing-op"] }),
+            &mut |_, _| {},
+        );
+
+        let after = fs::read(&db_path).unwrap();
+        assert_eq!(
+            before, after,
+            "fail-closed calls must leave mail.sqlite untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
