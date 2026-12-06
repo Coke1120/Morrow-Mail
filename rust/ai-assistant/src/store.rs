@@ -2,13 +2,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs, io,
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_CUSTOM_SKILLS: usize = 40;
 pub const MAX_SKILL_NAME: usize = 80;
 pub const MAX_SKILL_DESCRIPTION: usize = 240;
@@ -293,10 +295,108 @@ pub fn address_in(value: &str) -> String {
     String::new()
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Open a regular file without following symlinks/reparse points or hardlink aliases.
+pub fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        let pmeta = fs::symlink_metadata(parent)?;
+        if is_reparse_or_symlink(&pmeta) || !pmeta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing non-regular or redirected parent directory",
+            ));
+        }
+    }
+    let lmeta = fs::symlink_metadata(path)?;
+    if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing symlink or non-regular file",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0o100000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if is_reparse_or_symlink(&fmeta) || !fmeta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing non-regular file after open",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing file with extra hardlinks or changed inode",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Safely read a UTF-8 regular file bounded to `max_bytes`.
+pub fn read_regular_text_bounded(path: &Path, max_bytes: u64) -> io::Result<Option<String>> {
+    let file = match open_regular_file_nofollow(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Store file exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Store file exceeds size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8"))
+}
+
 pub fn read_json_or(path: &Path, fallback: Value) -> Result<Value, String> {
-    match fs::read_to_string(path) {
-        Ok(raw) => Ok(serde_json::from_str(&raw).unwrap_or(fallback)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(fallback),
+    match read_regular_text_bounded(path, MAX_STORE_BYTES) {
+        Ok(Some(raw)) => Ok(serde_json::from_str(&raw).unwrap_or(fallback)),
+        Ok(None) => Ok(fallback),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -367,7 +467,8 @@ impl Default for BrainStore {
 
 impl BrainStore {
     pub fn load(ai_dir: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(ai_dir.join("brain.json")) else {
+        let Ok(Some(raw)) = read_regular_text_bounded(&ai_dir.join("brain.json"), MAX_STORE_BYTES)
+        else {
             return Self::default();
         };
         let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
@@ -483,7 +584,8 @@ pub struct AgentStore {
 
 impl AgentStore {
     pub fn load(ai_dir: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(ai_dir.join("agent.json")) else {
+        let Ok(Some(raw)) = read_regular_text_bounded(&ai_dir.join("agent.json"), MAX_STORE_BYTES)
+        else {
             return Self::default();
         };
         let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
@@ -542,9 +644,9 @@ impl AgentStore {
 
 pub fn load_custom_document(ai_dir: &Path) -> Result<(Map<String, Value>, Vec<Value>), String> {
     let path = ai_dir.join("custom-skills.json");
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Map::new(), Vec::new())),
+    let raw = match read_regular_text_bounded(&path, MAX_STORE_BYTES) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok((Map::new(), Vec::new())),
         Err(_) => {
             return Err("Custom skills could not be read. The file was left in place.".into())
         }

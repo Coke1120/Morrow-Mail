@@ -523,7 +523,7 @@ pub fn execute_triage(
     let automatic =
         params["source"].as_str() == Some("open") || params["automatic"].as_bool() == Some(true);
     if automatic {
-        if let Err(err) = verify_automatic_consent(ai_dir, cfg) {
+        if let Err(err) = verify_automatic_consent(host, ai_dir, cfg) {
             let mut extra = Map::new();
             extra.insert("accepted".into(), json!(false));
             extra.insert("reason".into(), json!("consent_required"));

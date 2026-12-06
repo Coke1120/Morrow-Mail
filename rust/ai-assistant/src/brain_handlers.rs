@@ -254,11 +254,16 @@ fn next_due_ms(store: &BrainStore, cadence: &str) -> Option<u64> {
     Some(latest.map_or(0, |t| t.saturating_add(interval)))
 }
 
-pub fn get_refresh_status(ai_dir: &Path, profile_dir: &Path, cfg: &AiConfig) -> Value {
+pub fn get_refresh_status(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+) -> Value {
     let store = BrainStore::load(ai_dir);
     let cadence = read_setting_cadence(profile_dir);
     let next = next_due_ms(&store, &cadence);
-    let bg_allowed = verify_automatic_consent(ai_dir, cfg).is_ok();
+    let bg_allowed = verify_automatic_consent(host, ai_dir, cfg).is_ok();
     ok(json!({
         "cadence": cadence,
         "backgroundAllowed": bg_allowed,
@@ -305,7 +310,7 @@ pub fn refresh_or_rebuild(
             );
             return ok(json!({ "accepted": true, "mode": "refresh", "cached": true }));
         }
-        if let Err(err) = verify_automatic_consent(ai_dir, cfg) {
+        if let Err(err) = verify_automatic_consent(host, ai_dir, cfg) {
             host.emit_event(
                 "emailBrain:refreshState",
                 json!({ "refreshing": false, "error": err }),
@@ -318,7 +323,18 @@ pub fn refresh_or_rebuild(
             }));
         }
         store.refresh_attempt_at = Some(now_iso());
-        let _ = store.save(ai_dir);
+        if let Err(err) = store.save(ai_dir) {
+            host.emit_event(
+                "emailBrain:refreshState",
+                json!({ "refreshing": false, "error": err }),
+            );
+            return ok(json!({
+                "accepted": false,
+                "mode": "refresh",
+                "reason": "store_save_failed",
+                "error": err,
+            }));
+        }
     }
 
     if is_refresh {
@@ -1228,7 +1244,7 @@ pub fn execute_skill(
     let schedule_state = if scheduled { "fired" } else { "disabled" };
 
     if scheduled {
-        if let Err(err) = verify_automatic_consent(ai_dir, cfg) {
+        if let Err(err) = verify_automatic_consent(host, ai_dir, cfg) {
             return Ok(json!({
                 "accepted": false,
                 "skillId": skill_id,

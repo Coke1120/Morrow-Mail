@@ -222,7 +222,7 @@ async function run() {
     const ipcResult = spawnSync("cargo", [
       "test", "--offline", "--locked", "--manifest-path",
       path.join(__dirname, "../rust/ai-assistant/Cargo.toml"),
-      "--lib", "ipc::tests::all_43_channels_consent_block_loopback_and_learning",
+      "--lib", "ipc::tests::",
     ], { encoding: "utf8", env: cleanEnv, timeout: 120_000 });
     assert.ifError(ipcResult.error);
     assert.equal(ipcResult.status, 0, ipcResult.stderr || ipcResult.stdout);

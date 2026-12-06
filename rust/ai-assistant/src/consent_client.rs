@@ -79,7 +79,23 @@ fn non_empty(val: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn read_api_key_secret(host: &dyn SpokeHost) -> Option<String> {
+    let raw = host.read_secret("ai:api_key").ok().flatten()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            return non_empty(parsed["apiKey"].as_str());
+        }
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn load_ai_config(host: &dyn SpokeHost, ai_dir: &Path) -> AiConfig {
+    let secret_api_key = read_api_key_secret(host);
     let secret_cfg: Value = host
         .read_secret("ai-config")
         .ok()
@@ -113,6 +129,7 @@ pub fn load_ai_config(host: &dyn SpokeHost, ai_dir: &Path) -> AiConfig {
             .or_else(|| non_empty(secret_cfg["model"].as_str()))
             .unwrap_or_else(|| DEFAULT_MODEL.to_owned()),
         api_key: non_empty(env_key.as_deref())
+            .or(secret_api_key)
             .or_else(|| non_empty(file_cfg["apiKey"].as_str()))
             .or_else(|| non_empty(secret_cfg["apiKey"].as_str()))
             .unwrap_or_default(),
@@ -210,7 +227,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
-fn consent_fingerprint(version_tag: Value, cfg: &AiConfig, destination: &str) -> String {
+fn consent_fingerprint(
+    version_tag: Value,
+    cfg: &AiConfig,
+    destination: &str,
+    registration: &Value,
+) -> String {
     let key = if cfg.auth_mode == "chatgpt" {
         ""
     } else {
@@ -221,15 +243,41 @@ fn consent_fingerprint(version_tag: Value, cfg: &AiConfig, destination: &str) ->
         cfg.auth_mode,
         destination,
         cfg.active_model(),
-        "",
+        registration,
         key
     ]);
     sha256_hex(payload.to_string().as_bytes())
 }
 
+fn verify_chatgpt_credentials(host: &dyn SpokeHost) -> Result<Value, String> {
+    let raw = host
+        .read_secret("ai:chatgpt_credentials")
+        .map_err(|_| AUTO_BLOCKED_MSG.to_owned())?
+        .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
+    let creds: Value = serde_json::from_str(&raw).map_err(|_| AUTO_BLOCKED_MSG.to_owned())?;
+    if creds["connected"].as_bool() != Some(true)
+        || creds["pending"].as_bool() == Some(true)
+        || creds["planEnabled"].as_bool() != Some(true)
+        || creds["backgroundAllowed"].as_bool() != Some(true)
+    {
+        return Err(AUTO_BLOCKED_MSG.into());
+    }
+    let active_id = match creds.get("activeId") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Value::String(s.clone()),
+        Some(Value::Number(n)) => Value::Number(n.clone()),
+        _ => Value::String(String::new()),
+    };
+    Ok(active_id)
+}
+
 /// Strict automatic/background AI consent gate matching `host/ai-consent.js`.
-/// Refuses when background grant is absent, revoked, missing scopes, or bound to a different endpoint/model/key.
-pub fn verify_automatic_consent(ai_dir: &Path, cfg: &AiConfig) -> Result<(), String> {
+/// Refuses when background grant is absent, revoked, missing scopes, missing/invalid fingerprint,
+/// unready ChatGPT session, or bound to a different endpoint/model/key/account.
+pub fn verify_automatic_consent(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    cfg: &AiConfig,
+) -> Result<(), String> {
     if !cfg.has_key() {
         return Err(AUTO_BLOCKED_MSG.into());
     }
@@ -237,14 +285,19 @@ pub fn verify_automatic_consent(ai_dir: &Path, cfg: &AiConfig) -> Result<(), Str
     if cfg.active_model().is_empty() {
         return Err(AUTO_BLOCKED_MSG.into());
     }
+    let registration = if cfg.auth_mode == "chatgpt" {
+        verify_chatgpt_credentials(host)?
+    } else {
+        Value::String(String::new())
+    };
     let consent = read_json_or(&ai_dir.join("ai-consent.json"), json!({}))
         .map_err(|_| AUTO_BLOCKED_MSG.to_owned())?;
     if consent["background"].as_bool() != Some(true) {
         return Err(AUTO_BLOCKED_MSG.into());
     }
-    let core_scope = consent["scopes"]["core"].as_u64().unwrap_or(0);
-    let bg_scope = consent["scopes"]["background"].as_u64().unwrap_or(0);
-    if core_scope < 1 || bg_scope < 1 {
+    let core_scope = consent["scopes"]["core"].as_u64();
+    let bg_scope = consent["scopes"]["background"].as_u64();
+    if core_scope != Some(1) || bg_scope != Some(1) {
         return Err(AUTO_BLOCKED_MSG.into());
     }
 
@@ -258,16 +311,20 @@ pub fn verify_automatic_consent(ai_dir: &Path, cfg: &AiConfig) -> Result<(), Str
         return Err(AUTO_BLOCKED_MSG.into());
     }
 
-    if let Some(fp) = consent["fingerprint"].as_str().filter(|s| !s.is_empty()) {
-        let tag = if format.is_empty() {
-            json!(legacy_version.unwrap_or(1))
-        } else {
-            json!("scoped-ai-use-v1")
-        };
-        let expected = consent_fingerprint(tag, cfg, &destination);
-        if !ct_eq(fp.as_bytes(), expected.as_bytes()) {
-            return Err(AUTO_BLOCKED_MSG.into());
-        }
+    let Some(fp) = consent["fingerprint"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    else {
+        return Err(AUTO_BLOCKED_MSG.into());
+    };
+    let tag = if format.is_empty() {
+        json!(legacy_version.unwrap_or(1))
+    } else {
+        json!("scoped-ai-use-v1")
+    };
+    let expected = consent_fingerprint(tag, cfg, &destination, &registration);
+    if !ct_eq(fp.as_bytes(), expected.as_bytes()) {
+        return Err(AUTO_BLOCKED_MSG.into());
     }
 
     Ok(())

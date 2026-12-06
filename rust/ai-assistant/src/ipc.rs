@@ -4,7 +4,7 @@ use crate::{
     learning,
     store::{list_home_skills, list_library_skills, AgentStore},
 };
-use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
 use serde_json::{json, Value};
 
 fn param_value(payload: &Value) -> &Value {
@@ -86,6 +86,21 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         return None;
     }
 
+    match host.window() {
+        Window::Main => {}
+        Window::Compose => {
+            if !matches!(
+                channel,
+                "nativeAgent:home:replyTarget" | "nativeAgent:home:todoUpdate"
+            ) {
+                return None;
+            }
+        }
+        Window::Reader | Window::Translate | Window::AiSetup | Window::ReceiptPdf => {
+            return None;
+        }
+    }
+
     let Some(ai_dir) = resolve_ai_dir(host) else {
         return Some(json!({ "error": "Profile directory is unavailable" }));
     };
@@ -101,7 +116,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             brain_handlers::ok(snap)
         }
         "emailBrain:getRefreshStatus" => {
-            brain_handlers::get_refresh_status(&ai_dir, &profile_dir, &cfg)
+            brain_handlers::get_refresh_status(host, &ai_dir, &profile_dir, &cfg)
         }
         "emailBrain:refresh" => {
             brain_handlers::refresh_or_rebuild(host, &ai_dir, &profile_dir, &cfg, params, "refresh")
@@ -226,14 +241,20 @@ mod tests {
 
     struct TestHost {
         profile_dir: PathBuf,
+        window: Window,
         events: Vec<(String, Value)>,
         secrets: HashMap<String, String>,
     }
 
     impl TestHost {
         fn new(dir: &Path) -> Self {
+            Self::with_window(dir, Window::Main)
+        }
+
+        fn with_window(dir: &Path, window: Window) -> Self {
             Self {
                 profile_dir: dir.to_path_buf(),
+                window,
                 events: Vec::new(),
                 secrets: HashMap::new(),
             }
@@ -246,7 +267,7 @@ mod tests {
         }
 
         fn window(&self) -> Window {
-            Window::Main
+            self.window
         }
 
         fn reader_seed(&self) -> Option<&Value> {
@@ -275,7 +296,7 @@ mod tests {
     }
 
     fn seed_synthetic_mail_db(dir: &Path) {
-        let db = Connection::open(dir.join("mail.db")).unwrap();
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
         db.execute_batch(
             "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
              CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT);
@@ -872,5 +893,249 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn window_isolation_enforces_main_compose_and_rejects_other_windows() {
+        let dir = TempDir::new().unwrap();
+        for win in [
+            Window::Reader,
+            Window::AiSetup,
+            Window::Translate,
+            Window::ReceiptPdf,
+        ] {
+            let mut host = TestHost::with_window(dir.path(), win);
+            assert!(dispatch(&mut host, "emailBrain:getCached", &json!({})).is_none());
+            assert!(dispatch(&mut host, "nativeAgent:home", &json!({})).is_none());
+            assert!(dispatch(&mut host, "nativeAgent:home:replyTarget", &json!({})).is_none());
+            assert!(dispatch(&mut host, "nativeAgent:home:todoUpdate", &json!({})).is_none());
+        }
+
+        let mut compose = TestHost::with_window(dir.path(), Window::Compose);
+        assert!(dispatch(&mut compose, "emailBrain:getCached", &json!({})).is_none());
+        assert!(dispatch(&mut compose, "nativeAgent:home", &json!({})).is_none());
+        assert!(dispatch(
+            &mut compose,
+            "nativeAgent:home:replyTarget",
+            &json!({ "text": "hello" })
+        )
+        .is_some());
+        assert!(dispatch(&mut compose, "nativeAgent:home:todoUpdate", &json!({})).is_some());
+    }
+
+    #[test]
+    fn consent_fails_closed_for_fingerprint_scopes_secrets_and_chatgpt() {
+        use crate::consent_client::verify_automatic_consent;
+
+        let dir = TempDir::new().unwrap();
+        let mut host = TestHost::new(dir.path());
+        host.write_secret("ai:api_key", "secret-from-keychain")
+            .unwrap();
+        std::fs::write(
+            dir.path().join("ai.json"),
+            json!({
+                "authMode": "api_key",
+                "baseUrl": "https://api.example.test/v1",
+                "model": "m1",
+                "apiKey": "stale-file-key"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = crate::consent_client::load_ai_config(&host, dir.path());
+        assert_eq!(cfg.api_key, "secret-from-keychain");
+
+        let dest = cfg.completions_url().unwrap();
+        let valid_fp = sha256_hex(
+            json!([
+                "scoped-ai-use-v1",
+                "api_key",
+                dest,
+                "m1",
+                "",
+                "secret-from-keychain"
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+
+        // Missing fingerprint must fail closed.
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            json!({
+                "format": "ai-background-v1",
+                "background": true,
+                "scopes": { "core": 1, "background": 1 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(verify_automatic_consent(&host, dir.path(), &cfg).is_err());
+
+        // Non-64-hex fingerprint must fail closed.
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            json!({
+                "format": "ai-background-v1",
+                "background": true,
+                "scopes": { "core": 1, "background": 1 },
+                "fingerprint": "not-64-hex"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(verify_automatic_consent(&host, dir.path(), &cfg).is_err());
+
+        // Strict scope core == 1 required (2 or 0 rejected).
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            json!({
+                "format": "ai-background-v1",
+                "background": true,
+                "scopes": { "core": 2, "background": 1 },
+                "fingerprint": valid_fp
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(verify_automatic_consent(&host, dir.path(), &cfg).is_err());
+
+        // Valid api_key grant succeeds.
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            json!({
+                "format": "ai-background-v1",
+                "background": true,
+                "scopes": { "core": 1, "background": 1 },
+                "fingerprint": valid_fp
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(verify_automatic_consent(&host, dir.path(), &cfg).is_ok());
+
+        // ChatGPT mode requires ai:chatgpt_credentials with connected & planEnabled & backgroundAllowed & activeId binding.
+        let mut cg_host = TestHost::new(dir.path());
+        std::fs::write(
+            dir.path().join("ai.json"),
+            json!({
+                "authMode": "chatgpt",
+                "chatgptModel": "gpt-5"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cg_cfg = crate::consent_client::load_ai_config(&cg_host, dir.path());
+        let cg_fp = sha256_hex(
+            json!([
+                "scoped-ai-use-v1",
+                "chatgpt",
+                "https://api.openai.com/v1/responses",
+                "gpt-5",
+                "acct-42",
+                ""
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            json!({
+                "format": "ai-background-v1",
+                "background": true,
+                "scopes": { "core": 1, "background": 1 },
+                "fingerprint": cg_fp
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(verify_automatic_consent(&cg_host, dir.path(), &cg_cfg).is_err());
+
+        cg_host
+            .write_secret(
+                "ai:chatgpt_credentials",
+                &json!({
+                    "connected": true,
+                    "pending": false,
+                    "planEnabled": true,
+                    "backgroundAllowed": false,
+                    "activeId": "acct-42"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(verify_automatic_consent(&cg_host, dir.path(), &cg_cfg).is_err());
+
+        cg_host
+            .write_secret(
+                "ai:chatgpt_credentials",
+                &json!({
+                    "connected": true,
+                    "pending": false,
+                    "planEnabled": true,
+                    "backgroundAllowed": true,
+                    "activeId": "acct-42"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(verify_automatic_consent(&cg_host, dir.path(), &cg_cfg).is_ok());
+    }
+
+    #[test]
+    fn refresh_aborts_before_http_when_store_save_fails() {
+        let dir = TempDir::new().unwrap();
+        let (base_url, hits, stop, handle) = spawn_loopback_model_server();
+        let mut host = TestHost::new(dir.path());
+        let api_key = "test-key";
+        let model = "synthetic-model";
+        std::fs::write(
+            dir.path().join("ai.json"),
+            json!({ "authMode": "api_key", "baseUrl": base_url, "model": model, "apiKey": api_key })
+                .to_string(),
+        )
+        .unwrap();
+        write_background_consent(dir.path(), &base_url, model, api_key);
+        // Make brain.json path a directory so BrainStore::save fails cleanly.
+        std::fs::create_dir_all(dir.path().join("brain.json")).unwrap();
+
+        let res = dispatch(&mut host, "emailBrain:refresh", &json!({})).unwrap();
+        assert_eq!(res["value"]["data"]["accepted"], json!(false));
+        assert_eq!(res["value"]["data"]["reason"], json!("store_save_failed"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn mailbox_and_stores_reject_nonempty_journal_and_symlinks() {
+        use crate::mailbox::has_accounts;
+        use crate::store::{read_json_or, BrainStore};
+
+        let dir = TempDir::new().unwrap();
+        seed_synthetic_mail_db(dir.path());
+        assert!(has_accounts(dir.path()));
+
+        std::fs::write(dir.path().join("mail.sqlite.journal"), b"pending").unwrap();
+        assert!(!has_accounts(dir.path()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_dir = TempDir::new().unwrap();
+            let target_json = sym_dir.path().join("outside.json");
+            std::fs::write(&target_json, r#"{"userRules":["r1"]}"#).unwrap();
+            symlink(&target_json, sym_dir.path().join("brain.json")).unwrap();
+            assert!(read_json_or(&sym_dir.path().join("brain.json"), json!({})).is_err());
+            assert!(BrainStore::load(sym_dir.path()).user_rules.is_empty());
+
+            symlink(
+                dir.path().join("mail.sqlite"),
+                sym_dir.path().join("mail.sqlite"),
+            )
+            .unwrap();
+            assert!(!has_accounts(sym_dir.path()));
+        }
     }
 }

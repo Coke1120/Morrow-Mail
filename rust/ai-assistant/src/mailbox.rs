@@ -1,5 +1,8 @@
+use crate::store::open_regular_file_nofollow;
 use rusqlite::{params, Connection, OpenFlags};
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
+
+const MAIL_DB: &str = "mail.sqlite";
 
 #[derive(Clone, Debug)]
 pub struct MailboxMessage {
@@ -16,30 +19,38 @@ pub struct MailboxMessage {
     pub sent: bool,
 }
 
-fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
-    let db_path = profile_dir.join("mail.db");
-    let meta = fs::symlink_metadata(&db_path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    for suffix in ["-wal", "-shm", "-journal", ".live", ".tmp"] {
-        if let Ok(m) = fs::symlink_metadata(profile_dir.join(format!("mail.db{suffix}"))) {
-            if m.len() > 0 && suffix != "-shm" {
-                // Allow normal SQLite reads on test/synthetic DBs without active pending journal;
-                // refuse corrupt or symlinks.
-            }
-            if m.file_type().is_symlink() {
-                return None;
-            }
+fn check_db_sidecars(profile_dir: &Path) -> Option<()> {
+    for (suffix, allow_empty_journal) in [
+        (".journal", true),
+        (".journal.pending", true),
+        (".live", false),
+        (".tmp", false),
+        ("-journal", false),
+        ("-wal", false),
+        ("-shm", false),
+    ] {
+        let sidecar = profile_dir.join(format!("{MAIL_DB}{suffix}"));
+        match open_regular_file_nofollow(&sidecar) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(file) if allow_empty_journal && file.metadata().is_ok_and(|m| m.len() == 0) => {}
+            _ => return None,
         }
     }
+    Some(())
+}
+
+fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
+    check_db_sidecars(profile_dir)?;
+    let db_path = profile_dir.join(MAIL_DB);
+    let file = open_regular_file_nofollow(&db_path).ok()?;
+    drop(file);
     let db = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
-    let _ = db.pragma_update(None, "temp_store", "MEMORY");
-    let _ = db.pragma_update(None, "trusted_schema", false);
+    db.pragma_update(None, "temp_store", "MEMORY").ok()?;
+    db.pragma_update(None, "trusted_schema", false).ok()?;
     Some(db)
 }
 

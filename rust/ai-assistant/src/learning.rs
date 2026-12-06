@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashSet},
-    fs, io,
     path::Path,
 };
 
@@ -85,9 +84,9 @@ struct LearningStore {
 
 fn load_store(ai_dir: &Path) -> Option<LearningStore> {
     let path = ai_dir.join("agent-learning.json");
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(LearningStore::default()),
+    let raw = match crate::store::read_regular_text_bounded(&path, crate::store::MAX_STORE_BYTES) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Some(LearningStore::default()),
         Err(_) => return None,
     };
     let parsed: Value = serde_json::from_str(&raw).ok()?;
