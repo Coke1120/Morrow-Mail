@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod ipc;
 mod strict_json;
 
 use bytes::Bytes;

@@ -6,6 +6,7 @@
 
 pub mod export;
 pub mod import;
+pub mod ipc;
 pub mod reader;
 
 use sha2::{Digest, Sha256};

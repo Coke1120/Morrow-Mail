@@ -3,6 +3,7 @@
 //! provider identity proofs, RFC mailbox parsing and native notification delivery.
 
 pub mod followup;
+pub mod ipc;
 pub mod notifications;
 pub mod receipts;
 pub mod recipients;

@@ -6,5 +6,9 @@ publish = false
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+morrow-ipc-dispatcher = { path = "../ipc-dispatcher" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.38", features = ["bundled", "serialize", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

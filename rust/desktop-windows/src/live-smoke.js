@@ -5,7 +5,7 @@ const wait = async (predicate, message, steps = 400) => {
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 50));
   }
-  throw new Error(message);
+  throw new Error(typeof message === "function" ? message() : message);
 };
 const rejection = (channel, payload) => morrow.invoke(channel, payload).then(
   () => "", error => error.message,
@@ -294,17 +294,21 @@ const initialUpd = await morrow.invoke("host:updateGetState");
 assert(initialUpd?.platform === "win32" && initialUpd?.recovery?.[0]?.recovered === true,
   "host:updateGetState mismatch");
 const checkedUpd = await morrow.invoke("host:updateCheck");
-assert(typeof checkedUpd?.lastCheckedAt === "number", "host:updateCheck mismatch");
+assert(typeof checkedUpd?.lastCheckedAt === "string", "host:updateCheck mismatch");
 await morrow.invoke("host:updateManual");
 morrow.reportUpdateReady();
 await morrow.invoke("live:smokeWindowAction", { action: "seedUpdateQuiescence" });
 const installUpd = await morrow.invoke("host:updateInstall");
 assert(installUpd?.installing === true, "host:updateInstall did not enter quiescence gate");
-await wait(() => updPrepares.length === 1 && typeof updPrepares[0]?.nonce === "string",
-  "host:updatePrepareForInstall event missing");
+await wait(() => {
+  assert(updPrepares.length <= 1, `host:updatePrepareForInstall duplicate delivery: count=${updPrepares.length}`);
+  return updPrepares.length === 1 && typeof updPrepares[0]?.nonce === "string";
+}, () => `host:updatePrepareForInstall event mismatch (count=${updPrepares.length})`);
 morrow.replyUpdatePreparation({ nonce: updPrepares[0].nonce, ok: false });
-await wait(() => updResumes.length === 1 && updResumes[0]?.nonce === updPrepares[0].nonce,
-  "host:updateResume event missing");
+await wait(() => {
+  assert(updResumes.length <= 1, `host:updateResume duplicate delivery: count=${updResumes.length}`);
+  return updResumes.length === 1 && updResumes[0]?.nonce === updPrepares[0].nonce;
+}, () => `host:updateResume event mismatch (count=${updResumes.length})`);
 await wait(() => updStates.some(s => s.installing === false && typeof s.error === "string"),
   "host:updateState error transition missing");
 offUpdState();
@@ -317,6 +321,31 @@ assert(Number.isSafeInteger(pdfId), "Live Receipt PDF window did not open");
 await wait(async () => await preview({ id: pdfId }) === true, "Live Receipt PDF preview did not become ready");
 await preview({ id: pdfId, exercise: true });
 await wait(async () => await preview({ id: pdfId }) === null, "Live Receipt PDF preview did not close");
+
+// 6c. W2-0 parity: 15 dedicated methods + 6 system channels + >4KB copyAsTable
+for (const method of [
+  "reportUpdateReady", "replyUpdatePreparation", "replyQuitScheduledShown", "replyQuitScheduled",
+  "openComposeWindow", "pullComposeSeed", "setComposeTitle", "allowComposeClose",
+  "openTranslateWindow", "pullTranslateSeed", "reportTranslate",
+  "openReaderWindow", "openEmailForReader", "pullReaderSeed", "arrangeReaderPair",
+]) {
+  assert(typeof morrow[method] === "function", `Missing dedicated renderer method: ${method}`);
+}
+const arrangedPair = await morrow.arrangeReaderPair();
+assert(arrangedPair?.ok === false, "reader:arrangePair should fail gracefully without two readers");
+const debugLog = await morrow.invoke("host:getDebugLog", { limit: 50 });
+assert(debugLog?.success === true && Array.isArray(debugLog.data?.lines), "host:getDebugLog failed");
+const copiedTable = await morrow.invoke("mail-list:copyAsTable", [{
+  from: "Alice <alice@example.invalid>",
+  subject: "=SUM(1,2) " + "x".repeat(5000),
+  received: "2026-07-10T10:00:00Z",
+  link: { accountId: "syn-live", messageId: "msg-1", bodyEpoch: 0 },
+}]);
+assert(copiedTable?.ok === true && copiedTable.count === 1, "mail-list:copyAsTable >4KB failed");
+const checklistAdd = await morrow.invoke("reader:privateChecklist", {
+  accountId: "syn-live", messageId: "msg-1", bodyEpoch: 0, action: "add", text: "Check invoice total",
+});
+assert(checklistAdd?.ok === true && checklistAdd.items?.length === 1, "reader:privateChecklist add failed");
 
 // 7. Sensitive / credential / destructive boundaries remain unwired
 for (const [channel, payload] of [

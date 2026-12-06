@@ -59,7 +59,8 @@ pub fn recover(contents: Option<&str>) -> Value {
     let Some(contents) = contents else {
         return settings;
     };
-    let Ok(Value::Object(saved)) = serde_json::from_slice(&normalize_utf16(contents.as_bytes())) else {
+    let Ok(Value::Object(saved)) = serde_json::from_slice(&normalize_utf16(contents.as_bytes()))
+    else {
         settings["brainRefreshCadence"] = json!("manual");
         return settings;
     };

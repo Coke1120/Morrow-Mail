@@ -90,25 +90,82 @@ async function checkLivePreload() {
     ["draft", { reqId: "d-1", type: "done" }],
   ]);
 
+  // Verify 15 dedicated renderer methods (including openEmailForReader injecting bindReaderLocalLink)
+  for (const method of [
+    "reportUpdateReady", "replyUpdatePreparation", "replyQuitScheduledShown", "replyQuitScheduled",
+    "openComposeWindow", "pullComposeSeed", "allowComposeClose", "setComposeTitle",
+    "openReaderWindow", "openEmailForReader", "pullReaderSeed", "arrangeReaderPair",
+    "openTranslateWindow", "pullTranslateSeed", "reportTranslate",
+  ]) {
+    assert.equal(typeof window.morrow[method], "function", `Missing window.morrow.${method}`);
+  }
+  await window.morrow.openEmailForReader({ accountId: "syn-live", emailId: "msg-1" });
+  assert.deepEqual(calls.at(-1).payload, {
+    accountId: "syn-live", emailId: "msg-1", bindReaderLocalLink: true,
+  });
+
   window.morrow.reportUpdateReady();
   window.morrow.replyUpdatePreparation({ nonce: "n-1", ok: true });
+  window.morrow.replyQuitScheduledShown({ nonce: "q-1" });
+  window.morrow.replyQuitScheduled({ nonce: "q-1", choice: "quit" });
   assert.deepEqual(sent, [
+    { operation: "navigate" },
     { operation: "send", channel: "host:updateStartupReady" },
     { operation: "send", channel: "host:updatePrepared", payload: { nonce: "n-1", ok: true } },
+    { operation: "send", channel: "app:quitScheduledShown", payload: { nonce: "q-1" } },
+    { operation: "send", channel: "app:quitScheduledChoice", payload: { nonce: "q-1", choice: "quit" } },
   ]);
 
-  // >4KB (and >8.3KB) large-request transport admission vs normal 8.3KB cap
+  // Verify unified 27-channel EventBus batch delivery and navigation cleanup
+  const subDoc = loadLivePreload(entry, { reply: () => ({ value: { subscriptionId: 7 } }) });
+  const brainEvents = [];
+  const offBrain = subDoc.window.morrow.on("emailBrain:scheduleFired", d => brainEvents.push(d));
+  subDoc.window.__morrowDeliverEvents([{ subscriptionId: 7, channel: "emailBrain:scheduleFired", payload: { id: "s1" } }]);
+  offBrain();
+  subDoc.window.__morrowDeliverEvents([{ subscriptionId: 7, channel: "emailBrain:scheduleFired", payload: { id: "s2" } }]);
+  assert.deepEqual(brainEvents, [{ id: "s1" }]);
+
+  // Verify per-channel reference counting prevents N^2 duplicate upstream subscriptions
+  const refDoc = loadLivePreload(entry, { reply: () => ({ value: { subscriptionId: 9 } }) });
+  const aEvents = [], bEvents = [];
+  const offA = refDoc.window.morrow.on("host:updatePrepareForInstall", d => aEvents.push(d));
+  const offB = refDoc.window.morrow.on("host:updatePrepareForInstall", d => bEvents.push(d));
+  await Promise.resolve();
+  assert.equal(refDoc.calls.filter(c => c.operation === "subscribe" && c.channel === "host:updatePrepareForInstall").length, 1);
+  refDoc.window.__morrowDeliverEvents([{ subscriptionId: 9, channel: "host:updatePrepareForInstall", payload: { nonce: "n1" } }]);
+  assert.deepEqual(aEvents, [{ nonce: "n1" }]);
+  assert.deepEqual(bEvents, [{ nonce: "n1" }]);
+  offA();
+  assert.equal(refDoc.sent.filter(s => s.operation === "unsubscribe").length, 0);
+  offB();
+  assert.deepEqual(refDoc.sent.filter(s => s.operation === "unsubscribe"), [{ operation: "unsubscribe", subscriptionId: 9 }]);
+
+  // Verify ai-setup.html exposes isolated window.aiSetup (15 methods) without window.morrow
+  const setupDoc = loadLivePreload("https://morrow.localhost/host/ai-setup.html", { reply: () => ({ value: true }) });
+  assert.equal(setupDoc.window.morrow, undefined);
+  assert.equal(setupDoc.window.receiptPdf, undefined);
+  assert.ok(Object.isFrozen(setupDoc.window.aiSetup));
+  for (const method of [
+    "get", "save", "test", "listModels", "consentStatus", "consentGrant", "consentRevoke",
+    "chatgptStatus", "chatgptStart", "chatgptCallback", "chatgptCancel", "chatgptSignOut",
+    "chatgptSelect", "chatgptPreferences", "chatgptResumeUsage",
+  ]) {
+    assert.equal(typeof setupDoc.window.aiSetup[method], "function", `Missing window.aiSetup.${method}`);
+  }
+
+  // >4KB large-request admission + 32MB transport ceiling
   for (const [channel, payload] of [
     ["mail:translateStart", { reqId: "tr-big", targetLanguage: "en", nodes: [{ node_id: "n1", text: "a".repeat(10_000) }] }],
     ["compose:translateSelection", { action: "prepare", text: "b".repeat(10_000), source: "auto", target: "en" }],
     ["aiDraftWrite:start", { reqId: "d-big", body: { mode: "custom", user_prompt: "c".repeat(10_000) } }],
+    ["mail-list:copyAsTable", [{ from: "a", subject: "d".repeat(10_000) }]],
   ]) {
     const before = calls.length;
     assert.equal(await window.morrow.invoke(channel, payload), true);
     assert.equal(calls.length, before + 1);
   }
   await assert.rejects(
-    window.morrow.invoke("mail:getSyncStatus", "x".repeat(10_000)),
+    window.morrow.invoke("mail:translateStart", "x".repeat(32_000_000)),
     /Invalid bridge request/,
   );
 

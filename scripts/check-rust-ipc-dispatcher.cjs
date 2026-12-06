@@ -300,6 +300,10 @@ async function main() {
     child.stdin.end();
     assert.deepEqual(await exited, [0, null], "Rust dispatcher exit");
   }
+  const { execFileSync } = require("node:child_process");
+  execFileSync("cargo", [
+    "test", "--locked", "--offline", "--manifest-path", "rust/ipc-dispatcher/Cargo.toml",
+  ], { cwd: root, stdio: "inherit" });
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
