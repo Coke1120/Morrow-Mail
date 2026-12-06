@@ -81,11 +81,15 @@ function parseGates(raw) {
   return new Set(tokens);
 }
 
-function resolveTargetPlatform(requested) {
-  if (requested !== "auto") return requested;
+function resolveHostPlatform() {
   if (process.platform === "darwin") return "macos";
   if (process.platform === "win32") return "windows";
   return "linux";
+}
+
+function resolveTargetPlatform(requested) {
+  if (requested !== "auto") return requested;
+  return resolveHostPlatform();
 }
 
 function sha256File(filePath) {
@@ -143,6 +147,8 @@ function assertCleanPathNoNodeOrElectron(env) {
   }
 }
 
+const SYNTHETIC_MSG1_SUBJECT = "Quarterly Invoice — Gate Verify Synthetic Notice";
+
 function seedSyntheticLiveProfile(profileDir) {
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   const dbPath = path.join(profileDir, "mail.sqlite");
@@ -166,7 +172,7 @@ function seedSyntheticLiveProfile(profileDir) {
       );
       CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
       INSERT INTO messages VALUES (
-        'msg-1', 'syn-live', 'INBOX', 'Gate Verify Synthetic Notice',
+        'msg-1', 'syn-live', 'INBOX', '${SYNTHETIC_MSG1_SUBJECT}',
         'sender@example.invalid', 'sender@example.invalid', 'Sender',
         '2026-12-06T01:00:00Z', 'header', 1796518800000, 1, 1, 1, '',
         'thr-gate', 'Synthetic snippet body.', 'Synthetic plain text body.', NULL,
@@ -180,9 +186,60 @@ function seedSyntheticLiveProfile(profileDir) {
   return dbPath;
 }
 
+function seedStartupRecoveryFixture(profileDir) {
+  const canonProfile = fs.realpathSync.native(profileDir);
+  const staging = path.join(canonProfile, ".morrow-update-v9.9.9");
+  const targetApp = path.join(canonProfile, "Morrow Mail.app");
+  fs.mkdirSync(path.join(staging, "previous.app", "Contents"), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(staging, "previous.app", "Contents", "marker.txt"), "restored-bundle");
+  fs.writeFileSync(
+    path.join(staging, "journal.json"),
+    JSON.stringify({
+      state: "swapping",
+      version: "9.9.9",
+      target: targetApp,
+      sha256: "00".repeat(32),
+      size: 100,
+      bytesWritten: 100,
+    }),
+    { mode: 0o600 },
+  );
+  return { staging, targetApp };
+}
+
+function mintSyntheticLiveLink(profileDir) {
+  const proof = crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify([
+        "syn-live",
+        "msg-1",
+        "INBOX",
+        "<gate-msg-1@example.invalid>",
+        SYNTHETIC_MSG1_SUBJECT,
+        "Synthetic plain text body.",
+        null,
+      ]),
+    )
+    .digest("hex");
+  fs.writeFileSync(
+    path.join(profileDir, "local-message-link.key"),
+    crypto.randomBytes(32),
+    { mode: 0o600 },
+  );
+  const links = createLocalMessageLinks({
+    profileDir,
+    readProof: (target) =>
+      target.accountId === "syn-live" && target.messageId === "msg-1" ? proof : null,
+  });
+  const uri = links.mint({ accountId: "syn-live", messageId: "msg-1" });
+  assert.ok(uri && uri.startsWith("morrow-message://open/v1/"));
+  return uri;
+}
+
 function readProcessTreeRssBytesMac(rootPid) {
   const res = spawnSync("/bin/ps", ["-axo", "pid=,ppid=,rss="], { encoding: "utf8" });
-  if (res.status !== 0) return 0;
+  if (res.status !== 0) return { totalBytes: 0, treePids: [] };
   const rows = res.stdout
     .split(/\r?\n/)
     .map((line) => line.trim().split(/\s+/).map(Number))
@@ -294,11 +351,16 @@ async function runGateA(targetPlatform, opts) {
   const parsed = JSON.parse(res.stdout.trim());
   assert.equal(parsed.ok, true);
 
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const outDir = path.join(ROOT, "dist", "rust-candidate");
   let macosArtifact = null;
-  if (process.platform === "darwin" && process.arch === "arm64") {
-    const zipPath = path.join(ROOT, "dist", "rust-candidate", macZipName("arm64"));
+  let windowsArtifact = null;
+  let status = "deferred";
+  let windowsInstallerBuild = "dry-contracts-only (requires Windows x64 runner)";
+
+  if (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64") {
+    const zipPath = path.join(outDir, macZipName("arm64"));
     const { verifyReleaseMacos } = require("./verify-release-macos");
-    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
     const releaseCheck = await verifyReleaseMacos({ artifact: zipPath, version: pkg.version });
     assert.equal(releaseCheck.integrity, "verified");
     macosArtifact = {
@@ -309,16 +371,38 @@ async function runGateA(targetPlatform, opts) {
       codesign: parsed.macosGateA?.codesign,
       crateNoticeCount: parsed.macosGateA?.crateNoticeCount,
     };
+    status = "pass";
+  } else if (targetPlatform === "windows" && process.platform === "win32") {
+    const { packNativeWindows, SETUP_NAME } = require("./pack-native-windows");
+    const { verifyBlockmapAndFeed } = require("./check-rust-native-installers.cjs");
+    const winPacked = await packNativeWindows({ outDir, version: pkg.version });
+    assert.ok(fs.existsSync(winPacked.portablePath), `Missing portable Windows executable: ${winPacked.portablePath}`);
+    const feedCheck = verifyBlockmapAndFeed({
+      artifactPath: winPacked.setupPath,
+      blockmapPath: winPacked.blockmapPath,
+      feedPath: winPacked.feedPath,
+      version: pkg.version,
+      primaryName: SETUP_NAME,
+    });
+    windowsArtifact = {
+      setupName: path.basename(winPacked.setupPath),
+      setupSha256: sha256File(winPacked.setupPath),
+      portableName: path.basename(winPacked.portablePath),
+      portableSha256: sha256File(winPacked.portablePath),
+      feedCheck,
+    };
+    windowsInstallerBuild = "executed";
+    status = "pass";
   }
 
   return {
     gate: "A",
-    status: "pass",
+    status,
     platform: targetPlatform,
     windowsContracts: parsed.windowsContracts,
     macosArtifact,
-    windowsInstallerBuild:
-      process.platform === "win32" ? "executed" : "deferred (requires Windows x64 VM/runner)",
+    windowsArtifact,
+    windowsInstallerBuild,
   };
 }
 
@@ -335,6 +419,7 @@ async function runGateB(targetPlatform, opts) {
   assert.ok(cleanRes.stdout.includes("rust-clean-host-cutover-ok"));
 
   let bundledAppCheck = "deferred (requires darwin arm64 packed bundle)";
+  let status = "deferred";
   if (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64") {
     const packedAppExe = path.join(
       ROOT,
@@ -350,8 +435,8 @@ async function runGateB(targetPlatform, opts) {
     assert.ok(fs.existsSync(packedAppExe), `Missing packed macOS launcher at ${packedAppExe} (run Gate A first)`);
     assert.ok(fs.existsSync(packedMcpExe), `Missing packed morrow-mcp-native at ${packedMcpExe}`);
 
-    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-b-")));
-    const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-dev-profile-gateb-")));
+    const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-b-")));
+    const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, "morrow-dev-profile-gateb-")));
     try {
       const homeDir = path.join(tmpRoot, "home");
       fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
@@ -360,32 +445,8 @@ async function runGateB(targetPlatform, opts) {
 
       const dbPath = seedSyntheticLiveProfile(profileDir);
       const beforeSha = sha256File(dbPath);
-      const proof = crypto
-        .createHash("sha256")
-        .update(
-          JSON.stringify([
-            "syn-live",
-            "msg-1",
-            "INBOX",
-            "<gate-msg-1@example.invalid>",
-            "Gate Verify Synthetic Notice",
-            "Synthetic plain text body.",
-            null,
-          ]),
-        )
-        .digest("hex");
-      fs.writeFileSync(
-        path.join(profileDir, "local-message-link.key"),
-        crypto.randomBytes(32),
-        { mode: 0o600 },
-      );
-      const links = createLocalMessageLinks({
-        profileDir,
-        readProof: (target) =>
-          target.accountId === "syn-live" && target.messageId === "msg-1" ? proof : null,
-      });
-      const uri = links.mint({ accountId: "syn-live", messageId: "msg-1" });
-      assert.ok(uri && uri.startsWith("morrow-message://open/v1/"));
+      const { targetApp } = seedStartupRecoveryFixture(profileDir);
+      const uri = mintSyntheticLiveLink(profileDir);
 
       const launch = await launchBundledAppAndMeasure(
         packedAppExe,
@@ -400,6 +461,7 @@ async function runGateB(targetPlatform, opts) {
         launch.stderr.includes("Live cold-start URL and journal recovery passed"),
         "Packed bundle did not pass cold-start morrow-message:// activation",
       );
+      assert.equal(fs.readFileSync(path.join(targetApp, "Contents", "marker.txt"), "utf8"), "restored-bundle");
       assert.equal(sha256File(dbPath), beforeSha, "Gate B live smoke mutated synthetic mail.sqlite");
       assert.equal(
         launch.stderr.includes("Gate Verify Synthetic Notice"),
@@ -413,7 +475,9 @@ async function runGateB(targetPlatform, opts) {
         encoding: "utf8",
         timeout: 10_000,
       });
-      assert.notEqual(mcpCheck.error?.code, "ENOENT");
+      assert.equal(mcpCheck.error, undefined, `morrow-mcp-native spawn error: ${mcpCheck.error?.message}`);
+      assert.equal(mcpCheck.signal, null, `morrow-mcp-native terminated by signal ${mcpCheck.signal}`);
+      assert.ok((mcpCheck.stderr || "").includes("--token-file"), `Unexpected morrow-mcp-native stderr: ${mcpCheck.stderr}`);
 
       bundledAppCheck = {
         appExe: "dist/rust-candidate/mac-arm64/Morrow Mail.app/Contents/MacOS/morrow-desktop-macos",
@@ -423,15 +487,18 @@ async function runGateB(targetPlatform, opts) {
         morrowMessageActivationOk: true,
         mailDbHashUnchanged: true,
       };
+      status = "pass";
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.rmSync(profileDir, { recursive: true, force: true });
     }
+  } else if (targetPlatform === "windows") {
+    bundledAppCheck = "deferred (requires packaged Windows runner verification)";
   }
 
   return {
     gate: "B",
-    status: "pass",
+    status,
+    platform: targetPlatform,
     cleanHostMcpCutover: "passed",
     bundledAppCheck,
   };
@@ -467,6 +534,7 @@ async function runGateC(targetPlatform, opts) {
   assert.equal(Object.keys(kernelDigests).length, 12, `Expected 12 kernel SHA-256 checksums, got ${Object.keys(kernelDigests).length}`);
 
   let packagedLaunchMetrics = null;
+  let status = "deferred";
   if (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64") {
     const packedAppExe = path.join(
       ROOT,
@@ -488,6 +556,10 @@ async function runGateC(targetPlatform, opts) {
       const warm = await launchBundledAppAndMeasure(packedAppExe, ["--smoke"], env);
       const baselineMiB = ELECTRON_BASELINE_RSS_MIB.macos;
       assert.ok(
+        cold.peakRssBytes > 0 && warm.peakRssBytes > 0,
+        `Expected positive sampled RSS bytes, got cold=${cold.peakRssBytes}, warm=${warm.peakRssBytes}`,
+      );
+      assert.ok(
         cold.peakRssMiB <= baselineMiB && warm.peakRssMiB <= baselineMiB,
         `Native RSS (${cold.peakRssMiB}/${warm.peakRssMiB} MiB) exceeded Electron baseline (${baselineMiB} MiB)`,
       );
@@ -499,6 +571,7 @@ async function runGateC(targetPlatform, opts) {
         electronBaselineMiB: baselineMiB,
         zeroOrphanProcesses: true,
       };
+      status = "pass";
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -506,7 +579,8 @@ async function runGateC(targetPlatform, opts) {
 
   return {
     gate: "C",
-    status: "pass",
+    status,
+    platform: targetPlatform,
     scale: opts.scale,
     kernelChecksumCount: Object.keys(kernelDigests).length,
     kernelDigests,
@@ -541,8 +615,20 @@ function seedAndUpgradeSyntheticProfile(legacyBin, profileDir) {
     path.join(profileDir, "settings.json"),
     JSON.stringify({
       version: 1,
-      fromAddressOverrides: { "acc:gmail": "alias@example.invalid" },
+      theme: "light",
+      accent: "#193C34",
+      timeFormat: "24h",
       brainRefreshCadence: "daily",
+      brainCompose: {
+        ccByDomain: {},
+        bccByDomain: {},
+        accounts: {
+          "acc:gmail": {
+            preferredFromAddress: "alias@example.invalid",
+            aliases: [{ address: "alias@example.invalid", domain: "" }],
+          },
+        },
+      },
     }),
     { mode: 0o600 },
   );
@@ -558,15 +644,80 @@ function seedAndUpgradeSyntheticProfile(legacyBin, profileDir) {
   assert.equal(out.legacyDpapiReadOnlyPreserved, true);
   assert.notEqual(out.v2CollisionFreePaths[0], out.v2CollisionFreePaths[1]);
 
-  // Inject 320 synthetic emails (>=300 requirement) + FTS5 entries after fixture verification
-  // and verify SQLite integrity, FTS5 search, local folder, and alias override survive intact.
+  // Truncate already-verified MORROWJ1 journal so live_core opens the checkpointed DB cleanly,
+  // then inject 320 legacy bulk synthetic emails (>=300) + live-smoke fixtures for Rust verification.
+  const journalPath = path.join(profileDir, "mail.sqlite.journal");
+  if (fs.existsSync(journalPath)) {
+    fs.truncateSync(journalPath, 0);
+  }
+
   const dbPath = path.join(profileDir, "mail.sqlite");
   const db = new DatabaseSync(dbPath);
   try {
+    db.exec(`
+      ALTER TABLE accounts ADD COLUMN label TEXT;
+      ALTER TABLE accounts ADD COLUMN profile TEXT;
+      ALTER TABLE folders ADD COLUMN well_known TEXT;
+      ALTER TABLE messages ADD COLUMN from_address TEXT;
+      ALTER TABLE messages ADD COLUMN from_display_name TEXT;
+      ALTER TABLE messages ADD COLUMN date_source TEXT;
+      ALTER TABLE messages ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE messages ADD COLUMN has_body INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE messages ADD COLUMN body_warning TEXT NOT NULL DEFAULT '';
+      ALTER TABLE messages ADD COLUMN snippet TEXT NOT NULL DEFAULT '';
+      ALTER TABLE messages ADD COLUMN to_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE messages ADD COLUMN cc_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE messages ADD COLUMN bcc_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE messages ADD COLUMN draft_pending INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE messages ADD COLUMN rfc_message_id TEXT;
+      ALTER TABLE messages ADD COLUMN in_reply_to TEXT;
+      UPDATE accounts SET label = 'Legacy Gmail', profile = 'google' WHERE id = 'acc:gmail';
+      UPDATE folders SET well_known = 'inbox' WHERE account_id = 'acc:gmail' AND path = 'INBOX';
+      UPDATE folders SET well_known = 'drafts' WHERE account_id = 'acc:gmail' AND path = 'Drafts';
+      UPDATE messages SET from_address = from_addr, from_display_name = 'Legacy Sender', date_source = 'header', unread = 0, has_body = 1, snippet = COALESCE(text_body, '') WHERE account_id = 'acc:gmail';
+
+      INSERT INTO accounts (id, email, label, profile) VALUES ('syn-live', 'owner@example.invalid', 'Synthetic Live', 'custom');
+      INSERT INTO folders (account_id, path, name, well_known) VALUES ('syn-live', 'INBOX', 'Inbox', 'inbox');
+      INSERT INTO folders (account_id, path, name, well_known) VALUES ('syn-live', 'Archive', 'Archive', 'archive');
+      INSERT INTO messages (
+        id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, from_address, from_display_name,
+        date_iso, date_source, list_sort_ts, unread, has_body, body_complete, body_warning, snippet, text_body, html_body,
+        to_json, cc_json, bcc_json, attachments_json, is_draft, draft_pending, rfc_message_id, in_reply_to
+      ) VALUES (
+        'msg-1', 'syn-live', 'INBOX', 1, 1, 'thr-live', 'Quarterly Invoice — 東京 🌱',
+        'alice@example.invalid', 'alice@example.invalid', 'Alice',
+        '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '', 'Invoice attached',
+        'Please review invoice #42.\nSecond line.', NULL,
+        '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m1@example.invalid>', NULL
+      ), (
+        'msg-2', 'syn-live', 'Archive', 2, 1, 'thr-live', 'Followup Notes 東京',
+        'bob@example.invalid', 'bob@example.invalid', 'Bob',
+        '2026-08-05T12:00:00Z', 'header', 1785931200000, 0, 1, 1, '', 'Archived body',
+        'Archived item body.', NULL,
+        '["someone-else@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL
+      ), (
+        'msg-3', 'syn-live', 'INBOX', 3, 1, 'thr-msg-3', 'Incomplete Message',
+        'carol@example.invalid', 'carol@example.invalid', 'Carol',
+        '2026-07-15T09:00:00Z', 'header', 1784106000000, 1, 0, 0, '', '', '', NULL,
+        '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m3@example.invalid>', NULL
+      );
+      INSERT INTO message_fts (term, message_id, field) VALUES
+        ('quarterly', 'msg-1', 'subject'),
+        ('invoice', 'msg-1', 'subject'),
+        ('東京', 'msg-1', 'subject'),
+        ('東京', 'msg-2', 'subject'),
+        ('followup', 'msg-2', 'subject');
+    `);
+
     db.exec("BEGIN");
     const insMsg = db.prepare(`
-      INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, is_draft, html_body, text_body, body_complete)
-      VALUES (?, 'acc:gmail', 'INBOX', ?, 1, ?, ?, ?, '2026-11-10T00:00:00Z', ?, 0, NULL, ?, 1)
+      INSERT INTO messages (
+        id, account_id, folder_path, uid, uid_validity, thread_id, subject,
+        from_addr, from_address, from_display_name, date_iso, date_source, list_sort_ts,
+        unread, has_body, body_complete, body_warning, snippet, text_body, html_body, is_draft
+      )
+      VALUES (?, 'acc:gmail', 'INBOX', ?, 1, ?, ?, ?, ?, 'Peer', '2026-11-10T00:00:00Z', 'header', ?, 0, 1, 1, '', ?, ?, NULL, 0)
     `);
     const insDoc = db.prepare(
       "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES (?, ?, 'alpha@example.invalid', ?)",
@@ -581,7 +732,7 @@ function seedAndUpgradeSyntheticProfile(legacyBin, profileDir) {
       const id = `bulk-${String(i).padStart(4, "0")}`;
       const subj = `Legacy Synthetic Mail ${i} gatebulk`;
       const body = `Synthetic legacy message body ${i}`;
-      insMsg.run(id, 100 + i, `th-bulk-${i % 40}`, subj, "peer@example.invalid", 1700000000 + i, body);
+      insMsg.run(id, 100 + i, `th-bulk-${i % 40}`, subj, "peer@example.invalid", "peer@example.invalid", 1700000000 + i, body, body);
       insDoc.run(id, subj, body);
       insTerm.run("gatebulk", id);
       insFts5.run(id, subj, body);
@@ -593,39 +744,128 @@ function seedAndUpgradeSyntheticProfile(legacyBin, profileDir) {
       .get();
     assert.equal(ftsHit.cnt, 320);
     const totalAfter = db.prepare("SELECT COUNT(*) AS cnt FROM messages").get();
-    assert.equal(totalAfter.cnt, 322);
+    assert.equal(totalAfter.cnt, 325);
     const pragma = db.prepare("PRAGMA integrity_check").get();
     assert.equal(pragma.integrity_check, "ok");
   } finally {
     db.close();
   }
   const settings = JSON.parse(fs.readFileSync(path.join(profileDir, "settings.json"), "utf8"));
-  assert.equal(settings.fromAddressOverrides["acc:gmail"], "alias@example.invalid");
+  assert.equal(settings.brainCompose.accounts["acc:gmail"].preferredFromAddress, "alias@example.invalid");
   assert.ok(fs.existsSync(path.join(profileDir, "mail", "local", "Receipts", "folder.json")));
 
-  return { ...out, bulkMessagesVerified: 322 };
+  return { ...out, bulkMessagesVerified: 320, totalMessagesAfterBulk: 325 };
 }
 
-async function runGateD(opts) {
+async function runGateD(opts, targetPlatform = resolveTargetPlatform(opts?.platform || "auto")) {
   if (opts.dryCheck) {
     runScript("Gate D dry-check (check-rust-upgrade-rollback.cjs)", "scripts/check-rust-upgrade-rollback.cjs");
     return { gate: "D", status: "pass-dry" };
   }
   const legacyBin = buildLegacyCutoverBinary();
-  const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-d-")));
+  const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-d-")));
+  const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, "morrow-dev-profile-gated-")));
   try {
     const result = seedAndUpgradeSyntheticProfile(legacyBin, profileDir);
+    let rustLiveProfileSmoke = "deferred (requires darwin arm64 packed bundle)";
+    let status = "deferred";
+
+    if (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64") {
+      const packedAppExe = path.join(
+        ROOT,
+        "dist",
+        "rust-candidate",
+        "mac-arm64",
+        "Morrow Mail.app",
+        "Contents",
+        "MacOS",
+        "morrow-desktop-macos",
+      );
+      assert.ok(fs.existsSync(packedAppExe), `Missing packed macOS launcher at ${packedAppExe} (run Gate A first)`);
+
+      const dbPath = path.join(profileDir, "mail.sqlite");
+      const upgradeDbPath = path.join(profileDir, "mail-body-upgrade.sqlite");
+      const legacySecretPath = path.join(profileDir, "secrets", "morrow-mail_acc_gmail");
+      const beforeMailSha = sha256File(dbPath);
+      const beforeUpgradeSha = sha256File(upgradeDbPath);
+      const beforeLegacySecretSha = sha256File(legacySecretPath);
+
+      const homeDir = path.join(tmpRoot, "home");
+      fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+      const env = cleanHostEnv(homeDir, tmpRoot);
+      assertCleanPathNoNodeOrElectron(env);
+
+      const launch = await launchBundledAppAndMeasure(
+        packedAppExe,
+        ["--live-profile", profileDir, "--smoke"],
+        env,
+      );
+      assert.ok(
+        launch.stderr.includes("Live non-credential Rust IPC handlers passed in WKWebView"),
+        `Packed bundle did not pass Gate D live profile smoke: ${launch.stderr}`,
+      );
+      const combinedLogs = `${launch.stdout}\n${launch.stderr}`;
+      for (const secretText of [
+        "Legacy Synthetic Mail",
+        "Synthetic legacy message body",
+        "alias@example.invalid",
+        "DPAPI_LEGACY_BLOB",
+        "Quarterly Invoice",
+      ]) {
+        assert.equal(
+          combinedLogs.includes(secretText),
+          false,
+          `Gate D Rust output leaked synthetic profile plaintext: ${secretText}`,
+        );
+      }
+
+      assert.equal(sha256File(dbPath), beforeMailSha, "Gate D Rust smoke mutated mail.sqlite");
+      assert.equal(sha256File(upgradeDbPath), beforeUpgradeSha, "Gate D Rust smoke mutated mail-body-upgrade.sqlite");
+      assert.equal(sha256File(legacySecretPath), beforeLegacySecretSha, "Gate D Rust smoke mutated legacy DPAPI file");
+
+      const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        assert.equal(verifyDb.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+        assert.equal(verifyDb.prepare("SELECT COUNT(*) AS cnt FROM messages").get().cnt, result.totalMessagesAfterBulk);
+        assert.equal(verifyDb.prepare("SELECT COUNT(*) AS cnt FROM messages WHERE id LIKE 'bulk-%'").get().cnt, result.bulkMessagesVerified);
+        assert.equal(verifyDb.prepare("SELECT COUNT(*) AS cnt FROM message_fts5 WHERE message_fts5 MATCH 'gatebulk'").get().cnt, result.bulkMessagesVerified);
+      } finally {
+        verifyDb.close();
+      }
+
+      const persistedSettings = JSON.parse(fs.readFileSync(path.join(profileDir, "settings.json"), "utf8"));
+      assert.equal(
+        persistedSettings.brainCompose?.accounts?.["acc:gmail"]?.preferredFromAddress,
+        "alias@example.invalid",
+        "Rust settings normalization dropped acc:gmail preferredFromAddress",
+      );
+      assert.equal(
+        persistedSettings.brainCompose?.accounts?.["acc:gmail"]?.aliases?.[0]?.address,
+        "alias@example.invalid",
+        "Rust settings normalization dropped acc:gmail alias",
+      );
+      const localFolder = JSON.parse(fs.readFileSync(path.join(profileDir, "mail", "local", "Receipts", "folder.json"), "utf8"));
+      assert.equal(localFolder.name, "Receipts");
+
+      rustLiveProfileSmoke = "passed (packaged morrow-desktop-macos --live-profile --smoke)";
+      status = "pass";
+    }
+
     return {
       gate: "D",
-      status: "pass",
+      status,
+      platform: targetPlatform,
       totalMessages: result.totalMessages,
+      bulkMessagesVerified: result.bulkMessagesVerified,
+      totalMessagesAfterBulk: result.totalMessagesAfterBulk,
       replayedDrafts: result.replayedDrafts,
       scheduledRowsPreserved: result.scheduledRowsPreserved,
       integrity: result.integrity,
       legacyDpapiReadOnlyPreserved: result.legacyDpapiReadOnlyPreserved,
+      rustLiveProfileSmoke,
     };
   } finally {
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }
 
@@ -655,7 +895,7 @@ async function runGateE(opts) {
   const legacyBin = buildLegacyCutoverBinary();
   const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-e-")));
   try {
-    seedAndUpgradeSyntheticProfile(legacyBin, profileDir);
+    const gateDSeed = seedAndUpgradeSyntheticProfile(legacyBin, profileDir);
     const upgradedDb = new DatabaseSync(path.join(profileDir, "mail-body-upgrade.sqlite"));
     try {
       assert.equal(upgradedDb.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
@@ -676,7 +916,7 @@ async function runGateE(opts) {
     const liveDb = new DatabaseSync(path.join(profileDir, "mail.sqlite"), { readOnly: true });
     try {
       assert.equal(liveDb.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
-      assert.equal(liveDb.prepare("SELECT COUNT(*) AS cnt FROM messages").get().cnt, 322);
+      assert.equal(liveDb.prepare("SELECT COUNT(*) AS cnt FROM messages").get().cnt, gateDSeed.totalMessagesAfterBulk);
     } finally {
       liveDb.close();
     }
@@ -692,7 +932,7 @@ async function runGateE(opts) {
   }
 }
 
-async function runGateF(opts) {
+async function runGateF(opts, targetPlatform = resolveTargetPlatform(opts?.platform || "auto")) {
   // 1. Verify quiescence hold on unsaved compose draft -> resume once saved/closed.
   const gate = createGate();
   let releaseDraft;
@@ -723,47 +963,41 @@ async function runGateF(opts) {
       || updRes.stdout.includes("rust-updater-policy-ok"),
   );
 
-  // 3. On darwin arm64, also exercise journal rollback on a copy of the packed candidate Morrow Mail.app.
-  let packedBundleRollback = "verified via execution_e2e + check-rust-updater-policy.cjs";
-  if (process.platform === "darwin" && process.arch === "arm64") {
+  // 3. On darwin arm64, exercise journal rollback on the packed candidate Morrow Mail.app.
+  let packedBundleRollback = "deferred (requires darwin arm64 packed bundle)";
+  let status = "deferred";
+  if (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64") {
     const packedDir = path.join(ROOT, "dist", "rust-candidate", "mac-arm64", "Morrow Mail.app");
-    if (fs.existsSync(packedDir)) {
-      const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-dev-profile-gatef-")));
-      try {
-        const dbPath = seedSyntheticLiveProfile(profileDir);
-        const beforeMailSha = sha256File(dbPath);
-        const canonProfile = fs.realpathSync.native(profileDir);
-        const staging = path.join(canonProfile, ".morrow-update-v9.9.9");
-        const targetApp = path.join(canonProfile, "Morrow Mail.app");
-        fs.mkdirSync(path.join(staging, "previous.app", "Contents"), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(path.join(staging, "previous.app", "Contents", "marker.txt"), "restored-bundle");
-        fs.writeFileSync(
-          path.join(staging, "journal.json"),
-          JSON.stringify({
-            state: "swapping",
-            version: "9.9.9",
-            target: targetApp,
-            sha256: "00".repeat(32),
-            size: 100,
-            bytesWritten: 100,
-          }),
-          { mode: 0o600 },
-        );
-        const packedExe = path.join(packedDir, "Contents", "MacOS", "morrow-desktop-macos");
-        const res = await launchBundledAppAndMeasure(packedExe, ["--live-profile", profileDir, "--smoke"], cleanHostEnv(canonProfile, os.tmpdir()));
-        assert.ok(res.stderr.includes("Live cold-start URL and journal recovery passed"));
-        assert.equal(fs.readFileSync(path.join(targetApp, "Contents", "marker.txt"), "utf8"), "restored-bundle");
-        assert.equal(sha256File(dbPath), beforeMailSha, "Gate F rollback mutated synthetic mail.sqlite");
-        packedBundleRollback = "verified-on-packed-app-bundle";
-      } finally {
-        fs.rmSync(profileDir, { recursive: true, force: true });
-      }
+    assert.ok(fs.existsSync(packedDir), `Missing packed macOS bundle at ${packedDir} (run Gate A first)`);
+    const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-f-")));
+    const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, "morrow-dev-profile-gatef-")));
+    try {
+      const dbPath = seedSyntheticLiveProfile(profileDir);
+      const beforeMailSha = sha256File(dbPath);
+      const { targetApp } = seedStartupRecoveryFixture(profileDir);
+      const uri = mintSyntheticLiveLink(profileDir);
+      const homeDir = path.join(tmpRoot, "home");
+      fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+      const packedExe = path.join(packedDir, "Contents", "MacOS", "morrow-desktop-macos");
+      const res = await launchBundledAppAndMeasure(
+        packedExe,
+        ["--live-profile", profileDir, "--smoke", uri],
+        cleanHostEnv(homeDir, tmpRoot),
+      );
+      assert.ok(res.stderr.includes("Live cold-start URL and journal recovery passed"));
+      assert.equal(fs.readFileSync(path.join(targetApp, "Contents", "marker.txt"), "utf8"), "restored-bundle");
+      assert.equal(sha256File(dbPath), beforeMailSha, "Gate F rollback mutated synthetic mail.sqlite");
+      packedBundleRollback = "verified-on-packed-app-bundle";
+      status = "pass";
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }
 
   return {
     gate: "F",
-    status: "pass",
+    status,
+    platform: targetPlatform,
     quiescenceGateVerified: true,
     updaterPolicyFaultSuite: "passed",
     packedBundleRollback,
@@ -773,6 +1007,12 @@ async function runGateF(opts) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const targetPlatform = resolveTargetPlatform(opts.platform);
+  const hostPlatform = resolveHostPlatform();
+  if (!opts.dryCheck && opts.platform !== "auto" && targetPlatform !== hostPlatform) {
+    throw new Error(
+      `Cross-platform --platform ${targetPlatform} without --dry-check cannot run native checks on host ${process.platform}/${process.arch}; pass --dry-check or run on ${targetPlatform}.`,
+    );
+  }
   const startedAt = new Date().toISOString();
   const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
 
@@ -780,12 +1020,13 @@ async function main() {
   if (opts.gates.has("A")) results.A = await runGateA(targetPlatform, opts);
   if (opts.gates.has("B")) results.B = await runGateB(targetPlatform, opts);
   if (opts.gates.has("C")) results.C = await runGateC(targetPlatform, opts);
-  if (opts.gates.has("D")) results.D = await runGateD(opts);
+  if (opts.gates.has("D")) results.D = await runGateD(opts, targetPlatform);
   if (opts.gates.has("E")) results.E = await runGateE(opts);
-  if (opts.gates.has("F")) results.F = await runGateF(opts);
+  if (opts.gates.has("F")) results.F = await runGateF(opts, targetPlatform);
 
+  const allPassed = Object.values(results).every((item) => item.status === "pass" || item.status === "pass-dry");
   const summary = {
-    ok: true,
+    ok: allPassed,
     startedAt,
     completedAt: new Date().toISOString(),
     revision,
@@ -803,6 +1044,9 @@ async function main() {
     fs.writeFileSync(opts.jsonOut, `${jsonText}\n`, "utf8");
   }
   console.log(jsonText);
+  if (!allPassed) {
+    process.exitCode = 1;
+  }
 }
 
 if (require.main === module) {
