@@ -5,7 +5,12 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { buildBlockmap, buildUpdateFeed } = require("./pack-native-macos");
+const {
+  buildBlockmap,
+  buildUpdateFeed,
+  stageOptionalGoogleOauth,
+  validatePublishOption,
+} = require("./pack-native-macos");
 const { generateFeatureCatalog } = require("./check-boot-path/feature-catalog");
 const {
   parseCargoBuild,
@@ -407,6 +412,7 @@ function stageWindowsCandidate({ stageDir, binDir, cargoTargetDir }) {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(path.join(ROOT, file), dest);
   }
+  stageOptionalGoogleOauth(ROOT, appDir);
   generateFeatureCatalog(
     path.join(appDir, "renderer/features"),
     path.join(appDir, "renderer/features-catalog.js"),
@@ -478,6 +484,12 @@ async function bakeWindowsCandidateExecutable(exePath, iconPath, metadata = {}) 
  * Morrow-Mail-Setup.exe.blockmap, Morrow-Mail.exe Portable, and latest.yml).
  */
 async function packNativeWindows(options = {}) {
+  if (options.arch && options.arch !== "x64") {
+    throw new Error(`pack-native-windows.js only supports --x64 (x86_64-pc-windows-msvc), got: ${options.arch}`);
+  }
+  if (options.publish !== undefined) {
+    validatePublishOption(options.publish);
+  }
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   const version = options.version || pkg.version;
   const outDir = path.resolve(options.outDir || DEFAULT_OUT_DIR);
@@ -559,16 +571,32 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === "--dry-run") {
       opts.dryRun = true;
+    } else if (arg === "--x64") {
+      opts.arch = "x64";
+    } else if (arg === "--arm64") {
+      opts.arch = "arm64";
+    } else if (arg === "--publish" && argv[i + 1]) {
+      opts.publish = validatePublishOption(argv[++i]);
+    } else if (arg.startsWith("--publish=")) {
+      opts.publish = validatePublishOption(arg.slice("--publish=".length));
     } else if (arg === "--out-dir" && argv[i + 1]) {
       opts.outDir = argv[++i];
+    } else if (arg.startsWith("--out-dir=")) {
+      opts.outDir = arg.slice("--out-dir=".length);
     } else if (arg === "--makensis" && argv[i + 1]) {
       opts.makensis = argv[++i];
+    } else if (arg.startsWith("--makensis=")) {
+      opts.makensis = arg.slice("--makensis=".length);
     } else if (arg === "--bin-dir" && argv[i + 1]) {
       opts.binDir = argv[++i];
+    } else if (arg.startsWith("--bin-dir=")) {
+      opts.binDir = arg.slice("--bin-dir=".length);
     } else if (arg === "--version" && argv[i + 1]) {
       opts.version = argv[++i];
+    } else if (arg.startsWith("--version=")) {
+      opts.version = arg.slice("--version=".length);
     } else {
-      throw new Error("Usage: node scripts/pack-native-windows.js [--out-dir DIR] [--bin-dir DIR] [--makensis PATH] [--dry-run]");
+      throw new Error("Usage: node scripts/pack-native-windows.js [--x64] [--publish never] [--out-dir DIR] [--bin-dir DIR] [--makensis PATH] [--dry-run]");
     }
   }
   return opts;
@@ -605,5 +633,6 @@ module.exports = {
   generatePortableNsis,
   generateProductionNsis,
   packNativeWindows,
+  parseCliArgs,
   stageWindowsCandidate,
 };

@@ -14,6 +14,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { performance } = require("node:perf_hooks");
+const { createInterface } = require("node:readline");
 const { DatabaseSync } = require("node:sqlite");
 const { createLocalMessageLinks } = require("../host/local-message-link");
 const { createGate } = require("../host/update-quiescence");
@@ -25,6 +26,16 @@ const ELECTRON_BASELINE_RSS_MIB = {
   macos: 553.75,
   windows: 423.22,
 };
+const WINDOWS_POWERSHELL = path.join(
+  process.env.SystemRoot || "C:\\Windows",
+  "System32",
+  "WindowsPowerShell",
+  "v1.0",
+  "powershell.exe",
+);
+const WINDOWS_UNINSTALL_REG_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MorrowMail";
+const WINDOWS_PROTOCOL_REG_KEY = "HKCU\\Software\\Classes\\morrow-message";
+const WINDOWS_PROTOCOL_CMD_REG_KEY = `${WINDOWS_PROTOCOL_REG_KEY}\\shell\\open\\command`;
 
 function parseArgs(argv) {
   const opts = {
@@ -126,6 +137,7 @@ function cleanHostEnv(homeDir, tmpDir) {
       TEMP: tmpDir,
       LANG: "C.UTF-8",
       LC_ALL: "C.UTF-8",
+      MORROW_MAIL_SECRETS: "memory",
     };
   }
   return {
@@ -136,6 +148,7 @@ function cleanHostEnv(homeDir, tmpDir) {
     TEMP: tmpDir,
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
+    MORROW_MAIL_SECRETS: "memory",
   };
 }
 
@@ -147,9 +160,114 @@ function assertCleanPathNoNodeOrElectron(env) {
   }
 }
 
-const SYNTHETIC_MSG1_SUBJECT = "Quarterly Invoice — Gate Verify Synthetic Notice";
+const SYNTHETIC_MSG1_SUBJECT = "Quarterly Invoice — 東京 🌱";
+const SYNTHETIC_MSG1_BODY = "Please review invoice #42.\nSecond line.";
+const SYNTHETIC_MSG1_RFC_ID = "<m1@example.invalid>";
 
-function seedSyntheticLiveProfile(profileDir) {
+function minimalZipBytes() {
+  const name = Buffer.from("hello.txt", "utf8");
+  const local = Buffer.alloc(30 + name.length);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(0x0800, 6);
+  local.writeUInt16LE(name.length, 26);
+  name.copy(local, 30);
+
+  const cd = Buffer.alloc(46 + name.length);
+  cd.writeUInt32LE(0x02014b50, 0);
+  cd.writeUInt16LE(20, 4);
+  cd.writeUInt16LE(20, 6);
+  cd.writeUInt16LE(0x0800, 8);
+  cd.writeUInt32LE(5, 24);
+  cd.writeUInt16LE(name.length, 28);
+  name.copy(cd, 46);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(local.length, 16);
+  return Buffer.concat([local, cd, eocd]);
+}
+
+function seedWindowsLiveExtras(profileDir, { includeSecondAccount = false, includeMessages = false } = {}) {
+  const dbPath = path.join(profileDir, "mail.sqlite");
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
+    `);
+    const existingZip = db.prepare("SELECT COUNT(*) AS cnt FROM zip_attachments WHERE attachment_id = 'att-zip'").get();
+    if (existingZip.cnt === 0) {
+      db.prepare("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-1', 'att-zip', 'bundle.zip', ?)")
+        .run(minimalZipBytes());
+    }
+    if (includeSecondAccount) {
+      db.exec(`
+        INSERT OR IGNORE INTO accounts VALUES ('syn-other', 'other@example.invalid', 'Other Account', 'custom');
+        INSERT OR IGNORE INTO folders VALUES ('syn-live', 'Archive', 'Archive', 'archive');
+        INSERT OR IGNORE INTO folders VALUES ('syn-other', 'INBOX', 'Inbox', 'inbox');
+      `);
+    }
+    if (includeMessages) {
+      db.exec(`
+        INSERT OR IGNORE INTO messages (
+          id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+          date_iso, date_source, list_sort_ts, unread, has_body, body_complete, body_warning,
+          thread_id, snippet, text_body, html_body, to_json, cc_json, bcc_json, attachments_json,
+          is_draft, draft_pending, rfc_message_id, in_reply_to
+        ) VALUES (
+          'msg-2', 'syn-live', 'Archive', 'Followup Notes 東京',
+          'bob@example.invalid', 'bob@example.invalid', 'Bob',
+          '2026-08-05T12:00:00Z', 'header', 1785931200000, 0, 1, 1, '',
+          'thr-live', 'Archived body', 'Archived item body.', NULL,
+          '["someone-else@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL
+        ), (
+          'msg-3', 'syn-live', 'INBOX', 'Incomplete Message',
+          'carol@example.invalid', 'carol@example.invalid', 'Carol',
+          '2026-07-15T09:00:00Z', 'header', 1784106000000, 1, 0, 0, '',
+          NULL, '', '', NULL,
+          '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m3@example.invalid>', NULL
+        );
+        INSERT OR IGNORE INTO message_fts VALUES
+          ('quarterly', 'msg-1', 'subject'),
+          ('invoice', 'msg-1', 'subject'),
+          ('東京', 'msg-1', 'subject'),
+          ('東京', 'msg-2', 'subject'),
+          ('followup', 'msg-2', 'subject');
+      `);
+    }
+  } finally {
+    db.close();
+  }
+
+  const tplDbPath = path.join(profileDir, "templates.sqlite");
+  if (!fs.existsSync(tplDbPath)) {
+    const tdb = new DatabaseSync(tplDbPath);
+    try {
+      tdb.exec(`
+        CREATE TABLE accounts (id TEXT PRIMARY KEY);
+        INSERT INTO accounts VALUES ('syn-live');
+        CREATE TABLE mail_templates (id TEXT PRIMARY KEY, account_id TEXT, name TEXT, subject TEXT, html_body TEXT);
+        INSERT INTO mail_templates VALUES ('tpl-1', 'syn-live', 'Greeting', 'Hello', '<p>Hi</p>');
+      `);
+    } finally {
+      tdb.close();
+    }
+  }
+
+  const settingsPath = path.join(profileDir, "settings.json");
+  if (!fs.existsSync(settingsPath)) {
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
+      { mode: 0o600 },
+    );
+  }
+}
+
+function seedSyntheticLiveProfile(profileDir, targetPlatform = resolveHostPlatform()) {
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   const dbPath = path.join(profileDir, "mail.sqlite");
   const db = new DatabaseSync(dbPath);
@@ -173,25 +291,31 @@ function seedSyntheticLiveProfile(profileDir) {
       CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
       INSERT INTO messages VALUES (
         'msg-1', 'syn-live', 'INBOX', '${SYNTHETIC_MSG1_SUBJECT}',
-        'sender@example.invalid', 'sender@example.invalid', 'Sender',
-        '2026-12-06T01:00:00Z', 'header', 1796518800000, 1, 1, 1, '',
-        'thr-gate', 'Synthetic snippet body.', 'Synthetic plain text body.', NULL,
-        '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<gate-msg-1@example.invalid>', NULL
+        'alice@example.invalid', 'alice@example.invalid', 'Alice',
+        '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
+        'thr-live', 'Invoice attached', 'Please review invoice #42.\nSecond line.', NULL,
+        '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '${SYNTHETIC_MSG1_RFC_ID}', NULL
       );
       INSERT INTO message_fts VALUES ('synthetic', 'msg-1', 'subject');
     `);
   } finally {
     db.close();
   }
+  if (targetPlatform === "windows") {
+    seedWindowsLiveExtras(profileDir, { includeSecondAccount: true, includeMessages: true });
+  }
   return dbPath;
 }
 
-function seedStartupRecoveryFixture(profileDir) {
+function seedStartupRecoveryFixture(profileDir, targetPlatform = resolveHostPlatform()) {
   const canonProfile = fs.realpathSync.native(profileDir);
   const staging = path.join(canonProfile, ".morrow-update-v9.9.9");
-  const targetApp = path.join(canonProfile, "Morrow Mail.app");
-  fs.mkdirSync(path.join(staging, "previous.app", "Contents"), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(staging, "previous.app", "Contents", "marker.txt"), "restored-bundle");
+  const isWindows = targetPlatform === "windows";
+  const targetApp = path.join(canonProfile, isWindows ? "app-target" : "Morrow Mail.app");
+  const markerRel = isWindows ? "sentinel.txt" : path.join("Contents", "marker.txt");
+  const backupMarkerPath = path.join(staging, "previous.app", markerRel);
+  fs.mkdirSync(path.dirname(backupMarkerPath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(backupMarkerPath, "restored-bundle");
   fs.writeFileSync(
     path.join(staging, "journal.json"),
     JSON.stringify({
@@ -204,7 +328,7 @@ function seedStartupRecoveryFixture(profileDir) {
     }),
     { mode: 0o600 },
   );
-  return { staging, targetApp };
+  return { staging, targetApp, markerRel };
 }
 
 function mintSyntheticLiveLink(profileDir) {
@@ -215,9 +339,9 @@ function mintSyntheticLiveLink(profileDir) {
         "syn-live",
         "msg-1",
         "INBOX",
-        "<gate-msg-1@example.invalid>",
+        SYNTHETIC_MSG1_RFC_ID,
         SYNTHETIC_MSG1_SUBJECT,
-        "Synthetic plain text body.",
+        SYNTHETIC_MSG1_BODY,
         null,
       ]),
     )
@@ -267,7 +391,252 @@ function readProcessTreeRssBytesMac(rootPid) {
   return { totalBytes: total, treePids: [...seen] };
 }
 
+function computeDpapiV2Filename(service, account) {
+  const hasher = crypto.createHash("sha256");
+  const svcBuf = Buffer.from(service, "utf8");
+  const accBuf = Buffer.from(account, "utf8");
+  const svcLen = Buffer.alloc(8);
+  const accLen = Buffer.alloc(8);
+  svcLen.writeBigUInt64LE(BigInt(svcBuf.length));
+  accLen.writeBigUInt64LE(BigInt(accBuf.length));
+  hasher.update(Buffer.from("morrow-secrets-store:dpapi-v2\0", "utf8"));
+  hasher.update(svcLen);
+  hasher.update(svcBuf);
+  hasher.update(accLen);
+  hasher.update(accBuf);
+  return `v2-${hasher.digest("hex")}.dpapi`;
+}
+
+function queryRegistryValue(regKey, valueName) {
+  const args = valueName ? ["query", regKey, "/v", valueName] : ["query", regKey, "/ve"];
+  const res = spawnSync("reg.exe", args, { encoding: "utf8", windowsHide: true, timeout: 10_000 });
+  if (res.status !== 0) return null;
+  const line = res.stdout.split(/\r?\n/).find((row) => /\bREG_(?:SZ|EXPAND_SZ)\b/.test(row));
+  if (!line) return null;
+  const match = line.match(/\bREG_(?:SZ|EXPAND_SZ)\s+(.*)$/);
+  return match ? match[1].trim() : null;
+}
+
+function writeRegistryDefault(regKey, value) {
+  execFileSync("reg.exe", ["add", regKey, "/ve", "/t", "REG_SZ", "/d", value, "/f"], {
+    windowsHide: true,
+    stdio: "ignore",
+    timeout: 10_000,
+  });
+}
+
+function deleteRegistryKey(regKey) {
+  spawnSync("reg.exe", ["delete", regKey, "/f"], {
+    windowsHide: true,
+    stdio: "ignore",
+    timeout: 10_000,
+  });
+}
+
+function queryUninstallInstallLocation() {
+  return queryRegistryValue(WINDOWS_UNINSTALL_REG_KEY, "InstallLocation");
+}
+
+function resolveInstalledWindowsApp() {
+  const { INSTALLED_LAUNCHER } = require("./pack-native-windows");
+  const installDir = queryUninstallInstallLocation();
+  assert.ok(installDir, "Missing Windows Uninstall registry InstallLocation (run Gate A first)");
+  const appExe = path.join(installDir, INSTALLED_LAUNCHER);
+  const mcpExe = path.join(installDir, "morrow-mcp-native.exe");
+  const uninstallerExe = path.join(installDir, "Uninstall.exe");
+  assert.ok(fs.existsSync(appExe), `Missing installed Windows launcher at ${appExe}`);
+  assert.ok(fs.existsSync(mcpExe), `Missing installed Windows morrow-mcp-native at ${mcpExe}`);
+  return { installDir, appExe, mcpExe, uninstallerExe };
+}
+
+async function waitForAuUninstallerExit(uninstTmp, timeoutMs = 30_000) {
+  const normPrefix = path.resolve(uninstTmp).toLowerCase();
+  const escaped = normPrefix.replace(/'/g, "''");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = spawnSync(
+      WINDOWS_POWERSHELL,
+      [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `@(Get-CimInstance Win32_Process -Filter "Name='Au_.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith('${escaped}') }).Count`,
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 10_000 },
+    );
+    if (res.status === 0 && Number((res.stdout || "").trim()) === 0) {
+      await new Promise((r) => setTimeout(r, 250));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for NSIS uninstaller Au_.exe under ${uninstTmp} to exit`);
+}
+
+async function runNsisUninstallerAndWait(uninstallerPath, baseEnv) {
+  const uninstTmp = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-uninst-tmp-"));
+  try {
+    const env = { ...baseEnv, TEMP: uninstTmp, TMP: uninstTmp, TMPDIR: uninstTmp };
+    const res = spawnSync(uninstallerPath, ["/S"], {
+      cwd: path.dirname(uninstallerPath),
+      env,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 30_000,
+    });
+    assert.ifError(res.error);
+    await waitForAuUninstallerExit(uninstTmp);
+    return res;
+  } finally {
+    fs.rmSync(uninstTmp, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+async function startWindowsProcessTreeSampler() {
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+$line = [Console]::In.ReadLine()
+if (-not $line) { exit 0 }
+$rootPid = [int]$line
+$seen = New-Object 'System.Collections.Generic.HashSet[int]'
+$null = $seen.Add($rootPid)
+[uint64]$peak = 0
+while ($true) {
+  $procs = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,WorkingSetSize
+  $byParent = @{}
+  $wsByPid = @{}
+  foreach ($p in $procs) {
+    $pidVal = [int]$p.ProcessId
+    $ppidVal = [int]$p.ParentProcessId
+    $wsByPid[$pidVal] = [uint64]$p.WorkingSetSize
+    if (-not $byParent.ContainsKey($ppidVal)) {
+      $byParent[$ppidVal] = New-Object 'System.Collections.Generic.List[int]'
+    }
+    $byParent[$ppidVal].Add($pidVal)
+  }
+  if (-not $wsByPid.ContainsKey($rootPid)) { break }
+  $queue = New-Object 'System.Collections.Generic.Queue[int]'
+  $visited = New-Object 'System.Collections.Generic.HashSet[int]'
+  $queue.Enqueue($rootPid)
+  $null = $visited.Add($rootPid)
+  [uint64]$sum = 0
+  while ($queue.Count -gt 0) {
+    $cur = $queue.Dequeue()
+    $null = $seen.Add($cur)
+    if ($wsByPid.ContainsKey($cur)) { $sum += $wsByPid[$cur] }
+    if ($byParent.ContainsKey($cur)) {
+      foreach ($c in $byParent[$cur]) {
+        if ($visited.Add($c)) { $queue.Enqueue($c) }
+      }
+    }
+  }
+  if ($sum -gt $peak) { $peak = $sum }
+  Start-Sleep -Milliseconds 50
+}
+$pids = @($seen | ForEach-Object { $_ })
+Write-Output ('{"peakBytes":' + $peak + ',"pids":[' + ($pids -join ',') + ']}')
+`;
+  const ps = spawn(
+    WINDOWS_POWERSHELL,
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+    { cwd: ROOT, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  let settledReady = false;
+  let resolveReady;
+  let rejectReady;
+  const readyPromise = new Promise((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  const closedPromise = once(ps, "close");
+
+  ps.stdout.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk;
+    if (!settledReady && stdout.includes("READY")) {
+      settledReady = true;
+      resolveReady();
+    }
+  });
+  ps.stderr.setEncoding("utf8").on("data", (chunk) => {
+    stderr += chunk;
+  });
+  ps.once("error", (err) => {
+    if (!settledReady) {
+      settledReady = true;
+      rejectReady(err);
+    }
+  });
+  ps.once("close", (code) => {
+    if (!settledReady) {
+      settledReady = true;
+      rejectReady(new Error(`Windows process-tree sampler exited early (${code}): ${stderr}`));
+    }
+  });
+  ps.stdin.write(`${script}\n`);
+  await readyPromise;
+
+  return {
+    attachPid(pid) {
+      ps.stdin.write(`${pid}\n`);
+      ps.stdin.end();
+    },
+    async finish() {
+      const result = await Promise.race([
+        closedPromise.then(() => {
+          const line = stdout
+            .split(/\r?\n/)
+            .map((row) => row.trim())
+            .find((row) => row.startsWith("{"));
+          return line ? JSON.parse(line) : { peakBytes: 0, pids: [] };
+        }),
+        new Promise((resolve) => setTimeout(() => resolve(null), 5_000)),
+      ]);
+      if (result === null) {
+        try { ps.kill("SIGKILL"); } catch {}
+        return { peakBytes: 0, pids: [] };
+      }
+      return result;
+    },
+    dispose() {
+      try { ps.stdin.end(); } catch {}
+      if (ps.exitCode === null && ps.signalCode === null) {
+        try { ps.kill("SIGKILL"); } catch {}
+      }
+    },
+  };
+}
+
+async function waitForProcessTreeExit(pids, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const alive = pids.filter((pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (alive.length === 0) return [];
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return pids.filter((pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 async function launchBundledAppAndMeasure(appExe, args, env) {
+  const winSampler = process.platform === "win32" ? await startWindowsProcessTreeSampler() : null;
   const start = performance.now();
   const child = spawn(appExe, args, {
     cwd: ROOT,
@@ -275,10 +644,13 @@ async function launchBundledAppAndMeasure(appExe, args, env) {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
+  if (winSampler && child.pid) {
+    winSampler.attachPid(child.pid);
+  }
   let stderr = "";
   let stdout = "";
   let peakRssBytes = 0;
-  let treePids = [];
+  let treePids = child.pid ? [child.pid] : [];
 
   child.stdout.on("data", (chunk) => {
     stdout += chunk.toString("utf8");
@@ -287,17 +659,19 @@ async function launchBundledAppAndMeasure(appExe, args, env) {
     stderr += chunk.toString("utf8");
   });
 
-  const sampler = setInterval(() => {
-    if (process.platform === "darwin" && child.pid) {
-      const sample = readProcessTreeRssBytesMac(child.pid);
-      if (sample.totalBytes > peakRssBytes) {
-        peakRssBytes = sample.totalBytes;
+  const sampler = process.platform === "darwin"
+    ? setInterval(() => {
+      if (child.pid) {
+        const sample = readProcessTreeRssBytesMac(child.pid);
+        if (sample.totalBytes > peakRssBytes) {
+          peakRssBytes = sample.totalBytes;
+        }
+        for (const p of sample.treePids) {
+          if (!treePids.includes(p)) treePids.push(p);
+        }
       }
-      for (const p of sample.treePids) {
-        if (!treePids.includes(p)) treePids.push(p);
-      }
-    }
-  }, 40);
+    }, 40)
+    : null;
 
   const timeout = setTimeout(() => {
     try {
@@ -308,18 +682,21 @@ async function launchBundledAppAndMeasure(appExe, args, env) {
   try {
     const [code, signal] = await once(child, "close");
     const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
+    if (winSampler) {
+      const winSample = await winSampler.finish();
+      if (winSample.peakBytes > peakRssBytes) {
+        peakRssBytes = winSample.peakBytes;
+      }
+      for (const p of winSample.pids || []) {
+        if (!treePids.includes(p)) treePids.push(p);
+      }
+    }
     assert.equal(signal, null, `App terminated with signal ${signal}: ${stderr}`);
     assert.equal(code, 0, `App exited with status ${code}: ${stderr}`);
 
     // Verify no orphan child processes from the launched tree remain alive.
-    for (const pid of treePids) {
-      let alive = false;
-      try {
-        process.kill(pid, 0);
-        alive = true;
-      } catch {}
-      assert.equal(alive, false, `Orphan process remained after exit: pid=${pid}`);
-    }
+    const surviving = await waitForProcessTreeExit(treePids);
+    assert.equal(surviving.length, 0, `Orphan process remained after exit: pid=${surviving.join(",")}`);
 
     return {
       elapsedMs,
@@ -329,7 +706,8 @@ async function launchBundledAppAndMeasure(appExe, args, env) {
       stderr,
     };
   } finally {
-    clearInterval(sampler);
+    if (sampler) clearInterval(sampler);
+    if (winSampler) winSampler.dispose();
     clearTimeout(timeout);
   }
 }
@@ -373,8 +751,28 @@ async function runGateA(targetPlatform, opts) {
     };
     status = "pass";
   } else if (targetPlatform === "windows" && process.platform === "win32") {
-    const { packNativeWindows, SETUP_NAME } = require("./pack-native-windows");
-    const { verifyBlockmapAndFeed } = require("./check-rust-native-installers.cjs");
+    const {
+      INSTALLED_LAUNCHER,
+      PRODUCT_NAME,
+      SETUP_NAME,
+      WINDOWS_CRATES,
+      WIN_TARGET,
+      packNativeWindows,
+    } = require("./pack-native-windows");
+    const {
+      assertLicensesComplete,
+      assertZeroNodeOrElectron,
+      verifyBlockmapAndFeed,
+    } = require("./check-rust-native-installers.cjs");
+    const { verifyWindowsIcon } = require("./windows-icon");
+
+    const preExistingInstall = queryUninstallInstallLocation();
+    assert.equal(
+      preExistingInstall,
+      null,
+      `Refusing to overwrite pre-existing Morrow Mail Windows installation at ${preExistingInstall}`,
+    );
+
     const winPacked = await packNativeWindows({ outDir, version: pkg.version });
     assert.ok(fs.existsSync(winPacked.portablePath), `Missing portable Windows executable: ${winPacked.portablePath}`);
     const feedCheck = verifyBlockmapAndFeed({
@@ -384,13 +782,123 @@ async function runGateA(targetPlatform, opts) {
       version: pkg.version,
       primaryName: SETUP_NAME,
     });
-    windowsArtifact = {
-      setupName: path.basename(winPacked.setupPath),
-      setupSha256: sha256File(winPacked.setupPath),
-      portableName: path.basename(winPacked.portablePath),
-      portableSha256: sha256File(winPacked.portablePath),
-      feedCheck,
-    };
+
+    const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-a-win-")));
+    try {
+      const isoHome = path.join(tmpRoot, "home");
+      const isoLocal = path.join(tmpRoot, "localappdata");
+      const isoAppData = path.join(tmpRoot, "appdata");
+      fs.mkdirSync(isoHome, { recursive: true });
+      fs.mkdirSync(isoLocal, { recursive: true });
+      fs.mkdirSync(isoAppData, { recursive: true });
+      const isoEnv = {
+        ...process.env,
+        HOME: isoHome,
+        USERPROFILE: isoHome,
+        LOCALAPPDATA: isoLocal,
+        APPDATA: isoAppData,
+        TMPDIR: tmpRoot,
+        TMP: tmpRoot,
+        TEMP: tmpRoot,
+      };
+
+      // 1. Missing WebView2 simulation must exit 2 before touching disk or registry.
+      const simMissing = spawnSync(winPacked.setupPath, ["/S"], {
+        env: { ...isoEnv, MORROW_SIMULATE_MISSING_WEBVIEW2: "1" },
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 30_000,
+      });
+      assert.ifError(simMissing.error);
+      assert.equal(
+        simMissing.status,
+        2,
+        `Expected exit code 2 for MORROW_SIMULATE_MISSING_WEBVIEW2=1, got ${simMissing.status}`,
+      );
+      assert.equal(queryUninstallInstallLocation(), null, "Aborted installer created Uninstall registration");
+
+      // 2. Silent NSIS install and artifact/license/icon verification.
+      execFileSync(winPacked.setupPath, ["/S"], {
+        env: isoEnv,
+        windowsHide: true,
+        timeout: 120_000,
+      });
+      const installDir = queryUninstallInstallLocation();
+      assert.ok(installDir && fs.existsSync(installDir), `Missing silent install directory: ${installDir}`);
+      const installedLauncher = path.join(installDir, INSTALLED_LAUNCHER);
+      assert.ok(fs.existsSync(installedLauncher), `Missing installed launcher: ${installedLauncher}`);
+      for (const rel of [
+        "morrow-mcp-native.exe",
+        "morrow-template-list.exe",
+        "morrow-local-folder-list.exe",
+        "Uninstall.exe",
+        "app/renderer/index.html",
+        "app/renderer/features-catalog.js",
+        "app/shared",
+        "app/resources",
+      ]) {
+        assert.ok(fs.existsSync(path.join(installDir, rel)), `Missing installed Windows file: ${rel}`);
+      }
+      const installedEntries = assertZeroNodeOrElectron(installDir);
+      const crateNoticeCount = assertLicensesComplete(
+        path.join(installDir, "licenses"),
+        WINDOWS_CRATES,
+        WIN_TARGET,
+      );
+      const iconInfo = await verifyWindowsIcon(installedLauncher, path.join(ROOT, "build", "icon.ico"), {
+        version: pkg.version,
+        productName: PRODUCT_NAME,
+        companyName: typeof pkg.author === "object" ? pkg.author.name : pkg.author || "Leo Ho",
+      });
+
+      // 3. Plant a directory junction -> Uninstall.exe /S un.CheckTree must refuse deletion.
+      const outsideTarget = path.join(tmpRoot, "outside-junction-target");
+      fs.mkdirSync(outsideTarget, { recursive: true });
+      const sentinelFile = path.join(outsideTarget, "keep.txt");
+      fs.writeFileSync(sentinelFile, "must-not-be-deleted", "utf8");
+      const junctionPath = path.join(installDir, "app", "test-junction");
+      fs.symlinkSync(outsideTarget, junctionPath, "junction");
+
+      await runNsisUninstallerAndWait(path.join(installDir, "Uninstall.exe"), isoEnv);
+      assert.ok(fs.existsSync(installedLauncher), "Uninstaller deleted launcher despite planted junction");
+      assert.ok(fs.existsSync(junctionPath), "Uninstaller deleted junction");
+      assert.equal(fs.readFileSync(sentinelFile, "utf8"), "must-not-be-deleted", "Uninstaller followed junction target");
+      assert.equal(queryUninstallInstallLocation(), installDir, "Failed uninstaller cleared Uninstall registry key");
+
+      // 4. Remove junction -> clean uninstall -> reinstall for Gates B-F.
+      fs.rmdirSync(junctionPath);
+      assert.equal(fs.readFileSync(sentinelFile, "utf8"), "must-not-be-deleted");
+      await runNsisUninstallerAndWait(path.join(installDir, "Uninstall.exe"), isoEnv);
+      assert.equal(fs.existsSync(installDir), false, `Clean uninstall left ${installDir} behind`);
+      assert.equal(queryUninstallInstallLocation(), null, "Clean uninstall left Uninstall registry key");
+
+      execFileSync(winPacked.setupPath, ["/S"], {
+        env: isoEnv,
+        windowsHide: true,
+        timeout: 120_000,
+      });
+      const reinstalledDir = queryUninstallInstallLocation();
+      assert.equal(reinstalledDir, installDir, "Reinstall did not restore expected InstallLocation");
+      assert.ok(fs.existsSync(installedLauncher), "Reinstall did not restore Morrow Mail.exe");
+
+      windowsArtifact = {
+        setupName: path.basename(winPacked.setupPath),
+        setupSha256: sha256File(winPacked.setupPath),
+        portableName: path.basename(winPacked.portablePath),
+        portableSha256: sha256File(winPacked.portablePath),
+        installDir,
+        installedEntries,
+        crateNoticeCount,
+        iconGroups: iconInfo.groups,
+        missingWebView2ExitCode: simMissing.status,
+        junctionUninstallRefused: true,
+        cleanUninstallVerified: true,
+        reinstalledForDownstreamGates: true,
+        feedCheck,
+      };
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5 });
+    }
     windowsInstallerBuild = "executed";
     status = "pass";
   }
@@ -404,6 +912,435 @@ async function runGateA(targetPlatform, opts) {
     windowsArtifact,
     windowsInstallerBuild,
   };
+}
+
+async function verifyInstalledMcpLoopback(mcpExe, scratch, env) {
+  const bridgePort = 47831;
+  const installationId = "11111111-2222-4333-8444-555555555555";
+  const reqId1 = "aaaaaaaa-bbbb-4ccc-8ddd-111111111111";
+  const reqId2 = "aaaaaaaa-bbbb-4ccc-8ddd-222222222222";
+  const tokenA = `mmb_v1_wininst01.${"a".repeat(48)}`;
+  const tokenB = `mmb_v1_wininst02.${"b".repeat(48)}`;
+  const verifierHex = (tok) => crypto.createHash("sha256").update(`morrow-bot-v1\0${tok}`).digest("hex");
+
+  execFileSync(
+    process.env.CARGO || "cargo",
+    ["build", "--locked", "--offline", "--manifest-path", path.join(ROOT, "rust/bot-mcp-parity/Cargo.toml"), "--example", "clean_host_bridge"],
+    { cwd: ROOT, stdio: "inherit" },
+  );
+  const bridgeExe = path.join(ROOT, "rust/bot-mcp-parity/target/debug/examples/clean_host_bridge.exe");
+
+  const mcpDir = path.join(scratch, "installed-mcp");
+  fs.mkdirSync(mcpDir, { recursive: true });
+  const tokenFile = path.join(mcpDir, "bridge-token");
+  const storePath = path.join(mcpDir, "bridge-store.json");
+  fs.writeFileSync(tokenFile, tokenA, { mode: 0o600 });
+
+  const writeStore = (grants) => {
+    fs.writeFileSync(storePath, JSON.stringify({
+      enabled: true,
+      installationId,
+      grants,
+    }, null, 2), { mode: 0o600 });
+  };
+  const grantA = {
+    keyId: "wininst01",
+    clientId: "client-win-a",
+    installationId,
+    verifier: verifierHex(tokenA),
+    revision: 1,
+    revokedAt: null,
+    accountIds: ["synthetic-alpha"],
+    capabilities: ["accounts.read", "mail.headers.read", "mail.send", "mail.archive"],
+    maxWrites: 1,
+  };
+  writeStore([grantA]);
+
+  const bridgeProc = spawn(bridgeExe, [storePath, "--port", String(bridgePort)], {
+    cwd: ROOT,
+    env,
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let bridgeErr = "";
+  bridgeProc.stderr.on("data", (chunk) => { bridgeErr += chunk.toString("utf8"); });
+  const bridgeExited = once(bridgeProc, "close");
+
+  try {
+    const boundPort = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Bridge startup timeout; stderr=${bridgeErr}`)), 10_000);
+      bridgeProc.stdout.once("data", (chunk) => {
+        clearTimeout(timer);
+        resolve(Number(chunk.toString("utf8").trim()));
+      });
+      bridgeProc.once("error", (err) => { clearTimeout(timer); reject(err); });
+      bridgeProc.once("close", (code) => { clearTimeout(timer); reject(new Error(`Bridge exited early (${code}): ${bridgeErr}`)); });
+    });
+    assert.equal(boundPort, bridgePort);
+
+    const client = spawn(mcpExe, ["--token-file", tokenFile, "--installation", installationId], {
+      cwd: mcpDir,
+      env,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const reader = createInterface({ input: client.stdout });
+    const lines = reader[Symbol.asyncIterator]();
+    let mcpErr = "";
+    client.stdin.on("error", () => {});
+    client.stderr.on("data", (chunk) => { mcpErr += chunk.toString("utf8"); });
+    const closed = once(client, "close");
+    const deadline = setTimeout(() => {
+      try { client.kill("SIGKILL"); } catch {}
+    }, 20_000);
+
+    const rpc = async (method, params, id) => {
+      client.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      const { done, value } = await lines.next();
+      assert.equal(done, false, `Unexpected EOF from installed morrow-mcp-native.exe; stderr=${mcpErr}`);
+      const msg = JSON.parse(value);
+      assert.equal(msg.id, id);
+      return msg;
+    };
+    const parseEnv = (reply) => JSON.parse(reply.result.content[0].text);
+
+    try {
+      let nextId = 1;
+      const init = await rpc("initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "win-installed-gate-b", version: "1.0" },
+      }, nextId++);
+      assert.equal(init.result.serverInfo.name, "morrow-mail");
+      client.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
+
+      const listed = await rpc("tools/list", { _meta: {} }, nextId++);
+      assert.ok(listed.result.tools.some((t) => t.name === "morrow_mail_send"));
+
+      const acc1 = parseEnv(await rpc("tools/call", { name: "morrow_accounts_list", arguments: {} }, nextId++));
+      assert.equal(acc1.ok, true);
+      assert.equal(acc1.data.accounts[0].accountId, "synthetic-alpha");
+
+      // Rotate grant A -> B and verify stale token fails, rotated token succeeds.
+      const grantB = {
+        ...grantA,
+        keyId: "wininst02",
+        clientId: "client-win-b",
+        verifier: verifierHex(tokenB),
+        revision: 2,
+      };
+      writeStore([{ ...grantA, revokedAt: "2026-12-06T00:00:00Z" }, grantB]);
+      const stale = parseEnv(await rpc("tools/call", { name: "morrow_accounts_list", arguments: {} }, nextId++));
+      assert.equal(stale.ok, false);
+      assert.equal(stale.error.code, "UNAUTHENTICATED");
+
+      fs.writeFileSync(tokenFile, tokenB, { mode: 0o600 });
+      const rotated = parseEnv(await rpc("tools/call", { name: "morrow_accounts_list", arguments: {} }, nextId++));
+      assert.equal(rotated.ok, true);
+
+      // Write idempotency on unknown outcome + maxWrites budget enforcement.
+      const sendArgs = {
+        accountId: "synthetic-alpha",
+        to: ["recipient@example.invalid"],
+        subject: "Installed Win MCP Idempotency",
+        bodyText: "Synthetic write body",
+        requestId: reqId1,
+      };
+      const send1 = parseEnv(await rpc("tools/call", { name: "morrow_mail_send", arguments: sendArgs }, nextId++));
+      assert.equal(send1.ok, false);
+      assert.equal(send1.error.code, "SEND_OUTCOME_UNKNOWN");
+      const replay1 = parseEnv(await rpc("tools/call", { name: "morrow_mail_send", arguments: sendArgs }, nextId++));
+      assert.equal(replay1.ok, false);
+      assert.equal(replay1.error.auditId, send1.error.auditId);
+
+      const overBudget = parseEnv(await rpc("tools/call", {
+        name: "morrow_mail_send",
+        arguments: { ...sendArgs, requestId: reqId2 },
+      }, nextId++));
+      assert.equal(overBudget.ok, false);
+      assert.equal(overBudget.error.code, "RATE_LIMITED");
+
+      // Revoke grant B and verify fail-closed rejection.
+      writeStore([{ ...grantB, revokedAt: "2026-12-06T00:05:00Z" }]);
+      const revoked = parseEnv(await rpc("tools/call", { name: "morrow_accounts_list", arguments: {} }, nextId++));
+      assert.equal(revoked.ok, false);
+      assert.equal(revoked.error.code, "UNAUTHENTICATED");
+
+      client.stdin.end();
+      const [code] = await closed;
+      assert.equal(code, 0, `Installed morrow-mcp-native.exe exited with ${code}: ${mcpErr}`);
+    } finally {
+      clearTimeout(deadline);
+      reader.close();
+      if (client.exitCode === null && client.signalCode === null) {
+        try { client.kill("SIGKILL"); } catch {}
+      }
+    }
+  } finally {
+    if (bridgeProc.exitCode === null && bridgeProc.signalCode === null) {
+      bridgeProc.stdin.end("\n");
+      const settled = await Promise.race([bridgeExited, new Promise((r) => setTimeout(() => r(null), 5_000))]);
+      if (settled === null) {
+        try { bridgeProc.kill("SIGKILL"); } catch {}
+        await bridgeExited;
+      }
+    }
+  }
+}
+
+async function runWindowsGateB() {
+  const { installDir, appExe, mcpExe } = resolveInstalledWindowsApp();
+  const portableExe = path.join(ROOT, "dist", "rust-candidate", "Morrow-Mail.exe");
+  assert.ok(fs.existsSync(portableExe), `Missing portable Windows executable at ${portableExe} (run Gate A first)`);
+
+  const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-b-win-")));
+  const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, "morrow-dev-profile-gateb-")));
+  const siProfileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, "morrow-dev-profile-si-")));
+  const portableProfileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, "morrow-dev-profile-port-")));
+
+  let seededProtocolSentinel = false;
+  try {
+    const homeDir = path.join(tmpRoot, "home");
+    fs.mkdirSync(homeDir, { recursive: true });
+    const env = cleanHostEnv(homeDir, tmpRoot);
+    assertCleanPathNoNodeOrElectron(env);
+
+    // 1. Installed Morrow Mail.exe WebView2 UI, script-disabled Receipt PDF & startup recovery.
+    const dbPath = seedSyntheticLiveProfile(profileDir, "windows");
+    const beforeSha = sha256File(dbPath);
+    const { targetApp, markerRel } = seedStartupRecoveryFixture(profileDir, "windows");
+    const launch = await launchBundledAppAndMeasure(
+      appExe,
+      ["--live-profile", profileDir, "--smoke"],
+      env,
+    );
+    const combinedLogs = `${launch.stdout}\n${launch.stderr}`;
+    assert.ok(
+      combinedLogs.includes("WebView2 Live non-credential Rust IPC handlers passed in WebView2"),
+      `Installed Windows bundle did not pass WebView2 live smoke: ${combinedLogs}`,
+    );
+    assert.ok(
+      combinedLogs.includes("WebView2 synthetic Receipt PDF passed (render, Save refusal, cancel, reopen)"),
+      `Installed Windows bundle did not pass Receipt PDF check: ${combinedLogs}`,
+    );
+    assert.equal(fs.readFileSync(path.join(targetApp, markerRel), "utf8"), "restored-bundle");
+    assert.equal(sha256File(dbPath), beforeSha, "Gate B live smoke mutated synthetic mail.sqlite");
+    assert.equal(
+      combinedLogs.includes("Quarterly Invoice")
+        || combinedLogs.includes("Please review invoice #42")
+        || combinedLogs.includes("東京"),
+      false,
+      "Installed app output must not leak synthetic email plaintext",
+    );
+
+    // 2. Real secondary-process morrow-message:// single-instance loopback wakeup.
+    seedSyntheticLiveProfile(siProfileDir, "windows");
+    const uri = mintSyntheticLiveLink(siProfileDir);
+    const primary = spawn(appExe, ["--live-profile", siProfileDir], {
+      cwd: ROOT,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const primaryClosed = once(primary, "close");
+    try {
+      const handoffPath = path.join(siProfileDir, "morrow-instance.handoff");
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        if (primary.exitCode !== null) {
+          throw new Error(`Primary instance exited early (${primary.exitCode})`);
+        }
+        if (fs.existsSync(handoffPath)) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(fs.existsSync(handoffPath), "Primary instance did not publish morrow-instance.handoff");
+
+      const secondary = spawnSync(appExe, ["--live-profile", siProfileDir, uri], {
+        cwd: ROOT,
+        env,
+        encoding: "utf8",
+        timeout: 15_000,
+        windowsHide: true,
+      });
+      assert.ifError(secondary.error);
+      assert.equal(
+        secondary.status,
+        0,
+        `Secondary morrow-message:// handoff exited ${secondary.status}: ${secondary.stderr}`,
+      );
+    } finally {
+      if (primary.exitCode === null && primary.signalCode === null && primary.pid) {
+        spawnSync("taskkill.exe", ["/PID", String(primary.pid)], { windowsHide: true, timeout: 5_000 });
+        const exited = await Promise.race([primaryClosed, new Promise((r) => setTimeout(() => r(null), 8_000))]);
+        if (exited === null) {
+          spawnSync("taskkill.exe", ["/PID", String(primary.pid), "/T", "/F"], { windowsHide: true, timeout: 5_000 });
+          await primaryClosed;
+        }
+      }
+    }
+
+    // 3. Portable Morrow-Mail.exe runs under zero-Node PATH and never overwrites protocol associations.
+    const existingProtocolCmd = queryRegistryValue(WINDOWS_PROTOCOL_CMD_REG_KEY, null);
+    const sentinelCmd = '"C:\\Sentinel\\other.exe" "%1"';
+    if (existingProtocolCmd === null) {
+      writeRegistryDefault(WINDOWS_PROTOCOL_CMD_REG_KEY, sentinelCmd);
+      seededProtocolSentinel = true;
+    }
+    const expectedProtocolCmd = existingProtocolCmd ?? sentinelCmd;
+
+    seedSyntheticLiveProfile(portableProfileDir, "windows");
+    seedStartupRecoveryFixture(portableProfileDir, "windows");
+    const portableLaunch = await launchBundledAppAndMeasure(
+      portableExe,
+      ["--live-profile", portableProfileDir, "--smoke"],
+      env,
+    );
+    assert.ok(
+      portableLaunch.stdout.includes("WebView2 Live non-credential Rust IPC handlers passed in WebView2"),
+      `Portable Windows EXE did not pass WebView2 live smoke: ${portableLaunch.stdout}\n${portableLaunch.stderr}`,
+    );
+    assert.equal(
+      queryRegistryValue(WINDOWS_PROTOCOL_CMD_REG_KEY, null),
+      expectedProtocolCmd,
+      "Portable Windows EXE overwrote morrow-message protocol association",
+    );
+
+    // 4. Installed morrow-mcp-native.exe (--help + loopback 127.0.0.1:47831 grant/rotate/revoke/idempotency).
+    const mcpCheck = spawnSync(mcpExe, ["--help"], {
+      env,
+      encoding: "utf8",
+      timeout: 10_000,
+      windowsHide: true,
+    });
+    assert.equal(mcpCheck.error, undefined, `morrow-mcp-native.exe spawn error: ${mcpCheck.error?.message}`);
+    assert.equal(mcpCheck.signal, null, `morrow-mcp-native.exe terminated by signal ${mcpCheck.signal}`);
+    assert.ok((mcpCheck.stderr || "").includes("--token-file"), `Unexpected morrow-mcp-native.exe stderr: ${mcpCheck.stderr}`);
+    await verifyInstalledMcpLoopback(mcpExe, tmpRoot, env);
+
+    return {
+      installedMcpLoopbackCheck: {
+        installDir,
+        appExe,
+        mcpExe,
+        portableExe,
+        cleanPathVerified: true,
+        webview2AndScriptDisabledPdfOk: true,
+        singleInstanceLoopbackWakeupOk: true,
+        portableProtocolPreserved: true,
+        installedMcpLoopbackVerified: true,
+        mailDbHashUnchanged: true,
+      },
+    };
+  } finally {
+    if (seededProtocolSentinel) {
+      deleteRegistryKey(WINDOWS_PROTOCOL_REG_KEY);
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+function verifyRealWindowsCurrentUserDpapi(tmpRoot) {
+  const dpapiLocalAppData = path.join(tmpRoot, "dpapi-localappdata");
+  const dpapiAppData = path.join(tmpRoot, "dpapi-appdata");
+  const dpapiHome = path.join(tmpRoot, "dpapi-home");
+  fs.mkdirSync(dpapiLocalAppData, { recursive: true });
+  fs.mkdirSync(dpapiAppData, { recursive: true });
+  fs.mkdirSync(dpapiHome, { recursive: true });
+
+  const cargoEnv = {
+    ...process.env,
+    HOME: dpapiHome,
+    USERPROFILE: dpapiHome,
+    LOCALAPPDATA: dpapiLocalAppData,
+    APPDATA: dpapiAppData,
+    TMPDIR: tmpRoot,
+    TMP: tmpRoot,
+    TEMP: tmpRoot,
+  };
+  execFileSync(
+    process.env.CARGO || "cargo",
+    [
+      "test",
+      "--locked",
+      "--offline",
+      "--manifest-path",
+      path.join(ROOT, "rust/secrets-store/Cargo.toml"),
+      "windows_dpapi_real_roundtrip_migration_and_tamper_rejection",
+    ],
+    { cwd: ROOT, env: cargoEnv, stdio: "inherit" },
+  );
+
+  // Verify real CurrentUser DPAPI v1 legacy_dpapi_filename ('a:b' vs 'a_b') read-only + v2 collision-free naming.
+  const winSecretsEnv = { ...cargoEnv };
+  delete winSecretsEnv.MORROW_MAIL_SECRETS;
+  const script = `
+const assert = require("node:assert/strict");
+const winSecrets = require("./host/mail/win-secrets");
+const sentinel = "synthetic-dpapi-v1-a-colon-b";
+winSecrets.setPassword("a:b", sentinel);
+assert.equal(winSecrets.getPassword("a:b"), sentinel);
+`;
+  execFileSync(process.execPath, ["-e", script], {
+    cwd: ROOT,
+    env: winSecretsEnv,
+    stdio: "inherit",
+  });
+  const legacyV1Path = path.join(dpapiLocalAppData, "morrow-mail", "secrets", "morrow-mail_a_b");
+  assert.ok(fs.existsSync(legacyV1Path), `Expected real DPAPI v1 file at ${legacyV1Path}`);
+  const beforeSha = sha256File(legacyV1Path);
+  const readCheck = `
+const assert = require("node:assert/strict");
+const winSecrets = require("./host/mail/win-secrets");
+assert.equal(winSecrets.getPassword("a:b"), "synthetic-dpapi-v1-a-colon-b");
+`;
+  execFileSync(process.execPath, ["-e", readCheck], {
+    cwd: ROOT,
+    env: winSecretsEnv,
+    stdio: "inherit",
+  });
+  assert.equal(sha256File(legacyV1Path), beforeSha, "Reading legacy DPAPI v1 file mutated its bytes");
+  assert.notEqual(
+    computeDpapiV2Filename("morrow-mail", "a:b"),
+    computeDpapiV2Filename("morrow-mail", "a_b"),
+    "DPAPI v2 filenames must not collide between a:b and a_b",
+  );
+}
+
+function verifyElectronLegacyDpapiRead(profileDir) {
+  const isoLocal = path.join(profileDir, "electron-dpapi-localappdata");
+  const isoAppData = path.join(profileDir, "electron-dpapi-appdata");
+  const isoHome = path.join(profileDir, "electron-dpapi-home");
+  fs.mkdirSync(isoLocal, { recursive: true });
+  fs.mkdirSync(isoAppData, { recursive: true });
+  fs.mkdirSync(isoHome, { recursive: true });
+  const env = {
+    ...process.env,
+    HOME: isoHome,
+    USERPROFILE: isoHome,
+    LOCALAPPDATA: isoLocal,
+    APPDATA: isoAppData,
+  };
+  delete env.MORROW_MAIL_SECRETS;
+  execFileSync(
+    process.execPath,
+    [
+      "-e",
+      'const assert=require("node:assert/strict");const w=require("./host/mail/win-secrets");w.setPassword("acc:gmail","synthetic-gate-e-dpapi");assert.equal(w.getPassword("acc:gmail"),"synthetic-gate-e-dpapi");',
+    ],
+    { cwd: ROOT, env, stdio: "inherit" },
+  );
+  const v1File = path.join(isoLocal, "morrow-mail", "secrets", "morrow-mail_acc_gmail");
+  assert.ok(fs.existsSync(v1File), "Missing isolated Electron DPAPI v1 file");
+  const beforeSha = sha256File(v1File);
+  execFileSync(
+    process.execPath,
+    [
+      "-e",
+      'const assert=require("node:assert/strict");const w=require("./host/mail/win-secrets");assert.equal(w.getPassword("acc:gmail"),"synthetic-gate-e-dpapi");',
+    ],
+    { cwd: ROOT, env, stdio: "inherit" },
+  );
+  assert.equal(sha256File(v1File), beforeSha, "Electron DPAPI read mutated legacy file");
 }
 
 async function runGateB(targetPlatform, opts) {
@@ -463,10 +1400,13 @@ async function runGateB(targetPlatform, opts) {
       );
       assert.equal(fs.readFileSync(path.join(targetApp, "Contents", "marker.txt"), "utf8"), "restored-bundle");
       assert.equal(sha256File(dbPath), beforeSha, "Gate B live smoke mutated synthetic mail.sqlite");
+      const combinedLogs = `${launch.stdout}\n${launch.stderr}`;
       assert.equal(
-        launch.stderr.includes("Gate Verify Synthetic Notice"),
+        combinedLogs.includes("Quarterly Invoice")
+          || combinedLogs.includes("Please review invoice #42")
+          || combinedLogs.includes("東京"),
         false,
-        "App stderr must not leak synthetic email subject",
+        "App output must not leak synthetic email plaintext",
       );
 
       // Verify bundled morrow-mcp-native runs cleanly under zero-Node PATH.
@@ -491,6 +1431,10 @@ async function runGateB(targetPlatform, opts) {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  } else if (targetPlatform === "windows" && process.platform === "win32") {
+    const { installedMcpLoopbackCheck } = await runWindowsGateB(opts);
+    bundledAppCheck = installedMcpLoopbackCheck;
+    status = "pass";
   } else if (targetPlatform === "windows") {
     bundledAppCheck = "deferred (requires packaged Windows runner verification)";
   }
@@ -535,26 +1479,33 @@ async function runGateC(targetPlatform, opts) {
 
   let packagedLaunchMetrics = null;
   let status = "deferred";
-  if (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64") {
-    const packedAppExe = path.join(
-      ROOT,
-      "dist",
-      "rust-candidate",
-      "mac-arm64",
-      "Morrow Mail.app",
-      "Contents",
-      "MacOS",
-      "morrow-desktop-macos",
-    );
-    assert.ok(fs.existsSync(packedAppExe), `Missing packed macOS bundle at ${packedAppExe} (run Gate A first)`);
-    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-c-")));
+  if (
+    (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64")
+    || (targetPlatform === "windows" && process.platform === "win32")
+  ) {
+    const isWin = targetPlatform === "windows";
+    const appExe = isWin
+      ? resolveInstalledWindowsApp().appExe
+      : path.join(
+        ROOT,
+        "dist",
+        "rust-candidate",
+        "mac-arm64",
+        "Morrow Mail.app",
+        "Contents",
+        "MacOS",
+        "morrow-desktop-macos",
+      );
+    assert.ok(fs.existsSync(appExe), `Missing bundled/installed app at ${appExe} (run Gate A first)`);
+    const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-c-")));
     try {
       const homeDir = path.join(tmpRoot, "home");
       fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
       const env = cleanHostEnv(homeDir, tmpRoot);
-      const cold = await launchBundledAppAndMeasure(packedAppExe, ["--smoke"], env);
-      const warm = await launchBundledAppAndMeasure(packedAppExe, ["--smoke"], env);
-      const baselineMiB = ELECTRON_BASELINE_RSS_MIB.macos;
+      assertCleanPathNoNodeOrElectron(env);
+      const cold = await launchBundledAppAndMeasure(appExe, ["--smoke"], env);
+      const warm = await launchBundledAppAndMeasure(appExe, ["--smoke"], env);
+      const baselineMiB = ELECTRON_BASELINE_RSS_MIB[targetPlatform];
       assert.ok(
         cold.peakRssBytes > 0 && warm.peakRssBytes > 0,
         `Expected positive sampled RSS bytes, got cold=${cold.peakRssBytes}, warm=${warm.peakRssBytes}`,
@@ -573,7 +1524,7 @@ async function runGateC(targetPlatform, opts) {
       };
       status = "pass";
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 3 });
     }
   }
 
@@ -767,21 +1718,37 @@ async function runGateD(opts, targetPlatform = resolveTargetPlatform(opts?.platf
   const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, "morrow-dev-profile-gated-")));
   try {
     const result = seedAndUpgradeSyntheticProfile(legacyBin, profileDir);
-    let rustLiveProfileSmoke = "deferred (requires darwin arm64 packed bundle)";
+    let rustLiveProfileSmoke = targetPlatform === "windows"
+      ? "deferred (requires packaged Windows runner verification)"
+      : "deferred (requires darwin arm64 packed bundle)";
+    let realWindowsDpapiVerified = false;
     let status = "deferred";
 
-    if (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64") {
-      const packedAppExe = path.join(
-        ROOT,
-        "dist",
-        "rust-candidate",
-        "mac-arm64",
-        "Morrow Mail.app",
-        "Contents",
-        "MacOS",
-        "morrow-desktop-macos",
-      );
-      assert.ok(fs.existsSync(packedAppExe), `Missing packed macOS launcher at ${packedAppExe} (run Gate A first)`);
+    if (
+      (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64")
+      || (targetPlatform === "windows" && process.platform === "win32")
+    ) {
+      const isWin = targetPlatform === "windows";
+      const packedAppExe = isWin
+        ? resolveInstalledWindowsApp().appExe
+        : path.join(
+          ROOT,
+          "dist",
+          "rust-candidate",
+          "mac-arm64",
+          "Morrow Mail.app",
+          "Contents",
+          "MacOS",
+          "morrow-desktop-macos",
+        );
+      assert.ok(fs.existsSync(packedAppExe), `Missing launcher at ${packedAppExe} (run Gate A first)`);
+
+      if (isWin) {
+        verifyRealWindowsCurrentUserDpapi(tmpRoot);
+        realWindowsDpapiVerified = true;
+        seedWindowsLiveExtras(profileDir, { includeSecondAccount: false, includeMessages: false });
+        seedStartupRecoveryFixture(profileDir, "windows");
+      }
 
       const dbPath = path.join(profileDir, "mail.sqlite");
       const upgradeDbPath = path.join(profileDir, "mail-body-upgrade.sqlite");
@@ -800,11 +1767,14 @@ async function runGateD(opts, targetPlatform = resolveTargetPlatform(opts?.platf
         ["--live-profile", profileDir, "--smoke"],
         env,
       );
-      assert.ok(
-        launch.stderr.includes("Live non-credential Rust IPC handlers passed in WKWebView"),
-        `Packed bundle did not pass Gate D live profile smoke: ${launch.stderr}`,
-      );
       const combinedLogs = `${launch.stdout}\n${launch.stderr}`;
+      const expectedBanner = isWin
+        ? "Live non-credential Rust IPC handlers passed in WebView2"
+        : "Live non-credential Rust IPC handlers passed in WKWebView";
+      assert.ok(
+        combinedLogs.includes(expectedBanner),
+        `Packed bundle did not pass Gate D live profile smoke: ${combinedLogs}`,
+      );
       for (const secretText of [
         "Legacy Synthetic Mail",
         "Synthetic legacy message body",
@@ -847,7 +1817,9 @@ async function runGateD(opts, targetPlatform = resolveTargetPlatform(opts?.platf
       const localFolder = JSON.parse(fs.readFileSync(path.join(profileDir, "mail", "local", "Receipts", "folder.json"), "utf8"));
       assert.equal(localFolder.name, "Receipts");
 
-      rustLiveProfileSmoke = "passed (packaged morrow-desktop-macos --live-profile --smoke)";
+      rustLiveProfileSmoke = isWin
+        ? "passed (installed Morrow Mail.exe --live-profile --smoke)"
+        : "passed (packaged morrow-desktop-macos --live-profile --smoke)";
       status = "pass";
     }
 
@@ -862,6 +1834,7 @@ async function runGateD(opts, targetPlatform = resolveTargetPlatform(opts?.platf
       scheduledRowsPreserved: result.scheduledRowsPreserved,
       integrity: result.integrity,
       legacyDpapiReadOnlyPreserved: result.legacyDpapiReadOnlyPreserved,
+      realWindowsDpapiVerified,
       rustLiveProfileSmoke,
     };
   } finally {
@@ -869,7 +1842,7 @@ async function runGateD(opts, targetPlatform = resolveTargetPlatform(opts?.platf
   }
 }
 
-async function runGateE(opts) {
+async function runGateE(opts, targetPlatform = resolveTargetPlatform(opts?.platform || "auto")) {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   const scripts = pkg.scripts || {};
   const hasStartElectron =
@@ -921,11 +1894,17 @@ async function runGateE(opts) {
       liveDb.close();
     }
     assert.ok(fs.existsSync(path.join(profileDir, "secrets", "morrow-mail_acc_gmail")));
+    let electronLegacyDpapiCompatible = null;
+    if (targetPlatform === "windows" && process.platform === "win32") {
+      verifyElectronLegacyDpapiRead(profileDir);
+      electronLegacyDpapiCompatible = true;
+    }
     return {
       gate: "E",
       status: "pass",
       electronScriptsPreserved: true,
       upgradedProfileBackwardCompatible: true,
+      ...(electronLegacyDpapiCompatible !== null ? { electronLegacyDpapiCompatible } : {}),
     };
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
@@ -963,34 +1942,48 @@ async function runGateF(opts, targetPlatform = resolveTargetPlatform(opts?.platf
       || updRes.stdout.includes("rust-updater-policy-ok"),
   );
 
-  // 3. On darwin arm64, exercise journal rollback on the packed candidate Morrow Mail.app.
-  let packedBundleRollback = "deferred (requires darwin arm64 packed bundle)";
+  // 3. On darwin arm64 or Windows x64, exercise journal rollback on the packaged/installed candidate.
+  let packedBundleRollback = targetPlatform === "windows"
+    ? "deferred (requires installed Windows runner verification)"
+    : "deferred (requires darwin arm64 packed bundle)";
   let status = "deferred";
-  if (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64") {
-    const packedDir = path.join(ROOT, "dist", "rust-candidate", "mac-arm64", "Morrow Mail.app");
-    assert.ok(fs.existsSync(packedDir), `Missing packed macOS bundle at ${packedDir} (run Gate A first)`);
+  if (
+    (targetPlatform === "macos" && process.platform === "darwin" && process.arch === "arm64")
+    || (targetPlatform === "windows" && process.platform === "win32")
+  ) {
+    const isWin = targetPlatform === "windows";
+    const packedExe = isWin
+      ? resolveInstalledWindowsApp().appExe
+      : path.join(ROOT, "dist", "rust-candidate", "mac-arm64", "Morrow Mail.app", "Contents", "MacOS", "morrow-desktop-macos");
+    assert.ok(fs.existsSync(packedExe), `Missing candidate launcher at ${packedExe} (run Gate A first)`);
     const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-f-")));
     const profileDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, "morrow-dev-profile-gatef-")));
     try {
-      const dbPath = seedSyntheticLiveProfile(profileDir);
+      const dbPath = seedSyntheticLiveProfile(profileDir, targetPlatform);
       const beforeMailSha = sha256File(dbPath);
-      const { targetApp } = seedStartupRecoveryFixture(profileDir);
-      const uri = mintSyntheticLiveLink(profileDir);
+      const { targetApp, markerRel } = seedStartupRecoveryFixture(profileDir, targetPlatform);
       const homeDir = path.join(tmpRoot, "home");
       fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
-      const packedExe = path.join(packedDir, "Contents", "MacOS", "morrow-desktop-macos");
+      const args = isWin
+        ? ["--live-profile", profileDir, "--smoke"]
+        : ["--live-profile", profileDir, "--smoke", mintSyntheticLiveLink(profileDir)];
       const res = await launchBundledAppAndMeasure(
         packedExe,
-        ["--live-profile", profileDir, "--smoke", uri],
+        args,
         cleanHostEnv(homeDir, tmpRoot),
       );
-      assert.ok(res.stderr.includes("Live cold-start URL and journal recovery passed"));
-      assert.equal(fs.readFileSync(path.join(targetApp, "Contents", "marker.txt"), "utf8"), "restored-bundle");
+      if (isWin) {
+        assert.ok(res.stdout.includes("WebView2 Live non-credential Rust IPC handlers passed in WebView2"));
+        packedBundleRollback = "verified-on-installed-windows-exe";
+      } else {
+        assert.ok(res.stderr.includes("Live cold-start URL and journal recovery passed"));
+        packedBundleRollback = "verified-on-packed-app-bundle";
+      }
+      assert.equal(fs.readFileSync(path.join(targetApp, markerRel), "utf8"), "restored-bundle");
       assert.equal(sha256File(dbPath), beforeMailSha, "Gate F rollback mutated synthetic mail.sqlite");
-      packedBundleRollback = "verified-on-packed-app-bundle";
       status = "pass";
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 3 });
     }
   }
 
@@ -1021,7 +2014,7 @@ async function main() {
   if (opts.gates.has("B")) results.B = await runGateB(targetPlatform, opts);
   if (opts.gates.has("C")) results.C = await runGateC(targetPlatform, opts);
   if (opts.gates.has("D")) results.D = await runGateD(opts, targetPlatform);
-  if (opts.gates.has("E")) results.E = await runGateE(opts);
+  if (opts.gates.has("E")) results.E = await runGateE(opts, targetPlatform);
   if (opts.gates.has("F")) results.F = await runGateF(opts, targetPlatform);
 
   const allPassed = Object.values(results).every((item) => item.status === "pass" || item.status === "pass-dry");
