@@ -4,29 +4,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use morrow_ipc_dispatcher::{session::WindowKey, Window};
+use morrow_ipc_dispatcher::{
+    session::WindowKey,
+    spoke::{HttpsProbeTransport, SpokeHost as _},
+    Window,
+};
 use morrow_receipt_pdf::document;
 use morrow_secrets_store::{SecretKey, SecretStore, VaultRecord, MEMORY_SERVICE};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use super::{
-    html, is_allowed_readable_file, ClipboardOutput, LiveCore, MemorySandboxSecrets,
-    PlatformEffects, MAIL_DB, TEMPLATES_DB,
+    handlers::{dispatch_spoke_with, spoke_or, CoreSpokeHost, SpokeDispatch},
+    html, is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
+    MemorySandboxSecrets, PlatformEffects, MAIL_DB, TEMPLATES_DB,
 };
 
+#[derive(Default)]
 struct TestEffects {
     clipboard: Option<String>,
+    external_urls: Vec<String>,
+    native_browser_urls: bool,
     secrets: MemorySandboxSecrets,
-}
-
-impl Default for TestEffects {
-    fn default() -> Self {
-        Self {
-            clipboard: None,
-            secrets: MemorySandboxSecrets::default(),
-        }
-    }
 }
 
 impl PlatformEffects for TestEffects {
@@ -49,6 +48,20 @@ impl PlatformEffects for TestEffects {
 
     fn smoke_clipboard_text(&self) -> Option<&str> {
         self.clipboard.as_deref()
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
+        if self.native_browser_urls {
+            Ok(ExternalUrlOutput::NativeBrowser(validated.to_owned()))
+        } else {
+            self.external_urls.push(validated.to_owned());
+            Ok(ExternalUrlOutput::Recorded)
+        }
+    }
+
+    fn smoke_external_urls(&self) -> &[String] {
+        &self.external_urls
     }
 
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
@@ -214,7 +227,8 @@ fn live_core_parity_and_six_system_channels_and_event_bus_work() {
     assert_eq!(zip["value"]["data"]["entries"][0]["name"], "hello.txt");
 
     let bot = core.reply(Window::Main, &json!({ "channel": "bot:getAccess" }));
-    assert_eq!(bot["value"]["accounts"][0]["accountId"], "syn-1");
+    assert_eq!(bot["value"]["success"], true);
+    assert_eq!(bot["value"]["data"]["accounts"][0]["accountId"], "syn-1");
 
     // 6 system channels + arrangePair
     let log = core.reply(
@@ -306,4 +320,312 @@ fn html_tokenizer_and_secrets_preserve_sec06_invariants() {
         Some("\"ran\""),
         None
     ));
+}
+
+#[test]
+fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    db.execute(
+        "INSERT INTO accounts VALUES ('syn-0', 'early@example.invalid', 'Early', 'custom')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    {
+        let host = CoreSpokeHost {
+            core: &mut core,
+            window: Window::Main,
+            pending_external_url: None,
+        };
+        let rows = host.list_accounts().unwrap();
+        let arr = rows.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "syn-0");
+        assert_eq!(arr[1]["id"], "syn-1");
+        assert_eq!(arr[0]["auth_kind"], "password");
+        assert_eq!(arr[0]["mail_transport"], "imap");
+        assert_eq!(arr[0]["delimiter"], "/");
+        assert_eq!(arr[0]["created_at"], 0);
+        assert!(arr[0]["imap_host"].is_null());
+    }
+
+    // Active WAL sidecar triggers fail-closed coded error.
+    std::fs::write(dir.path().join("mail.sqlite-wal"), b"wal").unwrap();
+    {
+        let host = CoreSpokeHost {
+            core: &mut core,
+            window: Window::Main,
+            pending_external_url: None,
+        };
+        let err = host.list_accounts().unwrap_err();
+        assert!(err.starts_with("mail_sidecar:"), "unexpected error: {err}");
+    }
+
+    // Full 18-column production schema orders by (created_at ASC, id ASC).
+    let full_dir = temp_profile();
+    let full_db = Connection::open(full_dir.path().join(MAIL_DB)).unwrap();
+    full_db
+        .execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                username TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                imap_host TEXT NOT NULL,
+                imap_port INTEGER NOT NULL,
+                imap_tls INTEGER NOT NULL,
+                smtp_host TEXT NOT NULL,
+                smtp_port INTEGER NOT NULL,
+                smtp_tls INTEGER NOT NULL,
+                delimiter TEXT NOT NULL DEFAULT '/',
+                auth_error TEXT,
+                created_at INTEGER NOT NULL,
+                display_name TEXT,
+                label TEXT,
+                auth_kind TEXT NOT NULL DEFAULT 'password',
+                mail_transport TEXT NOT NULL DEFAULT 'imap',
+                gmail_generation INTEGER
+            );
+            INSERT INTO accounts VALUES (
+                'acc-b', 'b@example.invalid', 'b@example.invalid', 'google',
+                'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 200,
+                'Beta', 'Work', 'oauth', 'gmail_api', 7
+            );
+            INSERT INTO accounts VALUES (
+                'acc-a', 'a@example.invalid', 'a@example.invalid', 'custom',
+                'imap.example.invalid', 993, 1, 'smtp.example.invalid', 587, 0, '.', 'expired', 100,
+                'Alpha', NULL, 'password', 'imap', NULL
+            );",
+        )
+        .unwrap();
+    drop(full_db);
+
+    let mut full_core = LiveCore::new(full_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let host = CoreSpokeHost {
+        core: &mut full_core,
+        window: Window::Main,
+        pending_external_url: None,
+    };
+    let rows = host.list_accounts().unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], "acc-a");
+    assert_eq!(arr[0]["delimiter"], ".");
+    assert_eq!(arr[0]["auth_error"], "expired");
+    assert_eq!(arr[0]["created_at"], 100);
+    assert_eq!(arr[1]["id"], "acc-b");
+    assert_eq!(arr[1]["auth_kind"], "oauth");
+    assert_eq!(arr[1]["mail_transport"], "gmail_api");
+    assert_eq!(arr[1]["gmail_generation"], 7);
+}
+
+#[test]
+fn spoke_host_open_external_url_records_in_sandbox_and_propagates_in_native_mode() {
+    fn open_handler(
+        host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
+        channel: &str,
+        payload: &Value,
+    ) -> Option<Value> {
+        if channel != "test:openUrl" {
+            return None;
+        }
+        let url = payload.as_str().unwrap_or_default();
+        match host.open_external_url(url) {
+            Ok(()) => Some(json!({ "value": { "success": true } })),
+            Err(msg) => Some(json!({ "value": { "success": false, "error": msg } })),
+        }
+    }
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let dispatches: [SpokeDispatch; 1] = [open_handler];
+
+    let mut sandbox_core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    {
+        let mut host = CoreSpokeHost {
+            core: &mut sandbox_core,
+            window: Window::Main,
+            pending_external_url: None,
+        };
+        let reply = dispatch_spoke_with(
+            &mut host,
+            &dispatches,
+            "test:openUrl",
+            &json!("https://accounts.google.com/o/oauth2/v2/auth"),
+        )
+        .unwrap();
+        assert_eq!(reply["value"]["success"], true);
+        assert!(reply.get("externalUrl").is_none());
+
+        let bad = dispatch_spoke_with(
+            &mut host,
+            &dispatches,
+            "test:openUrl",
+            &json!("javascript:alert(1)"),
+        )
+        .unwrap();
+        assert_eq!(bad["value"]["success"], false);
+    }
+    assert_eq!(
+        sandbox_core.smoke_external_urls(),
+        ["https://accounts.google.com/o/oauth2/v2/auth"]
+    );
+
+    let native_effects = TestEffects {
+        native_browser_urls: true,
+        ..TestEffects::default()
+    };
+    let mut native_core = LiveCore::new(dir.path().to_owned(), native_effects).unwrap();
+    let mut host = CoreSpokeHost {
+        core: &mut native_core,
+        window: Window::AiSetup,
+        pending_external_url: None,
+    };
+    let reply = dispatch_spoke_with(
+        &mut host,
+        &dispatches,
+        "test:openUrl",
+        &json!("https://auth.openai.com/oauth/authorize"),
+    )
+    .unwrap();
+    assert_eq!(reply["value"]["success"], true);
+    assert_eq!(
+        reply["externalUrl"],
+        "https://auth.openai.com/oauth/authorize"
+    );
+    assert!(native_core.smoke_external_urls().is_empty());
+}
+
+#[test]
+fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let mut host = CoreSpokeHost {
+        core: &mut core,
+        window: Window::Main,
+        pending_external_url: None,
+    };
+
+    for invalid in [
+        "http://127.0.0.1:4321/api/bot/v1/call",
+        "file:///etc/passwd",
+        "https://user:pass@127.0.0.1/api/bot/v1/call",
+        "https://127.0.0.1/api/bot/v1/call\n",
+    ] {
+        assert_eq!(
+            host.probe_https_get(invalid, 500, 8192),
+            HttpsProbeTransport::Failed {
+                reason: "unreachable"
+            },
+            "expected unreachable for {invalid}"
+        );
+    }
+
+    // Closed port -> unreachable
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{closed_port}/api/bot/v1/call"),
+            500,
+            8192
+        ),
+        HttpsProbeTransport::Failed {
+            reason: "unreachable"
+        }
+    );
+
+    // Non-TLS plaintext server response during TLS handshake -> tls
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let tls_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = tls_listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{tls_port}/api/bot/v1/call"),
+            500,
+            8192
+        ),
+        HttpsProbeTransport::Failed { reason: "tls" }
+    );
+    let _ = tls_thread.join();
+
+    // Slow silent socket -> timeout
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_port = slow_listener.local_addr().unwrap().port();
+    let slow_thread = std::thread::spawn(move || {
+        if let Ok((stream, _)) = slow_listener.accept() {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(stream);
+        }
+    });
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{slow_port}/api/bot/v1/call"),
+            50,
+            8192
+        ),
+        HttpsProbeTransport::Failed { reason: "timeout" }
+    );
+    let _ = slow_thread.join();
+}
+
+#[test]
+fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    for channel in [
+        "bot:getAccess",
+        "mail:listScheduled",
+        "mail:localFolders",
+        "mail:listSnoozed",
+        "mail:getSyncStatus",
+        "mail:getBodySyncStatus",
+        "mail:takeNotificationTarget",
+    ] {
+        let reply = spoke_or(
+            &mut core,
+            Window::Main,
+            channel,
+            &Value::Null,
+            |_| json!({ "value": { "fallback": channel } }),
+        );
+        assert_eq!(reply["value"]["fallback"], channel);
+    }
+
+    let mut host = CoreSpokeHost {
+        core: &mut core,
+        window: Window::Main,
+        pending_external_url: None,
+    };
+    fn override_handler(
+        _host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
+        channel: &str,
+        _payload: &Value,
+    ) -> Option<Value> {
+        Some(json!({ "value": { "spokeHandled": channel } }))
+    }
+    let dispatches: [SpokeDispatch; 1] = [override_handler];
+    let spoke_reply =
+        dispatch_spoke_with(&mut host, &dispatches, "bot:getAccess", &Value::Null).unwrap();
+    assert_eq!(spoke_reply["value"]["spokeHandled"], "bot:getAccess");
 }

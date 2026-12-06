@@ -7,7 +7,8 @@ use std::{
 };
 
 use morrow_desktop_runtime::live_core::{
-    is_allowed_readable_file, ClipboardOutput, LiveCore, MemorySandboxSecrets, PlatformEffects,
+    is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore, MemorySandboxSecrets,
+    PlatformEffects,
 };
 use morrow_ipc_dispatcher::session::WindowKey;
 #[cfg(test)]
@@ -77,8 +78,69 @@ impl ClipboardSink for LiveClipboard {
     }
 }
 
+pub enum ExternalUrlWrite {
+    NativeBrowser(String),
+    Recorded,
+}
+
+pub trait ExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> ExternalUrlWrite;
+    fn read_smoke_urls(&self) -> &[String];
+}
+
+#[derive(Default)]
+struct NativeExternalUrlSink;
+
+impl ExternalUrlSink for NativeExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> ExternalUrlWrite {
+        ExternalUrlWrite::NativeBrowser(url.to_owned())
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        &[]
+    }
+}
+
+#[derive(Default)]
+struct MemoryExternalUrlSink {
+    urls: Vec<String>,
+}
+
+impl ExternalUrlSink for MemoryExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> ExternalUrlWrite {
+        self.urls.push(url.to_owned());
+        ExternalUrlWrite::Recorded
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        &self.urls
+    }
+}
+
+enum LiveExternalUrl {
+    Native(NativeExternalUrlSink),
+    Memory(MemoryExternalUrlSink),
+}
+
+impl ExternalUrlSink for LiveExternalUrl {
+    fn open_url(&mut self, url: &str) -> ExternalUrlWrite {
+        match self {
+            Self::Native(sink) => sink.open_url(url),
+            Self::Memory(sink) => sink.open_url(url),
+        }
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        match self {
+            Self::Native(sink) => sink.read_smoke_urls(),
+            Self::Memory(sink) => sink.read_smoke_urls(),
+        }
+    }
+}
+
 pub struct MacOsEffects {
     clipboard: LiveClipboard,
+    external_urls: LiveExternalUrl,
     secrets: MemorySandboxSecrets,
 }
 
@@ -89,6 +151,11 @@ impl MacOsEffects {
                 LiveClipboard::Memory(MemoryClipboardSink::default())
             } else {
                 LiveClipboard::Native(NativeClipboardSink)
+            },
+            external_urls: if smoke {
+                LiveExternalUrl::Memory(MemoryExternalUrlSink::default())
+            } else {
+                LiveExternalUrl::Native(NativeExternalUrlSink)
             },
             secrets: MemorySandboxSecrets::default(),
         }
@@ -117,6 +184,18 @@ impl PlatformEffects for MacOsEffects {
 
     fn smoke_clipboard_text(&self) -> Option<&str> {
         self.clipboard.read_smoke_text()
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
+        Ok(match self.external_urls.open_url(validated) {
+            ExternalUrlWrite::NativeBrowser(val) => ExternalUrlOutput::NativeBrowser(val),
+            ExternalUrlWrite::Recorded => ExternalUrlOutput::Recorded,
+        })
+    }
+
+    fn smoke_external_urls(&self) -> &[String] {
+        self.external_urls.read_smoke_urls()
     }
 
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
@@ -249,6 +328,10 @@ impl LiveProfile {
 
     pub fn smoke_clipboard_text(&self) -> Option<&str> {
         self.core.smoke_clipboard_text()
+    }
+
+    pub fn smoke_external_urls(&self) -> &[String] {
+        self.core.smoke_external_urls()
     }
 
     pub fn secrets_service(&self) -> &str {
@@ -407,5 +490,35 @@ mod tests {
         let link = live.smoke_clipboard_text().unwrap().to_owned();
         let opened = live.open_local_link_url(Some(&link));
         assert_eq!(opened["openReader"], true);
+    }
+
+    #[test]
+    fn macos_external_url_fence_records_in_smoke_and_defers_to_webview_in_native_mode() {
+        let mut smoke = MacOsEffects::new(true);
+        assert_eq!(
+            smoke.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert_eq!(
+            smoke.open_external_url("http://127.0.0.1:4321/callback?code=1"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(smoke.open_external_url("http://example.com/bad").is_err());
+        assert_eq!(
+            smoke.smoke_external_urls(),
+            [
+                "https://accounts.google.com/o/oauth2/auth",
+                "http://127.0.0.1:4321/callback?code=1"
+            ]
+        );
+
+        let mut native = MacOsEffects::new(false);
+        assert_eq!(
+            native.open_external_url("https://auth.openai.com/oauth/authorize"),
+            Ok(ExternalUrlOutput::NativeBrowser(
+                "https://auth.openai.com/oauth/authorize".to_owned()
+            ))
+        );
+        assert!(native.smoke_external_urls().is_empty());
     }
 }
