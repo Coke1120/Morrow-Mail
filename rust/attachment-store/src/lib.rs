@@ -3,12 +3,16 @@
 
 pub mod body_progress;
 pub mod cache;
+pub mod eml_preview;
 pub mod filename;
+pub mod fs_nofollow;
 pub mod ipc;
 pub mod preview;
 pub mod requests;
 pub mod save_list;
 pub mod saved_location;
+pub mod store;
+pub mod zip_pack;
 
 mod js;
 
@@ -23,7 +27,7 @@ pub struct Error {
 }
 
 impl Error {
-    const fn new(code: &'static str, message: &'static str) -> Self {
+    pub(crate) const fn new(code: &'static str, message: &'static str) -> Self {
         Self { code, message }
     }
 }

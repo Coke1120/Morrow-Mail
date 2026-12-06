@@ -45,6 +45,17 @@ async function check() {
   const reserved = await rust.zipFilesAsync([{ name: "CON.txt", data: files[0].data }], { executable });
   assert.deepEqual((await rust.unzipFilesAsync(reserved, { executable })).map(file => file.name), ["_CON.txt"]);
 
+  const multiEmlBatch = [
+    { name: "1 - Q4 報表.eml", data: Buffer.from("From: a@b\r\nSubject: Q4\r\n\r\nBody") },
+    { name: "1 - q4 報表.eml", data: Buffer.from("From: c@d\r\nSubject: Q4-2\r\n\r\nBody2") },
+    { name: "../nul.eml", data: Buffer.from("From: e@f\r\nSubject: Reserved\r\n\r\nBody3") },
+  ];
+  const packedMulti = await rust.zipFilesAsync(multiEmlBatch, { executable });
+  assert.deepEqual(
+    (await rust.unzipFilesAsync(packedMulti, { executable })).map(file => file.name),
+    ["1 - Q4 報表.eml", "1 - q4 報表-2.eml", "_nul.eml"],
+  );
+
   const damaged = Buffer.from(native);
   const central = damaged.readUInt32LE(damaged.length - 6);
   damaged.writeUInt32LE(0, central + 46 + damaged.readUInt16LE(central + 28)
