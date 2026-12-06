@@ -30,6 +30,7 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
 };
 use templates::Desktop;
 use translate::{reply_translate_boot, TranslateOrigin, TranslateWindows};
@@ -166,17 +167,22 @@ fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Va
 }
 
 #[allow(dead_code)]
-fn serve(desktop: &mut Desktop, input: impl BufRead, output: impl Write) -> io::Result<()> {
+fn serve(
+    desktop: &mut Desktop,
+    input: impl BufRead,
+    output: impl Write + Send + 'static,
+) -> io::Result<()> {
     let mut compose = ComposeWindows::default();
     let mut translate = TranslateWindows::default();
     let mut backend = BackendRef::Fixture(desktop);
+    let shared_output: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(output)));
     serve_loop(
         &mut backend,
         &mut compose,
         &mut translate,
         false,
         input,
-        output,
+        shared_output,
     )
 }
 
@@ -191,7 +197,7 @@ fn serve_loop(
     translate: &mut TranslateWindows,
     smoke: bool,
     input: impl BufRead,
-    mut output: impl Write,
+    output: Arc<Mutex<Box<dyn Write + Send>>>,
 ) -> io::Result<()> {
     for request in input.lines() {
         let request = request?;
@@ -377,8 +383,13 @@ fn serve_loop(
             }
             _ => serde_json::json!({ "error": "Invalid bridge request" }),
         };
-        writeln!(output, "{response}")?;
-        output.flush()?;
+        {
+            let mut guard = output
+                .lock()
+                .map_err(|_| io::Error::other("Host reply pipe poisoned"))?;
+            writeln!(guard, "{response}")?;
+            guard.flush()?;
+        }
     }
     Ok(())
 }
@@ -561,13 +572,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Synthetic writer snapshot ready");
     }
     let requests = BufReader::new(host.stdout.take().expect("piped host stdout"));
-    let replies = host.stdin.take().expect("piped host stdin");
+    let replies: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(
+        host.stdin.take().expect("piped host stdin"),
+    )));
     let served = {
         let mut compose = ComposeWindows::default();
         let mut translate = TranslateWindows::default();
         let mut backend_ref = match &mut backend {
             Backend::Fixture(desktop) => BackendRef::Fixture(desktop),
-            Backend::Live(live) => BackendRef::Live(live),
+            Backend::Live(live) => {
+                if !smoke {
+                    live.attach_host_pipe(Arc::clone(&replies));
+                }
+                BackendRef::Live(live)
+            }
         };
         serve_loop(
             &mut backend_ref,
@@ -637,5 +655,92 @@ mod tests {
             |_, _| json!({ "error": "Unsupported channel" }),
         );
         assert_eq!(rejection, json!({ "error": "Unsupported channel" }));
+    }
+
+    #[test]
+    fn serve_loop_flushes_open_external_url_sideband_frame_before_dispatch_returns() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter {
+            tx: mpsc::Sender<String>,
+            pending: Vec<u8>,
+        }
+        impl Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    let s = String::from_utf8_lossy(&line).into_owned();
+                    self.tx
+                        .send(s)
+                        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, label TEXT, profile TEXT);
+             INSERT INTO accounts VALUES ('acc-1', 'a@example.invalid', 'A', 'google');",
+        )
+        .unwrap();
+        drop(db);
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let shared_out: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(ChannelWriter {
+                tx,
+                pending: Vec::new(),
+            })));
+        let mut live = LiveProfile::new_with_mode(dir.path().to_path_buf(), false).unwrap();
+        live.attach_host_pipe(Arc::clone(&shared_out));
+
+        // Drive an immediate open_external_url through LiveProfile -> MacOsEffects -> PipeExternalUrlSink
+        // while a blocking callback wait simulates OAuth loopback waiting on browser launch.
+        let (cb_tx, cb_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let out_for_thread = Arc::clone(&shared_out);
+        let worker = std::thread::spawn(move || {
+            let mut core_live = live;
+            assert_eq!(
+                core_live
+                    .open_external_url_for_test("https://accounts.google.com/o/oauth2/v2/auth"),
+                Ok(morrow_desktop_runtime::live_core::ExternalUrlOutput::Launched)
+            );
+            // Wait until the reader confirms it received the sideband frame BEFORE returning final reply.
+            cb_rx.recv().unwrap();
+            let reply = core_live.reply_for_key(
+                WindowKey::Main,
+                &json!({ "channel": "app:getVersion", "payload": null }),
+            );
+            let mut g = out_for_thread.lock().unwrap();
+            writeln!(g, "{reply}").unwrap();
+            g.flush().unwrap();
+            done_tx.send(()).unwrap();
+        });
+
+        // Reader receives the sideband frame BEFORE cb_tx unblocks the worker!
+        let sideband_line = rx.recv().unwrap();
+        let sideband: Value = serde_json::from_str(sideband_line.trim()).unwrap();
+        assert_eq!(sideband["hostAction"], "openExternalUrl");
+        assert_eq!(
+            sideband["url"],
+            "https://accounts.google.com/o/oauth2/v2/auth"
+        );
+        assert!(done_rx.try_recv().is_err());
+
+        cb_tx.send(()).unwrap();
+        let final_line = rx.recv().unwrap();
+        let final_reply: Value = serde_json::from_str(final_line.trim()).unwrap();
+        assert_eq!(final_reply["value"], "1.0.0");
+        worker.join().unwrap();
     }
 }

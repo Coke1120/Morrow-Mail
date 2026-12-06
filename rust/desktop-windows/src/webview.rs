@@ -2,7 +2,10 @@ use crate::{
     compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES},
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
     fixture_ipc::{admit, max_payload_bytes},
-    live::{ClipboardSink, LiveProfile, ProtocolRegistrar, WindowKind, LOCAL_LINK_UNAVAILABLE},
+    live::{
+        ClipboardSink, ExternalUrlSink, LiveProfile, ProtocolRegistrar, WindowKind,
+        LOCAL_LINK_UNAVAILABLE,
+    },
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     single_instance::{
@@ -278,6 +281,28 @@ impl ClipboardSink for WindowsClipboardSink {
             }
         }
         Err("Failed to write clipboard".to_owned())
+    }
+}
+
+struct WindowsExternalUrlSink;
+
+impl ExternalUrlSink for WindowsExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        use windows::core::HSTRING;
+        use windows::Foundation::Uri;
+        use windows::System::Launcher;
+
+        if !url.starts_with("https://") {
+            return Err("Native Windows browser only opens https:// URLs".to_owned());
+        }
+        let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|err| err.to_string())?;
+        // Fire-and-forget on the Win32 STA UI thread; never call .get() and block the COM pump.
+        let _op = Launcher::LaunchUriAsync(&uri).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    fn is_native(&self) -> bool {
+        true
     }
 }
 
@@ -703,6 +728,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Backend::Live(live) = &mut backend {
         if !live_smoke {
             live.set_clipboard_sink(Box::new(WindowsClipboardSink));
+            live.set_external_url_sink(Box::new(WindowsExternalUrlSink));
             if packaged {
                 live.set_protocol_registrar(Box::new(WindowsProtocolRegistrar::new(
                     executable.clone(),

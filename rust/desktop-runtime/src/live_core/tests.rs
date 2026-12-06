@@ -24,6 +24,7 @@ use super::{
 struct TestEffects {
     clipboard: Option<String>,
     external_urls: Vec<String>,
+    launched_urls: Vec<String>,
     native_browser_urls: bool,
     secrets: MemorySandboxSecrets,
 }
@@ -53,7 +54,8 @@ impl PlatformEffects for TestEffects {
     fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
         let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
         if self.native_browser_urls {
-            Ok(ExternalUrlOutput::NativeBrowser(validated.to_owned()))
+            self.launched_urls.push(validated.to_owned());
+            Ok(ExternalUrlOutput::Launched)
         } else {
             self.external_urls.push(validated.to_owned());
             Ok(ExternalUrlOutput::Recorded)
@@ -339,7 +341,6 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
         let host = CoreSpokeHost {
             core: &mut core,
             window: Window::Main,
-            pending_external_url: None,
         };
         let rows = host.list_accounts().unwrap();
         let arr = rows.as_array().unwrap();
@@ -359,7 +360,6 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
         let host = CoreSpokeHost {
             core: &mut core,
             window: Window::Main,
-            pending_external_url: None,
         };
         let err = host.list_accounts().unwrap_err();
         assert!(err.starts_with("mail_sidecar:"), "unexpected error: {err}");
@@ -408,7 +408,6 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
     let host = CoreSpokeHost {
         core: &mut full_core,
         window: Window::Main,
-        pending_external_url: None,
     };
     let rows = host.list_accounts().unwrap();
     let arr = rows.as_array().unwrap();
@@ -424,7 +423,15 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
 }
 
 #[test]
-fn spoke_host_open_external_url_records_in_sandbox_and_propagates_in_native_mode() {
+fn spoke_host_open_external_url_records_in_sandbox_and_launches_immediately_in_native_mode() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let launched_during_dispatch = Arc::new(AtomicUsize::new(0));
+    let seen_before_return = Arc::clone(&launched_during_dispatch);
+
     fn open_handler(
         host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
         channel: &str,
@@ -449,7 +456,6 @@ fn spoke_host_open_external_url_records_in_sandbox_and_propagates_in_native_mode
         let mut host = CoreSpokeHost {
             core: &mut sandbox_core,
             window: Window::Main,
-            pending_external_url: None,
         };
         let reply = dispatch_spoke_with(
             &mut host,
@@ -480,22 +486,35 @@ fn spoke_host_open_external_url_records_in_sandbox_and_propagates_in_native_mode
         ..TestEffects::default()
     };
     let mut native_core = LiveCore::new(dir.path().to_owned(), native_effects).unwrap();
-    let mut host = CoreSpokeHost {
-        core: &mut native_core,
-        window: Window::AiSetup,
-        pending_external_url: None,
-    };
-    let reply = dispatch_spoke_with(
-        &mut host,
-        &dispatches,
-        "test:openUrl",
-        &json!("https://auth.openai.com/oauth/authorize"),
-    )
-    .unwrap();
-    assert_eq!(reply["value"]["success"], true);
+    {
+        let mut host = CoreSpokeHost {
+            core: &mut native_core,
+            window: Window::AiSetup,
+        };
+        // Verify host.open_external_url launches immediately BEFORE dispatch returns.
+        assert!(host
+            .open_external_url("https://auth.openai.com/oauth/authorize")
+            .is_ok());
+        assert_eq!(host.core.effects.launched_urls.len(), 1);
+        seen_before_return.store(host.core.effects.launched_urls.len(), Ordering::SeqCst);
+
+        let reply = dispatch_spoke_with(
+            &mut host,
+            &dispatches,
+            "test:openUrl",
+            &json!("https://auth.openai.com/oauth/authorize?next=2"),
+        )
+        .unwrap();
+        assert_eq!(reply["value"]["success"], true);
+        assert!(reply.get("externalUrl").is_none());
+    }
+    assert_eq!(launched_during_dispatch.load(Ordering::SeqCst), 1);
     assert_eq!(
-        reply["externalUrl"],
-        "https://auth.openai.com/oauth/authorize"
+        native_core.effects.launched_urls,
+        [
+            "https://auth.openai.com/oauth/authorize",
+            "https://auth.openai.com/oauth/authorize?next=2"
+        ]
     );
     assert!(native_core.smoke_external_urls().is_empty());
 }
@@ -514,7 +533,6 @@ fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
     let mut host = CoreSpokeHost {
         core: &mut core,
         window: Window::Main,
-        pending_external_url: None,
     };
 
     for invalid in [
@@ -615,7 +633,6 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
     let mut host = CoreSpokeHost {
         core: &mut core,
         window: Window::Main,
-        pending_external_url: None,
     };
     fn override_handler(
         _host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
