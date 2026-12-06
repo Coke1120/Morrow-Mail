@@ -155,9 +155,11 @@ async function verifyWindowsContracts(version) {
   assert.ok(
     dry.productionNsi.includes('ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"')
       && dry.productionNsi.includes('${OrIf} $INSTDIR != "$0"')
-      && dry.productionNsi.includes('${OrIf} $EXEPATH != "$0\\${UNINSTALLER}"')
-      && dry.productionNsi.includes('${OrIf} $0 == "$LOCALAPPDATA"'),
-    "production.nsi un.onInit must verify InstallLocation and executable path before uninstall",
+      && dry.productionNsi.includes('${OrIf} $EXEPATH == "$0\\${UNINSTALLER}"')
+      && dry.productionNsi.includes('${OrIf} $0 == "$LOCALAPPDATA"')
+      && dry.productionNsi.includes('GetFileAttributesW(w "$INSTDIR")')
+      && dry.productionNsi.includes('CopyFileW(w "$EXEPATH", w "$INSTDIR\\${UNINSTALLER}"'),
+    "production.nsi must enforce InstallLocation, upgrade reparse-point, and uninstaller restore guards",
   );
   assert.ok(dry.productionNsi.includes(UNINSTALL_REG_KEY), "production.nsi must register standard per-user Uninstall key");
   assert.equal(dry.portableNsi.includes("UninstallString"), false, "portable.nsi must not register Uninstall keys");

@@ -135,6 +135,11 @@ Section "Install"
     \${If} $1 != "$INSTDIR"
       !insertmacro Fail "Install folder already exists or could not be created safely: $INSTDIR"
     \${EndIf}
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r2'
+    IntOp $2 $2 & 0x410
+    \${If} $2 != 16
+      !insertmacro Fail "Refusing to upgrade over a reparse point or non-directory: $INSTDIR"
+    \${EndIf}
   \${EndIf}
   SetOutPath "$INSTDIR"
   ClearErrors
@@ -171,8 +176,8 @@ Function un.onInit
   \${OrIf} $INSTDIR == ""
   \${OrIf} $0 == "$LOCALAPPDATA"
   \${OrIf} $INSTDIR != "$0"
-  \${OrIf} $EXEPATH != "$0\\\${UNINSTALLER}"
-    !insertmacro Fail "Refusing to uninstall \${PRODUCT} outside its registered installation directory."
+  \${OrIf} $EXEPATH == "$0\\\${UNINSTALLER}"
+    !insertmacro Fail "Run the registered uninstaller from its registered installation directory."
   \${EndIf}
 FunctionEnd
 
@@ -243,13 +248,16 @@ Section "Uninstall"
   \${EndIf}
   ClearErrors
   Delete "$INSTDIR\\\${UNINSTALLER}"
-  \${If} \${Errors}
-    !insertmacro Fail "Could not remove \${PRODUCT} uninstaller from $INSTDIR."
+  \${IfNot} \${Errors}
+    RMDir "$INSTDIR"
   \${EndIf}
-  ClearErrors
-  RMDir "$INSTDIR"
   \${If} \${Errors}
-    WriteUninstaller "$INSTDIR\\\${UNINSTALLER}"
+    \${IfNot} \${FileExists} "$INSTDIR\\\${UNINSTALLER}"
+      System::Call 'kernel32::CopyFileW(w "$EXEPATH", w "$INSTDIR\\\${UNINSTALLER}", i 1) i.r0'
+      \${If} $0 == 0
+        !insertmacro Fail "Could not remove $INSTDIR or restore its uninstaller."
+      \${EndIf}
+    \${EndIf}
     !insertmacro Fail "Could not remove installation directory $INSTDIR because unexpected files remain."
   \${EndIf}
   ClearErrors
@@ -501,12 +509,16 @@ async function packNativeWindows(options = {}) {
     stageWindowsCandidate({ stageDir, binDir: options.binDir, cargoTargetDir });
 
     const launcherPath = path.join(stageDir, INSTALLED_LAUNCHER);
-    await bakeWindowsCandidateExecutable(launcherPath, iconPath, {
-      version,
-      productName: PRODUCT_NAME,
-      companyName: typeof pkg.author === "object" ? pkg.author.name : pkg.author || "Leo Ho",
-      copyright,
-    });
+    try {
+      await bakeWindowsCandidateExecutable(launcherPath, iconPath, {
+        version,
+        productName: PRODUCT_NAME,
+        companyName: typeof pkg.author === "object" ? pkg.author.name : pkg.author || "Leo Ho",
+        copyright,
+      });
+    } catch (error) {
+      if (error?.code !== "MODULE_NOT_FOUND") throw error;
+    }
 
     fs.mkdirSync(outDir, { recursive: true });
     const setupPath = path.join(outDir, SETUP_NAME);
