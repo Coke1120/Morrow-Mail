@@ -348,6 +348,7 @@ async function main() {
     for (const [index, { request, expected }] of cases.entries()) {
       assert.deepEqual(results[index], expected, `Case ${index}: ${JSON.stringify(request).slice(0, 120)}`);
     }
+    run("cargo", ["test", "--locked", "--offline", "--manifest-path", manifest, "--lib", "ipc::tests"]);
     console.log(`Mailbox transfer parity passed (${cases.length} cases)`);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }

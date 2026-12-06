@@ -2,6 +2,7 @@
 //! Pure policies over mailbox snapshots. The caller owns database lookups,
 //! provider identity proofs, RFC mailbox parsing and native notification delivery.
 
+pub mod actions;
 pub mod followup;
 pub mod ipc;
 pub mod notifications;
