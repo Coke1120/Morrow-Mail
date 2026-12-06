@@ -3,9 +3,13 @@
 //! Desktop policies over captured inputs. The caller owns filesystem access,
 //! the local time zone, Electron events, dialogs, and process lifetime.
 
+#[path = "../../desktop-fixture/zip_directory.rs"]
+mod zip_directory;
+
 pub mod compose_window;
 pub mod cron;
 pub mod diagnostics;
+pub mod live_core;
 pub mod mail_list_table;
 pub mod paths;
 pub mod private_checklist;

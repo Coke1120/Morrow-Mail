@@ -11,7 +11,12 @@ const root = path.resolve(__dirname, "../..");
 const target = "aarch64-apple-darwin";
 
 function run(command, ...args) {
-  return execFileSync(command, args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+  return execFileSync(command, args, {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
 }
 
 function copy(source, destination) {
@@ -53,7 +58,8 @@ try {
   const resources = path.join(contents, "Resources");
   const licenses = path.join(resources, "licenses");
   const assetPaths = [
-    "renderer", "shared", "resources", "rust/desktop-fixture/events.js",
+    "renderer", "shared", "resources", "host/ai-setup.html", "host/ai-setup.js",
+    "rust/desktop-fixture/events.js",
     "rust/desktop-fixture/smoke.js", "rust/desktop-fixture/profile/settings.json",
     "rust/desktop-macos/src/preload.js",
   ];

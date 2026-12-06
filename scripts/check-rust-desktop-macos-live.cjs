@@ -6,6 +6,7 @@ const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const vm = require("node:vm");
 const { createLocalMessageLinks } = require("../host/local-message-link");
 
 assert.equal(process.platform, "darwin", "Run in a graphical macOS session");
@@ -91,6 +92,87 @@ db.close()
   execFileSync("python3", ["-c", py, dbPath], { stdio: "inherit" });
 }
 
+function loadMacOsPreload(href, { reply } = {}) {
+  const preload = ["rust/desktop-fixture/events.js", "rust/desktop-macos/src/preload.js"]
+    .map(file => fs.readFileSync(path.join(root, file), "utf8")).join("\n");
+  const listeners = new Map();
+  const calls = [];
+  const window = {
+    webkit: {
+      messageHandlers: {
+        morrow: {
+          postMessage(body) {
+            calls.push(structuredClone(body));
+            if (reply) return Promise.resolve(reply(body));
+            return Promise.resolve(body?.operation === "subscribe" ? { subscriptionId: 7 } : true);
+          },
+        },
+      },
+    },
+    addEventListener(name, callback) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(callback);
+    },
+    dispatchEvent(name) {
+      for (const cb of listeners.get(name) || []) cb();
+      return true;
+    },
+  };
+  window.top = window;
+  vm.runInNewContext(preload, { window, location: { href }, reportError: assert.fail });
+  return { window, calls };
+}
+
+async function checkMacOsPreload() {
+  const entry = "morrow://local/renderer/index.html";
+  const { window, calls } = loadMacOsPreload(entry);
+  assert.ok(Object.isFrozen(window.morrow));
+  for (const method of [
+    "reportUpdateReady", "replyUpdatePreparation", "replyQuitScheduledShown", "replyQuitScheduled",
+    "openComposeWindow", "pullComposeSeed", "allowComposeClose", "setComposeTitle",
+    "openReaderWindow", "openEmailForReader", "pullReaderSeed", "arrangeReaderPair",
+    "openTranslateWindow", "pullTranslateSeed", "reportTranslate",
+  ]) {
+    assert.equal(typeof window.morrow[method], "function", `Missing window.morrow.${method}`);
+  }
+  await window.morrow.openEmailForReader({ accountId: "syn-live", emailId: "msg-1" });
+  assert.deepEqual(calls.at(-1).payload, {
+    accountId: "syn-live", emailId: "msg-1", bindReaderLocalLink: true,
+  });
+  window.morrow.reportUpdateReady();
+  window.morrow.replyUpdatePreparation({ nonce: "n-1", ok: true });
+  window.morrow.replyQuitScheduledShown({ nonce: "q-1" });
+  window.morrow.replyQuitScheduled({ nonce: "q-1", choice: "quit" });
+  await Promise.resolve();
+  assert.ok(calls.some(c => c.operation === "send" && c.channel === "host:updateStartupReady"));
+  assert.ok(calls.some(c => c.operation === "send" && c.channel === "host:updatePrepared" && c.payload?.nonce === "n-1"));
+  assert.ok(calls.some(c => c.operation === "send" && c.channel === "app:quitScheduledShown" && c.payload?.nonce === "q-1"));
+  assert.ok(calls.some(c => c.operation === "send" && c.channel === "app:quitScheduledChoice" && c.payload?.choice === "quit"));
+
+  const brainEvents = [];
+  const offBrain = window.morrow.on("emailBrain:scheduleFired", d => brainEvents.push(d));
+  window.__morrowDeliverEvents([{ channel: "emailBrain:scheduleFired", payload: { id: "s1" } }]);
+  offBrain();
+  window.__morrowDeliverEvents([{ channel: "emailBrain:scheduleFired", payload: { id: "s2" } }]);
+  window.dispatchEvent("pagehide");
+  assert.deepEqual(brainEvents, [{ id: "s1" }]);
+  assert.ok(calls.some(c => c.operation === "navigate"));
+
+  const setupDoc = loadMacOsPreload("morrow://local/host/ai-setup.html");
+  assert.equal(setupDoc.window.morrow, undefined);
+  assert.equal(setupDoc.window.receiptPdf, undefined);
+  assert.ok(Object.isFrozen(setupDoc.window.aiSetup));
+  for (const method of [
+    "get", "save", "test", "listModels", "consentStatus", "consentGrant", "consentRevoke",
+    "chatgptStatus", "chatgptStart", "chatgptCallback", "chatgptCancel", "chatgptSignOut",
+    "chatgptSelect", "chatgptPreferences", "chatgptResumeUsage",
+  ]) {
+    assert.equal(typeof setupDoc.window.aiSetup[method], "function", `Missing window.aiSetup.${method}`);
+  }
+}
+
+async function main() {
+await checkMacOsPreload();
 run(process.execPath, ["scripts/check-boot-path/feature-catalog.js"]);
 run("cargo", ["build", "--locked", "--manifest-path", manifest, "--bins"]);
 run("cargo", ["test", "--locked", "--manifest-path", manifest]);
@@ -245,3 +327,6 @@ try {
   if (fs.existsSync(linkProfile)) fs.unlinkSync(linkProfile);
   fs.rmSync(profile, { recursive: true, force: true });
 }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

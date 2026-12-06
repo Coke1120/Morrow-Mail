@@ -1,6 +1,39 @@
 const mainEntry = "morrow://local/renderer/index.html";
 const rendererEntries = [mainEntry, ...["reader", "compose", "translate"].map(role => mainEntry + "?role=" + role)];
+const aiSetupEntry = "morrow://local/host/ai-setup.html";
+const receiptEntry = "morrow://local/renderer/receipt-pdf-preview.html";
 const bridge = window.webkit.messageHandlers.morrow;
+
+const EVENT_CHANNELS = [
+  "timeline:progress",
+  "host:updatePrepareForInstall",
+  "host:updateResume",
+  "host:updateState",
+  "mail:accountsUpdated",
+  "mail:localFoldersUpdated",
+  "mail:folderManagementChanged",
+  "mail:emailsUpdated",
+  "mail:notificationClicked",
+  "mail:bodyUpdated",
+  "mail:attachmentProgress",
+  "mail:actionsSettled",
+  "mail:syncStatus",
+  "mail:bodySyncStatus",
+  "mail:translate:event",
+  "translate:update",
+  "aiDraftWrite:event",
+  "emailBrain:updated",
+  "emailBrain:refreshState",
+  "emailBrain:rebuildState",
+  "emailBrain:scheduleFired",
+  "nativeAgent:homeUpdated",
+  "host:menuAction",
+  "app:confirmQuitScheduled",
+  "app:dismissQuitScheduled",
+  "compose:requestClose",
+  "reader:openFailed",
+];
+const EVENT_SET = new Set(EVENT_CHANNELS);
 
 function request(operation, channel, args = []) {
   if (args.length > 1) return Promise.reject(new TypeError("Invalid payload"));
@@ -9,7 +42,7 @@ function request(operation, channel, args = []) {
   return bridge.postMessage(body).catch(error => { throw new Error(String(error.message ?? error)); });
 }
 
-if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
+if (location.href === receiptEntry) {
   Object.defineProperty(window, "receiptPdf", {
     value: Object.freeze({
       bytes: async () => {
@@ -21,25 +54,38 @@ if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
       cancel: () => request("invoke", "receipt-pdf:cancel"),
     }),
   });
+} else if (location.href === aiSetupEntry) {
+  const invoke = (channel, ...args) => request("invoke", channel, args);
+  Object.defineProperty(window, "aiSetup", {
+    value: Object.freeze({
+      get: () => invoke("host:aiGetConfig"),
+      save: input => invoke("host:aiSaveConfig", input),
+      test: input => invoke("host:aiTest", input),
+      listModels: input => invoke("host:aiListModels", input),
+      consentStatus: () => invoke("host:aiConsentStatus"),
+      consentGrant: input => invoke("host:aiConsentGrant", input),
+      consentRevoke: () => invoke("host:aiConsentRevoke"),
+      chatgptStatus: () => invoke("host:chatgptStatus"),
+      chatgptStart: input => invoke("host:chatgptStart", input),
+      chatgptCallback: url => invoke("host:chatgptCallback", url),
+      chatgptCancel: () => invoke("host:chatgptCancel"),
+      chatgptSignOut: id => invoke("host:chatgptSignOut", id),
+      chatgptSelect: id => invoke("host:chatgptSelect", id),
+      chatgptPreferences: input => invoke("host:chatgptPreferences", input),
+      chatgptResumeUsage: () => invoke("host:chatgptResumeUsage"),
+    }),
+  });
 } else if (rendererEntries.includes(location.href)) {
   const invoke = (channel, ...args) => request("invoke", channel, args);
   const baseSubscribe = installFixtureEvents();
-  const liveListeners = new Map([
-    ["mail:translate:event", new Set()],
-    ["aiDraftWrite:event", new Set()],
-    ["host:updateState", new Set()],
-    ["host:updatePrepareForInstall", new Set()],
-    ["host:updateResume", new Set()],
-    ["reader:openFailed", new Set()],
-  ]);
-  window.addEventListener("pagehide", () => {
-    for (const handlers of liveListeners.values()) handlers.clear();
-  }, { once: true });
-  const emitLive = (channel, data) => {
-    const handlers = liveListeners.get(channel);
+  const busListeners = new Map(EVENT_CHANNELS.map(ch => [ch, new Set()]));
+  let documentActive = true;
+
+  const emitBus = (channel, data) => {
+    const handlers = busListeners.get(channel);
     if (!handlers) return;
     for (const listener of [...handlers]) {
-      if (!handlers.has(listener)) continue;
+      if (!handlers.has(listener) || !documentActive) continue;
       try {
         listener(data);
       } catch (error) {
@@ -47,23 +93,58 @@ if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
       }
     }
   };
+
   Object.defineProperties(window, {
-    __morrowLiveTranslateEvent: { value: data => emitLive("mail:translate:event", data) },
-    __morrowLiveDraftWriteEvent: { value: data => emitLive("aiDraftWrite:event", data) },
-    __morrowLiveUpdateState: { value: data => emitLive("host:updateState", data) },
-    __morrowLiveUpdatePrepareForInstall: { value: data => emitLive("host:updatePrepareForInstall", data) },
-    __morrowLiveUpdateResume: { value: data => emitLive("host:updateResume", data) },
-    __morrowLiveReaderOpenFailed: { value: data => emitLive("reader:openFailed", data) },
+    __morrowDeliverEvents: {
+      value(batch) {
+        if (!Array.isArray(batch) || !documentActive) return;
+        for (const item of batch) {
+          if (item && typeof item.channel === "string") {
+            emitBus(item.channel, item.payload);
+          }
+        }
+      },
+    },
+    __morrowLiveTranslateEvent: { value: data => emitBus("mail:translate:event", data) },
+    __morrowLiveDraftWriteEvent: { value: data => emitBus("aiDraftWrite:event", data) },
+    __morrowLiveUpdateState: { value: data => emitBus("host:updateState", data) },
+    __morrowLiveUpdatePrepareForInstall: { value: data => emitBus("host:updatePrepareForInstall", data) },
+    __morrowLiveUpdateResume: { value: data => emitBus("host:updateResume", data) },
+    __morrowLiveReaderOpenFailed: { value: data => emitBus("reader:openFailed", data) },
   });
+
+  window.addEventListener("pagehide", () => {
+    documentActive = false;
+    for (const handlers of busListeners.values()) handlers.clear();
+    bridge.postMessage({ operation: "navigate" }).catch(() => {});
+  }, { once: true });
+
   const subscribe = (channel, handler) => {
-    const handlers = liveListeners.get(channel);
-    if (!handlers || typeof handler !== "function") return baseSubscribe(channel, handler);
-    const listener = data => handler(data);
+    if (!EVENT_SET.has(channel) || typeof handler !== "function" || !documentActive) return () => {};
+    const handlers = busListeners.get(channel);
+    const baseUnsub = baseSubscribe(channel, handler);
+    const subPromise = bridge.postMessage({ operation: "subscribe", channel })
+      .then(res => (res && typeof res === "object" ? res.subscriptionId : res))
+      .catch(() => null);
+    let active = true;
+    const listener = data => {
+      if (!active || !documentActive) return;
+      handler(data);
+    };
     handlers.add(listener);
-    return () => handlers.delete(listener);
+    return () => {
+      if (!active) return;
+      active = false;
+      handlers.delete(listener);
+      baseUnsub();
+      subPromise.then(subId => {
+        if (typeof subId === "number") {
+          bridge.postMessage({ operation: "unsubscribe", subscriptionId: subId }).catch(() => {});
+        }
+      }).catch(() => {});
+    };
   };
-  let documentActive = true;
-  window.addEventListener("pagehide", () => { documentActive = false; }, { once: true });
+
   Object.defineProperty(window, "morrow", {
     value: Object.freeze({
       invoke,
@@ -73,6 +154,18 @@ if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
       replyUpdatePreparation(payload) {
         if (typeof payload?.nonce === "string" && typeof payload.ok === "boolean") {
           request("send", "host:updatePrepared", [{ nonce: payload.nonce, ok: payload.ok }]).catch(() => {});
+        }
+      },
+      replyQuitScheduledShown(payload) {
+        if (typeof payload?.nonce === "string" && payload.nonce) {
+          request("send", "app:quitScheduledShown", [{ nonce: payload.nonce }]).catch(() => {});
+        }
+      },
+      replyQuitScheduled(payload) {
+        const choice = payload?.choice;
+        if (typeof payload?.nonce === "string" && payload.nonce &&
+            (choice === "quit" || choice === "stay" || choice === "view")) {
+          request("send", "app:quitScheduledChoice", [{ nonce: payload.nonce, choice }]).catch(() => {});
         }
       },
       openComposeWindow: seed => invoke("compose:open", seed),
@@ -85,22 +178,15 @@ if (location.href === "morrow://local/renderer/receipt-pdf-preview.html") {
       pullTranslateSeed: () => invoke("translate:pullSeed"),
       reportTranslate: payload => invoke("translate:report", payload),
       openReaderWindow: seed => invoke("reader:open", seed),
+      openEmailForReader: payload => invoke(
+        "mail:openEmail",
+        payload && typeof payload === "object" && !Array.isArray(payload)
+          ? { ...payload, bindReaderLocalLink: true }
+          : { bindReaderLocalLink: true },
+      ),
       pullReaderSeed: () => invoke("reader:pullSeed"),
-      on(channel, handler) {
-        if (typeof channel !== "string" || typeof handler !== "function") return () => {};
-        const admitted = request("subscribe", channel).catch(() => false);
-        let active = true;
-        const unsubscribe = subscribe(channel, async data => {
-          if (await admitted && active && documentActive) {
-            try {
-              handler(data);
-            } catch (error) {
-              reportError(error);
-            }
-          }
-        });
-        return () => { active = false; unsubscribe(); };
-      },
+      arrangeReaderPair: () => invoke("reader:arrangePair"),
+      on: subscribe,
     }),
   });
 }

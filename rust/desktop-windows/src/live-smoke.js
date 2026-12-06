@@ -294,7 +294,7 @@ const initialUpd = await morrow.invoke("host:updateGetState");
 assert(initialUpd?.platform === "win32" && initialUpd?.recovery?.[0]?.recovered === true,
   "host:updateGetState mismatch");
 const checkedUpd = await morrow.invoke("host:updateCheck");
-assert(typeof checkedUpd?.lastCheckedAt === "number", "host:updateCheck mismatch");
+assert(typeof checkedUpd?.lastCheckedAt === "string", "host:updateCheck mismatch");
 await morrow.invoke("host:updateManual");
 morrow.reportUpdateReady();
 await morrow.invoke("live:smokeWindowAction", { action: "seedUpdateQuiescence" });
@@ -317,6 +317,31 @@ assert(Number.isSafeInteger(pdfId), "Live Receipt PDF window did not open");
 await wait(async () => await preview({ id: pdfId }) === true, "Live Receipt PDF preview did not become ready");
 await preview({ id: pdfId, exercise: true });
 await wait(async () => await preview({ id: pdfId }) === null, "Live Receipt PDF preview did not close");
+
+// 6c. W2-0 parity: 15 dedicated methods + 6 system channels + >4KB copyAsTable
+for (const method of [
+  "reportUpdateReady", "replyUpdatePreparation", "replyQuitScheduledShown", "replyQuitScheduled",
+  "openComposeWindow", "pullComposeSeed", "setComposeTitle", "allowComposeClose",
+  "openTranslateWindow", "pullTranslateSeed", "reportTranslate",
+  "openReaderWindow", "openEmailForReader", "pullReaderSeed", "arrangeReaderPair",
+]) {
+  assert(typeof morrow[method] === "function", `Missing dedicated renderer method: ${method}`);
+}
+const arrangedPair = await morrow.arrangeReaderPair();
+assert(arrangedPair?.ok === false, "reader:arrangePair should fail gracefully without two readers");
+const debugLog = await morrow.invoke("host:getDebugLog", { limit: 50 });
+assert(debugLog?.success === true && Array.isArray(debugLog.data?.lines), "host:getDebugLog failed");
+const copiedTable = await morrow.invoke("mail-list:copyAsTable", [{
+  from: "Alice <alice@example.invalid>",
+  subject: "=SUM(1,2) " + "x".repeat(5000),
+  received: "2026-07-10T10:00:00Z",
+  link: { accountId: "syn-live", messageId: "msg-1", bodyEpoch: 0 },
+}]);
+assert(copiedTable?.ok === true && copiedTable.count === 1, "mail-list:copyAsTable >4KB failed");
+const checklistAdd = await morrow.invoke("reader:privateChecklist", {
+  accountId: "syn-live", messageId: "msg-1", bodyEpoch: 0, action: "add", text: "Check invoice total",
+});
+assert(checklistAdd?.ok === true && checklistAdd.items?.length === 1, "reader:privateChecklist add failed");
 
 // 7. Sensitive / credential / destructive boundaries remain unwired
 for (const [channel, payload] of [

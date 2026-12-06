@@ -9,6 +9,7 @@
 pub mod forward;
 pub mod headers;
 pub mod identity;
+pub mod ipc;
 pub mod list;
 pub mod reply;
 

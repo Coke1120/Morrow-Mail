@@ -1,14 +1,44 @@
-use morrow_ipc_bridge::{InvokeChannel, SendChannel};
+use morrow_ipc_bridge::{EventChannel, SendChannel};
 use morrow_ipc_dispatcher::{
-    dedicated::classify_payload, route, Operation, Owner, Rejection, Window,
+    dedicated::classify_payload, max_payload_bytes as dispatcher_max_payload_bytes, route,
+    Operation, Owner, Rejection, Window,
 };
 use serde_json::Value;
 
 pub fn admit(window: Window, id: Option<u64>, request: &Value) -> Result<Owner, &'static str> {
+    let op_str = request["operation"].as_str();
+    match (op_str, id) {
+        (Some("subscribe"), Some(1..)) => {
+            let channel = request["channel"]
+                .as_str()
+                .ok_or("Invalid bridge request")?;
+            if matches!(
+                window,
+                Window::Main | Window::Reader | Window::Compose | Window::Translate
+            ) && EventChannel::try_from(channel).is_ok()
+            {
+                return Ok(Owner::Bus);
+            }
+            return Err("Unsupported channel");
+        }
+        (Some("unsubscribe"), None) => {
+            if request
+                .get("subscriptionId")
+                .and_then(Value::as_u64)
+                .is_some()
+            {
+                return Ok(Owner::Bus);
+            }
+            return Err("Invalid payload");
+        }
+        (Some("navigate"), None) => return Ok(Owner::Bus),
+        _ => {}
+    }
+
     let channel = request["channel"]
         .as_str()
         .ok_or("Invalid bridge request")?;
-    let operation = match (request["operation"].as_str(), id) {
+    let operation = match (op_str, id) {
         (Some("invoke"), Some(1..)) => Operation::Invoke,
         (Some("send"), None) => Operation::Send,
         _ => return Err("Invalid bridge request"),
@@ -32,7 +62,12 @@ pub fn admit(window: Window, id: Option<u64>, request: &Value) -> Result<Owner, 
             (Window::Compose, Some(SendChannel::ComposeAllowClose))
                 | (
                     Window::Main,
-                    Some(SendChannel::HostUpdateStartupReady | SendChannel::HostUpdatePrepared),
+                    Some(
+                        SendChannel::HostUpdateStartupReady
+                            | SendChannel::HostUpdatePrepared
+                            | SendChannel::AppQuitScheduledShown
+                            | SendChannel::AppQuitScheduledChoice
+                    ),
                 )
         );
         if !allowed {
@@ -42,27 +77,18 @@ pub fn admit(window: Window, id: Option<u64>, request: &Value) -> Result<Owner, 
     if owner == Owner::Compose && matches!(window, Window::Translate) {
         return Err("Unsupported channel");
     }
-    // The shared fixture handlers retain their narrower role, mode and payload allowlists.
     Ok(owner)
 }
 
-pub fn large_request(channel: &str) -> bool {
-    use InvokeChannel::*;
-    matches!(
-        InvokeChannel::try_from(channel),
-        Ok(ComposeOpen
-            | ComposeSetTitle
-            | ComposeTranslateSelection
-            | TranslateOpen
-            | TranslateReport
-            | MailTranslateStart
-            | AiDraftWriteStart)
-    )
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn max_payload_bytes(channel: &str) -> usize {
+    dispatcher_max_payload_bytes(channel)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use morrow_ipc_dispatcher::{DEFAULT_MAX_PAYLOAD_BYTES, LARGE_MAX_PAYLOAD_BYTES};
     use serde_json::json;
 
     #[test]
@@ -96,11 +122,33 @@ mod tests {
             admit(Main, Some(1), &request("invoke", "reader:smokeStatus")),
             Err("Unsupported channel")
         );
-        assert!(large_request("translate:report"));
-        assert!(large_request("mail:translateStart"));
-        assert!(large_request("compose:translateSelection"));
-        assert!(large_request("aiDraftWrite:start"));
-        assert!(!large_request("receipt-pdf:save"));
-        assert!(!large_request("mail:getSyncStatus"));
+        assert_eq!(
+            admit(Main, Some(1), &request("subscribe", "mail:emailsUpdated")),
+            Ok(Owner::Bus)
+        );
+        assert_eq!(
+            admit(Main, Some(1), &request("subscribe", "unknown:event")),
+            Err("Unsupported channel")
+        );
+        assert_eq!(
+            max_payload_bytes("translate:report"),
+            LARGE_MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            max_payload_bytes("mail:upsertDraft"),
+            LARGE_MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            max_payload_bytes("mail-list:copyAsTable"),
+            LARGE_MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            max_payload_bytes("receipt-pdf:save"),
+            DEFAULT_MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            max_payload_bytes("mail:getSyncStatus"),
+            DEFAULT_MAX_PAYLOAD_BYTES
+        );
     }
 }

@@ -619,6 +619,11 @@ async function main() {
       assert.deepEqual(jsonValue(value), jsonValue(expected[index]), `${requests[index].op} fixture ${index + 1}`);
     }
     console.log(`Matched ${actual.length} Morrow desktop host fixtures.`);
+    const unit = spawnSync(process.env.CARGO || "cargo", [
+      "test", "--locked", "--offline", "--manifest-path", path.join(crate, "Cargo.toml"),
+    ], { cwd: root, stdio: "inherit", timeout: 120_000 });
+    if (unit.error) throw unit.error;
+    assert.equal(unit.status, 0, "desktop-runtime unit tests failed");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

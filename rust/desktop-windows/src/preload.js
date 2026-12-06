@@ -2,28 +2,56 @@ const mainEntry = "https://morrow.localhost/renderer/index.html";
 const readerEntry = mainEntry + "?role=reader";
 const translateEntry = mainEntry + "?role=translate";
 const composeEntry = mainEntry + "?role=compose";
+const aiSetupEntry = "https://morrow.localhost/host/ai-setup.html";
 const receiptEntry = "https://morrow.localhost/renderer/receipt-pdf-preview.html";
 const isReceipt = location.href === receiptEntry;
-if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEntry, receiptEntry].includes(location.href)) {
+const isAiSetup = location.href === aiSetupEntry;
+
+const EVENT_CHANNELS = [
+  "timeline:progress",
+  "host:updatePrepareForInstall",
+  "host:updateResume",
+  "host:updateState",
+  "mail:accountsUpdated",
+  "mail:localFoldersUpdated",
+  "mail:folderManagementChanged",
+  "mail:emailsUpdated",
+  "mail:notificationClicked",
+  "mail:bodyUpdated",
+  "mail:attachmentProgress",
+  "mail:actionsSettled",
+  "mail:syncStatus",
+  "mail:bodySyncStatus",
+  "mail:translate:event",
+  "translate:update",
+  "aiDraftWrite:event",
+  "emailBrain:updated",
+  "emailBrain:refreshState",
+  "emailBrain:rebuildState",
+  "emailBrain:scheduleFired",
+  "nativeAgent:homeUpdated",
+  "host:menuAction",
+  "app:confirmQuitScheduled",
+  "app:dismissQuitScheduled",
+  "compose:requestClose",
+  "reader:openFailed",
+];
+const EVENT_SET = new Set(EVENT_CHANNELS);
+const MAX_TRANSPORT_BYTES = 32_000_000;
+
+if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEntry, receiptEntry, aiSetupEntry].includes(location.href)) {
   const pending = new Map();
   let nextId = 0;
 
-  function invoke(channel, payload) {
+  function postBridge(operation, channel, payload) {
     return new Promise((resolve, reject) => {
       const id = ++nextId;
-      const body = JSON.stringify({ operation: "invoke", channel, payload: payload ?? null });
+      const bodyObj = { operation };
+      if (channel !== undefined) bodyObj.channel = channel;
+      if (payload !== undefined) bodyObj.payload = payload;
+      const body = JSON.stringify(bodyObj);
       const message = JSON.stringify([id, body]);
-      // Bound the transport in UTF-8; Rust separately checks the request body.
-      const limit = [
-        "compose:open",
-        "compose:setTitle",
-        "compose:translateSelection",
-        "translate:open",
-        "translate:report",
-        "mail:translateStart",
-        "aiDraftWrite:start",
-      ].includes(channel) ? 32_000_000 : 8300;
-      if (new TextEncoder().encode(message).length > limit) {
+      if (new TextEncoder().encode(message).length > MAX_TRANSPORT_BYTES) {
         reject(new Error("Invalid bridge request"));
         return;
       }
@@ -37,6 +65,18 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
     });
   }
 
+  function invoke(channel, payload) {
+    return postBridge("invoke", channel, payload ?? null);
+  }
+
+  function send(channel, payload) {
+    const bodyObj = { operation: "send", channel };
+    if (payload !== undefined) bodyObj.payload = payload;
+    try {
+      window.ipc.postMessage(JSON.stringify([null, JSON.stringify(bodyObj)]));
+    } catch { /* ignored */ }
+  }
+
   Object.defineProperty(window, "__morrowFixtureReply", {
     value(id, reply) {
       const request = pending.get(id);
@@ -47,92 +87,160 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
     },
   });
 
-  const baseSubscribe = installFixtureEvents();
-  const liveListeners = new Map([
-    ["mail:translate:event", new Set()],
-    ["aiDraftWrite:event", new Set()],
-    ["host:updateState", new Set()],
-    ["host:updatePrepareForInstall", new Set()],
-    ["host:updateResume", new Set()],
-  ]);
-  if (typeof window.dispatchEvent === "function") {
-    window.addEventListener("pagehide", () => {
-      for (const handlers of liveListeners.values()) handlers.clear();
-    }, { once: true });
-  }
-  const emitLive = (channel, data) => {
-    const handlers = liveListeners.get(channel);
-    if (!handlers) return;
-    for (const listener of [...handlers]) {
-      if (!handlers.has(listener)) continue;
-      try {
-        listener(data);
-      } catch (error) {
-        reportError(error);
-      }
-    }
-  };
-  Object.defineProperties(window, {
-    __morrowLiveTranslateEvent: { value: data => emitLive("mail:translate:event", data) },
-    __morrowLiveDraftWriteEvent: { value: data => emitLive("aiDraftWrite:event", data) },
-    __morrowLiveUpdateState: { value: data => emitLive("host:updateState", data) },
-    __morrowLiveUpdatePrepareForInstall: { value: data => emitLive("host:updatePrepareForInstall", data) },
-    __morrowLiveUpdateResume: { value: data => emitLive("host:updateResume", data) },
-  });
-  const subscribe = (channel, handler) => {
-    const handlers = liveListeners.get(channel);
-    if (!handlers || typeof handler !== "function") return baseSubscribe(channel, handler);
-    const listener = data => handler(data);
-    handlers.add(listener);
-    return () => handlers.delete(listener);
-  };
+  if (isReceipt) {
+    Object.defineProperty(window, "receiptPdf", {
+      value: Object.freeze({
+        bytes: async () => {
+          const data = await invoke("receipt-pdf:bytes");
+          return data === null ? null : Uint8Array.from(data);
+        },
+        ready: () => invoke("receipt-pdf:ready"),
+        save: () => invoke("receipt-pdf:save"),
+        cancel: () => invoke("receipt-pdf:cancel"),
+      }),
+    });
+  } else if (isAiSetup) {
+    Object.defineProperty(window, "aiSetup", {
+      value: Object.freeze({
+        get: () => invoke("host:aiGetConfig"),
+        save: input => invoke("host:aiSaveConfig", input),
+        test: input => invoke("host:aiTest", input),
+        listModels: input => invoke("host:aiListModels", input),
+        consentStatus: () => invoke("host:aiConsentStatus"),
+        consentGrant: input => invoke("host:aiConsentGrant", input),
+        consentRevoke: () => invoke("host:aiConsentRevoke"),
+        chatgptStatus: () => invoke("host:chatgptStatus"),
+        chatgptStart: input => invoke("host:chatgptStart", input),
+        chatgptCallback: url => invoke("host:chatgptCallback", url),
+        chatgptCancel: () => invoke("host:chatgptCancel"),
+        chatgptSignOut: id => invoke("host:chatgptSignOut", id),
+        chatgptSelect: id => invoke("host:chatgptSelect", id),
+        chatgptPreferences: input => invoke("host:chatgptPreferences", input),
+        chatgptResumeUsage: () => invoke("host:chatgptResumeUsage"),
+      }),
+    });
+  } else {
+    const baseSubscribe = installFixtureEvents();
+    const busListeners = new Map(EVENT_CHANNELS.map(ch => [ch, new Set()]));
+    let documentActive = true;
 
-  if (isReceipt) Object.defineProperty(window, "receiptPdf", {
-    value: Object.freeze({
-      bytes: async () => {
-        const data = await invoke("receipt-pdf:bytes");
-        return data === null ? null : Uint8Array.from(data);
-      },
-      ready: () => invoke("receipt-pdf:ready"),
-      save: () => invoke("receipt-pdf:save"),
-      cancel: () => invoke("receipt-pdf:cancel"),
-    }),
-  });
-  else Object.defineProperty(window, "morrow", {
-    value: Object.freeze({
-      invoke,
-      reportUpdateReady() {
-        const body = JSON.stringify({ operation: "send", channel: "host:updateStartupReady" });
-        window.ipc.postMessage(JSON.stringify([null, body]));
-      },
-      replyUpdatePreparation(payload) {
-        if (typeof payload?.nonce === "string" && typeof payload.ok === "boolean") {
-          const body = JSON.stringify({
-            operation: "send",
-            channel: "host:updatePrepared",
-            payload: { nonce: payload.nonce, ok: payload.ok },
-          });
-          window.ipc.postMessage(JSON.stringify([null, body]));
+    const emitBus = (channel, data) => {
+      const handlers = busListeners.get(channel);
+      if (!handlers) return;
+      for (const listener of [...handlers]) {
+        if (!handlers.has(listener) || !documentActive) continue;
+        try {
+          listener(data);
+        } catch (error) {
+          reportError(error);
         }
+      }
+    };
+
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", () => {
+        documentActive = false;
+        for (const handlers of busListeners.values()) handlers.clear();
+        try {
+          window.ipc.postMessage(JSON.stringify([null, JSON.stringify({ operation: "navigate" })]));
+        } catch { /* ignored */ }
+      }, { once: true });
+    }
+
+    Object.defineProperties(window, {
+      __morrowDeliverEvents: {
+        value(batch) {
+          if (!Array.isArray(batch) || !documentActive) return;
+          for (const item of batch) {
+            if (item && typeof item.channel === "string") {
+              emitBus(item.channel, item.payload);
+            }
+          }
+        },
       },
-      openComposeWindow: seed => invoke("compose:open", seed),
-      pullComposeSeed: () => invoke("compose:pullSeed"),
-      setComposeTitle: title => invoke("compose:setTitle", typeof title === "string" ? title : ""),
-      allowComposeClose() {
-        const body = JSON.stringify({ operation: "send", channel: "compose:allowClose" });
-        window.ipc.postMessage(JSON.stringify([null, body]));
-      },
-      openTranslateWindow: seed => invoke("translate:open", seed),
-      pullTranslateSeed: () => invoke("translate:pullSeed"),
-      reportTranslate: payload => invoke("translate:report", payload),
-      openReaderWindow: seed => invoke("reader:open", seed),
-      pullReaderSeed: () => invoke("reader:pullSeed"),
-      on: subscribe,
-    }),
-  });
+      __morrowLiveTranslateEvent: { value: data => emitBus("mail:translate:event", data) },
+      __morrowLiveDraftWriteEvent: { value: data => emitBus("aiDraftWrite:event", data) },
+      __morrowLiveUpdateState: { value: data => emitBus("host:updateState", data) },
+      __morrowLiveUpdatePrepareForInstall: { value: data => emitBus("host:updatePrepareForInstall", data) },
+      __morrowLiveUpdateResume: { value: data => emitBus("host:updateResume", data) },
+      __morrowLiveReaderOpenFailed: { value: data => emitBus("reader:openFailed", data) },
+    });
+
+    const subscribe = (channel, handler) => {
+      if (!EVENT_SET.has(channel) || typeof handler !== "function" || !documentActive) return () => {};
+      const handlers = busListeners.get(channel);
+      const baseUnsub = baseSubscribe(channel, handler);
+      const subPromise = postBridge("subscribe", channel)
+        .then(res => (res && typeof res === "object" ? res.subscriptionId : res))
+        .catch(() => null);
+      let active = true;
+      const listener = data => {
+        if (!active || !documentActive) return;
+        handler(data);
+      };
+      handlers.add(listener);
+      return () => {
+        if (!active) return;
+        active = false;
+        handlers.delete(listener);
+        baseUnsub();
+        subPromise.then(subId => {
+          if (typeof subId === "number") {
+            const body = JSON.stringify({ operation: "unsubscribe", subscriptionId: subId });
+            window.ipc.postMessage(JSON.stringify([null, body]));
+          }
+        }).catch(() => {});
+      };
+    };
+
+    Object.defineProperty(window, "morrow", {
+      value: Object.freeze({
+        invoke,
+        reportUpdateReady() {
+          send("host:updateStartupReady");
+        },
+        replyUpdatePreparation(payload) {
+          if (typeof payload?.nonce === "string" && typeof payload.ok === "boolean") {
+            send("host:updatePrepared", { nonce: payload.nonce, ok: payload.ok });
+          }
+        },
+        replyQuitScheduledShown(payload) {
+          if (typeof payload?.nonce === "string" && payload.nonce) {
+            send("app:quitScheduledShown", { nonce: payload.nonce });
+          }
+        },
+        replyQuitScheduled(payload) {
+          const choice = payload?.choice;
+          if (typeof payload?.nonce === "string" && payload.nonce &&
+              (choice === "quit" || choice === "stay" || choice === "view")) {
+            send("app:quitScheduledChoice", { nonce: payload.nonce, choice });
+          }
+        },
+        openComposeWindow: seed => invoke("compose:open", seed),
+        pullComposeSeed: () => invoke("compose:pullSeed"),
+        setComposeTitle: title => invoke("compose:setTitle", typeof title === "string" ? title : ""),
+        allowComposeClose() {
+          send("compose:allowClose");
+        },
+        openTranslateWindow: seed => invoke("translate:open", seed),
+        pullTranslateSeed: () => invoke("translate:pullSeed"),
+        reportTranslate: payload => invoke("translate:report", payload),
+        openReaderWindow: seed => invoke("reader:open", seed),
+        openEmailForReader: payload => invoke(
+          "mail:openEmail",
+          payload && typeof payload === "object" && !Array.isArray(payload)
+            ? { ...payload, bindReaderLocalLink: true }
+            : { bindReaderLocalLink: true },
+        ),
+        pullReaderSeed: () => invoke("reader:pullSeed"),
+        arrangeReaderPair: () => invoke("reader:arrangePair"),
+        on: subscribe,
+      }),
+    });
+  }
 
   // The development host appends this hook only for --smoke.
-  if (!isReceipt && typeof runTemplatesSmoke === "function") {
+  if (!isReceipt && !isAiSetup && typeof runTemplatesSmoke === "function") {
     window.addEventListener("load", () => {
       const finish = result => window.ipc.postMessage(JSON.stringify([0, JSON.stringify(result)]));
       runTemplatesSmoke().then(

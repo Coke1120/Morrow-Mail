@@ -3,6 +3,7 @@
 //! Pure decisions for reviewed transfers and folder changes. The caller owns
 //! provider I/O, identity proofs, durable compare-and-set and review lifetimes.
 
+pub mod ipc;
 pub mod recovery;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

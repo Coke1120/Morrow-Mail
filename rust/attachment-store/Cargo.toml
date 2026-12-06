@@ -5,7 +5,11 @@ edition = "2021"
 publish = false
 
 [dependencies]
+base64 = "0.22"
+morrow-ipc-dispatcher = { path = "../ipc-dispatcher" }
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-gencat"] }
+rusqlite = { version = "0.38", features = ["bundled", "serialize", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 unicode-normalization = "=0.1.23"
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
