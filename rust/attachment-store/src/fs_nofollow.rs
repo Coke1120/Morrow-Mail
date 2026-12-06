@@ -26,7 +26,11 @@ const O_NOFOLLOW_FLAG: i32 = {
     }
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")
+        any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
     ))]
     {
         0o100000
@@ -41,7 +45,11 @@ const O_NOFOLLOW_FLAG: i32 = {
         all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")),
         all(
             target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")
+            any(
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "loongarch64"
+            )
         )
     )))]
     {
@@ -249,12 +257,12 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), E
     if O_NOFOLLOW_FLAG != 0 {
         opts.custom_flags(O_NOFOLLOW_FLAG);
     }
-    let file = opts.open(path).map_err(|_| {
-        Error::new("invalid", "Target file could not be opened safely.")
-    })?;
-    let fmeta = file.metadata().map_err(|_| {
-        Error::new("invalid", "Target file metadata could not be verified.")
-    })?;
+    let file = opts
+        .open(path)
+        .map_err(|_| Error::new("invalid", "Target file could not be opened safely."))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|_| Error::new("invalid", "Target file metadata could not be verified."))?;
     if !fmeta.is_file() || fmeta.len() != lmeta.len() {
         return Err(Error::new("invalid", "Target file changed during open."));
     }
@@ -271,14 +279,20 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), E
 pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Error> {
     let (file, identity) = open_regular_file_nofollow(path)?;
     if identity.size > max_bytes as u64 {
-        return Err(Error::new("too-large", "File exceeds maximum allowed size."));
+        return Err(Error::new(
+            "too-large",
+            "File exceeds maximum allowed size.",
+        ));
     }
     let mut out = Vec::with_capacity((identity.size as usize).min(max_bytes));
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut out)
         .map_err(|_| Error::new("read", "Failed to read file."))?;
     if out.len() > max_bytes {
-        return Err(Error::new("too-large", "File exceeds maximum allowed size."));
+        return Err(Error::new(
+            "too-large",
+            "File exceeds maximum allowed size.",
+        ));
     }
     Ok(out)
 }
@@ -352,12 +366,9 @@ pub fn write_file_nofollow(
         return Err(Error::new("write-failed", "Could not write attachment."));
     }
 
-    let handle_meta = file.metadata().map_err(|_| {
-        Error::new(
-            "write-failed",
-            "Saved file metadata could not be verified.",
-        )
-    })?;
+    let handle_meta = file
+        .metadata()
+        .map_err(|_| Error::new("write-failed", "Saved file metadata could not be verified."))?;
     let handle_id = file_identity_from_meta(&handle_meta);
     drop(file);
 
@@ -384,6 +395,5 @@ pub fn remove_matching_regular_file(path: &Path, created: &FileIdentity) -> Resu
             "File identity changed before cleanup.",
         ));
     }
-    fs::remove_file(path)
-        .map_err(|_| Error::new("write-failed", "Failed to remove partial file."))
+    fs::remove_file(path).map_err(|_| Error::new("write-failed", "Failed to remove partial file."))
 }

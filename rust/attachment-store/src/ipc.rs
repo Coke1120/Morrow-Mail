@@ -179,7 +179,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(up["value"]["success"], true);
-        let storage_url = up["value"]["data"]["storageUrl"].as_str().unwrap().to_string();
+        let storage_url = up["value"]["data"]["storageUrl"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(storage_url.starts_with("local:"));
 
         let fetched = dispatch(
@@ -398,7 +401,10 @@ mod tests {
             &json!({ "action": "prepare", "directory": &save_dest }),
         )
         .unwrap();
-        let review_id = prep["value"]["data"]["reviewId"].as_str().unwrap().to_string();
+        let review_id = prep["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let saved = dispatch(
             &mut host,
             "mail:attachmentSaveList",
@@ -446,7 +452,10 @@ mod tests {
         let data = &preview["value"]["data"];
         assert_eq!(data["subject"], "Re: Q4 Notes");
         assert_eq!(data["date"], "2026-07-10T10:00:00.000Z");
-        assert!(data["textBody"].as_str().unwrap().contains("Plain body line"));
+        assert!(data["textBody"]
+            .as_str()
+            .unwrap()
+            .contains("Plain body line"));
         assert_eq!(data["files"], json!(["invoice.pdf"]));
 
         // openAttachmentExternally writes isolated temp file
@@ -468,7 +477,10 @@ mod tests {
 
         // cancelAttachmentRequest sets active slot flag & slot release restores capacity
         let flag = store::insert_test_request_slot(dir.path(), WindowRole::Reader, "req-42");
-        assert_eq!(store::active_request_count(dir.path(), WindowRole::Reader), 1);
+        assert_eq!(
+            store::active_request_count(dir.path(), WindowRole::Reader),
+            1
+        );
         let cancelled = dispatch(
             &mut reader,
             "mail:cancelAttachmentRequest",
@@ -478,7 +490,10 @@ mod tests {
         assert_eq!(cancelled["value"]["data"], true);
         assert!(flag.load(Ordering::SeqCst));
         store::clear_test_request_slot(dir.path(), WindowRole::Reader, "req-42");
-        assert_eq!(store::active_request_count(dir.path(), WindowRole::Reader), 0);
+        assert_eq!(
+            store::active_request_count(dir.path(), WindowRole::Reader),
+            0
+        );
 
         // Unknown requestId returns false cleanly
         let missing = dispatch(
@@ -535,7 +550,10 @@ mod tests {
             "mail:openAttachmentExternally",
         ] {
             let reply = dispatch(&mut compose, blocked, &json!({})).unwrap();
-            assert_eq!(reply["value"]["success"], false, "expected reject on compose for {blocked}");
+            assert_eq!(
+                reply["value"]["success"], false,
+                "expected reject on compose for {blocked}"
+            );
         }
 
         // Unclosed multipart boundary in EML preview rejects cleanly
@@ -551,9 +569,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bad_eml["value"]["success"], false);
+        assert_eq!(bad_eml["value"]["error"]["code"], "invalid-message-preview");
+    }
+
+    #[test]
+    fn reader_cannot_upload_or_bypass_seed_via_storage_url_and_open_ignores_temp_dir_in_prod() {
+        let dir = TempDirGuard::new("reader-sec-fixes");
+        seed_test_db(dir.path(), b"From: a@b\r\nSubject: Hi\r\n\r\nBody");
+
+        let mut compose = StubHost::new(dir.path().to_path_buf(), Window::Compose, None);
+        let up = dispatch(
+            &mut compose,
+            "mail:uploadAttachment",
+            &json!({
+                "filename": "secret.txt",
+                "mimeType": "text/plain",
+                "fileBytes": STANDARD.encode(b"compose-secret-blob")
+            }),
+        )
+        .unwrap();
+        assert_eq!(up["value"]["success"], true);
+        let storage_url = up["value"]["data"]["storageUrl"].as_str().unwrap();
+
+        let mut reader = StubHost::new(
+            dir.path().to_path_buf(),
+            Window::Reader,
+            Some(json!({ "accountId": "acct-1", "messageId": "msg-1" })),
+        );
+
+        // 1. Reader cannot upload attachments into mail.sqlite
+        let reader_upload = dispatch(
+            &mut reader,
+            "mail:uploadAttachment",
+            &json!({
+                "filename": "evil.txt",
+                "mimeType": "text/plain",
+                "fileBytes": STANDARD.encode(b"bad")
+            }),
+        )
+        .unwrap();
+        assert_eq!(reader_upload["value"]["success"], false);
+        assert_eq!(reader_upload["value"]["error"]["code"], "invalid");
+
+        // 2. Reader cannot bypass check_reader_seed_scope using storageUrl without matching accountId+emailId
+        let bypass_storage_only = dispatch(
+            &mut reader,
+            "mail:fetchAttachmentBytes",
+            &json!({ "storageUrl": storage_url }),
+        )
+        .unwrap();
+        assert_eq!(bypass_storage_only["value"]["success"], false);
+        assert_eq!(bypass_storage_only["value"]["error"]["code"], "invalid");
+
+        let bypass_wrong_acct = dispatch(
+            &mut reader,
+            "mail:fetchAttachmentBytes",
+            &json!({ "accountId": "", "emailId": "msg-1", "attachmentId": "att-1" }),
+        )
+        .unwrap();
+        assert_eq!(bypass_wrong_acct["value"]["success"], false);
+        assert_eq!(bypass_wrong_acct["value"]["error"]["code"], "invalid");
+
+        // 3. Non-test builds ignore any renderer-supplied tempDir on openAttachmentExternally
+        let prod_dir =
+            store::resolve_external_open_base(&json!({ "tempDir": "/tmp/attacker-dir" }), false);
         assert_eq!(
-            bad_eml["value"]["error"]["code"],
-            "invalid-message-preview"
+            prod_dir,
+            std::env::temp_dir().join("morrow-mail-attachments")
         );
     }
 }

@@ -63,10 +63,18 @@ pub fn parse(raw: &[u8]) -> Result<Value, Error> {
     let (_, full_body) = split_header_body(raw).ok_or_else(invalid)?;
     let top_headers = parse_headers(&head_latin1);
 
-    let (top_ct, top_params) = parse_header_params(top_headers.get("content-type").map(String::as_str).unwrap_or(""));
+    let (top_ct, top_params) = parse_header_params(
+        top_headers
+            .get("content-type")
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
     if top_ct.starts_with("multipart/") {
         let boundary = top_params.get("boundary").map(String::as_str).unwrap_or("");
-        if boundary.is_empty() || boundary.len() > MAX_BOUNDARY || !has_closing_boundary(raw, boundary) {
+        if boundary.is_empty()
+            || boundary.len() > MAX_BOUNDARY
+            || !has_closing_boundary(raw, boundary)
+        {
             return Err(invalid());
         }
     }
@@ -74,8 +82,14 @@ pub fn parse(raw: &[u8]) -> Result<Value, Error> {
     let mut collector = PreviewCollector::default();
     collect_part(&top_headers, full_body, 0, &mut collector)?;
 
-    let from = clip_chars(&decode_rfc2047(top_headers.get("from").map(String::as_str).unwrap_or("")), 1024);
-    let subject = clip_chars(&decode_rfc2047(top_headers.get("subject").map(String::as_str).unwrap_or("")), 1024);
+    let from = clip_chars(
+        &decode_rfc2047(top_headers.get("from").map(String::as_str).unwrap_or("")),
+        1024,
+    );
+    let subject = clip_chars(
+        &decode_rfc2047(top_headers.get("subject").map(String::as_str).unwrap_or("")),
+        1024,
+    );
     let date = top_headers
         .get("date")
         .and_then(|raw_date| parse_rfc2822_date_to_iso(raw_date));
@@ -127,10 +141,17 @@ fn collect_part(
             .map(String::as_str)
             .unwrap_or("text/plain"),
     );
-    let ct = if ct_raw.is_empty() { "text/plain" } else { ct_raw.as_str() };
+    let ct = if ct_raw.is_empty() {
+        "text/plain"
+    } else {
+        ct_raw.as_str()
+    };
 
     if ct.starts_with("multipart/") {
-        if let Some(boundary) = ct_params.get("boundary").filter(|b| !b.is_empty() && b.len() <= MAX_BOUNDARY) {
+        if let Some(boundary) = ct_params
+            .get("boundary")
+            .filter(|b| !b.is_empty() && b.len() <= MAX_BOUNDARY)
+        {
             for part_bytes in split_multipart(body, boundary) {
                 if let Some((part_head_bytes, part_body)) = split_header_body(part_bytes) {
                     let part_headers = parse_headers(&bytes_to_latin1(part_head_bytes));
@@ -210,7 +231,8 @@ fn has_primary_mail_header(head: &str) -> bool {
 fn has_closing_boundary(raw: &[u8], boundary: &str) -> bool {
     let closing = format!("--{boundary}--");
     let text = bytes_to_latin1(raw);
-    text.split('\n').any(|line| line.trim_end_matches(['\r', ' ', '\t']) == closing)
+    text.split('\n')
+        .any(|line| line.trim_end_matches(['\r', ' ', '\t']) == closing)
 }
 
 fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
@@ -276,11 +298,7 @@ fn parse_headers(head: &str) -> HashMap<String, String> {
 
 fn parse_header_params(raw: &str) -> (String, HashMap<String, String>) {
     let mut parts = split_header_semicolons(raw);
-    let main = parts
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+    let main = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
     let mut params = HashMap::new();
     for segment in parts {
         if let Some((k, v)) = segment.split_once('=') {
@@ -485,7 +503,11 @@ pub fn parse_rfc2822_date_to_iso(raw: &str) -> Option<String> {
     };
     let year_raw: i64 = tokens[2].parse().ok()?;
     let year: i64 = if tokens[2].len() <= 2 {
-        if year_raw < 50 { 2000 + year_raw } else { 1900 + year_raw }
+        if year_raw < 50 {
+            2000 + year_raw
+        } else {
+            1900 + year_raw
+        }
     } else {
         year_raw
     };
@@ -515,11 +537,9 @@ pub fn parse_rfc2822_date_to_iso(raw: &str) -> Option<String> {
     };
 
     let days = days_from_civil(year, month, day);
-    let unix_secs = days * 86_400
-        + i64::from(hour) * 3600
-        + i64::from(minute) * 60
-        + i64::from(sec_clamped)
-        - tz_offset_secs;
+    let unix_secs =
+        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(sec_clamped)
+            - tz_offset_secs;
     Some(format_unix_iso(unix_secs))
 }
 

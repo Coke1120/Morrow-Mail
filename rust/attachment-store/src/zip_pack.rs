@@ -171,12 +171,12 @@ pub fn pack_parts(
             return Err(Error::new("cancelled", "cancelled"));
         }
         let name = safe_zip_name(&part.name, &mut used, &mut next);
-        archive.start_file(name, options).map_err(|_| {
-            Error::new("attachment", "Failed to create ZIP archive entry.")
-        })?;
-        archive.write_all(&part.data).map_err(|_| {
-            Error::new("attachment", "Failed to write ZIP archive entry.")
-        })?;
+        archive
+            .start_file(name, options)
+            .map_err(|_| Error::new("attachment", "Failed to create ZIP archive entry."))?;
+        archive
+            .write_all(&part.data)
+            .map_err(|_| Error::new("attachment", "Failed to write ZIP archive entry."))?;
         on_progress(idx + 1, total);
     }
     if is_cancelled() {
