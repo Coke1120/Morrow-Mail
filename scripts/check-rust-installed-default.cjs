@@ -783,11 +783,12 @@ async function runGateA(targetPlatform, opts) {
       primaryName: SETUP_NAME,
     });
 
-    const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-a-win-")));
+    const installRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-a-win-inst-")));
+    const scratchRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "morrow-gate-a-win-scratch-")));
     try {
-      const isoHome = path.join(tmpRoot, "home");
-      const isoLocal = path.join(tmpRoot, "localappdata");
-      const isoAppData = path.join(tmpRoot, "appdata");
+      const isoHome = path.join(installRoot, "home");
+      const isoLocal = path.join(installRoot, "localappdata");
+      const isoAppData = path.join(installRoot, "appdata");
       fs.mkdirSync(isoHome, { recursive: true });
       fs.mkdirSync(isoLocal, { recursive: true });
       fs.mkdirSync(isoAppData, { recursive: true });
@@ -797,9 +798,9 @@ async function runGateA(targetPlatform, opts) {
         USERPROFILE: isoHome,
         LOCALAPPDATA: isoLocal,
         APPDATA: isoAppData,
-        TMPDIR: tmpRoot,
-        TMP: tmpRoot,
-        TEMP: tmpRoot,
+        TMPDIR: scratchRoot,
+        TMP: scratchRoot,
+        TEMP: scratchRoot,
       };
 
       // 1. Missing WebView2 simulation must exit 2 before touching disk or registry.
@@ -852,7 +853,7 @@ async function runGateA(targetPlatform, opts) {
       });
 
       // 3. Plant a directory junction -> Uninstall.exe /S un.CheckTree must refuse deletion.
-      const outsideTarget = path.join(tmpRoot, "outside-junction-target");
+      const outsideTarget = path.join(scratchRoot, "outside-junction-target");
       fs.mkdirSync(outsideTarget, { recursive: true });
       const sentinelFile = path.join(outsideTarget, "keep.txt");
       fs.writeFileSync(sentinelFile, "must-not-be-deleted", "utf8");
@@ -896,8 +897,11 @@ async function runGateA(targetPlatform, opts) {
         reinstalledForDownstreamGates: true,
         feedCheck,
       };
+    } catch (error) {
+      fs.rmSync(installRoot, { recursive: true, force: true, maxRetries: 5 });
+      throw error;
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5 });
+      fs.rmSync(scratchRoot, { recursive: true, force: true, maxRetries: 5 });
     }
     windowsInstallerBuild = "executed";
     status = "pass";
