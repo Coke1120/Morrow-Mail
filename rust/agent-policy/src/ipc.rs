@@ -139,6 +139,8 @@ mod tests {
         profile: PathBuf,
         window: Window,
         secrets: HashMap<String, String>,
+        opened_urls: Vec<String>,
+        fail_open_browser: bool,
     }
 
     impl TestHost {
@@ -147,6 +149,8 @@ mod tests {
                 profile: profile.to_path_buf(),
                 window,
                 secrets: HashMap::new(),
+                opened_urls: Vec::new(),
+                fail_open_browser: false,
             }
         }
 
@@ -178,6 +182,13 @@ mod tests {
             Ok(self.secrets.remove(account).is_some())
         }
         fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn open_external_url(&mut self, url: &str) -> Result<(), String> {
+            if self.fail_open_browser {
+                return Err("External browser unavailable".to_owned());
+            }
+            self.opened_urls.push(url.to_owned());
+            Ok(())
+        }
     }
 
     struct LoopbackServer {
@@ -312,6 +323,52 @@ mod tests {
             json!({ "baseUrl": format!("{base_url}/other"), "model": "mock-gpt-mini" }),
         );
         assert_eq!(mismatched["value"]["ok"], false);
+
+        // Listing models on a different unsaved endpoint without a draft key must never reuse the saved key.
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rogue_addr = rogue_listener.local_addr().unwrap();
+        let rogue_hit = Arc::new(AtomicBool::new(false));
+        let rogue_hit_flag = Arc::clone(&rogue_hit);
+        let rogue_handle = thread::spawn(move || {
+            rogue_listener.set_nonblocking(true).unwrap();
+            for _ in 0..20 {
+                if let Ok((mut s, _)) = rogue_listener.accept() {
+                    rogue_hit_flag.store(true, Ordering::SeqCst);
+                    let _ =
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"data\":[]}");
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let leaked = host.call(
+            "host:aiListModels",
+            json!({ "baseUrl": format!("http://127.0.0.1:{}/v1", rogue_addr.port()) }),
+        );
+        assert_eq!(leaked["value"]["ok"], false);
+        assert!(
+            !rogue_hit.load(Ordering::SeqCst),
+            "unsaved baseUrl without draft apiKey must not contact remote endpoint"
+        );
+        let _ = rogue_handle.join();
+
+        // Trailing-slash normalization on the saved endpoint still works with the saved key.
+        let normalized_same = host.call(
+            "host:aiListModels",
+            json!({ "baseUrl": format!("{base_url}/") }),
+        );
+        assert_eq!(normalized_same["value"]["ok"], true);
+        assert_eq!(
+            normalized_same["value"]["models"],
+            json!(["mock-gpt-mini", "mock-gpt-pro"])
+        );
+
+        // Passing an explicit draft key for a new endpoint still works.
+        let explicit_draft = host.call(
+            "host:aiListModels",
+            json!({ "baseUrl": base_url, "apiKey": "sk-loopback-test-9999" }),
+        );
+        assert_eq!(explicit_draft["value"]["ok"], true);
     }
 
     #[test]
@@ -450,12 +507,74 @@ mod tests {
         let started = host.call("host:chatgptStart", json!({ "accountId": "reg-1" }));
         assert_eq!(started["value"]["pending"], true);
         assert_eq!(started["value"]["phase"], "waiting");
+        assert_eq!(host.opened_urls.len(), 1);
+        let auth_url = url::Url::parse(&host.opened_urls[0]).unwrap();
+        assert_eq!(auth_url.scheme(), "https");
+        assert_eq!(auth_url.host_str(), Some("auth.openai.com"));
+        assert_eq!(auth_url.path(), "/api/accounts/authorize");
+        let auth_params: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
+        assert_eq!(
+            auth_params.get("client_id").map(String::as_str),
+            Some("oaiapp_abc")
+        );
+        assert_eq!(
+            auth_params.get("ext_agent_host_id").map(String::as_str),
+            Some("urn:uuid:host-1")
+        );
+        assert_eq!(
+            auth_params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert!(!auth_params["code_challenge"].is_empty());
+        assert!(!auth_params["state"].is_empty());
+        assert!(!auth_params["nonce"].is_empty());
+        let redirect_uri = url::Url::parse(&auth_params["redirect_uri"]).unwrap();
+        assert_eq!(redirect_uri.host_str(), Some("127.0.0.1"));
+        assert_eq!(redirect_uri.path(), "/auth/callback");
+        // Never leak authorize URL, state, or PKCE challenge in status JSON.
+        let started_json = started.to_string();
+        assert!(!started_json.contains("auth.openai.com"));
+        assert!(!started_json.contains(&auth_params["state"]));
+        assert!(!started_json.contains(&auth_params["code_challenge"]));
 
         let bad_cb = host.call(
             "host:chatgptCallback",
             json!("http://evil.invalid/cb?code=1"),
         );
         assert!(bad_cb["error"].is_string());
+
+        // Loopback callback listener answers HTTP requests directly until cancelled or consumed.
+        let port = redirect_uri.port().unwrap();
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        conn.write_all(
+            format!(
+                "GET /auth/callback?error=access_denied&state={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+                auth_params["state"]
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut http_resp = String::new();
+        conn.read_to_string(&mut http_resp).unwrap();
+        assert!(http_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(http_resp.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(http_resp.contains("Return to Morrow Mail to check ChatGPT sign-in status."));
+
+        let after_loopback = host.call("host:chatgptStatus", Value::Null);
+        assert_eq!(after_loopback["value"]["pending"], false);
+        assert_eq!(after_loopback["value"]["phase"], "failed");
+
+        // Failing to open the external browser must never leave a waiting pending login.
+        host.fail_open_browser = true;
+        let blocked_start = host.call("host:chatgptStart", json!({ "accountId": "reg-1" }));
+        assert!(blocked_start["error"].is_string());
+        let blocked_status = host.call("host:chatgptStatus", Value::Null);
+        assert_eq!(blocked_status["value"]["pending"], false);
+        assert_eq!(blocked_status["value"]["phase"], "failed");
+        host.fail_open_browser = false;
+
+        let started_again = host.call("host:chatgptStart", json!({ "accountId": "reg-1" }));
+        assert_eq!(started_again["value"]["pending"], true);
 
         let cancelled = host.call("host:chatgptCancel", Value::Null);
         assert_eq!(cancelled["value"]["pending"], false);
@@ -492,5 +611,54 @@ mod tests {
         assert_eq!(status["value"]["available"], false);
         assert_eq!(status["value"]["phase"], "locked");
         assert_eq!(host.secrets[runtime::CHATGPT_SECRET], "{corrupt");
+    }
+
+    #[test]
+    fn csprng_and_config_symlink_hardlink_guards_hold() {
+        let u1 = runtime::new_uuid();
+        let u2 = runtime::new_uuid();
+        assert_ne!(u1, u2);
+        assert_eq!(u1.len(), 36);
+        assert_eq!(&u1[14..15], "4");
+
+        let t1 = runtime::random_token();
+        let t2 = runtime::random_token();
+        assert_ne!(t1, t2);
+        assert_eq!(t1.len(), 43);
+
+        let profile = TempProfile::new("fs-guards");
+        let real_json = profile.0.join("ai.json");
+        runtime::write_json_atomic(&real_json, &json!({ "model": "ok" })).unwrap();
+        assert_eq!(runtime::read_json_or_empty(&real_json)["model"], "ok");
+
+        // Oversized config file fails closed to empty object.
+        let oversized = profile.0.join("oversized.json");
+        fs::write(&oversized, vec![b'a'; 1024 * 1024 + 16]).unwrap();
+        assert_eq!(runtime::read_json_or_empty(&oversized), json!({}));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = fs::metadata(&real_json).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let link_target = profile.0.join("secret-target.json");
+            fs::write(&link_target, r#"{"model":"leaked"}"#).unwrap();
+            let sym_path = profile.0.join("sym.json");
+            symlink(&link_target, &sym_path).unwrap();
+            assert_eq!(runtime::read_json_or_empty(&sym_path), json!({}));
+            assert!(runtime::write_json_atomic(&sym_path, &json!({ "model": "x" })).is_err());
+
+            let hard_path = profile.0.join("hard.json");
+            fs::hard_link(&link_target, &hard_path).unwrap();
+            assert_eq!(runtime::read_json_or_empty(&hard_path), json!({}));
+            assert!(runtime::write_json_atomic(&hard_path, &json!({ "model": "x" })).is_err());
+
+            let sym_dir = profile.0.join("sym-dir");
+            let real_sub = profile.0.join("real-sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            symlink(&real_sub, &sym_dir).unwrap();
+            assert!(runtime::write_json_atomic(&sym_dir.join("ai.json"), &json!({})).is_err());
+        }
     }
 }

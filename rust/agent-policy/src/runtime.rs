@@ -5,14 +5,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::Write,
-    net::TcpListener,
-    path::{Path, PathBuf},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
     },
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -20,8 +21,13 @@ use url::Url;
 pub(crate) const API_KEY_SECRET: &str = "ai:api_key";
 pub(crate) const CHATGPT_SECRET: &str = "ai:chatgpt_credentials";
 const ISSUER: &str = "https://auth.openai.com";
+const RESOURCE: &str = "https://api.openai.com/v1";
+const AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
+const SCOPES: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const LOGIN_TIMEOUT_MS: i64 = 10 * 60 * 1000;
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JSON_FILE_BYTES: usize = 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -35,7 +41,7 @@ pub(crate) struct PendingLogin {
     pub selected_client_id: Option<String>,
     pub expires_at: i64,
     pub phase: String,
-    pub listener_addr: String,
+    pub cancel_flag: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,7 +92,9 @@ pub(crate) fn with_runtime<R>(
         .or_insert_with(|| ProfileRuntime::new(&key));
     if let Some(pending) = &entry.pending_login {
         if now_ms() >= pending.expires_at {
-            entry.pending_login = None;
+            if let Some(expired) = entry.pending_login.take() {
+                expired.cancel_flag.store(true, Ordering::Release);
+            }
             entry.last_phase = "cancelled".to_owned();
             entry.last_message =
                 "ChatGPT sign-in timed out. Retry to open a fresh sign-in.".to_owned();
@@ -104,15 +112,55 @@ pub(crate) fn now_ms() -> i64 {
     .unwrap_or(0)
 }
 
+#[cfg(unix)]
+fn read_urandom(out: &mut [u8]) -> bool {
+    let Ok(mut file) = File::open("/dev/urandom") else {
+        return false;
+    };
+    file.read_exact(out).is_ok()
+}
+
+fn fill_csprng_bytes(out: &mut [u8]) {
+    #[cfg(unix)]
+    if read_urandom(out) {
+        return;
+    }
+
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut written = 0usize;
+    let mut block_idx = 0u64;
+    while written < out.len() {
+        let mut h = Sha256::new();
+        h.update(b"morrow-ai-csprng-v1:");
+        h.update(std::process::id().to_le_bytes());
+        h.update(SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        h.update(now_ms().to_le_bytes());
+        h.update(block_idx.to_le_bytes());
+        for round in 0..8u64 {
+            let state = RandomState::new();
+            let mut hasher = state.build_hasher();
+            hasher.write_u64(round);
+            hasher.write_u64(block_idx);
+            h.update(hasher.finish().to_le_bytes());
+            h.update(
+                state
+                    .hash_one(round.wrapping_add(0x9e37_79b9_7f4a_7c15))
+                    .to_le_bytes(),
+            );
+        }
+        let digest = h.finalize();
+        let take = (out.len() - written).min(digest.len());
+        out[written..written + take].copy_from_slice(&digest[..take]);
+        written += take;
+        block_idx += 1;
+    }
+}
+
 pub(crate) fn new_uuid() -> String {
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut h = Sha256::new();
-    h.update(b"morrow-ai-uuid:");
-    h.update(std::process::id().to_le_bytes());
-    h.update(seq.to_le_bytes());
-    h.update(now_ms().to_le_bytes());
     let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&h.finalize()[..16]);
+    fill_csprng_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
@@ -125,64 +173,203 @@ pub(crate) fn new_uuid() -> String {
 }
 
 pub(crate) fn random_token() -> String {
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut h = Sha256::new();
-    h.update(b"morrow-ai-token:");
-    h.update(std::process::id().to_le_bytes());
-    h.update(seq.to_le_bytes());
-    h.update(now_ms().to_le_bytes());
-    URL_SAFE_NO_PAD.encode(h.finalize())
+    let mut bytes = [0u8; 32];
+    fill_csprng_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn ensure_safe_config_path_shape(path: &Path) -> Result<&Path, String> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("Refusing a non-absolute or relative configuration path.".to_owned());
+    }
+    path.parent()
+        .ok_or_else(|| "Configuration path is missing a parent directory.".to_owned())
+}
+
+fn check_no_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    !meta.file_type().is_symlink()
+}
+
+fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), String> {
+    if !check_no_reparse_or_symlink(meta) || !meta.is_file() {
+        return Err("Refusing to access a non-regular configuration file.".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err("Refusing to access a hard-linked configuration file.".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn check_parent_dir_safe(parent: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(parent)
+        .map_err(|_| "Configuration directory is unavailable.".to_owned())?;
+    if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err("Refusing a symbolic link configuration directory.".to_owned());
+    }
+    Ok(())
+}
+
+fn apply_nofollow_flags(opts: &mut OpenOptions) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o100000); // O_NOFOLLOW
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let _ = opts;
 }
 
 pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    let parent = ensure_safe_config_path_shape(path)?;
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err("Refusing a symbolic link configuration directory.".to_owned());
+            }
+        }
+        Err(_) => {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            check_parent_dir_safe(parent)?;
         }
     }
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("Refusing to write configuration through a symbolic link.".to_owned());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => check_regular_single_link(&meta)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_JSON_FILE_BYTES {
+        return Err("Configuration record exceeds size limit.".to_owned());
+    }
+
     let tmp = path.with_extension(format!(
         "json.{}.{}.tmp",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
+    apply_nofollow_flags(&mut opts);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-    if let Err(err) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+    if let Err(err) = f
+        .metadata()
+        .map_err(|e| e.to_string())
+        .and_then(|m| check_regular_single_link(&m))
+    {
         drop(f);
         let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+        return Err(err);
     }
-    drop(f);
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+        drop(f);
         let _ = fs::remove_file(&tmp);
         return Err(err.to_string());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        if let Err(err) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
+    }
+    drop(f);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
     }
     Ok(())
 }
 
 pub(crate) fn read_json_or_empty(path: &Path) -> Value {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(parent) = ensure_safe_config_path_shape(path) else {
         return json!({});
     };
-    serde_json::from_str::<Value>(&raw)
+    if check_parent_dir_safe(parent).is_err() {
+        return json!({});
+    }
+    let Ok(link_meta) = fs::symlink_metadata(path) else {
+        return json!({});
+    };
+    if check_regular_single_link(&link_meta).is_err()
+        || link_meta.len() > MAX_JSON_FILE_BYTES as u64
+    {
+        return json!({});
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_nofollow_flags(&mut opts);
+    let Ok(file) = opts.open(path) else {
+        return json!({});
+    };
+    let Ok(file_meta) = file.metadata() else {
+        return json!({});
+    };
+    if check_regular_single_link(&file_meta).is_err()
+        || file_meta.len() > MAX_JSON_FILE_BYTES as u64
+    {
+        return json!({});
+    }
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_JSON_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() > MAX_JSON_FILE_BYTES
+    {
+        return json!({});
+    }
+    serde_json::from_slice::<Value>(&raw)
         .ok()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}))
@@ -515,6 +702,150 @@ fn change_account_consent_guard(
     Ok(())
 }
 
+fn build_chatgpt_authorize_url(
+    host_id: &str,
+    redirect_uri: &str,
+    selected: &Value,
+    state: &str,
+    nonce: &str,
+    verifier: &str,
+    enable_plan: bool,
+) -> Result<String, String> {
+    let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let mut url = Url::parse(AUTHORIZE_URL).map_err(|e| e.to_string())?;
+    {
+        let mut qp = url.query_pairs_mut();
+        let client_id = selected["clientId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("dynamic_agent_client");
+        qp.append_pair("client_id", client_id)
+            .append_pair("ext_agent_host_id", host_id)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", SCOPES)
+            .append_pair("resource", RESOURCE)
+            .append_pair("state", state)
+            .append_pair("nonce", nonce)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("code_challenge", &code_challenge);
+        if selected.is_null() {
+            qp.append_pair("agent_name_hint", "Morrow Mail");
+        } else {
+            if let Some(id_tok) = selected["idToken"].as_str().filter(|s| !s.is_empty()) {
+                qp.append_pair("id_token_hint", id_tok);
+            }
+            if let Some(email) = selected["email"].as_str().filter(|s| !s.is_empty()) {
+                qp.append_pair("login_hint", email);
+            }
+        }
+        if enable_plan {
+            qp.append_pair("prompt", "consent");
+        }
+    }
+    Ok(url.into())
+}
+
+fn write_loopback_response(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn parse_loopback_callback_target(stream: &mut TcpStream, expected_host: &str) -> Option<String> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > 16_384 {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if method != "GET" || !version.starts_with("HTTP/1.") || !target.starts_with("/auth/callback?")
+    {
+        return None;
+    }
+    let host_ok = lines.take_while(|line| !line.is_empty()).any(|line| {
+        line.split_once(':').is_some_and(|(name, val)| {
+            name.trim().eq_ignore_ascii_case("host") && val.trim() == expected_host
+        })
+    });
+    if host_ok && target.len() <= 16_000 {
+        Some(target.to_owned())
+    } else {
+        None
+    }
+}
+
+fn spawn_chatgpt_callback_listener(
+    listener: TcpListener,
+    profile_dir: PathBuf,
+    expected_host: String,
+    expires_at: i64,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    thread::spawn(move || {
+        while !cancel_flag.load(Ordering::Acquire) && now_ms() < expires_at {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if let Some(target) =
+                        parse_loopback_callback_target(&mut stream, &expected_host)
+                    {
+                        write_loopback_response(
+                            &mut stream,
+                            "200 OK",
+                            "Return to Morrow Mail to check ChatGPT sign-in status. You can close this tab.",
+                        );
+                        let raw_url = format!("http://{expected_host}{target}");
+                        let _ = consume_chatgpt_callback(&profile_dir, &raw_url);
+                    } else {
+                        write_loopback_response(&mut stream, "404 Not Found", "Not found");
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn fail_pending_login(profile_dir: &Path, message: &str) -> Result<(), String> {
+    with_runtime(profile_dir, |rt| {
+        if let Some(pending) = rt.pending_login.take() {
+            pending.cancel_flag.store(true, Ordering::Release);
+        }
+        rt.last_phase = "failed".to_owned();
+        rt.last_message = message.to_owned();
+    })
+}
+
 pub(crate) fn chatgpt_start(
     host: &mut dyn SpokeHost,
     profile_dir: &Path,
@@ -540,43 +871,70 @@ pub(crate) fn chatgpt_start(
         write_chatgpt_store(host, &data)?;
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| {
+    let start_err = || {
         "ChatGPT sign-in could not start. Check your browser, network and secure storage, then retry."
             .to_owned()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| {
+        let msg = start_err();
+        let _ = fail_pending_login(profile_dir, &msg);
+        msg
     })?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    drop(listener);
     let redirect_uri = format!("http://127.0.0.1:{}/auth/callback", addr.port());
+    let state = random_token();
+    let nonce = random_token();
+    let verifier = random_token();
+    let authorize_url = build_chatgpt_authorize_url(
+        data["hostId"].as_str().unwrap_or(""),
+        &redirect_uri,
+        &selected,
+        &state,
+        &nonce,
+        &verifier,
+        input["enablePlan"] == true,
+    )?;
 
+    if host.open_external_url(&authorize_url).is_err() {
+        drop(listener);
+        let msg = start_err();
+        fail_pending_login(profile_dir, &msg)?;
+        return Err(msg);
+    }
+
+    let expires_at = now_ms() + LOGIN_TIMEOUT_MS;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     with_runtime(profile_dir, |rt| {
         rt.pending_login = Some(PendingLogin {
-            state: random_token(),
+            state,
             redirect_uri,
             selected_account_id: account_id.map(str::to_owned),
             selected_client_id: selected["clientId"].as_str().map(str::to_owned),
-            expires_at: now_ms() + LOGIN_TIMEOUT_MS,
+            expires_at,
             phase: "waiting".to_owned(),
-            listener_addr: addr.to_string(),
+            cancel_flag: Arc::clone(&cancel_flag),
         });
         rt.last_phase = "waiting".to_owned();
         rt.last_message =
             "Complete ChatGPT sign-in in your browser. Waiting for the callback…".to_owned();
     })?;
+    spawn_chatgpt_callback_listener(
+        listener,
+        profile_dir.to_path_buf(),
+        addr.to_string(),
+        expires_at,
+        cancel_flag,
+    );
     chatgpt_status(host, profile_dir)
 }
 
-pub(crate) fn chatgpt_callback(
-    host: &mut dyn SpokeHost,
-    profile_dir: &Path,
-    input: &Value,
-) -> Result<Value, String> {
-    change_account_consent_guard(host, profile_dir, None)?;
-    let raw_url = input
-        .as_str()
-        .filter(|s| s.len() <= 16_000)
-        .ok_or_else(|| {
-            "Paste the complete callback URL from this sign-in's browser address bar.".to_owned()
-        })?;
+fn consume_chatgpt_callback(profile_dir: &Path, raw_url: &str) -> Result<(), String> {
+    if raw_url.len() > 16_000 {
+        return Err(
+            "Paste the complete callback URL from this sign-in's browser address bar.".to_owned(),
+        );
+    }
     let parsed = Url::parse(raw_url).map_err(|_| {
         "Paste the complete callback URL from this sign-in's browser address bar.".to_owned()
     })?;
@@ -619,11 +977,7 @@ pub(crate) fn chatgpt_callback(
 
     if let Some(iss) = params.get("iss").and_then(|v| v.first()) {
         if iss != ISSUER {
-            with_runtime(profile_dir, |rt| {
-                rt.pending_login = None;
-                rt.last_phase = "failed".to_owned();
-                rt.last_message = "ChatGPT callback issuer did not match.".to_owned();
-            })?;
+            fail_pending_login(profile_dir, "ChatGPT callback issuer did not match.")?;
             return Err("ChatGPT callback issuer did not match.".to_owned());
         }
     }
@@ -633,11 +987,7 @@ pub(crate) fn chatgpt_callback(
         } else {
             "ChatGPT sign-in failed. Start a new sign-in."
         };
-        with_runtime(profile_dir, |rt| {
-            rt.pending_login = None;
-            rt.last_phase = "failed".to_owned();
-            rt.last_message = msg.to_owned();
-        })?;
+        fail_pending_login(profile_dir, msg)?;
         return Err(msg.to_owned());
     }
 
@@ -665,34 +1015,35 @@ pub(crate) fn chatgpt_callback(
             .as_deref()
             .is_some_and(|sel| sel != client_id)
     {
-        with_runtime(profile_dir, |rt| {
-            rt.pending_login = None;
-            rt.last_phase = "failed".to_owned();
-            rt.last_message =
-                "ChatGPT registration is incomplete or returned a different client ID. Retry sign-in."
-                    .to_owned();
-        })?;
-        return Err(
-            "ChatGPT registration is incomplete or returned a different client ID. Retry sign-in."
-                .to_owned(),
-        );
+        let msg =
+            "ChatGPT registration is incomplete or returned a different client ID. Retry sign-in.";
+        fail_pending_login(profile_dir, msg)?;
+        return Err(msg.to_owned());
     }
 
-    with_runtime(profile_dir, |rt| {
-        rt.pending_login = None;
-        let _ = attempt.listener_addr;
-        let _ = attempt.selected_account_id;
-        rt.last_phase = "failed".to_owned();
-        rt.last_message =
-            "ChatGPT could not be reached. Check your connection and retry.".to_owned();
+    let _ = attempt.selected_account_id;
+    let offline_msg = "ChatGPT could not be reached. Check your connection and retry.";
+    fail_pending_login(profile_dir, offline_msg)?;
+    Err(offline_msg.to_owned())
+}
+
+pub(crate) fn chatgpt_callback(
+    host: &mut dyn SpokeHost,
+    profile_dir: &Path,
+    input: &Value,
+) -> Result<Value, String> {
+    change_account_consent_guard(host, profile_dir, None)?;
+    let raw_url = input.as_str().ok_or_else(|| {
+        "Paste the complete callback URL from this sign-in's browser address bar.".to_owned()
     })?;
-    Err("ChatGPT could not be reached. Check your connection and retry.".to_owned())
+    consume_chatgpt_callback(profile_dir, raw_url)?;
+    chatgpt_status(host, profile_dir)
 }
 
 pub(crate) fn chatgpt_cancel(host: &dyn SpokeHost, profile_dir: &Path) -> Result<Value, String> {
     with_runtime(profile_dir, |rt| {
-        if rt.pending_login.is_some() {
-            rt.pending_login = None;
+        if let Some(pending) = rt.pending_login.take() {
+            pending.cancel_flag.store(true, Ordering::Release);
             rt.last_phase = "cancelled".to_owned();
             rt.last_message = "ChatGPT sign-in cancelled.".to_owned();
         }
@@ -974,19 +1325,12 @@ fn ai_list_models_inner(
         }
         return Err("ChatGPT model catalog could not be reached offline.".to_owned());
     }
-    let base_url = draft["baseUrl"]
+    let draft_base_url = draft["baseUrl"]
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| saved["baseUrl"].as_str().unwrap_or(""));
-    let api_key = draft["apiKey"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| saved["apiKey"].as_str().unwrap_or(""));
-    if api_key.is_empty() {
-        return Err("Add an API key in Morrow Mail → AI Setup.".to_owned());
-    }
+        .filter(|s| !s.is_empty());
+    let saved_base_url = saved["baseUrl"].as_str().map(str::trim).unwrap_or("");
+    let base_url = draft_base_url.unwrap_or(saved_base_url);
     if base_url.is_empty() {
         return Err("Base URL is required".to_owned());
     }
@@ -1002,6 +1346,36 @@ fn ai_list_models_inner(
             "Use an HTTP(S) AI endpoint without embedded login credentials or a fragment."
                 .to_owned(),
         );
+    }
+
+    let endpoint_matches_saved = if draft_base_url.is_none() {
+        true
+    } else if saved_base_url.is_empty() {
+        false
+    } else {
+        config::models_url(&Value::String(saved_base_url.to_owned()))
+            .ok()
+            .and_then(|u| Url::parse(&u).ok())
+            .as_ref()
+            == Some(&parsed_url)
+    };
+
+    let draft_api_key = draft["apiKey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let api_key = match draft_api_key {
+        Some(key) => key,
+        None if endpoint_matches_saved => saved["apiKey"].as_str().unwrap_or(""),
+        None => {
+            return Err(
+                "Enter an API key or save the base URL before loading models from a different endpoint."
+                    .to_owned(),
+            );
+        }
+    };
+    if api_key.is_empty() {
+        return Err("Add an API key in Morrow Mail → AI Setup.".to_owned());
     }
 
     let (status, payload) = http_get_json(&models_endpoint, api_key)?;
