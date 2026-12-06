@@ -631,7 +631,98 @@ async function main() {
   const actual = JSON.parse(rust.stdout);
   assert.equal(actual.length, expected.length);
   for (const [index, value] of expected.entries()) assert.deepEqual(actual[index], JSON.parse(JSON.stringify(value)), `${names[index]} (fixture ${index + 1})`);
-  console.log(`Matched ${expected.length} synthetic Node/Rust agent-policy fixtures.`);
+
+  verifyAiSetupPreloadContracts();
+  await verifyNodeLoopbackConsentParity();
+  verifyRustIpcSpoke(manifest);
+  console.log(`Matched ${expected.length} synthetic Node/Rust agent-policy fixtures, 15 aiSetup contracts, and 16 IPC spoke channels.`);
+}
+
+function verifyAiSetupPreloadContracts() {
+  const expectedMethods = [
+    ["get", "host:aiGetConfig"],
+    ["save", "host:aiSaveConfig"],
+    ["test", "host:aiTest"],
+    ["listModels", "host:aiListModels"],
+    ["consentStatus", "host:aiConsentStatus"],
+    ["consentGrant", "host:aiConsentGrant"],
+    ["consentRevoke", "host:aiConsentRevoke"],
+    ["chatgptStatus", "host:chatgptStatus"],
+    ["chatgptStart", "host:chatgptStart"],
+    ["chatgptCallback", "host:chatgptCallback"],
+    ["chatgptCancel", "host:chatgptCancel"],
+    ["chatgptSignOut", "host:chatgptSignOut"],
+    ["chatgptSelect", "host:chatgptSelect"],
+    ["chatgptPreferences", "host:chatgptPreferences"],
+    ["chatgptResumeUsage", "host:chatgptResumeUsage"],
+  ];
+  for (const rel of ["host/setup-preload.js", "rust/desktop-macos/src/preload.js", "rust/desktop-windows/src/preload.js"]) {
+    const text = fs.readFileSync(path.join(root, rel), "utf8");
+    for (const [method, channel] of expectedMethods) {
+      assert.ok(text.includes(method) && text.includes(channel), `Missing aiSetup mapping ${method} -> ${channel} in ${rel}`);
+    }
+  }
+}
+
+async function verifyNodeLoopbackConsentParity() {
+  const http = require("node:http");
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      if (req.headers.authorization !== "Bearer sk-node-loopback-9999") {
+        res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "bad auth" } }));
+        return;
+      }
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "mock-gpt-mini" }] }));
+        return;
+      }
+      if (req.url === "/v1/chat/completions") {
+        const content = body.includes("Suggest three short reply prompts")
+          ? JSON.stringify({ suggestions: ["Confirm schedule", "Ask for details", "Thanks, received"] })
+          : "Hello from Node loopback endpoint.";
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+    const host = configHost({
+      file: { authMode: "api_key", baseUrl, model: "mock-gpt-mini", apiKey: "sk-node-loopback-9999" },
+      account,
+    });
+    const statusBefore = host.permission.status();
+    assert.equal(statusBefore.ready, true);
+    assert.equal(statusBefore.local, true);
+    assert.equal(statusBefore.background, false);
+    const cfg = host.config.loadConfig();
+    assert.throws(() => host.permission.acquire(cfg, { background: true, stamp: statusBefore.token }), /Background AI is off/);
+    const granted = host.permission.grant({ token: statusBefore.token, background: true });
+    assert.equal(granted.background, true);
+    const lease = host.permission.acquire(cfg, { background: true, stamp: granted.token });
+    lease.release();
+    const client = load("openai-client", { "./ai-config": host.config }, { fetch });
+    const models = await client.listModels({});
+    assert.equal(models.ok, true);
+    assert.deepEqual(Array.from(models.models), ["mock-gpt-mini"]);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+function verifyRustIpcSpoke(manifest) {
+  const cargo = process.env.CARGO || "cargo";
+  const targetDir = path.join(root, "rust/agent-policy/target");
+  const testRes = spawnSync(cargo, ["test", "--offline", "--locked", "--manifest-path", manifest, "--target-dir", targetDir], { encoding: "utf8", timeout: 120_000 });
+  assert.equal(testRes.status, 0, testRes.stdout + testRes.stderr);
+  const clippyRes = spawnSync(cargo, ["clippy", "--offline", "--locked", "--manifest-path", manifest, "--target-dir", targetDir, "--all-targets", "--", "-D", "warnings"], { encoding: "utf8", timeout: 120_000 });
+  assert.equal(clippyRes.status, 0, clippyRes.stdout + clippyRes.stderr);
+  const runtimeCheck = spawnSync(cargo, ["check", "--offline", "--locked", "--manifest-path", path.join(root, "rust/desktop-runtime/Cargo.toml"), "--target-dir", targetDir], { encoding: "utf8", timeout: 120_000 });
+  assert.equal(runtimeCheck.status, 0, runtimeCheck.stdout + runtimeCheck.stderr);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
