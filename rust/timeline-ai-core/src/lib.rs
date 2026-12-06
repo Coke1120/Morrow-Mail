@@ -2,6 +2,8 @@
 
 //! Deterministic preprocessing for already captured mail and AI operation metadata.
 
+pub mod ipc;
+
 mod summary;
 mod timeline;
 

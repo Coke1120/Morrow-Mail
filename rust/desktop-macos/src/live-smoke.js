@@ -335,6 +335,57 @@ offResume();
 offUpdState();
 morrow.reportUpdateReady();
 
+// 6d. W2-0 Parity (3 drifted channels), 6 system channels, 15 dedicated methods & 27-channel EventBus
+for (const method of [
+  "reportUpdateReady", "replyUpdatePreparation", "replyQuitScheduledShown", "replyQuitScheduled",
+  "openComposeWindow", "pullComposeSeed", "setComposeTitle", "allowComposeClose",
+  "openTranslateWindow", "pullTranslateSeed", "reportTranslate",
+  "openReaderWindow", "openEmailForReader", "pullReaderSeed", "arrangeReaderPair",
+]) {
+  assert(typeof morrow[method] === "function", `Missing dedicated renderer method: ${method}`);
+}
+
+const arranged = await morrow.arrangeReaderPair();
+assert(arranged?.ok === false, "reader:arrangePair should fail gracefully without two readers");
+
+const templatesRes = await morrow.invoke("mail:listTemplates", { accountId: "syn-live" });
+assert(templatesRes?.success === false && templatesRes.error?.code === "mail_not_ready",
+  "mail:listTemplates macOS parity check failed");
+
+const zipMissing = await morrow.invoke("mail:previewAttachmentData", {
+  accountId: "syn-live", emailId: "msg-1", attachmentId: "missing",
+});
+assert(zipMissing?.success === false && zipMissing.error?.code === "not-found",
+  "mail:previewAttachmentData macOS parity check failed");
+
+const botAccess = await morrow.invoke("bot:getAccess");
+assert(Array.isArray(botAccess?.accounts) && botAccess.accounts.length === 2 && botAccess.bindHost === "127.0.0.1",
+  "bot:getAccess macOS parity check failed");
+
+const debugLog = await morrow.invoke("host:getDebugLog", { limit: 50 });
+assert(debugLog?.success === true && Array.isArray(debugLog.data?.lines), "host:getDebugLog failed");
+
+const copiedTable = await morrow.invoke("mail-list:copyAsTable", [{
+  from: "Alice <alice@example.invalid>",
+  subject: "=SUM(1,2) " + "x".repeat(5000),
+  received: "2026-07-10T10:00:00Z",
+  link: { accountId: "syn-live", messageId: "msg-1", bodyEpoch: 0 },
+}]);
+assert(copiedTable?.ok === true && copiedTable.count === 1, "mail-list:copyAsTable >4KB failed");
+const copiedTableTsv = await morrow.invoke("live:smokeWindowAction", { action: "readClipboard" });
+assert(typeof copiedTableTsv === "string" && copiedTableTsv.includes("'=SUM(1,2)") && copiedTableTsv.includes("morrow-message://open/v1/"),
+  "mail-list:copyAsTable TSV formula guard or local link missing");
+
+const checklistAdd = await morrow.invoke("reader:privateChecklist", {
+  accountId: "syn-live", messageId: "msg-1", bodyEpoch: 0, action: "add", text: "Check invoice total",
+});
+assert(checklistAdd?.ok === true && checklistAdd.items?.length === 1 && checklistAdd.items[0].text === "Check invoice total",
+  "reader:privateChecklist add failed");
+const checklistList = await morrow.invoke("reader:privateChecklist", {
+  accountId: "syn-live", messageId: "msg-1", bodyEpoch: 0, action: "list",
+});
+assert(checklistList?.ok === true && checklistList.items?.length === 1, "reader:privateChecklist list failed");
+
 const finalState = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
 assert(finalState?.pasteboardUnchanged === true, "Smoke run modified host NSPasteboard");
 

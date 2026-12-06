@@ -123,7 +123,7 @@ function checkNotices(licensesDir) {
     const metadata = JSON.parse(execFileSync("cargo", [
       "metadata", "--locked", "--offline", "--manifest-path", path.join(root, manifestRel),
       "--format-version", "1", "--filter-platform", target,
-    ], { cwd: root, encoding: "utf8" }));
+    ], { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
     for (const pkgName of expectedCrates) {
       const pkg = metadata.packages.find((item) => item.name === pkgName && item.source);
       assert.ok(pkg, `Expected external Cargo dep ${pkgName} in ${manifestRel} (${target})`);

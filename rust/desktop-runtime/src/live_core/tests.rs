@@ -1,0 +1,309 @@
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
+
+use morrow_ipc_dispatcher::{session::WindowKey, Window};
+use morrow_receipt_pdf::document;
+use morrow_secrets_store::{SecretKey, SecretStore, VaultRecord, MEMORY_SERVICE};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use super::{
+    html, is_allowed_readable_file, ClipboardOutput, LiveCore, MemorySandboxSecrets,
+    PlatformEffects, MAIL_DB, TEMPLATES_DB,
+};
+
+struct TestEffects {
+    clipboard: Option<String>,
+    secrets: MemorySandboxSecrets,
+}
+
+impl Default for TestEffects {
+    fn default() -> Self {
+        Self {
+            clipboard: None,
+            secrets: MemorySandboxSecrets::default(),
+        }
+    }
+}
+
+impl PlatformEffects for TestEffects {
+    fn platform_tag(&self) -> &'static str {
+        "darwin"
+    }
+
+    fn update_nonce_prefix(&self) -> &'static str {
+        "test-upd"
+    }
+
+    fn manual_update_message(&self) -> &'static str {
+        "Manual update in sandbox test."
+    }
+
+    fn write_clipboard(&mut self, text: &str) -> Result<ClipboardOutput, String> {
+        self.clipboard = Some(text.to_owned());
+        Ok(ClipboardOutput::InMemory)
+    }
+
+    fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.clipboard.as_deref()
+    }
+
+    fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+        Ok(directory.to_path_buf())
+    }
+
+    fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+        if !is_allowed_readable_file(filename) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid profile file",
+            ));
+        }
+        OpenOptions::new().read(true).open(directory.join(filename))
+    }
+
+    fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+        self.secrets.get_raw(account)
+    }
+
+    fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+        self.secrets.set_raw(account, secret_json)
+    }
+
+    fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+        self.secrets.delete_raw(account)
+    }
+
+    fn secrets_service(&self) -> &str {
+        self.secrets.service()
+    }
+
+    fn secrets_status(&self) -> Value {
+        json!({ "mode": "memory", "sandboxed": true })
+    }
+}
+
+fn temp_profile() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("morrow-dev-profile-")
+        .tempdir()
+        .unwrap()
+}
+
+fn minimal_zip_bytes() -> Vec<u8> {
+    let name = b"hello.txt";
+    let body = b"hello";
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(body);
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name);
+    let cd_size = (out.len() as u32) - cd_offset;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn seed_synthetic_db(dir: &Path) {
+    let db = Connection::open(dir.join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+         INSERT INTO morrow_storage VALUES (1, '01234567-89ab-cdef-0123-456789abcdef', 1);
+         CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+         INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom');
+         CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+         INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+         INSERT INTO folders VALUES ('syn-1', 'Archive', 'Archive', 'archive');
+         CREATE TABLE messages (
+           id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+           from_addr TEXT, from_address TEXT, from_display_name TEXT,
+           date_iso TEXT, date_source TEXT, list_sort_ts INTEGER, unread INTEGER,
+           has_body INTEGER, body_complete INTEGER, body_warning TEXT,
+           thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
+           to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
+           is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+         );
+         CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
+         CREATE TABLE zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
+         INSERT INTO messages VALUES (
+           'm-1', 'syn-1', 'INBOX', 'Quarterly Invoice', 'sender@example.invalid', 'sender@example.invalid', 'Alice',
+           '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
+           'thr-1', 'Invoice attached', 'Please review invoice #42.', '<p>Please review invoice #42.</p>',
+           '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<m1@example.invalid>', NULL
+         );
+         INSERT INTO message_fts VALUES ('quarterly', 'm-1', 'subject');
+         INSERT INTO message_fts VALUES ('invoice', 'm-1', 'subject');",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO zip_attachments VALUES ('syn-1', 'm-1', 'att-zip', 'bundle.zip', ?1)",
+        [minimal_zip_bytes()],
+    )
+    .unwrap();
+
+    let templates = Connection::open(dir.join(TEMPLATES_DB)).unwrap();
+    templates
+        .execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             INSERT INTO accounts VALUES ('syn-1');
+             CREATE TABLE mail_templates (id TEXT PRIMARY KEY, account_id TEXT, name TEXT, subject TEXT, html_body TEXT);
+             INSERT INTO mail_templates VALUES ('tpl-1', 'syn-1', 'Welcome', 'Hello', '<p>Hi</p>');",
+        )
+        .unwrap();
+}
+
+#[test]
+fn live_core_parity_and_six_system_channels_and_event_bus_work() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    assert_eq!(core.secrets_service(), MEMORY_SERVICE);
+
+    // 3 drifted parity channels: templates, zip preview, bot:getAccess
+    let tpls = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listTemplates", "payload": { "accountId": "syn-1" } }),
+    );
+    assert_eq!(tpls["value"]["data"][0]["id"], "tpl-1");
+
+    let zip = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:previewAttachmentData",
+            "payload": { "accountId": "syn-1", "emailId": "m-1", "attachmentId": "att-zip", "filename": "bundle.zip" }
+        }),
+    );
+    assert_eq!(zip["value"]["success"], true);
+    assert_eq!(zip["value"]["data"]["entries"][0]["name"], "hello.txt");
+
+    let bot = core.reply(Window::Main, &json!({ "channel": "bot:getAccess" }));
+    assert_eq!(bot["value"]["accounts"][0]["accountId"], "syn-1");
+
+    // 6 system channels + arrangePair
+    let log = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:getDebugLog", "payload": { "limit": 10 } }),
+    );
+    assert_eq!(log["value"]["success"], true);
+
+    let copied = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail-list:copyAsTable",
+            "payload": [{
+                "from": "Alice <sender@example.invalid>",
+                "subject": "=SUM(1,2)",
+                "received": "2026-07-10T10:00:00Z",
+                "link": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 }
+            }]
+        }),
+    );
+    assert_eq!(copied["value"]["ok"], true);
+    assert_eq!(copied["value"]["count"], 1);
+    let tsv = core
+        .smoke_clipboard_text()
+        .expect("clipboard table written");
+    assert!(tsv.contains("'=SUM(1,2)"));
+    assert!(tsv.contains("morrow-message://"));
+
+    let add_check = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "reader:privateChecklist",
+            "payload": { "accountId": "syn-1", "messageId": "m-1", "action": "add", "text": "Verify invoice" }
+        }),
+    );
+    assert_eq!(add_check["value"]["ok"], true);
+    assert_eq!(add_check["value"]["items"][0]["text"], "Verify invoice");
+    let listed = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "reader:privateChecklist",
+            "payload": { "accountId": "syn-1", "messageId": "m-1", "action": "list" }
+        }),
+    );
+    assert_eq!(listed["value"]["items"].as_array().unwrap().len(), 1);
+
+    let arranged = core.reply(Window::Main, &json!({ "channel": "reader:arrangePair" }));
+    assert_eq!(arranged["value"]["ok"], false);
+
+    // EventBus subscribe -> emit -> drain -> navigate clears subscriptions
+    let sub = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "operation": "subscribe", "channel": "host:updateState" }),
+    );
+    let sub_id = sub["value"]["subscriptionId"].as_u64().unwrap();
+    let upd = core.reply_for_key(WindowKey::Main, &json!({ "channel": "host:updateCheck" }));
+    assert_eq!(upd["events"][0]["channel"], "host:updateState");
+    assert_eq!(upd["events"][0]["subscriptionId"], sub_id);
+
+    core.reply_for_key(WindowKey::Main, &json!({ "operation": "navigate" }));
+    assert_eq!(core.session.subscription_count(WindowKey::Main), 0);
+}
+
+#[test]
+fn html_tokenizer_and_secrets_preserve_sec06_invariants() {
+    let store = MemorySandboxSecrets::default();
+    let key = SecretKey::new("syn-1".to_owned()).unwrap();
+    store
+        .set(&key, &VaultRecord::from_storage("tok".to_owned()))
+        .unwrap();
+    assert_eq!(store.get(&key).unwrap().unwrap().as_storage(), "tok");
+    assert!(store.delete(&key).unwrap());
+
+    let tokens = html::tokenize_simple_html(
+        "<p data-x=\"a>b\">Hello &amp; <b>world</b><script>alert(1)</script></p>",
+    );
+    assert!(tokens
+        .iter()
+        .any(|t| matches!(t, document::HtmlEvent::Text { text } if text.contains("Hello & "))));
+    assert!(html::receipt_render_script_blocked(
+        true,
+        false,
+        Some("\"clean\""),
+        None
+    ));
+    assert!(!html::receipt_render_script_blocked(
+        true,
+        true,
+        Some("\"ran\""),
+        None
+    ));
+}

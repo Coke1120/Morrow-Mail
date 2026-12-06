@@ -4,6 +4,7 @@
 //! trust a message or perform a provider action.
 
 pub mod dsn;
+pub mod ipc;
 pub mod list;
 pub mod sieve;
 

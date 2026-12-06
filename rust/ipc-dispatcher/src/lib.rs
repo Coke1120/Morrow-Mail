@@ -6,6 +6,66 @@
 pub mod dedicated;
 pub mod domain;
 pub mod event_bus;
+pub mod session;
+pub mod spoke;
+
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 4096;
+pub const LARGE_MAX_PAYLOAD_BYTES: usize = 32_000_000;
+
+/// Returns the maximum admitted bridge JSON payload size in bytes for `channel`.
+pub fn max_payload_bytes(channel: &str) -> usize {
+    if matches!(
+        channel,
+        "compose:open"
+            | "compose:setTitle"
+            | "compose:translateSelection"
+            | "translate:open"
+            | "translate:report"
+            | "mail:translateStart"
+            | "mail:prepareSummary"
+            | "mail:summarizeEmail"
+            | "mail:prepareDraft"
+            | "mail:prepareForward"
+            | "mail:dsnRedraft"
+            | "mail:upsertDraft"
+            | "mail:saveTemplate"
+            | "mail:upsertSignature"
+            | "mail:scheduleSend"
+            | "mail:editScheduled"
+            | "mail:send"
+            | "mail:uploadAttachment"
+            | "mail:previewAttachedMessage"
+            | "mail:downloadAttachmentsZip"
+            | "mail:transferToLocal"
+            | "mail:exportLocalMessage"
+            | "mail:exportLocalMbox"
+            | "mail:saveInboxRule"
+            | "mail:vacationPut"
+            | "mail-list:copyAsTable"
+            | "aiDraftWrite:start"
+            | "aiDraftWrite:replySuggestions"
+            | "host:aiSaveConfig"
+            | "host:aiTest"
+            | "emailBrain:saveCustomSkill"
+            | "emailBrain:saveRules"
+            | "emailBrain:saveCategories"
+            | "emailBrain:runSkill"
+            | "nativeAgent:sendChat"
+            | "nativeAgent:saveMemory"
+            | "nativeAgent:triage"
+            | "timeline:generate"
+            | "timeline:export"
+            | "calendar:createEvent"
+            | "calendar:updateEvent"
+            | "bot:draftComposeSeed"
+            | "bot:setupText"
+            | "receipt-pdf:prepare"
+    ) {
+        LARGE_MAX_PAYLOAD_BYTES
+    } else {
+        DEFAULT_MAX_PAYLOAD_BYTES
+    }
+}
 
 pub use morrow_ipc_bridge::{ErrorEnvelope, EventChannel};
 use morrow_ipc_bridge::{InvokeChannel, Request, SendChannel, Surface};
@@ -251,6 +311,27 @@ mod tests {
             json!({"success": false, "error": {
                 "code": "ipc-error", "message": "Request failed", "status": 0, "retryable": false
             }})
+        );
+    }
+
+    #[test]
+    fn max_payload_bytes_unlocks_large_channels_without_opening_small_channels() {
+        assert_eq!(max_payload_bytes("compose:open"), LARGE_MAX_PAYLOAD_BYTES);
+        assert_eq!(
+            max_payload_bytes("mail:upsertDraft"),
+            LARGE_MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            max_payload_bytes("mail-list:copyAsTable"),
+            LARGE_MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            max_payload_bytes("mail:listAccounts"),
+            DEFAULT_MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            max_payload_bytes("receipt-pdf:save"),
+            DEFAULT_MAX_PAYLOAD_BYTES
         );
     }
 }

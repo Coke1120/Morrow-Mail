@@ -1,7 +1,7 @@
 use crate::{
     compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES},
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
-    fixture_ipc::{admit, large_request},
+    fixture_ipc::{admit, max_payload_bytes},
     live::{ClipboardSink, LiveProfile, ProtocolRegistrar, WindowKind, LOCAL_LINK_UNAVAILABLE},
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
@@ -18,7 +18,7 @@ use morrow_desktop_runtime::{
     windows::{place, shell_minimum_size, Size},
 };
 use morrow_ipc_bridge::InvokeChannel;
-use morrow_ipc_dispatcher::{Owner, Window as IpcWindow};
+use morrow_ipc_dispatcher::{session::WindowKey, Owner, Window as IpcWindow};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -63,9 +63,10 @@ const LIVE_PROFILE: &str = "--live-profile";
 const WRITER: &str = "morrow-startup-upgrade-fixture.exe";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Fixture(Desktop),
-    Live(LiveProfile),
+    Live(Box<LiveProfile>),
 }
 
 fn monitor_displays(target: &EventLoopWindowTarget<HostEvent>) -> Value {
@@ -160,7 +161,9 @@ fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, V
     let Component::Normal(directory) = parts.next()? else {
         return None;
     };
-    if !matches!(directory.to_str()?, "renderer" | "resources" | "shared")
+    let allowed_dir = matches!(directory.to_str()?, "renderer" | "resources" | "shared");
+    let allowed_ai_setup = matches!(uri.path(), "/host/ai-setup.html" | "/host/ai-setup.js");
+    if (!allowed_dir && !allowed_ai_setup)
         || !parts.all(|part| matches!(part, Component::Normal(_)))
     {
         return None;
@@ -226,10 +229,21 @@ impl Source {
             Self::ReceiptPdf(_) => IpcWindow::ReceiptPdf,
         }
     }
+
+    fn key(self) -> WindowKey {
+        match self {
+            Self::Main => WindowKey::Main,
+            Self::Reader(_) => WindowKey::Reader(1),
+            Self::Compose(id) => WindowKey::Compose(id),
+            Self::Translate(id) => WindowKey::Translate(id),
+            Self::ReceiptPdf(gen) => WindowKey::ReceiptPdf(gen),
+        }
+    }
 }
 
 enum HostEvent {
     Bridge(Source, Option<u64>, String),
+    FlushEvents,
     ReaderTitle(u64, String),
     ComposeLoad(u64, PageLoadEvent),
     ReceiptRenderLoaded(u64),
@@ -661,7 +675,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let templates = executable.with_file_name("morrow-template-list.exe");
     let local_folders = executable.with_file_name("morrow-local-folder-list.exe");
     let mut backend = if let Some(dir) = live_dir {
-        Backend::Live(LiveProfile::new(dir)?)
+        Backend::Live(Box::new(LiveProfile::new(dir)?))
     } else {
         for (helper, required) in [(&templates, true), (&local_folders, packaged)] {
             if required && !helper.is_file() {
@@ -966,6 +980,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(id) = translate_id {
                     drop(translate_windows.remove(&id));
                     translate.remove(id);
+                    if let Backend::Live(live) = &mut backend {
+                        live.close_window(WindowKey::Translate(id));
+                    }
                     if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
                         *control = ControlFlow::Exit;
                     }
@@ -1068,6 +1085,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     render.loaded = true;
                 }
             }
+            Event::UserEvent(HostEvent::FlushEvents) => {
+                if let Backend::Live(live) = &mut backend {
+                    for (key, batch) in live.drain_all_events() {
+                        let target_view = match key {
+                            WindowKey::Main => Some(&webview),
+                            WindowKey::Reader(_) => reader.as_ref().map(|r| &r.webview),
+                            WindowKey::Compose(id) => compose_windows.get(&id).map(|c| &c.webview),
+                            WindowKey::Translate(id) => {
+                                translate_windows.get(&id).map(|t| &t.webview)
+                            }
+                            WindowKey::AiSetup | WindowKey::ReceiptPdf(_) => None,
+                        };
+                        if let Some(view) = target_view {
+                            if let Ok(arg) = js_json_arg(&json!(batch)) {
+                                let _ = view.evaluate_script(&format!(
+                                    "window.__morrowDeliverEvents({arg});"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
                 let origin = match source {
                     Source::Main if !shell_closed => Some(Origin::Main),
@@ -1110,7 +1149,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         && matches!((source, channel), (Source::Main, "receipt-pdf:smokeWindow"))
                     || live_smoke && id.is_some() && request["operation"] == "invoke"
                         && matches!((source, channel), (Source::Main, "live:smokeWindowAction"));
-                let admission = if body.len() > 4096 && !large_request(channel) {
+                let admission = if body.len() > max_payload_bytes(channel) {
                     Err("Invalid bridge request")
                 } else if smoke_hook {
                     Ok(None)
@@ -1120,51 +1159,63 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let unsupported = || json!({ "error": "Unsupported channel" });
                 let mut close_translate = None;
                 let mut cancel_receipt = false;
-                let mut reply = match admission {
-                    Err(error) => json!({ "error": error }),
-                    Ok(Some(Owner::Compose)) => origin
-                        .and_then(|origin| compose.reply(origin, &request))
-                        .unwrap_or_else(|| match &mut backend {
-                            Backend::Fixture(_) => unsupported(),
-                            Backend::Live(live) => live.reply(source.window(), &request),
-                        }),
-                    Ok(Some(Owner::Translate)) => {
-                        let origin = match source {
-                            Source::Main | Source::Reader(_) => TranslateOrigin::Producer,
-                            Source::Translate(id) => TranslateOrigin::Translate(id),
-                            _ => TranslateOrigin::Other,
-                        };
-                        translate.reply(origin, &request).unwrap_or_else(|| match &mut backend {
-                            Backend::Fixture(_) => unsupported(),
-                            Backend::Live(live) => live.reply(source.window(), &request),
-                        })
+                let op_name = request["operation"].as_str().unwrap_or_default();
+                let mut reply = if matches!(op_name, "subscribe" | "unsubscribe" | "navigate")
+                    && admission == Ok(Some(Owner::Bus))
+                {
+                    match &mut backend {
+                        Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                        Backend::Fixture(_) => match op_name {
+                            "subscribe" => json!({ "value": { "subscriptionId": 1 } }),
+                            _ => json!({ "value": true }),
+                        },
                     }
-                    Ok(Some(Owner::ReceiptPdf)) => {
-                        let Source::ReceiptPdf(generation) = source else { return };
-                        let command = InvokeChannel::try_from(channel).expect("routed receipt channel");
-                        cancel_receipt = command == InvokeChannel::ReceiptPdfCancel;
-                        json!({ "value": receipts.reply(generation, command).expect("current receipt") })
-                    }
-                    Ok(Some(Owner::Bus | Owner::Main | Owner::Reader)) => {
-                        if matches!(source, Source::Reader(_))
-                            && channel == "reader:copyLocalMessageLink"
-                            && !reader
-                                .as_ref()
-                                .is_some_and(|r| r.window.is_visible() && !r.window.is_minimized())
-                        {
-                            json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } })
-                        } else {
-                            match &mut backend {
-                                Backend::Fixture(desktop) => match origin {
-                                    Some(Origin::Main) => desktop.reply(&body),
-                                    Some(Origin::Reader) => desktop.reply_reader(&body),
-                                    Some(Origin::Compose(_)) => desktop.reply_compose(&body),
-                                    None => reply_translate_boot(desktop, &request),
-                                },
-                                Backend::Live(live) => live.reply(source.window(), &request),
+                } else {
+                    match admission {
+                        Err(error) => json!({ "error": error }),
+                        Ok(Some(Owner::Compose)) => origin
+                            .and_then(|origin| compose.reply(origin, &request))
+                            .unwrap_or_else(|| match &mut backend {
+                                Backend::Fixture(_) => unsupported(),
+                                Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                            }),
+                        Ok(Some(Owner::Translate)) => {
+                            let origin = match source {
+                                Source::Main | Source::Reader(_) => TranslateOrigin::Producer,
+                                Source::Translate(id) => TranslateOrigin::Translate(id),
+                                _ => TranslateOrigin::Other,
+                            };
+                            translate.reply(origin, &request).unwrap_or_else(|| match &mut backend {
+                                Backend::Fixture(_) => unsupported(),
+                                Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                            })
+                        }
+                        Ok(Some(Owner::ReceiptPdf)) => {
+                            let Source::ReceiptPdf(generation) = source else { return };
+                            let command = InvokeChannel::try_from(channel).expect("routed receipt channel");
+                            cancel_receipt = command == InvokeChannel::ReceiptPdfCancel;
+                            json!({ "value": receipts.reply(generation, command).expect("current receipt") })
+                        }
+                        Ok(Some(Owner::Bus | Owner::Main | Owner::Reader | Owner::AiSetup)) => {
+                            if matches!(source, Source::Reader(_))
+                                && channel == "reader:copyLocalMessageLink"
+                                && !reader
+                                    .as_ref()
+                                    .is_some_and(|r| r.window.is_visible() && !r.window.is_minimized())
+                            {
+                                json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } })
+                            } else {
+                                match &mut backend {
+                                    Backend::Fixture(desktop) => match origin {
+                                        Some(Origin::Main) => desktop.reply(&body),
+                                        Some(Origin::Reader) => desktop.reply_reader(&body),
+                                        Some(Origin::Compose(_)) => desktop.reply_compose(&body),
+                                        None => reply_translate_boot(desktop, &request),
+                                    },
+                                    Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                                }
                             }
                         }
-                    }
                     Ok(None) if channel == "translate:smokeWindow" => {
                     if let Source::Translate(id) = source {
                         translate_windows.get_mut(&id).expect("current Translate").smoke_status = "ready";
@@ -1374,6 +1425,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     _ => unsupported(),
+                }
                 };
                 let response = reply.as_object_mut().expect("object reply");
                 if let Some(info) = response.remove("openTranslate") {
@@ -1456,12 +1508,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                let translate_event = response.remove("mailTranslateEvent");
-                let draft_event = response.remove("aiDraftWriteEvent");
-                let update_prepare = response.remove("updatePrepareForInstall");
-                let update_resume = response.remove("updateResume");
-                let update_state = response.remove("updateState");
-                let sync_status = response.remove("syncStatus");
+                let is_fixture = matches!(&backend, Backend::Fixture(_));
+                let translate_event = response.remove("mailTranslateEvent").filter(|_| is_fixture);
+                let draft_event = response.remove("aiDraftWriteEvent").filter(|_| is_fixture);
+                let update_prepare = response
+                    .remove("updatePrepareForInstall")
+                    .filter(|_| is_fixture);
+                let update_resume = response.remove("updateResume").filter(|_| is_fixture);
+                let update_state = response.remove("updateState").filter(|_| is_fixture);
+                let sync_status = response.remove("syncStatus").filter(|_| is_fixture);
+                let delivered_events = response.remove("events");
                 let reply_view = match source {
                     Source::Main => &webview,
                     Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
@@ -1482,6 +1538,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     || update_prepare.is_some()
                     || update_resume.is_some()
                     || update_state.is_some()
+                    || delivered_events.is_some()
                 {
                     let eval_result = build_reply_script(
                         id,
@@ -1493,6 +1550,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             ("__morrowLiveUpdatePrepareForInstall", update_prepare.as_ref()),
                             ("__morrowLiveUpdateResume", update_resume.as_ref()),
                             ("__morrowLiveUpdateState", update_state.as_ref()),
+                            ("__morrowDeliverEvents", delivered_events.as_ref()),
                         ],
                     )
                     .map_err(|error| error.to_string())
@@ -1501,6 +1559,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         result = Err(error);
                         *control = ControlFlow::Exit;
                     }
+                }
+                if matches!(&backend, Backend::Live(_)) {
+                    let _ = proxy.send_event(HostEvent::FlushEvents);
                 }
                 if cancel_receipt {
                     close_receipt(&mut receipt, &mut receipts, &mut backend);
@@ -1514,6 +1575,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(id) = close_id {
                     drop(compose_windows.remove(&id));
                     compose.remove(id);
+                    if let Backend::Live(live) = &mut backend {
+                        live.close_window(WindowKey::Compose(id));
+                    }
                     if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
                         *control = ControlFlow::Exit;
                     }

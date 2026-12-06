@@ -19,7 +19,10 @@ use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
 use live::{LiveProfile, WindowKind};
 use morrow_desktop_runtime::windows::{place, Size};
 use morrow_ipc_bridge::EventChannel;
-use morrow_ipc_dispatcher::{normalize_error, route, Operation, Owner, Payload, Rejection, Window};
+use morrow_ipc_dispatcher::{
+    dedicated::classify_payload, max_payload_bytes, normalize_error, route, session::WindowKey,
+    Operation, Owner, Rejection, Window,
+};
 use serde_json::{json, Value};
 use startup_upgrade::acknowledge_batches;
 use std::{
@@ -36,9 +39,10 @@ const LIVE_PROFILE: &str = "--live-profile";
 const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Fixture(Desktop),
-    Live(LiveProfile),
+    Live(Box<LiveProfile>),
 }
 
 #[derive(serde::Deserialize)]
@@ -46,6 +50,7 @@ enum Backend {
 enum HostRequest {
     Main(Value),
     Reader(Value),
+    AiSetup(Value),
     ReaderClosed,
     Compose {
         id: u64,
@@ -87,6 +92,41 @@ enum HostRequest {
     SmokeSecretsService,
 }
 
+fn dispatch_subscription(
+    window: Window,
+    body: &Value,
+    backend: &mut BackendRef<'_>,
+    key: WindowKey,
+) -> Option<Value> {
+    let op = body.get("operation").and_then(Value::as_str)?;
+    if !matches!(op, "subscribe" | "unsubscribe" | "navigate") {
+        return None;
+    }
+    let body_len = serde_json::to_vec(body).map_or(usize::MAX, |v| v.len());
+    if body_len > morrow_ipc_dispatcher::DEFAULT_MAX_PAYLOAD_BYTES {
+        return Some(json!({ "error": "Invalid bridge request" }));
+    }
+    Some(match backend {
+        BackendRef::Live(live) => live.reply_for_key(key, body),
+        BackendRef::Fixture(_) => match op {
+            "subscribe" => {
+                let channel = body.get("channel").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    window,
+                    Window::Main | Window::Reader | Window::Compose | Window::Translate
+                ) && EventChannel::try_from(channel).is_ok()
+                {
+                    json!({ "value": { "subscriptionId": 1 } })
+                } else {
+                    json!({ "error": "Unsupported channel" })
+                }
+            }
+            "unsubscribe" | "navigate" => json!({ "value": true }),
+            _ => unreachable!(),
+        },
+    })
+}
+
 fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Value) -> Value {
     let Some(channel) = body["channel"]
         .as_str()
@@ -94,45 +134,24 @@ fn dispatch(window: Window, body: &Value, handle: impl FnOnce(Owner, &str) -> Va
     else {
         return json!({ "error": "Unsupported channel" });
     };
+    let body_len = serde_json::to_vec(body).map_or(usize::MAX, |v| v.len());
+    if body_len > max_payload_bytes(channel) {
+        return json!({ "error": "Invalid bridge request" });
+    }
     let Ok(operation) = serde_json::from_value::<Operation>(body["operation"].clone()) else {
         return json!({ "error": "Invalid bridge request" });
     };
     let payload = match body.get("payload") {
-        None => Payload::None,
-        Some(Value::Null) => Payload::Empty,
-        Some(Value::String(_)) => Payload::String,
-        Some(Value::Object(map))
-            if channel == "host:updatePrepared"
-                && map.get("nonce").is_some_and(Value::is_string)
-                && map.get("ok").is_some_and(Value::is_boolean) =>
-        {
-            Payload::UpdatePreparation
-        }
-        Some(Value::Object(_)) => Payload::Object,
-        _ => Payload::Other,
+        None | Some(Value::Null) => classify_payload(channel, None, 0),
+        Some(value) => classify_payload(channel, Some(value), 1),
+    };
+    let payload = match payload {
+        Ok(p) => p,
+        Err(Rejection::InvalidPayload) => return json!({ "error": "Invalid payload" }),
+        Err(Rejection::UnsupportedChannel) => return json!({ "error": "Unsupported channel" }),
     };
     match route(window, operation, channel, payload) {
-        Ok(Owner::Event) => {
-            let supported = matches!(
-                (window, EventChannel::try_from(channel)),
-                (
-                    Window::Main,
-                    Ok(EventChannel::MailSyncStatus
-                        | EventChannel::MailTranslateEvent
-                        | EventChannel::AiDraftWriteEvent
-                        | EventChannel::HostUpdateState
-                        | EventChannel::HostUpdatePrepareForInstall
-                        | EventChannel::HostUpdateResume
-                        | EventChannel::ReaderOpenFailed)
-                ) | (Window::Reader, Ok(EventChannel::MailTranslateEvent))
-                    | (
-                        Window::Compose,
-                        Ok(EventChannel::ComposeRequestClose | EventChannel::AiDraftWriteEvent)
-                    )
-                    | (Window::Translate, Ok(EventChannel::TranslateUpdate))
-            );
-            json!({ "value": supported })
-        }
+        Ok(Owner::Event) => json!({ "value": EventChannel::try_from(channel).is_ok() }),
         Ok(owner) => {
             let mut reply = handle(owner, channel);
             if reply["value"]["success"] == false && reply["value"]["error"].is_object() {
@@ -150,7 +169,14 @@ fn serve(desktop: &mut Desktop, input: impl BufRead, output: impl Write) -> io::
     let mut compose = ComposeWindows::default();
     let mut translate = TranslateWindows::default();
     let mut backend = BackendRef::Fixture(desktop);
-    serve_loop(&mut backend, &mut compose, &mut translate, false, input, output)
+    serve_loop(
+        &mut backend,
+        &mut compose,
+        &mut translate,
+        false,
+        input,
+        output,
+    )
 }
 
 enum BackendRef<'a> {
@@ -170,55 +196,98 @@ fn serve_loop(
         let request = request?;
         let response = match serde_json::from_str(&request) {
             Ok(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => {
-                dispatch(Window::Main, &body, |owner, _| {
-                    match owner {
-                        Owner::Translate => translate.reply(TranslateOrigin::Producer, &body),
-                        Owner::Compose => compose.reply(Origin::Main, &body),
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| match backend {
-                        BackendRef::Fixture(desktop) => desktop.reply(&body.to_string()),
-                        BackendRef::Live(live) => live.reply(Window::Main, &body),
+                if let Some(sub_reply) =
+                    dispatch_subscription(Window::Main, &body, backend, WindowKey::Main)
+                {
+                    sub_reply
+                } else {
+                    dispatch(Window::Main, &body, |owner, _| {
+                        match owner {
+                            Owner::Translate => translate.reply(TranslateOrigin::Producer, &body),
+                            Owner::Compose => compose.reply(Origin::Main, &body),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| match backend {
+                            BackendRef::Fixture(desktop) => desktop.reply(&body.to_string()),
+                            BackendRef::Live(live) => live.reply_for_key(WindowKey::Main, &body),
+                        })
                     })
-                })
+                }
             }
             Ok(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => {
-                dispatch(Window::Reader, &body, |owner, _| {
-                    match owner {
-                        Owner::Translate => translate.reply(TranslateOrigin::Producer, &body),
-                        Owner::Compose => compose.reply(Origin::Reader, &body),
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| match backend {
-                        BackendRef::Fixture(desktop) => desktop.reply_reader(&body.to_string()),
-                        BackendRef::Live(live) => live.reply(Window::Reader, &body),
+                if let Some(sub_reply) =
+                    dispatch_subscription(Window::Reader, &body, backend, WindowKey::Reader(1))
+                {
+                    sub_reply
+                } else {
+                    dispatch(Window::Reader, &body, |owner, _| {
+                        match owner {
+                            Owner::Translate => translate.reply(TranslateOrigin::Producer, &body),
+                            Owner::Compose => compose.reply(Origin::Reader, &body),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| match backend {
+                            BackendRef::Fixture(desktop) => desktop.reply_reader(&body.to_string()),
+                            BackendRef::Live(live) => {
+                                live.reply_for_key(WindowKey::Reader(1), &body)
+                            }
+                        })
                     })
+                }
+            }
+            Ok(HostRequest::AiSetup(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+                dispatch(Window::AiSetup, &body, |_, _| match backend {
+                    BackendRef::Fixture(_) => json!({ "error": "Unsupported in fixture mode" }),
+                    BackendRef::Live(live) => live.reply_for_key(WindowKey::AiSetup, &body),
                 })
             }
             Ok(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
-                dispatch(Window::Compose, &body, |owner, _| {
-                    match owner {
-                        Owner::Compose => compose.reply(Origin::Compose(id), &body),
-                        Owner::Translate => translate.reply(TranslateOrigin::Other, &body),
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| match backend {
-                        BackendRef::Fixture(desktop) => desktop.reply_compose(&body.to_string()),
-                        BackendRef::Live(live) => live.reply(Window::Compose, &body),
+                if let Some(sub_reply) =
+                    dispatch_subscription(Window::Compose, &body, backend, WindowKey::Compose(id))
+                {
+                    sub_reply
+                } else {
+                    dispatch(Window::Compose, &body, |owner, _| {
+                        match owner {
+                            Owner::Compose => compose.reply(Origin::Compose(id), &body),
+                            Owner::Translate => translate.reply(TranslateOrigin::Other, &body),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| match backend {
+                            BackendRef::Fixture(desktop) => {
+                                desktop.reply_compose(&body.to_string())
+                            }
+                            BackendRef::Live(live) => {
+                                live.reply_for_key(WindowKey::Compose(id), &body)
+                            }
+                        })
                     })
-                })
+                }
             }
             Ok(HostRequest::Translate { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
-                dispatch(Window::Translate, &body, |owner, _| {
-                    match owner {
-                        Owner::Translate => translate.reply(TranslateOrigin::Translate(id), &body),
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| match backend {
-                        BackendRef::Fixture(desktop) => reply_translate_boot(desktop, &body),
-                        BackendRef::Live(live) => live.reply(Window::Translate, &body),
+                if let Some(sub_reply) = dispatch_subscription(
+                    Window::Translate,
+                    &body,
+                    backend,
+                    WindowKey::Translate(id),
+                ) {
+                    sub_reply
+                } else {
+                    dispatch(Window::Translate, &body, |owner, _| {
+                        match owner {
+                            Owner::Translate => {
+                                translate.reply(TranslateOrigin::Translate(id), &body)
+                            }
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| match backend {
+                            BackendRef::Fixture(desktop) => reply_translate_boot(desktop, &body),
+                            BackendRef::Live(live) => {
+                                live.reply_for_key(WindowKey::Translate(id), &body)
+                            }
+                        })
                     })
-                })
+                }
             }
             Ok(HostRequest::ReceiptPdf(body)) => {
                 dispatch(Window::ReceiptPdf, &body, |owner, channel| match owner {
@@ -282,6 +351,9 @@ fn serve_loop(
             },
             Ok(HostRequest::TranslateClosed(id)) => {
                 translate.remove(id);
+                if let BackendRef::Live(live) = backend {
+                    live.close_window(WindowKey::Translate(id));
+                }
                 serde_json::json!({ "value": null })
             }
             Ok(HostRequest::ReaderClosed) => {
@@ -293,6 +365,9 @@ fn serve_loop(
             }
             Ok(HostRequest::ComposeClosed(id)) => {
                 compose.remove(id);
+                if let BackendRef::Live(live) = backend {
+                    live.close_window(WindowKey::Compose(id));
+                }
                 serde_json::json!({ "value": null })
             }
             _ => serde_json::json!({ "error": "Invalid bridge request" }),
@@ -414,7 +489,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(USAGE.into()),
         };
         let live = LiveProfile::new_with_mode(dir, smoke)?;
-        (Backend::Live(live), smoke, false)
+        (Backend::Live(Box::new(live)), smoke, false)
     } else {
         let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
             Some(PathBuf::from(args.next().ok_or(USAGE)?))

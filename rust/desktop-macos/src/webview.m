@@ -54,6 +54,7 @@
 @property(nonatomic, copy) NSString *preload;
 @property(nonatomic, copy) NSString *smoke;
 @property(nonatomic, strong) NSURL *entry;
+@property(nonatomic, strong) NSURL *aiSetupEntry;
 @property(nonatomic) int status;
 - (void)fail:(NSString *)message;
 - (NSDictionary *)rustReply:(NSDictionary *)request;
@@ -132,6 +133,7 @@
     self.translateWindows = [NSMutableDictionary new];
     self.translateSmoke = [NSMutableDictionary new];
     self.pdfEntry = [NSURL URLWithString:@"morrow://local/renderer/receipt-pdf-preview.html"];
+    self.aiSetupEntry = [NSURL URLWithString:@"morrow://local/host/ai-setup.html"];
     NSMenu *menuBar = [NSMenu new];
     NSMenuItem *file = [NSMenuItem new];
     file.submenu = [[NSMenu alloc] initWithTitle:@"File"];
@@ -561,7 +563,9 @@
         : @"";
     BOOL asset = [file hasPrefix:[self.root stringByAppendingString:@"/renderer/"]]
         || [file hasPrefix:[self.root stringByAppendingString:@"/shared/"]]
-        || [file hasPrefix:[self.root stringByAppendingString:@"/resources/"]];
+        || [file hasPrefix:[self.root stringByAppendingString:@"/resources/"]]
+        || [file isEqualToString:[self.root stringByAppendingString:@"/host/ai-setup.html"]]
+        || [file isEqualToString:[self.root stringByAppendingString:@"/host/ai-setup.js"]];
     NSArray *pdfPaths = @[@"/renderer/receipt-pdf-preview.html", @"/renderer/receipt-pdf-preview.css",
                           @"/renderer/receipt-pdf-preview.js", @"/renderer/pdf-preview.bundle.js"];
     NSString *mime = mimeTypes[file.pathExtension];
@@ -627,13 +631,7 @@
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:nil];
     id channel = message.body[@"channel"];
-    BOOL largePayload = [@[
-        @"compose:open", @"compose:setTitle",
-        @"translate:open", @"translate:report",
-        @"mail:translateStart", @"compose:translateSelection",
-        @"aiDraftWrite:start"
-    ] containsObject:channel ?: NSNull.null];
-    if (!data || data.length > (largePayload ? 31999000 : 4096)) {
+    if (!data || data.length > 32000000) {
         reply(nil, @"Invalid bridge request");
         return;
     }
@@ -781,6 +779,12 @@
         [pasteboard setString:clipboardText forType:NSPasteboardTypeString];
     }
     reply(result[@"value"], result[@"error"]);
+    BOOL deliveredViaBus = [result[@"events"] isKindOfClass:NSArray.class];
+    if (deliveredViaBus) {
+        [message.webView callAsyncJavaScript:@"window.__morrowDeliverEvents(data)"
+            arguments:@{@"data": result[@"events"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
     NSDictionary *update = result[@"translateUpdate"];
     if (update) {
         WKWebView *target = (WKWebView *)self.translateWindows[update[@"id"]].contentView;
@@ -788,41 +792,41 @@
             arguments:@{@"data": update[@"snapshot"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"mailTranslateEvent"]) {
+    if (!deliveredViaBus && result[@"mailTranslateEvent"]) {
         WKWebView *target = reader && self.readerView ? self.readerView : self.webView;
         [target callAsyncJavaScript:@"window.__morrowLiveTranslateEvent(data)"
             arguments:@{@"data": result[@"mailTranslateEvent"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"aiDraftWriteEvent"]) {
+    if (!deliveredViaBus && result[@"aiDraftWriteEvent"]) {
         WKWebView *target = identifier ? self.composeWindows[identifier].view : self.webView;
         [target callAsyncJavaScript:@"window.__morrowLiveDraftWriteEvent(data)"
             arguments:@{@"data": result[@"aiDraftWriteEvent"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"updateState"]) {
+    if (!deliveredViaBus && result[@"updateState"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateState(data)"
             arguments:@{@"data": result[@"updateState"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"updatePrepareForInstall"]) {
+    if (!deliveredViaBus && result[@"updatePrepareForInstall"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdatePrepareForInstall(data)"
             arguments:@{@"data": result[@"updatePrepareForInstall"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"updateResume"]) {
+    if (!deliveredViaBus && result[@"updateResume"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateResume(data)"
             arguments:@{@"data": result[@"updateResume"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
-    if (result[@"readerOpenFailed"]) {
+    if (!deliveredViaBus && result[@"readerOpenFailed"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowLiveReaderOpenFailed(data)"
             arguments:@{@"data": result[@"readerOpenFailed"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
     }
     // Programmatic close bypasses windowShouldClose after the renderer acknowledges.
     if (identifier && [result[@"closeCompose"] isEqual:identifier]) [self.composeWindows[identifier].window close];
-    if (result[@"syncStatus"]) {
+    if (!deliveredViaBus && result[@"syncStatus"]) {
         [self.webView callAsyncJavaScript:@"window.__morrowFixtureSyncStatus(data)"
             arguments:@{@"data": result[@"syncStatus"]} inFrame:nil
             inContentWorld:WKContentWorld.pageWorld completionHandler:nil];

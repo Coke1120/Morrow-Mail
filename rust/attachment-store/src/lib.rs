@@ -4,6 +4,7 @@
 pub mod body_progress;
 pub mod cache;
 pub mod filename;
+pub mod ipc;
 pub mod preview;
 pub mod requests;
 pub mod save_list;

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod ipc;
+
 mod agent;
 mod timeline;
 

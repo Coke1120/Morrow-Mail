@@ -8,6 +8,7 @@
 pub mod config;
 pub mod consent;
 pub mod context;
+pub mod ipc;
 pub mod persona;
 pub mod provider;
 pub mod refresh;

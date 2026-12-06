@@ -6,10 +6,11 @@ publish = false
 
 [dependencies]
 mailparse = "0.16"
+morrow-ipc-dispatcher = { path = "../ipc-dispatcher" }
 percent-encoding = "2"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
-url = "2"
-
-[dev-dependencies]
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+url = "2"

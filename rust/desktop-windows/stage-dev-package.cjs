@@ -59,6 +59,7 @@ function runCargo(command, ...args) {
     cwd: root,
     env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
     encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'inherit'],
   });
 }
@@ -102,7 +103,7 @@ fs.writeFileSync(
 
 // Copy only tracked app assets plus the generated features catalog so gitignored
 // Electron build outputs under resources/ never leak into the staged package.
-for (const file of runCargo('git', 'ls-files', '-z', '--', 'renderer', 'shared', 'resources').split('\0').filter(Boolean)) {
+for (const file of runCargo('git', 'ls-files', '-z', '--', 'renderer', 'shared', 'resources', 'host/ai-setup.html', 'host/ai-setup.js').split('\0').filter(Boolean)) {
   const destinationFile = path.join(app, file);
   fs.mkdirSync(path.dirname(destinationFile), { recursive: true });
   fs.copyFileSync(path.join(root, file), destinationFile);
