@@ -5,7 +5,7 @@ const wait = async (predicate, message, steps = 400) => {
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 50));
   }
-  throw new Error(message);
+  throw new Error(typeof message === "function" ? message() : message);
 };
 const rejection = (channel, payload) => morrow.invoke(channel, payload).then(
   () => "", error => error.message,
@@ -300,11 +300,15 @@ morrow.reportUpdateReady();
 await morrow.invoke("live:smokeWindowAction", { action: "seedUpdateQuiescence" });
 const installUpd = await morrow.invoke("host:updateInstall");
 assert(installUpd?.installing === true, "host:updateInstall did not enter quiescence gate");
-await wait(() => updPrepares.length === 1 && typeof updPrepares[0]?.nonce === "string",
-  "host:updatePrepareForInstall event missing");
+await wait(() => {
+  assert(updPrepares.length <= 1, `host:updatePrepareForInstall duplicate delivery: count=${updPrepares.length}`);
+  return updPrepares.length === 1 && typeof updPrepares[0]?.nonce === "string";
+}, () => `host:updatePrepareForInstall event mismatch (count=${updPrepares.length})`);
 morrow.replyUpdatePreparation({ nonce: updPrepares[0].nonce, ok: false });
-await wait(() => updResumes.length === 1 && updResumes[0]?.nonce === updPrepares[0].nonce,
-  "host:updateResume event missing");
+await wait(() => {
+  assert(updResumes.length <= 1, `host:updateResume duplicate delivery: count=${updResumes.length}`);
+  return updResumes.length === 1 && updResumes[0]?.nonce === updPrepares[0].nonce;
+}, () => `host:updateResume event mismatch (count=${updResumes.length})`);
 await wait(() => updStates.some(s => s.installing === false && typeof s.error === "string"),
   "host:updateState error transition missing");
 offUpdState();

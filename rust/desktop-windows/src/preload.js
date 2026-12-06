@@ -185,10 +185,22 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       }
     };
 
+    const channelSubs = new Map(EVENT_CHANNELS.map(ch => [ch, { subId: null, pending: false }]));
+    const sendUnsubscribe = subId => {
+      const body = JSON.stringify({ operation: "unsubscribe", subscriptionId: subId });
+      try {
+        window.ipc.postMessage(JSON.stringify([null, body]));
+      } catch { /* ignored */ }
+    };
+
     if (typeof window.addEventListener === "function") {
       window.addEventListener("pagehide", () => {
         documentActive = false;
         for (const handlers of busListeners.values()) handlers.clear();
+        for (const subState of channelSubs.values()) {
+          subState.subId = null;
+          subState.pending = false;
+        }
         try {
           window.ipc.postMessage(JSON.stringify([null, JSON.stringify({ operation: "navigate" })]));
         } catch { /* ignored */ }
@@ -217,27 +229,42 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
     const subscribe = (channel, handler) => {
       if (!EVENT_SET.has(channel) || typeof handler !== "function" || !documentActive) return () => {};
       const handlers = busListeners.get(channel);
+      const subState = channelSubs.get(channel);
       let active = true;
       const listener = data => {
         if (!active || !documentActive) return;
         handler(data);
       };
       const baseUnsub = baseSubscribe(channel, listener);
-      const subPromise = postBridge("subscribe", channel)
-        .then(res => (res && typeof res === "object" ? res.subscriptionId : res))
-        .catch(() => null);
       handlers.add(listener);
+      if (subState.subId === null && !subState.pending) {
+        subState.pending = true;
+        postBridge("subscribe", channel).then(
+          res => {
+            subState.pending = false;
+            const subId = res && typeof res === "object" ? res.subscriptionId : res;
+            if (typeof subId !== "number" || !documentActive) return;
+            if (handlers.size === 0) {
+              sendUnsubscribe(subId);
+            } else {
+              subState.subId = subId;
+            }
+          },
+          () => {
+            subState.pending = false;
+          },
+        );
+      }
       return () => {
         if (!active) return;
         active = false;
         handlers.delete(listener);
         baseUnsub();
-        subPromise.then(subId => {
-          if (typeof subId === "number") {
-            const body = JSON.stringify({ operation: "unsubscribe", subscriptionId: subId });
-            window.ipc.postMessage(JSON.stringify([null, body]));
-          }
-        }).catch(() => {});
+        if (handlers.size === 0 && subState.subId !== null) {
+          const subId = subState.subId;
+          subState.subId = null;
+          sendUnsubscribe(subId);
+        }
       };
     };
 

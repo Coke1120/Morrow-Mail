@@ -125,6 +125,21 @@ async function checkLivePreload() {
   subDoc.window.__morrowDeliverEvents([{ subscriptionId: 7, channel: "emailBrain:scheduleFired", payload: { id: "s2" } }]);
   assert.deepEqual(brainEvents, [{ id: "s1" }]);
 
+  // Verify per-channel reference counting prevents N^2 duplicate upstream subscriptions
+  const refDoc = loadLivePreload(entry, { reply: () => ({ value: { subscriptionId: 9 } }) });
+  const aEvents = [], bEvents = [];
+  const offA = refDoc.window.morrow.on("host:updatePrepareForInstall", d => aEvents.push(d));
+  const offB = refDoc.window.morrow.on("host:updatePrepareForInstall", d => bEvents.push(d));
+  await Promise.resolve();
+  assert.equal(refDoc.calls.filter(c => c.operation === "subscribe" && c.channel === "host:updatePrepareForInstall").length, 1);
+  refDoc.window.__morrowDeliverEvents([{ subscriptionId: 9, channel: "host:updatePrepareForInstall", payload: { nonce: "n1" } }]);
+  assert.deepEqual(aEvents, [{ nonce: "n1" }]);
+  assert.deepEqual(bEvents, [{ nonce: "n1" }]);
+  offA();
+  assert.equal(refDoc.sent.filter(s => s.operation === "unsubscribe").length, 0);
+  offB();
+  assert.deepEqual(refDoc.sent.filter(s => s.operation === "unsubscribe"), [{ operation: "unsubscribe", subscriptionId: 9 }]);
+
   // Verify ai-setup.html exposes isolated window.aiSetup (15 methods) without window.morrow
   const setupDoc = loadLivePreload("https://morrow.localhost/host/ai-setup.html", { reply: () => ({ value: true }) });
   assert.equal(setupDoc.window.morrow, undefined);
