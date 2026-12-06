@@ -6,12 +6,16 @@
 //! MIME and parsed address rows. Reply seeds cover recipients, subject and
 //! linkage; the renderer still owns editor state and quote rendering.
 
+mod drafts_scheduled;
 pub mod forward;
+mod forward_dsn_followups;
 pub mod headers;
 pub mod identity;
 pub mod ipc;
 pub mod list;
 pub mod reply;
+mod storage;
+pub mod templates_signatures;
 
 use serde_json::Value;
 use std::collections::HashSet;
