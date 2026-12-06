@@ -6,7 +6,9 @@ pub mod confirmed_writes;
 pub mod drafts;
 pub mod imap;
 pub mod ipc;
+pub mod net;
 pub mod queue;
+pub mod rules_store;
 pub mod vacation;
 
 mod js;

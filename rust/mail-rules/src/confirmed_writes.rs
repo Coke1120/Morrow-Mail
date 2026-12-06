@@ -381,13 +381,25 @@ pub fn execute_http_write_loopback(req: &LoopbackHttpWrite<'_>) -> WriteOutcome 
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmtpWriteRequest<'a> {
     pub port: u16,
     pub from: &'a str,
     pub to: &'a str,
     pub auth_plain_base64: &'a str,
     pub raw_rfc5322: &'a str,
+}
+
+impl std::fmt::Debug for SmtpWriteRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpWriteRequest")
+            .field("port", &self.port)
+            .field("from", &"[REDACTED]")
+            .field("to", &"[REDACTED]")
+            .field("auth_plain_base64", &"[REDACTED]")
+            .field("raw_rfc5322_len", &self.raw_rfc5322.len())
+            .finish()
+    }
 }
 
 /// Runs a single SMTP submission over `127.0.0.1:<port>`. Fails pre-send on
@@ -460,13 +472,25 @@ pub fn execute_smtp_write_loopback(req: &SmtpWriteRequest<'_>) -> WriteOutcome {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ImapWriteRequest<'a> {
     pub port: u16,
     pub username: &'a str,
     pub secret: &'a str,
     pub command: &'a str,
     pub literal_bytes: Option<&'a [u8]>,
+}
+
+impl std::fmt::Debug for ImapWriteRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImapWriteRequest")
+            .field("port", &self.port)
+            .field("username", &"[REDACTED]")
+            .field("secret", &"[REDACTED]")
+            .field("command", &self.command)
+            .field("literal_len", &self.literal_bytes.map(<[u8]>::len))
+            .finish()
+    }
 }
 
 /// Runs a tagged IMAP mutation command over `127.0.0.1:<port>`, returning
@@ -531,6 +555,7 @@ pub fn execute_imap_write_loopback(req: &ImapWriteRequest<'_>) -> WriteOutcome {
 /// upgrade while `127.0.0.1:0` loopback tests can inject a test upgrade hook.
 pub trait LineTransport: Read + Write {}
 impl LineTransport for TcpStream {}
+impl LineTransport for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {}
 
 pub fn validate_managesieve_port(port: u16, allow_loopback_test_port: bool) -> Result<()> {
     if port == DEFAULT_MANAGESIEVE_PORT || (allow_loopback_test_port && port > 0) {
@@ -544,7 +569,7 @@ pub fn validate_managesieve_port(port: u16, allow_loopback_test_port: bool) -> R
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ManageSievePutRequest<'a> {
     pub port: u16,
     pub allow_loopback_test_port: bool,
@@ -553,11 +578,482 @@ pub struct ManageSievePutRequest<'a> {
     pub activate: bool,
 }
 
+impl std::fmt::Debug for ManageSievePutRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManageSievePutRequest")
+            .field("port", &self.port)
+            .field("allow_loopback_test_port", &self.allow_loopback_test_port)
+            .field("auth_plain_base64", &"[REDACTED]")
+            .field("script_body_len", &self.script_body.len())
+            .field("activate", &self.activate)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManageSieveSnapshot {
+    pub extensions: Vec<String>,
+    pub active: String,
+    pub script: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SieveReply {
     ok: bool,
     capabilities: BTreeMap<String, String>,
     lines: Vec<String>,
+}
+
+/// Connects to a ManageSieve host, negotiates STARTTLS + capabilities + SASL PLAIN,
+/// and reads or updates the `"morrow-vacation"` Sieve script.
+pub fn execute_managesieve_snapshot<T, F>(
+    host: &str,
+    port: u16,
+    allow_loopback_test_port: bool,
+    auth_plain_base64: &str,
+    op: ManageSieveOp<'_>,
+    upgrade_starttls: F,
+) -> Result<ManageSieveSnapshot>
+where
+    T: LineTransport,
+    F: FnOnce(TcpStream) -> io::Result<T>,
+{
+    validate_managesieve_port(port, allow_loopback_test_port)?;
+    if has_crlf(auth_plain_base64) {
+        return Err(Error {
+            code: "managesieve_invalid_auth",
+            message: "ManageSieve credentials must not contain control line breaks",
+            status: 400,
+            retryable: false,
+        });
+    }
+    let mut stream = if allow_loopback_test_port && host == "127.0.0.1" {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        TcpStream::connect_timeout(&addr, LOOPBACK_IO_TIMEOUT)
+    } else {
+        use std::net::ToSocketAddrs;
+        let addr = (host, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or(Error {
+                code: "managesieve_connect_failed",
+                message: "This IMAP server could not be reached for vacation settings. Morrow will not send local automatic replies.",
+                status: 502,
+                retryable: true,
+            })?;
+        TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+    }
+    .map_err(|_| Error {
+        code: "managesieve_connect_failed",
+        message: "This IMAP server could not be reached for vacation settings. Morrow will not send local automatic replies.",
+        status: 502,
+        retryable: true,
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut plain_stream = UnbufferedTcp(&mut stream);
+    let greeting = read_managesieve_reply(&mut plain_stream).map_err(|_| Error {
+        code: "managesieve_greeting_failed",
+        message: "ManageSieve server did not send valid RFC 5804 greeting",
+        status: 502,
+        retryable: true,
+    })?;
+    if !greeting.ok || !greeting.capabilities.contains_key("STARTTLS") {
+        return Err(Error {
+            code: "managesieve_starttls_required",
+            message: "This IMAP server does not offer a verified vacation connection. Use your provider’s webmail settings.",
+            status: 422,
+            retryable: false,
+        });
+    }
+
+    plain_stream
+        .0
+        .write_all(b"STARTTLS\r\n")
+        .and_then(|()| plain_stream.0.flush())
+        .map_err(|_| Error {
+            code: "managesieve_starttls_failed",
+            message: "Failed to send ManageSieve STARTTLS command",
+            status: 502,
+            retryable: true,
+        })?;
+    let starttls_reply = read_managesieve_reply(&mut plain_stream).map_err(|_| Error {
+        code: "managesieve_starttls_failed",
+        message: "Failed reading ManageSieve STARTTLS confirmation",
+        status: 502,
+        retryable: true,
+    })?;
+    if !starttls_reply.ok {
+        return Err(Error {
+            code: "managesieve_starttls_rejected",
+            message: "ManageSieve STARTTLS negotiation failed",
+            status: 502,
+            retryable: false,
+        });
+    }
+
+    let upgraded = upgrade_starttls(stream).map_err(|_| Error {
+        code: "managesieve_tls_upgrade_failed",
+        message: "The vacation connection could not be verified. Morrow will not send local automatic replies.",
+        status: 502,
+        retryable: false,
+    })?;
+    let mut tls_reader = BufReader::new(upgraded);
+    let post_tls_greeting = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+        code: "managesieve_post_tls_greeting_failed",
+        message: "Missing fresh ManageSieve capability response after STARTTLS",
+        status: 502,
+        retryable: false,
+    })?;
+    if !post_tls_greeting.ok {
+        return Err(Error {
+            code: "managesieve_post_tls_greeting_failed",
+            message: "ManageSieve post-STARTTLS greeting rejected",
+            status: 502,
+            retryable: false,
+        });
+    }
+    let sieve_exts_str = post_tls_greeting
+        .capabilities
+        .get("SIEVE")
+        .map(String::as_str)
+        .unwrap_or("");
+    let extensions: Vec<String> = sieve_exts_str
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect();
+    if !extensions.iter().any(|ext| ext == "vacation") {
+        let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+        return Err(Error {
+            code: "managesieve_vacation_unsupported",
+            message: "This IMAP server does not offer server-managed vacation replies. Morrow will not send local automatic replies.",
+            status: 422,
+            retryable: false,
+        });
+    }
+
+    let auth_cmd = format!(
+        "AUTHENTICATE \"PLAIN\" \"{}\"",
+        escape_sieve_quoted(auth_plain_base64)
+    );
+    if send_ms_cmd(tls_reader.get_mut(), &auth_cmd).is_err() {
+        return Err(Error {
+            code: "managesieve_auth_failed",
+            message: "The mail server rejected vacation access. The existing mailbox connection was retained.",
+            status: 403,
+            retryable: false,
+        });
+    }
+    let auth_reply = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+        code: "managesieve_auth_failed",
+        message: "The mail server rejected vacation access. The existing mailbox connection was retained.",
+        status: 403,
+        retryable: false,
+    })?;
+    if !auth_reply.ok {
+        return Err(Error {
+            code: "managesieve_auth_failed",
+            message: "The mail server rejected vacation access. The existing mailbox connection was retained.",
+            status: 403,
+            retryable: false,
+        });
+    }
+
+    let list_scripts = |reader: &mut BufReader<T>| -> Result<Vec<(String, bool)>> {
+        if send_ms_cmd(reader.get_mut(), "LISTSCRIPTS").is_err() {
+            return Err(Error {
+                code: "managesieve_list_failed",
+                message: "ManageSieve LISTSCRIPTS write failed",
+                status: 502,
+                retryable: false,
+            });
+        }
+        let reply = read_managesieve_reply(reader).map_err(|_| Error {
+            code: "managesieve_list_failed",
+            message: "ManageSieve LISTSCRIPTS read failed",
+            status: 502,
+            retryable: false,
+        })?;
+        if !reply.ok {
+            return Err(Error {
+                code: "managesieve_list_failed",
+                message: "ManageSieve LISTSCRIPTS rejected",
+                status: 502,
+                retryable: false,
+            });
+        }
+        let mut out = Vec::new();
+        for line in &reply.lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (raw_name, active) = if let Some(prefix) = trimmed.strip_suffix(" ACTIVE") {
+                (prefix.trim(), true)
+            } else {
+                (trimmed, false)
+            };
+            let name = raw_name.trim_matches('"').to_owned();
+            out.push((name, active));
+        }
+        Ok(out)
+    };
+
+    let scripts = list_scripts(&mut tls_reader)?;
+    let active = scripts
+        .iter()
+        .find(|(_, is_active)| *is_active)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_default();
+    let exists = scripts.iter().any(|(n, _)| n == MANAGESIEVE_SCRIPT_NAME);
+
+    match op {
+        ManageSieveOp::Read => {
+            let script = if exists {
+                if send_ms_cmd(
+                    tls_reader.get_mut(),
+                    &format!("GETSCRIPT \"{MANAGESIEVE_SCRIPT_NAME}\""),
+                )
+                .is_err()
+                {
+                    return Err(Error {
+                        code: "managesieve_getscript_failed",
+                        message: "ManageSieve GETSCRIPT write failed",
+                        status: 502,
+                        retryable: false,
+                    });
+                }
+                let get_reply = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+                    code: "managesieve_getscript_failed",
+                    message: "ManageSieve GETSCRIPT read failed",
+                    status: 502,
+                    retryable: false,
+                })?;
+                if !get_reply.ok {
+                    return Err(Error {
+                        code: "managesieve_getscript_failed",
+                        message: "ManageSieve GETSCRIPT rejected",
+                        status: 502,
+                        retryable: false,
+                    });
+                }
+                get_reply.lines.first().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+            let _ = read_managesieve_reply(&mut tls_reader);
+            Ok(ManageSieveSnapshot {
+                extensions,
+                active,
+                script,
+            })
+        }
+        ManageSieveOp::Disable => {
+            if active == MANAGESIEVE_SCRIPT_NAME {
+                if send_ms_cmd(tls_reader.get_mut(), "SETACTIVE \"\"").is_err() {
+                    return Err(Error {
+                        code: "managesieve_setactive_failed",
+                        message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                        status: 502,
+                        retryable: false,
+                    });
+                }
+                let rep = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+                    code: "managesieve_setactive_failed",
+                    message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                    status: 502,
+                    retryable: false,
+                })?;
+                if !rep.ok {
+                    return Err(Error {
+                        code: "managesieve_setactive_failed",
+                        message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                        status: 502,
+                        retryable: false,
+                    });
+                }
+            }
+            if exists {
+                if send_ms_cmd(
+                    tls_reader.get_mut(),
+                    &format!("DELETESCRIPT \"{MANAGESIEVE_SCRIPT_NAME}\""),
+                )
+                .is_err()
+                {
+                    return Err(Error {
+                        code: "managesieve_deletescript_failed",
+                        message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                        status: 502,
+                        retryable: false,
+                    });
+                }
+                let rep = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+                    code: "managesieve_deletescript_failed",
+                    message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                    status: 502,
+                    retryable: false,
+                })?;
+                if !rep.ok {
+                    return Err(Error {
+                        code: "managesieve_deletescript_failed",
+                        message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                        status: 502,
+                        retryable: false,
+                    });
+                }
+            }
+            let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+            let _ = read_managesieve_reply(&mut tls_reader);
+            Ok(ManageSieveSnapshot {
+                extensions,
+                active: if active == MANAGESIEVE_SCRIPT_NAME {
+                    String::new()
+                } else {
+                    active
+                },
+                script: String::new(),
+            })
+        }
+        ManageSieveOp::Put { script_body } => {
+            if !active.is_empty() && active != MANAGESIEVE_SCRIPT_NAME {
+                let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+                return Err(Error {
+                    code: "sieve_active_conflict",
+                    message: "This IMAP server already has an active Sieve script. Morrow will not replace it. Manage vacation replies in your provider’s settings.",
+                    status: 409,
+                    retryable: false,
+                });
+            }
+            let crlf_body = script_body.replace("\r\n", "\n").replace('\n', "\r\n");
+            let put_header = format!(
+                "PUTSCRIPT \"{MANAGESIEVE_SCRIPT_NAME}\" {{{}+}}\r\n",
+                crlf_body.len()
+            );
+            if tls_reader
+                .get_mut()
+                .write_all(put_header.as_bytes())
+                .and_then(|()| tls_reader.get_mut().write_all(crlf_body.as_bytes()))
+                .and_then(|()| tls_reader.get_mut().write_all(b"\r\n"))
+                .and_then(|()| tls_reader.get_mut().flush())
+                .is_err()
+            {
+                return Err(Error {
+                    code: "managesieve_putscript_failed",
+                    message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                    status: 502,
+                    retryable: false,
+                });
+            }
+            let put_reply = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+                code: "managesieve_putscript_failed",
+                message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                status: 502,
+                retryable: false,
+            })?;
+            if !put_reply.ok {
+                return Err(Error {
+                    code: "managesieve_putscript_failed",
+                    message: "The mail server rejected the vacation change. Refresh before trying again; Morrow will not retry automatically.",
+                    status: 502,
+                    retryable: false,
+                });
+            }
+            if send_ms_cmd(
+                tls_reader.get_mut(),
+                &format!("SETACTIVE \"{MANAGESIEVE_SCRIPT_NAME}\""),
+            )
+            .is_err()
+            {
+                return Err(Error {
+                    code: "managesieve_setactive_failed",
+                    message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                    status: 502,
+                    retryable: false,
+                });
+            }
+            let active_reply = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+                code: "managesieve_setactive_failed",
+                message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                status: 502,
+                retryable: false,
+            })?;
+            if !active_reply.ok {
+                return Err(Error {
+                    code: "managesieve_setactive_failed",
+                    message: "The mail server rejected the vacation change. Refresh before trying again; Morrow will not retry automatically.",
+                    status: 502,
+                    retryable: false,
+                });
+            }
+            if send_ms_cmd(
+                tls_reader.get_mut(),
+                &format!("GETSCRIPT \"{MANAGESIEVE_SCRIPT_NAME}\""),
+            )
+            .is_err()
+            {
+                return Err(Error {
+                    code: "managesieve_getscript_failed",
+                    message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                    status: 502,
+                    retryable: false,
+                });
+            }
+            let get_reply = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+                code: "managesieve_getscript_failed",
+                message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                status: 502,
+                retryable: false,
+            })?;
+            let readback = get_reply.lines.first().cloned().unwrap_or_default();
+            if !get_reply.ok || readback.replace("\r\n", "\n") != crlf_body.replace("\r\n", "\n") {
+                return Err(Error {
+                    code: "managesieve_readback_mismatch",
+                    message: "The provider change could not be confirmed. Refresh provider settings before retrying. Morrow will not retry automatically.",
+                    status: 502,
+                    retryable: false,
+                });
+            }
+            let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+            let _ = read_managesieve_reply(&mut tls_reader);
+            Ok(ManageSieveSnapshot {
+                extensions,
+                active: MANAGESIEVE_SCRIPT_NAME.to_owned(),
+                script: readback,
+            })
+        }
+    }
+}
+
+pub enum ManageSieveOp<'a> {
+    Read,
+    Disable,
+    Put { script_body: &'a str },
+}
+
+/// Upgrades a raw TCP stream to verified TLS using `webpki_roots`.
+pub fn upgrade_starttls_tls(
+    stream: TcpStream,
+    host: &str,
+) -> io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    use std::sync::Arc;
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name).map_err(io::Error::other)?;
+    Ok(rustls::StreamOwned::new(conn, stream))
 }
 
 /// Manages the server-side `"morrow-vacation"` Sieve script strictly via
@@ -662,6 +1158,7 @@ where
         .unwrap_or("");
     if !sieve_exts.split_whitespace().any(|ext| ext == "vacation") {
         let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+        let _ = read_managesieve_reply(&mut tls_reader);
         return Err(Error {
             code: "managesieve_vacation_unsupported",
             message: "ManageSieve server does not advertise RFC 5230 vacation extension",
@@ -721,6 +1218,7 @@ where
     }
     if let Some(foreign) = find_foreign_active_script(&list_reply.lines) {
         let _ = send_ms_cmd(tls_reader.get_mut(), "LOGOUT");
+        let _ = read_managesieve_reply(&mut tls_reader);
         return Err(Error {
             code: "sieve_active_conflict",
             message: if foreign.is_empty() {
@@ -1137,5 +1635,48 @@ mod tests {
         server.join().unwrap();
         assert_eq!(err.code, "sieve_active_conflict");
         assert_eq!(err.status, 409);
+    }
+
+    #[test]
+    fn write_requests_redact_secrets_and_bodies_in_debug() {
+        let smtp = SmtpWriteRequest {
+            port: 587,
+            from: "secret-sender@example.test",
+            to: "secret-recipient@example.test",
+            auth_plain_base64: "AHNlY3JldC10b2tlbg==",
+            raw_rfc5322: "Subject: TopSecretBody\r\n\r\nPrivate content",
+        };
+        let smtp_dbg = format!("{smtp:?}");
+        assert!(!smtp_dbg.contains("secret-sender"));
+        assert!(!smtp_dbg.contains("secret-recipient"));
+        assert!(!smtp_dbg.contains("AHNlY3JldC10b2tlbg=="));
+        assert!(!smtp_dbg.contains("TopSecretBody"));
+        assert!(smtp_dbg.contains("[REDACTED]"));
+
+        let imap = ImapWriteRequest {
+            port: 993,
+            username: "secret-user",
+            secret: "super-secret-pass",
+            command: "APPEND Sent",
+            literal_bytes: Some(b"secret-body"),
+        };
+        let imap_dbg = format!("{imap:?}");
+        assert!(!imap_dbg.contains("secret-user"));
+        assert!(!imap_dbg.contains("super-secret-pass"));
+        assert!(!imap_dbg.contains("secret-body"));
+        assert!(imap_dbg.contains("APPEND Sent"));
+        assert!(imap_dbg.contains("[REDACTED]"));
+
+        let sieve = ManageSievePutRequest {
+            port: 4190,
+            allow_loopback_test_port: false,
+            auth_plain_base64: "AHVzZXIAc2VjcmV0",
+            script_body: "vacation \"Private out-of-office text\";",
+            activate: true,
+        };
+        let sieve_dbg = format!("{sieve:?}");
+        assert!(!sieve_dbg.contains("AHVzZXIAc2VjcmV0"));
+        assert!(!sieve_dbg.contains("Private out-of-office"));
+        assert!(sieve_dbg.contains("[REDACTED]"));
     }
 }

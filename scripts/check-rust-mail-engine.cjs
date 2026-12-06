@@ -343,7 +343,21 @@ async function main() {
     assert.deepEqual(results[i], expected, `${request.op} fixture ${i + 1}`);
   }
   await sec07LoopbackCase(manifest);
-  console.log(`rust-mail-engine parity ok (${cases.length} fixtures + SEC-07 127.0.0.1:0 loopback)`);
+  const ipcTests = spawnSync("cargo", [
+    "test", "--offline", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests",
+  ], { encoding: "utf8" });
+  if (ipcTests.error) throw ipcTests.error;
+  assert.equal(ipcTests.status, 0, ipcTests.stderr || ipcTests.stdout);
+  const ipcSource = readFileSync(path.join(__dirname, "../rust/mail-engine/src/ipc.rs"), "utf8");
+  for (const ch of [
+    "mail:discoverMail", "mail:connectImapSmtp", "mail:addAccount", "mail:migrateGmail",
+    "mail:cancelOAuth", "mail:oauthStatus", "mail:googleOauthStatus", "mail:importGoogleOauth",
+    "mail:clearGoogleOauth", "mail:removeAccount", "mail:setAccountLabel", "mail:setOnline",
+    "mail:listFromNetwork", "mail:send", "mail:grantOrganize", "mail:grantVacation", "mail:grantRules",
+  ]) {
+    assert.ok(ipcSource.includes(`"${ch}"`), `mail-engine ipc.rs missing channel ${ch}`);
+  }
+  console.log(`rust-mail-engine parity ok (${cases.length} fixtures + SEC-07 127.0.0.1:0 loopback + 17 B4-2 IPC channels)`);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

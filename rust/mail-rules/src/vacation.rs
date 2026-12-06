@@ -321,3 +321,389 @@ pub fn next_observation(
     }
     Ok(Some(Observation { scope, at: now }))
 }
+
+pub fn revision_of(raw: &str) -> String {
+    crate::confirmed_writes::payload_sha256_hex(raw.as_bytes())
+}
+
+pub fn revision_of_json(val: &Value) -> String {
+    let serialized = serde_json::to_string(val).unwrap_or_default();
+    revision_of(&serialized)
+}
+
+fn plain_from_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let lower = value.to_ascii_lowercase();
+    let bytes = value.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if lower_bytes[i..].starts_with(b"<br") || lower_bytes[i..].starts_with(b"</p>") {
+                out.push('\n');
+            }
+            if let Some(rel_end) = value[i..].find('>') {
+                i += rel_end + 1;
+                continue;
+            }
+        }
+        let ch = value[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .trim()
+        .to_owned()
+}
+
+pub fn millis_to_iso(ms: i64) -> String {
+    if !(1..4_102_444_800_000).contains(&ms) {
+        return String::new();
+    }
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+fn google_date(val: &Value) -> String {
+    let n = match val {
+        Value::Number(num) => num.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    n.filter(|&v| v > 0 && v < 4_102_444_800_000)
+        .map(millis_to_iso)
+        .unwrap_or_default()
+}
+
+fn microsoft_date(val: &Value) -> String {
+    let Some(obj) = val.as_object() else {
+        return String::new();
+    };
+    let Some(dt) = obj.get("dateTime").and_then(Value::as_str) else {
+        return String::new();
+    };
+    let tz = obj.get("timeZone").and_then(Value::as_str).unwrap_or("");
+    if !matches!(tz, "UTC" | "Etc/UTC" | "Etc/GMT") {
+        return String::new();
+    }
+    let trimmed = dt.trim_end_matches('Z');
+    let truncated = if let Some((head, frac)) = trimmed.split_once('.') {
+        if frac.len() > 3 {
+            format!("{head}.{}Z", &frac[..3])
+        } else {
+            format!("{trimmed}Z")
+        }
+    } else {
+        format!("{trimmed}Z")
+    };
+    Utc::parse(&truncated)
+        .map(|u| millis_to_iso(u.millis))
+        .unwrap_or_default()
+}
+
+pub fn describe_provider_vacation(provider: &str, current: &Value) -> Result<Value> {
+    let Some(obj) = current.as_object() else {
+        return Err(Error::new(
+            "provider",
+            "The provider returned invalid or oversized automatic reply settings.",
+        ));
+    };
+    let google = provider == "google";
+    let strings: &[&str] = if google {
+        &[
+            "responseSubject",
+            "responseBodyPlainText",
+            "responseBodyHtml",
+        ]
+    } else {
+        &[
+            "status",
+            "internalReplyMessage",
+            "externalReplyMessage",
+            "externalAudience",
+        ]
+    };
+    for key in strings {
+        if let Some(val) = obj.get(*key) {
+            if !val.is_string() {
+                return Err(Error::new(
+                    "provider",
+                    "The provider returned incomplete automatic reply settings.",
+                ));
+            }
+        }
+    }
+    let mode = if google {
+        let Some(enabled) = obj.get("enableAutoReply").and_then(Value::as_bool) else {
+            return Err(Error::new(
+                "provider",
+                "The provider returned incomplete automatic reply settings.",
+            ));
+        };
+        if enabled {
+            let has_start = obj
+                .get("startTime")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some("0") && v.as_str() != Some(""));
+            let has_end = obj
+                .get("endTime")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some("0") && v.as_str() != Some(""));
+            if has_start || has_end {
+                "scheduled"
+            } else {
+                "always"
+            }
+        } else {
+            "disabled"
+        }
+    } else {
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match status.as_str() {
+            "disabled" => "disabled",
+            "alwaysenabled" => "always",
+            "scheduled" => "scheduled",
+            _ => {
+                return Err(Error::new(
+                    "provider",
+                    "The provider returned incomplete automatic reply settings.",
+                ));
+            }
+        }
+    };
+
+    let start = if google {
+        google_date(&current["startTime"])
+    } else {
+        microsoft_date(&current["scheduledStartDateTime"])
+    };
+    let end = if google {
+        google_date(&current["endTime"])
+    } else {
+        microsoft_date(&current["scheduledEndDateTime"])
+    };
+    let schedule_warning = if mode == "scheduled"
+        && ((google && start.is_empty() && end.is_empty())
+            || (!google && (start.is_empty() || end.is_empty())))
+    {
+        "The provider has a schedule that cannot be edited safely here. Re-enter its dates before saving, or manage it in provider settings. Disable remains available."
+    } else {
+        ""
+    };
+    let msg = if google {
+        if let Some(html) = obj
+            .get("responseBodyHtml")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            plain_from_html(html)
+        } else {
+            obj.get("responseBodyPlainText")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        }
+    } else {
+        plain_from_html(
+            obj.get("internalReplyMessage")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    };
+    let external_msg = if google {
+        String::new()
+    } else {
+        plain_from_html(
+            obj.get("externalReplyMessage")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    };
+    let audience = if google {
+        if obj
+            .get("restrictToContacts")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "contacts"
+        } else {
+            "all"
+        }
+    } else {
+        match obj
+            .get("externalAudience")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "contactsonly" => "contacts",
+            "all" => "all",
+            _ => "none",
+        }
+    };
+    let restrict_to_domain = google
+        && obj
+            .get("restrictToDomain")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    Ok(json!({
+        "revision": revision_of_json(current),
+        "scheduleWarning": schedule_warning,
+        "settings": {
+            "mode": mode,
+            "start": start,
+            "end": end,
+            "subject": if google { obj.get("responseSubject").and_then(Value::as_str).unwrap_or("") } else { "" },
+            "message": msg,
+            "externalMessage": external_msg,
+            "audience": audience,
+            "restrictToDomain": restrict_to_domain,
+        }
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ParsedSieveVacation {
+    pub mode: &'static str,
+    pub subject: String,
+    pub message: String,
+    pub start: String,
+    pub end: String,
+}
+
+fn unquote_sieve(value: &str) -> Option<(String, &str)> {
+    let rest = value.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            let (_, escaped) = chars.next()?;
+            out.push(escaped);
+        } else if ch == '"' {
+            return Some((out, &rest[idx + 1..]));
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+pub fn parse_sieve_script(script: &str) -> Option<ParsedSieveVacation> {
+    if script.len() > 32_768 {
+        return None;
+    }
+    let normalized = script.replace("\r\n", "\n");
+    let plain_hdr = "require [\"vacation\"];\n";
+    let dated_hdr = "require [\"vacation\", \"date\", \"relational\"];\n";
+    let (dated, body) = if let Some(rest) = normalized.strip_prefix(dated_hdr) {
+        (true, rest)
+    } else {
+        let rest = normalized.strip_prefix(plain_hdr)?;
+        (false, rest)
+    };
+
+    let mut start = String::new();
+    let mut end = String::new();
+    let command = if dated {
+        let mut tests_part = body;
+        let open_brace = tests_part.find(" {\n")?;
+        let cond_header = &tests_part[..open_brace];
+        tests_part = &tests_part[open_brace + 3..];
+        let inner = tests_part.strip_suffix("}\n")?;
+        let mut cursor = cond_header;
+        while let Some(idx) = cursor.find("currentdate :value \"") {
+            cursor = &cursor[idx + "currentdate :value \"".len()..];
+            let op = if cursor.starts_with("ge\" :zone \"+0000\" \"date\" \"") {
+                cursor = &cursor["ge\" :zone \"+0000\" \"date\" \"".len()..];
+                "ge"
+            } else if cursor.starts_with("lt\" :zone \"+0000\" \"date\" \"") {
+                cursor = &cursor["lt\" :zone \"+0000\" \"date\" \"".len()..];
+                "lt"
+            } else {
+                return None;
+            };
+            if cursor.len() < 10 {
+                return None;
+            }
+            let day = &cursor[..10];
+            if day.len() != 10 || !day.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            if op == "ge" {
+                start = format!("{day}T00:00:00.000Z");
+            } else {
+                end = format!("{day}T00:00:00.000Z");
+            }
+        }
+        if start.is_empty() && end.is_empty() {
+            return None;
+        }
+        inner.strip_prefix("  ")?
+    } else {
+        if body.contains("currentdate") {
+            return None;
+        }
+        body
+    };
+
+    let mut rest = command.strip_prefix("vacation :days 1")?;
+    let subject = if let Some(after_subj) = rest.strip_prefix(" :subject ") {
+        let (subj, tail) = unquote_sieve(after_subj)?;
+        rest = tail;
+        subj
+    } else {
+        String::new()
+    };
+    rest = rest.strip_prefix(' ')?;
+    let message = if let Some(after_text) = rest.strip_prefix("text:\n") {
+        let end_idx = after_text.find("\n.\n;\n")?;
+        if end_idx + "\n.\n;\n".len() != after_text.len() {
+            return None;
+        }
+        after_text[..end_idx]
+            .split('\n')
+            .map(|line| line.strip_prefix("..").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else if rest.starts_with('"') {
+        let (msg, tail) = unquote_sieve(rest)?;
+        if tail != ";\n" {
+            return None;
+        }
+        msg
+    } else {
+        return None;
+    };
+    Some(ParsedSieveVacation {
+        mode: if dated { "scheduled" } else { "always" },
+        subject,
+        message,
+        start,
+        end,
+    })
+}
