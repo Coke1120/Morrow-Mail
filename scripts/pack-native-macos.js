@@ -38,6 +38,7 @@ function run(command, ...args) {
   return execFileSync(command, args, {
     cwd: ROOT,
     encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
     stdio: ["ignore", "pipe", "inherit"],
   });
 }

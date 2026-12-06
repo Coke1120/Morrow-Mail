@@ -117,7 +117,7 @@ function assertLicensesComplete(licensesDir, crates, targetTriple) {
     const metadata = JSON.parse(execFileSync("cargo", [
       "metadata", "--locked", "--offline", "--manifest-path", path.join(ROOT, "rust", crate, "Cargo.toml"),
       "--format-version", "1", "--filter-platform", targetTriple,
-    ], { cwd: ROOT, encoding: "utf8" }));
+    ], { cwd: ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
     for (const pkg of metadata.packages.filter((item) => item.source)) {
       const dirName = `${pkg.name}-${pkg.version}`;
       if (noticeDirs.has(dirName)) {

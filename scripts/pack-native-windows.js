@@ -352,6 +352,7 @@ function stageWindowsCandidate({ stageDir, binDir, cargoTargetDir }) {
     cwd: ROOT,
     env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
     encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
     stdio: ["ignore", "pipe", "inherit"],
   });
 
