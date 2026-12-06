@@ -7,7 +7,7 @@ use std::{
 };
 
 use morrow_desktop_runtime::live_core::{
-    is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, LiveCore,
+    is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, ExternalUrlOutput, LiveCore,
     MemorySandboxSecrets, PlatformEffects, RecoveryScan,
 };
 use morrow_ipc_dispatcher::session::WindowKey;
@@ -39,6 +39,32 @@ impl ClipboardSink for MemoryClipboardSink {
 
     fn smoke_text(&self) -> Option<&str> {
         self.last_text.as_deref()
+    }
+}
+
+pub trait ExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<(), String>;
+    fn is_native(&self) -> bool {
+        false
+    }
+    fn smoke_urls(&self) -> &[String] {
+        &[]
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryExternalUrlSink {
+    urls: Vec<String>,
+}
+
+impl ExternalUrlSink for MemoryExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        self.urls.push(url.to_owned());
+        Ok(())
+    }
+
+    fn smoke_urls(&self) -> &[String] {
+        &self.urls
     }
 }
 
@@ -88,6 +114,7 @@ impl SandboxSecretStore {
 
 pub struct WindowsEffects {
     clipboard: Box<dyn ClipboardSink>,
+    external_urls: Box<dyn ExternalUrlSink>,
     protocol_registrar: Box<dyn ProtocolRegistrar>,
     secret_store: SandboxSecretStore,
 }
@@ -96,6 +123,7 @@ impl Default for WindowsEffects {
     fn default() -> Self {
         Self {
             clipboard: Box::new(MemoryClipboardSink::default()),
+            external_urls: Box::new(MemoryExternalUrlSink::default()),
             protocol_registrar: Box::new(NoopProtocolRegistrar),
             secret_store: SandboxSecretStore::default(),
         }
@@ -122,6 +150,20 @@ impl PlatformEffects for WindowsEffects {
 
     fn smoke_clipboard_text(&self) -> Option<&str> {
         self.clipboard.smoke_text()
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
+        self.external_urls.open_url(validated)?;
+        if self.external_urls.is_native() {
+            Ok(ExternalUrlOutput::Launched)
+        } else {
+            Ok(ExternalUrlOutput::Recorded)
+        }
+    }
+
+    fn smoke_external_urls(&self) -> &[String] {
+        self.external_urls.smoke_urls()
     }
 
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
@@ -353,6 +395,16 @@ impl LiveProfile {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_external_url_sink(&mut self, sink: Box<dyn ExternalUrlSink>) {
+        self.core.effects.external_urls = sink;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn smoke_external_urls(&self) -> &[String] {
+        self.core.smoke_external_urls()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn last_link_notice(&self) -> Option<&str> {
         self.core.last_link_notice()
     }
@@ -578,5 +630,51 @@ mod tests {
         let live = LiveProfile::new(dir.path().to_owned()).unwrap();
         assert_eq!(live.sandbox_status()["secrets"]["mode"], "memory");
         assert_eq!(live.sandbox_status()["updater"]["platform"], "win32");
+    }
+
+    #[test]
+    fn windows_external_url_fence_records_valid_urls_in_memory_without_spawning() {
+        let dir = temp_profile();
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);",
+        )
+        .unwrap();
+        let mut live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        let mut effects = WindowsEffects::default();
+        assert_eq!(
+            effects.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(effects.open_external_url("javascript:alert(1)").is_err());
+        assert!(effects.open_external_url("http://example.com/bad").is_err());
+        assert_eq!(
+            effects.smoke_external_urls(),
+            ["https://accounts.google.com/o/oauth2/auth"]
+        );
+        live.set_external_url_sink(Box::new(MemoryExternalUrlSink::default()));
+        assert!(live.smoke_external_urls().is_empty());
+
+        struct NativeMockSink(Vec<String>);
+        impl ExternalUrlSink for NativeMockSink {
+            fn open_url(&mut self, url: &str) -> Result<(), String> {
+                if !url.starts_with("https://") {
+                    return Err("https required".to_owned());
+                }
+                self.0.push(url.to_owned());
+                Ok(())
+            }
+            fn is_native(&self) -> bool {
+                true
+            }
+        }
+        effects.external_urls = Box::new(NativeMockSink(Vec::new()));
+        assert!(effects
+            .open_external_url("http://127.0.0.1:4321/callback?code=1")
+            .is_err());
+        assert_eq!(
+            effects.open_external_url("https://auth.openai.com/oauth/authorize"),
+            Ok(ExternalUrlOutput::Launched)
+        );
     }
 }

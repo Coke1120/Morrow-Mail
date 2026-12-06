@@ -4,10 +4,12 @@ use std::{
     fs::{self, File},
     io,
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use morrow_desktop_runtime::live_core::{
-    is_allowed_readable_file, ClipboardOutput, LiveCore, MemorySandboxSecrets, PlatformEffects,
+    is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore, MemorySandboxSecrets,
+    PlatformEffects,
 };
 use morrow_ipc_dispatcher::session::WindowKey;
 #[cfg(test)]
@@ -77,8 +79,91 @@ impl ClipboardSink for LiveClipboard {
     }
 }
 
+pub trait ExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String>;
+    fn read_smoke_urls(&self) -> &[String];
+}
+
+#[derive(Default)]
+struct PipeExternalUrlSink {
+    pipe: Option<Arc<Mutex<Box<dyn io::Write + Send>>>>,
+}
+
+impl PipeExternalUrlSink {
+    fn attach_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.pipe = Some(pipe);
+    }
+}
+
+impl ExternalUrlSink for PipeExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        if !url.starts_with("https://") {
+            return Err("Native macOS browser only opens https:// URLs".to_owned());
+        }
+        let pipe = self
+            .pipe
+            .as_ref()
+            .ok_or_else(|| "Could not open external browser".to_owned())?;
+        let frame = json!({
+            "hostAction": "openExternalUrl",
+            "url": url,
+        })
+        .to_string();
+        let mut guard = pipe
+            .lock()
+            .map_err(|_| "Could not open external browser".to_owned())?;
+        writeln!(guard, "{frame}").map_err(|_| "Could not open external browser".to_owned())?;
+        guard
+            .flush()
+            .map_err(|_| "Could not open external browser".to_owned())?;
+        Ok(ExternalUrlOutput::Launched)
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        &[]
+    }
+}
+
+#[derive(Default)]
+struct MemoryExternalUrlSink {
+    urls: Vec<String>,
+}
+
+impl ExternalUrlSink for MemoryExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.urls.push(url.to_owned());
+        Ok(ExternalUrlOutput::Recorded)
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        &self.urls
+    }
+}
+
+enum LiveExternalUrl {
+    Pipe(PipeExternalUrlSink),
+    Memory(MemoryExternalUrlSink),
+}
+
+impl ExternalUrlSink for LiveExternalUrl {
+    fn open_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        match self {
+            Self::Pipe(sink) => sink.open_url(url),
+            Self::Memory(sink) => sink.open_url(url),
+        }
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        match self {
+            Self::Pipe(sink) => sink.read_smoke_urls(),
+            Self::Memory(sink) => sink.read_smoke_urls(),
+        }
+    }
+}
+
 pub struct MacOsEffects {
     clipboard: LiveClipboard,
+    external_urls: LiveExternalUrl,
     secrets: MemorySandboxSecrets,
 }
 
@@ -90,7 +175,18 @@ impl MacOsEffects {
             } else {
                 LiveClipboard::Native(NativeClipboardSink)
             },
+            external_urls: if smoke {
+                LiveExternalUrl::Memory(MemoryExternalUrlSink::default())
+            } else {
+                LiveExternalUrl::Pipe(PipeExternalUrlSink::default())
+            },
             secrets: MemorySandboxSecrets::default(),
+        }
+    }
+
+    fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        if let LiveExternalUrl::Pipe(sink) = &mut self.external_urls {
+            sink.attach_pipe(pipe);
         }
     }
 }
@@ -117,6 +213,15 @@ impl PlatformEffects for MacOsEffects {
 
     fn smoke_clipboard_text(&self) -> Option<&str> {
         self.clipboard.read_smoke_text()
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
+        self.external_urls.open_url(validated)
+    }
+
+    fn smoke_external_urls(&self) -> &[String] {
+        self.external_urls.read_smoke_urls()
     }
 
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
@@ -243,12 +348,20 @@ impl LiveProfile {
         })
     }
 
+    pub fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.core.effects.attach_host_pipe(pipe);
+    }
+
     pub fn counts(&self) -> usize {
         self.core.counts()
     }
 
     pub fn smoke_clipboard_text(&self) -> Option<&str> {
         self.core.smoke_clipboard_text()
+    }
+
+    pub fn smoke_external_urls(&self) -> &[String] {
+        self.core.smoke_external_urls()
     }
 
     pub fn secrets_service(&self) -> &str {
@@ -304,6 +417,11 @@ impl LiveProfile {
     #[cfg(test)]
     pub fn reply(&mut self, window: Window, body: &Value) -> Value {
         self.core.reply(window, body)
+    }
+
+    #[cfg(test)]
+    pub fn open_external_url_for_test(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.core.effects.open_external_url(url)
     }
 
     pub fn reply_for_key(&mut self, key: WindowKey, body: &Value) -> Value {
@@ -407,5 +525,66 @@ mod tests {
         let link = live.smoke_clipboard_text().unwrap().to_owned();
         let opened = live.open_local_link_url(Some(&link));
         assert_eq!(opened["openReader"], true);
+    }
+
+    #[test]
+    fn macos_external_url_fence_records_in_smoke_and_streams_over_pipe_in_native_mode() {
+        let mut smoke = MacOsEffects::new(true);
+        assert_eq!(
+            smoke.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert_eq!(
+            smoke.open_external_url("http://127.0.0.1:4321/callback?code=1"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(smoke.open_external_url("http://example.com/bad").is_err());
+        assert_eq!(
+            smoke.smoke_external_urls(),
+            [
+                "https://accounts.google.com/o/oauth2/auth",
+                "http://127.0.0.1:4321/callback?code=1"
+            ]
+        );
+
+        let mut native_unattached = MacOsEffects::new(false);
+        assert!(native_unattached
+            .open_external_url("https://auth.openai.com/oauth/authorize")
+            .is_err());
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let pipe: Arc<Mutex<Box<dyn io::Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(buf.clone())));
+        let mut native = MacOsEffects::new(false);
+        native.attach_host_pipe(pipe);
+        assert!(native
+            .open_external_url("http://127.0.0.1:4321/callback?code=1")
+            .is_err());
+        assert_eq!(
+            native.open_external_url("https://auth.openai.com/oauth/authorize"),
+            Ok(ExternalUrlOutput::Launched)
+        );
+        assert!(native.smoke_external_urls().is_empty());
+        let written = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let frame: Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(
+            frame,
+            json!({
+                "hostAction": "openExternalUrl",
+                "url": "https://auth.openai.com/oauth/authorize"
+            })
+        );
     }
 }

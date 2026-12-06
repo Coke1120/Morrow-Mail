@@ -7,6 +7,7 @@ pub mod dsn;
 pub mod ipc;
 pub mod list;
 pub mod sieve;
+pub mod unsubscribe;
 
 const HEADER_LIMIT: usize = 64 * 1024;
 

@@ -1,0 +1,1213 @@
+use crate::{HEADER_LIMIT, MESSAGE_LIMIT};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MAX_ATTACHMENTS: usize = 256;
+pub(crate) const RAW_LIMIT: usize = 64 * 1024 * 1024;
+const ENVELOPE_LINE: &[u8] = b"From - Thu Jan  1 00:00:00 1970\n";
+
+static UUID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SourceHint {
+    pub date: Option<String>,
+    pub date_source: String,
+    pub folder_id: String,
+    pub account_email: String,
+    pub replied: Option<bool>,
+    pub forwarded: Option<bool>,
+    pub imported_from_mbox: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MboxFlags {
+    pub unread: bool,
+    pub is_starred: bool,
+    pub replied: Option<bool>,
+    pub forwarded: Option<bool>,
+    pub expunged: bool,
+    pub partial: bool,
+    pub original_date: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedAttachment {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub content_id: Option<String>,
+    pub is_inline_from_api: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedArchive {
+    pub raw: Vec<u8>,
+    pub info: serde_json::Value,
+    pub body: serde_json::Value,
+    pub files: Vec<ParsedAttachment>,
+    pub sort_ts: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MimeError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl MimeError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+pub(crate) fn new_uuid() -> String {
+    let seq = UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(b"morrow-uuid-v4:");
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(now.to_le_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hasher.finalize()[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+pub(crate) fn recognize_eml_headers(bytes: &[u8], complete: bool) -> bool {
+    let preview = &bytes[..bytes.len().min(HEADER_LIMIT)];
+    let sep = find_header_divider(preview);
+    let header_end = match sep {
+        Some((idx, _)) => idx,
+        None if complete && preview.ends_with(b"\r\n") && preview.len() >= 2 => preview.len() - 2,
+        None => return false,
+    };
+    let head_str = decode_latin1(&preview[..header_end]);
+    let unfolded = unfold_headers(&head_str);
+    let mut has_core = false;
+    for line in split_crlf_or_lf(&unfolded) {
+        if line.contains('\0') || line.contains('\r') {
+            return false;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        if name.is_empty() || !name.bytes().all(|b| matches!(b, b'!'..=b'~')) {
+            return false;
+        }
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "from" | "date" | "subject" | "message-id" | "to"
+        ) {
+            has_core = true;
+        }
+    }
+    has_core
+}
+
+pub(crate) fn envelope_metadata(raw: &[u8]) -> Result<MboxFlags, MimeError> {
+    let preview = &raw[..raw.len().min(HEADER_LIMIT)];
+    let header_bytes = match find_header_divider(preview) {
+        Some((idx, _)) => &preview[..idx],
+        None => preview,
+    };
+    let headers = parse_header_list(header_bytes);
+    let mozilla = header_value(&headers, "x-mozilla-status").unwrap_or_default();
+    let trimmed = mozilla.trim();
+    let flags = if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(u16::from_str_radix(trimmed, 16).map_err(|_| {
+            MimeError::new(
+                "mbox_flags",
+                "Invalid Thunderbird status header; original message retained in the source snapshot.",
+            )
+        })?)
+    } else {
+        return Err(MimeError::new(
+            "mbox_flags",
+            "Invalid Thunderbird status header; original message retained in the source snapshot.",
+        ));
+    };
+
+    let status_hdr = header_value(&headers, "status").unwrap_or_default();
+    let x_status_hdr = header_value(&headers, "x-status").unwrap_or_default();
+    let unread = match flags {
+        Some(v) => (v & 1) == 0,
+        None => !status_hdr.is_empty() && !status_hdr.contains('R'),
+    };
+    let is_starred = match flags {
+        Some(v) => (v & 4) != 0,
+        None => x_status_hdr.contains('F'),
+    };
+    Ok(MboxFlags {
+        unread,
+        is_starred,
+        replied: flags.map(|v| (v & 2) != 0),
+        forwarded: flags.map(|v| (v & 0x1000) != 0),
+        expunged: flags.is_some_and(|v| (v & 8) != 0),
+        partial: flags.is_some_and(|v| (v & 0x400) != 0),
+        original_date: header_value(&headers, "date").unwrap_or_default(),
+    })
+}
+
+pub(crate) fn parse_archive(raw: &[u8], source: &SourceHint) -> Result<ParsedArchive, MimeError> {
+    if raw.is_empty() || raw.len() > RAW_LIMIT {
+        return Err(MimeError::new(
+            "local_archive",
+            "A complete message within the 64 MiB local-copy limit is required.",
+        ));
+    }
+
+    let (head_bytes, body_bytes) = match find_header_divider(raw) {
+        Some((idx, sep_len)) => (&raw[..idx], &raw[idx + sep_len..]),
+        None => (raw, &b""[..]),
+    };
+    let headers = parse_header_list(head_bytes);
+    let content_type =
+        header_value(&headers, "content-type").unwrap_or_else(|| "text/plain".into());
+    let (mime_main, ct_params) = parse_header_value_params(&content_type);
+    if mime_main.starts_with("multipart/") {
+        let Some(boundary) = param_get(&ct_params, "boundary") else {
+            return Err(MimeError::new(
+                "mbox_mime",
+                "MIME could not be safely parsed.",
+            ));
+        };
+        if boundary.is_empty() || boundary.len() > 200 || !has_closing_boundary(raw, boundary) {
+            return Err(MimeError::new(
+                "mbox_mime",
+                "MIME could not be safely parsed.",
+            ));
+        }
+    }
+
+    let mut collector = PartCollector::default();
+    collect_entity(head_bytes, body_bytes, &mut collector, 0);
+
+    let total_attachment_bytes: usize = collector.files.iter().map(|f| f.data.len()).sum();
+    if collector.files.len() > MAX_ATTACHMENTS || total_attachment_bytes > MESSAGE_LIMIT {
+        return Err(MimeError::new(
+            "mbox_mime",
+            "Decoded attachments exceed the import limit (256 files / 32 MiB).",
+        ));
+    }
+
+    let subject = header_value(&headers, "subject")
+        .map(|s| decode_header_text(&s))
+        .unwrap_or_default();
+    let from_raw = header_value(&headers, "from")
+        .map(|s| decode_header_text(&s))
+        .unwrap_or_default();
+    let from_addrs = extract_address_displays(&from_raw);
+    let from = if from_addrs.is_empty() {
+        from_raw.trim().to_owned()
+    } else {
+        from_addrs.join(", ")
+    };
+    let from_address = extract_bare_addresses(&from_raw)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let to = extract_address_displays(
+        &header_value(&headers, "to")
+            .map(|s| decode_header_text(&s))
+            .unwrap_or_default(),
+    );
+    let cc = extract_address_displays(
+        &header_value(&headers, "cc")
+            .map(|s| decode_header_text(&s))
+            .unwrap_or_default(),
+    );
+    let bcc = extract_address_displays(
+        &header_value(&headers, "bcc")
+            .map(|s| decode_header_text(&s))
+            .unwrap_or_default(),
+    );
+    let reply_to = extract_reply_to_entries(
+        &header_value(&headers, "reply-to")
+            .map(|s| decode_header_text(&s))
+            .unwrap_or_default(),
+    );
+    let recipient_headers = build_recipient_headers(&headers, &reply_to);
+
+    let raw_date = header_value(&headers, "date").unwrap_or_default();
+    let parsed_date = parse_rfc2822_date_to_utc(&raw_date);
+    let (date, date_source, sort_ts) = if let Some((iso, ms)) = parsed_date {
+        (Some(iso), "header".to_owned(), ms)
+    } else if let Some(src_date) = &source.date {
+        let ms = parse_iso8601_utc_ms(src_date).unwrap_or(0);
+        (
+            Some(src_date.clone()),
+            if source.date_source.is_empty() {
+                "unknown".to_owned()
+            } else {
+                source.date_source.clone()
+            },
+            ms,
+        )
+    } else {
+        (
+            None,
+            if source.date_source.is_empty() {
+                "unknown".to_owned()
+            } else {
+                source.date_source.clone()
+            },
+            0,
+        )
+    };
+
+    let message_id = header_value(&headers, "message-id")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let in_reply_to = header_value(&headers, "in-reply-to")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let references = header_value(&headers, "references").unwrap_or_default();
+
+    let text_body = collector.text_parts.join("\n");
+    let html_body = if collector.html_parts.is_empty() {
+        None
+    } else {
+        Some(collector.html_parts.join("\n"))
+    };
+    let snippet: String = text_body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(180)
+        .collect();
+
+    let account_email_lower = source.account_email.trim().to_ascii_lowercase();
+    let to_me = !account_email_lower.is_empty()
+        && to.iter().any(|entry| {
+            extract_bare_addresses(entry)
+                .iter()
+                .any(|addr| addr == &account_email_lower)
+        });
+
+    let attachments_meta: Vec<serde_json::Value> = collector
+        .files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "id": file.id,
+                "filename": file.filename,
+                "mimeType": file.mime_type,
+                "contentId": file.content_id,
+                "isInlineFromApi": file.is_inline_from_api,
+                "size": file.data.len(),
+            })
+        })
+        .collect();
+    let has_attachments = collector.files.iter().any(|f| !f.is_inline_from_api);
+
+    let has_text = !text_body.is_empty();
+    let has_html = html_body.is_some();
+    let decoding = serde_json::json!({
+        "version": 1,
+        "lossy": collector.lossy,
+        "unsupported": collector.unsupported,
+        "uncertain": collector.uncertain,
+        "htmlLossy": collector.html_lossy,
+        "textLossy": collector.text_lossy,
+        "textGood": has_text && !collector.text_lossy,
+        "hasText": has_text,
+        "hasHtml": has_html,
+        "ambiguousAlternatives": false,
+        "provenAlternatives": has_text && has_html,
+    });
+
+    let mut info = serde_json::json!({
+        "subject": subject,
+        "from": from,
+        "fromAddress": from_address,
+        "to": to,
+        "cc": cc,
+        "bcc": bcc,
+        "replyTo": reply_to,
+        "recipientHeaders": recipient_headers,
+        "messageId": message_id,
+        "inReplyTo": in_reply_to,
+        "date": date,
+        "dateSource": date_source,
+        "listSortTs": sort_ts,
+        "snippet": snippet,
+        "attachments": attachments_meta,
+        "hasAttachments": has_attachments,
+        "isDraft": false,
+        "platform": "local",
+        "isLocal": true,
+        "bodyComplete": true,
+        "hasBody": true,
+        "bodyWarning": "",
+        "replied": source.replied,
+        "forwarded": source.forwarded,
+        "originalAccountEmail": source.account_email,
+        "originalFolder": source.folder_id,
+        "toMe": to_me,
+        "decoding": decoding,
+        "originalDate": raw_date,
+        "references": references,
+    });
+    if source.imported_from_mbox {
+        info["importedFromMbox"] = serde_json::Value::Bool(true);
+    }
+    let body = serde_json::json!({
+        "htmlBody": html_body,
+        "textBody": text_body,
+    });
+
+    Ok(ParsedArchive {
+        raw: raw.to_vec(),
+        info,
+        body,
+        files: collector.files,
+        sort_ts,
+    })
+}
+
+/// Frames a body into canonical Mboxrd output matching `morrow-mboxrd-frame` and `mbox-export.js`.
+pub(crate) fn frame_mboxrd_message(raw: &[u8]) -> Option<Vec<u8>> {
+    let (body_start, _) = find_header_divider(raw)?;
+    let (_, sep_len) =
+        find_header_divider(&raw[body_start..body_start + 4.min(raw.len() - body_start)])?;
+    let divider_end = body_start + sep_len;
+    if !raw.ends_with(b"\n") {
+        return None;
+    }
+    let header_and_sep = &raw[..divider_end];
+    let body = &raw[divider_end..];
+    let framed_body = escape_mboxrd_body(body);
+    let mut out =
+        Vec::with_capacity(ENVELOPE_LINE.len() + header_and_sep.len() + framed_body.len());
+    out.extend_from_slice(ENVELOPE_LINE);
+    out.extend_from_slice(header_and_sep);
+    out.extend_from_slice(&framed_body);
+    Some(out)
+}
+
+pub(crate) fn escape_mboxrd_body(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut cursor = 0;
+    while cursor < body.len() {
+        let end = match body[cursor..].iter().position(|&b| b == b'\n') {
+            Some(rel) => cursor + rel + 1,
+            None => body.len(),
+        };
+        let line = &body[cursor..end];
+        let quotes = line.iter().take_while(|&&b| b == b'>').count();
+        if line[quotes..].starts_with(b"From ") {
+            out.push(b'>');
+        }
+        out.extend_from_slice(line);
+        cursor = end;
+    }
+    out
+}
+
+pub(crate) fn find_header_divider(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'\n' && bytes[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < bytes.len()
+            && bytes[i] == b'\r'
+            && bytes[i + 1] == b'\n'
+            && bytes[i + 2] == b'\r'
+            && bytes[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_closing_boundary(raw: &[u8], boundary: &str) -> bool {
+    let marker = format!("--{boundary}--");
+    let needle = marker.as_bytes();
+    if needle.is_empty() || raw.len() < needle.len() {
+        return false;
+    }
+    let mut offset = 0;
+    while offset + needle.len() <= raw.len() {
+        if &raw[offset..offset + needle.len()] == needle {
+            let line_start = offset == 0 || raw[offset - 1] == b'\n';
+            let after = offset + needle.len();
+            let line_end = after == raw.len() || matches!(raw[after], b'\r' | b'\n' | b' ' | b'\t');
+            if line_start && line_end {
+                return true;
+            }
+        }
+        offset += 1;
+    }
+    false
+}
+
+#[derive(Default)]
+struct PartCollector {
+    text_parts: Vec<String>,
+    html_parts: Vec<String>,
+    files: Vec<ParsedAttachment>,
+    lossy: bool,
+    unsupported: bool,
+    uncertain: bool,
+    html_lossy: bool,
+    text_lossy: bool,
+}
+
+fn collect_entity(
+    head_bytes: &[u8],
+    body_bytes: &[u8],
+    collector: &mut PartCollector,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let headers = parse_header_list(head_bytes);
+    let content_type =
+        header_value(&headers, "content-type").unwrap_or_else(|| "text/plain".into());
+    let (mime_type, ct_params) = parse_header_value_params(&content_type);
+    if mime_type.starts_with("multipart/") {
+        if let Some(boundary) = param_get(&ct_params, "boundary") {
+            for part in split_multipart(body_bytes, boundary) {
+                let (part_head, part_body) = match find_header_divider(part) {
+                    Some((idx, sep_len)) => (&part[..idx], &part[idx + sep_len..]),
+                    None => (part, &b""[..]),
+                };
+                collect_entity(part_head, part_body, collector, depth + 1);
+            }
+            return;
+        }
+    }
+
+    let encoding = header_value(&headers, "content-transfer-encoding")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let decoded = match encoding.as_str() {
+        "base64" => decode_base64(body_bytes),
+        "quoted-printable" => decode_quoted_printable(body_bytes),
+        _ => body_bytes.to_vec(),
+    };
+
+    let disposition = header_value(&headers, "content-disposition").unwrap_or_default();
+    let (disp_kind, disp_params) = parse_header_value_params(&disposition);
+    let content_id = header_value(&headers, "content-id")
+        .map(|s| s.trim().trim_matches(|c| c == '<' || c == '>').to_owned())
+        .filter(|s| !s.is_empty());
+    let filename = param_get(&disp_params, "filename")
+        .or_else(|| param_get(&ct_params, "name"))
+        .map(decode_header_text)
+        .filter(|s| !s.is_empty());
+
+    let is_attachment = disp_kind == "attachment"
+        || filename.is_some()
+        || (disp_kind == "inline" && content_id.is_some())
+        || (!matches!(mime_type.as_str(), "text/plain" | "text/html")
+            && !mime_type.starts_with("multipart/"));
+
+    if is_attachment {
+        if collector.files.len() < MAX_ATTACHMENTS {
+            collector.files.push(ParsedAttachment {
+                id: format!("local-attachment:{}", new_uuid()),
+                filename: filename.unwrap_or_else(|| "attachment".to_owned()),
+                mime_type,
+                is_inline_from_api: content_id.is_some() && disp_kind == "inline",
+                content_id,
+                data: decoded,
+            });
+        }
+        return;
+    }
+
+    let charset = param_get(&ct_params, "charset").unwrap_or("utf-8");
+    let (text, lossy, unsupported, uncertain) = decode_charset(&decoded, charset);
+    collector.lossy |= lossy;
+    collector.unsupported |= unsupported;
+    collector.uncertain |= uncertain;
+    if mime_type == "text/html" {
+        collector.html_lossy |= lossy;
+        collector.html_parts.push(text);
+    } else {
+        collector.text_lossy |= lossy;
+        collector.text_parts.push(text);
+    }
+}
+
+fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+    let mut parts = Vec::new();
+    let mut boundaries = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let line_end = body[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(body.len(), |rel| pos + rel + 1);
+        let mut trimmed = &body[pos..line_end];
+        trimmed = trimmed.strip_suffix(b"\n").unwrap_or(trimmed);
+        trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if trimmed == delim_bytes {
+            boundaries.push((pos, line_end, false));
+        } else if trimmed.starts_with(delim_bytes)
+            && trimmed[delim_bytes.len()..].starts_with(b"--")
+            && trimmed[delim_bytes.len() + 2..]
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t'))
+        {
+            boundaries.push((pos, line_end, true));
+        }
+        pos = line_end;
+    }
+
+    for i in 0..boundaries.len() {
+        let (_, start, is_end) = boundaries[i];
+        if is_end || i + 1 >= boundaries.len() {
+            break;
+        }
+        let (mut end, _, _) = boundaries[i + 1];
+        if end >= 2 && &body[end - 2..end] == b"\r\n" {
+            end -= 2;
+        } else if end >= 1 && body[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if start <= end {
+            parts.push(&body[start..end]);
+        }
+    }
+    parts
+}
+
+fn parse_header_list(head: &[u8]) -> Vec<(String, String)> {
+    let raw = decode_latin1(head);
+    let unfolded = unfold_headers(&raw);
+    let mut headers = Vec::new();
+    for line in split_crlf_or_lf(&unfolded) {
+        if let Some((name, value)) = line.split_once(':') {
+            let trimmed_name = name.trim().to_ascii_lowercase();
+            if !trimmed_name.is_empty() {
+                headers.push((trimmed_name, value.trim().to_owned()));
+            }
+        }
+    }
+    headers
+}
+
+fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
+}
+
+fn parse_header_value_params(input: &str) -> (String, Vec<(String, String)>) {
+    let mut segments = split_semicolon_unquoted(input);
+    let main = segments
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mut params = Vec::new();
+    for seg in segments {
+        if let Some((k, v)) = seg.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().trim_matches('"').to_owned();
+            if !key.is_empty() {
+                params.push((key, val));
+            }
+        }
+    }
+    (main, params)
+}
+
+fn param_get<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn split_semicolon_unquoted(input: &str) -> impl Iterator<Item = &str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ';' && !in_quotes {
+            out.push(&input[start..idx]);
+            start = idx + 1;
+        }
+    }
+    out.push(&input[start..]);
+    out.into_iter()
+}
+
+fn decode_latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+fn unfold_headers(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' {
+            let mut j = i + 2;
+            if j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                    j += 1;
+                }
+                out.push(' ');
+                i = j;
+                continue;
+            }
+        } else if chars[i] == '\n' {
+            let mut j = i + 1;
+            if j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                    j += 1;
+                }
+                out.push(' ');
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn split_crlf_or_lf(s: &str) -> Vec<&str> {
+    s.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+fn decode_header_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("=?") {
+        let prefix = &rest[..start];
+        let after_start = &rest[start + 2..];
+        let Some(q1) = after_start.find('?') else {
+            out.push_str(&rest[..start + 2]);
+            rest = after_start;
+            continue;
+        };
+        let charset = &after_start[..q1];
+        let after_q1 = &after_start[q1 + 1..];
+        let Some(q2) = after_q1.find('?') else {
+            out.push_str(&rest[..start + 2]);
+            rest = after_start;
+            continue;
+        };
+        let enc = &after_q1[..q2];
+        let after_q2 = &after_q1[q2 + 1..];
+        let Some(end) = after_q2.find("?=") else {
+            out.push_str(&rest[..start + 2]);
+            rest = after_start;
+            continue;
+        };
+        let encoded_payload = &after_q2[..end];
+        if !prefix.trim().is_empty() || !out.ends_with_decoded_word_boundary() {
+            out.push_str(prefix);
+        }
+        let decoded_bytes = match enc.to_ascii_uppercase().as_str() {
+            "B" => decode_base64(encoded_payload.as_bytes()),
+            "Q" => decode_q_encoding(encoded_payload.as_bytes()),
+            _ => encoded_payload.as_bytes().to_vec(),
+        };
+        let (text, _, _, _) = decode_charset(&decoded_bytes, charset);
+        out.push_str(&text);
+        rest = &after_q2[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+trait DecodedWordExt {
+    fn ends_with_decoded_word_boundary(&self) -> bool;
+}
+
+impl DecodedWordExt for String {
+    fn ends_with_decoded_word_boundary(&self) -> bool {
+        self.is_empty() || self.ends_with(' ') || self.ends_with('\t')
+    }
+}
+
+fn decode_q_encoding(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        match input[i] {
+            b'_' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'=' if i + 2 < input.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'=');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'=' {
+            if i + 2 < input.len() && input[i + 1] == b'\r' && input[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+            if i + 1 < input.len() && input[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < input.len() {
+                if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_base64(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in input {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => continue,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_charset(bytes: &[u8], charset: &str) -> (String, bool, bool, bool) {
+    let norm = charset.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "utf-8" | "utf8" | "us-ascii" | "ascii" => match std::str::from_utf8(bytes) {
+            Ok(s) => (s.to_owned(), false, false, false),
+            Err(_) => (
+                String::from_utf8_lossy(bytes).into_owned(),
+                true,
+                false,
+                false,
+            ),
+        },
+        "iso-8859-1" | "latin1" | "latin-1" | "iso_8859-1" => {
+            (decode_latin1(bytes), false, false, false)
+        }
+        "windows-1252" | "cp1252" => (decode_windows_1252(bytes), false, false, false),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(s) => (s.to_owned(), false, true, false),
+            Err(_) => (
+                String::from_utf8_lossy(bytes).into_owned(),
+                true,
+                true,
+                false,
+            ),
+        },
+    }
+}
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    const TABLE: [char; 32] = [
+        '€', '\u{0081}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{008d}', 'Ž',
+        '\u{008f}', '\u{0090}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ',
+        '\u{009d}', 'ž', 'Ÿ',
+    ];
+    bytes
+        .iter()
+        .map(|&b| {
+            if (0x80..=0x9f).contains(&b) {
+                TABLE[(b - 0x80) as usize]
+            } else {
+                char::from(b)
+            }
+        })
+        .collect()
+}
+
+fn split_mailbox_items(raw: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut in_angle = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '<' && !in_quotes {
+            in_angle += 1;
+        } else if ch == '>' && !in_quotes {
+            in_angle = in_angle.saturating_sub(1);
+        } else if ch == ',' && !in_quotes && in_angle == 0 {
+            items.push(&raw[start..idx]);
+            start = idx + 1;
+        }
+    }
+    items.push(&raw[start..]);
+    items
+}
+
+fn parse_mailbox_item(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if lt < gt {
+            let addr = trimmed[lt + 1..gt].trim().to_ascii_lowercase();
+            if is_valid_email(&addr) {
+                let name = trimmed[..lt]
+                    .trim()
+                    .trim_matches('"')
+                    .replace(|c: char| c.is_control(), " ")
+                    .trim()
+                    .to_owned();
+                return Some((name, addr));
+            }
+        }
+    }
+    let addr = trimmed
+        .trim_matches(|c| matches!(c, '<' | '>' | '"' | ' '))
+        .to_ascii_lowercase();
+    is_valid_email(&addr).then(|| (String::new(), addr))
+}
+
+fn is_valid_email(addr: &str) -> bool {
+    let Some((local, domain)) = addr.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !addr.chars().any(char::is_whitespace)
+}
+
+fn extract_address_displays(raw: &str) -> Vec<String> {
+    split_mailbox_items(raw)
+        .into_iter()
+        .filter_map(parse_mailbox_item)
+        .map(|(name, addr)| {
+            if name.is_empty() {
+                addr
+            } else {
+                format!("{name} <{addr}>")
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn extract_bare_addresses(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in split_mailbox_items(raw) {
+        if let Some((_, addr)) = parse_mailbox_item(item) {
+            if seen.insert(addr.clone()) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+fn extract_reply_to_entries(raw: &str) -> Vec<serde_json::Value> {
+    split_mailbox_items(raw)
+        .into_iter()
+        .filter_map(parse_mailbox_item)
+        .take(100)
+        .map(|(name, address)| serde_json::json!({ "address": address, "name": name }))
+        .collect()
+}
+
+fn build_recipient_headers(
+    headers: &[(String, String)],
+    reply_to: &[serde_json::Value],
+) -> serde_json::Value {
+    let mut original_to = Vec::new();
+    let mut delivered_to = Vec::new();
+    let mut envelope_to = Vec::new();
+    for (k, v) in headers {
+        match k.as_str() {
+            "x-original-to" => original_to.extend(extract_bare_addresses(v)),
+            "delivered-to" => delivered_to.extend(extract_bare_addresses(v)),
+            "envelope-to" | "x-envelope-to" => envelope_to.extend(extract_bare_addresses(v)),
+            "received" => {
+                if let Some(idx) = v.to_ascii_lowercase().find(" for ") {
+                    let after = v[idx + 5..].trim_start();
+                    let token = after.split(';').next().unwrap_or("").trim();
+                    envelope_to.extend(extract_bare_addresses(token));
+                }
+            }
+            _ => {}
+        }
+    }
+    let dedup = |items: Vec<String>| -> Vec<String> {
+        let mut seen = HashSet::new();
+        items
+            .into_iter()
+            .filter(|item| seen.insert(item.clone()))
+            .take(100)
+            .collect()
+    };
+    serde_json::json!({
+        "originalTo": dedup(original_to),
+        "deliveredTo": dedup(delivered_to),
+        "envelopeTo": dedup(envelope_to),
+        "replyTo": reply_to,
+    })
+}
+
+pub(crate) fn parse_rfc2822_date_to_utc(raw: &str) -> Option<(String, i64)> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(ms) = parse_iso8601_utc_ms(cleaned) {
+        return Some((format_unix_ms_iso(ms), ms));
+    }
+    // Strip optional "Day," prefix
+    let without_day = match cleaned.split_once(',') {
+        Some((day, rest))
+            if day.trim().len() <= 3 && day.trim().chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            rest.trim()
+        }
+        _ => cleaned,
+    };
+    let parts: Vec<&str> = without_day.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1u32,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut year: i32 = parts[2].parse().ok()?;
+    if (0..=49).contains(&year) {
+        year += 2000;
+    } else if (50..=99).contains(&year) {
+        year += 1900;
+    }
+    let time_parts: Vec<&str> = parts[3].split(':').collect();
+    if time_parts.len() < 2 || time_parts.len() > 3 {
+        return None;
+    }
+    let hour: i64 = time_parts[0].parse().ok()?;
+    let minute: i64 = time_parts[1].parse().ok()?;
+    let second: i64 = if time_parts.len() == 3 {
+        time_parts[2].parse().ok()?
+    } else {
+        0
+    };
+    if !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let tz_offset_secs = parts.get(4).and_then(|tz| parse_tz_offset(tz)).unwrap_or(0);
+    let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day))?;
+    let unix_secs = days * 86_400 + hour * 3600 + minute * 60 + second.min(59) - tz_offset_secs;
+    let ms = unix_secs * 1000;
+    Some((format_unix_ms_iso(ms), ms))
+}
+
+fn parse_tz_offset(tz: &str) -> Option<i64> {
+    let t = tz.trim();
+    if matches!(t.to_ascii_uppercase().as_str(), "UTC" | "GMT" | "Z" | "UT") {
+        return Some(0);
+    }
+    if t.len() == 5 && (t.starts_with('+') || t.starts_with('-')) {
+        let sign = if t.starts_with('-') { -1i64 } else { 1i64 };
+        let hh: i64 = t[1..3].parse().ok()?;
+        let mm: i64 = t[3..5].parse().ok()?;
+        if hh <= 23 && mm <= 59 {
+            return Some(sign * (hh * 3600 + mm * 60));
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let date_time = s.strip_suffix('Z').unwrap_or(s);
+    let (date_part, time_part) = date_time.split_once('T')?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() {
+        return None;
+    }
+    let (hms, frac_ms) = match time_part.split_once('.') {
+        Some((l, r)) => {
+            let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
+            let ms = match digits.len() {
+                0 => 0,
+                1 => digits.parse::<i64>().ok()? * 100,
+                2 => digits.parse::<i64>().ok()? * 10,
+                _ => digits[..3].parse::<i64>().ok()?,
+            };
+            (l, ms)
+        }
+        None => (time_part, 0),
+    };
+    let mut t = hms.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let second: i64 = t.next()?.parse().ok()?;
+    let days = days_from_civil(year, month, day)?;
+    Some((days * 86_400 + hour * 3600 + minute * 60 + second) * 1000 + frac_ms)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+pub(crate) fn format_unix_ms_iso(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let sub_ms = ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{sub_ms:03}Z")
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}

@@ -258,6 +258,7 @@ async function listenTcp(onConn) {
 }
 
 function handleSmtp(socket, dropAfterDot) {
+  socket.on("error", () => {});
   socket.write("220 loopback.local ESMTP\r\n");
   let buf = "";
   let inData = false;
@@ -288,6 +289,7 @@ function handleSmtp(socket, dropAfterDot) {
 }
 
 function handleImap(socket, dropAfterLiteral) {
+  socket.on("error", () => {});
   socket.write("* OK loopback IMAP4rev1 ready\r\n");
   let buf = Buffer.alloc(0);
   let needLiteral = 0;
@@ -319,6 +321,7 @@ function handleImap(socket, dropAfterLiteral) {
 }
 
 function handleManageSieve(socket, conflict) {
+  socket.on("error", () => {});
   socket.write("\"IMPLEMENTATION\" \"MorrowLoopback\"\r\n\"STARTTLS\"\r\nOK\r\n");
   let buf = Buffer.alloc(0);
   let needLiteral = 0;
@@ -433,7 +436,16 @@ async function main() {
     assert.equal(result.data.length, cases.length);
     cases.forEach(({ label, expected }, index) => assert.deepEqual(result.data[index], expected, label));
     await checkSec07Loopback(binary);
-    console.log(`rust-mail-rules-ok (${cases.length} synthetic cases + SEC-07 127.0.0.1:0 loopback)`);
+    const rulesManifest = path.join(root, "rust/mail-rules/Cargo.toml");
+    run("cargo", ["test", "--offline", "--locked", "--manifest-path", rulesManifest, "--lib"]);
+    const rulesIpcSrc = fs.readFileSync(path.join(root, "rust/mail-rules/src/ipc.rs"), "utf8");
+    for (const ch of [
+      "mail:vacationGet", "mail:vacationPut", "mail:listInboxRules",
+      "mail:saveInboxRule", "mail:deleteInboxRule",
+    ]) {
+      assert.ok(rulesIpcSrc.includes(`"${ch}"`), `mail-rules ipc.rs missing channel ${ch}`);
+    }
+    console.log(`rust-mail-rules-ok (${cases.length} synthetic cases + SEC-07 127.0.0.1:0 loopback + 5 B4-2 IPC channels)`);
   } finally {
     fs.rmSync(profile, { recursive: true, force: true });
   }

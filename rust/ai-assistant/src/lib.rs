@@ -3,6 +3,12 @@
 pub mod ipc;
 
 mod agent;
+mod agent_handlers;
+mod brain_handlers;
+mod consent_client;
+mod learning;
+mod mailbox;
+mod store;
 mod timeline;
 
 pub use agent::normalize_skill_result;

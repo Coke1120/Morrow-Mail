@@ -1,0 +1,196 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Write};
+
+use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
+
+use crate::{Error, FILE_BYTES, ZIP_BYTES};
+
+const NAME_LIMIT: usize = 120;
+const MAX_ENTRIES: usize = u16::MAX as usize;
+
+pub struct ZipPart {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+fn forbidden(c: char) -> bool {
+    c <= '\u{1f}' || r#"\/:*?"<>|"#.contains(c)
+}
+
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        upper.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    })
+}
+
+fn clip_utf16(text: &str, units: usize) -> String {
+    String::from_utf16_lossy(&text.encode_utf16().take(units).collect::<Vec<_>>())
+}
+
+pub fn safe_zip_name(
+    raw: &str,
+    used: &mut HashSet<String>,
+    next: &mut HashMap<String, usize>,
+) -> String {
+    let raw_base = raw
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
+    let cleaned: String = raw_base
+        .chars()
+        .filter(|&c| c > '\u{1f}')
+        .map(|c| if forbidden(c) { '_' } else { c })
+        .collect();
+    let mut base = cleaned
+        .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .trim_end_matches([' ', '.'])
+        .to_owned();
+    if base.is_empty() {
+        base = "attachment".into();
+    }
+    if is_windows_device(&base) {
+        base.insert(0, '_');
+    }
+    if base.encode_utf16().count() > NAME_LIMIT {
+        let ext = base
+            .rfind('.')
+            .filter(|&dot| dot > 0)
+            .map_or("", |dot| &base[dot..]);
+        let ext = if ext.encode_utf16().count() <= 16 {
+            ext
+        } else {
+            ""
+        };
+        base = format!(
+            "{}{ext}",
+            clip_utf16(&base, NAME_LIMIT - ext.encode_utf16().count())
+        );
+        base.truncate(base.trim_end_matches([' ', '.']).len());
+        if base.is_empty() {
+            base = "attachment".into();
+        }
+        if is_windows_device(&base) {
+            base.insert(0, '_');
+        }
+    }
+    let key = base.to_lowercase();
+    if used.insert(key.clone()) {
+        return base;
+    }
+    let dot = base.rfind('.').filter(|&dot| dot > 0).unwrap_or(base.len());
+    let (stem, ext) = base.split_at(dot);
+    let index = next.entry(key).or_insert(2);
+    loop {
+        let suffix = format!("-{index}");
+        *index += 1;
+        let remaining = NAME_LIMIT - suffix.len();
+        let ext = clip_utf16(ext, remaining - 1);
+        let stem = clip_utf16(stem, remaining - ext.encode_utf16().count());
+        let mut candidate = format!("{stem}{suffix}{ext}");
+        candidate.truncate(candidate.trim_end_matches([' ', '.']).len());
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+}
+
+pub fn zip_download_name(subject: &str) -> String {
+    let cleaned: String = subject
+        .chars()
+        .map(|c| {
+            if c <= '\u{1f}' || r#"\/:*?"<>|"#.contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = if collapsed.is_empty() || collapsed == "." || collapsed == ".." {
+        "attachments".to_string()
+    } else {
+        let clipped: String = collapsed.chars().take(80).collect();
+        let trimmed = clipped.trim_end_matches(['.', ' ']).trim();
+        if trimmed.is_empty() {
+            "attachments".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    format!("{base}.zip")
+}
+
+pub fn pack_parts(
+    parts: &[ZipPart],
+    mut is_cancelled: impl FnMut() -> bool,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<Vec<u8>, Error> {
+    if parts.len() > MAX_ENTRIES {
+        return Err(Error::new(
+            "too-large",
+            "These attachments are too large to save as one ZIP.",
+        ));
+    }
+    let mut total_uncompressed = 0usize;
+    for part in parts {
+        if part.data.len() > FILE_BYTES {
+            return Err(Error::new(
+                "too-large",
+                "This attachment exceeds the 64 MiB download limit.",
+            ));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(part.data.len());
+        if total_uncompressed > ZIP_BYTES {
+            return Err(Error::new(
+                "too-large",
+                "These files exceed the 128 MiB combined download limit. Save them separately.",
+            ));
+        }
+    }
+
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(6))
+        .last_modified_time(DateTime::default());
+    let mut used = HashSet::new();
+    let mut next = HashMap::new();
+    let total = parts.len();
+    for (idx, part) in parts.iter().enumerate() {
+        if is_cancelled() {
+            return Err(Error::new("cancelled", "cancelled"));
+        }
+        let name = safe_zip_name(&part.name, &mut used, &mut next);
+        archive
+            .start_file(name, options)
+            .map_err(|_| Error::new("attachment", "Failed to create ZIP archive entry."))?;
+        archive
+            .write_all(&part.data)
+            .map_err(|_| Error::new("attachment", "Failed to write ZIP archive entry."))?;
+        on_progress(idx + 1, total);
+    }
+    if is_cancelled() {
+        return Err(Error::new("cancelled", "cancelled"));
+    }
+    let bytes = archive
+        .finish()
+        .map_err(|_| Error::new("attachment", "Failed to finalize ZIP archive."))?
+        .into_inner();
+    if bytes.len() > ZIP_BYTES + 64 * 1024 {
+        return Err(Error::new(
+            "too-large",
+            "These files exceed the combined ZIP limit.",
+        ));
+    }
+    Ok(bytes)
+}

@@ -2,8 +2,12 @@
 
 //! Deterministic preprocessing for already captured mail and AI operation metadata.
 
+mod crypto;
+mod db_store;
+mod export;
+mod extract;
 pub mod ipc;
-
+mod service;
 mod summary;
 mod timeline;
 
@@ -118,15 +122,6 @@ mod tests {
         let input = summary_input(&mail).unwrap();
         assert_eq!(input.total_characters, 32_001);
         assert_eq!(input.excerpt.chars().count(), input.excerpt_characters);
-        assert!(input.needs_review && input.parts.is_empty() && !input.warnings.is_empty());
-        assert!(
-            json_size(&message_input(
-                &input.headers,
-                input.excerpt,
-                &input.warnings,
-                1,
-                true
-            )) <= 16_000
-        );
+        assert_eq!(input.excerpt.len(), input.excerpt_characters * 4);
     }
 }

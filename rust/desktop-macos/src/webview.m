@@ -602,18 +602,34 @@
 - (NSDictionary *)rustReply:(NSDictionary *)request {
     NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     if (!data) return nil;
-    // The Rust parent answers one bounded fixture request per line.
+    // The Rust parent may emit sideband hostAction frames before the final reply line.
     if (fwrite(data.bytes, 1, data.length, stdout) != data.length
         || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) {
         return nil;
     }
-    char *line = NULL;
-    size_t capacity = 0;
-    ssize_t length = getline(&line, &capacity, stdin);
-    NSData *bytes = length > 0 ? [NSData dataWithBytes:line length:(NSUInteger)length] : nil;
-    free(line);
-    id result = bytes ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil] : nil;
-    return [result isKindOfClass:NSDictionary.class] ? result : nil;
+    for (;;) {
+        char *line = NULL;
+        size_t capacity = 0;
+        ssize_t length = getline(&line, &capacity, stdin);
+        NSData *bytes = length > 0 ? [NSData dataWithBytes:line length:(NSUInteger)length] : nil;
+        free(line);
+        if (!bytes) return nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+        if (![parsed isKindOfClass:NSDictionary.class]) return nil;
+        NSDictionary *dict = (NSDictionary *)parsed;
+        if ([dict[@"hostAction"] isEqualToString:@"openExternalUrl"]) {
+            NSString *rawUrl = [dict[@"url"] isKindOfClass:NSString.class] ? dict[@"url"] : nil;
+            if (rawUrl.length && !self.smoke.length) {
+                NSURL *nsUrl = [NSURL URLWithString:rawUrl];
+                if (nsUrl && [nsUrl.scheme.lowercaseString isEqualToString:@"https"]
+                    && nsUrl.host.length && !nsUrl.user && !nsUrl.password) {
+                    [NSWorkspace.sharedWorkspace openURL:nsUrl];
+                }
+            }
+            continue;
+        }
+        return dict;
+    }
 }
 
 - (void)userContentController:(__unused WKUserContentController *)controller
@@ -656,6 +672,11 @@
         if ([action isEqual:@"readClipboard"]) {
             NSDictionary *clip = [self rustReply:@{@"source": @"smokeClipboard"}];
             reply(clip[@"value"] ?: NSNull.null, nil);
+            return;
+        }
+        if ([action isEqual:@"readExternalUrls"]) {
+            NSDictionary *urls = [self rustReply:@{@"source": @"smokeExternalUrls"}];
+            reply(urls[@"value"] ?: @[], nil);
             return;
         }
         if ([action isEqual:@"secretsService"]) {
