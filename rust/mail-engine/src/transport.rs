@@ -2013,8 +2013,31 @@ pub fn list_from_network(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let offset = payload["offset"].as_i64().unwrap_or(0).max(0);
 
     let Some(account) = account_by_id(&db, account_id) else {
-        return ok(list_from_cache(&db, account_id, folder_id, limit, offset));
+        return fail("not-found", "Choose a connected account before syncing.");
     };
+    let cfg = load_google_client(host.profile_dir());
+    let cid = cfg.as_ref().map(|c| c.client_id.as_str());
+    let has_config_and_creds = if account.mail_transport == "gmail_api" {
+        select_secret_key(host, &account, "imap", cid).1.is_some()
+    } else {
+        let overrides = TestLoopbackEndpoints::from_env();
+        let has_host = !account.imap_host.trim().is_empty() || overrides.imap_port.is_some();
+        let has_creds = if account.auth_kind == "oauth2" {
+            select_secret_key(host, &account, "imap", cid).1.is_some()
+        } else {
+            host.read_secret(&account.id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| !s.is_empty())
+        };
+        has_host && has_creds
+    };
+    if !has_config_and_creds {
+        return fail(
+            "auth",
+            "Mailbox credentials or server settings are unavailable.",
+        );
+    }
 
     if is_online() {
         let sync_res = if account.mail_transport == "gmail_api" {

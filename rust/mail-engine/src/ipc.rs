@@ -842,5 +842,36 @@ mod tests {
             );
         }
         assert!(dispatch(&mut host, "mail:send", &json!({})).is_some());
+
+        // Fail-closed behavior on Main with missing accountId or uncredentialed cached account
+        host.window = Window::Main;
+        for (ch, payload) in [
+            ("mail:connectImapSmtp", json!({})),
+            ("mail:addAccount", json!({})),
+            ("mail:listFromNetwork", json!({})),
+            ("mail:send", json!({})),
+        ] {
+            let reply = dispatch(&mut host, ch, &payload).unwrap();
+            assert_eq!(reply["value"]["success"], false, "{ch} must fail closed");
+        }
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES ('syn-live', 'owner@example.invalid', 'owner@example.invalid', 'custom', '', 993, 1, '', 465, 1, 1)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts)
+             VALUES ('m1', 'syn-live', 'INBOX', 1, 1, 't1', 'Cached', '2026-01-01T00:00:00Z', 100)",
+            [],
+        ).unwrap();
+        drop(db);
+        let uncred = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "syn-live", "folderId": "INBOX" }),
+        )
+        .unwrap();
+        assert_eq!(uncred["value"]["success"], false);
     }
 }
