@@ -1036,10 +1036,6 @@ fn perform_oauth_signin(
     .map_err(|e| fail_redacted(&e, "Could not build OAuth authorization URL."))?;
 
     host.diagnostics_note("oauth", "Awaiting loopback OAuth callback");
-    host.emit_event(
-        "mail:oauthAuthorizeUrl",
-        json!({ "provider": provider_str(provider), "purpose": purpose_str(purpose), "url": auth_url }),
-    );
 
     if overrides.oauth_cancel_after_bind {
         let _ = bump_oauth_generation();
@@ -1062,6 +1058,13 @@ fn perform_oauth_signin(
                 None,
             );
         });
+    } else {
+        host.open_external_url(&auth_url).map_err(|_| {
+            fail(
+                "oauth_unavailable",
+                "Could not open the sign-in browser window.",
+            )
+        })?;
     }
 
     let timeout = if simulated_code.is_some() {

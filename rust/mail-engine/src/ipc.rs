@@ -69,11 +69,15 @@ mod tests {
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+    type OpenUrlCb = Box<dyn FnMut(&str) -> Result<(), String>>;
+
     struct TestHost {
         dir: PathBuf,
         secrets: Mutex<HashMap<String, String>>,
         events: Vec<(String, Value)>,
         window: Window,
+        opened_urls: Vec<String>,
+        open_url_cb: Option<OpenUrlCb>,
     }
 
     impl TestHost {
@@ -163,6 +167,8 @@ mod tests {
                 secrets: Mutex::new(HashMap::new()),
                 events: Vec::new(),
                 window: Window::Main,
+                opened_urls: Vec::new(),
+                open_url_cb: None,
             }
         }
     }
@@ -200,6 +206,14 @@ mod tests {
             Ok(self.secrets.lock().unwrap().remove(account).is_some())
         }
         fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn open_external_url(&mut self, url: &str) -> Result<(), String> {
+            self.opened_urls.push(url.to_owned());
+            if let Some(cb) = self.open_url_cb.as_mut() {
+                cb(url)
+            } else {
+                Err("External browser unavailable in stub host".to_owned())
+            }
+        }
     }
 
     #[test]
@@ -873,5 +887,151 @@ mod tests {
         )
         .unwrap();
         assert_eq!(uncred["value"]["success"], false);
+    }
+
+    #[test]
+    fn non_simulated_oauth_calls_open_external_url_before_wait() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _cleanup = EnvGuard;
+
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({
+                "installed": {
+                    "client_id": "open-url-cid.apps.googleusercontent.com",
+                    "client_secret": "open-url-csec"
+                }
+            })
+            .to_string(),
+        );
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+
+        // 1. When host.open_external_url fails, fail-closed immediately without 120s wait.
+        let mut host = TestHost::new("open-url");
+        let unavailable = dispatch(
+            &mut host,
+            "mail:addAccount",
+            &json!({ "provider": "google" }),
+        )
+        .unwrap();
+        assert_eq!(unavailable["value"]["success"], false);
+        assert_eq!(unavailable["value"]["error"]["code"], "oauth_unavailable");
+        assert_eq!(host.opened_urls.len(), 1);
+        assert!(host.opened_urls[0].starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+        assert!(
+            !host
+                .events
+                .iter()
+                .any(|(ch, _)| ch == "mail:oauthAuthorizeUrl"),
+            "sensitive OAuth URL must not be emitted on event bus"
+        );
+
+        // 2. When host.open_external_url launches and redirects back, loopback completes.
+        let token_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let token_port = token_srv.local_addr().unwrap().port();
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+
+        let t_handle = thread::spawn(move || {
+            let (mut s, _) = token_srv.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                reader.read_exact(&mut buf).unwrap();
+            }
+            assert!(String::from_utf8_lossy(&buf).contains("code=live-open-url"));
+            let body = json!({
+                "access_token": "g-open-access",
+                "refresh_token": "g-open-rt",
+                "expires_in": 3600,
+                "scope": "openid email https://mail.google.com/"
+            })
+            .to_string();
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        });
+        let a_handle = thread::spawn(move || {
+            let (mut s, _) = api_srv.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let body = r#"{"email":"browser@gmail.com","name":"Browser User"}"#;
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "tokenPort": token_port, "apiPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
+        host.open_url_cb = Some(Box::new(|raw_url| {
+            let parsed = url::Url::parse(raw_url).map_err(|e| e.to_string())?;
+            let mut redirect_uri = None;
+            let mut state = None;
+            for (k, v) in parsed.query_pairs() {
+                if k == "redirect_uri" {
+                    redirect_uri = Some(v.into_owned());
+                } else if k == "state" {
+                    state = Some(v.into_owned());
+                }
+            }
+            let redirect = url::Url::parse(&redirect_uri.ok_or("missing redirect_uri")?)
+                .map_err(|e| e.to_string())?;
+            let port = redirect.port().ok_or("missing loopback port")?;
+            let path = redirect.path().to_owned();
+            let state = state.ok_or("missing state")?;
+            thread::spawn(move || {
+                let _ = morrow_mail_client::oauth_flow::loopback_http_request(
+                    port,
+                    "GET",
+                    &format!("{path}?code=live-open-url&state={state}"),
+                    &[],
+                    None,
+                );
+            });
+            Ok(())
+        }));
+
+        let ok_res = dispatch(
+            &mut host,
+            "mail:addAccount",
+            &json!({ "provider": "google" }),
+        )
+        .unwrap();
+        assert_eq!(ok_res["value"]["success"], true);
+        assert_eq!(ok_res["value"]["data"]["email"], "browser@gmail.com");
+        assert_eq!(host.opened_urls.len(), 2);
+
+        t_handle.join().unwrap();
+        a_handle.join().unwrap();
     }
 }
