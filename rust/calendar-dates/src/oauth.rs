@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::{BufRead, BufReader, Write as _},
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Read as _, Write as _},
     net::{Ipv4Addr, TcpListener},
     path::Path,
     sync::{Mutex, OnceLock},
@@ -335,11 +335,164 @@ pub fn parse_google_desktop_json(raw: &str) -> Result<GoogleClientCredentials, A
     })
 }
 
+const MAX_GOOGLE_OAUTH_FILE_BYTES: usize = 64 * 1024;
+const MAX_OAUTH_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CALLBACK_REQUEST_LINE_BYTES: usize = 8 * 1024;
+const MAX_CALLBACK_HEADER_LINES: usize = 64;
+const MAX_CALLBACK_HEADERS_BYTES: usize = 16 * 1024;
+
+pub(crate) enum BoundedBodyError {
+    TooLarge,
+    Transport,
+}
+
+/// Streams a `reqwest::Response` in chunks while enforcing `max_bytes` before allocation.
+pub(crate) async fn read_bounded_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(BoundedBodyError::TooLarge);
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| BoundedBodyError::Transport)?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedBodyError::TooLarge);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn is_regular_non_link_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > MAX_GOOGLE_OAUTH_FILE_BYTES as u64
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads a small regular config file without following symlinks, junctions, or hardlinks (`nlink == 1`).
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "OAuth config must be a bounded regular file.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if lmeta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OAuth config must not have multiple hardlinks.",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OAuth config must not be a reparse point.",
+            ));
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000); // O_NOFOLLOW
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0o100000); // O_NOFOLLOW
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() || fmeta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "OAuth config must be a bounded regular file.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() || fmeta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OAuth config changed or has multiple hardlinks.",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OAuth config must not be a reparse point.",
+            ));
+        }
+    }
+
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "OAuth config exceeded size limit.",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 pub fn load_google_client(profile_dir: Option<&Path>) -> Option<GoogleClientCredentials> {
     if let Ok(file) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
         let trimmed = file.trim();
         if !trimmed.is_empty() {
-            let raw = fs::read_to_string(trimmed).ok()?;
+            let raw =
+                read_bounded_regular_file(Path::new(trimmed), MAX_GOOGLE_OAUTH_FILE_BYTES).ok()?;
             return parse_google_desktop_json(&raw).ok();
         }
     }
@@ -353,7 +506,7 @@ pub fn load_google_client(profile_dir: Option<&Path>) -> Option<GoogleClientCred
     }
     if let Some(dir) = profile_dir {
         let imported = dir.join("google-oauth.json");
-        if let Ok(raw) = fs::read_to_string(imported) {
+        if let Ok(raw) = read_bounded_regular_file(&imported, MAX_GOOGLE_OAUTH_FILE_BYTES) {
             return parse_google_desktop_json(&raw).ok();
         }
     }
@@ -362,12 +515,12 @@ pub fn load_google_client(profile_dir: Option<&Path>) -> Option<GoogleClientCred
 
 pub fn google_oauth_status(profile_dir: Option<&Path>) -> GoogleOauthStatus {
     let imported = profile_dir
-        .map(|dir| dir.join("google-oauth.json").is_file())
+        .map(|dir| is_regular_non_link_file(&dir.join("google-oauth.json")))
         .unwrap_or(false);
     if let Ok(file) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
         let trimmed = file.trim();
         if !trimmed.is_empty() {
-            let ready = fs::read_to_string(trimmed)
+            let ready = read_bounded_regular_file(Path::new(trimmed), MAX_GOOGLE_OAUTH_FILE_BYTES)
                 .ok()
                 .and_then(|raw| parse_google_desktop_json(&raw).ok())
                 .is_some();
@@ -393,8 +546,8 @@ pub fn google_oauth_status(profile_dir: Option<&Path>) -> GoogleOauthStatus {
     }
     if let Some(dir) = profile_dir {
         let path = dir.join("google-oauth.json");
-        if path.exists() {
-            let ready = fs::read_to_string(path)
+        if fs::symlink_metadata(&path).is_ok() {
+            let ready = read_bounded_regular_file(&path, MAX_GOOGLE_OAUTH_FILE_BYTES)
                 .ok()
                 .and_then(|raw| parse_google_desktop_json(&raw).ok())
                 .is_some();
@@ -1142,7 +1295,10 @@ pub fn exchange_refresh_token(
                 ApiError::new("provider", "Could not refresh OAuth access token.").retryable(true)
             })?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let bytes = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok::<_, ApiError>((status, text))
     })??;
     let json: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
@@ -1216,10 +1372,34 @@ pub fn random_token_hex(bytes: usize) -> Result<String, ApiError> {
     Ok(out)
 }
 
+#[cfg(any(not(unix), test))]
+fn fill_random_via_random_state(dst: &mut [u8]) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut offset = 0usize;
+    let mut counter = 0u64;
+    while offset < dst.len() {
+        let mut seed_material = Vec::with_capacity(80);
+        for round in 0..8u64 {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u64(counter);
+            hasher.write_u64(round);
+            seed_material.extend_from_slice(&hasher.finish().to_le_bytes());
+        }
+        seed_material.extend_from_slice(&now_epoch_ms().to_le_bytes());
+        seed_material.extend_from_slice(&std::process::id().to_le_bytes());
+        let digest = sha256(&seed_material);
+        let take = (dst.len() - offset).min(digest.len());
+        dst[offset..offset + take].copy_from_slice(&digest[..take]);
+        offset += take;
+        counter = counter.wrapping_add(1);
+    }
+}
+
 fn fill_os_random(dst: &mut [u8]) -> Result<(), ApiError> {
     #[cfg(unix)]
     {
-        use std::io::Read as _;
         let mut f = fs::File::open("/dev/urandom")
             .map_err(|_| ApiError::new("oauth", "Could not initialize OAuth entropy."))?;
         f.read_exact(dst)
@@ -1228,18 +1408,7 @@ fn fill_os_random(dst: &mut [u8]) -> Result<(), ApiError> {
     }
     #[cfg(not(unix))]
     {
-        // Deterministic-free fallback mixing high-resolution clock & process/thread counters.
-        let mut seed = u64::try_from(now_epoch_ms().max(1)).unwrap_or(1)
-            ^ (u64::from(std::process::id()) << 32);
-        for chunk in dst.chunks_mut(8) {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let bytes = seed.to_le_bytes();
-            for (d, s) in chunk.iter_mut().zip(bytes.iter()) {
-                *d = *s;
-            }
-        }
+        fill_random_via_random_state(dst);
         Ok(())
     }
 }
@@ -1568,7 +1737,10 @@ pub fn connect_calendar_pkce(
             .await
             .map_err(|_| ApiError::new("oauth", "Could not exchange OAuth authorization code."))?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let bytes = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok::<_, ApiError>((status, text))
     })??;
     let token_json: Value = serde_json::from_str(&token_body).unwrap_or(Value::Null);
@@ -1622,7 +1794,10 @@ pub fn connect_calendar_pkce(
             .await
             .map_err(|_| ApiError::new("oauth", "Could not verify the signed-in account email."))?;
         let ok = resp.status().is_success();
-        let text = resp.text().await.unwrap_or_default();
+        let bytes = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok::<_, ApiError>((ok, text))
     })??;
     if !prof_ok {
@@ -1754,28 +1929,130 @@ pub fn connect_calendar_pkce(
     Ok(verdict)
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<&std::net::TcpStream>,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take(max_bytes as u64 + 1);
+    let n = limited.read_until(b'\n', &mut buf).ok()?;
+    if n == 0 || buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn valid_loopback_host_header(host: &str, expected_port: u16) -> bool {
+    let expected_localhost = format!("localhost:{expected_port}");
+    let expected_ipv4 = format!("127.0.0.1:{expected_port}");
+    host.eq_ignore_ascii_case(&expected_localhost) || host == expected_ipv4
+}
+
 fn await_loopback_callback(
     listener: TcpListener,
     expected_path: &str,
     expected_state: &str,
 ) -> Result<String, ApiError> {
+    let expected_port = listener
+        .local_addr()
+        .map_err(|_| ApiError::new("oauth", "Could not read OAuth callback port."))?
+        .port();
     listener
         .set_nonblocking(true)
         .map_err(|_| ApiError::new("oauth", "Could not configure OAuth callback listener."))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(GOOGLE_OAUTH_TIMEOUT_SECS);
     loop {
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((mut stream, peer)) => {
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut reader = BufReader::new(&stream);
-                let mut request_line = String::new();
-                if reader.read_line(&mut request_line).is_err() {
+                let Some(request_line) =
+                    read_bounded_line(&mut reader, MAX_CALLBACK_REQUEST_LINE_BYTES)
+                else {
+                    continue;
+                };
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let raw_target = parts.next().unwrap_or("");
+                let version = parts.next().unwrap_or("");
+                if parts.next().is_some()
+                    || !version.starts_with("HTTP/1.")
+                    || !raw_target.starts_with('/')
+                {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nBad request",
+                    );
                     continue;
                 }
-                let raw_target = request_line.split_whitespace().nth(1).unwrap_or("/");
-                let parsed = Url::parse(&format!("http://127.0.0.1{raw_target}"))
-                    .map_err(|_| ApiError::new("oauth", "Invalid OAuth callback."))?;
+                if method != "GET" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nMethod not allowed",
+                    );
+                    continue;
+                }
+
+                let mut host_header: Option<String> = None;
+                let mut duplicate_host = false;
+                let mut headers_bytes = 0usize;
+                let mut headers_ok = true;
+                for _ in 0..MAX_CALLBACK_HEADER_LINES {
+                    let Some(line) = read_bounded_line(&mut reader, MAX_CALLBACK_HEADERS_BYTES)
+                    else {
+                        headers_ok = false;
+                        break;
+                    };
+                    headers_bytes = headers_bytes.saturating_add(line.len());
+                    if headers_bytes > MAX_CALLBACK_HEADERS_BYTES {
+                        headers_ok = false;
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, val)) = trimmed.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("host") {
+                            if host_header.is_some() {
+                                duplicate_host = true;
+                            } else {
+                                host_header = Some(val.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+                if !headers_ok
+                    || duplicate_host
+                    || !host_header
+                        .as_deref()
+                        .is_some_and(|h| valid_loopback_host_header(h, expected_port))
+                {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nInvalid host",
+                    );
+                    continue;
+                }
+
+                let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{raw_target}")) else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nInvalid callback",
+                    );
+                    continue;
+                };
                 if parsed.path() != expected_path {
                     let _ = stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Not found</h1>",
@@ -1793,10 +2070,10 @@ fn await_loopback_callback(
                         _ => {}
                     }
                 }
-                if state.as_deref() != Some(expected_state)
-                    || err.is_some()
-                    || code.as_deref().is_none_or(str::is_empty)
-                {
+                let state_ok = state
+                    .as_deref()
+                    .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
+                if !state_ok || err.is_some() || code.as_deref().is_none_or(str::is_empty) {
                     let _ = stream.write_all(
                         b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Sign-in not finished</h1><p>You can close this window.</p>",
                     );
@@ -1820,5 +2097,95 @@ fn await_loopback_callback(
                 return Err(ApiError::new("oauth", "OAuth callback failed."));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_state_entropy_produces_distinct_nonzero_slices() {
+        let mut a = [0u8; 48];
+        let mut b = [0u8; 48];
+        fill_random_via_random_state(&mut a);
+        fill_random_via_random_state(&mut b);
+        assert!(a.iter().any(|&x| x != 0));
+        assert!(b.iter().any(|&x| x != 0));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn google_oauth_json_rejects_symlinks_and_oversized_files() {
+        let unique = format!(
+            "morrow-oauth-sec-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid = dir.join("valid.json");
+        fs::write(
+            &valid,
+            "{\"installed\":{\"client_id\":\"cid\",\"client_secret\":\"sec\"}}",
+        )
+        .unwrap();
+        assert!(read_bounded_regular_file(&valid, MAX_GOOGLE_OAUTH_FILE_BYTES).is_ok());
+
+        let oversized = dir.join("big.json");
+        fs::write(&oversized, vec![b'a'; MAX_GOOGLE_OAUTH_FILE_BYTES + 1]).unwrap();
+        assert!(read_bounded_regular_file(&oversized, MAX_GOOGLE_OAUTH_FILE_BYTES).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("google-oauth.json");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert!(read_bounded_regular_file(&link, MAX_GOOGLE_OAUTH_FILE_BYTES).is_err());
+            let status = google_oauth_status(Some(&dir));
+            assert!(!status.imported);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_callback_requires_get_matching_host_and_constant_time_state() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            use std::net::TcpStream;
+            let send = |req: &str| {
+                let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                s.write_all(req.as_bytes()).unwrap();
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                resp
+            };
+            let post_resp = send(&format!(
+                "POST /api/calendar-oauth/google/callback?code=c1&state=expected-state HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+            ));
+            assert!(post_resp.starts_with("HTTP/1.1 405"));
+
+            let bad_host_resp = send(
+                "GET /api/calendar-oauth/google/callback?code=c1&state=expected-state HTTP/1.1\r\nHost: evil.example:1234\r\nConnection: close\r\n\r\n",
+            );
+            assert!(bad_host_resp.starts_with("HTTP/1.1 400"));
+
+            let ok_resp = send(&format!(
+                "GET /api/calendar-oauth/google/callback?code=auth-code-ok&state=expected-state HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+            ));
+            assert!(ok_resp.starts_with("HTTP/1.1 200"));
+        });
+        let code = await_loopback_callback(
+            listener,
+            "/api/calendar-oauth/google/callback",
+            "expected-state",
+        )
+        .unwrap();
+        assert_eq!(code, "auth-code-ok");
+        handle.join().unwrap();
     }
 }

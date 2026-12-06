@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::{
     dates::{format_iso_ms, parse_ecmascript_date},
-    oauth::{block_on, ApiError, Provider, TokenSession},
+    oauth::{block_on, read_bounded_response, ApiError, BoundedBodyError, Provider, TokenSession},
 };
 
 pub const GOOGLE_CALENDAR_ROOT: &str = "https://www.googleapis.com/calendar/v3";
@@ -782,12 +782,20 @@ pub fn api_json(
             })?;
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
-                let text = resp.text().await.map_err(|_| {
-                    ApiError::new(
-                        "provider",
-                        "The provider response could not be confirmed. Check your connection.",
-                    )
-                })?;
+                let bytes = read_bounded_response(resp, MAX_RESPONSE_BYTES)
+                    .await
+                    .map_err(|err| match err {
+                        BoundedBodyError::TooLarge => ApiError::new(
+                            "provider",
+                            "The provider returned an oversized response.",
+                        ),
+                        BoundedBodyError::Transport => ApiError::new(
+                            "provider",
+                            "The provider response could not be confirmed. Check your connection.",
+                        ),
+                    })?;
+                let text = String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
                 Ok::<_, ApiError>((status, None, Some(text), Vec::new()))
             } else {
                 let retry_hdr = resp
@@ -795,7 +803,9 @@ pub fn api_json(
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                let err_bytes = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+                let err_bytes = read_bounded_response(resp, MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
                 Ok((status, retry_hdr, None, err_bytes))
             }
         })??;
@@ -1646,4 +1656,63 @@ pub fn delete_event(
         "calendarId": safe_id(Some(&Value::String(calendar_id.to_owned()))),
         "deleted": true,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read as _, Write as _},
+        net::{Ipv4Addr, TcpListener},
+    };
+
+    struct StaticToken;
+    impl TokenSession for StaticToken {
+        fn authorize(
+            &mut self,
+            _method: &str,
+            _force_refresh: bool,
+            _failed_token: Option<&str>,
+        ) -> Result<String, ApiError> {
+            Ok("tok".to_owned())
+        }
+        fn check_current(&self) -> Result<(), ApiError> {
+            Ok(())
+        }
+        fn granted_scopes(&self) -> &str {
+            ""
+        }
+        fn rate_limited(&self, _delay_ms: u64) {}
+    }
+
+    #[test]
+    fn api_json_streams_and_rejects_oversized_2xx_response() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let oversz = MAX_RESPONSE_BYTES + 1024;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversz}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+            }
+        });
+        let http = build_http_client().unwrap();
+        let mut tok = StaticToken;
+        let err = api_json(
+            &http,
+            &format!("http://127.0.0.1:{port}/events"),
+            "GET",
+            &mut tok,
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "provider");
+        assert!(err.message.contains("oversized"));
+        handle.join().unwrap();
+    }
 }
