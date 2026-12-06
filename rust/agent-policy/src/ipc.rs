@@ -1,8 +1,496 @@
-use morrow_ipc_dispatcher::spoke::SpokeHost;
-use serde_json::Value;
+use crate::runtime;
+use morrow_ipc_dispatcher::{
+    domain::{error_envelope, wrap_live_result},
+    spoke::SpokeHost,
+    Window,
+};
+use serde_json::{json, Value};
+use std::path::PathBuf;
 
 /// Handles IPC channels owned by this domain spoke.
 /// Returns `None` when the channel belongs elsewhere or is not yet migrated.
-pub fn dispatch(_host: &mut dyn SpokeHost, _channel: &str, _payload: &Value) -> Option<Value> {
-    None
+pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    if channel == "aiDraftWrite:replySuggestions" {
+        if !matches!(host.window(), Window::Main | Window::Compose) {
+            return None;
+        }
+        return Some(handle_reply_suggestions(host, payload));
+    }
+
+    if !matches!(host.window(), Window::Main | Window::AiSetup) {
+        return None;
+    }
+
+    let profile_dir = match require_profile_dir(host) {
+        Ok(dir) => dir,
+        Err(msg) => return is_ai_setup_channel(channel).then(|| json!({ "error": msg })),
+    };
+
+    let result = match channel {
+        "host:aiGetConfig" => runtime::load_config_record(host, &profile_dir)
+            .map(|cfg| runtime::public_config_json(&cfg)),
+        "host:aiSaveConfig" => runtime::save_config_record(host, &profile_dir, payload),
+        "host:aiTest" => Ok(runtime::ai_test(host, &profile_dir, payload)),
+        "host:aiListModels" => Ok(runtime::ai_list_models(host, &profile_dir, payload)),
+        "host:aiConsentStatus" => runtime::consent_status(host, &profile_dir),
+        "host:aiConsentGrant" => runtime::grant_consent(host, &profile_dir, payload),
+        "host:aiConsentRevoke" => runtime::revoke_consent(host, &profile_dir),
+        "host:chatgptStatus" => runtime::chatgpt_status(host, &profile_dir),
+        "host:chatgptStart" => runtime::chatgpt_start(host, &profile_dir, payload),
+        "host:chatgptCallback" => runtime::chatgpt_callback(host, &profile_dir, payload),
+        "host:chatgptCancel" => runtime::chatgpt_cancel(host, &profile_dir),
+        "host:chatgptSignOut" => runtime::chatgpt_sign_out(host, &profile_dir, payload),
+        "host:chatgptSelect" => runtime::chatgpt_select(host, &profile_dir, payload),
+        "host:chatgptPreferences" => runtime::chatgpt_preferences(host, &profile_dir, payload),
+        "host:chatgptResumeUsage" => runtime::chatgpt_resume_usage(host, &profile_dir),
+        _ => return None,
+    };
+
+    Some(match result {
+        Ok(value) => json!({ "value": value }),
+        Err(message) => json!({ "error": message }),
+    })
+}
+
+fn is_ai_setup_channel(channel: &str) -> bool {
+    matches!(
+        channel,
+        "host:aiGetConfig"
+            | "host:aiSaveConfig"
+            | "host:aiTest"
+            | "host:aiListModels"
+            | "host:aiConsentStatus"
+            | "host:aiConsentGrant"
+            | "host:aiConsentRevoke"
+            | "host:chatgptStatus"
+            | "host:chatgptStart"
+            | "host:chatgptCallback"
+            | "host:chatgptCancel"
+            | "host:chatgptSignOut"
+            | "host:chatgptSelect"
+            | "host:chatgptPreferences"
+            | "host:chatgptResumeUsage"
+    )
+}
+
+fn require_profile_dir(host: &dyn SpokeHost) -> Result<PathBuf, String> {
+    host.profile_dir()
+        .map(PathBuf::from)
+        .ok_or_else(|| "Profile directory is unavailable.".to_owned())
+}
+
+fn handle_reply_suggestions(host: &dyn SpokeHost, payload: &Value) -> Value {
+    let profile_dir = match require_profile_dir(host) {
+        Ok(dir) => dir,
+        Err(msg) => return wrap_live_result(Err(error_envelope("ai-consent-required", &msg))),
+    };
+    match runtime::reply_suggestions(host, &profile_dir, payload) {
+        Ok(data) => wrap_live_result(Ok(data)),
+        Err(err) => {
+            let code = err.code.unwrap_or("ai-reply-suggestions");
+            wrap_live_result(Err(error_envelope(code, &err.message)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        collections::HashMap,
+        fs,
+        io::{Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        path::Path,
+        sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc,
+        },
+        thread,
+    };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempProfile(PathBuf);
+
+    impl TempProfile {
+        fn new(label: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-agent-policy-ipc-{}-{}-{}",
+                std::process::id(),
+                n,
+                label
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct TestHost {
+        profile: PathBuf,
+        window: Window,
+        secrets: HashMap<String, String>,
+    }
+
+    impl TestHost {
+        fn new(profile: &Path, window: Window) -> Self {
+            Self {
+                profile: profile.to_path_buf(),
+                window,
+                secrets: HashMap::new(),
+            }
+        }
+
+        fn call(&mut self, channel: &str, payload: Value) -> Value {
+            dispatch(self, channel, &payload).expect("expected channel to be dispatched")
+        }
+    }
+
+    impl SpokeHost for TestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            self.window
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.secrets.get(account).cloned())
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets
+                .insert(account.to_owned(), secret_json.to_owned());
+            Ok(())
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            Ok(self.secrets.remove(account).is_some())
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    struct LoopbackServer {
+        base_url: String,
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for LoopbackServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn spawn_loopback_ai_server() -> LoopbackServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let has_auth = req.lines().any(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("authorization: bearer sk-loopback-test-9999")
+                });
+                let (status, body) = if !has_auth {
+                    (
+                        "401 Unauthorized",
+                        json!({"error": {"message": "bad auth"}}).to_string(),
+                    )
+                } else if first_line.starts_with("GET /v1/models") {
+                    (
+                        "200 OK",
+                        json!({"data": [{"id": "mock-gpt-mini"}, {"id": "mock-gpt-pro"}]})
+                            .to_string(),
+                    )
+                } else if first_line.starts_with("POST /v1/chat/completions") {
+                    let content = if req.contains("Suggest three short reply prompts") {
+                        r#"{"suggestions":["Confirm schedule","Ask for details","Thanks, received"]}"#
+                    } else {
+                        "Hello from loopback AI endpoint."
+                    };
+                    (
+                        "200 OK",
+                        json!({
+                            "choices": [{
+                                "message": { "content": content },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        LoopbackServer {
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    #[test]
+    fn ai_config_secret_isolation_and_loopback_test_and_models() {
+        let profile = TempProfile::new("config");
+        let server = spawn_loopback_ai_server();
+        let base_url = server.base_url.as_str();
+        let mut host = TestHost::new(&profile.0, Window::AiSetup);
+
+        let initial = host.call("host:aiGetConfig", Value::Null);
+        assert_eq!(initial["value"]["hasKey"], false);
+        assert!(initial["value"].get("apiKey").is_none());
+
+        let saved = host.call(
+            "host:aiSaveConfig",
+            json!({
+                "baseUrl": base_url,
+                "model": "mock-gpt-mini",
+                "apiKey": "sk-loopback-test-9999"
+            }),
+        );
+        assert_eq!(saved["value"]["hasKey"], true);
+        assert_eq!(saved["value"]["keyHint"], "••••9999");
+        assert!(saved["value"].get("apiKey").is_none());
+
+        // Plaintext API key must stay in SecretStore, never on disk in ai.json.
+        let disk_ai_json = fs::read_to_string(profile.0.join("ai.json")).unwrap();
+        assert!(!disk_ai_json.contains("sk-loopback-test-9999"));
+        assert!(host.secrets[runtime::API_KEY_SECRET].contains("sk-loopback-test-9999"));
+
+        let models = host.call("host:aiListModels", json!({}));
+        assert_eq!(models["value"]["ok"], true);
+        assert_eq!(
+            models["value"]["models"],
+            json!(["mock-gpt-mini", "mock-gpt-pro"])
+        );
+
+        let tested = host.call("host:aiTest", json!({}));
+        assert_eq!(tested["value"]["ok"], true);
+        assert_eq!(
+            tested["value"]["preview"],
+            "Hello from loopback AI endpoint."
+        );
+
+        // Testing an unsaved draft destination before saving must be rejected by target binding.
+        let mismatched = host.call(
+            "host:aiTest",
+            json!({ "baseUrl": format!("{base_url}/other"), "model": "mock-gpt-mini" }),
+        );
+        assert_eq!(mismatched["value"]["ok"], false);
+    }
+
+    #[test]
+    fn background_consent_required_before_automatic_reply_suggestions() {
+        let profile = TempProfile::new("consent");
+        let server = spawn_loopback_ai_server();
+        let base_url = server.base_url.as_str();
+        let mut setup_host = TestHost::new(&profile.0, Window::AiSetup);
+        setup_host.call(
+            "host:aiSaveConfig",
+            json!({
+                "baseUrl": base_url,
+                "model": "mock-gpt-mini",
+                "apiKey": "sk-loopback-test-9999"
+            }),
+        );
+
+        let consent = setup_host.call("host:aiConsentStatus", Value::Null);
+        assert_eq!(consent["value"]["ready"], true);
+        assert_eq!(consent["value"]["local"], true);
+        assert_eq!(consent["value"]["background"], false);
+        let token = consent["value"]["token"].as_str().unwrap().to_owned();
+
+        let mut main_host = TestHost::new(&profile.0, Window::Main);
+        main_host.secrets = setup_host.secrets.clone();
+
+        // Automatic background call before explicit opt-in is denied.
+        let blocked = main_host.call(
+            "aiDraftWrite:replySuggestions",
+            json!({
+                "source": "compose-open",
+                "email": { "subject": "Meeting", "from": "a@example.invalid", "snippet": "Let's meet" }
+            }),
+        );
+        assert_eq!(blocked["value"]["success"], false);
+        assert_eq!(blocked["value"]["error"]["code"], "ai-consent-required");
+
+        // Grant without background=true must fail.
+        let bad_grant = setup_host.call(
+            "host:aiConsentGrant",
+            json!({ "token": token, "background": false }),
+        );
+        assert!(bad_grant["error"].is_string());
+
+        let granted = setup_host.call(
+            "host:aiConsentGrant",
+            json!({ "token": consent["value"]["token"], "background": true }),
+        );
+        assert_eq!(granted["value"]["background"], true);
+
+        let allowed = main_host.call(
+            "aiDraftWrite:replySuggestions",
+            json!({
+                "source": "compose-open",
+                "email": { "subject": "Meeting", "from": "a@example.invalid", "snippet": "Let's meet" }
+            }),
+        );
+        assert_eq!(allowed["value"]["success"], true);
+        assert_eq!(
+            allowed["value"]["data"]["suggestions"],
+            json!(["Confirm schedule", "Ask for details", "Thanks, received"])
+        );
+
+        // Revoking consent immediately blocks automatic calls again.
+        let revoked = setup_host.call("host:aiConsentRevoke", Value::Null);
+        assert_eq!(revoked["value"]["background"], false);
+
+        let blocked_again = main_host.call(
+            "aiDraftWrite:replySuggestions",
+            json!({ "source": "compose-open", "email": { "subject": "Meeting" } }),
+        );
+        assert_eq!(
+            blocked_again["value"]["error"]["code"],
+            "ai-consent-required"
+        );
+    }
+
+    #[test]
+    fn chatgpt_secret_store_lifecycle_and_callback_validation() {
+        let profile = TempProfile::new("chatgpt");
+        let mut host = TestHost::new(&profile.0, Window::AiSetup);
+
+        host.write_secret(
+            runtime::CHATGPT_SECRET,
+            &json!({
+                "version": 1,
+                "hostId": "urn:uuid:host-1",
+                "activeId": "reg-1",
+                "registrations": [
+                    {
+                        "id": "reg-1",
+                        "clientId": "oaiapp_abc",
+                        "subject": "sub-1",
+                        "email": "one@example.invalid",
+                        "accessToken": "tok-1",
+                        "refreshToken": "ref-1",
+                        "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                        "expiresAt": 9_999_999_999_000i64,
+                        "connected": true,
+                        "backgroundConsent": false,
+                        "welcomed": false
+                    },
+                    {
+                        "id": "reg-2",
+                        "clientId": "oaiapp_def",
+                        "subject": "sub-2",
+                        "email": "two@example.invalid",
+                        "accessToken": "tok-2",
+                        "refreshToken": "",
+                        "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                        "expiresAt": 9_999_999_999_000i64,
+                        "connected": true,
+                        "backgroundConsent": false,
+                        "welcomed": false
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let status = host.call("host:chatgptStatus", Value::Null);
+        assert_eq!(status["value"]["connected"], true);
+        assert_eq!(status["value"]["activeId"], "reg-1");
+
+        let selected = host.call("host:chatgptSelect", json!("reg-2"));
+        assert_eq!(selected["value"]["activeId"], "reg-2");
+
+        let prefs = host.call(
+            "host:chatgptPreferences",
+            json!({ "backgroundConsent": true, "welcomeSeen": true }),
+        );
+        assert_eq!(prefs["value"]["backgroundConsent"], true);
+        assert_eq!(prefs["value"]["welcome"], false);
+
+        let started = host.call("host:chatgptStart", json!({ "accountId": "reg-1" }));
+        assert_eq!(started["value"]["pending"], true);
+        assert_eq!(started["value"]["phase"], "waiting");
+
+        let bad_cb = host.call(
+            "host:chatgptCallback",
+            json!("http://evil.invalid/cb?code=1"),
+        );
+        assert!(bad_cb["error"].is_string());
+
+        let cancelled = host.call("host:chatgptCancel", Value::Null);
+        assert_eq!(cancelled["value"]["pending"], false);
+        assert_eq!(cancelled["value"]["phase"], "cancelled");
+
+        let resumed = host.call("host:chatgptResumeUsage", Value::Null);
+        assert_eq!(resumed["value"]["usagePaused"], false);
+
+        let signed_out = host.call("host:chatgptSignOut", json!("reg-2"));
+        assert_eq!(signed_out["value"]["connected"], false);
+        assert_eq!(signed_out["value"]["revocationConfirmed"], true);
+    }
+
+    #[test]
+    fn ai_setup_rejects_unknown_channels_and_wrong_windows() {
+        let profile = TempProfile::new("reject");
+        let mut setup = TestHost::new(&profile.0, Window::AiSetup);
+        assert!(dispatch(&mut setup, "host:unknown", &Value::Null).is_none());
+        assert!(dispatch(&mut setup, "mail:openEmail", &Value::Null).is_none());
+        assert!(dispatch(&mut setup, "aiDraftWrite:replySuggestions", &Value::Null).is_none());
+
+        let mut reader = TestHost::new(&profile.0, Window::Reader);
+        assert!(dispatch(&mut reader, "host:aiGetConfig", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn corrupt_chatgpt_secret_fails_closed_preserving_record() {
+        let profile = TempProfile::new("corrupt");
+        let mut host = TestHost::new(&profile.0, Window::AiSetup);
+        host.secrets
+            .insert(runtime::CHATGPT_SECRET.to_owned(), "{corrupt".to_owned());
+
+        let status = host.call("host:chatgptStatus", Value::Null);
+        assert_eq!(status["value"]["available"], false);
+        assert_eq!(status["value"]["phase"], "locked");
+        assert_eq!(host.secrets[runtime::CHATGPT_SECRET], "{corrupt");
+    }
 }
