@@ -129,7 +129,7 @@ pub enum ClipboardOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalUrlOutput {
     Recorded,
-    NativeBrowser(String),
+    Launched,
 }
 
 pub trait PlatformEffects {
