@@ -6,6 +6,8 @@ use crate::{
     },
     reader,
     store::{
+        apply_o_nofollow, canonical_dir_for_sqlite, check_dir_no_symlink,
+        check_regular_single_link, ensure_safe_path_shape, open_existing_regular_nofollow,
         sync_dir, ImportErrorRecord, ImportFileRecord, ImportJobRecord, ImportSnapshot, LocalStore,
         StoreError, ACCOUNT_ID,
     },
@@ -67,7 +69,26 @@ fn wrap_outcome(result: HandlerResult) -> Value {
 /// Handles IPC channels owned by this domain spoke.
 /// Returns `None` when the channel belongs elsewhere or is not yet migrated.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
-    if !matches!(host.window(), Window::Main | Window::Reader) {
+    let window = host.window();
+    if window == Window::Reader {
+        if channel != "mail:exportLocalMessage" {
+            return None;
+        }
+        let Some(seed) = host.reader_seed() else {
+            return Some(json!({ "error": "Unknown message" }));
+        };
+        let requested_id = payload["emailId"].as_str().unwrap_or("");
+        let requested_acct = payload["accountId"].as_str().unwrap_or(ACCOUNT_ID);
+        if seed["accountId"].as_str() != Some(ACCOUNT_ID)
+            || seed["messageId"].as_str() != Some(requested_id)
+            || requested_acct != ACCOUNT_ID
+            || requested_id.is_empty()
+        {
+            return Some(json!({ "error": "Unknown message" }));
+        }
+        return Some(wrap_outcome(handle_export_local_message(host, payload)));
+    }
+    if window != Window::Main {
         return None;
     }
     let result = match channel {
@@ -507,14 +528,22 @@ fn handle_transfer_to_local(host: &mut dyn SpokeHost, payload: &Value) -> Handle
     let mut store = LocalStore::open(&profile_dir)?;
     store.ensure_folder(destination)?;
 
-    let mail_db_path = profile_dir.join("mail.sqlite");
-    if !mail_db_path.exists() {
+    let Some(mail_db) = open_readonly_mail_db(&profile_dir).map_err(|err| {
+        if err.code == "local_archive" {
+            err
+        } else {
+            HandlerError::new(
+                "email-gone",
+                "That server message is no longer in this mailbox.",
+            )
+        }
+    })?
+    else {
         return Err(HandlerError::new(
             "email-gone",
             "That server message is no longer in this mailbox.",
         ));
-    }
-    let mail_db = Connection::open_with_flags(&mail_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    };
     let source = lookup_transfer_source(&mail_db, account_id, email_id)?;
     let source_key = compute_transfer_source_key(&mail_db, &source)?;
     let move_mode = mode == "move";
@@ -625,14 +654,39 @@ fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> Handler
     };
 
     let target = Path::new(dest_path);
-    if fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(HandlerError::new(
+    ensure_safe_path_shape(target).map_err(|_| {
+        HandlerError::new(
             "local_export",
-            "Refusing to write to a symbolic link.",
-        ));
+            "The message could not be saved safely to that destination.",
+        )
+    })?;
+    let parent = target.parent().ok_or_else(|| {
+        HandlerError::new(
+            "local_export",
+            "The message could not be saved safely to that destination.",
+        )
+    })?;
+    check_dir_no_symlink(parent).map_err(|_| {
+        HandlerError::new(
+            "local_export",
+            "Refusing to write inside a symbolic link directory.",
+        )
+    })?;
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            check_regular_single_link(&meta).map_err(|_| {
+                HandlerError::new(
+                    "local_export",
+                    "Refusing to write to a symbolic or hard link.",
+                )
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(HandlerError::new("local_export", err.to_string())),
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
+    apply_o_nofollow(&mut opts);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -641,6 +695,15 @@ fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> Handler
     let mut file = opts
         .open(target)
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    let post_meta = file
+        .metadata()
+        .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    check_regular_single_link(&post_meta).map_err(|_| {
+        HandlerError::new(
+            "local_export",
+            "Refusing to write to a symbolic or hard link.",
+        )
+    })?;
     file.write_all(&raw)
         .and_then(|()| file.sync_all())
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
@@ -724,12 +787,30 @@ fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerRes
     }
 
     let destination = Path::new(dest_path);
+    ensure_safe_path_shape(destination).map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The archive could not be saved safely. Choose a different local destination.",
+        )
+    })?;
     let parent = destination.parent().ok_or_else(|| {
         HandlerError::new(
             "local_mbox_export",
             "The archive could not be saved safely. Choose a different local destination.",
         )
     })?;
+    check_dir_no_symlink(parent).map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The archive could not be saved safely. Choose a different local destination.",
+        )
+    })?;
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(HandlerError::new(
+            "local_mbox_export",
+            "That destination already exists. Choose a new filename.",
+        ));
+    }
     let staged_dir = parent.join(format!(".morrow-mbox-{}", new_uuid()));
     fs::create_dir(&staged_dir).map_err(|_| {
         HandlerError::new(
@@ -737,11 +818,17 @@ fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerRes
             "The selected originals or destination could not be accessed.",
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o700));
+    }
     let _cleanup = StagedDirGuard(staged_dir.clone());
     let temp_archive = staged_dir.join("archive");
 
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
+    apply_o_nofollow(&mut opts);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -826,11 +913,9 @@ fn handle_incomplete_body_target(host: &dyn SpokeHost, payload: &Value) -> Handl
         return Ok(Value::Null);
     };
     let profile_dir = require_profile_dir(host)?;
-    let mail_db_path = profile_dir.join("mail.sqlite");
-    if !mail_db_path.exists() {
+    let Some(mail_db) = open_readonly_mail_db(&profile_dir)? else {
         return Ok(Value::Null);
-    }
-    let mail_db = Connection::open_with_flags(&mail_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    };
     let account_exists: Option<i64> = mail_db
         .query_row(
             "SELECT 1 FROM accounts WHERE id = ?1",
@@ -962,22 +1047,7 @@ fn read_eml_bytes(path: &Path, expected_size: u64, expected_stamp: &str) -> EmlR
         };
         return EmlReadResult::Failure(msg.to_owned());
     };
-    let Ok(lmeta) = fs::symlink_metadata(path) else {
-        return EmlReadResult::Failure(
-            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
-        );
-    };
-    if source.check(lmeta.is_file(), &file_stamp(&lmeta)).is_err() {
-        return EmlReadResult::Failure(
-            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
-        );
-    }
-    let Ok(mut file) = File::open(path) else {
-        return EmlReadResult::Failure(
-            "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
-        );
-    };
-    let Ok(fmeta) = file.metadata() else {
+    let Ok((mut file, fmeta)) = open_existing_regular_nofollow(path) else {
         return EmlReadResult::Failure(
             "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
         );
@@ -1209,25 +1279,7 @@ fn stage_snapshot(
     let source_size = job.files[index].size;
     let source_stamp = &job.files[index].source_stamp;
 
-    let lmeta = fs::symlink_metadata(source_path).map_err(|_| {
-        HandlerError::new(
-            "mbox_changed",
-            "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
-        )
-    })?;
-    if !lmeta.is_file() || file_stamp(&lmeta) != *source_stamp {
-        return Err(HandlerError::new(
-            "mbox_changed",
-            "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
-        ));
-    }
-    let mut input = File::open(source_path).map_err(|_| {
-        HandlerError::new(
-            "mbox_changed",
-            "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
-        )
-    })?;
-    let imeta = input.metadata().map_err(|_| {
+    let (mut input, imeta) = open_existing_regular_nofollow(source_path).map_err(|_| {
         HandlerError::new(
             "mbox_changed",
             "The selected source changed or was replaced. Select a quiescent export again; it was not imported.",
@@ -1242,6 +1294,7 @@ fn stage_snapshot(
 
     let mut out_opts = OpenOptions::new();
     out_opts.write(true).create_new(true);
+    apply_o_nofollow(&mut out_opts);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1334,28 +1387,13 @@ fn verify_snapshot_file(
     store.job_write(job)?;
 
     let target = root.join(&job.id).join(format!("{index}.mbox"));
-    let lmeta = fs::symlink_metadata(&target).map_err(|_| {
+    let (mut file, meta) = open_existing_regular_nofollow(&target).map_err(|_| {
         HandlerError::new(
             "mbox_snapshot",
             "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
         )
     })?;
-    if !lmeta.is_file() {
-        return Err(HandlerError::new(
-            "mbox_snapshot",
-            "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
-        ));
-    }
-    let mut file = File::open(&target).map_err(|_| {
-        HandlerError::new(
-            "mbox_snapshot",
-            "Snapshot verification failed. Progress and local mail were retained; no old offset was trusted.",
-        )
-    })?;
-    let before = file
-        .metadata()
-        .map(|m| file_stamp(&m))
-        .map_err(|_| HandlerError::new("mbox_snapshot", "Snapshot verification failed."))?;
+    let before = file_stamp(&meta);
 
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -1489,9 +1527,30 @@ impl Drop for StagedDirGuard {
     }
 }
 
+fn open_readonly_mail_db(profile_dir: &Path) -> Result<Option<Connection>, HandlerError> {
+    check_dir_no_symlink(profile_dir)?;
+    let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
+    let mail_db_path = safe_dir.join("mail.sqlite");
+    match fs::symlink_metadata(&mail_db_path) {
+        Ok(meta) => check_regular_single_link(&meta)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(HandlerError::new("local_archive", err.to_string())),
+    }
+    let _ = open_existing_regular_nofollow(&mail_db_path)?;
+    let mail_db = Connection::open_with_flags(
+        &mail_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    mail_db.pragma_update(None, "trusted_schema", "OFF")?;
+    mail_db.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(Some(mail_db))
+}
+
 struct TransferSourceRow {
     account_id: String,
-    account_created_at: String,
+    account_created_at: Value,
     username: String,
     imap_host: String,
     imap_port: i64,
@@ -1502,7 +1561,7 @@ struct TransferSourceRow {
     folder_path: String,
     uid: i64,
     uid_validity: i64,
-    rfc_message_id: String,
+    rfc_message_id: Option<String>,
     gmail_id: Option<String>,
     date_iso: Option<String>,
     date_source: Option<String>,
@@ -1510,6 +1569,15 @@ struct TransferSourceRow {
     starred: bool,
     replied: Option<bool>,
     forwarded: Option<bool>,
+}
+
+fn sqlite_created_at_to_json(val: rusqlite::types::Value) -> Value {
+    match val {
+        rusqlite::types::Value::Integer(n) => json!(n),
+        rusqlite::types::Value::Real(f) => json!(f),
+        rusqlite::types::Value::Text(s) => Value::String(s),
+        rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => Value::Null,
+    }
 }
 
 fn lookup_transfer_source(
@@ -1532,24 +1600,15 @@ fn lookup_transfer_source(
                 let row_acct: String = row.get(0)?;
                 let is_draft: i64 = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
                 let draft_pending: i64 = row.get::<_, Option<i64>>(13)?.unwrap_or(0);
+                let account_created_at =
+                    sqlite_created_at_to_json(row.get::<_, rusqlite::types::Value>(14)?);
                 Ok((
                     row_acct,
                     is_draft,
                     draft_pending,
                     TransferSourceRow {
                         account_id: row.get(0)?,
-                        folder_path: row.get(1)?,
-                        uid: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                        uid_validity: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                        rfc_message_id: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                        gmail_id: row.get(5)?,
-                        date_iso: row.get(6)?,
-                        date_source: row.get(7)?,
-                        unread: row.get::<_, Option<i64>>(8)?.unwrap_or(0) == 1,
-                        starred: row.get::<_, Option<i64>>(9)?.unwrap_or(0) == 1,
-                        replied: row.get::<_, Option<i64>>(10)?.map(|v| v != 0),
-                        forwarded: row.get::<_, Option<i64>>(11)?.map(|v| v != 0),
-                        account_created_at: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                        account_created_at,
                         username: row.get::<_, Option<String>>(15)?.unwrap_or_default(),
                         imap_host: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
                         imap_port: row.get::<_, Option<i64>>(17)?.unwrap_or(0),
@@ -1557,6 +1616,17 @@ fn lookup_transfer_source(
                         mail_transport: row.get::<_, Option<String>>(19)?.unwrap_or_default(),
                         gmail_generation: row.get(20)?,
                         account_email: row.get::<_, Option<String>>(21)?.unwrap_or_default(),
+                        folder_path: row.get(1)?,
+                        uid: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        uid_validity: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                        rfc_message_id: row.get(4)?,
+                        gmail_id: row.get(5)?,
+                        date_iso: row.get(6)?,
+                        date_source: row.get(7)?,
+                        unread: row.get::<_, Option<i64>>(8)?.unwrap_or(0) == 1,
+                        starred: row.get::<_, Option<i64>>(9)?.unwrap_or(0) == 1,
+                        replied: row.get::<_, Option<i64>>(10)?.map(|v| v != 0),
+                        forwarded: row.get::<_, Option<i64>>(11)?.map(|v| v != 0),
                     },
                 ))
             },
@@ -2159,19 +2229,19 @@ mod tests {
         let mail_db = Connection::open(profile.dir.join("mail.sqlite")).unwrap();
         mail_db
             .execute_batch(
-                "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at TEXT, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, mail_transport TEXT, gmail_generation INTEGER, email TEXT);
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, mail_transport TEXT, gmail_generation INTEGER, email TEXT);
                  CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, date_iso TEXT, date_source TEXT, unread INTEGER, starred INTEGER, replied INTEGER, forwarded INTEGER, is_draft INTEGER, draft_pending INTEGER, body_complete INTEGER, body_retry_blocked INTEGER, list_sort_ts INTEGER);",
             )
             .unwrap();
         mail_db
             .execute(
-                "INSERT INTO accounts VALUES('acct-1','2026','u','imap.invalid',993,1,'imap',NULL,'u@example.invalid')",
+                "INSERT INTO accounts VALUES('acct-1',1700000000,'u','imap.invalid',993,1,'imap',NULL,'u@example.invalid')",
                 [],
             )
             .unwrap();
         mail_db
             .execute(
-                "INSERT INTO messages VALUES('m1','acct-1','INBOX',42,99,'<m1@example.invalid>',NULL,'2026-01-01T00:00:00Z','header',1,0,0,0,0,0,0,0,100)",
+                "INSERT INTO messages VALUES('m1','acct-1','INBOX',42,99,NULL,NULL,'2026-01-01T00:00:00Z','header',1,0,0,0,0,0,0,0,100)",
                 [],
             )
             .unwrap();
@@ -2181,6 +2251,25 @@ mod tests {
                 [],
             )
             .unwrap();
+
+        let source = lookup_transfer_source(&mail_db, "acct-1", "m1").unwrap();
+        let computed_key = compute_transfer_source_key(&mail_db, &source).unwrap();
+        let expected_node_key = sha256_hex(
+            serde_json::to_string(&json!([
+                "acct-1",
+                1700000000_i64,
+                "u",
+                "imap.invalid",
+                993,
+                1,
+                "imap",
+                Value::Null,
+                ["INBOX", 99, 42, Value::Null]
+            ]))
+            .unwrap()
+            .as_bytes(),
+        );
+        assert_eq!(computed_key, expected_node_key);
 
         let draft_res = host.call(
             "mail:transferToLocal",
@@ -2193,6 +2282,152 @@ mod tests {
             json!({ "mode": "copy", "accountId": "acct-1", "emailId": "m1", "folderId": ARCHIVE_ID }),
         );
         assert_eq!(offline_res["value"]["error"]["code"], "local_copy");
+    }
+
+    #[test]
+    fn reader_window_blocks_management_channels_and_enforces_export_seed() {
+        let profile = TempProfile::new("reader-window");
+        let raw_eml =
+            b"From: Alice <alice@example.invalid>\r\nSubject: Seeded\r\n\r\nHello\r\n".to_vec();
+        let seed_archive = parse_archive(
+            &raw_eml,
+            &SourceHint {
+                date: Some("2026-01-01T00:00:00Z".into()),
+                date_source: "header".into(),
+                folder_id: "local:inbox".into(),
+                account_email: "local@example.invalid".into(),
+                replied: None,
+                forwarded: None,
+                imported_from_mbox: false,
+            },
+        )
+        .unwrap();
+        let stored_id = {
+            let mut store = LocalStore::open(&profile.dir).unwrap();
+            store
+                .save_message("seed-k1", ARCHIVE_ID, &seed_archive, false, false, None)
+                .unwrap()
+                .message_id
+        };
+
+        struct ScopedReaderHost {
+            dir: PathBuf,
+            seed: Option<Value>,
+        }
+        impl SpokeHost for ScopedReaderHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Reader
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                self.seed.as_ref()
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let mut reader_host = ScopedReaderHost {
+            dir: profile.dir.clone(),
+            seed: Some(json!({ "accountId": ACCOUNT_ID, "messageId": stored_id })),
+        };
+        for channel in [
+            "mail:mboxPick",
+            "mail:emlPick",
+            "mail:mboxJobs",
+            "mail:mboxStatus",
+            "mail:mboxStart",
+            "mail:mboxCancel",
+            "mail:mboxDiscard",
+            "mail:manageLocalFolder",
+            "mail:transferToLocal",
+            "mail:moveLocalMessage",
+            "mail:exportLocalMbox",
+            "mail:getIncompleteBodyTarget",
+        ] {
+            assert!(
+                dispatch(&mut reader_host, channel, &json!({})).is_none(),
+                "Reader window must reject {channel}"
+            );
+        }
+
+        let out_wrong = profile.dir.join("wrong.eml");
+        let mismatch = dispatch(
+            &mut reader_host,
+            "mail:exportLocalMessage",
+            &json!({ "accountId": ACCOUNT_ID, "emailId": "local-message:other", "filePath": out_wrong }),
+        )
+        .unwrap();
+        assert_eq!(mismatch["error"], "Unknown message");
+        assert!(!out_wrong.exists());
+
+        let out_ok = profile.dir.join("seed.eml");
+        let allowed = dispatch(
+            &mut reader_host,
+            "mail:exportLocalMessage",
+            &json!({ "accountId": ACCOUNT_ID, "emailId": stored_id, "filePath": out_ok }),
+        )
+        .unwrap();
+        assert_eq!(allowed["value"]["success"], true);
+        assert_eq!(fs::read(&out_ok).unwrap(), raw_eml);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_hardlink_guards_reject_unsafe_paths_and_dbs() {
+        use std::os::unix::fs::symlink;
+
+        let profile = TempProfile::new("links");
+        let real_target = profile.dir.join("real.txt");
+        fs::write(&real_target, b"real").unwrap();
+        let sym_db = profile.dir.join("local-folders.sqlite");
+        symlink(&real_target, &sym_db).unwrap();
+        assert!(LocalStore::open(&profile.dir).is_err());
+        let _ = fs::remove_file(&sym_db);
+
+        let hard_mail_db = profile.dir.join("mail.sqlite");
+        fs::hard_link(&real_target, &hard_mail_db).unwrap();
+        assert!(open_readonly_mail_db(&profile.dir).is_err());
+        let _ = fs::remove_file(&hard_mail_db);
+
+        let mut host = TestHost::new(&profile.dir);
+        let sym_out = profile.dir.join("sym-export.eml");
+        symlink(&real_target, &sym_out).unwrap();
+        let raw_eml = b"From: Alice <alice@example.invalid>\r\nSubject: X\r\n\r\nBody\r\n".to_vec();
+        let archive = parse_archive(
+            &raw_eml,
+            &SourceHint {
+                date: Some("2026-01-01T00:00:00Z".into()),
+                date_source: "header".into(),
+                folder_id: "local:inbox".into(),
+                account_email: "local@example.invalid".into(),
+                replied: None,
+                forwarded: None,
+                imported_from_mbox: false,
+            },
+        )
+        .unwrap();
+        let saved_id = LocalStore::open(&profile.dir)
+            .unwrap()
+            .save_message("sym-k1", ARCHIVE_ID, &archive, false, false, None)
+            .unwrap()
+            .message_id;
+        let export_res = host.call(
+            "mail:exportLocalMessage",
+            json!({ "accountId": ACCOUNT_ID, "emailId": saved_id, "filePath": sym_out }),
+        );
+        assert_eq!(export_res["value"]["success"], false);
+        assert_eq!(fs::read(&real_target).unwrap(), b"real");
     }
 
     #[test]

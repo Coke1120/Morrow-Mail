@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -120,41 +120,189 @@ struct VerifiedMessageRow {
     raw_size: i64,
 }
 
+pub(crate) fn ensure_safe_path_shape(path: &Path) -> Result<(), StoreError> {
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(StoreError::new(
+            "local_archive",
+            "Refusing a non-absolute or relative archive path.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_dir_no_symlink(dir: &Path) -> Result<(), StoreError> {
+    ensure_safe_path_shape(dir)?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|_| StoreError::new("local_archive", "Archive directory is unavailable."))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(StoreError::new(
+            "local_archive",
+            "Refusing a symbolic link directory.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_o_nofollow(opts: &mut fs::OpenOptions) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o100000); // O_NOFOLLOW
+    }
+    let _ = opts;
+}
+
+pub(crate) fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), StoreError> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StoreError::new(
+            "local_archive",
+            "The local archive path is not a regular file.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(StoreError::new(
+                "local_archive",
+                "Refusing a hard-linked local archive file.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn canonical_dir_for_sqlite(dir: &Path) -> Result<PathBuf, StoreError> {
+    let canon =
+        fs::canonicalize(dir).map_err(|e| StoreError::new("local_archive", e.to_string()))?;
+    #[cfg(windows)]
+    if let Some(raw) = canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if !raw.starts_with("UNC\\") {
+            return Ok(PathBuf::from(raw));
+        }
+    }
+    Ok(canon)
+}
+
+pub(crate) fn open_existing_regular_nofollow(
+    path: &Path,
+) -> Result<(fs::File, fs::Metadata), StoreError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| StoreError::new("local_archive", "Invalid archive path."))?;
+    check_dir_no_symlink(parent)?;
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|_| StoreError::new("local_archive", "Archive file is unavailable."))?;
+    check_regular_single_link(&lmeta)?;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    apply_o_nofollow(&mut opts);
+    let file = opts.open(path).map_err(|_| {
+        StoreError::new("local_archive", "Archive file could not be opened safely.")
+    })?;
+    let fmeta = file
+        .metadata()
+        .map_err(|_| StoreError::new("local_archive", "Archive file metadata unavailable."))?;
+    check_regular_single_link(&fmeta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(StoreError::new(
+                "local_archive",
+                "The archive path changed while opening.",
+            ));
+        }
+    }
+    Ok((file, fmeta))
+}
+
 impl LocalStore {
     pub fn open(profile_dir: &Path) -> Result<Self, StoreError> {
-        let db_path = profile_dir.join("local-folders.sqlite");
-        fs::create_dir_all(profile_dir)
-            .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
+        ensure_safe_path_shape(profile_dir)?;
+        match fs::symlink_metadata(profile_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(StoreError::new(
+                    "local_archive",
+                    "The local archive directory cannot be a symbolic link.",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = profile_dir.parent() {
+                    if fs::symlink_metadata(parent).is_ok() {
+                        check_dir_no_symlink(parent)?;
+                    }
+                }
+                fs::create_dir_all(profile_dir)
+                    .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
+            }
+            Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
+        }
+        check_dir_no_symlink(profile_dir)?;
+        let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(profile_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o700));
         }
 
-        let existed = db_path.exists();
-        if existed {
-            let meta = fs::symlink_metadata(&db_path)
-                .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(StoreError::new(
-                    "local_archive",
-                    "The local archive path is not a regular file.",
-                ));
+        let db_path = safe_dir.join("local-folders.sqlite");
+        let existed = match fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                check_regular_single_link(&meta)?;
+                if meta.len() == 0 {
+                    return Err(StoreError::new(
+                        "local_archive",
+                        "The local archive file is incomplete. Its file was retained; restore a backup before continuing.",
+                    ));
+                }
+                let _ = open_existing_regular_nofollow(&db_path)?;
+                true
             }
-            if meta.len() == 0 {
-                return Err(StoreError::new(
-                    "local_archive",
-                    "The local archive file is incomplete. Its file was retained; restore a backup before continuing.",
-                ));
-            }
-        }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
+        };
 
-        let mut conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let post_meta = fs::symlink_metadata(&db_path)
+            .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
+        check_regular_single_link(&post_meta)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
         }
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "DELETE")?;
         conn.pragma_update(None, "synchronous", "EXTRA")?;
