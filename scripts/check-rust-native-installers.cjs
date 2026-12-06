@@ -17,6 +17,8 @@ const {
   buildBlockmap,
   buildUpdateFeed,
   packNativeMacos,
+  parseCliArgs: parseMacosCliArgs,
+  stageOptionalGoogleOauth,
 } = require("./pack-native-macos");
 const {
   INSTALLED_LAUNCHER,
@@ -27,6 +29,7 @@ const {
   WEBVIEW2_CLIENT_GUID,
   bakeWindowsCandidateExecutable,
   packNativeWindows,
+  parseCliArgs: parseWindowsCliArgs,
 } = require("./pack-native-windows");
 const { extractZip, verifyBundle } = require("../host/update-installer");
 const { macZipName, verifyManifest, validateArtifact } = require("../host/update-manifest");
@@ -223,6 +226,39 @@ function runNegativeSelfTests() {
       }),
       /sha512 mismatch/,
     );
+
+    // Packager CLI compat (--arm64, --x64, --publish never) and fail-closed OAuth staging.
+    assert.deepEqual(
+      parseMacosCliArgs(["--arm64", "--publish", "never", "--out-dir", "dist/rust-candidate"]),
+      { arch: "arm64", publish: "never", outDir: "dist/rust-candidate" },
+    );
+    assert.deepEqual(
+      parseMacosCliArgs(["--x64", "--publish=never"]),
+      { arch: "x64", publish: "never" },
+    );
+    assert.throws(() => parseMacosCliArgs(["--publish", "always"]), /Unsupported --publish mode/);
+
+    assert.deepEqual(
+      parseWindowsCliArgs(["--x64", "--publish", "never", "--out-dir", "dist/rust-candidate"]),
+      { arch: "x64", publish: "never", outDir: "dist/rust-candidate" },
+    );
+    assert.throws(() => parseWindowsCliArgs(["--publish=always"]), /Unsupported --publish mode/);
+
+    const fakeRepo = path.join(scratch, "fake-repo");
+    const fakeRes = path.join(scratch, "staged-resources");
+    fs.mkdirSync(path.join(fakeRepo, "resources"), { recursive: true });
+    assert.equal(stageOptionalGoogleOauth(fakeRepo, fakeRes), false);
+
+    const regularOauth = path.join(fakeRepo, "resources", "google-oauth.json");
+    fs.writeFileSync(regularOauth, '{"installed":{"client_id":"syn.apps.googleusercontent.com","client_secret":"syn-sec"}}\n', { mode: 0o600 });
+    assert.equal(stageOptionalGoogleOauth(fakeRepo, fakeRes), true);
+    assert.ok(fs.statSync(path.join(fakeRes, "resources", "google-oauth.json")).isFile());
+
+    const outsideSecret = path.join(scratch, "outside-oauth.json");
+    fs.writeFileSync(outsideSecret, "{}");
+    fs.unlinkSync(regularOauth);
+    fs.symlinkSync(outsideSecret, regularOauth);
+    assert.throws(() => stageOptionalGoogleOauth(fakeRepo, fakeRes), /regular non-symlink file/);
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
@@ -325,6 +361,8 @@ async function verifyMacosGateA(version) {
 async function main() {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   const windowsContracts = await verifyWindowsContracts(pkg.version);
+  await assert.rejects(() => packNativeWindows({ dryRun: true, arch: "arm64" }), /only supports --x64/);
+  await assert.rejects(() => packNativeMacos({ arch: "x64" }), /only supports --arm64/);
   runNegativeSelfTests();
 
   let macosResult = null;

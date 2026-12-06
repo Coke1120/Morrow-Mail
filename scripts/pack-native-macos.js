@@ -57,6 +57,33 @@ function copyFile(source, destination) {
   fs.copyFileSync(source, destination);
 }
 
+const MAX_GOOGLE_OAUTH_BYTES = 64 * 1024;
+
+/**
+ * Stage an untracked regular `resources/google-oauth.json` into the bundled resources directory
+ * when present. Fails closed on symlinks/non-regular files and never prints file contents.
+ */
+function stageOptionalGoogleOauth(rootDir, resourcesDir) {
+  const oauthSrc = path.join(rootDir, "resources", "google-oauth.json");
+  const stat = fs.lstatSync(oauthSrc, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error("resources/google-oauth.json must be a regular non-symlink file");
+  }
+  if (stat.size > MAX_GOOGLE_OAUTH_BYTES) {
+    throw new Error("resources/google-oauth.json exceeds 64 KiB limit");
+  }
+  copyFile(oauthSrc, path.join(resourcesDir, "resources", "google-oauth.json"));
+  return true;
+}
+
+function validatePublishOption(value) {
+  if (value !== "never") {
+    throw new Error(`Unsupported --publish mode: ${value} (only 'never' is supported)`);
+  }
+  return value;
+}
+
 /**
  * Build an electron-builder v2 gzipped blockmap buffer for a release artifact.
  */
@@ -157,6 +184,7 @@ function stageBundleResources(resources, licenses) {
     if (path.basename(file) === ".gitkeep") continue;
     copyFile(path.join(ROOT, file), path.join(resources, file));
   }
+  stageOptionalGoogleOauth(ROOT, resources);
   generateFeatureCatalog(
     path.join(resources, "renderer/features"),
     path.join(resources, "renderer/features-catalog.js"),
@@ -206,6 +234,12 @@ function buildMacosCrates(macos, licenses) {
  * and optional Ed25519 update manifest into outDir.
  */
 async function packNativeMacos(options = {}) {
+  if (options.arch && options.arch !== "arm64") {
+    throw new Error(`pack-native-macos.js only supports --arm64 (aarch64-apple-darwin), got: ${options.arch}`);
+  }
+  if (options.publish !== undefined) {
+    validatePublishOption(options.publish);
+  }
   if (process.platform !== "darwin" || process.arch !== "arm64") {
     throw new Error("pack-native-macos.js requires native macOS ARM64");
   }
@@ -332,16 +366,28 @@ function parseCliArgs(argv) {
       opts.testManifest = true;
     } else if (arg === "--no-keep-app") {
       opts.keepApp = false;
+    } else if (arg === "--arm64") {
+      opts.arch = "arm64";
+    } else if (arg === "--x64") {
+      opts.arch = "x64";
+    } else if (arg === "--publish" && argv[i + 1]) {
+      opts.publish = validatePublishOption(argv[++i]);
+    } else if (arg.startsWith("--publish=")) {
+      opts.publish = validatePublishOption(arg.slice("--publish=".length));
     } else if (arg === "--out-dir" && argv[i + 1]) {
       opts.outDir = argv[++i];
+    } else if (arg.startsWith("--out-dir=")) {
+      opts.outDir = arg.slice("--out-dir=".length);
     } else if (arg === "--private-key" && argv[i + 1]) {
       opts.privateKeyPath = argv[++i];
     } else if (arg === "--public-key" && argv[i + 1]) {
       opts.publicKeyPath = argv[++i];
     } else if (arg === "--version" && argv[i + 1]) {
       opts.version = argv[++i];
+    } else if (arg.startsWith("--version=")) {
+      opts.version = arg.slice("--version=".length);
     } else {
-      throw new Error("Usage: node scripts/pack-native-macos.js [--out-dir DIR] [--test-manifest] [--private-key PATH --public-key PATH] [--no-keep-app]");
+      throw new Error("Usage: node scripts/pack-native-macos.js [--arm64] [--publish never] [--out-dir DIR] [--test-manifest] [--private-key PATH --public-key PATH] [--no-keep-app]");
     }
   }
   return opts;
@@ -379,4 +425,7 @@ module.exports = {
   buildInfoPlist,
   buildUpdateFeed,
   packNativeMacos,
+  parseCliArgs,
+  stageOptionalGoogleOauth,
+  validatePublishOption,
 };
