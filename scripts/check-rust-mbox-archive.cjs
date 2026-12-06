@@ -389,6 +389,71 @@ async function compareReplay(binary, root) {
   }
 }
 
+async function compareLocalArchiveParity(probe, root) {
+  const dir = path.join(root, "local-archive-parity");
+  fs.mkdirSync(dir, { recursive: true });
+  const dbPath = path.join(dir, "local-folders.sqlite");
+  const rawMessage = Buffer.from("From: sender@example.invalid\nSubject: Exportable\n\nFrom body line\n>>From double quote\n");
+  const mboxFile = path.join(dir, "fixture.mbox");
+  fs.writeFileSync(mboxFile, Buffer.concat([envelope, rawMessage]));
+
+  const store = createLocalStore(dbPath);
+  const importer = createImporter({ store });
+  try {
+    const picked = await importer.select([mboxFile], "mbox");
+    const folder = store.manageFolder({ action: "create", name: "Parity Folder" });
+    importer.start(picked.id, { destination: folder.id, variant: "mboxrd" });
+    await importer.idle();
+    const done = importer.status(picked.id);
+    assert.equal(done.status, "completed");
+    assert.equal(done.imported, 1);
+
+    const listed = store.list({ folderId: folder.id });
+    assert.equal(listed.total, 1);
+    const msgId = listed.emails[0].id;
+    store.update(msgId, { folderId: ARCHIVE_ID });
+
+    const reviewed = review(store, [{ id: msgId, folderId: ARCHIVE_ID }]);
+    const nodeOut = path.join(dir, "node-export.mbox");
+    const saved = await save(store, [{ id: msgId, folderId: ARCHIVE_ID }], reviewed.proof, async () => nodeOut);
+    assert.equal(saved.saved, true);
+    const nodeMboxBytes = fs.readFileSync(nodeOut);
+    const orig = store.originalMetadata(msgId);
+    const rustReview = probe({
+      op: "export",
+      sources: [{ id: msgId, folderId: ARCHIVE_ID }],
+      originals: [orig],
+    });
+    assert.equal(rustReview.proof, reviewed.proof);
+    const rustFramed = probe({
+      op: "export",
+      sources: [{ id: msgId, folderId: ARCHIVE_ID }],
+      originals: [orig],
+      proof: reviewed.proof,
+      frame: { index: 0, latest: orig, raw: bytes(store.raw(msgId)) },
+    });
+    assert.ok(Array.isArray(rustFramed), `Unexpected export frame reply: ${JSON.stringify(rustFramed)}`);
+    assert.equal(sha(Buffer.from(rustFramed)), sha(nodeMboxBytes));
+
+    await importer.discard(picked.id);
+    assert.equal(importer.status(picked.id).status, "discarded");
+  } finally {
+    await importer.stop();
+    store.close();
+  }
+}
+
+function verifyRustIpcAndRuntime() {
+  const mboxManifest = path.join(rustDir, "mbox-archive", "Cargo.toml");
+  const targetDir = path.join(rustDir, "mbox-archive", "target");
+  const testRes = child("cargo", ["test", "--locked", "--manifest-path", mboxManifest, "--target-dir", targetDir]);
+  assert.equal(testRes.status, 0, testRes.stdout + testRes.stderr);
+  const clippyRes = child("cargo", ["clippy", "--locked", "--manifest-path", mboxManifest, "--target-dir", targetDir, "--all-targets", "--", "-D", "warnings"]);
+  assert.equal(clippyRes.status, 0, clippyRes.stdout + clippyRes.stderr);
+  const runtimeCheck = child("cargo", ["check", "--locked", "--manifest-path", path.join(rustDir, "desktop-runtime", "Cargo.toml"), "--target-dir", targetDir]);
+  assert.equal(runtimeCheck.status, 0, runtimeCheck.stdout + runtimeCheck.stderr);
+}
+
 async function main() {
   // The host reference takes its JavaScript branches. The Rust fixture invokes the built helpers explicitly.
   for (const name of ["MORROW_MBOX_SCAN", "MORROW_RUST_MBOXRD_FRAME", "MORROW_RUST_EML_HEADER", "MORROW_RUST_MIME_DECODE"]) process.env[name] = "";
@@ -408,7 +473,9 @@ async function main() {
     await compareEml(probe, root);
     await compareImport(probe, root, archive);
     await compareReplay(binary, root);
-    console.log("rust-mbox-archive-ok: export, MBOX reader, EML bytes, import resume and journal replay");
+    await compareLocalArchiveParity(probe, root);
+    verifyRustIpcAndRuntime();
+    console.log("rust-mbox-archive-ok: export, MBOX reader, EML bytes, import resume, journal replay, and 13-channel IPC spoke");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
