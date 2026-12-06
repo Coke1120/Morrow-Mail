@@ -150,11 +150,14 @@ pub fn parse_google_desktop_json(raw: &str) -> Result<(String, String), String> 
 
 const MAX_OAUTH_CLIENT_JSON_BYTES: usize = 65_536;
 
-fn is_safe_bundled_parent_dir(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let Ok(meta) = fs::symlink_metadata(parent) else {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BundledOauthCandidate {
+    anchor: PathBuf,
+    path: PathBuf,
+}
+
+fn is_real_non_symlink_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     #[cfg(windows)]
@@ -167,7 +170,30 @@ fn is_safe_bundled_parent_dir(path: &Path) -> bool {
     meta.is_dir() && !meta.file_type().is_symlink()
 }
 
-fn bundled_google_oauth_candidates_from_exe(exe: &Path) -> Vec<PathBuf> {
+fn is_safe_bundled_candidate(candidate: &BundledOauthCandidate) -> bool {
+    let Some(parent_dir) = candidate.path.parent() else {
+        return false;
+    };
+    let Ok(rel_parent) = parent_dir.strip_prefix(&candidate.anchor) else {
+        return false;
+    };
+    if !is_real_non_symlink_dir(&candidate.anchor) {
+        return false;
+    }
+    let mut cur = candidate.anchor.clone();
+    for comp in rel_parent.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return false;
+        };
+        cur.push(part);
+        if !is_real_non_symlink_dir(&cur) {
+            return false;
+        }
+    }
+    true
+}
+
+fn bundled_google_oauth_candidates_from_exe(exe: &Path) -> Vec<BundledOauthCandidate> {
     let mut out = Vec::new();
     let Some(exe_dir) = exe.parent() else {
         return out;
@@ -175,21 +201,27 @@ fn bundled_google_oauth_candidates_from_exe(exe: &Path) -> Vec<PathBuf> {
     if exe_dir.ends_with("Contents/MacOS") {
         if let Some(contents_dir) = exe_dir.parent() {
             let res_dir = contents_dir.join("Resources");
-            out.push(res_dir.join("resources").join("google-oauth.json"));
-            out.push(res_dir.join("google-oauth.json"));
+            out.push(BundledOauthCandidate {
+                anchor: contents_dir.to_path_buf(),
+                path: res_dir.join("resources").join("google-oauth.json"),
+            });
+            out.push(BundledOauthCandidate {
+                anchor: contents_dir.to_path_buf(),
+                path: res_dir.join("google-oauth.json"),
+            });
         }
     }
-    out.push(
-        exe_dir
+    out.push(BundledOauthCandidate {
+        anchor: exe_dir.to_path_buf(),
+        path: exe_dir
             .join("app")
             .join("resources")
             .join("google-oauth.json"),
-    );
-    out.push(exe_dir.join("resources").join("google-oauth.json"));
-    if let Some(parent_dir) = exe_dir.parent() {
-        out.push(parent_dir.join("resources").join("google-oauth.json"));
-        out.push(parent_dir.join("google-oauth.json"));
-    }
+    });
+    out.push(BundledOauthCandidate {
+        anchor: exe_dir.to_path_buf(),
+        path: exe_dir.join("resources").join("google-oauth.json"),
+    });
     if exe_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -208,13 +240,16 @@ fn bundled_google_oauth_candidates_from_exe(exe: &Path) -> Vec<PathBuf> {
             .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("rust"))
             .and_then(|p| p.parent())
         {
-            out.push(repo_root.join("resources").join("google-oauth.json"));
+            out.push(BundledOauthCandidate {
+                anchor: repo_root.to_path_buf(),
+                path: repo_root.join("resources").join("google-oauth.json"),
+            });
         }
     }
     out
 }
 
-fn bundled_google_oauth_candidates() -> Vec<PathBuf> {
+fn bundled_google_oauth_candidates() -> Vec<BundledOauthCandidate> {
     std::env::current_exe()
         .ok()
         .map(|exe| bundled_google_oauth_candidates_from_exe(&exe))
@@ -223,7 +258,7 @@ fn bundled_google_oauth_candidates() -> Vec<PathBuf> {
 
 fn read_located_google_client_with_bundled(
     profile_dir: Option<&Path>,
-    bundled_candidates: &[PathBuf],
+    bundled_candidates: &[BundledOauthCandidate],
 ) -> Option<(&'static str, Result<String, ()>)> {
     if let Ok(path) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
         let trimmed = path.trim();
@@ -252,14 +287,14 @@ fn read_located_google_client_with_bundled(
         }
     }
     for candidate in bundled_candidates {
-        match fs::symlink_metadata(candidate) {
+        match fs::symlink_metadata(&candidate.path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Some(("bundled", Err(()))),
             Ok(_) => {
-                if !is_safe_bundled_parent_dir(candidate) {
+                if !is_safe_bundled_candidate(candidate) {
                     return Some(("bundled", Err(())));
                 }
-                let res = read_bounded_regular_file(candidate, MAX_OAUTH_CLIENT_JSON_BYTES)
+                let res = read_bounded_regular_file(&candidate.path, MAX_OAUTH_CLIENT_JSON_BYTES)
                     .map_err(|_| ())
                     .and_then(|bytes| String::from_utf8(bytes).map_err(|_| ()));
                 return Some(("bundled", res));
@@ -288,7 +323,7 @@ pub fn load_google_client(profile_dir: Option<&Path>) -> Option<GoogleClientConf
 
 fn google_oauth_status_with_bundled(
     profile_dir: Option<&Path>,
-    bundled_candidates: &[PathBuf],
+    bundled_candidates: &[BundledOauthCandidate],
 ) -> Value {
     let imported = imported_google_oauth_path(profile_dir).is_some_and(|p| {
         check_regular_file_metadata(&p, false, Some(MAX_OAUTH_CLIENT_JSON_BYTES as u64)).is_ok()
@@ -793,7 +828,37 @@ mod tests {
         fs::create_dir_all(&bundled_dir).unwrap();
 
         let candidates = bundled_google_oauth_candidates_from_exe(&mac_exe);
-        assert!(candidates.contains(&bundled_dir.join("google-oauth.json")));
+        assert!(candidates
+            .iter()
+            .any(|c| c.path == bundled_dir.join("google-oauth.json")));
+        // Out-of-bounds parent directory sibling must NOT be searched.
+        assert!(!candidates.iter().any(|c| {
+            c.path
+                == mac_exe
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("google-oauth.json")
+                || c.path
+                    == mac_exe
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join("resources")
+                        .join("google-oauth.json")
+        }));
+        fs::write(
+            mac_exe.parent().unwrap().parent().unwrap().join("google-oauth.json"),
+            r#"{"installed":{"client_id":"oob-parent.apps.googleusercontent.com","client_secret":"sec-oob"}}"#,
+        )
+        .unwrap();
+        let oob_status = google_oauth_status_with_bundled(Some(&profile), &candidates);
+        if oob_status["source"] != "env" {
+            assert_eq!(oob_status["ready"], false);
+            assert_eq!(oob_status["source"], "none");
+        }
 
         let bundled_file = bundled_dir.join("google-oauth.json");
         fs::write(
@@ -829,7 +894,7 @@ mod tests {
             assert_eq!(oversized["invalidSource"], "bundled");
         }
 
-        // Symlinked bundled file must fail closed.
+        // Symlinked bundled file or intermediate directory must fail closed.
         #[cfg(unix)]
         {
             let target = root.join("outside.json");
@@ -845,6 +910,24 @@ mod tests {
                 assert_eq!(linked["ready"], false);
                 assert_eq!(linked["source"], "invalid");
                 assert_eq!(linked["invalidSource"], "bundled");
+            }
+
+            // Symlinked intermediate directory (`Contents/Resources`) must fail closed.
+            let outside_res = root.join("outside-res");
+            fs::create_dir_all(outside_res.join("resources")).unwrap();
+            fs::write(
+                outside_res.join("resources").join("google-oauth.json"),
+                r#"{"installed":{"client_id":"dir-link.apps.googleusercontent.com","client_secret":"sec"}}"#,
+            )
+            .unwrap();
+            let contents_dir = root.join("Morrow Mail.app").join("Contents");
+            fs::remove_dir_all(contents_dir.join("Resources")).unwrap();
+            std::os::unix::fs::symlink(&outside_res, contents_dir.join("Resources")).unwrap();
+            let dir_linked = google_oauth_status_with_bundled(Some(&profile), &candidates);
+            if dir_linked["source"] != "env" {
+                assert_eq!(dir_linked["ready"], false);
+                assert_eq!(dir_linked["source"], "invalid");
+                assert_eq!(dir_linked["invalidSource"], "bundled");
             }
         }
 

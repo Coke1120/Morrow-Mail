@@ -137,6 +137,7 @@ enum WindowsSecrets {
 
 pub struct WindowsEffects {
     profile_mode: ProfileMode,
+    sandboxed_effects: bool,
     clipboard: Box<dyn ClipboardSink>,
     external_urls: Box<dyn ExternalUrlSink>,
     protocol_registrar: Box<dyn ProtocolRegistrar>,
@@ -147,6 +148,7 @@ impl Default for WindowsEffects {
     fn default() -> Self {
         Self {
             profile_mode: ProfileMode::SandboxedTemp,
+            sandboxed_effects: true,
             clipboard: Box::new(MemoryClipboardSink::default()),
             external_urls: Box::new(MemoryExternalUrlSink::default()),
             protocol_registrar: Box::new(NoopProtocolRegistrar),
@@ -157,8 +159,15 @@ impl Default for WindowsEffects {
 
 impl WindowsEffects {
     fn new_with_options(profile_mode: ProfileMode, smoke: bool) -> io::Result<Self> {
-        let use_memory =
-            profile_mode == ProfileMode::SandboxedTemp || smoke || env_secrets_is_memory();
+        Self::new_with_options_and_memory(profile_mode, smoke, env_secrets_is_memory())
+    }
+
+    fn new_with_options_and_memory(
+        profile_mode: ProfileMode,
+        smoke: bool,
+        force_memory: bool,
+    ) -> io::Result<Self> {
+        let use_memory = profile_mode == ProfileMode::SandboxedTemp || smoke || force_memory;
         let secrets = if use_memory {
             WindowsSecrets::Memory(SandboxSecretStore::default())
         } else {
@@ -180,6 +189,7 @@ impl WindowsEffects {
         };
         Ok(Self {
             profile_mode,
+            sandboxed_effects: use_memory,
             clipboard: Box::new(MemoryClipboardSink::default()),
             external_urls: Box::new(MemoryExternalUrlSink::default()),
             protocol_registrar: Box::new(NoopProtocolRegistrar),
@@ -657,6 +667,11 @@ impl LiveProfile {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_sandboxed_effects(&self) -> bool {
+        self.core.effects.sandboxed_effects
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_clipboard_sink(&mut self, sink: Box<dyn ClipboardSink>) {
         self.core.effects.clipboard = sink;
     }
@@ -1042,5 +1057,38 @@ mod tests {
                 .join("secrets");
             assert!(SandboxSecretStore::validate_isolated_dir(&forbidden).is_err());
         }
+    }
+
+    #[test]
+    fn windows_sandboxed_and_memory_secrets_fence_blocks_native_effects() {
+        let temp = temp_profile();
+        let live = LiveProfile::new(temp.path().to_path_buf()).unwrap();
+        assert!(live.is_sandboxed_effects());
+
+        let mut sandboxed =
+            WindowsEffects::new_with_options_and_memory(ProfileMode::SandboxedTemp, false, false)
+                .unwrap();
+        assert!(sandboxed.sandboxed_effects);
+        assert_eq!(
+            sandboxed.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(matches!(
+            sandboxed.write_clipboard("sandboxed-win"),
+            Ok(ClipboardOutput::InMemory)
+        ));
+
+        let mut mem_default =
+            WindowsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, true)
+                .unwrap();
+        assert!(mem_default.sandboxed_effects);
+        assert_eq!(
+            mem_default.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(matches!(
+            mem_default.write_clipboard("memory-win"),
+            Ok(ClipboardOutput::InMemory)
+        ));
     }
 }

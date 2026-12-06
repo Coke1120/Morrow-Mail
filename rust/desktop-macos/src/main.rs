@@ -720,7 +720,7 @@ mod tests {
                 tx,
                 pending: Vec::new(),
             })));
-        let mut live = LiveProfile::new_with_mode(dir.path().to_path_buf(), false).unwrap();
+        let mut live = LiveProfile::new_native_pipe_for_test(dir.path().to_path_buf()).unwrap();
         live.attach_host_pipe(Arc::clone(&shared_out));
 
         // Drive an immediate open_external_url through LiveProfile -> MacOsEffects -> PipeExternalUrlSink

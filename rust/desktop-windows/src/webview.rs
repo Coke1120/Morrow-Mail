@@ -749,7 +749,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let proxy = event_loop.create_proxy();
     let mut instance_guard: Option<SingleInstanceGuard> = None;
     if let Backend::Live(live) = &mut backend {
-        if !live_smoke {
+        if !live_smoke && !live.is_sandboxed_effects() {
             live.set_clipboard_sink(Box::new(WindowsClipboardSink));
             live.set_external_url_sink(Box::new(WindowsExternalUrlSink));
             if packaged {

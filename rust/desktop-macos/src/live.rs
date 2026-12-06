@@ -193,17 +193,20 @@ impl MacOsEffects {
         Self::new_with_options(ProfileMode::SandboxedTemp, smoke)
     }
 
-    fn new_with_options(profile_mode: ProfileMode, smoke: bool) -> Self {
-        let use_memory =
-            profile_mode == ProfileMode::SandboxedTemp || smoke || env_secrets_is_memory();
+    fn new_with_options_and_memory(
+        profile_mode: ProfileMode,
+        smoke: bool,
+        force_memory: bool,
+    ) -> Self {
+        let use_memory = profile_mode == ProfileMode::SandboxedTemp || smoke || force_memory;
         Self {
             profile_mode,
-            clipboard: if smoke {
+            clipboard: if use_memory {
                 LiveClipboard::Memory(MemoryClipboardSink::default())
             } else {
                 LiveClipboard::Native(NativeClipboardSink)
             },
-            external_urls: if smoke {
+            external_urls: if use_memory {
                 LiveExternalUrl::Memory(MemoryExternalUrlSink::default())
             } else {
                 LiveExternalUrl::Pipe(PipeExternalUrlSink::default())
@@ -214,6 +217,10 @@ impl MacOsEffects {
                 MacOsSecrets::Keychain(KeychainStore::default_store())
             },
         }
+    }
+
+    fn new_with_options(profile_mode: ProfileMode, smoke: bool) -> Self {
+        Self::new_with_options_and_memory(profile_mode, smoke, env_secrets_is_memory())
     }
 
     fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
@@ -534,6 +541,16 @@ impl LiveProfile {
         })
     }
 
+    #[cfg(test)]
+    pub fn new_native_pipe_for_test(directory: PathBuf) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new(
+                directory,
+                MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false),
+            )?,
+        })
+    }
+
     pub fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
         self.core.effects.attach_host_pipe(pipe);
     }
@@ -733,7 +750,8 @@ mod tests {
             ]
         );
 
-        let mut native_unattached = MacOsEffects::new(false);
+        let mut native_unattached =
+            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false);
         assert!(native_unattached
             .open_external_url("https://auth.openai.com/oauth/authorize")
             .is_err());
@@ -753,7 +771,8 @@ mod tests {
         let buf = SharedBuf::default();
         let pipe: Arc<Mutex<Box<dyn io::Write + Send>>> =
             Arc::new(Mutex::new(Box::new(buf.clone())));
-        let mut native = MacOsEffects::new(false);
+        let mut native =
+            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false);
         native.attach_host_pipe(pipe);
         assert!(native
             .open_external_url("http://127.0.0.1:4321/callback?code=1")
@@ -835,5 +854,32 @@ mod tests {
             assert_eq!(default_live.secrets_status()["mode"], "keychain");
             assert_eq!(default_live.secrets_status()["sandboxed"], false);
         }
+    }
+
+    #[test]
+    fn macos_sandboxed_and_memory_secrets_fence_external_urls_and_clipboard() {
+        let mut sandboxed =
+            MacOsEffects::new_with_options_and_memory(ProfileMode::SandboxedTemp, false, false);
+        assert_eq!(
+            sandboxed.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(matches!(
+            sandboxed.write_clipboard("sandboxed-clip"),
+            Ok(ClipboardOutput::InMemory)
+        ));
+        assert_eq!(sandboxed.smoke_clipboard_text(), Some("sandboxed-clip"));
+
+        let mut mem_default =
+            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, true);
+        assert_eq!(
+            mem_default.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(matches!(
+            mem_default.write_clipboard("memory-clip"),
+            Ok(ClipboardOutput::InMemory)
+        ));
+        assert_eq!(mem_default.smoke_clipboard_text(), Some("memory-clip"));
     }
 }
