@@ -237,8 +237,7 @@ fn extract_href_attr(attrs: &str) -> String {
     let mut i = 0;
     while let Some(rel) = lower[i..].find("href") {
         let idx = i + rel;
-        let prev_ok = idx == 0
-            || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
+        let prev_ok = idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
         let after = idx + 4;
         if !prev_ok {
             i = after;
@@ -285,7 +284,10 @@ fn replace_break_and_p_tags(input: &str) -> String {
         let is_br = tag == "<br>"
             || tag == "<br/>"
             || (tag.starts_with("<br")
-                && tag.as_bytes().get(3).is_some_and(|b| b.is_ascii_whitespace() || *b == b'/'));
+                && tag
+                    .as_bytes()
+                    .get(3)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/'));
         let is_close_p = tag == "</p>";
         if is_br || is_close_p {
             out.push('\n');
@@ -452,7 +454,11 @@ pub fn normalize_google_event(item: &Value, calendar_id: &str) -> Option<Value> 
             e.get("dateTime")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .or_else(|| e.get("date").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    e.get("date")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
         })
         .unwrap_or("");
     let all_day = start_obj
@@ -465,7 +471,9 @@ pub fn normalize_google_event(item: &Value, calendar_id: &str) -> Option<Value> 
             .is_none_or(str::is_empty);
 
     let full_desc = plain_description(
-        item.get("description").and_then(Value::as_str).unwrap_or(""),
+        item.get("description")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
         0,
     );
     let desc_chars = full_desc.chars().count();
@@ -500,7 +508,10 @@ pub fn normalize_google_event(item: &Value, calendar_id: &str) -> Option<Value> 
     if item["transparency"] == "transparent" {
         map.insert("blocksAvailability".to_owned(), json!(false));
     }
-    map.insert("location".to_owned(), json!(clean_name(item.get("location"))));
+    map.insert(
+        "location".to_owned(),
+        json!(clean_name(item.get("location"))),
+    );
     map.insert("description".to_owned(), json!(desc_preview));
     if desc_chars > 8000 {
         map.insert("descriptionTruncated".to_owned(), json!(true));
@@ -588,7 +599,10 @@ pub fn normalize_graph_event(item: &Value, calendar_id: &str) -> Option<Value> {
 }
 
 fn google_event_body(draft: &Map<String, Value>) -> Value {
-    let all_day = draft.get("allDay").and_then(Value::as_bool).unwrap_or(false);
+    let all_day = draft
+        .get("allDay")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut body = Map::new();
     if let Some(title) = draft.get("title") {
         body.insert("summary".to_owned(), title.clone());
@@ -632,7 +646,10 @@ fn google_event_body(draft: &Map<String, Value>) -> Value {
 }
 
 fn graph_event_body(draft: &Map<String, Value>) -> Value {
-    let all_day = draft.get("allDay").and_then(Value::as_bool).unwrap_or(false);
+    let all_day = draft
+        .get("allDay")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut body = Map::new();
     if draft.contains_key("allDay") {
         body.insert("isAllDay".to_owned(), json!(all_day));
@@ -720,7 +737,10 @@ pub fn api_json(
     body: Option<&Value>,
 ) -> Result<Value, ApiError> {
     if url.is_empty() {
-        return Err(ApiError::new("invalid", "The provider request was refused."));
+        return Err(ApiError::new(
+            "invalid",
+            "The provider request was refused.",
+        ));
     }
     let mut credential = token.authorize(method, false, None)?;
     for attempt in 0..=1 {
@@ -730,7 +750,12 @@ pub fn api_json(
             "POST" => reqwest::Method::POST,
             "PATCH" => reqwest::Method::PATCH,
             "DELETE" => reqwest::Method::DELETE,
-            _ => return Err(ApiError::new("invalid", "The provider request was refused.")),
+            _ => {
+                return Err(ApiError::new(
+                    "invalid",
+                    "The provider request was refused.",
+                ))
+            }
         };
         let encoded_body = body
             .map(|payload| {
@@ -747,9 +772,7 @@ pub fn api_json(
                 req = req.header(*k, *v);
             }
             if let Some(encoded) = encoded_body {
-                req = req
-                    .header("content-type", "application/json")
-                    .body(encoded);
+                req = req.header("content-type", "application/json").body(encoded);
             }
             let resp = req.send().await.map_err(|_| {
                 ApiError::new(
@@ -772,11 +795,7 @@ pub fn api_json(
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                let err_bytes = resp
-                    .bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .unwrap_or_default();
+                let err_bytes = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
                 Ok((status, retry_hdr, None, err_bytes))
             }
         })??;
@@ -1143,7 +1162,11 @@ fn list_graph_events(
 pub fn selected_calendar_ids(calendars: &[Value], params: &Value) -> Vec<String> {
     let mut known = HashSet::new();
     for cal in calendars {
-        if let Some(id) = cal.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(id) = cal
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             known.insert(id.to_owned());
         }
     }
@@ -1248,10 +1271,7 @@ fn is_valid_ymd(s: &str) -> bool {
             .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
 }
 
-pub fn write_event_body(
-    draft: &Value,
-    updating: bool,
-) -> Result<Map<String, Value>, ApiError> {
+pub fn write_event_body(draft: &Value, updating: bool) -> Result<Map<String, Value>, ApiError> {
     let obj = draft.as_object();
     let has_title = obj.is_some_and(|m| m.contains_key("title"));
     let title = clean_name(obj.and_then(|m| m.get("title")));
@@ -1439,14 +1459,7 @@ pub fn create_event(
             }
             let op_id = op_id.unwrap_or_default();
             let encoded: String = url::form_urlencoded::byte_serialize(op_id.as_bytes()).collect();
-            let existing = api_json(
-                http,
-                &format!("{url}/{encoded}"),
-                "GET",
-                token,
-                &[],
-                None,
-            )?;
+            let existing = api_json(http, &format!("{url}/{encoded}"), "GET", token, &[], None)?;
             let event = normalize_google_event(&existing, calendar_id);
             let mut expected_raw = google_event_body(&body);
             if let Some(obj) = expected_raw.as_object_mut() {
@@ -1523,7 +1536,10 @@ pub fn update_event(
             },
             Provider::Microsoft => {
                 let body_obj = current.get("body");
-                match body_obj.and_then(|b| b.get("content")).and_then(Value::as_str) {
+                match body_obj
+                    .and_then(|b| b.get("content"))
+                    .and_then(Value::as_str)
+                {
                     Some(content) => {
                         let is_text = body_obj
                             .and_then(|b| b.get("contentType").and_then(Value::as_str))
@@ -1541,9 +1557,7 @@ pub fn update_event(
         };
         let base_str = draft.get("descriptionBase").and_then(Value::as_str);
         let baseline_ok = safe_id(current.get("id")) == id
-            && full
-                .as_deref()
-                .is_some_and(|f| f.chars().count() <= 8000)
+            && full.as_deref().is_some_and(|f| f.chars().count() <= 8000)
             && !(provider == Provider::Microsoft && current["isOnlineMeeting"] == true)
             && matches!((full.as_deref(), base_str), (Some(f), Some(b)) if f.trim() == b.trim());
         if !baseline_ok {
@@ -1560,7 +1574,9 @@ pub fn update_event(
         } else {
             current.get("@odata.etag").and_then(Value::as_str)
         };
-        let Some(rev) = revision.filter(|r| !r.is_empty() && r.len() <= 1024 && !r.contains(['\r', '\n'])) else {
+        let Some(rev) =
+            revision.filter(|r| !r.is_empty() && r.len() <= 1024 && !r.contains(['\r', '\n']))
+        else {
             return Err(ApiError::new(
                 "conflict",
                 format!(

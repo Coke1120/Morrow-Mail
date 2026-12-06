@@ -10,9 +10,9 @@ use crate::{
     },
     dates::month_window,
     oauth::{
-        calendar_status_data, connect_calendar_pkce, gate_account, load_google_client,
-        ok_envelope, parse_grant, provider_of, secret_key_for, AccountRow, ApiError,
-        LiveTokenSession, OAuthEndpoints, Provider, TokenSession,
+        calendar_status_data, connect_calendar_pkce, gate_account, load_google_client, ok_envelope,
+        parse_grant, provider_of, secret_key_for, AccountRow, ApiError, LiveTokenSession,
+        OAuthEndpoints, Provider, TokenSession,
     },
 };
 
@@ -73,7 +73,10 @@ impl GrantSnapshot {
         let connection_key = account.connection_key();
         let mut secrets = HashMap::new();
         let mut keys = vec![account.id.clone()];
-        if matches!(provider_of(&account), Provider::Google | Provider::Microsoft) {
+        if matches!(
+            provider_of(&account),
+            Provider::Google | Provider::Microsoft
+        ) {
             for purpose in ["bundle", "calendar", "organize", "rules", "vacation"] {
                 keys.push(format!("{}:{purpose}", account.id));
             }
@@ -102,11 +105,10 @@ impl GrantSnapshot {
         let acct_changed = current_acct
             .as_ref()
             .is_none_or(|a| a.connection_key() != self.connection_key);
-        let secret_changed = self.secrets.iter().any(|(k, v)| {
-            host.read_secret(k)
-                .map(|cur| &cur != v)
-                .unwrap_or(true)
-        });
+        let secret_changed = self
+            .secrets
+            .iter()
+            .any(|(k, v)| host.read_secret(k).map(|cur| &cur != v).unwrap_or(true));
         if current_client != self.google_client_id || acct_changed || secret_changed {
             return Err(ApiError::new(
                 "conflict",
@@ -275,11 +277,14 @@ fn handle_list(host: &mut dyn CalendarHost, params: &Value) -> Result<Value, Api
         |http, endpoints, session| {
             let calendars = list_calendars(http, endpoints, gate.provider, session)?;
             let requested: Option<Vec<String>> = if availability_only {
-                params.get("calendarIds").and_then(Value::as_array).map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
+                params
+                    .get("calendarIds")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
             } else {
                 None
             };
@@ -325,7 +330,8 @@ fn handle_list(host: &mut dyn CalendarHost, params: &Value) -> Result<Value, Api
         },
     )?;
 
-    let include_coverage = availability_only || params.get("includeCoverage") == Some(&Value::Bool(true));
+    let include_coverage =
+        availability_only || params.get("includeCoverage") == Some(&Value::Bool(true));
     let mut out = serde_json::Map::new();
     out.insert("api".to_owned(), json!(true));
     out.insert("reason".to_owned(), json!(""));
@@ -361,7 +367,10 @@ fn handle_create_event(host: &mut dyn CalendarHost, params: &Value) -> Result<Va
     if !gate.ok {
         return Err(ApiError::new(gate.reason, gate.message));
     }
-    let calendar_id = params.get("calendarId").and_then(Value::as_str).unwrap_or("");
+    let calendar_id = params
+        .get("calendarId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let event = with_calendar_session(
         host,
         &account,
@@ -384,7 +393,10 @@ fn handle_update_event(host: &mut dyn CalendarHost, params: &Value) -> Result<Va
     if !gate.ok {
         return Err(ApiError::new(gate.reason, gate.message));
     }
-    let calendar_id = params.get("calendarId").and_then(Value::as_str).unwrap_or("");
+    let calendar_id = params
+        .get("calendarId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let event_id = params.get("eventId").and_then(Value::as_str).unwrap_or("");
     let event = with_calendar_session(
         host,
@@ -416,7 +428,10 @@ fn handle_delete_event(host: &mut dyn CalendarHost, params: &Value) -> Result<Va
     if !gate.ok {
         return Err(ApiError::new(gate.reason, gate.message));
     }
-    let calendar_id = params.get("calendarId").and_then(Value::as_str).unwrap_or("");
+    let calendar_id = params
+        .get("calendarId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let event_id = params.get("eventId").and_then(Value::as_str).unwrap_or("");
     let deleted = with_calendar_session(
         host,
@@ -445,7 +460,11 @@ fn with_calendar_session<T, F>(
     work: F,
 ) -> Result<T, ApiError>
 where
-    F: FnOnce(&reqwest::Client, &CalendarEndpoints, &mut LiveTokenSession<'_>) -> Result<T, ApiError>,
+    F: FnOnce(
+        &reqwest::Client,
+        &CalendarEndpoints,
+        &mut LiveTokenSession<'_>,
+    ) -> Result<T, ApiError>,
 {
     let snapshot = GrantSnapshot::capture(host, account.clone())?;
     snapshot.verify_current(host)?;
@@ -516,7 +535,6 @@ mod tests {
     use crate::oauth::{
         block_on, clear_rate_limits_for_tests, BUNDLE_SCOPES_MICROSOFT, CALENDAR_SCOPES_GOOGLE,
     };
-    use url::Url;
     use std::{
         io::{Read as _, Write as _},
         net::{Ipv4Addr, TcpListener},
@@ -526,6 +544,7 @@ mod tests {
         },
         thread,
     };
+    use url::Url;
 
     struct FakeCalendarHost {
         dir: tempfile_dir::TempDir,
@@ -573,7 +592,8 @@ mod tests {
             Ok(self.secrets.get(account).cloned())
         }
         fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
-            self.secrets.insert(account.to_owned(), secret_json.to_owned());
+            self.secrets
+                .insert(account.to_owned(), secret_json.to_owned());
             Ok(())
         }
         fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
@@ -742,7 +762,11 @@ mod tests {
                 );
             }
             if method == "GET" && path == "/oauth/userinfo" {
-                return (200, vec![], json!({ "email": "alice@example.invalid" }).to_string());
+                return (
+                    200,
+                    vec![],
+                    json!({ "email": "alice@example.invalid" }).to_string(),
+                );
             }
             if method == "GET" && path.starts_with("/google/users/me/calendarList") {
                 return (
@@ -769,7 +793,9 @@ mod tests {
             if method == "POST" && path == "/google/calendars/primary/events" {
                 let parsed: Value = serde_json::from_str(body).unwrap();
                 let op_id = parsed["id"].as_str().unwrap_or("");
-                if conflict_clone.fetch_add(1, Ordering::SeqCst) == 0 && op_id == "0123456789abcdef0123456789abcdef" {
+                if conflict_clone.fetch_add(1, Ordering::SeqCst) == 0
+                    && op_id == "0123456789abcdef0123456789abcdef"
+                {
                     return (409, vec![], json!({ "error": { "code": 409 } }).to_string());
                 }
                 return (
@@ -824,12 +850,20 @@ mod tests {
                         }
                     }
                 }
-                return (412, vec![], json!({ "error": { "code": "ErrorIrresolvableConflict" } }).to_string());
+                return (
+                    412,
+                    vec![],
+                    json!({ "error": { "code": "ErrorIrresolvableConflict" } }).to_string(),
+                );
             }
             if method == "DELETE" && path == "/graph/calendars/primary/events/ev-ms" {
                 return (200, vec![], String::new());
             }
-            (404, vec![], json!({ "error": "unhandled", "path": path }).to_string())
+            (
+                404,
+                vec![],
+                json!({ "error": "unhandled", "path": path }).to_string(),
+            )
         });
 
         let mut host = FakeCalendarHost {
@@ -868,7 +902,10 @@ mod tests {
         // 1. calendar:status before grant
         let status_res = dispatch_with_host(&mut host, "calendar:status", &json!({})).unwrap();
         assert_eq!(status_res["value"]["success"], true);
-        assert_eq!(status_res["value"]["data"]["accounts"][0]["calendar"], false);
+        assert_eq!(
+            status_res["value"]["data"]["accounts"][0]["calendar"],
+            false
+        );
         assert_eq!(
             status_res["value"]["data"]["accounts"][0]["calendarReason"],
             "needs_auth"

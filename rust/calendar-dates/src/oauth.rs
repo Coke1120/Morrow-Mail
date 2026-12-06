@@ -29,8 +29,7 @@ pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 pub const MICROSOFT_AUTHORIZE_URL: &str =
     "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
-pub const MICROSOFT_TOKEN_URL: &str =
-    "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+pub const MICROSOFT_TOKEN_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
 pub const MICROSOFT_PROFILE_URL: &str =
     "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName";
 
@@ -289,15 +288,22 @@ pub fn same_email(left: &str, right: &str) -> bool {
 }
 
 pub fn parse_google_desktop_json(raw: &str) -> Result<GoogleClientCredentials, ApiError> {
-    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .map_err(|_| ApiError::new("invalid_google_oauth", "Google Desktop OAuth JSON could not be read."))?;
+    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|_| {
+        ApiError::new(
+            "invalid_google_oauth",
+            "Google Desktop OAuth JSON could not be read.",
+        )
+    })?;
     let Some(obj) = value.as_object() else {
         return Err(ApiError::new(
             "invalid_google_oauth",
             "That file is not a Google Desktop OAuth client JSON.",
         ));
     };
-    if obj.get("web").is_some_and(|v| !v.is_null() && v != &Value::Bool(false)) {
+    if obj
+        .get("web")
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+    {
         return Err(ApiError::new(
             "invalid_google_oauth",
             "Use a Google Desktop OAuth client JSON (installed), not a web client.",
@@ -413,8 +419,7 @@ pub fn google_grant_matches(grant: Option<&GrantRecord>, profile_dir: Option<&Pa
     let Some(grant_client_id) = grant.google_client_id.as_deref().filter(|s| !s.is_empty()) else {
         return false;
     };
-    load_google_client(profile_dir)
-        .is_some_and(|client| client.client_id == grant_client_id)
+    load_google_client(profile_dir).is_some_and(|client| client.client_id == grant_client_id)
 }
 
 pub fn require_google_grant_client(
@@ -491,9 +496,7 @@ pub fn normalize_scope_token(scope: &str) -> String {
         s = "https://outlook.office.com/SMTP.Send".to_owned();
     } else if let Some(rest) = strip_prefix_ci(&s, "https://graph.microsoft.com/") {
         s = rest.to_owned();
-    } else if let Some(rest) =
-        strip_prefix_ci(&s, "00000003-0000-0000-c000-000000000000/")
-    {
+    } else if let Some(rest) = strip_prefix_ci(&s, "00000003-0000-0000-c000-000000000000/") {
         s = rest.to_owned();
     } else if s.eq_ignore_ascii_case("https://www.googleapis.com/auth/userinfo.email") {
         s = "email".to_owned();
@@ -663,8 +666,7 @@ pub fn secret_key_for(
         if let Some(grant) = parse_grant(raw.as_deref()) {
             if !grant.refresh_token.is_empty()
                 && has_purpose_scopes(&grant.granted_scopes, provider, purpose)
-                && (provider != Provider::Google
-                    || google_grant_matches(Some(&grant), profile_dir))
+                && (provider != Provider::Google || google_grant_matches(Some(&grant), profile_dir))
             {
                 return Ok(key.clone());
             }
@@ -795,7 +797,8 @@ fn scope_text(
     profile_dir: Option<&Path>,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
 ) -> String {
-    if purpose != "imap" && !matches!(provider_of(account), Provider::Google | Provider::Microsoft) {
+    if purpose != "imap" && !matches!(provider_of(account), Provider::Google | Provider::Microsoft)
+    {
         return String::new();
     }
     let Ok(key) = secret_key_for(account, purpose, profile_dir, read_secret) else {
@@ -942,7 +945,12 @@ pub fn clear_rate_limits_for_tests() {
 
 pub trait TokenSession {
     fn check_current(&self) -> Result<(), ApiError>;
-    fn authorize(&mut self, method: &str, force_refresh: bool, rejected_token: Option<&str>) -> Result<String, ApiError>;
+    fn authorize(
+        &mut self,
+        method: &str,
+        force_refresh: bool,
+        rejected_token: Option<&str>,
+    ) -> Result<String, ApiError>;
     fn granted_scopes(&self) -> &str;
     fn rate_limited(&self, delay_ms: u64);
 }
@@ -957,7 +965,12 @@ impl TokenSession for StaticTokenSession {
         Ok(())
     }
 
-    fn authorize(&mut self, _method: &str, _force_refresh: bool, _rejected_token: Option<&str>) -> Result<String, ApiError> {
+    fn authorize(
+        &mut self,
+        _method: &str,
+        _force_refresh: bool,
+        _rejected_token: Option<&str>,
+    ) -> Result<String, ApiError> {
         Ok(self.access_token.clone())
     }
 
@@ -988,13 +1001,19 @@ impl<'a> LiveTokenSession<'a> {
             .map_err(|_| ApiError::new("keychain", "Could not read saved permissions."))?;
         let parsed = parse_grant(raw.as_deref()).filter(|g| !g.refresh_token.is_empty());
         let Some(grant) = parsed else {
-            return Err(ApiError::new("needs_auth", "Calendar needs a calendar grant."));
+            return Err(ApiError::new(
+                "needs_auth",
+                "Calendar needs a calendar grant.",
+            ));
         };
         if self.provider == Provider::Google {
             require_google_grant_client(Some(&grant), self.profile_dir)?;
         }
         let now = now_epoch_ms();
-        if !force_refresh && !grant.access_token.is_empty() && grant.expires_at > now + EXPIRY_MARGIN_MS {
+        if !force_refresh
+            && !grant.access_token.is_empty()
+            && grant.expires_at > now + EXPIRY_MARGIN_MS
+        {
             self.current = grant.clone();
             return Ok(grant);
         }
@@ -1059,7 +1078,10 @@ impl TokenSession for LiveTokenSession<'_> {
         }
         self.check_current()?;
         if refreshed.access_token.is_empty() {
-            return Err(ApiError::new("oauth", "Provider authorization is unavailable."));
+            return Err(ApiError::new(
+                "oauth",
+                "Provider authorization is unavailable.",
+            ));
         }
         Ok(refreshed.access_token)
     }
@@ -1126,28 +1148,28 @@ pub fn exchange_refresh_token(
     let json: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
         let err_code = json["error"].as_str().unwrap_or("");
-        if matches!(err_code, "invalid_grant" | "interaction_required" | "consent_required") {
+        if matches!(
+            err_code,
+            "invalid_grant" | "interaction_required" | "consent_required"
+        ) {
             return Err(ApiError::new(
                 "needs_auth",
                 "Authorization expired. Grant calendar access again.",
             )
             .with_status(status));
         }
-        return Err(ApiError::new(
-            "provider",
-            "Could not refresh OAuth access token.",
-        )
-        .with_status(status)
-        .retryable(status >= 500 || status == 429));
+        return Err(
+            ApiError::new("provider", "Could not refresh OAuth access token.")
+                .with_status(status)
+                .retryable(status >= 500 || status == 429),
+        );
     }
 
     let access_token = json["access_token"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError::new("provider", "Could not refresh OAuth access token.")
-        })?
+        .ok_or_else(|| ApiError::new("provider", "Could not refresh OAuth access token."))?
         .to_owned();
     let refresh_token = json["refresh_token"]
         .as_str()
@@ -1441,8 +1463,12 @@ pub fn connect_calendar_pkce(
     }
 
     let identity_before = read_secret(&account.id).ok().flatten();
-    let bundle_before = read_secret(&format!("{}:bundle", account.id)).ok().flatten();
-    let feature_before = read_secret(&format!("{}:calendar", account.id)).ok().flatten();
+    let bundle_before = read_secret(&format!("{}:bundle", account.id))
+        .ok()
+        .flatten();
+    let feature_before = read_secret(&format!("{}:calendar", account.id))
+        .ok()
+        .flatten();
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|_| ApiError::new("oauth", "Could not open local OAuth callback listener."))?;
@@ -1547,21 +1573,33 @@ pub fn connect_calendar_pkce(
     })??;
     let token_json: Value = serde_json::from_str(&token_body).unwrap_or(Value::Null);
     if !(200..300).contains(&token_status) {
-        return Err(ApiError::new("oauth", "Provider rejected OAuth token exchange.")
-            .with_status(token_status));
+        return Err(
+            ApiError::new("oauth", "Provider rejected OAuth token exchange.")
+                .with_status(token_status),
+        );
     }
 
     let access_token = token_json["access_token"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::new("oauth", "Provider did not return offline access. Existing credentials are unchanged."))?
+        .ok_or_else(|| {
+            ApiError::new(
+                "oauth",
+                "Provider did not return offline access. Existing credentials are unchanged.",
+            )
+        })?
         .to_owned();
     let refresh_token = token_json["refresh_token"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::new("oauth", "Provider did not return offline access. Existing credentials are unchanged."))?
+        .ok_or_else(|| {
+            ApiError::new(
+                "oauth",
+                "Provider did not return offline access. Existing credentials are unchanged.",
+            )
+        })?
         .to_owned();
     let expires_in = token_json["expires_in"].as_i64().unwrap_or(3600).max(60);
     let granted_scopes = token_json["scope"]
@@ -1612,8 +1650,14 @@ pub fn connect_calendar_pkce(
         .as_ref()
         .is_none_or(|c| !same_email(&c.email, &account.email))
         || read_secret(&account.id).ok().flatten() != identity_before
-        || read_secret(&format!("{}:bundle", account.id)).ok().flatten() != bundle_before
-        || read_secret(&format!("{}:calendar", account.id)).ok().flatten() != feature_before
+        || read_secret(&format!("{}:bundle", account.id))
+            .ok()
+            .flatten()
+            != bundle_before
+        || read_secret(&format!("{}:calendar", account.id))
+            .ok()
+            .flatten()
+            != feature_before
     {
         return Err(ApiError::new(
             "conflict",
@@ -1749,7 +1793,10 @@ fn await_loopback_callback(
                         _ => {}
                     }
                 }
-                if state.as_deref() != Some(expected_state) || err.is_some() || code.as_deref().is_none_or(str::is_empty) {
+                if state.as_deref() != Some(expected_state)
+                    || err.is_some()
+                    || code.as_deref().is_none_or(str::is_empty)
+                {
                     let _ = stream.write_all(
                         b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Sign-in not finished</h1><p>You can close this window.</p>",
                     );
