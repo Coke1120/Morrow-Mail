@@ -5,10 +5,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashSet},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
     net::Ipv4Addr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,6 +20,7 @@ pub(crate) const PORT: u16 = 47831;
 const CALL_PATH: &str = "/api/bot/v1/call";
 const SERVE_CAPABILITY: &str = "com.coke1120.morrow-mail/bot-access";
 const MAX_STORE_BYTES: usize = 1024 * 1024;
+const MAX_AUDIT_BYTES: usize = 4 * 1024 * 1024;
 const DRAFT_STORE_CAP: usize = 2 * 1024 * 1024;
 const AUDIT_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 const DEFAULT_EXPIRY_DAYS: i64 = 7;
@@ -136,17 +137,130 @@ fn new_token() -> (String, String, String) {
     (key_id, token, verifier)
 }
 
+fn check_no_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    !meta.file_type().is_symlink()
+}
+
+fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), String> {
+    if !check_no_reparse_or_symlink(meta) || !meta.is_file() {
+        return Err("Refusing to access a non-regular or symbolic-linked file.".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err("Refusing to access a hard-linked file.".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn check_dir_no_symlink(dir: &Path) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(dir).map_err(|_| "Bot access directory is unavailable.".to_owned())?;
+    if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err("Refusing to access a symbolic-linked directory.".to_owned());
+    }
+    Ok(())
+}
+
+fn apply_nofollow_flags(opts: &mut OpenOptions) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o100000); // O_NOFOLLOW
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let _ = opts;
+}
+
+fn read_private_file_nofollow(path: &Path, max_bytes: usize) -> Result<Option<String>, String> {
+    if let Some(parent) = path.parent() {
+        check_dir_no_symlink(parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            check_regular_single_link(&meta)?;
+            if meta.len() > max_bytes as u64 {
+                return Err("File exceeds configured size limit.".to_owned());
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_nofollow_flags(&mut opts);
+    let file: File = opts.open(path).map_err(|e| e.to_string())?;
+    let file_meta = file.metadata().map_err(|e| e.to_string())?;
+    check_regular_single_link(&file_meta)?;
+    if file_meta.len() > max_bytes as u64 {
+        return Err("File exceeds configured size limit.".to_owned());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err("File exceeds configured size limit.".to_owned());
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
 fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    return Err("Refusing to write inside a symbolic-linked directory.".to_owned());
+                }
+            }
+            Err(_) => {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                check_dir_no_symlink(parent)?;
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("Refusing to write through a symbolic link.".to_owned());
+    match fs::symlink_metadata(path) {
+        Ok(meta) => check_regular_single_link(&meta)?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
     }
     let tmp = path.with_extension(format!(
         "json.{}.{}.tmp",
@@ -155,26 +269,40 @@ fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
     ));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
+    apply_nofollow_flags(&mut opts);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-    if let Err(err) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+    if let Err(err) = f
+        .metadata()
+        .map_err(|e| e.to_string())
+        .and_then(|m| check_regular_single_link(&m))
+    {
         drop(f);
         let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+        return Err(err);
     }
-    drop(f);
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
         let _ = fs::remove_file(&tmp);
         return Err(err.to_string());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        if let Err(err) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
+    }
+    drop(f);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
     }
     Ok(())
 }
@@ -365,29 +493,20 @@ struct LoadedStore {
 
 fn load_store(profile_dir: &Path) -> LoadedStore {
     let path = profile_dir.join("bot-access.json");
-    if !path.exists() {
-        return LoadedStore {
-            ok: true,
-            store: None,
-        };
-    }
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return LoadedStore {
-            ok: false,
-            store: None,
-        };
-    };
-    if !meta.is_file() || meta.len() as usize > MAX_STORE_BYTES {
-        return LoadedStore {
-            ok: false,
-            store: None,
-        };
-    }
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return LoadedStore {
-            ok: false,
-            store: None,
-        };
+    let raw = match read_private_file_nofollow(&path, MAX_STORE_BYTES) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+            return LoadedStore {
+                ok: true,
+                store: None,
+            }
+        }
+        Err(_) => {
+            return LoadedStore {
+                ok: false,
+                store: None,
+            }
+        }
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
         return LoadedStore {
@@ -532,6 +651,45 @@ fn marker_json() -> String {
     json!({ SERVE_CAPABILITY: [{ "readBridge": true }] }).to_string()
 }
 
+fn canonical_dir_for_sqlite(dir: &Path) -> Result<PathBuf, String> {
+    let canon = fs::canonicalize(dir).map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    #[cfg(windows)]
+    if let Some(raw) = canon.to_str() {
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            if !stripped.starts_with(r"UNC\") {
+                return Ok(PathBuf::from(stripped));
+            }
+        }
+    }
+    Ok(canon)
+}
+
+fn open_mail_db_readonly_guarded(profile_dir: &Path) -> Result<Connection, String> {
+    check_dir_no_symlink(profile_dir).map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    let mail_db = profile_dir.join("mail.sqlite");
+    let db_meta =
+        fs::symlink_metadata(&mail_db).map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    check_regular_single_link(&db_meta).map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = profile_dir.join(format!("mail.sqlite{suffix}"));
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) => check_regular_single_link(&meta)
+                .map_err(|_| bot_err("Morrow mail storage is not open."))?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(bot_err("Morrow mail storage is not open.")),
+        }
+    }
+    let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
+    let conn = Connection::open_with_flags(
+        safe_dir.join("mail.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    Ok(conn)
+}
+
 fn list_mail_accounts(host: &dyn SpokeHost, profile_dir: &Path) -> Vec<Value> {
     if let Ok(Value::Array(rows)) = host.list_accounts() {
         return rows
@@ -553,11 +711,7 @@ fn list_mail_accounts(host: &dyn SpokeHost, profile_dir: &Path) -> Vec<Value> {
             })
             .collect();
     }
-    let mail_db = profile_dir.join("mail.sqlite");
-    if !fs::symlink_metadata(&mail_db).is_ok_and(|m| m.is_file()) {
-        return Vec::new();
-    }
-    let Ok(conn) = Connection::open_with_flags(&mail_db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+    let Ok(conn) = open_mail_db_readonly_guarded(profile_dir) else {
         return Vec::new();
     };
     let Ok(mut stmt) = conn.prepare("SELECT id, email, label FROM main.accounts ORDER BY id")
@@ -586,12 +740,7 @@ fn account_exists_in_mail_db(
             .iter()
             .any(|row| row["id"].as_str() == Some(account_id)));
     }
-    let mail_db = profile_dir.join("mail.sqlite");
-    if !fs::symlink_metadata(&mail_db).is_ok_and(|m| m.is_file()) {
-        return Err(bot_err("Morrow mail storage is not open."));
-    }
-    let conn = Connection::open_with_flags(&mail_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    let conn = open_mail_db_readonly_guarded(profile_dir)?;
     let found: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM main.accounts WHERE id = ?1",
@@ -605,7 +754,7 @@ fn account_exists_in_mail_db(
 
 fn audit_recent(profile_dir: &Path, limit: usize) -> Vec<Value> {
     let file = profile_dir.join("bot-audit.log");
-    let Ok(text) = fs::read_to_string(&file) else {
+    let Ok(Some(text)) = read_private_file_nofollow(&file, MAX_AUDIT_BYTES) else {
         return Vec::new();
     };
     let cutoff = now_secs() - AUDIT_MAX_AGE_SECS;
@@ -644,11 +793,10 @@ fn audit_recent(profile_dir: &Path, limit: usize) -> Vec<Value> {
 
 fn read_receipts(profile_dir: &Path, filename: &str, limit: usize) -> (bool, Vec<Value>) {
     let path = profile_dir.join(filename);
-    if !path.exists() {
-        return (true, Vec::new());
-    }
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return (false, Vec::new());
+    let raw = match read_private_file_nofollow(&path, MAX_STORE_BYTES) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return (true, Vec::new()),
+        Err(_) => return (false, Vec::new()),
     };
     let Ok(Value::Array(mut arr)) = serde_json::from_str::<Value>(&raw) else {
         return (false, Vec::new());
@@ -660,14 +808,11 @@ fn read_receipts(profile_dir: &Path, filename: &str, limit: usize) -> (bool, Vec
 
 fn load_drafts_store(profile_dir: &Path) -> Result<Value, String> {
     let path = profile_dir.join("bot-draft-proposals.json");
-    if !path.exists() {
+    let Some(raw) = read_private_file_nofollow(&path, DRAFT_STORE_CAP)
+        .map_err(|_| bot_err("STORE_UNAVAILABLE"))?
+    else {
         return Ok(json!({ "version": 1, "proposals": [] }));
-    }
-    let meta = fs::symlink_metadata(&path).map_err(|_| bot_err("STORE_UNAVAILABLE"))?;
-    if !meta.is_file() || meta.len() as usize > DRAFT_STORE_CAP {
-        return Err(bot_err("STORE_UNAVAILABLE"));
-    }
-    let raw = fs::read_to_string(&path).map_err(|_| bot_err("STORE_UNAVAILABLE"))?;
+    };
     let parsed: Value = serde_json::from_str(&raw).map_err(|_| bot_err("STORE_UNAVAILABLE"))?;
     if parsed["version"].as_i64() != Some(1) || !parsed["proposals"].is_array() {
         return Err(bot_err("STORE_UNAVAILABLE"));
@@ -2029,5 +2174,109 @@ fn valid_webhook_secret(secret: &str, mode: &str) -> bool {
                     b.is_ascii_alphanumeric()
                         || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'-' | b'=')
                 }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-bot-manage-test-{}-{}-{}",
+                std::process::id(),
+                n,
+                label
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn private_file_and_sqlite_guards_reject_symlinks_hardlinks_sidecars_and_oversize() {
+        let dir = TempDirGuard::new("guards");
+        let regular = dir.0.join("bot-access.json");
+        let empty = empty_store();
+        write_private_atomic(&regular, &empty.to_string()).unwrap();
+        let read_back = read_private_file_nofollow(&regular, MAX_STORE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(read_back.contains("installationId"));
+
+        // Oversized read fails closed.
+        let big = dir.0.join("bot-audit.log");
+        fs::write(&big, vec![b'x'; MAX_AUDIT_BYTES + 32]).unwrap();
+        assert!(read_private_file_nofollow(&big, MAX_AUDIT_BYTES).is_err());
+        assert!(audit_recent(&dir.0, 8).is_empty());
+
+        // Legitimate SQLite database sets PRAGMA trusted_schema = OFF cleanly.
+        let mail_db = dir.0.join("mail.sqlite");
+        let conn = Connection::open(&mail_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'u@example.invalid', 'Primary');",
+        )
+        .unwrap();
+        drop(conn);
+        let ro = open_mail_db_readonly_guarded(&dir.0).unwrap();
+        let trusted: i64 = ro
+            .query_row("PRAGMA trusted_schema", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(trusted, 0);
+        drop(ro);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = fs::metadata(&regular).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let secret_src = dir.0.join("external.txt");
+            fs::write(&secret_src, "[]").unwrap();
+
+            // Dangling and valid symlinks fail closed on both reads and atomic writes.
+            let sym_receipts = dir.0.join("bot-send-receipts.json");
+            symlink(&secret_src, &sym_receipts).unwrap();
+            assert!(!read_receipts(&dir.0, "bot-send-receipts.json", 8).0);
+            assert!(write_private_atomic(&sym_receipts, "[]").is_err());
+
+            let dangling_drafts = dir.0.join("bot-draft-proposals.json");
+            symlink(dir.0.join("missing.json"), &dangling_drafts).unwrap();
+            assert!(load_drafts_store(&dir.0).is_err());
+
+            // Hard-linked files fail closed on reads and atomic writes.
+            let hard_audit = dir.0.join("hard-audit.log");
+            fs::hard_link(&secret_src, &hard_audit).unwrap();
+            assert!(read_private_file_nofollow(&hard_audit, MAX_AUDIT_BYTES).is_err());
+            assert!(write_private_atomic(&hard_audit, "{}").is_err());
+
+            // Sidecar symlink or hardlink next to mail.sqlite causes guarded open to fail closed.
+            let wal = dir.0.join("mail.sqlite-wal");
+            symlink(&secret_src, &wal).unwrap();
+            assert!(open_mail_db_readonly_guarded(&dir.0).is_err());
+            let _ = fs::remove_file(&wal);
+
+            let shm = dir.0.join("mail.sqlite-shm");
+            fs::hard_link(&secret_src, &shm).unwrap();
+            assert!(open_mail_db_readonly_guarded(&dir.0).is_err());
+            let _ = fs::remove_file(&shm);
+
+            let sym_db = dir.0.join("sym-dir");
+            fs::create_dir_all(dir.0.join("real-db-dir")).unwrap();
+            symlink(dir.0.join("real-db-dir"), &sym_db).unwrap();
+            assert!(open_mail_db_readonly_guarded(&sym_db).is_err());
+        }
     }
 }
