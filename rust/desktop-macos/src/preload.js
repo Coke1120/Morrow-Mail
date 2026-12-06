@@ -122,15 +122,15 @@ if (location.href === receiptEntry) {
   const subscribe = (channel, handler) => {
     if (!EVENT_SET.has(channel) || typeof handler !== "function" || !documentActive) return () => {};
     const handlers = busListeners.get(channel);
-    const baseUnsub = baseSubscribe(channel, handler);
-    const subPromise = bridge.postMessage({ operation: "subscribe", channel })
-      .then(res => (res && typeof res === "object" ? res.subscriptionId : res))
-      .catch(() => null);
     let active = true;
     const listener = data => {
       if (!active || !documentActive) return;
       handler(data);
     };
+    const baseUnsub = baseSubscribe(channel, listener);
+    const subPromise = bridge.postMessage({ operation: "subscribe", channel })
+      .then(res => (res && typeof res === "object" ? res.subscriptionId : res))
+      .catch(() => null);
     handlers.add(listener);
     return () => {
       if (!active) return;

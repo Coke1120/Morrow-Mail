@@ -37,7 +37,54 @@ const EVENT_CHANNELS = [
   "reader:openFailed",
 ];
 const EVENT_SET = new Set(EVENT_CHANNELS);
-const MAX_TRANSPORT_BYTES = 32_000_000;
+const DEFAULT_MAX_PAYLOAD_BYTES = 4096;
+const LARGE_MAX_PAYLOAD_BYTES = 32_000_000;
+const LARGE_PAYLOAD_CHANNELS = new Set([
+  "compose:open",
+  "compose:setTitle",
+  "compose:translateSelection",
+  "translate:open",
+  "translate:report",
+  "mail:translateStart",
+  "mail:prepareSummary",
+  "mail:summarizeEmail",
+  "mail:prepareDraft",
+  "mail:prepareForward",
+  "mail:dsnRedraft",
+  "mail:upsertDraft",
+  "mail:saveTemplate",
+  "mail:upsertSignature",
+  "mail:scheduleSend",
+  "mail:editScheduled",
+  "mail:send",
+  "mail:uploadAttachment",
+  "mail:previewAttachedMessage",
+  "mail:downloadAttachmentsZip",
+  "mail:transferToLocal",
+  "mail:exportLocalMessage",
+  "mail:exportLocalMbox",
+  "mail:saveInboxRule",
+  "mail:vacationPut",
+  "mail-list:copyAsTable",
+  "aiDraftWrite:start",
+  "aiDraftWrite:replySuggestions",
+  "host:aiSaveConfig",
+  "host:aiTest",
+  "emailBrain:saveCustomSkill",
+  "emailBrain:saveRules",
+  "emailBrain:saveCategories",
+  "emailBrain:runSkill",
+  "nativeAgent:sendChat",
+  "nativeAgent:saveMemory",
+  "nativeAgent:triage",
+  "timeline:generate",
+  "timeline:export",
+  "calendar:createEvent",
+  "calendar:updateEvent",
+  "bot:draftComposeSeed",
+  "bot:setupText",
+  "receipt-pdf:prepare",
+]);
 
 if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEntry, receiptEntry, aiSetupEntry].includes(location.href)) {
   const pending = new Map();
@@ -51,7 +98,8 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       if (payload !== undefined) bodyObj.payload = payload;
       const body = JSON.stringify(bodyObj);
       const message = JSON.stringify([id, body]);
-      if (new TextEncoder().encode(message).length > MAX_TRANSPORT_BYTES) {
+      const cap = LARGE_PAYLOAD_CHANNELS.has(channel) ? LARGE_MAX_PAYLOAD_BYTES : DEFAULT_MAX_PAYLOAD_BYTES;
+      if (new TextEncoder().encode(message).length > cap) {
         reject(new Error("Invalid bridge request"));
         return;
       }
@@ -169,15 +217,15 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
     const subscribe = (channel, handler) => {
       if (!EVENT_SET.has(channel) || typeof handler !== "function" || !documentActive) return () => {};
       const handlers = busListeners.get(channel);
-      const baseUnsub = baseSubscribe(channel, handler);
-      const subPromise = postBridge("subscribe", channel)
-        .then(res => (res && typeof res === "object" ? res.subscriptionId : res))
-        .catch(() => null);
       let active = true;
       const listener = data => {
         if (!active || !documentActive) return;
         handler(data);
       };
+      const baseUnsub = baseSubscribe(channel, listener);
+      const subPromise = postBridge("subscribe", channel)
+        .then(res => (res && typeof res === "object" ? res.subscriptionId : res))
+        .catch(() => null);
       handlers.add(listener);
       return () => {
         if (!active) return;
