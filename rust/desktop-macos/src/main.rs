@@ -37,6 +37,8 @@ use translate::{reply_translate_boot, TranslateOrigin, TranslateWindows};
 
 const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
 const LIVE_PROFILE: &str = "--live-profile";
+const DEFAULT_LIVE_SMOKE: &str = "--default-live-smoke";
+const LIVE_SMOKE_FLAG: &str = "--live-smoke";
 const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 
@@ -462,7 +464,7 @@ fn split_url_scheme(arg: &str) -> Option<&str> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --writer-snapshot [--smoke] | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
+    const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --default-live-smoke | --live-smoke | --writer-snapshot [--smoke] | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
     let executable = env::current_exe()?.canonicalize()?;
     let bundle_dir = executable
         .parent()
@@ -489,6 +491,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && arg != "--dev-profile"
             && arg != ISOLATED_MAIL_FLAG
             && arg != LIVE_PROFILE
+            && arg != DEFAULT_LIVE_SMOKE
+            && arg != LIVE_SMOKE_FLAG
             && arg != WRITER_SNAPSHOT_FLAG
             && arg != STARTUP_UPGRADE
     }) {
@@ -506,6 +510,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let live = LiveProfile::new_with_mode(dir, smoke)?;
         (Backend::Live(Box::new(live)), smoke, false)
+    } else if args
+        .next_if(|arg| arg == DEFAULT_LIVE_SMOKE || arg == LIVE_SMOKE_FLAG)
+        .is_some()
+    {
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let dir = live::resolve_default_profile_dir()?;
+        let live = LiveProfile::new_default(dir, true)?;
+        (Backend::Live(Box::new(live)), true, false)
+    } else if args.peek().is_none() {
+        let dir = live::resolve_default_profile_dir()?;
+        let live = LiveProfile::new_default(dir, false)?;
+        (Backend::Live(Box::new(live)), false, false)
     } else {
         let upgrade = if args.next_if(|arg| arg == STARTUP_UPGRADE).is_some() {
             Some(PathBuf::from(args.next().ok_or(USAGE)?))
@@ -561,6 +579,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             "--smoke"
         });
+    } else if matches!(backend, Backend::Live(_)) {
+        host.arg("--live");
     }
     if startup_links.len() == 1 {
         host.arg(&startup_links[0]);

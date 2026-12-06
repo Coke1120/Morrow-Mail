@@ -1,20 +1,24 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fs::{self, File},
+    fs::{self, DirBuilder, File, Permissions},
     io,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-use morrow_desktop_runtime::live_core::{
-    is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore, MemorySandboxSecrets,
-    PlatformEffects,
+use morrow_desktop_runtime::{
+    live_core::{
+        is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
+        MemorySandboxSecrets, PlatformEffects,
+    },
+    paths::{resolve as resolve_runtime_paths, Environment, Platform},
 };
 use morrow_ipc_dispatcher::session::WindowKey;
 #[cfg(test)]
 use morrow_ipc_dispatcher::Window;
-use morrow_secrets_store::SecretStore;
+use morrow_secrets_store::{KeychainStore, SecretKey, SecretStore, VaultRecord};
 use serde_json::{json, Value};
 
 pub use morrow_desktop_runtime::live_core::WindowKind;
@@ -161,15 +165,39 @@ impl ExternalUrlSink for LiveExternalUrl {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProfileMode {
+    SandboxedTemp,
+    DefaultUser,
+}
+
+fn env_secrets_is_memory() -> bool {
+    std::env::var("MORROW_MAIL_SECRETS").is_ok_and(|value| value.trim() == "memory")
+}
+
+enum MacOsSecrets {
+    Memory(MemorySandboxSecrets),
+    Keychain(KeychainStore),
+}
+
 pub struct MacOsEffects {
+    profile_mode: ProfileMode,
     clipboard: LiveClipboard,
     external_urls: LiveExternalUrl,
-    secrets: MemorySandboxSecrets,
+    secrets: MacOsSecrets,
 }
 
 impl MacOsEffects {
+    #[cfg(test)]
     fn new(smoke: bool) -> Self {
+        Self::new_with_options(ProfileMode::SandboxedTemp, smoke)
+    }
+
+    fn new_with_options(profile_mode: ProfileMode, smoke: bool) -> Self {
+        let use_memory =
+            profile_mode == ProfileMode::SandboxedTemp || smoke || env_secrets_is_memory();
         Self {
+            profile_mode,
             clipboard: if smoke {
                 LiveClipboard::Memory(MemoryClipboardSink::default())
             } else {
@@ -180,7 +208,11 @@ impl MacOsEffects {
             } else {
                 LiveExternalUrl::Pipe(PipeExternalUrlSink::default())
             },
-            secrets: MemorySandboxSecrets::default(),
+            secrets: if use_memory {
+                MacOsSecrets::Memory(MemorySandboxSecrets::default())
+            } else {
+                MacOsSecrets::Keychain(KeychainStore::default_store())
+            },
         }
     }
 
@@ -225,8 +257,13 @@ impl PlatformEffects for MacOsEffects {
     }
 
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
-        let temp: PathBuf = std::env::temp_dir().components().collect();
-        validate_profile_dir_under(directory, &temp)
+        match self.profile_mode {
+            ProfileMode::SandboxedTemp => {
+                let temp: PathBuf = std::env::temp_dir().components().collect();
+                validate_profile_dir_under(directory, &temp)
+            }
+            ProfileMode::DefaultUser => validate_and_create_default_profile_dir(directory),
+        }
     }
 
     fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
@@ -258,27 +295,63 @@ impl PlatformEffects for MacOsEffects {
     }
 
     fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
-        self.secrets.get_raw(account)
+        match &self.secrets {
+            MacOsSecrets::Memory(store) => store.get_raw(account),
+            MacOsSecrets::Keychain(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store
+                    .get(&key)
+                    .map(|opt| opt.map(|rec| rec.as_storage().to_owned()))
+                    .map_err(|err| err.to_string())
+            }
+        }
     }
 
     fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
-        self.secrets.set_raw(account, secret_json)
+        match &mut self.secrets {
+            MacOsSecrets::Memory(store) => store.set_raw(account, secret_json),
+            MacOsSecrets::Keychain(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store
+                    .set(&key, &VaultRecord::from_storage(secret_json.to_owned()))
+                    .map_err(|err| err.to_string())
+            }
+        }
     }
 
     fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
-        self.secrets.delete_raw(account)
+        match &mut self.secrets {
+            MacOsSecrets::Memory(store) => store.delete_raw(account),
+            MacOsSecrets::Keychain(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store.delete(&key).map_err(|err| err.to_string())
+            }
+        }
     }
 
     fn secrets_service(&self) -> &str {
-        self.secrets.service()
+        match &self.secrets {
+            MacOsSecrets::Memory(store) => store.service(),
+            MacOsSecrets::Keychain(store) => store.service(),
+        }
     }
 
     fn secrets_status(&self) -> Value {
-        json!({
-            "mode": "memory",
-            "sandboxed": true,
-            "service": self.secrets.service(),
-        })
+        match &self.secrets {
+            MacOsSecrets::Memory(store) => json!({
+                "mode": "memory",
+                "sandboxed": true,
+                "service": store.service(),
+            }),
+            MacOsSecrets::Keychain(store) => json!({
+                "mode": "keychain",
+                "sandboxed": false,
+                "service": store.service(),
+            }),
+        }
     }
 }
 
@@ -337,6 +410,107 @@ fn validate_profile_dir_under(directory: &Path, temp: &Path) -> io::Result<PathB
     Ok(directory.to_path_buf())
 }
 
+pub fn resolve_default_profile_dir() -> io::Result<PathBuf> {
+    let home = std::env::var("HOME").ok();
+    let user_data = std::env::var("MORROW_USER_DATA").ok();
+    let mail_dir = std::env::var("MORROW_MAIL_DIR").ok();
+    let ai_config_dir = std::env::var("MORROW_AI_CONFIG_DIR").ok();
+    resolve_default_profile_dir_from(
+        home.as_deref(),
+        user_data.as_deref(),
+        mail_dir.as_deref(),
+        ai_config_dir.as_deref(),
+    )
+}
+
+fn trim_ecmascript(text: &str) -> &str {
+    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}')
+}
+
+fn resolve_default_profile_dir_from(
+    home: Option<&str>,
+    morrow_user_data: Option<&str>,
+    morrow_mail_dir: Option<&str>,
+    morrow_ai_config_dir: Option<&str>,
+) -> io::Result<PathBuf> {
+    let env = Environment {
+        morrow_user_data,
+        morrow_mail_dir,
+        morrow_ai_config_dir,
+        appdata: None,
+    };
+    let has_env_override = [morrow_user_data, morrow_mail_dir, morrow_ai_config_dir]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_empty())
+        .is_some_and(|v| !trim_ecmascript(v).is_empty());
+    let home_trimmed = home.map(trim_ecmascript).unwrap_or("");
+    if !has_env_override && home_trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Missing HOME directory for Morrow Mail profile",
+        ));
+    }
+    let resolved = resolve_runtime_paths(Platform::Darwin, home_trimmed, &env, None, None);
+    Ok(PathBuf::from(resolved.user_data))
+}
+
+fn validate_and_create_default_profile_dir(directory: &Path) -> io::Result<PathBuf> {
+    let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    if directory.as_os_str().is_empty()
+        || !directory.is_absolute()
+        || directory
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(invalid(
+            "Default profile requires an absolute path without relative traversal",
+        ));
+    }
+    let mut prefix = PathBuf::new();
+    for component in directory.components() {
+        prefix.push(component);
+        if matches!(component, Component::RootDir) {
+            continue;
+        }
+        if prefix == Path::new("/var") || prefix == Path::new("/tmp") {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(invalid(
+                        "Profile path cannot traverse symlinks or non-directory entries",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match DirBuilder::new().mode(0o700).create(&prefix) {
+                    Ok(()) => {
+                        fs::set_permissions(&prefix, Permissions::from_mode(0o700))?;
+                    }
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => return Err(create_err),
+                }
+                let meta = fs::symlink_metadata(&prefix)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(invalid(
+                        "Profile path cannot traverse symlinks or non-directory entries",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(invalid(
+            "Profile path must be a regular directory without symlinks",
+        ));
+    }
+    Ok(directory.to_path_buf())
+}
+
 pub struct LiveProfile {
     core: LiveCore<MacOsEffects>,
 }
@@ -344,7 +518,19 @@ pub struct LiveProfile {
 impl LiveProfile {
     pub fn new_with_mode(directory: PathBuf, smoke: bool) -> io::Result<Self> {
         Ok(Self {
-            core: LiveCore::new(directory, MacOsEffects::new(smoke))?,
+            core: LiveCore::new(
+                directory,
+                MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, smoke),
+            )?,
+        })
+    }
+
+    pub fn new_default(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new(
+                directory,
+                MacOsEffects::new_with_options(ProfileMode::DefaultUser, smoke),
+            )?,
         })
     }
 
@@ -586,5 +772,68 @@ mod tests {
                 "url": "https://auth.openai.com/oauth/authorize"
             })
         );
+    }
+
+    #[test]
+    fn macos_default_profile_dir_resolution_and_safe_creation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let resolved_home =
+            resolve_default_profile_dir_from(Some("/Users/alice"), None, None, None).unwrap();
+        assert_eq!(
+            resolved_home,
+            PathBuf::from("/Users/alice/Library/Application Support/Morrow Mail")
+        );
+        let resolved_override = resolve_default_profile_dir_from(
+            Some("/Users/alice"),
+            Some("  /tmp/custom-user-data  "),
+            Some("/tmp/ignored-mail-dir"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_override, PathBuf::from("/tmp/custom-user-data"));
+        assert!(resolve_default_profile_dir_from(None, Some(" \u{FEFF} "), None, None).is_err());
+
+        let base = temp_profile();
+        let nested = base.path().join("sub").join("Morrow Mail");
+        let validated = validate_and_create_default_profile_dir(&nested).unwrap();
+        assert_eq!(validated, nested);
+        let mode = fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let link = base.path().join("linked-profile");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+        assert!(validate_and_create_default_profile_dir(&link).is_err());
+        assert!(validate_and_create_default_profile_dir(&link.join("child")).is_err());
+        assert!(validate_and_create_default_profile_dir(Path::new("relative/dir")).is_err());
+    }
+
+    #[test]
+    fn macos_secrets_fence_isolates_sandbox_and_smoke_from_keychain() {
+        let sandboxed = MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, false);
+        assert_eq!(
+            sandboxed.secrets_service(),
+            morrow_secrets_store::MEMORY_SERVICE
+        );
+        assert_eq!(sandboxed.secrets_status()["mode"], "memory");
+        assert_eq!(sandboxed.secrets_status()["sandboxed"], true);
+
+        let default_smoke = MacOsEffects::new_with_options(ProfileMode::DefaultUser, true);
+        assert_eq!(
+            default_smoke.secrets_service(),
+            morrow_secrets_store::MEMORY_SERVICE
+        );
+        assert_eq!(default_smoke.secrets_status()["mode"], "memory");
+        assert_eq!(default_smoke.secrets_status()["sandboxed"], true);
+
+        if !env_secrets_is_memory() {
+            let default_live = MacOsEffects::new_with_options(ProfileMode::DefaultUser, false);
+            assert_eq!(
+                default_live.secrets_service(),
+                morrow_secrets_store::SERVICE
+            );
+            assert_eq!(default_live.secrets_status()["mode"], "keychain");
+            assert_eq!(default_live.secrets_status()["sandboxed"], false);
+        }
     }
 }

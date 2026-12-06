@@ -368,6 +368,49 @@ function checkWindowsLive() {
       const readerState = JSON.parse(fs.readFileSync(path.join(profile, "reader-window-state.json"), "utf8"));
       assert.equal(readerState.width, 900);
       assert.equal(readerState.height, 680);
+
+      // Exercise default live smoke path (without --live-profile) using isolated MORROW_USER_DATA + MORROW_MAIL_SECRETS=memory.
+      const defaultProfile = fs.mkdtempSync(path.join(tempRoot, "morrow-default-live-"));
+      const defaultLink = path.join(tempRoot, `morrow-default-live-link-${process.pid}`);
+      try {
+        fs.writeFileSync(
+          path.join(defaultProfile, "settings.json"),
+          JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
+          "utf8",
+        );
+        const defaultMailDb = path.join(defaultProfile, "mail.sqlite");
+        const defaultTemplatesDb = path.join(defaultProfile, "templates.sqlite");
+        seedSyntheticProfile(defaultMailDb, defaultTemplatesDb);
+        const beforeDefaultMailSha = sha256(defaultMailDb);
+        const beforeDefaultTemplatesSha = sha256(defaultTemplatesDb);
+
+        fs.symlinkSync(defaultProfile, defaultLink, "junction");
+        const badDefaultLink = spawnSync(binary, [root, "--default-live-smoke"], {
+          cwd: root,
+          env: { ...env, MORROW_USER_DATA: defaultLink, MORROW_MAIL_SECRETS: "memory" },
+          encoding: "utf8",
+        });
+        assert.notEqual(badDefaultLink.status, 0, "Expected junction MORROW_USER_DATA to be rejected");
+        fs.rmSync(defaultLink, { recursive: true, force: true });
+
+        run(
+          binary,
+          [root, "--default-live-smoke"],
+          {
+            ...env,
+            MORROW_USER_DATA: defaultProfile,
+            MORROW_MAIL_DIR: defaultProfile,
+            MORROW_AI_CONFIG_DIR: defaultProfile,
+            MORROW_MAIL_SECRETS: "memory",
+          },
+          90_000,
+        );
+        assert.equal(sha256(defaultMailDb), beforeDefaultMailSha, "Default live smoke must leave mail.sqlite untouched");
+        assert.equal(sha256(defaultTemplatesDb), beforeDefaultTemplatesSha, "Default live smoke must leave templates.sqlite untouched");
+      } finally {
+        if (fs.existsSync(defaultLink)) fs.rmSync(defaultLink, { recursive: true, force: true, maxRetries: 3 });
+        fs.rmSync(defaultProfile, { recursive: true, force: true, maxRetries: 3 });
+      }
       console.log("Live non-credential Rust WebView2 check passed.");
     } else {
       console.log("WebView2 live smoke skipped: Evergreen Runtime is unavailable");
