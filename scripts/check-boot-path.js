@@ -4409,12 +4409,16 @@ for (const row of cliRows) {
   const morrowAsar = command.startsWith("MORROW_ASAR=/absolute/path/to/app.asar npm start");
   assert.ok(morrowAsar && cliDocs.includes("MORROW_ASAR=/absolute/path/to/app.asar") && cliDocs.includes("npm start"), command);
 }
-assert.strictEqual(pkg.scripts.pack, "electron-builder --dir");
-assert.strictEqual(pkg.scripts.dist, "electron-builder");
-assert.strictEqual(pkg.scripts["dist:mac"], "electron-builder --mac dir zip");
-assert.strictEqual(pkg.scripts["dist:win"], "electron-builder --win nsis portable --x64");
-assert.strictEqual(pkg.scripts["predist:win"], "node scripts/stage-rust-helpers-windows.js");
-assert.strictEqual(pkg.scripts["dist:unsigned"], "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir zip");
+assert.strictEqual(pkg.scripts.start, "node scripts/start-rust.js");
+assert.strictEqual(pkg.scripts["start:electron"], "electron .");
+assert.strictEqual(pkg.scripts["pack:electron"], "electron-builder --dir");
+assert.strictEqual(pkg.scripts["dist:electron"], "electron-builder");
+assert.strictEqual(pkg.scripts["dist:mac"], "node scripts/pack-native-macos.js");
+assert.strictEqual(pkg.scripts["dist:electron:mac"], "electron-builder --mac dir zip");
+assert.strictEqual(pkg.scripts["predist:electron:win"], "node scripts/stage-rust-helpers-windows.js");
+assert.strictEqual(pkg.scripts["dist:win"], "node scripts/pack-native-windows.js");
+assert.strictEqual(pkg.scripts["dist:electron:win"], "electron-builder --win nsis portable --x64");
+assert.strictEqual(pkg.scripts["dist:unsigned"], "node scripts/pack-native-macos.js");
 assert.strictEqual(pkg.scripts["publish:github"], "electron-builder --publish always");
 assert.strictEqual(pkg.scripts["bot:call"], "node scripts/morrow-bot-call.js");
 assert.ok(cliRows.some((row) => row.command === "npm install" && row.group === "Run"));

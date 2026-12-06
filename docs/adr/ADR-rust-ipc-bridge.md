@@ -1,6 +1,6 @@
 # Typed registry for the bundled desktop IPC API
 
-Migration tracker [#874](https://github.com/Coke1120/Morrow-Mail/issues/874). Baseline `rust@7472d7be70252684907b1eceea9652bbe1a4b8b1`.
+Migration tracker [#874](https://github.com/Coke1120/Morrow-Mail/issues/874). Baseline `rust@7472d7be70252684907b1eceea9652bbe1a4b8b1`; cutover sealed on `rust` at `W3-4` (`W3-Flip`, `2026-12-07`, Maintainer `NL-W3-2` Option A).
 
 The standalone [`morrow-ipc-bridge` crate](../../rust/ipc-bridge) types channel names and transport directions. It reflects the public APIs in the bundled [renderer](../../renderer/preload.js), [AI Setup](../../host/setup-preload.js) and [Receipt PDF](../../host/receipt-pdf-preview-preload.js) preloads. Use `Surface::invoke` for the renderer's generic invoke, `Surface::subscribe` for its event allowlist, and `Surface::method` for dedicated API methods. The channel enums can resolve wire names independently of a surface. Admit calls with the surface methods using a surface selected by the host from its trusted document identity.
 
@@ -25,6 +25,13 @@ These merged PRs establish partial Rust coverage. Routing and authorization stay
 | Bot | `morrow-bot-server` covers a standalone HTTP transport. It has a separate API from the desktop Bot management commands. | [#1020](https://github.com/Coke1120/Morrow-Mail/pull/1020) |
 | Update, quit and notifications | `morrow-updater-policy` covers updater decisions. Electron owns menu routing, quit/prepare acknowledgements and delivery. | [#1029](https://github.com/Coke1120/Morrow-Mail/pull/1029) |
 | Receipt PDF | The existing [preview host](../../host/receipt-pdf.js) owns session, origin and file-dialog handling. The bridge records its four methods. | — |
+
+## Cutover Closure (2026-12-07, `NL-W3-2` Option A)
+
+Wave 0–3 PRs (`#1065`–`#1087`) wired the full **283 generic invokes**, **27 renderer events**, **15 dedicated renderer methods**, **15 AI Setup methods**, and **4 Receipt PDF methods** into the cross-platform `desktop-runtime::live_core` hub and 10 domain Spokes (`#1072` `W2-0` hub, `#1074`/`#1086` `SpokeHost`, `#1075` `B2-1` local archive/MBOX/EML, `#1077` `B2-2` attachment/ZIP, `#1080` `B2-3` compose/drafts/scheduled/templates, `#1078` `B3-1` timeline/AI, `#1076` `B3-2` AI setup/consent/ChatGPT auth, `#1082` `B3-3` emailBrain/nativeAgent, `#1079` `B4-1` mailbox state/transfer/unsubscribe, `#1081` `B4-2` mail-engine/mail-rules, `#1083` `B4-3` calendar, `#1085` `B4-4` bot management, `#1068` `S4` OAuth PKCE/refresh & provider writes, `#1087` `W3-1` unflagged `Backend::Live` default boot).
+
+- **Parity & default activation**: `node scripts/check-rust-ipc-bridge.cjs` passes against all bundled preloads (`283` invokes, `27` events, `15/15/4` methods); both `morrow-desktop-macos` and `morrow-desktop-windows` boot directly into `Backend::Live` when launched without fixture flags, with `start:electron` / `dist:electron:*` preserved as fallback.
+- **Maintainer sign-off & known limitation**: Approved on the `rust` branch on `2026-12-07` under `NL-W3-2` Option A using dual-OS Gate A–F receipts (`@86449b6d` macOS ARM64; Run `47671737251` `@59a74a9e` Windows x64), full loopback PKCE, and native Keychain/DPAPI FFI verification. Real external email account human OAuth sign-in was not executed and remains recorded as a known limitation (`dev`/`main` and `.github/workflows/release.yml` remain untouched).
 
 ## Bundled inventory
 

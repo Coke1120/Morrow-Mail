@@ -351,3 +351,48 @@ On macOS ARM64 (`rust@094ac79d`), `morrow-desktop-macos --smoke` reaches initial
 | Distribution | [#932](https://github.com/Coke1120/Morrow-Mail/pull/932), [#935](https://github.com/Coke1120/Morrow-Mail/pull/935), [#938](https://github.com/Coke1120/Morrow-Mail/pull/938), [#941](https://github.com/Coke1120/Morrow-Mail/pull/941), [#999](https://github.com/Coke1120/Morrow-Mail/pull/999) | macOS ARM64 ZIP and Windows x64 NSIS development fixtures and upgrade probes. Production install, signed updates and rollback, portable replacement and dependency audit remain open. |
 
 Re-run the same workload on both sides when promoting a slice. Cross-platform (`darwin/arm64` and `win32/x64`), `100k` synthetic heavy-mail, process-tree RSS, and both native desktop `--smoke` runs (`morrow-desktop-windows` WebView2 and `morrow-desktop-macos` WKWebView post-`#1058`) are now recorded; remaining product performance acceptance needs matched real multi-account desktop profiles, identical interactive UI flows on both hosts, and full packaged release acceptance.
+
+## Dual-OS Installed-Default Gate A–F Closure (2026-12-07, `NL-W3-2` Option A)
+
+Both target platforms passed full installed-default `check-rust-installed-default.cjs` (`ok: true`, Gates A–F all `status: "pass"`) at both `10k` and `100k` scales prior to flipping `package.json` defaults on `rust` (`W3-4` / `W3-Flip`, approved by Maintainer Leo Ho on `2026-12-07` under `NL-W3-2` Option A; live real-account human OAuth consent was not exercised and remains a recorded limitation).
+
+### 1. macOS ARM64 Installed-Default Receipt (`darwin/arm64`, `@86449b6d`)
+
+- **Revision & timing**: `86449b6d9733cc1708ef3d78cd6b4f9be0c4af3e` (`2026-12-06T09:24:16.450Z` – `2026-12-06T09:25:47.694Z`), Mac mini ARM64, `dryCheck: false`.
+- **Gate A (`pass`)**: `Morrow-Mail-arm64-mac.zip` (`16,397,138` bytes, SHA-256 `39e9e93ed745ebaa8f7697afd5db39ea92768a14e006043b2434a91c23cf3295`), `verifyReleaseMacos` `integrity: "verified"` / `platformTrust: "manual-review-required"`, `codesign: "adhoc-strict-verified"`, `459` Crate notices; Windows cross-check contracts `verified-empty-rt-version`.
+- **Gate B (`pass`)**: `cleanHostMcpCutover: "passed"`, `cleanPathVerified: true`, `wkwebviewAndPdfOk: true`, `morrowMessageActivationOk: true`, `mailDbHashUnchanged: true` (`morrow-desktop-macos` + `morrow-mcp-native`).
+- **Gate C Packaged Cold/Warm & Three-Tier Memory**:
+  - `10k`: Cold `2,763.58 ms` (`108.13 MiB` peak RSS), Warm `2,653.95 ms` (`108.94 MiB` peak RSS) vs Electron `553.75 MiB`; `benchDesktop` native `loadMs: 852`, `templatesMs: 259`, `elapsedMs: 3,393.2 ms`, root `103,219,200` bytes (`98.44 MiB`), tree `110,002,176` bytes (`104.91 MiB`) vs Electron fresh `983 ms` (`217,956,352` main / `577,634,304` tree) and restart `672 ms` (`216,023,040` main / `575,275,008` tree); `zeroOrphanProcesses: true`.
+  - `100k`: Cold `2,663.26 ms` (`108.17 MiB` peak RSS), Warm `2,648.92 ms` (`108.48 MiB` peak RSS) vs Electron `553.75 MiB`; `zeroOrphanProcesses: true`.
+- **Gate D (`pass`)**: `3` -> `325` messages (`320` bulk verified), `2` replayed drafts, `2` scheduled rows preserved, `integrity: "ok"`, `legacyDpapiReadOnlyPreserved: true`, `rustLiveProfileSmoke: "passed (packaged morrow-desktop-macos --live-profile --smoke)"`.
+- **Gate E (`pass`)**: `electronScriptsPreserved: true`, `upgradedProfileBackwardCompatible: true`.
+- **Gate F (`pass`)**: `quiescenceGateVerified: true`, `updaterPolicyFaultSuite: "passed"`, `packedBundleRollback: "verified-on-packed-app-bundle"`.
+
+### 2. Windows x64 Installed-Default Receipt (`win32/x64`, `windows-2022` Run `47671737251`, `@59a74a9e`)
+
+- **Revision & timing**: `59a74a9eeba4d98361c5c1ec6de4cf9b7eb66e4d` (`2026-12-06T16:16:30.746Z` – `2026-12-06T16:33:20.416Z`), GitHub-hosted `windows-2022` x64 Run `47671737251`, `dryCheck: false`.
+- **Gate A (`pass`)**: `Morrow-Mail-Setup.exe` (`15,462,372` bytes, `236` blockmap chunks, SHA-256 `329081719538d2c84075a0f157bfaf4a71bc2af8d2223fe02ca626c156335e73`, SHA-512 `UgrBKe/pW7VD6d2KTOsZElzi77C1egj2ToqGEMyS1qWSGuiArMElmCrVQArEiiGTT7PMUwfGQHnWxoxz2MEd9g==`), `Morrow-Mail.exe` (SHA-256 `f5c491ea029d22583e8f9a96c4427d40d605ab3f3dcb10acf9072ae3d8fbc321`), `1,342` installed entries, `515` Crate notices, `iconGroups: 1`, `missingWebView2ExitCode: 2`, `junctionUninstallRefused: true`, `cleanUninstallVerified: true`, `reinstalledForDownstreamGates: true`.
+- **Gate B (`pass`)**: `cleanHostMcpCutover: "passed"`, `cleanPathVerified: true`, `webview2AndScriptDisabledPdfOk: true`, `singleInstanceLoopbackWakeupOk: true`, `portableProtocolPreserved: true`, `installedMcpLoopbackVerified: true`, `mailDbHashUnchanged: true`.
+- **Gate C Packaged Cold/Warm & Three-Tier Memory (`win32-job-peak-commit+main-peak-ws+summed-ws-guardrail`)**:
+  - `10k`: Cold `5,815.2 ms` (Peak Job Commit `229.14 MiB` / `240,275,456` bytes, Main Peak WS `31.15 MiB` / `32,661,504` bytes, Summed WS `558.4 MiB` / `585,527,296` bytes); Warm `5,736.12 ms` (Peak Job Commit `229.55 MiB` / `240,705,536` bytes, Main Peak WS `31.12 MiB` / `32,632,832` bytes, Summed WS `555.57 MiB` / `582,553,600` bytes); `benchDesktop` native `5,929.4 ms` (`33,329,152` root / `582,647,808` tree / `231,759,872` peakJobCommit) vs Electron fresh `2,196 ms` (`131,739,648` main / `437,039,104` tree) and restart `1,120 ms` (`130,772,992` main / `437,121,024` tree); vs Electron baselines `423.22 MiB` process-tree / `128.76 MiB` main, `summedWorkingSetCeilingMiB: 768`, `zeroOrphanProcesses: true`.
+  - `100k`: Cold `6,364.3 ms` (Peak Job Commit `232.1 MiB` / `243,372,032` bytes, Main Peak WS `34.68 MiB` / `36,364,288` bytes, Summed WS `552.92 MiB` / `579,780,608` bytes); Warm `5,491.47 ms` (Peak Job Commit `232.71 MiB` / `244,011,008` bytes, Main Peak WS `31.12 MiB` / `32,632,832` bytes, Summed WS `553.73 MiB` / `580,628,480` bytes); `zeroOrphanProcesses: true`.
+- **Gate D (`pass`)**: `3` -> `325` messages (`320` bulk verified), `2` replayed drafts, `2` scheduled rows preserved, `integrity: "ok"`, `legacyDpapiReadOnlyPreserved: true`, `realWindowsDpapiVerified: true`, `rustLiveProfileSmoke: "passed (installed Morrow Mail.exe --live-profile --smoke)"`.
+- **Gate E (`pass`)**: `electronScriptsPreserved: true`, `upgradedProfileBackwardCompatible: true`, `electronLegacyDpapiCompatible: true`.
+- **Gate F (`pass`)**: `quiescenceGateVerified: true`, `updaterPolicyFaultSuite: "passed"`, `packedBundleRollback: "verified-on-installed-windows-exe"`.
+
+### 3. Dual-OS 12-Kernel SHA-256 Parity Table (`10k` and `100k`, 100% Identical Across macOS ARM64 & Windows x64)
+
+| Kernel | `10k` SHA-256 (macOS `@86449b6d` == Windows Run `47671737251`) | `100k` SHA-256 (macOS `@86449b6d` == Windows Run `47671737251`) |
+| --- | --- | --- |
+| `mbox-scan` | `bf11ae513f146b6ae13b07e71014d9923a6d63584f38f4c4fa1671df9b554dfa` | `a2d723b6bb141cd8221aed604be69261fcb66d10c87b614ae9f1c4541c9653a5` |
+| `mbox-archive` | `bf11ae513f146b6ae13b07e71014d9923a6d63584f38f4c4fa1671df9b554dfa` | `a2d723b6bb141cd8221aed604be69261fcb66d10c87b614ae9f1c4541c9653a5` |
+| `mbox-frame` | `0c5c5cedc1195705d8adce0ddf5e6e917111a132f35edaed0a2a2619a341fcd8` | `da96eb145157a3b92775d300401ecb65f48527a88fe1814b12c4f767d3ed007d` |
+| `eml` | `a1886592e3bc33a6826159bf2980c213326126735c9cb6cde6a56c0eb2049205` | `001612f7be05415e3ec4862aa6e287dcad95133966be217f5d3e054995d479d7` |
+| `mime` | `7b6984fb12a442f04820038cb4ea78068e8c6f87ed6f86baee1028e92dfa2344` | `7b6984fb12a442f04820038cb4ea78068e8c6f87ed6f86baee1028e92dfa2344` |
+| `mime-header` | `3d10f1a4f77d9704eec569894e845046b9cb0ea888c509bb1b17b5bc93dab2cf` | `cf91b2dd1f57508fe76ac4a7a9e86cce7ab1ad3f0c4f62734cbd1b4191559967` |
+| `zip-crc32` | `1907a55a12ff8df9d2d27cf54032154cf880240884d1935c2fa3fe21c4b4faf3` | `19eb2eae4d1ebad1d8fc5a2a216200448b38e83b159ef788e27cc56932f5c38e` |
+| `sqlite-fts` | `7db16197b32b864ab95575cf309faf6cc7b0dc3185327d69dbe06cc9aa92bfdc` | `7db16197b32b864ab95575cf309faf6cc7b0dc3185327d69dbe06cc9aa92bfdc` |
+| `sqlite-search` | `7a06b01add118b01def4f2f9aa0d81e23abc1ca71188831421fd0aeb97e51ef8` | `97711427a193c019d2136c0960211206b621322d7ebe738607dc6007b400eda3` |
+| `morrowj1-replay` | `c065a9a56df7e4ffc62b2ad79ef00440fcd070ef6473f421d10400e52dfd8009` | `ce208972713d05b68075ad36edf456bc7eb49765c2f9fc6d62288818f7d13de8` |
+| `timeline` | `47944c2c4514b0e2b00d47f7191ec82871b6b6fc27b5a084dd19d33ee815c2cb` | `47944c2c4514b0e2b00d47f7191ec82871b6b6fc27b5a084dd19d33ee815c2cb` |
+| `ipc` | `a0e0e25d1ea5871cf5a479f7c66e87c0b852c8730e08ebd7df4f564113d9bda0` | `a0e0e25d1ea5871cf5a479f7c66e87c0b852c8730e08ebd7df4f564113d9bda0` |
