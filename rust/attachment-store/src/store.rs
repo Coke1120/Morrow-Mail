@@ -1,0 +1,2041 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
+use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::{json, Value};
+
+use crate::cache::{self, CompletedCache, Limits as CacheLimits};
+use crate::eml_preview;
+use crate::filename::{self, PathStyle};
+use crate::fs_nofollow;
+use crate::requests;
+use crate::save_list::{self, DirectoryIdentity, TransferBudget};
+use crate::saved_location::{ReaderFrame, SavedFile, SavedLocations};
+use crate::zip_pack::{self, ZipPart};
+use crate::{Error, FILE_BYTES};
+
+pub const ATTACHMENT_CAP: usize = 25 * 1024 * 1024;
+const READER_BASE_URL: &str = "morrow://renderer/index.html";
+const MAX_ACTIVE_REQUESTS: usize = 16;
+const MAX_SAVE_FILES: usize = 65535;
+const TEMP_OPEN_DIR: &str = "morrow-mail-attachments";
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+static RUNTIME: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<ProfileRuntime>>>>> = OnceLock::new();
+static NEXT_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_ms() -> f64 {
+    MONOTONIC_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1000.0
+}
+
+fn current_now_ms(rt: &ProfileRuntime) -> f64 {
+    #[cfg(test)]
+    {
+        now_ms() + rt.test_clock_offset_ms
+    }
+    #[cfg(not(test))]
+    {
+        let _ = rt;
+        now_ms()
+    }
+}
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn next_unique_hex(bytes_len: usize) -> String {
+    let seq = NEXT_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let pid = u128::from(std::process::id());
+    let mut mixed = nanos ^ (u128::from(seq) << 64) ^ (pid << 32);
+    let mut out = String::with_capacity(bytes_len * 2);
+    for _ in 0..bytes_len {
+        mixed = mixed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let byte = ((mixed >> 56) & 0xff) as u8;
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn next_uuid_like() -> String {
+    let hex = next_unique_hex(16);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn err(code: &'static str, message: &'static str) -> Error {
+    Error::new(code, message)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowRole {
+    Main,
+    Reader,
+    Compose,
+}
+
+impl WindowRole {
+    pub fn from_window(window: Window) -> Option<Self> {
+        match window {
+            Window::Main => Some(Self::Main),
+            Window::Reader => Some(Self::Reader),
+            Window::Compose => Some(Self::Compose),
+            Window::Translate | Window::AiSetup | Window::ReceiptPdf => None,
+        }
+    }
+
+    pub fn is_reader_surface(self) -> bool {
+        matches!(self, Self::Main | Self::Reader)
+    }
+}
+
+pub struct ProfileRuntime {
+    cache: CompletedCache,
+    uploads: HashMap<String, Vec<u8>>,
+    windows: HashMap<WindowRole, WindowRuntime>,
+    #[cfg(test)]
+    test_clock_offset_ms: f64,
+}
+
+impl ProfileRuntime {
+    fn new() -> Self {
+        Self {
+            cache: CompletedCache::new(CacheLimits::default()),
+            uploads: HashMap::new(),
+            windows: HashMap::new(),
+            #[cfg(test)]
+            test_clock_offset_ms: 0.0,
+        }
+    }
+
+    fn window_mut(&mut self, role: WindowRole) -> &mut WindowRuntime {
+        self.windows.entry(role).or_insert_with(WindowRuntime::new)
+    }
+}
+
+fn runtime_for_profile(profile_dir: Option<&Path>) -> Arc<Mutex<ProfileRuntime>> {
+    let key = match profile_dir {
+        Some(path) => fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        None => PathBuf::from("__memory__"),
+    };
+    let map = RUNTIME.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(ProfileRuntime::new())))
+        .clone()
+}
+
+struct SaveListEntry {
+    id: String,
+    account_id: String,
+    email_id: String,
+    attachment_id: String,
+    folder_id: String,
+    filename: String,
+    size: Option<i64>,
+    storage_url: Option<String>,
+    display: Value,
+    snapshot_fingerprint: String,
+}
+
+struct PreparedSavePlan {
+    review_id: String,
+    directory: DirectoryIdentity,
+    sources: Vec<SaveListEntry>,
+    files: Vec<save_list::SaveRow>,
+}
+
+#[derive(PartialEq, Eq)]
+enum RetryStage {
+    Review,
+    Results,
+}
+
+struct SaveListSession {
+    entries: Vec<SaveListEntry>,
+    entry_index: HashMap<String, usize>,
+    review: Option<PreparedSavePlan>,
+    busy: bool,
+    retry_stage: Option<RetryStage>,
+}
+
+impl SaveListSession {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            entry_index: HashMap::new(),
+            review: None,
+            busy: false,
+            retry_stage: None,
+        }
+    }
+
+    fn display_list(&self) -> Vec<Value> {
+        self.entries.iter().map(|e| e.display.clone()).collect()
+    }
+
+    fn insert_or_update(&mut self, entry: SaveListEntry) -> Result<(), Error> {
+        if let Some(&idx) = self.entry_index.get(&entry.id) {
+            self.entries[idx] = entry;
+        } else {
+            if self.entries.len() >= MAX_SAVE_FILES {
+                return Err(err("invalid-review", "The save list is full."));
+            }
+            let idx = self.entries.len();
+            self.entry_index.insert(entry.id.clone(), idx);
+            self.entries.push(entry);
+        }
+        self.review = None;
+        Ok(())
+    }
+
+    fn remove_by_id(&mut self, id: &str) {
+        if let Some(idx) = self.entry_index.remove(id) {
+            self.entries.remove(idx);
+            self.entry_index.clear();
+            for (i, item) in self.entries.iter().enumerate() {
+                self.entry_index.insert(item.id.clone(), i);
+            }
+        }
+        self.review = None;
+    }
+}
+
+struct WindowRuntime {
+    saved_locations: SavedLocations,
+    last_reader_seed_key: Option<String>,
+    requests: HashMap<String, Arc<AtomicBool>>,
+    save_session: Option<SaveListSession>,
+}
+
+impl WindowRuntime {
+    fn new() -> Self {
+        Self {
+            saved_locations: SavedLocations::new(READER_BASE_URL.into(), PathStyle::native()),
+            last_reader_seed_key: None,
+            requests: HashMap::new(),
+            save_session: None,
+        }
+    }
+}
+
+struct RequestGuard {
+    runtime: Arc<Mutex<ProfileRuntime>>,
+    role: WindowRole,
+    request_id: String,
+    cancelled: Arc<AtomicBool>,
+    account_id: Option<String>,
+    last_phase: Option<String>,
+    last_progress_ms: f64,
+}
+
+impl RequestGuard {
+    fn acquire(
+        runtime: Arc<Mutex<ProfileRuntime>>,
+        role: WindowRole,
+        payload: &Value,
+    ) -> Result<Self, Error> {
+        let req_id_val = match payload.get("requestId") {
+            Some(v) if !v.is_null() => v.clone(),
+            _ => Value::String(next_uuid_like()),
+        };
+        let request_id = requests::request_id(&req_id_val)?
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(next_uuid_like);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let win = rt.window_mut(role);
+            if win.requests.contains_key(&request_id) || win.requests.len() >= MAX_ACTIVE_REQUESTS {
+                return Err(err(
+                    "attachment",
+                    "This attachment request is already running, or too many requests are open.",
+                ));
+            }
+            win.requests.insert(request_id.clone(), Arc::clone(&cancelled));
+        }
+        Ok(Self {
+            runtime,
+            role,
+            request_id,
+            cancelled,
+            account_id: None,
+            last_phase: None,
+            last_progress_ms: 0.0,
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn check_cancelled(&self) -> Result<(), Error> {
+        if self.is_cancelled() {
+            Err(err("cancelled", "cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn emit_progress(&mut self, host: &mut dyn SpokeHost, phase: &str, extra: Value) {
+        if self.is_cancelled() {
+            return;
+        }
+        let now = now_ms();
+        if self.last_phase.as_deref() == Some(phase) && now - self.last_progress_ms < 100.0 {
+            return;
+        }
+        self.last_phase = Some(phase.to_string());
+        self.last_progress_ms = now;
+        let mut obj = serde_json::Map::new();
+        obj.insert("requestId".into(), Value::String(self.request_id.clone()));
+        obj.insert("phase".into(), Value::String(phase.to_string()));
+        if let Value::Object(map) = extra {
+            for (k, v) in map {
+                obj.insert(k, v);
+            }
+        }
+        host.emit_event("mail:attachmentProgress", Value::Object(obj));
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let win = rt.window_mut(self.role);
+        win.requests.remove(&self.request_id);
+        let _ = &self.account_id;
+    }
+}
+
+fn build_reader_frame(host: &dyn SpokeHost, payload: &Value) -> Result<(ReaderFrame, Option<String>), Error> {
+    let window = host.window();
+    let role = WindowRole::from_window(window)
+        .ok_or_else(|| err("invalid", "Unsupported window for attachment action."))?;
+    let owner_destroyed = payload.get("ownerDestroyed").and_then(Value::as_bool).unwrap_or(false);
+    let detached = payload.get("detached").and_then(Value::as_bool).unwrap_or(false);
+    let main_frame = payload.get("mainFrame").and_then(Value::as_bool).unwrap_or(true);
+    let default_url = match role {
+        WindowRole::Main => READER_BASE_URL.to_string(),
+        WindowRole::Reader => format!("{READER_BASE_URL}?role=reader"),
+        WindowRole::Compose => format!("{READER_BASE_URL}?role=compose"),
+    };
+    let frame_url = payload
+        .get("frameUrl")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| default_url.clone());
+    let owner_url = payload
+        .get("ownerUrl")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| frame_url.clone());
+
+    let seed_key = if role == WindowRole::Reader {
+        let Some(seed) = host.reader_seed() else {
+            let frame: ReaderFrame = serde_json::from_value(json!({
+                "frameUrl": "",
+                "ownerUrl": "",
+                "mainFrame": false,
+                "destroyed": true,
+                "detached": true
+            }))
+            .map_err(|_| err("invalid", "Reader state invalid."))?;
+            return Ok((frame, None));
+        };
+        let acct = seed["accountId"].as_str().unwrap_or("");
+        let msg = seed["messageId"].as_str().unwrap_or("");
+        Some(format!("{acct}\0{msg}"))
+    } else {
+        None
+    };
+
+    let destroyed = owner_destroyed || !role.is_reader_surface();
+    let frame: ReaderFrame = serde_json::from_value(json!({
+        "frameUrl": frame_url,
+        "ownerUrl": owner_url,
+        "mainFrame": main_frame,
+        "destroyed": destroyed,
+        "detached": detached,
+    }))
+    .map_err(|_| err("invalid", "Reader frame invalid."))?;
+    Ok((frame, seed_key))
+}
+
+fn check_reader_seed_scope(host: &dyn SpokeHost, payload: &Value) -> Result<(), Error> {
+    if host.window() == Window::Reader {
+        let Some(seed) = host.reader_seed() else {
+            return Err(err("not-found", "Reader is closed."));
+        };
+        let seed_account = seed["accountId"].as_str().unwrap_or("");
+        let seed_message = seed["messageId"].as_str().unwrap_or("");
+        if let Some(acct) = payload.get("accountId").and_then(Value::as_str) {
+            if acct != seed_account {
+                return Err(err("invalid", "That attachment does not belong to this reader."));
+            }
+        }
+        let req_msg = payload
+            .get("messageId")
+            .or_else(|| payload.get("emailId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !req_msg.is_empty() && req_msg != seed_message {
+            return Err(err("invalid", "That attachment does not belong to this reader."));
+        }
+    }
+    Ok(())
+}
+
+fn sync_reader_navigation(rt: &mut ProfileRuntime, role: WindowRole, seed_key: Option<String>) {
+    let win = rt.window_mut(role);
+    if role == WindowRole::Reader && win.last_reader_seed_key != seed_key {
+        win.saved_locations.navigated();
+        win.last_reader_seed_key = seed_key;
+    }
+}
+
+fn check_db_sidecars(directory: &Path) -> Result<(), Error> {
+    for (suffix, zero_ok) in [
+        (".journal", true),
+        (".journal.pending", true),
+        (".live", false),
+        (".tmp", false),
+        ("-journal", false),
+        ("-wal", false),
+        ("-shm", false),
+    ] {
+        let candidate = directory.join(format!("mail.sqlite{suffix}"));
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if zero_ok && meta.is_file() && !meta.file_type().is_symlink() && meta.len() == 0 => {}
+            Ok(_) => {
+                return Err(err(
+                    "mail_sidecar",
+                    "Use a checkpointed mailbox without active SQLite sidecars.",
+                ));
+            }
+            Err(_) => {
+                return Err(err("mail_db", "Mailbox sidecar check failed."));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_mail_readonly(profile_dir: Option<&Path>) -> Result<Option<Connection>, Error> {
+    let Some(dir) = profile_dir else {
+        return Ok(None);
+    };
+    let db_path = dir.join("mail.sqlite");
+    match fs::symlink_metadata(&db_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(err("mail_db", "Mailbox database is unavailable.")),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(err("mail_db", "Mailbox database must be a regular file."));
+        }
+        Ok(_) => {}
+    }
+    check_db_sidecars(dir)?;
+    let (file, _) = fs_nofollow::open_regular_file_nofollow(&db_path)
+        .map_err(|_| err("mail_db", "Mailbox database could not be opened safely."))?;
+    drop(file);
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| err("mail_db", "Mailbox database could not be opened."))?;
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "trusted_schema", false);
+    Ok(Some(conn))
+}
+
+fn table_has_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    let sql = format!("SELECT name FROM pragma_table_info('{table}') WHERE 1=1");
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for col in rows.flatten() {
+                cols.insert(col);
+            }
+        }
+    }
+    cols
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?) WHERE schema = 'main' AND type = 'table')",
+        [table],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+#[derive(Clone)]
+struct MessageSnapshot {
+    row_json: Value,
+    account_id: String,
+    folder_path: String,
+    subject: String,
+    from_addr: String,
+    date_iso: String,
+    attachments: Vec<Value>,
+    snapshot_key: String,
+}
+
+fn load_message_snapshot(
+    conn: &Connection,
+    account_filter: Option<&str>,
+    email_id: &str,
+) -> Result<Option<MessageSnapshot>, Error> {
+    if !table_exists(conn, "messages") {
+        return Ok(None);
+    }
+    let cols = table_has_columns(conn, "messages");
+    let col_or_null = |name: &str, fallback: &str| {
+        if cols.contains(name) {
+            name.to_string()
+        } else {
+            format!("{fallback} AS {name}")
+        }
+    };
+    let sql = format!(
+        "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM main.messages WHERE id COLLATE BINARY = ?1",
+        "id",
+        col_or_null("account_id", "''"),
+        col_or_null("folder_path", "''"),
+        col_or_null("subject", "''"),
+        col_or_null("from_addr", "''"),
+        col_or_null("date_iso", "''"),
+        col_or_null("attachments_json", "'[]'"),
+        col_or_null("uid", "0"),
+        col_or_null("uid_validity", "0"),
+        col_or_null("gmail_id", "NULL"),
+    );
+    let rfc_col = if cols.contains("rfc_message_id") {
+        conn.query_row(
+            "SELECT rfc_message_id FROM main.messages WHERE id COLLATE BINARY = ?1",
+            [email_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .flatten()
+    } else {
+        None
+    };
+
+    let row = conn
+        .query_row(&sql, [email_id], |r| {
+            let attachments_raw: String = r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "[]".into());
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                attachments_raw,
+                r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })
+        .optional()
+        .map_err(|_| err("mail_db", "Message lookup failed."))?;
+
+    let Some((id, account_id, folder_path, subject, from_addr, date_iso, attachments_raw, uid, uid_validity, gmail_id)) = row else {
+        return Ok(None);
+    };
+
+    if let Some(expected_acct) = account_filter {
+        if !expected_acct.is_empty() && expected_acct != account_id {
+            return Err(err(
+                "attachment",
+                "That attachment does not belong to this mailbox.",
+            ));
+        }
+    }
+
+    let attachments: Vec<Value> = serde_json::from_str(&attachments_raw).unwrap_or_default();
+    let row_json = json!({
+        "id": id,
+        "account_id": account_id,
+        "folder_path": folder_path,
+        "uid": uid,
+        "uid_validity": uid_validity,
+        "gmail_id": gmail_id,
+        "rfc_message_id": rfc_col,
+        "attachments_json": attachments_raw,
+    });
+
+    let acct_row = load_account_json(conn, &account_id);
+    let conn_key = cache::connection_key(&acct_row);
+    let snapshot_key = cache::snapshot_key(
+        &Value::String(account_id.clone()),
+        &json!(0),
+        &conn_key,
+        &row_json,
+    );
+
+    Ok(Some(MessageSnapshot {
+        row_json,
+        account_id,
+        folder_path,
+        subject,
+        from_addr,
+        date_iso,
+        attachments,
+        snapshot_key,
+    }))
+}
+
+fn load_account_json(conn: &Connection, account_id: &str) -> Value {
+    if !table_exists(conn, "accounts") {
+        return json!({ "id": account_id });
+    }
+    let cols = table_has_columns(conn, "accounts");
+    let pick = |name: &str| {
+        if cols.contains(name) {
+            name.to_string()
+        } else {
+            format!("NULL AS {name}")
+        }
+    };
+    let sql = format!(
+        "SELECT {}, {}, {}, {}, {}, {}, {}, {} FROM main.accounts WHERE id COLLATE BINARY = ?1",
+        pick("created_at"),
+        pick("auth_kind"),
+        pick("mail_transport"),
+        pick("gmail_generation"),
+        pick("username"),
+        pick("imap_host"),
+        pick("imap_port"),
+        pick("imap_tls"),
+    );
+    conn.query_row(&sql, [account_id], |r| {
+        let sql_json = |idx: usize| -> Value {
+            match r.get::<_, rusqlite::types::Value>(idx) {
+                Ok(rusqlite::types::Value::Integer(n)) => json!(n),
+                Ok(rusqlite::types::Value::Real(f)) => json!(f),
+                Ok(rusqlite::types::Value::Text(s)) => Value::String(s),
+                _ => Value::Null,
+            }
+        };
+        Ok(json!({
+            "id": account_id,
+            "created_at": sql_json(0),
+            "auth_kind": sql_json(1),
+            "mail_transport": sql_json(2),
+            "gmail_generation": sql_json(3),
+            "username": sql_json(4),
+            "imap_host": sql_json(5),
+            "imap_port": sql_json(6),
+            "imap_tls": sql_json(7),
+        }))
+    })
+    .optional()
+    .unwrap_or(None)
+    .unwrap_or_else(|| json!({ "id": account_id }))
+}
+
+fn resolve_file_bytes(
+    rt: &Arc<Mutex<ProfileRuntime>>,
+    conn: Option<&Connection>,
+    snap: &MessageSnapshot,
+    file: &Value,
+    max_bytes: usize,
+    use_completed: bool,
+) -> Result<Vec<u8>, Error> {
+    let att_id = file.get("id").map(crate::js::string).unwrap_or_default();
+    let part_key = cache::part_key(&snap.snapshot_key, file.get("id"));
+    let now_epoch = now_epoch_ms();
+
+    if use_completed || !file.get("storageUrl").and_then(Value::as_str).is_some_and(|s| s.starts_with("local:")) {
+        let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.cache.hit(&part_key, now_epoch) {
+            if hit.len() > max_bytes {
+                return Err(err(
+                    "too-large",
+                    "This attachment exceeds the maximum allowed size.",
+                ));
+            }
+            return Ok(hit.to_vec());
+        }
+    }
+
+    if let Some(storage_url) = file.get("storageUrl").and_then(Value::as_str) {
+        if let Some(blob_id) = storage_url.strip_prefix("local:") {
+            if let Some(c) = conn {
+                if table_exists(c, "blobs") {
+                    if let Ok(Some(data)) = c
+                        .query_row(
+                            "SELECT data FROM main.blobs WHERE id COLLATE BINARY = ?1",
+                            [blob_id],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        )
+                        .optional()
+                    {
+                        if data.len() > max_bytes {
+                            return Err(err(
+                                "too-large",
+                                "This attachment exceeds the maximum allowed size.",
+                            ));
+                        }
+                        return Ok(data);
+                    }
+                }
+            }
+            let guard = rt.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(data) = guard.uploads.get(storage_url) {
+                if data.len() > max_bytes {
+                    return Err(err(
+                        "too-large",
+                        "This attachment exceeds the maximum allowed size.",
+                    ));
+                }
+                return Ok(data.clone());
+            }
+            return Err(err(
+                "not-found",
+                "That local attachment is no longer available. Attach the file again.",
+            ));
+        }
+    }
+
+    if let Some(c) = conn {
+        if table_exists(c, "zip_attachments") {
+            let email_id = snap.row_json["id"].as_str().unwrap_or("");
+            if let Ok(Some(data)) = c
+                .query_row(
+                    "SELECT data FROM main.zip_attachments
+                     WHERE account_id COLLATE BINARY = ?1
+                       AND email_id COLLATE BINARY = ?2
+                       AND attachment_id COLLATE BINARY = ?3",
+                    params![&snap.account_id, email_id, &att_id],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+            {
+                if data.len() > max_bytes {
+                    return Err(err(
+                        "too-large",
+                        "This attachment exceeds the maximum allowed size.",
+                    ));
+                }
+                let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
+                guard.cache.store(
+                    part_key,
+                    snap.account_id.clone(),
+                    snap.snapshot_key.clone(),
+                    data.clone(),
+                    now_epoch,
+                );
+                return Ok(data);
+            }
+        }
+        if table_exists(c, "attachment_bytes") {
+            let email_id = snap.row_json["id"].as_str().unwrap_or("");
+            if let Ok(Some(data)) = c
+                .query_row(
+                    "SELECT data FROM main.attachment_bytes
+                     WHERE account_id COLLATE BINARY = ?1
+                       AND email_id COLLATE BINARY = ?2
+                       AND attachment_id COLLATE BINARY = ?3",
+                    params![&snap.account_id, email_id, &att_id],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+            {
+                if data.len() > max_bytes {
+                    return Err(err(
+                        "too-large",
+                        "This attachment exceeds the maximum allowed size.",
+                    ));
+                }
+                let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
+                guard.cache.store(
+                    part_key,
+                    snap.account_id.clone(),
+                    snap.snapshot_key.clone(),
+                    data.clone(),
+                    now_epoch,
+                );
+                return Ok(data);
+            }
+        }
+    }
+
+    if let Some(b64) = file.get("dataBase64").and_then(Value::as_str) {
+        if let Ok(data) = STANDARD.decode(b64.as_bytes()) {
+            if data.len() > max_bytes {
+                return Err(err(
+                    "too-large",
+                    "This attachment exceeds the maximum allowed size.",
+                ));
+            }
+            return Ok(data);
+        }
+    }
+
+    Err(err(
+        "not-found",
+        "That attachment is no longer available.",
+    ))
+}
+
+fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
+    let raw = payload
+        .get("fileBytes")
+        .or_else(|| payload.get("bytes"))
+        .or_else(|| payload.get("data"))
+        .ok_or_else(|| err("invalid", "That file is empty."))?;
+    let bytes = match raw {
+        Value::Array(items) => {
+            let mut buf = Vec::with_capacity(items.len());
+            for item in items {
+                let n = item
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| err("invalid", "Invalid attachment byte array."))?;
+                buf.push(n);
+            }
+            buf
+        }
+        Value::Object(map)
+            if map.get("type").and_then(Value::as_str) == Some("Buffer") =>
+        {
+            let arr = map
+                .get("data")
+                .and_then(Value::as_array)
+                .ok_or_else(|| err("invalid", "Invalid Buffer payload."))?;
+            let mut buf = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| err("invalid", "Invalid Buffer byte."))?;
+                buf.push(n);
+            }
+            buf
+        }
+        Value::String(text) => STANDARD
+            .decode(text.as_bytes())
+            .or_else(|_| URL_SAFE_NO_PAD.decode(text.as_bytes()))
+            .map_err(|_| err("invalid", "Invalid base64 attachment bytes."))?,
+        _ => return Err(err("invalid", "That file is empty.")),
+    };
+    if bytes.is_empty() {
+        return Err(err("invalid", "That file is empty."));
+    }
+    if bytes.len() > ATTACHMENT_CAP {
+        return Err(err(
+            "too-large",
+            "That file exceeds the 25 MB upload attachment limit.",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, Error> {
+    let Some(_role) = WindowRole::from_window(host.window()) else {
+        return Err(err("invalid", "Unsupported window."));
+    };
+    let bytes = decode_upload_bytes(payload)?;
+    let raw_name = payload
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let filename = sanitize_upload_filename(raw_name);
+    let mime = payload
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let id = next_unique_hex(9);
+    let storage_url = format!("local:{id}");
+
+    if let Some(dir) = host.profile_dir() {
+        let db_path = dir.join("mail.sqlite");
+        if let Ok(meta) = fs::symlink_metadata(&db_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(err("mail_db", "Mailbox database cannot be a symlink."));
+            }
+            check_db_sidecars(dir)?;
+            let _ = fs_nofollow::open_regular_file_nofollow(&db_path)?;
+            if let Ok(conn) = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+                );
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
+                    params![&id, &filename, &mime, &bytes],
+                );
+            }
+        }
+    }
+
+    let size = bytes.len();
+    let rt = runtime_for_profile(host.profile_dir());
+    {
+        let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
+        guard.uploads.insert(storage_url.clone(), bytes);
+    }
+
+    Ok(json!({
+        "storageUrl": storage_url,
+        "pageUrl": Value::Null,
+        "fileWrapperUrl": storage_url,
+        "filename": filename,
+        "mimeType": mime,
+        "size": size,
+    }))
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let base = PathStyle::native().basename(raw).trim();
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "attachment".to_string()
+    } else {
+        clean.chars().take(240).collect()
+    }
+}
+
+pub fn handle_fetch_attachment_bytes(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let role = WindowRole::from_window(host.window())
+        .ok_or_else(|| err("invalid", "Unsupported window."))?;
+    check_reader_seed_scope(host, payload)?;
+    let rt = runtime_for_profile(host.profile_dir());
+    let mut guard = RequestGuard::acquire(Arc::clone(&rt), role, payload)?;
+
+    let conn = open_mail_readonly(host.profile_dir())?;
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_default();
+    if email_id.is_empty() {
+        // Allow direct local:<id> fetch when uploaded cleanly via storageUrl
+        if let Some(storage_url) = payload.get("storageUrl").and_then(Value::as_str) {
+            if let Some(blob_id) = storage_url.strip_prefix("local:") {
+                if let Some(c) = &conn {
+                    if table_exists(c, "blobs") {
+                        if let Ok(Some(data)) = c
+                            .query_row(
+                                "SELECT data FROM main.blobs WHERE id COLLATE BINARY = ?1",
+                                [blob_id],
+                                |r| r.get::<_, Vec<u8>>(0),
+                            )
+                            .optional()
+                        {
+                            guard.check_cancelled()?;
+                            return Ok(json!({ "type": "Buffer", "data": data }));
+                        }
+                    }
+                }
+                let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(data) = lock.uploads.get(storage_url) {
+                    guard.check_cancelled()?;
+                    return Ok(json!({ "type": "Buffer", "data": data }));
+                }
+            }
+        }
+        return Err(err("not-found", "That attachment is no longer available."));
+    }
+
+    let c = conn.ok_or_else(|| err("not-found", "Mailbox cache is unavailable."))?;
+    let account_filter = payload.get("accountId").and_then(Value::as_str);
+    let snap = load_message_snapshot(&c, account_filter, &email_id)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    guard.account_id = Some(snap.account_id.clone());
+
+    let files = requests::select(payload, &Value::String(snap.account_id.clone()), &snap.attachments, false)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let max_bytes = payload
+        .get("maxBytes")
+        .and_then(Value::as_u64)
+        .map_or(FILE_BYTES, |v| (v as usize).min(FILE_BYTES));
+
+    let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, max_bytes, false)?;
+    guard.check_cancelled()?;
+    guard.emit_progress(host, "ready", json!({ "loaded": bytes.len() }));
+    Ok(json!({ "type": "Buffer", "data": bytes }))
+}
+
+pub fn handle_preview_attached_message(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let role = WindowRole::from_window(host.window())
+        .filter(|r| r.is_reader_surface())
+        .ok_or_else(|| err("invalid", "Select an attached email in the message reader."))?;
+    check_reader_seed_scope(host, payload)?;
+    let (frame, seed_key) = build_reader_frame(host, payload)?;
+    if frame.destroyed || !frame.main_frame || frame.detached || frame.frame_url != frame.owner_url {
+        return Err(err("invalid", "Select an attached email in the message reader."));
+    }
+    let page = frame
+        .frame_url
+        .as_deref()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("");
+    if page != READER_BASE_URL && page != format!("{READER_BASE_URL}?role=reader") {
+        return Err(err("invalid", "Select an attached email in the message reader."));
+    }
+    let account_id = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("invalid", "Select an attached email in the message reader."))?;
+    if payload.get("attachmentId").is_none_or(Value::is_null) {
+        return Err(err("invalid", "Select an attached email in the message reader."));
+    }
+
+    let rt = runtime_for_profile(host.profile_dir());
+    {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        sync_reader_navigation(&mut lock, role, seed_key);
+    }
+    let mut guard = RequestGuard::acquire(Arc::clone(&rt), role, payload)?;
+
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let c = open_mail_readonly(host.profile_dir())?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let snap = load_message_snapshot(&c, Some(account_id), email_id)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    guard.account_id = Some(snap.account_id.clone());
+
+    let files = requests::select(payload, &Value::String(snap.account_id.clone()), &snap.attachments, false)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    if !eml_preview::matches(selected) {
+        return Err(err("invalid", "Select an attached email in the message reader."));
+    }
+    if let Some(sz) = selected.get("size").and_then(Value::as_u64) {
+        if sz as usize > eml_preview::MAX_BYTES {
+            return Err(eml_preview::too_large());
+        }
+    }
+
+    let raw = resolve_file_bytes(&rt, Some(&c), &snap, selected, eml_preview::MAX_BYTES, true)
+        .map_err(|e| if e.code == "too-large" { eml_preview::too_large() } else { e })?;
+    guard.check_cancelled()?;
+    guard.emit_progress(host, "ready", json!({ "loaded": raw.len() }));
+    let preview = eml_preview::parse(&raw)?;
+    guard.check_cancelled()?;
+    Ok(preview)
+}
+
+pub fn handle_download_attachment(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let role = WindowRole::from_window(host.window())
+        .filter(|r| r.is_reader_surface())
+        .ok_or_else(|| err("invalid", "Use attachment download in the shell or reader."))?;
+    check_reader_seed_scope(host, payload)?;
+    let (frame, seed_key) = build_reader_frame(host, payload)?;
+
+    let rt = runtime_for_profile(host.profile_dir());
+    let mut guard = RequestGuard::acquire(Arc::clone(&rt), role, payload)?;
+
+    // Capture saved_location slot at the start so canceled newer downloads still supersede older receipts!
+    let capture_gen = {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        sync_reader_navigation(&mut lock, role, seed_key);
+        lock.window_mut(role).saved_locations.capture(&frame)
+    };
+
+    let has_rename = payload
+        .as_object()
+        .is_some_and(|m| m.contains_key("renameStem"));
+    if has_rename && capture_gen.is_none() {
+        return Err(err("invalid", "Use Save as… in the message reader."));
+    }
+
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let c = open_mail_readonly(host.profile_dir())?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let account_filter = payload.get("accountId").and_then(Value::as_str);
+    let snap = load_message_snapshot(&c, account_filter, email_id)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    guard.account_id = Some(snap.account_id.clone());
+
+    let files = requests::select(payload, &Value::String(snap.account_id.clone()), &snap.attachments, false)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let original_name = selected
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+
+    let proposed = if has_rename {
+        let stem = payload["renameStem"].as_str().unwrap_or("");
+        if let Some(folder_id) = payload.get("folderId").and_then(Value::as_str) {
+            if folder_id != snap.folder_path {
+                return Err(err(
+                    "source-unavailable",
+                    "This attachment is no longer available. Reopen the message before adding it.",
+                ));
+            }
+        }
+        if let Some(expected_name) = payload.get("filename").and_then(Value::as_str) {
+            if expected_name != original_name {
+                return Err(err(
+                    "source-unavailable",
+                    "This attachment is no longer available. Reopen the message before adding it.",
+                ));
+            }
+        }
+        let proposed_name = filename::proposed(stem, original_name).ok_or_else(|| {
+            err(
+                "invalid",
+                "Enter a valid filename without changing the original extension.",
+            )
+        })?;
+        Some(proposed_name)
+    } else {
+        None
+    };
+
+    guard.emit_progress(host, "choosing", json!({}));
+    if payload.get("canceled").and_then(Value::as_bool) == Some(true)
+        || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(err("cancelled", "cancelled"));
+    }
+
+    let default_name = proposed
+        .as_deref()
+        .or_else(|| payload.get("filename").and_then(Value::as_str))
+        .unwrap_or(original_name);
+    let target_path = resolve_save_target(payload, default_name)?;
+    let target_str = target_path.to_string_lossy().into_owned();
+
+    if has_rename
+        && !filename::native_target(&target_str, original_name, PathStyle::native())
+    {
+        return Err(err(
+            "invalid",
+            "The chosen filename is invalid or changes the original extension. Try Save as… again.",
+        ));
+    }
+
+    guard.check_cancelled()?;
+    let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, FILE_BYTES, false)?;
+    guard.check_cancelled()?;
+
+    guard.emit_progress(host, "waitingToSave", json!({}));
+    guard.check_cancelled()?;
+    guard.emit_progress(host, "writing", json!({}));
+
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| err("invalid", "Choose an absolute file destination."))?;
+    let leaf = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| err("invalid", "Invalid destination filename."))?;
+
+    let (written_path, identity) =
+        fs_nofollow::write_file_nofollow(parent, leaf, &bytes, has_rename).map_err(|e| {
+            if has_rename && e.code == "EEXIST" {
+                err(
+                    "name-taken",
+                    "That name is already taken. The existing file was kept. Choose another name.",
+                )
+            } else {
+                e
+            }
+        })?;
+
+    guard.check_cancelled()?;
+
+    let receipt = if let Some(generation) = capture_gen {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_file = SavedFile {
+            target: written_path.to_string_lossy().into_owned(),
+            identity,
+        };
+        let finish_now = current_now_ms(&lock);
+        lock.window_mut(role).saved_locations.finish(
+            generation,
+            &frame,
+            saved_file,
+            next_uuid_like(),
+            finish_now,
+        )
+    } else {
+        None
+    };
+
+    if let Some(saved_location) = receipt {
+        Ok(json!({ "savedLocation": saved_location, "path": written_path }))
+    } else {
+        Ok(json!({ "path": written_path }))
+    }
+}
+
+pub fn handle_reveal_saved_attachment(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let role = WindowRole::from_window(host.window())
+        .filter(|r| r.is_reader_surface())
+        .ok_or_else(|| {
+            err(
+                "saved-location-unavailable",
+                "This save location is no longer available. The file may have moved or changed.",
+            )
+        })?;
+    let (frame, seed_key) = build_reader_frame(host, payload)?;
+    let rt = runtime_for_profile(host.profile_dir());
+    let check = {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let now = current_now_ms(&lock);
+        sync_reader_navigation(&mut lock, role, seed_key.clone());
+        lock.window_mut(role)
+            .saved_locations
+            .begin_reveal(&frame, payload, now)
+            .map_err(|_| {
+                err(
+                    "saved-location-unavailable",
+                    "This save location is no longer available. The file may have moved or changed.",
+                )
+            })?
+    };
+
+    let target_path = PathBuf::from(check.target());
+    let current_id = fs_nofollow::stat_regular_nofollow(&target_path).ok();
+    {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let confirm_now = current_now_ms(&lock);
+        lock.window_mut(role)
+            .saved_locations
+            .confirm_reveal(check, &frame, current_id.as_ref(), confirm_now)
+            .map_err(|_| {
+                err(
+                    "saved-location-unavailable",
+                    "This save location is no longer available. The file may have moved or changed.",
+                )
+            })?;
+    }
+
+    host.diagnostics_note("revealSavedAttachment", "revealed saved attachment");
+    Ok(json!({ "revealed": true }))
+}
+
+pub fn handle_download_attachments_zip(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let role = WindowRole::from_window(host.window())
+        .filter(|r| r.is_reader_surface())
+        .ok_or_else(|| err("invalid", "Use attachment download in the shell or reader."))?;
+    check_reader_seed_scope(host, payload)?;
+    let rt = runtime_for_profile(host.profile_dir());
+    let mut guard = RequestGuard::acquire(Arc::clone(&rt), role, payload)?;
+
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let c = open_mail_readonly(host.profile_dir())?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let account_filter = payload.get("accountId").and_then(Value::as_str);
+    let snap = load_message_snapshot(&c, account_filter, email_id)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    guard.account_id = Some(snap.account_id.clone());
+
+    let files = requests::select(payload, &Value::String(snap.account_id.clone()), &snap.attachments, true)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    if files.is_empty() {
+        return Err(err("not-found", "That attachment is no longer available."));
+    }
+
+    guard.emit_progress(host, "choosing", json!({}));
+    if payload.get("canceled").and_then(Value::as_bool) == Some(true)
+        || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(err("cancelled", "cancelled"));
+    }
+
+    let default_name = payload
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| zip_pack::zip_download_name(&snap.subject));
+    let target_path = resolve_save_target(payload, &default_name)?;
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| err("invalid", "Choose an absolute destination path."))?;
+    let _ = fs_nofollow::inspect_regular_dir(parent)?;
+    let leaf = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| err("invalid", "Invalid ZIP filename."))?;
+
+    let mut budget = TransferBudget::default();
+    let mut parts = Vec::with_capacity(files.len());
+    for file in &files {
+        guard.check_cancelled()?;
+        let size_val = file.get("size").unwrap_or(&Value::Null);
+        let limit = budget.read_limit(size_val)?;
+        let data = resolve_file_bytes(&rt, Some(&c), &snap, file, limit, false)?;
+        budget.charge(data.len())?;
+        let name = file
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        parts.push(ZipPart { name, data });
+    }
+
+    guard.emit_progress(host, "packing", json!({ "total": parts.len() }));
+    let archive_bytes = zip_pack::pack_parts(
+        &parts,
+        || guard.is_cancelled(),
+        |done, total| {
+            let _ = (done, total);
+        },
+    )?;
+
+    guard.emit_progress(host, "waitingToSave", json!({}));
+    guard.check_cancelled()?;
+    guard.emit_progress(host, "writing", json!({}));
+    let (written_path, _) = fs_nofollow::write_file_nofollow(parent, leaf, &archive_bytes, false)?;
+    guard.check_cancelled()?;
+    Ok(json!({ "path": written_path }))
+}
+
+pub fn handle_open_attachment_externally(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let role = WindowRole::from_window(host.window())
+        .filter(|r| r.is_reader_surface())
+        .ok_or_else(|| err("invalid", "Use attachment open in the shell or reader."))?;
+    check_reader_seed_scope(host, payload)?;
+    let rt = runtime_for_profile(host.profile_dir());
+    let mut guard = RequestGuard::acquire(Arc::clone(&rt), role, payload)?;
+
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let c = open_mail_readonly(host.profile_dir())?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let account_filter = payload.get("accountId").and_then(Value::as_str);
+    let snap = load_message_snapshot(&c, account_filter, email_id)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    guard.account_id = Some(snap.account_id.clone());
+
+    let files = requests::select(payload, &Value::String(snap.account_id.clone()), &snap.attachments, false)?
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let filename = payload
+        .get("filename")
+        .and_then(Value::as_str)
+        .or_else(|| selected.get("filename").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+
+    let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, FILE_BYTES, false)?;
+    guard.check_cancelled()?;
+
+    let base_tmp = if let Some(dir) = payload.get("tempDir").and_then(Value::as_str) {
+        PathBuf::from(dir)
+    } else {
+        std::env::temp_dir().join(TEMP_OPEN_DIR)
+    };
+    let clean_dir = fs_nofollow::create_private_dir_nofollow(&base_tmp)?;
+    let safe_suffix: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')' | '[' | ']') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    let safe_suffix = if safe_suffix.is_empty() {
+        "attachment".to_string()
+    } else {
+        safe_suffix
+    };
+    let leaf = format!("{}-{safe_suffix}", next_uuid_like());
+
+    guard.emit_progress(host, "waitingToSave", json!({}));
+    guard.check_cancelled()?;
+    guard.emit_progress(host, "writing", json!({}));
+
+    let (written_path, identity) = fs_nofollow::write_file_nofollow(&clean_dir, &leaf, &bytes, true)?;
+    if guard.is_cancelled() {
+        let _ = fs_nofollow::remove_matching_regular_file(&written_path, &identity);
+        return Err(err("cancelled", "cancelled"));
+    }
+
+    guard.emit_progress(host, "opening", json!({ "path": written_path }));
+    host.diagnostics_note("openAttachmentExternally", "prepared external attachment file");
+    Ok(json!({ "path": written_path }))
+}
+
+pub fn handle_attachment_save_list(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let role = WindowRole::from_window(host.window())
+        .filter(|r| r.is_reader_surface())
+        .ok_or_else(|| err("invalid-review", "Use the attachment save list in the message reader."))?;
+    let (frame, seed_key) = build_reader_frame(host, payload)?;
+    let page = frame
+        .frame_url
+        .as_deref()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("");
+    if frame.destroyed
+        || !frame.main_frame
+        || frame.detached
+        || (page != READER_BASE_URL && page != format!("{READER_BASE_URL}?role=reader"))
+    {
+        return Err(err(
+            "invalid-review",
+            "Use the attachment save list in the message reader.",
+        ));
+    }
+
+    let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
+    let rt = runtime_for_profile(host.profile_dir());
+    {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        sync_reader_navigation(&mut lock, role, seed_key);
+    }
+
+    if action == "clear" {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let win = lock.window_mut(role);
+        if win.save_session.as_ref().is_some_and(|s| s.busy) {
+            return Err(err("busy", "Wait for the current attachment save to finish."));
+        }
+        win.save_session = None;
+        return Ok(json!({ "items": [] }));
+    }
+
+    {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let win = lock.window_mut(role);
+        if win.save_session.is_none() && action != "add" {
+            return Err(err("invalid-review", "Add attachments to the save list first."));
+        }
+        if win.save_session.as_ref().is_some_and(|s| s.busy) {
+            return Err(err("busy", "Wait for the current attachment save to finish."));
+        }
+        if let Some(session) = win.save_session.as_ref() {
+            if (session.retry_stage == Some(RetryStage::Results)
+                && !matches!(action, "retry" | "clear"))
+                || (session.retry_stage.is_some() && action == "add")
+            {
+                return Err(err(
+                    "invalid-review",
+                    "Review the previous save results first.",
+                ));
+            }
+        }
+    }
+
+    match action {
+        "add" => save_list_add(host, &rt, role, payload),
+        "remove" => {
+            let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let session = lock
+                .window_mut(role)
+                .save_session
+                .as_mut()
+                .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
+            session.remove_by_id(id);
+            Ok(json!({ "items": session.display_list() }))
+        }
+        "revise" => {
+            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let session = lock
+                .window_mut(role)
+                .save_session
+                .as_mut()
+                .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
+            session.review = None;
+            Ok(json!({ "items": session.display_list() }))
+        }
+        "retry" => save_list_retry(host, &rt, role),
+        "prepare" => save_list_prepare(host, &rt, role, payload),
+        "save" => save_list_save(host, &rt, role, payload),
+        _ => Err(err(
+            "invalid-review",
+            "This attachment save action is unavailable.",
+        )),
+    }
+}
+
+fn capture_save_list_entry(
+    host: &dyn SpokeHost,
+    payload: &Value,
+) -> Result<SaveListEntry, Error> {
+    check_reader_seed_scope(host, payload)?;
+    let unavailable = || {
+        err(
+            "source-unavailable",
+            "This attachment is no longer available. Reopen the message before adding it.",
+        )
+    };
+    let valid_id = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.len() <= 512)
+    };
+    let account_id = payload.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let email_val = payload.get("emailId").or_else(|| payload.get("messageId"));
+    let att_val = payload.get("attachmentId");
+    if !valid_id(payload.get("accountId")) || !valid_id(email_val) || !valid_id(att_val) {
+        return Err(unavailable());
+    }
+    let email_id = email_val.and_then(Value::as_str).unwrap_or("");
+    let attachment_id = att_val.and_then(Value::as_str).unwrap_or("");
+    let folder_id = payload.get("folderId").and_then(Value::as_str).unwrap_or("");
+    let expected_filename = payload.get("filename").and_then(Value::as_str).unwrap_or("");
+
+    let c = open_mail_readonly(host.profile_dir())?.ok_or_else(unavailable)?;
+    let snap = load_message_snapshot(&c, Some(account_id), email_id)?.ok_or_else(unavailable)?;
+    if !folder_id.is_empty() && snap.folder_path != folder_id {
+        return Err(unavailable());
+    }
+    let sel_payload = json!({ "accountId": account_id, "emailId": email_id, "attachmentId": attachment_id });
+    let files = requests::select(
+        &sel_payload,
+        &Value::String(account_id.to_string()),
+        &snap.attachments,
+        false,
+    )
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)?;
+    let file = files.first().ok_or_else(unavailable)?;
+    let actual_name = file
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    if !expected_filename.is_empty() && actual_name != expected_filename {
+        return Err(unavailable());
+    }
+    let id = serde_json::to_string(&[account_id, email_id, attachment_id])
+        .unwrap_or_else(|_| format!("{account_id}:{email_id}:{attachment_id}"));
+    let size = file.get("size").and_then(Value::as_i64);
+    let storage_url = file
+        .get("storageUrl")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let display = json!({
+        "id": id,
+        "filename": actual_name,
+        "from": snap.from_addr,
+        "subject": snap.subject,
+        "date": snap.date_iso,
+    });
+    Ok(SaveListEntry {
+        id,
+        account_id: account_id.to_string(),
+        email_id: email_id.to_string(),
+        attachment_id: attachment_id.to_string(),
+        folder_id: snap.folder_path,
+        filename: actual_name.to_string(),
+        size,
+        storage_url,
+        display,
+        snapshot_fingerprint: snap.snapshot_key,
+    })
+}
+
+fn verify_entry_current(conn: Option<&Connection>, entry: &SaveListEntry) -> bool {
+    let Some(c) = conn else {
+        return false;
+    };
+    let Ok(Some(snap)) = load_message_snapshot(c, Some(&entry.account_id), &entry.email_id) else {
+        return false;
+    };
+    if snap.folder_path != entry.folder_id || snap.snapshot_key != entry.snapshot_fingerprint {
+        return false;
+    }
+    let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
+    requests::select(
+        &sel,
+        &Value::String(entry.account_id.clone()),
+        &snap.attachments,
+        false,
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|v| !v.is_empty())
+}
+
+fn save_list_add(
+    host: &dyn SpokeHost,
+    rt: &Arc<Mutex<ProfileRuntime>>,
+    role: WindowRole,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let entry = capture_save_list_entry(host, payload)?;
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let win = lock.window_mut(role);
+    let session = win.save_session.get_or_insert_with(SaveListSession::new);
+    session.insert_or_update(entry)?;
+    Ok(json!({ "items": session.display_list() }))
+}
+
+fn save_list_retry(
+    host: &dyn SpokeHost,
+    rt: &Arc<Mutex<ProfileRuntime>>,
+    role: WindowRole,
+) -> Result<Value, Error> {
+    let conn = open_mail_readonly(host.profile_dir())?;
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let session = lock
+        .window_mut(role)
+        .save_session
+        .as_mut()
+        .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
+    if session.retry_stage != Some(RetryStage::Results) {
+        return Err(err("invalid-review", "There are no failed files to review."));
+    }
+    session.retry_stage = Some(RetryStage::Review);
+    let mut unavailable = 0usize;
+    let mut keep = Vec::with_capacity(session.entries.len());
+    for entry in session.entries.drain(..) {
+        if verify_entry_current(conn.as_ref(), &entry) {
+            keep.push(entry);
+        } else {
+            unavailable += 1;
+        }
+    }
+    session.entries = keep;
+    session.entry_index.clear();
+    for (idx, item) in session.entries.iter().enumerate() {
+        session.entry_index.insert(item.id.clone(), idx);
+    }
+    Ok(json!({ "items": session.display_list(), "unavailable": unavailable }))
+}
+
+fn save_list_prepare(
+    _host: &mut dyn SpokeHost,
+    rt: &Arc<Mutex<ProfileRuntime>>,
+    role: WindowRole,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let _guard = RequestGuard::acquire(Arc::clone(rt), role, payload)?;
+    let snapshot_sources: Vec<Value> = {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let session = lock
+            .window_mut(role)
+            .save_session
+            .as_mut()
+            .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
+        if session.entries.is_empty() {
+            return Err(err("invalid-review", "Add attachments to the save list first."));
+        }
+        session.review = None;
+        session.busy = true;
+        session
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "accountId": e.account_id,
+                    "emailId": e.email_id,
+                    "attachmentId": e.attachment_id,
+                    "filename": e.filename,
+                })
+            })
+            .collect()
+    };
+
+    let result = (|| -> Result<Value, Error> {
+        if payload.get("canceled").and_then(Value::as_bool) == Some(true)
+            || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+        {
+            return Ok(json!({ "cancelled": true }));
+        }
+        let dir_str = payload
+            .get("directory")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err("invalid-review", "Choose a folder and at least one attachment."))?;
+        let dir_path = Path::new(dir_str);
+        let (real_dir, dir_entry) = fs_nofollow::inspect_regular_dir(dir_path)?;
+        let real_str = real_dir.to_string_lossy().into_owned();
+        let existing: Vec<String> = fs::read_dir(&real_dir)
+            .map_err(|_| err("destination-changed", "The reviewed folder is no longer available."))?
+            .filter_map(|res| res.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        let sources_val = Value::Array(snapshot_sources);
+        let planned = save_list::plan(
+            &Value::String(real_str.clone()),
+            &sources_val,
+            &existing,
+            PathStyle::native(),
+        )?;
+        let reviewed_identity = DirectoryIdentity {
+            real: PathBuf::from(&real_str),
+            entry: dir_entry,
+        };
+        let (cur_real, cur_entry) = fs_nofollow::inspect_regular_dir(Path::new(&real_str))?;
+        let current_identity = DirectoryIdentity {
+            real: cur_real,
+            entry: cur_entry,
+        };
+        save_list::check_directory(&reviewed_identity, Some(&current_identity))?;
+
+        let review_id = next_uuid_like();
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let session = lock
+            .window_mut(role)
+            .save_session
+            .as_mut()
+            .ok_or_else(|| err("invalid-review", "Review session closed."))?;
+        let files_out: Vec<Value> = planned
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut obj = session.entries[i].display.clone();
+                obj["filename"] = Value::String(row.filename.clone());
+                obj["originalName"] = Value::String(session.entries[i].filename.clone());
+                obj
+            })
+            .collect();
+        let cloned_sources = session
+            .entries
+            .iter()
+            .map(|e| SaveListEntry {
+                id: e.id.clone(),
+                account_id: e.account_id.clone(),
+                email_id: e.email_id.clone(),
+                attachment_id: e.attachment_id.clone(),
+                folder_id: e.folder_id.clone(),
+                filename: e.filename.clone(),
+                size: e.size,
+                storage_url: e.storage_url.clone(),
+                display: e.display.clone(),
+                snapshot_fingerprint: e.snapshot_fingerprint.clone(),
+            })
+            .collect();
+        session.review = Some(PreparedSavePlan {
+            review_id: review_id.clone(),
+            directory: reviewed_identity,
+            sources: cloned_sources,
+            files: planned,
+        });
+        Ok(json!({
+            "reviewId": review_id,
+            "directory": real_str,
+            "files": files_out,
+        }))
+    })();
+
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(session) = lock.window_mut(role).save_session.as_mut() {
+        session.busy = false;
+    }
+    result
+}
+
+fn save_list_save(
+    host: &mut dyn SpokeHost,
+    rt: &Arc<Mutex<ProfileRuntime>>,
+    role: WindowRole,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let guard = RequestGuard::acquire(Arc::clone(rt), role, payload)?;
+    let plan = {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let session = lock
+            .window_mut(role)
+            .save_session
+            .as_mut()
+            .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
+        let req_review_id = payload.get("reviewId").and_then(Value::as_str).unwrap_or("");
+        let taken = session.review.take();
+        let Some(plan) = taken else {
+            return Err(err(
+                "invalid-review",
+                "Review the selected attachments and folder again.",
+            ));
+        };
+        if plan.review_id != req_review_id {
+            return Err(err(
+                "invalid-review",
+                "Review the selected attachments and folder again.",
+            ));
+        }
+        session.busy = true;
+        plan
+    };
+
+    let conn = open_mail_readonly(host.profile_dir());
+    let mut budget = TransferBudget::default();
+    let mut outcomes = Vec::with_capacity(plan.sources.len());
+    let mut keep_ids = HashSet::new();
+
+    for (index, entry) in plan.sources.iter().enumerate() {
+        let planned_file = &plan.files[index];
+        let outcome = (|| -> Result<(Value, bool), Error> {
+            guard.check_cancelled()?;
+            let current_dir = fs_nofollow::inspect_regular_dir(&plan.directory.real)
+                .ok()
+                .map(|(real, entry_id)| DirectoryIdentity {
+                    real,
+                    entry: entry_id,
+                });
+            save_list::check_directory(&plan.directory, current_dir.as_ref())?;
+
+            let c = conn.as_ref().map_err(|_| {
+                err(
+                    "source-unavailable",
+                    "The source attachment changed or is unavailable.",
+                )
+            })?;
+            if !verify_entry_current(c.as_ref(), entry) {
+                return Err(err(
+                    "source-unavailable",
+                    "The source attachment changed or is unavailable.",
+                ));
+            }
+            let c_ref = c.as_ref().ok_or_else(|| {
+                err(
+                    "source-unavailable",
+                    "The source attachment changed or is unavailable.",
+                )
+            })?;
+            let snap = load_message_snapshot(c_ref, Some(&entry.account_id), &entry.email_id)?
+                .ok_or_else(|| err("source-unavailable", "The source attachment changed or is unavailable."))?;
+            let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
+            let files = requests::select(&sel, &Value::String(entry.account_id.clone()), &snap.attachments, false)?
+                .ok_or_else(|| err("source-unavailable", "The source attachment changed or is unavailable."))?;
+            let file_val = files
+                .first()
+                .ok_or_else(|| err("source-unavailable", "The source attachment changed or is unavailable."))?;
+
+            let size_val = entry.size.map(|s| json!(s)).unwrap_or(Value::Null);
+            let max_bytes = budget.read_limit(&size_val)?;
+            let data = resolve_file_bytes(rt, Some(c_ref), &snap, file_val, max_bytes, false)?;
+            budget.charge(data.len())?;
+
+            guard.check_cancelled()?;
+            let dir_path = plan.directory.real.as_path();
+            let _ = save_list::reviewed_target(dir_path, &planned_file.filename)?;
+            let (written_path, created_id) =
+                fs_nofollow::write_file_nofollow(dir_path, &planned_file.filename, &data, true)?;
+            let lstat_entry = fs_nofollow::stat_regular_nofollow(&written_path)
+                .ok()
+                .map(|id| id.entry);
+            save_list::check_target(&created_id.entry, lstat_entry.as_ref())?;
+            let retry_eligible = false;
+            let mut row = entry.display.clone();
+            row["filename"] = Value::String(planned_file.filename.clone());
+            row["status"] = Value::String("saved".into());
+            row["cleanupFailed"] = Value::Bool(false);
+            row["retryable"] = Value::Bool(retry_eligible);
+            Ok((row, retry_eligible))
+        })();
+
+        match outcome {
+            Ok((row, eligible)) => {
+                if eligible {
+                    keep_ids.insert(entry.id.clone());
+                }
+                outcomes.push(row);
+            }
+            Err(e) => {
+                let status = match e.code {
+                    "EEXIST" => "collision",
+                    "destination-changed" | "ENOENT" => "destination-changed",
+                    "too-large" => "too-large",
+                    "source-unavailable" | "not-found" => "source-unavailable",
+                    "cancelled" => "cancelled",
+                    _ => "write-failed",
+                };
+                let retry_eligible = matches!(
+                    status,
+                    "collision"
+                        | "source-unavailable"
+                        | "destination-changed"
+                        | "too-large"
+                        | "write-failed"
+                );
+                if retry_eligible {
+                    keep_ids.insert(entry.id.clone());
+                }
+                let mut row = entry.display.clone();
+                row["filename"] = Value::String(planned_file.filename.clone());
+                row["status"] = Value::String(status.into());
+                row["cleanupFailed"] = Value::Bool(false);
+                row["retryable"] = Value::Bool(retry_eligible);
+                outcomes.push(row);
+            }
+        }
+    }
+
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let win = lock.window_mut(role);
+    if let Some(mut session) = win.save_session.take() {
+        session.busy = false;
+        session.entries.retain(|e| keep_ids.contains(&e.id));
+        session.entry_index.clear();
+        for (idx, item) in session.entries.iter().enumerate() {
+            session.entry_index.insert(item.id.clone(), idx);
+        }
+        if !session.entries.is_empty() {
+            session.retry_stage = Some(RetryStage::Results);
+            win.save_session = Some(session);
+        }
+    }
+
+    Ok(json!({ "files": outcomes }))
+}
+
+pub fn handle_cancel_attachment_request(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Value, Error> {
+    let Some(role) = WindowRole::from_window(host.window()) else {
+        return Ok(Value::Bool(false));
+    };
+    let Some(req_id) = payload.get("requestId").and_then(Value::as_str) else {
+        return Ok(Value::Bool(false));
+    };
+    let rt = runtime_for_profile(host.profile_dir());
+    let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let found = lock
+        .windows
+        .get(&role)
+        .and_then(|win| win.requests.get(req_id))
+        .is_some_and(|flag| {
+            flag.store(true, Ordering::SeqCst);
+            true
+        });
+    Ok(Value::Bool(found))
+}
+
+fn resolve_save_target(payload: &Value, default_filename: &str) -> Result<PathBuf, Error> {
+    if let Some(target_str) = payload
+        .get("targetPath")
+        .or_else(|| payload.get("path"))
+        .or_else(|| payload.get("filePath"))
+        .and_then(Value::as_str)
+    {
+        let p = PathBuf::from(target_str);
+        fs_nofollow::ensure_clean_absolute_path(&p)?;
+        return Ok(p);
+    }
+    if let Some(dir_str) = payload.get("directory").and_then(Value::as_str) {
+        let dir = PathBuf::from(dir_str);
+        let (real_dir, _) = fs_nofollow::inspect_regular_dir(&dir)?;
+        let leaf = PathStyle::native().basename(default_filename);
+        let leaf = if leaf.is_empty() || leaf == "." || leaf == ".." {
+            "attachment"
+        } else {
+            leaf
+        };
+        return Ok(real_dir.join(leaf));
+    }
+    Err(err("cancelled", "cancelled"))
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_request_slot(
+    profile_dir: &Path,
+    role: WindowRole,
+    request_id: &str,
+) -> Arc<AtomicBool> {
+    let rt = runtime_for_profile(Some(profile_dir));
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let flag = Arc::new(AtomicBool::new(false));
+    lock.window_mut(role)
+        .requests
+        .insert(request_id.to_string(), Arc::clone(&flag));
+    flag
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_request_slot(profile_dir: &Path, role: WindowRole, request_id: &str) {
+    let rt = runtime_for_profile(Some(profile_dir));
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    lock.window_mut(role).requests.remove(request_id);
+}
+
+#[cfg(test)]
+pub(crate) fn active_request_count(profile_dir: &Path, role: WindowRole) -> usize {
+    let rt = runtime_for_profile(Some(profile_dir));
+    let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    lock.windows.get(&role).map_or(0, |w| w.requests.len())
+}
+
+#[cfg(test)]
+pub(crate) fn advance_clock_for_test(profile_dir: &Path, delta_ms: f64) {
+    let rt = runtime_for_profile(Some(profile_dir));
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    lock.test_clock_offset_ms += delta_ms;
+}

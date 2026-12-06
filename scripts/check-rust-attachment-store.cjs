@@ -458,7 +458,9 @@ async function main() {
     const actual = JSON.parse(run(artifact.executable, [], JSON.stringify(cases.map(row => row.request))));
     assert.equal(actual.length, cases.length);
     cases.forEach(({ label, expected }, i) => assert.deepEqual(actual[i], expected, label));
-    console.log(`Rust attachment store: ${cases.length} JS/Rust parity cases passed.`);
+    run("cargo", ["test", "--locked", "--manifest-path", path.join(root, "rust/attachment-store/Cargo.toml"),
+      "--target-dir", process.env.CARGO_TARGET_DIR || path.join(scratch, "target"), "ipc::tests"]);
+    console.log(`Rust attachment store: ${cases.length} JS/Rust parity cases and 9-channel B2-2 IPC unit tests passed.`);
   } finally {
     await fs.rm(scratch, { recursive: true, force: true });
   }

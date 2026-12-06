@@ -1,0 +1,389 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use crate::{saved_location::FileIdentity, EntryIdentity, Error};
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+#[cfg(unix)]
+const O_NOFOLLOW_FLAG: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        0o400000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")),
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")
+        )
+    )))]
+    {
+        0
+    }
+};
+
+pub fn ensure_clean_absolute_path(path: &Path) -> Result<(), Error> {
+    if !path.is_absolute() {
+        return Err(Error::new("invalid", "Choose an absolute path."));
+    }
+    for component in path.components() {
+        if matches!(component, Component::ParentDir | Component::CurDir) {
+            return Err(Error::new(
+                "invalid",
+                "Relative path segments are not allowed.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn entry_identity_from_meta(meta: &fs::Metadata) -> EntryIdentity {
+    #[cfg(unix)]
+    {
+        EntryIdentity {
+            dev: u64::from(meta.dev() as u32),
+            ino: meta.ino(),
+            birthtime_ns: birthtime_ns(meta),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        EntryIdentity {
+            dev: 0,
+            ino: 0,
+            birthtime_ns: 0,
+        }
+    }
+}
+
+pub fn file_identity_from_meta(meta: &fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        FileIdentity {
+            entry: entry_identity_from_meta(meta),
+            mtime_ns,
+            ctime_ns,
+            size: meta.size(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i128);
+        FileIdentity {
+            entry: entry_identity_from_meta(meta),
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            size: meta.len(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn birthtime_ns(meta: &fs::Metadata) -> i128 {
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i128)
+}
+
+pub fn ensure_clean_dir_chain(dir: &Path) -> Result<PathBuf, Error> {
+    ensure_clean_absolute_path(dir)?;
+    let lmeta = fs::symlink_metadata(dir).map_err(|err| map_dir_io_err(&err))?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+        return Err(Error::new(
+            "destination-changed",
+            "Choose a regular folder, not a link.",
+        ));
+    }
+    let real = fs::canonicalize(dir).map_err(|err| map_dir_io_err(&err))?;
+    let real_meta = fs::symlink_metadata(&real).map_err(|err| map_dir_io_err(&err))?;
+    if real_meta.file_type().is_symlink() || !real_meta.is_dir() {
+        return Err(Error::new(
+            "destination-changed",
+            "Choose an available folder.",
+        ));
+    }
+    #[cfg(unix)]
+    if real_meta.dev() != lmeta.dev() || real_meta.ino() != lmeta.ino() {
+        return Err(Error::new(
+            "destination-changed",
+            "The destination folder changed.",
+        ));
+    }
+    Ok(real)
+}
+
+fn map_dir_io_err(err: &io::Error) -> Error {
+    match err.kind() {
+        io::ErrorKind::NotFound => Error::new("ENOENT", "The chosen folder is not available."),
+        io::ErrorKind::PermissionDenied => {
+            Error::new("EACCES", "Permission denied for the chosen folder.")
+        }
+        _ => Error::new("destination-changed", "Choose an available folder."),
+    }
+}
+
+pub fn inspect_regular_dir(dir: &Path) -> Result<(PathBuf, EntryIdentity), Error> {
+    let real = ensure_clean_dir_chain(dir)?;
+    let meta = fs::symlink_metadata(&real).map_err(|err| map_dir_io_err(&err))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::new(
+            "destination-changed",
+            "Choose an available folder.",
+        ));
+    }
+    Ok((real, entry_identity_from_meta(&meta)))
+}
+
+pub fn create_private_dir_nofollow(dir: &Path) -> Result<PathBuf, Error> {
+    ensure_clean_absolute_path(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::new(
+                    "destination-changed",
+                    "Temporary attachment directory is unsafe.",
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let parent = dir
+                .parent()
+                .ok_or_else(|| Error::new("invalid", "Invalid temporary path."))?;
+            ensure_clean_dir_chain(parent)?;
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir).or_else(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    Ok(())
+                } else {
+                    Err(Error::new(
+                        "write-failed",
+                        "Could not create attachment directory.",
+                    ))
+                }
+            })?;
+        }
+        Err(_) => {
+            return Err(Error::new(
+                "destination-changed",
+                "Temporary attachment directory is unavailable.",
+            ));
+        }
+    }
+    ensure_clean_dir_chain(dir)
+}
+
+pub fn stat_regular_nofollow(path: &Path) -> Result<FileIdentity, Error> {
+    ensure_clean_absolute_path(path)?;
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        Error::new(
+            "saved-location-unavailable",
+            "The file is no longer available.",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(Error::new(
+            "saved-location-unavailable",
+            "The file is not a regular file.",
+        ));
+    }
+    #[cfg(unix)]
+    if meta.nlink() != 1 {
+        return Err(Error::new(
+            "saved-location-unavailable",
+            "The file has unexpected extra links.",
+        ));
+    }
+    Ok(file_identity_from_meta(&meta))
+}
+
+pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), Error> {
+    ensure_clean_absolute_path(path)?;
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|_| Error::new("invalid", "Target file is not available."))?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(Error::new("invalid", "Symbolic links are not allowed."));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if O_NOFOLLOW_FLAG != 0 {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let file = opts.open(path).map_err(|_| {
+        Error::new("invalid", "Target file could not be opened safely.")
+    })?;
+    let fmeta = file.metadata().map_err(|_| {
+        Error::new("invalid", "Target file metadata could not be verified.")
+    })?;
+    if !fmeta.is_file() || fmeta.len() != lmeta.len() {
+        return Err(Error::new("invalid", "Target file changed during open."));
+    }
+    #[cfg(unix)]
+    if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() || fmeta.nlink() != 1 {
+        return Err(Error::new(
+            "invalid",
+            "Target file identity changed or has extra links.",
+        ));
+    }
+    Ok((file, file_identity_from_meta(&fmeta)))
+}
+
+pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    let (file, identity) = open_regular_file_nofollow(path)?;
+    if identity.size > max_bytes as u64 {
+        return Err(Error::new("too-large", "File exceeds maximum allowed size."));
+    }
+    let mut out = Vec::with_capacity((identity.size as usize).min(max_bytes));
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|_| Error::new("read", "Failed to read file."))?;
+    if out.len() > max_bytes {
+        return Err(Error::new("too-large", "File exceeds maximum allowed size."));
+    }
+    Ok(out)
+}
+
+pub fn write_file_nofollow(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    exclusive: bool,
+) -> Result<(PathBuf, FileIdentity), Error> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains(['/', '\\', '\0'])
+    {
+        return Err(Error::new("invalid", "Invalid destination filename."));
+    }
+    let (real_dir, _) = inspect_regular_dir(dir)?;
+    let target = real_dir.join(filename);
+    if !exclusive {
+        if let Ok(existing) = fs::symlink_metadata(&target) {
+            if existing.file_type().is_symlink() || !existing.is_file() {
+                return Err(Error::new(
+                    "destination-changed",
+                    "Cannot overwrite a symbolic link or directory.",
+                ));
+            }
+            #[cfg(unix)]
+            if existing.nlink() != 1 {
+                return Err(Error::new(
+                    "destination-changed",
+                    "Cannot overwrite a file with multiple links.",
+                ));
+            }
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        if O_NOFOLLOW_FLAG != 0 {
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+        }
+    }
+
+    let mut file = opts.open(&target).map_err(|err| match err.kind() {
+        io::ErrorKind::AlreadyExists => Error::new(
+            "EEXIST",
+            "That name is already taken. The existing file was kept.",
+        ),
+        io::ErrorKind::NotFound => Error::new("ENOENT", "The destination folder is not available."),
+        io::ErrorKind::PermissionDenied => {
+            Error::new("EACCES", "Permission denied writing attachment.")
+        }
+        _ => Error::new("write-failed", "Could not save attachment."),
+    })?;
+
+    if file.write_all(bytes).and_then(|()| file.flush()).is_err() {
+        let handle_id = file.metadata().ok().map(|m| file_identity_from_meta(&m));
+        drop(file);
+        if let Some(id) = handle_id {
+            let _ = remove_matching_regular_file(&target, &id);
+        }
+        return Err(Error::new("write-failed", "Could not write attachment."));
+    }
+
+    let handle_meta = file.metadata().map_err(|_| {
+        Error::new(
+            "write-failed",
+            "Saved file metadata could not be verified.",
+        )
+    })?;
+    let handle_id = file_identity_from_meta(&handle_meta);
+    drop(file);
+
+    let lstat_id = stat_regular_nofollow(&target).map_err(|_| {
+        Error::new(
+            "destination-changed",
+            "The reviewed file path changed during save.",
+        )
+    })?;
+    if handle_id.entry != lstat_id.entry || lstat_id.size != bytes.len() as u64 {
+        return Err(Error::new(
+            "destination-changed",
+            "The reviewed file path changed during save.",
+        ));
+    }
+    Ok((target, handle_id))
+}
+
+pub fn remove_matching_regular_file(path: &Path, created: &FileIdentity) -> Result<(), Error> {
+    let current = stat_regular_nofollow(path)?;
+    if current.entry != created.entry {
+        return Err(Error::new(
+            "destination-changed",
+            "File identity changed before cleanup.",
+        ));
+    }
+    fs::remove_file(path)
+        .map_err(|_| Error::new("write-failed", "Failed to remove partial file."))
+}
