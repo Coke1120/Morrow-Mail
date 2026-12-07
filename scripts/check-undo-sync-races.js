@@ -39,8 +39,8 @@ function detailsFixture(context) {
   dom.window.setTimeout = () => ++timer;
   dom.window.clearTimeout = () => {};
   const run = code => vm.runInContext(code, dom.getInternalVMContext());
-  for (const script of dom.window.document.querySelectorAll('script[src]')) {
-    const file = script.getAttribute('src');
+  const { readScriptManifest, scriptsForRole } = require('../renderer/window-scripts');
+  for (const file of scriptsForRole('main', readScriptManifest(dom.window.document))) {
     if (file === './app.js' || file === './motion.bundle.js') continue;
     run(fs.readFileSync(path.resolve(rendererRoot, file), 'utf8'));
   }

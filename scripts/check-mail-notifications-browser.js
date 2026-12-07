@@ -9,7 +9,7 @@ const server = http.createServer((request, response) => {
   if (url.pathname !== "/axe.js" && !filename.startsWith(root + path.sep)) { response.writeHead(403).end(); return; }
   try {
     let body = fs.readFileSync(filename);
-    if (filename.endsWith("renderer/index.html")) body = body.toString().replace('<script src="./app.js"></script>', '<script src="/scripts/fixtures/google-onboarding-startup.js"></script><script src="/scripts/fixtures/mail-notifications-startup.js"></script><script src="./app.js"></script>');
+    if (filename.endsWith("renderer/index.html")) body = body.toString().replace('<script src="./window-scripts.js"></script>', '<script src="/scripts/fixtures/google-onboarding-startup.js"></script><script src="/scripts/fixtures/mail-notifications-startup.js"></script><script src="./window-scripts.js"></script>');
     response.setHeader("content-type", filename.endsWith(".js") ? "application/javascript" : filename.endsWith(".css") ? "text/css" : filename.endsWith(".html") ? "text/html" : "application/octet-stream");
     response.end(body);
   } catch { response.writeHead(404).end(); }

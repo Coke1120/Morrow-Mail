@@ -20,7 +20,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
     if (!file.startsWith(root + path.sep)) { res.writeHead(403).end(); return; }
     try {
       let body = fs.readFileSync(file);
-      if (pathname === '/renderer/index.html') body = Buffer.from(body.toString().replace('<script src="./motion.bundle.js">', '<script src="/scripts/fixtures/google-onboarding-startup.js"></script><script src="./motion.bundle.js">'));
+      if (pathname === '/renderer/index.html') body = Buffer.from(body.toString().replace('<script src="./window-scripts.js"></script>', '<script src="/scripts/fixtures/google-onboarding-startup.js"></script><script src="./window-scripts.js"></script>'));
       const type = file.endsWith('.html') ? 'text/html' : file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'application/octet-stream';
       res.writeHead(200, { 'Content-Type': type }).end(body);
     } catch { res.writeHead(404).end(); }
