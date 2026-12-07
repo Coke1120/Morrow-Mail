@@ -3,7 +3,8 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
-const { requests, expected } = require("./fixtures/rust-parity/timeline-ai.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("timeline-ai.json.gz");
 
 async function main() {
   const manifest = path.join(__dirname, "../rust/timeline-ai-core/Cargo.toml");

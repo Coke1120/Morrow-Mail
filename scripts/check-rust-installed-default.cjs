@@ -2385,7 +2385,7 @@ async function runGateE(opts, targetPlatform = resolveTargetPlatform(opts?.platf
     return {
       gate: "E",
       status: "pass",
-      electronScriptsPreserved: true,
+      schemaCompatVerified: true,
       upgradedProfileBackwardCompatible: true,
       ...(electronLegacyDpapiCompatible !== null ? { electronLegacyDpapiCompatible } : {}),
     };

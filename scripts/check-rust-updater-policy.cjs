@@ -7,7 +7,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const manifest = require("./lib/update-manifest");
-const { cases, expected } = require("./fixtures/rust-parity/updater-policy.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { cases, expected } = loadParityFixture("updater-policy.json.gz");
 
 function crc32(bytes) {
   let c = 0xffffffff;

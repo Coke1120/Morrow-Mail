@@ -14,7 +14,8 @@ const {
   firstDraftTo,
   seedMailSearchDb,
 } = require("./fixtures/rust-parity/mail-search-seeder");
-const ftsFixture = require("./fixtures/rust-parity/sqlite-fts.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const ftsFixture = loadParityFixture("sqlite-fts.json.gz");
 
 const ROWS = 10_000;
 

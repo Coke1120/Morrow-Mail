@@ -6,7 +6,8 @@ const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
-const { requests, expected } = require("./fixtures/rust-parity/mail-rules.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("mail-rules.json.gz");
 
 const root = path.resolve(__dirname, "..");
 

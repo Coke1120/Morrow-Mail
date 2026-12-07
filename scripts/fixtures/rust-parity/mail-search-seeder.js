@@ -2,7 +2,8 @@
 
 const Database = require("better-sqlite3");
 const addressparser = require("nodemailer/lib/addressparser");
-const ftsFixture = require("./sqlite-fts.json");
+const { loadParityFixture } = require("./load-fixture");
+const ftsFixture = loadParityFixture("sqlite-fts.json.gz");
 
 const SEARCH_ACCOUNT = "fixture'account";
 const BENCH_FORMS = [

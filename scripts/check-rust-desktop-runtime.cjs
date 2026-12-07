@@ -4,7 +4,8 @@ const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { requests, expected } = require("./fixtures/rust-parity/desktop-runtime.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("desktop-runtime.json.gz");
 
 const root = path.join(__dirname, "..");
 const crate = path.join(root, "rust", "desktop-runtime");

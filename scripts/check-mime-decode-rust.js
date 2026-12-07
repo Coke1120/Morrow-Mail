@@ -4,7 +4,8 @@ const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 const libmime = require("libmime");
-const { bodies } = require("./fixtures/rust-parity/mime-decode.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { bodies } = loadParityFixture("mime-decode.json.gz");
 
 const root = path.resolve(__dirname, "..");
 const executable = process.env.MORROW_RUST_MIME_DECODE || path.resolve(

@@ -8,7 +8,8 @@ const path = require("node:path");
 const { simpleParser } = require("mailparser");
 const MailComposer = require("nodemailer/lib/mail-composer");
 const Database = require("better-sqlite3");
-const { requests, expected, wires, b23Local } = require("./fixtures/rust-parity/compose-reply.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected, wires, b23Local } = loadParityFixture("compose-reply.json.gz");
 
 const root = path.resolve(__dirname, "..");
 const owner = "primary@example.invalid";

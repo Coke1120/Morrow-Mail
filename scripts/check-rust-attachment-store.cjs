@@ -10,7 +10,8 @@ const { LIMITS } = require("./fixtures/rust-parity/zip/attachment-cache");
 const { createAttachmentSaveList } = require("./fixtures/rust-parity/zip/attachment-save-list");
 const { createSavedAttachmentLocations } = require("./fixtures/rust-parity/zip/saved-attachment-location");
 const filename = require("../shared/attachment-filename");
-const { requests: pureRequests, expected: pureExpected } = require("./fixtures/rust-parity/attachment-store-pure.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests: pureRequests, expected: pureExpected } = loadParityFixture("attachment-store-pure.json.gz");
 
 const root = path.resolve(__dirname, "..");
 const MiB = 1024 * 1024;

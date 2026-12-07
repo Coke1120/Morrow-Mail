@@ -4,7 +4,8 @@ const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { requests, expected } = require("./fixtures/rust-parity/agent-policy.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("agent-policy.json.gz");
 
 const root = path.join(__dirname, "..");
 

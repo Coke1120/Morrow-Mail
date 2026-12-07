@@ -997,7 +997,7 @@ async function bench(mode) {
           const { sequence, rows } = JSON.parse(right.stdout);
           comparable = json({ sequence, rows });
         }
-        hash ??= digest(comparable);
+        assert.ok(hash, `Missing golden digest for ${mode}/${name}`);
         assert.equal(digest(comparable), hash, `${name} Rust output differs from golden digest`);
         rust.push([right.elapsedMs, right.rssBytes]);
         rustTreeRss.push(right.processTreeRssBytes);

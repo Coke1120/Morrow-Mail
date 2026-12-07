@@ -4,7 +4,8 @@ const assert = require("node:assert/strict");
 const { spawn, spawnSync } = require("node:child_process");
 const httpLib = require("node:http");
 const path = require("node:path");
-const { requests, expected } = require("./fixtures/rust-parity/mail-client.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("mail-client.json.gz");
 
 async function sec07LoopbackCase(manifest) {
   let tokenCalls = 0;

@@ -3,7 +3,8 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
-const { requests, expected } = require("./fixtures/rust-parity/mailbox-state.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("mailbox-state.json.gz");
 
 async function main() {
   const manifest = path.join(__dirname, "../rust/mailbox-state/Cargo.toml");

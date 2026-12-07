@@ -3,7 +3,8 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
-const { requests, expected } = require("./fixtures/rust-parity/compose-assist.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("compose-assist.json.gz");
 
 const root = path.join(__dirname, "..");
 

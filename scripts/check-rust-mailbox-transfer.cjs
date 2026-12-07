@@ -3,7 +3,8 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
-const { requests, expected } = require("./fixtures/rust-parity/mailbox-transfer.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("mailbox-transfer.json.gz");
 
 function run(command, args, input) {
   const result = spawnSync(command, args, { encoding: "utf8", input, timeout: 90_000, maxBuffer: 8 * 1024 * 1024 });

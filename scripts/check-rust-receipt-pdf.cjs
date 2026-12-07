@@ -6,7 +6,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { createLocalMessageLinks } = require("./fixtures/rust-parity/local-message-link");
-const { requests, expected } = require("./fixtures/rust-parity/receipt-pdf.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { requests, expected } = loadParityFixture("receipt-pdf.json.gz");
 
 const root = path.join(__dirname, "..");
 

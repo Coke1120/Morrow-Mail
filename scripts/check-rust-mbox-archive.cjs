@@ -7,7 +7,8 @@ const fs = require("node:fs");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { Persistence } = require("./fixtures/rust-parity/morrowj1");
-const { probes } = require("./fixtures/rust-parity/mbox-archive.json");
+const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { probes } = loadParityFixture("mbox-archive.json.gz");
 
 const rustDir = path.resolve(__dirname, "../rust");
 const bytes = buffer => Array.from(buffer);
@@ -123,7 +124,6 @@ function verifyRustIpcAndRuntime() {
 
 async function main() {
   const binary = build("mbox-archive", "parity", ["--example", "parity"]);
-  build("mbox-scan", "morrow-mbox-scan", ["--bin", "morrow-mbox-scan"]);
   const framer = build("mboxrd-frame", "morrow-mboxrd-frame", ["--bin", "morrow-mboxrd-frame"]);
   const eml = build("eml-header", "morrow-eml-header", ["--bin", "morrow-eml-header"]);
   const probe = request => {
