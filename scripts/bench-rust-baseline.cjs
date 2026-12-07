@@ -12,6 +12,17 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { performance } = require("node:perf_hooks");
 
+const { Persistence } = require("./fixtures/rust-parity/morrowj1");
+const {
+  SEARCH_ACCOUNT,
+  BENCH_FORMS: SEARCH_FORMS,
+  BENCH_PHRASES: SEARCH_PHRASES,
+  SEARCH_DOCS,
+  dateBounds,
+  seedMailSearchDb,
+} = require("./fixtures/rust-parity/mail-search-seeder");
+const baselineDigests = require("./fixtures/rust-parity/baseline-digests.json");
+
 const root = path.resolve(__dirname, "..");
 const isWindows = process.platform === "win32";
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -60,126 +71,84 @@ function buildBenchEnv(dir) {
   };
 }
 
-const SEARCH_ACCOUNT = "fixture'account";
-const SEARCH_FORMS = [
-  'Ｃafé 東京タワー 한글 ＭＡＩＬ αΣ ΑΣΑ',
-  'NOT OR NEAR a b c café CAFÉ',
-  '서울 카페 東京 invoice',
-  'synthetic archive notice',
-];
-const SEARCH_PHRASES = ['a "b"', 'OR', 'a*b', 'body:東京', '-café', '"', '', 'x\0OR y'];
-const SEARCH_DOCS = ['a b', 'a bait b', 'a:b', 'body 東京', 'café OR', '東京タワー', '"a" "b"', 'x y'];
 
-function ftsPhrasesNode(phrases, docs) {
-  const { DatabaseSync } = require("node:sqlite");
-  const raw = new DatabaseSync(":memory:");
-  try {
-    raw.exec("CREATE VIRTUAL TABLE docs USING fts5(body)");
-    const insert = raw.prepare("INSERT INTO docs(body) VALUES (?)");
-    for (const doc of docs) insert.run(doc);
-    const match = raw.prepare("SELECT rowid FROM docs WHERE docs MATCH ? ORDER BY rowid");
-    return phrases.map(text => {
-      if (text.includes("\0")) return null;
-      const phrase = '"' + text.replaceAll('"', '""') + '"';
-      return { phrase, ids: match.all(phrase).map(row => row.rowid) };
-    });
-  } finally {
-    raw.close();
-  }
-}
-
-async function nodeWork(name, dir, mode) {
-  const file = path.join(dir, name);
-  if (name === "mbox-scan" || name === "mbox-archive") {
-    const { entries } = require("../host/mail/mbox-reader");
-    const handle = await fs.promises.open(path.join(dir, "mbox-scan"), "r");
-    try {
-      const rows = [];
-      for await (const entry of entries(handle, 0, { variant: "mboxrd" })) {
-        assert.ok(entry.raw && !entry.failure, "MBOX fixture did not parse");
-        rows.push([entry.start, entry.end, digest(entry.raw)]);
-      }
-      return json(rows);
-    } finally {
-      await handle.close();
-    }
-  }
-  if (name === "eml") {
-    const { readEml } = require("../host/mail/eml-source");
-    const { LIMITS } = require("../host/mail/mbox-reader");
-    const { stamp } = require("../host/mail/mbox-import");
-    const stat = fs.statSync(file);
-    const result = await readEml({ source: file, size: stat.size, sourceStamp: stamp(stat) }, LIMITS, stamp, () => {});
-    assert.ok(result.raw && !result.failure, "EML fixture did not parse");
-    return json(digest(result.raw));
-  }
-  if (name === "sqlite-fts") {
-    const { DatabaseSync } = require("node:sqlite");
-    const db = new DatabaseSync(path.join(dir, "mail.sqlite"), { readOnly: true });
-    try {
-      const { sql, bindings } = JSON.parse(fs.readFileSync(file));
-      return json(db.prepare(sql).all(...bindings).map(({ rowid }) => [rowid]));
-    } finally {
-      db.close();
-    }
-  }
-  if (name === "sqlite-search") {
-    const mailDb = require("../host/mail/db");
-    const fixture = JSON.parse(fs.readFileSync(file, "utf8"));
-    await mailDb.open(path.join(dir, "mail-search.sqlite"));
-    try {
-      const results = fixture.searches.map(options =>
-        (options.timeline ? mailDb.timelineSearch(options) : mailDb.searchMessages(options)).map(row => row.id));
-      const terms = fixture.terms.map(text => mailDb.inspectSearchTokens(text));
-      const fts = ftsPhrasesNode(fixture.phrases, fixture.documents);
-      const index = mailDb.inspectSearchTokens(fixture.index_sample).tokens.slice(0, 4000);
-      return json({ results, terms, fts, index });
-    } finally {
-      await mailDb.close();
-    }
-  }
-  if (name === "morrowj1-replay") {
-    const { Persistence } = require("../host/mail/persistence");
-    const store = new Persistence(path.join(dir, "replay-node", "journal.sqlite"), { startup: true });
-    let database;
-    try {
-      database = await store.open();
-      const rows = database.raw.prepare("SELECT id FROM fixture ORDER BY id").pluck().all();
-      return json({ sequence: store.sequence, rows });
-    } finally {
-      database?.close();
-      await store.close();
-    }
-  }
-  if (name === "ipc") {
-    const context = vm.createContext({ require: () => ({ contextBridge: { exposeInMainWorld() {} }, ipcRenderer: {} }) });
-    vm.runInContext(fs.readFileSync(path.join(root, "renderer/preload.js"), "utf8"), context, { timeout: 1000 });
-    return json(vm.runInContext("({ invoke: Array.from(INVOKE), events: Array.from(EVENTS) })", context));
-  }
-
+async function scanMboxWithHelper(file, scanExe) {
   const bytes = fs.readFileSync(file);
-  if (name === "mbox-frame") return Buffer.from("MFR1" + bytes.toString("latin1").replace(/(^|\n)(>*From )/g, "$1>$2"), "latin1");
-  if (name === "mime") {
-    const { decode } = require("../host/mail/mime-decoding");
-    const { text, lossy, unsupported, uncertain } = decode(bytes, "windows-1252");
-    assert.ok(!unsupported && !uncertain, "Unexpected MIME fallback");
-    return Buffer.from(`MD1:${Number(lossy)}${text}`);
+  const child = spawn(scanExe, [], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, env: {} });
+  const output = child.stdout[Symbol.asyncIterator]();
+  const offsets = [];
+  const CHUNK = 64 * 1024;
+  try {
+    for (let pos = 0; pos < bytes.length; pos += CHUNK) {
+      const slice = bytes.subarray(pos, Math.min(pos + CHUNK, bytes.length));
+      const len = Buffer.alloc(4);
+      len.writeUInt32LE(slice.length);
+      child.stdin.write(Buffer.concat([len, slice]));
+      const reply = Buffer.alloc(4 + Math.ceil(slice.length / 8));
+      let received = 0;
+      while (received < reply.length) {
+        const { value, done } = await output.next();
+        if (done) throw new Error("morrow-mbox-scan ended early");
+        value.copy(reply, received);
+        received += value.length;
+      }
+      assert.equal(reply.subarray(0, 4).toString("latin1"), "MBX1");
+      const bitmap = reply.subarray(4);
+      for (let g = 0; g < bitmap.length; g++) {
+        let mask = bitmap[g];
+        while (mask) {
+          const bit = 31 - Math.clz32(mask & -mask);
+          offsets.push(pos + g * 8 + bit);
+          mask &= mask - 1;
+        }
+      }
+    }
+  } finally {
+    child.stdin.end();
+    child.kill();
   }
-  if (name === "mime-header") {
-    const libmime = require("libmime");
-    return Buffer.from(`MD1:0${libmime.decodeWords(bytes.toString("utf8"))}`);
+  const envelopeRe = /^From [^\s]+ (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d \d\d:\d\d:\d\d(?: [A-Za-z+\d:-]+)? \d{4}(?: [A-Za-z+\d:-]+)?$/;
+  const rows = [];
+  let lineStart = 0;
+  let msgStart = null;
+  let bodyStart = null;
+  const flush = end => {
+    if (msgStart == null || bodyStart == null) return;
+    const raw = bytes.subarray(bodyStart, end);
+    const unquoted = Buffer.from(raw.toString("latin1").replace(/^>(>*From )/gm, "$1"), "latin1");
+    rows.push([msgStart, end, digest(unquoted)]);
+  };
+  for (const nl of offsets) {
+    const lineEnd = nl + 1;
+    const lineBytes = bytes.subarray(lineStart, lineEnd);
+    const trimmed = lineBytes.toString("latin1").replace(/\r?\n$/, "");
+    if (lineBytes.length < 512 && envelopeRe.test(trimmed)) {
+      flush(lineStart);
+      msgStart = lineStart;
+      bodyStart = lineEnd;
+    }
+    lineStart = lineEnd;
   }
-  if (name === "timeline") {
-    const { splitText } = require("../host/timeline/extract");
-    return json(JSON.parse(bytes).map(({ text, limit }) => splitText(text, limit)));
-  }
-  assert.equal(name, "zip-crc32");
-  const { crc32 } = require("../host/mail/zip-bytes");
-  const length = Number(mode);
-  return Buffer.concat(Array.from({ length: bytes.length / length }, (_, index) =>
-    u32(crc32(bytes.subarray(index * length, (index + 1) * length)))));
+  flush(bytes.length);
+  return rows;
 }
 
+async function rustCliWork(name, dir) {
+  if (name === "mbox-scan") {
+    const rows = await scanMboxWithHelper(path.join(dir, "mbox-scan"), process.env.MORROW_MBOX_SCAN);
+    return json(rows);
+  }
+  assert.equal(name, "eml");
+  const raw = fs.readFileSync(path.join(dir, "eml"));
+  const preview = raw.subarray(0, 256 * 1024);
+  const complete = preview.length === raw.length;
+  const res = run("eml-header", process.env.MORROW_RUST_EML_HEADER, [complete ? "complete" : "truncated"], {
+    input: preview,
+    env: {},
+  });
+  assert.equal(res.stdout.toString("utf8"), "EML1:1\n", "EML fixture rejected by morrow-eml-header");
+  return json(digest(raw));
+}
 function build(crate, example) {
   const target = path.join(root, "rust", crate);
   run(crate + " build", "cargo", ["build", "--locked", "--release", "--manifest-path", path.join(target, "Cargo.toml"),
@@ -812,68 +781,11 @@ async function desktop(dir, env, sampler, savedElectron) {
 }
 
 async function seedMailSearchFixture(searchDbFile, count) {
-  const Database = require("better-sqlite3");
-  const mailDb = require("../host/mail/db");
-  await mailDb.open(searchDbFile);
-  const accountBoundary = count >= 10_000 ? Math.floor(count * 0.24) : Math.max(4, Math.floor(count * 0.6));
-  try {
-    for (const id of [SEARCH_ACCOUNT, "large", "small"]) {
-      mailDb.insertAccount({ id, email: "owner@example.invalid", username: "fixture", profile: "custom",
-        createdAt: 1, imapHost: "imap.invalid", imapPort: 993, imapTls: true,
-        smtpHost: "smtp.invalid", smtpPort: 465, smtpTls: true });
-      mailDb.replaceFolders(id, [{ path: "INBOX", name: "Inbox", wellKnown: "inbox" }, { path: "Archive", name: "Archive" }]);
-    }
-    await mailDb.checkpoint();
-  } finally {
-    await mailDb.close();
-  }
-
-  const subjectTokens = SEARCH_FORMS.map(form => mailDb.inspectSearchTokens("common " + form).tokens);
-  const invoiceTokens = mailDb.inspectSearchTokens("common invoice").tokens;
-  const senderTokensA = mailDb.inspectSearchTokens("common <sender@example.invalid>").tokens;
-  const senderTokensB = mailDb.inspectSearchTokens("東京 sender").tokens;
-  const bodyTokensA = mailDb.inspectSearchTokens("common 東京タワー café alpha").tokens;
-  const bodyTokensB = mailDb.inspectSearchTokens("common rare 東京").tokens;
-
-  const raw = new Database(searchDbFile);
-  try {
-    raw.pragma("journal_mode = OFF");
-    raw.pragma("synchronous = OFF");
-    raw.exec("BEGIN");
-    const insertMessage = raw.prepare(`INSERT INTO messages (
-      id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr,
-      to_json, cc_json, bcc_json, date_iso, list_sort_ts, unread, starred, is_draft,
-      has_attachments, text_body, attachments_json, body_complete, recipient_headers_json,
-      draft_pending, from_display_name, from_address, date_source
-    ) VALUES (?, ?, ?, ?, 1, ?, ?, '', ?, '["owner@example.invalid"]', '[]', '[]', ?, ?, 0, 0, 0, 0, ?, '[]', 1, '{}', 0, ?, 'sender@example.invalid', ?)`);
-    const insertDoc = raw.prepare("INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES (?, ?, ?, ?)");
-    const insertFts = raw.prepare("INSERT INTO message_fts (term, message_id, field) VALUES (?, ?, ?)");
-    for (let index = 0; index < count; index++) {
-      const id = `fixture-${index}`;
-      const accountId = index < 2 ? "small" : index < accountBoundary ? SEARCH_ACCOUNT : "large";
-      const folderPath = index % 3 ? "INBOX" : "Archive";
-      const subject = index % 7 ? "common " + SEARCH_FORMS[index % 4] : "common invoice";
-      const fromAddr = index % 11 ? "common <sender@example.invalid>" : "東京 sender";
-      const fromDisplay = index % 13 ? "" : "Display sender";
-      const textBody = index % 103 ? "common 東京タワー café alpha" : "common rare 東京";
-      const dateIso = index % 5 ? "2026-07-01T00:00:00Z" : "2026-08-01T00:00:00Z";
-      const dateSource = index % 17 ? "header" : "unknown";
-      insertMessage.run(id, accountId, folderPath, index + 1, id, subject, fromAddr, dateIso, Math.floor(index / 4), textBody, fromDisplay, dateSource);
-      insertDoc.run(id, subject, fromAddr, textBody);
-      for (const term of index % 7 ? subjectTokens[index % 4] : invoiceTokens) insertFts.run(term, id, "subject");
-      for (const term of index % 11 ? senderTokensA : senderTokensB) insertFts.run(term, id, "sender");
-      for (const term of index % 103 ? bodyTokensA : bodyTokensB) insertFts.run(term, id, "body");
-    }
-    raw.exec("COMMIT");
-    raw.pragma("journal_mode = DELETE");
-  } finally {
-    raw.close();
-  }
+  seedMailSearchDb(searchDbFile, count, { formsVariant: "bench" });
 }
 
 async function seedMorrowJ1Fixture(dir, frames, rowsPerFrame) {
   const Database = require("better-sqlite3");
-  const { Persistence } = require("../host/mail/persistence");
   const nodeDir = path.join(dir, "replay-node");
   const rustDir = path.join(dir, "replay-rust");
   fs.mkdirSync(nodeDir, { recursive: true });
@@ -886,7 +798,7 @@ async function seedMorrowJ1Fixture(dir, frames, rowsPerFrame) {
   } finally {
     raw.close();
   }
-  const store = new Persistence(nodeJournal, { startup: true });
+  const store = new Persistence(nodeJournal);
   let database;
   try {
     database = await store.open();
@@ -939,7 +851,6 @@ async function bench(mode) {
   assert.ok(platformKey === "darwin/arm64" || platformKey === "win32/x64",
     "Requires macOS arm64 or Windows x64 for comparable RSS");
   const { DatabaseSync } = require("node:sqlite");
-  const { dateBounds } = require("../host/mail/search-date-range");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-rust-bench-"));
   const env = buildBenchEnv(dir);
   const savedElectron = ensureNodeBetterSqlite(dir, env);
@@ -1053,13 +964,12 @@ async function bench(mode) {
         morrowJ1Frames: scale.replayFrames, morrowJ1Rows: scale.replayFrames * scale.replayBatch, morrowJ1Bytes: journalBytes,
         zipEntries: zipCount, zipEntryBytes: zipSize, timelineRequests: scale.timelineRequests,
         archiveRequestBytes: archive.length, bytes: Object.fromEntries(Object.entries(source).map(([name, bytes]) => [name, bytes.length])) } }));
+    const modeDigests = baselineDigests[mode] || {};
     for (const [name, [exe, args, input], extraEnv] of cases) {
-      const node = [], rust = [];
-      const nodeTreeRss = [], rustTreeRss = [];
-      let hash;
+      const rust = [];
+      const rustTreeRss = [];
+      let hash = modeDigests[name];
       for (let index = 0; index < scale.iterations; index++) {
-        const [nodeExe, nodeArgs] = asNode(name, zipSize);
-        const left = await sampler.sample(name + " Node", nodeExe, nodeArgs, { env });
         const right = await sampler.sample(name + " Rust", exe, args, { input, env: { ...env, ...extraEnv } });
         let comparable = right.stdout;
         if (name === "ipc") {
@@ -1087,15 +997,12 @@ async function bench(mode) {
           const { sequence, rows } = JSON.parse(right.stdout);
           comparable = json({ sequence, rows });
         }
-        hash ??= digest(left.stdout);
-        assert.equal(digest(left.stdout), hash, `${name} Node output drift`);
-        assert.equal(digest(comparable), hash, `${name} Rust output differs`);
-        node.push([left.elapsedMs, left.rssBytes]);
+        assert.ok(hash, `Missing golden digest for ${mode}/${name}`);
+        assert.equal(digest(comparable), hash, `${name} Rust output differs from golden digest`);
         rust.push([right.elapsedMs, right.rssBytes]);
-        nodeTreeRss.push(left.processTreeRssBytes);
         rustTreeRss.push(right.processTreeRssBytes);
       }
-      console.log(JSON.stringify({ name, sha256: hash, node, rust, nodeTreeRss, rustTreeRss }));
+      console.log(JSON.stringify({ name, sha256: hash, rust, rustTreeRss }));
     }
     if (mode === "full") console.log(JSON.stringify({ desktop: await desktop(dir, env, sampler, savedElectron) }));
   } finally {
@@ -1116,7 +1023,7 @@ function parseMode(argv) {
 async function main() {
   const [option, ...args] = process.argv.slice(2);
   if (option === "--worker") {
-    process.stdout.write(await nodeWork(...args));
+    process.stdout.write(await rustCliWork(...args));
   } else if (option === "--seed") {
     const [dir, countRaw, framesRaw, batchRaw] = args;
     await seedMailSearchFixture(path.join(dir, "mail-search.sqlite"), Number(countRaw));

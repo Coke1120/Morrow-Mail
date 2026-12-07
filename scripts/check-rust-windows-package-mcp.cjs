@@ -9,9 +9,9 @@ const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const { copyCrateLicenses } = require("./rust-crate-licenses");
-const { API_VERSION, CALL_PATH, HOST, PORT } = require("../host/bot/constants");
-const catalog = require("../host/bot/catalog");
-const { toolsFor, uuid } = require("../host/bot/mcp-catalog");
+const { API_VERSION, CALL_PATH, HOST, PORT } = require("./fixtures/rust-parity/bot/constants");
+const catalog = require("./fixtures/rust-parity/bot/catalog");
+const { toolsFor, uuid } = require("./fixtures/rust-parity/bot/mcp-catalog");
 
 const root = path.resolve(__dirname, "..");
 const target = "x86_64-pc-windows-msvc";
