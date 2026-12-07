@@ -1,0 +1,5597 @@
+{
+  "requests": [
+    {
+      "op": "imap",
+      "rules": [
+        {
+          "id": "watermark",
+          "enabled": true,
+          "position": "-5",
+          "sinceUid": "0x0a",
+          "match": {
+            "from": "ΟΣ"
+          },
+          "actions": {
+            "star": true,
+            "stopProcessing": false
+          }
+        },
+        {
+          "id": "alias",
+          "enabled": 1,
+          "position": [
+            2
+          ],
+          "sinceUid": "0b11",
+          "match": {
+            "to": "adam@example.invalid İPEK",
+            "hasAttachment": true
+          },
+          "actions": {
+            "markRead": true,
+            "moveToId": "客戶",
+            "stopProcessing": false
+          }
+        },
+        {
+          "id": "stable-tie",
+          "enabled": true,
+          "position": "2",
+          "match": {
+            "subject": "𐐨",
+            "text": "short full"
+          },
+          "actions": {
+            "star": true,
+            "trash": true,
+            "archive": true,
+            "moveToId": "ignored"
+          }
+        },
+        {
+          "id": "disabled",
+          "enabled": "1",
+          "position": -100
+        },
+        {
+          "id": "last",
+          "enabled": true,
+          "position": "Infinity",
+          "match": {
+            "hasAttachment": false
+          },
+          "actions": {
+            "archive": true
+          }
+        },
+        {
+          "id": null,
+          "enabled": 1,
+          "position": "Infinity",
+          "match": {
+            "subject": "[malformed"
+          },
+          "actions": {
+            "moveToId": "Box"
+          }
+        },
+        {
+          "enabled": true,
+          "position": "Infinity",
+          "match": {
+            "from": "[object Object]"
+          },
+          "actions": {
+            "archive": "truthy",
+            "moveToId": "ignored"
+          }
+        }
+      ],
+      "messages": [
+        null,
+        {
+          "uid": 0
+        },
+        {
+          "uid": "-2"
+        },
+        {
+          "uid": "0o13",
+          "from": "",
+          "from_addr": "ΟΣ",
+          "to_json": "[\"adam@example.invalid\"]",
+          "cc": null,
+          "cc_json": "[\"İpek\"]",
+          "subject": "𐐀",
+          "snippet": "short",
+          "text_body": "full",
+          "has_attachments": 1
+        },
+        {
+          "uid": " 10 ",
+          "from": "ΟΣ",
+          "to": [
+            "adam@example.invalid",
+            "İpek"
+          ],
+          "cc_json": "[\"ignore\"]",
+          "hasAttachments": true
+        },
+        {
+          "uid": 10.5,
+          "from": "ΟΣΑ",
+          "to": [],
+          "to_json": "[\"adam@example.invalid\"]",
+          "cc": "İpek",
+          "has_attachments": true
+        },
+        {
+          "uid": 15,
+          "subject": "[malformed",
+          "hasAttachments": 1
+        },
+        {
+          "uid": "0x10",
+          "from": {
+            "address": "unused@example.invalid"
+          },
+          "textBody": "Renée",
+          "hasAttachments": 1
+        }
+      ]
+    },
+    {
+      "op": "imap",
+      "rules": null,
+      "messages": [
+        null,
+        {
+          "uid": 0
+        },
+        {
+          "uid": "-2"
+        },
+        {
+          "uid": "0o13",
+          "from": "",
+          "from_addr": "ΟΣ",
+          "to_json": "[\"adam@example.invalid\"]",
+          "cc": null,
+          "cc_json": "[\"İpek\"]",
+          "subject": "𐐀",
+          "snippet": "short",
+          "text_body": "full",
+          "has_attachments": 1
+        },
+        {
+          "uid": " 10 ",
+          "from": "ΟΣ",
+          "to": [
+            "adam@example.invalid",
+            "İpek"
+          ],
+          "cc_json": "[\"ignore\"]",
+          "hasAttachments": true
+        },
+        {
+          "uid": 10.5,
+          "from": "ΟΣΑ",
+          "to": [],
+          "to_json": "[\"adam@example.invalid\"]",
+          "cc": "İpek",
+          "has_attachments": true
+        },
+        {
+          "uid": 15,
+          "subject": "[malformed",
+          "hasAttachments": 1
+        },
+        {
+          "uid": "0x10",
+          "from": {
+            "address": "unused@example.invalid"
+          },
+          "textBody": "Renée",
+          "hasAttachments": 1
+        }
+      ]
+    },
+    {
+      "op": "imap",
+      "rules": [
+        {
+          "id": "watermark",
+          "enabled": true,
+          "position": "-5",
+          "sinceUid": "0x0a",
+          "match": {
+            "from": "ΟΣ"
+          },
+          "actions": {
+            "star": true,
+            "stopProcessing": false
+          }
+        },
+        {
+          "id": "alias",
+          "enabled": 1,
+          "position": [
+            2
+          ],
+          "sinceUid": "0b11",
+          "match": {
+            "to": "adam@example.invalid İPEK",
+            "hasAttachment": true
+          },
+          "actions": {
+            "markRead": true,
+            "moveToId": "客戶",
+            "stopProcessing": false
+          }
+        },
+        {
+          "id": "stable-tie",
+          "enabled": true,
+          "position": "2",
+          "match": {
+            "subject": "𐐨",
+            "text": "short full"
+          },
+          "actions": {
+            "star": true,
+            "trash": true,
+            "archive": true,
+            "moveToId": "ignored"
+          }
+        },
+        {
+          "id": "disabled",
+          "enabled": "1",
+          "position": -100
+        },
+        {
+          "id": "last",
+          "enabled": true,
+          "position": "Infinity",
+          "match": {
+            "hasAttachment": false
+          },
+          "actions": {
+            "archive": true
+          }
+        },
+        {
+          "id": null,
+          "enabled": 1,
+          "position": "Infinity",
+          "match": {
+            "subject": "[malformed"
+          },
+          "actions": {
+            "moveToId": "Box"
+          }
+        },
+        {
+          "enabled": true,
+          "position": "Infinity",
+          "match": {
+            "from": "[object Object]"
+          },
+          "actions": {
+            "archive": "truthy",
+            "moveToId": "ignored"
+          }
+        }
+      ],
+      "messages": {}
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "watermark",
+        "enabled": true,
+        "position": "-5",
+        "sinceUid": "0x0a",
+        "match": {
+          "from": "ΟΣ"
+        },
+        "actions": {
+          "star": true,
+          "stopProcessing": false
+        }
+      },
+      "message": null
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "watermark",
+        "enabled": true,
+        "position": "-5",
+        "sinceUid": "0x0a",
+        "match": {
+          "from": "ΟΣ"
+        },
+        "actions": {
+          "star": true,
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": 0
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "watermark",
+        "enabled": true,
+        "position": "-5",
+        "sinceUid": "0x0a",
+        "match": {
+          "from": "ΟΣ"
+        },
+        "actions": {
+          "star": true,
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": "-2"
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "watermark",
+        "enabled": true,
+        "position": "-5",
+        "sinceUid": "0x0a",
+        "match": {
+          "from": "ΟΣ"
+        },
+        "actions": {
+          "star": true,
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": "0o13",
+        "from": "",
+        "from_addr": "ΟΣ",
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": null,
+        "cc_json": "[\"İpek\"]",
+        "subject": "𐐀",
+        "snippet": "short",
+        "text_body": "full",
+        "has_attachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "watermark",
+        "enabled": true,
+        "position": "-5",
+        "sinceUid": "0x0a",
+        "match": {
+          "from": "ΟΣ"
+        },
+        "actions": {
+          "star": true,
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": " 10 ",
+        "from": "ΟΣ",
+        "to": [
+          "adam@example.invalid",
+          "İpek"
+        ],
+        "cc_json": "[\"ignore\"]",
+        "hasAttachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "watermark",
+        "enabled": true,
+        "position": "-5",
+        "sinceUid": "0x0a",
+        "match": {
+          "from": "ΟΣ"
+        },
+        "actions": {
+          "star": true,
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": 10.5,
+        "from": "ΟΣΑ",
+        "to": [],
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": "İpek",
+        "has_attachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "watermark",
+        "enabled": true,
+        "position": "-5",
+        "sinceUid": "0x0a",
+        "match": {
+          "from": "ΟΣ"
+        },
+        "actions": {
+          "star": true,
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": 15,
+        "subject": "[malformed",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "watermark",
+        "enabled": true,
+        "position": "-5",
+        "sinceUid": "0x0a",
+        "match": {
+          "from": "ΟΣ"
+        },
+        "actions": {
+          "star": true,
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": "0x10",
+        "from": {
+          "address": "unused@example.invalid"
+        },
+        "textBody": "Renée",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "alias",
+        "enabled": 1,
+        "position": [
+          2
+        ],
+        "sinceUid": "0b11",
+        "match": {
+          "to": "adam@example.invalid İPEK",
+          "hasAttachment": true
+        },
+        "actions": {
+          "markRead": true,
+          "moveToId": "客戶",
+          "stopProcessing": false
+        }
+      },
+      "message": null
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "alias",
+        "enabled": 1,
+        "position": [
+          2
+        ],
+        "sinceUid": "0b11",
+        "match": {
+          "to": "adam@example.invalid İPEK",
+          "hasAttachment": true
+        },
+        "actions": {
+          "markRead": true,
+          "moveToId": "客戶",
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": 0
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "alias",
+        "enabled": 1,
+        "position": [
+          2
+        ],
+        "sinceUid": "0b11",
+        "match": {
+          "to": "adam@example.invalid İPEK",
+          "hasAttachment": true
+        },
+        "actions": {
+          "markRead": true,
+          "moveToId": "客戶",
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": "-2"
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "alias",
+        "enabled": 1,
+        "position": [
+          2
+        ],
+        "sinceUid": "0b11",
+        "match": {
+          "to": "adam@example.invalid İPEK",
+          "hasAttachment": true
+        },
+        "actions": {
+          "markRead": true,
+          "moveToId": "客戶",
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": "0o13",
+        "from": "",
+        "from_addr": "ΟΣ",
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": null,
+        "cc_json": "[\"İpek\"]",
+        "subject": "𐐀",
+        "snippet": "short",
+        "text_body": "full",
+        "has_attachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "alias",
+        "enabled": 1,
+        "position": [
+          2
+        ],
+        "sinceUid": "0b11",
+        "match": {
+          "to": "adam@example.invalid İPEK",
+          "hasAttachment": true
+        },
+        "actions": {
+          "markRead": true,
+          "moveToId": "客戶",
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": " 10 ",
+        "from": "ΟΣ",
+        "to": [
+          "adam@example.invalid",
+          "İpek"
+        ],
+        "cc_json": "[\"ignore\"]",
+        "hasAttachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "alias",
+        "enabled": 1,
+        "position": [
+          2
+        ],
+        "sinceUid": "0b11",
+        "match": {
+          "to": "adam@example.invalid İPEK",
+          "hasAttachment": true
+        },
+        "actions": {
+          "markRead": true,
+          "moveToId": "客戶",
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": 10.5,
+        "from": "ΟΣΑ",
+        "to": [],
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": "İpek",
+        "has_attachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "alias",
+        "enabled": 1,
+        "position": [
+          2
+        ],
+        "sinceUid": "0b11",
+        "match": {
+          "to": "adam@example.invalid İPEK",
+          "hasAttachment": true
+        },
+        "actions": {
+          "markRead": true,
+          "moveToId": "客戶",
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": 15,
+        "subject": "[malformed",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "alias",
+        "enabled": 1,
+        "position": [
+          2
+        ],
+        "sinceUid": "0b11",
+        "match": {
+          "to": "adam@example.invalid İPEK",
+          "hasAttachment": true
+        },
+        "actions": {
+          "markRead": true,
+          "moveToId": "客戶",
+          "stopProcessing": false
+        }
+      },
+      "message": {
+        "uid": "0x10",
+        "from": {
+          "address": "unused@example.invalid"
+        },
+        "textBody": "Renée",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "stable-tie",
+        "enabled": true,
+        "position": "2",
+        "match": {
+          "subject": "𐐨",
+          "text": "short full"
+        },
+        "actions": {
+          "star": true,
+          "trash": true,
+          "archive": true,
+          "moveToId": "ignored"
+        }
+      },
+      "message": null
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "stable-tie",
+        "enabled": true,
+        "position": "2",
+        "match": {
+          "subject": "𐐨",
+          "text": "short full"
+        },
+        "actions": {
+          "star": true,
+          "trash": true,
+          "archive": true,
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": 0
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "stable-tie",
+        "enabled": true,
+        "position": "2",
+        "match": {
+          "subject": "𐐨",
+          "text": "short full"
+        },
+        "actions": {
+          "star": true,
+          "trash": true,
+          "archive": true,
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": "-2"
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "stable-tie",
+        "enabled": true,
+        "position": "2",
+        "match": {
+          "subject": "𐐨",
+          "text": "short full"
+        },
+        "actions": {
+          "star": true,
+          "trash": true,
+          "archive": true,
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": "0o13",
+        "from": "",
+        "from_addr": "ΟΣ",
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": null,
+        "cc_json": "[\"İpek\"]",
+        "subject": "𐐀",
+        "snippet": "short",
+        "text_body": "full",
+        "has_attachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "stable-tie",
+        "enabled": true,
+        "position": "2",
+        "match": {
+          "subject": "𐐨",
+          "text": "short full"
+        },
+        "actions": {
+          "star": true,
+          "trash": true,
+          "archive": true,
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": " 10 ",
+        "from": "ΟΣ",
+        "to": [
+          "adam@example.invalid",
+          "İpek"
+        ],
+        "cc_json": "[\"ignore\"]",
+        "hasAttachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "stable-tie",
+        "enabled": true,
+        "position": "2",
+        "match": {
+          "subject": "𐐨",
+          "text": "short full"
+        },
+        "actions": {
+          "star": true,
+          "trash": true,
+          "archive": true,
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": 10.5,
+        "from": "ΟΣΑ",
+        "to": [],
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": "İpek",
+        "has_attachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "stable-tie",
+        "enabled": true,
+        "position": "2",
+        "match": {
+          "subject": "𐐨",
+          "text": "short full"
+        },
+        "actions": {
+          "star": true,
+          "trash": true,
+          "archive": true,
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": 15,
+        "subject": "[malformed",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "stable-tie",
+        "enabled": true,
+        "position": "2",
+        "match": {
+          "subject": "𐐨",
+          "text": "short full"
+        },
+        "actions": {
+          "star": true,
+          "trash": true,
+          "archive": true,
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": "0x10",
+        "from": {
+          "address": "unused@example.invalid"
+        },
+        "textBody": "Renée",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "disabled",
+        "enabled": "1",
+        "position": -100
+      },
+      "message": null
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "disabled",
+        "enabled": "1",
+        "position": -100
+      },
+      "message": {
+        "uid": 0
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "disabled",
+        "enabled": "1",
+        "position": -100
+      },
+      "message": {
+        "uid": "-2"
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "disabled",
+        "enabled": "1",
+        "position": -100
+      },
+      "message": {
+        "uid": "0o13",
+        "from": "",
+        "from_addr": "ΟΣ",
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": null,
+        "cc_json": "[\"İpek\"]",
+        "subject": "𐐀",
+        "snippet": "short",
+        "text_body": "full",
+        "has_attachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "disabled",
+        "enabled": "1",
+        "position": -100
+      },
+      "message": {
+        "uid": " 10 ",
+        "from": "ΟΣ",
+        "to": [
+          "adam@example.invalid",
+          "İpek"
+        ],
+        "cc_json": "[\"ignore\"]",
+        "hasAttachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "disabled",
+        "enabled": "1",
+        "position": -100
+      },
+      "message": {
+        "uid": 10.5,
+        "from": "ΟΣΑ",
+        "to": [],
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": "İpek",
+        "has_attachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "disabled",
+        "enabled": "1",
+        "position": -100
+      },
+      "message": {
+        "uid": 15,
+        "subject": "[malformed",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "disabled",
+        "enabled": "1",
+        "position": -100
+      },
+      "message": {
+        "uid": "0x10",
+        "from": {
+          "address": "unused@example.invalid"
+        },
+        "textBody": "Renée",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "last",
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "hasAttachment": false
+        },
+        "actions": {
+          "archive": true
+        }
+      },
+      "message": null
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "last",
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "hasAttachment": false
+        },
+        "actions": {
+          "archive": true
+        }
+      },
+      "message": {
+        "uid": 0
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "last",
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "hasAttachment": false
+        },
+        "actions": {
+          "archive": true
+        }
+      },
+      "message": {
+        "uid": "-2"
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "last",
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "hasAttachment": false
+        },
+        "actions": {
+          "archive": true
+        }
+      },
+      "message": {
+        "uid": "0o13",
+        "from": "",
+        "from_addr": "ΟΣ",
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": null,
+        "cc_json": "[\"İpek\"]",
+        "subject": "𐐀",
+        "snippet": "short",
+        "text_body": "full",
+        "has_attachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "last",
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "hasAttachment": false
+        },
+        "actions": {
+          "archive": true
+        }
+      },
+      "message": {
+        "uid": " 10 ",
+        "from": "ΟΣ",
+        "to": [
+          "adam@example.invalid",
+          "İpek"
+        ],
+        "cc_json": "[\"ignore\"]",
+        "hasAttachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "last",
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "hasAttachment": false
+        },
+        "actions": {
+          "archive": true
+        }
+      },
+      "message": {
+        "uid": 10.5,
+        "from": "ΟΣΑ",
+        "to": [],
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": "İpek",
+        "has_attachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "last",
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "hasAttachment": false
+        },
+        "actions": {
+          "archive": true
+        }
+      },
+      "message": {
+        "uid": 15,
+        "subject": "[malformed",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": "last",
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "hasAttachment": false
+        },
+        "actions": {
+          "archive": true
+        }
+      },
+      "message": {
+        "uid": "0x10",
+        "from": {
+          "address": "unused@example.invalid"
+        },
+        "textBody": "Renée",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": null,
+        "enabled": 1,
+        "position": "Infinity",
+        "match": {
+          "subject": "[malformed"
+        },
+        "actions": {
+          "moveToId": "Box"
+        }
+      },
+      "message": null
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": null,
+        "enabled": 1,
+        "position": "Infinity",
+        "match": {
+          "subject": "[malformed"
+        },
+        "actions": {
+          "moveToId": "Box"
+        }
+      },
+      "message": {
+        "uid": 0
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": null,
+        "enabled": 1,
+        "position": "Infinity",
+        "match": {
+          "subject": "[malformed"
+        },
+        "actions": {
+          "moveToId": "Box"
+        }
+      },
+      "message": {
+        "uid": "-2"
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": null,
+        "enabled": 1,
+        "position": "Infinity",
+        "match": {
+          "subject": "[malformed"
+        },
+        "actions": {
+          "moveToId": "Box"
+        }
+      },
+      "message": {
+        "uid": "0o13",
+        "from": "",
+        "from_addr": "ΟΣ",
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": null,
+        "cc_json": "[\"İpek\"]",
+        "subject": "𐐀",
+        "snippet": "short",
+        "text_body": "full",
+        "has_attachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": null,
+        "enabled": 1,
+        "position": "Infinity",
+        "match": {
+          "subject": "[malformed"
+        },
+        "actions": {
+          "moveToId": "Box"
+        }
+      },
+      "message": {
+        "uid": " 10 ",
+        "from": "ΟΣ",
+        "to": [
+          "adam@example.invalid",
+          "İpek"
+        ],
+        "cc_json": "[\"ignore\"]",
+        "hasAttachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": null,
+        "enabled": 1,
+        "position": "Infinity",
+        "match": {
+          "subject": "[malformed"
+        },
+        "actions": {
+          "moveToId": "Box"
+        }
+      },
+      "message": {
+        "uid": 10.5,
+        "from": "ΟΣΑ",
+        "to": [],
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": "İpek",
+        "has_attachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": null,
+        "enabled": 1,
+        "position": "Infinity",
+        "match": {
+          "subject": "[malformed"
+        },
+        "actions": {
+          "moveToId": "Box"
+        }
+      },
+      "message": {
+        "uid": 15,
+        "subject": "[malformed",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "id": null,
+        "enabled": 1,
+        "position": "Infinity",
+        "match": {
+          "subject": "[malformed"
+        },
+        "actions": {
+          "moveToId": "Box"
+        }
+      },
+      "message": {
+        "uid": "0x10",
+        "from": {
+          "address": "unused@example.invalid"
+        },
+        "textBody": "Renée",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "from": "[object Object]"
+        },
+        "actions": {
+          "archive": "truthy",
+          "moveToId": "ignored"
+        }
+      },
+      "message": null
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "from": "[object Object]"
+        },
+        "actions": {
+          "archive": "truthy",
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": 0
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "from": "[object Object]"
+        },
+        "actions": {
+          "archive": "truthy",
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": "-2"
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "from": "[object Object]"
+        },
+        "actions": {
+          "archive": "truthy",
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": "0o13",
+        "from": "",
+        "from_addr": "ΟΣ",
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": null,
+        "cc_json": "[\"İpek\"]",
+        "subject": "𐐀",
+        "snippet": "short",
+        "text_body": "full",
+        "has_attachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "from": "[object Object]"
+        },
+        "actions": {
+          "archive": "truthy",
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": " 10 ",
+        "from": "ΟΣ",
+        "to": [
+          "adam@example.invalid",
+          "İpek"
+        ],
+        "cc_json": "[\"ignore\"]",
+        "hasAttachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "from": "[object Object]"
+        },
+        "actions": {
+          "archive": "truthy",
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": 10.5,
+        "from": "ΟΣΑ",
+        "to": [],
+        "to_json": "[\"adam@example.invalid\"]",
+        "cc": "İpek",
+        "has_attachments": true
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "from": "[object Object]"
+        },
+        "actions": {
+          "archive": "truthy",
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": 15,
+        "subject": "[malformed",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "matches",
+      "rule": {
+        "enabled": true,
+        "position": "Infinity",
+        "match": {
+          "from": "[object Object]"
+        },
+        "actions": {
+          "archive": "truthy",
+          "moveToId": "ignored"
+        }
+      },
+      "message": {
+        "uid": "0x10",
+        "from": {
+          "address": "unused@example.invalid"
+        },
+        "textBody": "Renée",
+        "hasAttachments": 1
+      }
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "disable",
+        "mode": "always",
+        "audience": "bad",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": null,
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "disabled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": 1,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "other",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "contacts",
+        "restrictToDomain": true,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "none",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": ""
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": 0,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "﻿  ",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "line\rbreak",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "oops\u0000",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": []
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T00:00:00.001Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": ""
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "",
+        "end": "2036-02-29T00:00:00.001Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T00:00:00Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2099-12-31T23:59:59Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-30T00:00:00Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T24:00:00Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T01:00:00+01:00"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-28T22:23:59.100Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "google",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "",
+        "end": "2036-02-27T00:00:00.000Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "disable",
+        "mode": "always",
+        "audience": "bad",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": null,
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "disabled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": 1,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "other",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "contacts",
+        "restrictToDomain": true,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "none",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": ""
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": 0,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "﻿  ",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "line\rbreak",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "oops\u0000",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": []
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T00:00:00.001Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": ""
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "",
+        "end": "2036-02-29T00:00:00.001Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T00:00:00Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2099-12-31T23:59:59Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-30T00:00:00Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T24:00:00Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T01:00:00+01:00"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-28T22:23:59.100Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "microsoft",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "",
+        "end": "2036-02-27T00:00:00.000Z"
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "disable",
+        "mode": "always",
+        "audience": "bad",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": null,
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "disable",
+        "mode": "always",
+        "audience": "bad",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": null,
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "disabled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "disabled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": 1,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": 1,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "other",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "other",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "contacts",
+        "restrictToDomain": true,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "contacts",
+        "restrictToDomain": true,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "none",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": ""
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "none",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": ""
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": 0,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": 0,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "﻿  ",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "﻿  ",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "line\rbreak",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "line\rbreak",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "oops\u0000",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "oops\u0000",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": []
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": []
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T00:00:00.001Z"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T00:00:00.001Z"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": ""
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": ""
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "",
+        "end": "2036-02-29T00:00:00.001Z"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "",
+        "end": "2036-02-29T00:00:00.001Z"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T00:00:00Z"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T00:00:00Z"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2099-12-31T23:59:59Z"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2099-12-31T23:59:59Z"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-30T00:00:00Z"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-30T00:00:00Z"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T24:00:00Z"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T24:00:00Z"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T01:00:00+01:00"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-29T01:00:00+01:00"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-28T22:23:59.100Z"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "2036-02-28T22:23:59.1Z",
+        "end": "2036-02-28T22:23:59.100Z"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "",
+        "end": "2036-02-27T00:00:00.000Z"
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "scheduled",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r.",
+        "start": "",
+        "end": "2036-02-27T00:00:00.000Z"
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "Quote \"and\" \\",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [],
+      "now": 2087683200000
+    },
+    {
+      "op": "sieve",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "Quote \"and\" \\",
+        "externalMessage": "Back soon\r."
+      },
+      "extensions": [
+        "vacation",
+        "date",
+        "relational"
+      ],
+      "now": 2087683200000
+    },
+    {
+      "op": "vacation",
+      "provider": "unexpected",
+      "body": {
+        "confirmed": true,
+        "action": "save",
+        "mode": "always",
+        "audience": "all",
+        "restrictToDomain": false,
+        "subject": "Away \"now\" \\",
+        "message": "訊息\r\n.'<&>\"",
+        "externalMessage": "Back soon\r."
+      },
+      "now": 2087683200000
+    },
+    {
+      "op": "missing"
+    },
+    {
+      "op": "queue",
+      "commands": [
+        {
+          "op": "insert",
+          "row": {
+            "id": "refused",
+            "accountId": "fixture-mailbox",
+            "sendAt": 8,
+            "createdAt": 2,
+            "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}"
+          }
+        },
+        {
+          "op": "insert",
+          "row": {
+            "id": "partial",
+            "accountId": "fixture-mailbox",
+            "sendAt": 8,
+            "createdAt": 1,
+            "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}"
+          }
+        },
+        {
+          "op": "insert",
+          "row": {
+            "id": "future",
+            "accountId": "fixture-mailbox",
+            "sendAt": 11,
+            "createdAt": 4,
+            "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}"
+          }
+        },
+        {
+          "op": "insert",
+          "row": {
+            "id": "interrupted",
+            "accountId": "fixture-mailbox",
+            "sendAt": 9,
+            "createdAt": 3,
+            "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}"
+          }
+        },
+        {
+          "op": "insert",
+          "row": {
+            "id": "uncertain",
+            "accountId": "fixture-mailbox",
+            "sendAt": 10,
+            "createdAt": 3,
+            "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}"
+          }
+        },
+        {
+          "op": "insert",
+          "row": {
+            "id": "legacy",
+            "accountId": "fixture-mailbox",
+            "sendAt": 5,
+            "createdAt": 3,
+            "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+            "status": "unknown"
+          }
+        },
+        {
+          "op": "due",
+          "now": 10
+        },
+        {
+          "op": "claim",
+          "id": "refused",
+          "now": 10,
+          "messageId": "<stable@example.invalid>"
+        },
+        {
+          "op": "cancel",
+          "id": "refused"
+        },
+        {
+          "op": "fail",
+          "id": "refused",
+          "attempt": 1,
+          "failure": "knownUnsent",
+          "message": "SMTP refused"
+        },
+        {
+          "op": "get",
+          "id": "refused"
+        },
+        {
+          "op": "due",
+          "now": 10
+        },
+        {
+          "op": "setSendAt",
+          "id": "refused",
+          "sendAt": 10
+        },
+        {
+          "op": "claim",
+          "id": "refused",
+          "now": 10,
+          "messageId": "<replacement@example.invalid>"
+        },
+        {
+          "op": "accept",
+          "id": "refused",
+          "attempt": 2,
+          "messageId": "<stable@example.invalid>",
+          "receipt": {
+            "messageId": "<stable@example.invalid>",
+            "accepted": [
+              "fixture@example.invalid"
+            ],
+            "rejected": [],
+            "rejectionDetails": []
+          }
+        },
+        {
+          "op": "accept",
+          "id": "refused",
+          "attempt": 2,
+          "messageId": "<stable@example.invalid>",
+          "receipt": {
+            "messageId": "<stable@example.invalid>",
+            "accepted": [
+              "fixture@example.invalid"
+            ],
+            "rejected": [],
+            "rejectionDetails": []
+          }
+        },
+        {
+          "op": "get",
+          "id": "refused"
+        },
+        {
+          "op": "claim",
+          "id": "partial",
+          "now": 10,
+          "messageId": "<partial@example.invalid>"
+        },
+        {
+          "op": "accept",
+          "id": "partial",
+          "attempt": 3,
+          "messageId": "<partial@example.invalid>",
+          "receipt": {
+            "messageId": "<partial@example.invalid>",
+            "accepted": [
+              "good@example.invalid"
+            ],
+            "rejected": [
+              "denied@example.invalid"
+            ],
+            "rejectionDetails": [
+              {
+                "address": "denied@example.invalid",
+                "status": 550
+              }
+            ]
+          }
+        },
+        {
+          "op": "setSendAt",
+          "id": "partial",
+          "sendAt": 0
+        },
+        {
+          "op": "claim",
+          "id": "interrupted",
+          "now": 10,
+          "messageId": "<uncertain@example.invalid>"
+        },
+        {
+          "op": "claim",
+          "id": "uncertain",
+          "now": 10,
+          "messageId": "<timeout@example.invalid>"
+        },
+        {
+          "op": "fail",
+          "id": "uncertain",
+          "attempt": 5,
+          "failure": "uncertain",
+          "message": "synthetic timeout"
+        },
+        {
+          "op": "get",
+          "id": "uncertain"
+        },
+        {
+          "op": "recover"
+        },
+        {
+          "op": "due",
+          "now": 10
+        },
+        {
+          "op": "cancel",
+          "id": "refused"
+        },
+        {
+          "op": "cancel",
+          "id": "partial"
+        },
+        {
+          "op": "cancel",
+          "id": "interrupted"
+        },
+        {
+          "op": "cancel",
+          "id": "uncertain"
+        },
+        {
+          "op": "cancel",
+          "id": "legacy"
+        },
+        {
+          "op": "cancel",
+          "id": "future"
+        },
+        {
+          "op": "cancel",
+          "id": "missing"
+        },
+        {
+          "op": "due",
+          "now": 999
+        }
+      ]
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1",
+        "to": [
+          " ﻿α@example.invalid "
+        ],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "你好 🦀   \"",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1",
+        "to": [
+          " ﻿α@example.invalid "
+        ],
+        "cc": false,
+        "bcc": null,
+        "subject": "你好 🦀   \"",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": null
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1",
+        "to": [],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "你好 🦀   \"",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "short",
+        "to": [
+          " ﻿α@example.invalid "
+        ],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "你好 🦀   \"",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1",
+        "to": [
+          "bad address@example.invalid"
+        ],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "你好 🦀   \"",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1\n",
+        "to": [
+          " ﻿α@example.invalid "
+        ],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "你好 🦀   \"",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1",
+        "to": [
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid",
+          "t@example.invalid"
+        ],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "你好 🦀   \"",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1",
+        "to": [
+          " ﻿α@example.invalid "
+        ],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1",
+        "to": [
+          " ﻿α@example.invalid "
+        ],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+        "bodyText": "Raw\r\n\\<text>\u0000",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "draft",
+      "accountId": "fixture-mailbox",
+      "submission": {
+        "idempotencyKey": "draft.key-:1",
+        "to": [
+          " ﻿α@example.invalid "
+        ],
+        "cc": [
+          "Cc@example.invalid"
+        ],
+        "bcc": null,
+        "subject": "你好 🦀   \"",
+        "bodyText": "你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你你",
+        "inReplyToMessageId": "mail:1"
+      }
+    },
+    {
+      "op": "queue",
+      "commands": [
+        {
+          "op": "enqueue",
+          "request": {
+            "caller": "fixture-a",
+            "id": "dprop-c756150231521d8dc7",
+            "accountId": "fixture-mailbox",
+            "idempotencyKey": "draft.key-:1",
+            "payloadJson": "{\"to\":[\"α@example.invalid\"],\"cc\":[\"Cc@example.invalid\"],\"bcc\":[],\"subject\":\"你好 🦀   \\\"\",\"body\":\"Raw\\r\\n\\\\<text>\\u0000\",\"inReplyTo\":\"mail:1\"}",
+            "sendAt": 10,
+            "createdAt": 1
+          }
+        },
+        {
+          "op": "enqueue",
+          "request": {
+            "caller": "fixture-a",
+            "id": "ignored-on-replay",
+            "accountId": "fixture-mailbox",
+            "idempotencyKey": "draft.key-:1",
+            "payloadJson": "{\"to\":[\"α@example.invalid\"],\"cc\":[\"Cc@example.invalid\"],\"bcc\":[],\"subject\":\"你好 🦀   \\\"\",\"body\":\"Raw\\r\\n\\\\<text>\\u0000\",\"inReplyTo\":\"mail:1\"}",
+            "sendAt": 10,
+            "createdAt": 1
+          }
+        },
+        {
+          "op": "enqueue",
+          "request": {
+            "caller": "fixture-a",
+            "id": "ignored-on-conflict",
+            "accountId": "fixture-mailbox",
+            "idempotencyKey": "draft.key-:1",
+            "payloadJson": "{\"to\":[\"α@example.invalid\"],\"cc\":[\"Cc@example.invalid\"],\"bcc\":[],\"subject\":\"你好 🦀   \\\"\",\"body\":\"changed\",\"inReplyTo\":\"mail:1\"}",
+            "sendAt": 10,
+            "createdAt": 1
+          }
+        },
+        {
+          "op": "enqueue",
+          "request": {
+            "caller": "fixture-b",
+            "id": "dprop-9521a959e4aa4a5869",
+            "accountId": "fixture-mailbox",
+            "idempotencyKey": "draft.key-:1",
+            "payloadJson": "{\"to\":[\"α@example.invalid\"],\"cc\":[\"Cc@example.invalid\"],\"bcc\":[],\"subject\":\"你好 🦀   \\\"\",\"body\":\"Raw\\r\\n\\\\<text>\\u0000\",\"inReplyTo\":\"mail:1\"}",
+            "sendAt": 10,
+            "createdAt": 1
+          }
+        },
+        {
+          "op": "enqueue",
+          "request": {
+            "caller": "fixture-a",
+            "id": "ignored-after-dismissal",
+            "accountId": "fixture-mailbox",
+            "idempotencyKey": "draft.key-:1",
+            "payloadJson": "{\"to\":[\"α@example.invalid\"],\"cc\":[\"Cc@example.invalid\"],\"bcc\":[],\"subject\":\"你好 🦀   \\\"\",\"body\":\"Raw\\r\\n\\\\<text>\\u0000\",\"inReplyTo\":\"mail:1\"}",
+            "sendAt": 10,
+            "createdAt": 1
+          }
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "success": true,
+    "data": [
+      {
+        "success": true,
+        "data": [
+          {
+            "archive": false,
+            "markRead": false,
+            "moveToId": "",
+            "ruleId": "watermark",
+            "star": true,
+            "trash": false,
+            "uid": 11
+          },
+          {
+            "archive": false,
+            "markRead": true,
+            "moveToId": "客戶",
+            "ruleId": "alias",
+            "star": false,
+            "trash": false,
+            "uid": 11
+          },
+          {
+            "archive": false,
+            "markRead": false,
+            "moveToId": "",
+            "ruleId": "stable-tie",
+            "star": true,
+            "trash": true,
+            "uid": 11
+          },
+          {
+            "archive": false,
+            "markRead": true,
+            "moveToId": "客戶",
+            "ruleId": "alias",
+            "star": false,
+            "trash": false,
+            "uid": 10
+          },
+          {
+            "archive": true,
+            "markRead": false,
+            "moveToId": "",
+            "ruleId": "last",
+            "star": false,
+            "trash": false,
+            "uid": 10.5
+          },
+          {
+            "archive": false,
+            "markRead": false,
+            "moveToId": "Box",
+            "ruleId": null,
+            "star": false,
+            "trash": false,
+            "uid": 15
+          },
+          {
+            "archive": false,
+            "markRead": false,
+            "moveToId": "",
+            "star": false,
+            "trash": false,
+            "uid": 16
+          }
+        ]
+      },
+      {
+        "success": true,
+        "data": []
+      },
+      {
+        "success": true,
+        "data": []
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": false
+      },
+      {
+        "success": true,
+        "data": true
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": true,
+          "responseBodyPlainText": "訊息\n.'<&>\"",
+          "responseSubject": "Away \"now\" \\",
+          "restrictToContacts": false,
+          "restrictToDomain": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": false,
+          "responseBodyPlainText": "",
+          "responseSubject": "Away \"now\" \\",
+          "restrictToContacts": false,
+          "restrictToDomain": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Review and confirm Save or Disable before changing provider settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose Disabled, Always, or Scheduled.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": true,
+          "responseBodyPlainText": "訊息\n.'<&>\"",
+          "responseSubject": "Away \"now\" \\",
+          "restrictToContacts": true,
+          "restrictToDomain": true
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose a valid reply audience.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose a valid reply audience.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a reply message for each enabled audience.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "The subject must fit on one line.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": true,
+          "responseBodyPlainText": "訊息\n.'<&>\"",
+          "responseSubject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+          "restrictToContacts": false,
+          "restrictToDomain": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text subject of at most 200 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text reply of at most 10000 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text external reply of at most 10000 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": true,
+          "endTime": "2087856000001",
+          "responseBodyPlainText": "訊息\n.'<&>\"",
+          "responseSubject": "Away \"now\" \\",
+          "restrictToContacts": false,
+          "restrictToDomain": false,
+          "startTime": "2087850239100"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": true,
+          "responseBodyPlainText": "訊息\n.'<&>\"",
+          "responseSubject": "Away \"now\" \\",
+          "restrictToContacts": false,
+          "restrictToDomain": false,
+          "startTime": "2087850239100"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": true,
+          "endTime": "2087856000001",
+          "responseBodyPlainText": "訊息\n.'<&>\"",
+          "responseSubject": "Away \"now\" \\",
+          "restrictToContacts": false,
+          "restrictToDomain": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter the automatic reply schedule.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": true,
+          "endTime": "2087856000000",
+          "responseBodyPlainText": "訊息\n.'<&>\"",
+          "responseSubject": "Away \"now\" \\",
+          "restrictToContacts": false,
+          "restrictToDomain": false,
+          "startTime": "2087850239100"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "enableAutoReply": true,
+          "endTime": "4102444799000",
+          "responseBodyPlainText": "訊息\n.'<&>\"",
+          "responseSubject": "Away \"now\" \\",
+          "restrictToContacts": false,
+          "restrictToDomain": false,
+          "startTime": "2087850239100"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time with a UTC timezone.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "The end must be after the start.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose an end time in the future.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "externalAudience": "all",
+            "externalReplyMessage": "Back soon<br>.",
+            "internalReplyMessage": "訊息<br>.&#39;&lt;&amp;&gt;&quot;",
+            "status": "alwaysEnabled"
+          }
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "status": "disabled"
+          }
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "externalAudience": "all",
+            "externalReplyMessage": "Back soon<br>.",
+            "internalReplyMessage": "",
+            "status": "disabled"
+          }
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Review and confirm Save or Disable before changing provider settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose Disabled, Always, or Scheduled.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "externalAudience": "contactsOnly",
+            "externalReplyMessage": "Back soon<br>.",
+            "internalReplyMessage": "訊息<br>.&#39;&lt;&amp;&gt;&quot;",
+            "status": "alwaysEnabled"
+          }
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "externalAudience": "none",
+            "externalReplyMessage": "",
+            "internalReplyMessage": "訊息<br>.&#39;&lt;&amp;&gt;&quot;",
+            "status": "alwaysEnabled"
+          }
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose a valid reply audience.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a reply message for each enabled audience.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "The subject must fit on one line.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "externalAudience": "all",
+            "externalReplyMessage": "Back soon<br>.",
+            "internalReplyMessage": "訊息<br>.&#39;&lt;&amp;&gt;&quot;",
+            "status": "alwaysEnabled"
+          }
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text subject of at most 200 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text reply of at most 10000 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text external reply of at most 10000 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "externalAudience": "all",
+            "externalReplyMessage": "Back soon<br>.",
+            "internalReplyMessage": "訊息<br>.&#39;&lt;&amp;&gt;&quot;",
+            "scheduledEndDateTime": {
+              "dateTime": "2036-02-29T00:00:00",
+              "timeZone": "UTC"
+            },
+            "scheduledStartDateTime": {
+              "dateTime": "2036-02-28T22:23:59",
+              "timeZone": "UTC"
+            },
+            "status": "scheduled"
+          }
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter the automatic reply schedule. Outlook requires both start and end.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter the automatic reply schedule. Outlook requires both start and end.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter the automatic reply schedule. Outlook requires both start and end.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "externalAudience": "all",
+            "externalReplyMessage": "Back soon<br>.",
+            "internalReplyMessage": "訊息<br>.&#39;&lt;&amp;&gt;&quot;",
+            "scheduledEndDateTime": {
+              "dateTime": "2036-02-29T00:00:00",
+              "timeZone": "UTC"
+            },
+            "scheduledStartDateTime": {
+              "dateTime": "2036-02-28T22:23:59",
+              "timeZone": "UTC"
+            },
+            "status": "scheduled"
+          }
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "automaticRepliesSetting": {
+            "externalAudience": "all",
+            "externalReplyMessage": "Back soon<br>.",
+            "internalReplyMessage": "訊息<br>.&#39;&lt;&amp;&gt;&quot;",
+            "scheduledEndDateTime": {
+              "dateTime": "2099-12-31T23:59:59",
+              "timeZone": "UTC"
+            },
+            "scheduledStartDateTime": {
+              "dateTime": "2036-02-28T22:23:59",
+              "timeZone": "UTC"
+            },
+            "status": "scheduled"
+          }
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time with a UTC timezone.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "The end must be after the start.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter the automatic reply schedule. Outlook requires both start and end.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\"];\nvacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\"];\nvacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "disable"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "disable"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "disable"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "disable"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Review and confirm Save or Disable before changing provider settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Review and confirm Save or Disable before changing provider settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose Disabled, Always, or Scheduled.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose Disabled, Always, or Scheduled.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "IMAP vacation replies go to every sender. Contacts-only and domain limits are not available.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "IMAP vacation replies go to every sender. Contacts-only and domain limits are not available.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "IMAP vacation replies go to every sender. Contacts-only and domain limits are not available.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "IMAP vacation replies go to every sender. Contacts-only and domain limits are not available.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "IMAP vacation replies go to every sender. Contacts-only and domain limits are not available.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "IMAP vacation replies go to every sender. Contacts-only and domain limits are not available.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a reply message for each enabled audience.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a reply message for each enabled audience.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "The subject must fit on one line.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "The subject must fit on one line.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Automatic reply text contains characters the IMAP vacation script cannot quote.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Automatic reply text contains characters the IMAP vacation script cannot quote.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text subject of at most 200 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text subject of at most 200 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text reply of at most 10000 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter a plain-text reply of at most 10000 characters.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\"];\nvacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\"];\nvacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\", \"date\", \"relational\"];\nif allof (\n  currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2036-02-28\",\n  currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2036-03-01\"\n) {\n  vacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n}\n"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\", \"date\", \"relational\"];\nif currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2036-02-28\" {\n  vacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n}\n"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\", \"date\", \"relational\"];\nif currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2036-03-01\" {\n  vacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n}\n"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Enter the automatic reply schedule.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\", \"date\", \"relational\"];\nif allof (\n  currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2036-02-28\",\n  currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2036-02-29\"\n) {\n  vacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n}\n"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\", \"date\", \"relational\"];\nif allof (\n  currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2036-02-28\",\n  currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2100-01-01\"\n) {\n  vacation :days 1 :subject \"Away \\\"now\\\" \\\\\" text:\n訊息\n..'<&>\"\n.\n;\n}\n"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Use a valid date and time with a UTC timezone.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "The end must be after the start.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "unsupported",
+          "message": "This IMAP server cannot schedule vacation replies. Choose Always, or use your provider’s webmail settings.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose an end time in the future.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\"];\nvacation :days 1 :subject \"Away \\\"now\\\" \\\\\" \"Quote \\\"and\\\" \\\\\";\n"
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "action": "put",
+          "script": "require [\"vacation\"];\nvacation :days 1 :subject \"Away \\\"now\\\" \\\\\" \"Quote \\\"and\\\" \\\\\";\n"
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "Choose a supported automatic reply provider.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "invalid",
+          "message": "That mail-rules request is not valid.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": [
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 2,
+              "error": "",
+              "id": "refused",
+              "messageId": null,
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": null,
+              "sendAt": 8,
+              "status": "pending"
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 1,
+              "error": "",
+              "id": "partial",
+              "messageId": null,
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": null,
+              "sendAt": 8,
+              "status": "pending"
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 4,
+              "error": "",
+              "id": "future",
+              "messageId": null,
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": null,
+              "sendAt": 11,
+              "status": "pending"
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 3,
+              "error": "",
+              "id": "interrupted",
+              "messageId": null,
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": null,
+              "sendAt": 9,
+              "status": "pending"
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 3,
+              "error": "",
+              "id": "uncertain",
+              "messageId": null,
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": null,
+              "sendAt": 10,
+              "status": "pending"
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 3,
+              "error": "Check this delivery before retrying.",
+              "id": "legacy",
+              "messageId": null,
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": null,
+              "sendAt": 5,
+              "status": "unknown"
+            },
+            "success": true
+          },
+          {
+            "data": [
+              {
+                "accountId": "fixture-mailbox",
+                "createdAt": 1,
+                "error": "",
+                "id": "partial",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 8,
+                "status": "pending"
+              },
+              {
+                "accountId": "fixture-mailbox",
+                "createdAt": 2,
+                "error": "",
+                "id": "refused",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 8,
+                "status": "pending"
+              },
+              {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "",
+                "id": "interrupted",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 9,
+                "status": "pending"
+              },
+              {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "",
+                "id": "uncertain",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 10,
+                "status": "pending"
+              }
+            ],
+            "success": true
+          },
+          {
+            "data": {
+              "attempt": 1,
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 2,
+                "error": "",
+                "id": "refused",
+                "messageId": "<stable@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 8,
+                "status": "sending"
+              }
+            },
+            "success": true
+          },
+          {
+            "error": {
+              "code": "sending",
+              "message": "Delivery has started. It can no longer be canceled or edited. Check Sent before retrying.",
+              "retryable": false,
+              "status": 0
+            },
+            "success": false
+          },
+          {
+            "data": null,
+            "success": true
+          },
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 2,
+              "error": "Not sent. SMTP refused",
+              "id": "refused",
+              "messageId": "<stable@example.invalid>",
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": null,
+              "sendAt": 8,
+              "status": "failed"
+            },
+            "success": true
+          },
+          {
+            "data": [
+              {
+                "accountId": "fixture-mailbox",
+                "createdAt": 1,
+                "error": "",
+                "id": "partial",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 8,
+                "status": "pending"
+              },
+              {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "",
+                "id": "interrupted",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 9,
+                "status": "pending"
+              },
+              {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "",
+                "id": "uncertain",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 10,
+                "status": "pending"
+              }
+            ],
+            "success": true
+          },
+          {
+            "data": true,
+            "success": true
+          },
+          {
+            "data": {
+              "attempt": 2,
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 2,
+                "error": "",
+                "id": "refused",
+                "messageId": "<stable@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 10,
+                "status": "sending"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": true,
+            "success": true
+          },
+          {
+            "data": true,
+            "success": true
+          },
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 2,
+              "error": "SMTP accepted this message. If filing was interrupted, check Sent before recovering a copy. It will not send again automatically.",
+              "id": "refused",
+              "messageId": "<stable@example.invalid>",
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": "{\"messageId\":\"<stable@example.invalid>\",\"accepted\":[\"fixture@example.invalid\"],\"rejected\":[],\"rejectionDetails\":[]}",
+              "sendAt": 10,
+              "status": "sent"
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "attempt": 3,
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 1,
+                "error": "",
+                "id": "partial",
+                "messageId": "<partial@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 8,
+                "status": "sending"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": true,
+            "success": true
+          },
+          {
+            "data": false,
+            "success": true
+          },
+          {
+            "data": {
+              "attempt": 4,
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "",
+                "id": "interrupted",
+                "messageId": "<uncertain@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 9,
+                "status": "sending"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "attempt": 5,
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "",
+                "id": "uncertain",
+                "messageId": "<timeout@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 10,
+                "status": "sending"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": null,
+            "success": true
+          },
+          {
+            "data": {
+              "accountId": "fixture-mailbox",
+              "createdAt": 3,
+              "error": "Delivery could not be confirmed. Check Sent before recovering a copy; it will not resend automatically. synthetic timeout",
+              "id": "uncertain",
+              "messageId": "<timeout@example.invalid>",
+              "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+              "receiptJson": null,
+              "sendAt": 10,
+              "status": "unknown"
+            },
+            "success": true
+          },
+          {
+            "data": null,
+            "success": true
+          },
+          {
+            "data": [],
+            "success": true
+          },
+          {
+            "data": {
+              "id": "refused",
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 2,
+                "error": "SMTP accepted this message. If filing was interrupted, check Sent before recovering a copy. It will not send again automatically.",
+                "id": "refused",
+                "messageId": "<stable@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": "{\"messageId\":\"<stable@example.invalid>\",\"accepted\":[\"fixture@example.invalid\"],\"rejected\":[],\"rejectionDetails\":[]}",
+                "sendAt": 10,
+                "status": "sent"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "id": "partial",
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 1,
+                "error": "Partly sent. SMTP accepted: good@example.invalid; rejected: denied@example.invalid (550). Accepted recipients will not be resent automatically. Recover a draft for rejected recipients from Scheduled delivery review.",
+                "id": "partial",
+                "messageId": "<partial@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": "{\"messageId\":\"<partial@example.invalid>\",\"accepted\":[\"good@example.invalid\"],\"rejected\":[\"denied@example.invalid\"],\"rejectionDetails\":[{\"address\":\"denied@example.invalid\",\"status\":550}]}",
+                "sendAt": 8,
+                "status": "partial"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "id": "interrupted",
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "Delivery was interrupted and may have reached the recipient. Check Sent before recovering a copy; it will not resend automatically.",
+                "id": "interrupted",
+                "messageId": "<uncertain@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 9,
+                "status": "unknown"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "id": "uncertain",
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "Delivery could not be confirmed. Check Sent before recovering a copy; it will not resend automatically. synthetic timeout",
+                "id": "uncertain",
+                "messageId": "<timeout@example.invalid>",
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 10,
+                "status": "unknown"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "id": "legacy",
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 3,
+                "error": "Check this delivery before retrying.",
+                "id": "legacy",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 5,
+                "status": "unknown"
+              }
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "id": "future",
+              "snapshot": {
+                "accountId": "fixture-mailbox",
+                "createdAt": 4,
+                "error": "",
+                "id": "future",
+                "messageId": null,
+                "payloadJson": "{\"to\":\"fixture@example.invalid\",\"body\":\"Keep 🦀\",\"fromDisplayName\":\"\"}",
+                "receiptJson": null,
+                "sendAt": 11,
+                "status": "pending"
+              }
+            },
+            "success": true
+          },
+          {
+            "error": {
+              "code": "not-found",
+              "message": "That scheduled send is gone.",
+              "retryable": false,
+              "status": 0
+            },
+            "success": false
+          },
+          {
+            "data": [],
+            "success": true
+          }
+        ]
+      },
+      {
+        "success": true,
+        "data": {
+          "contentHash": "f9f93b490454d8ac4ff9fe4c595abd805e654b221647c38eb15dbd601923721a",
+          "submission": {
+            "bcc": [],
+            "bodyText": "Raw\r\n\\<text>\u0000",
+            "cc": [
+              "Cc@example.invalid"
+            ],
+            "idempotencyKey": "draft.key-:1",
+            "inReplyToMessageId": "mail:1",
+            "subject": "你好 🦀   \"",
+            "to": [
+              "α@example.invalid"
+            ]
+          }
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "contentHash": "54820404715aae4f10948d28c1d13ad2a243e88568efc473859d78bf253d2855",
+          "submission": {
+            "bcc": [],
+            "bodyText": "Raw\r\n\\<text>\u0000",
+            "cc": [],
+            "idempotencyKey": "draft.key-:1",
+            "inReplyToMessageId": "",
+            "subject": "你好 🦀   \"",
+            "to": [
+              "α@example.invalid"
+            ]
+          }
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "That draft submission is not valid.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "That draft submission is not valid.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "That draft submission is not valid.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "That draft submission is not valid.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "That draft submission is not valid.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": {
+          "contentHash": "782aed1429a2a0e8810ed276e78294656a588f7f9486f289ec141925edb51acc",
+          "submission": {
+            "bcc": [],
+            "bodyText": "Raw\r\n\\<text>\u0000",
+            "cc": [
+              "Cc@example.invalid"
+            ],
+            "idempotencyKey": "draft.key-:1",
+            "inReplyToMessageId": "mail:1",
+            "subject": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀",
+            "to": [
+              "α@example.invalid"
+            ]
+          }
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "That draft submission is not valid.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": false,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "That draft submission is not valid.",
+          "status": 0,
+          "retryable": false
+        }
+      },
+      {
+        "success": true,
+        "data": [
+          {
+            "data": {
+              "id": "dprop-c756150231521d8dc7",
+              "replay": false
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "id": "dprop-c756150231521d8dc7",
+              "replay": true
+            },
+            "success": true
+          },
+          {
+            "error": {
+              "code": "INVALID_REQUEST",
+              "message": "That idempotency key already has different scheduled content.",
+              "retryable": false,
+              "status": 0
+            },
+            "success": false
+          },
+          {
+            "data": {
+              "id": "dprop-9521a959e4aa4a5869",
+              "replay": false
+            },
+            "success": true
+          },
+          {
+            "data": {
+              "id": "dprop-c756150231521d8dc7",
+              "replay": true
+            },
+            "success": true
+          }
+        ]
+      }
+    ]
+  }
+}

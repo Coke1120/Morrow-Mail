@@ -1,0 +1,24 @@
+[
+  {
+    "name": "has_body",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+  },
+  {
+    "name": "message_body_metadata_insert",
+    "type": "trigger",
+    "sql": "CREATE TRIGGER message_body_metadata_insert AFTER INSERT ON messages BEGIN UPDATE messages SET has_body = (COALESCE(trim(NEW.html_body, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)), '') != '' OR COALESCE(trim(NEW.text_body, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)), '') != '') WHERE id = NEW.id; END"
+  },
+  {
+    "name": "message_body_metadata_update",
+    "type": "trigger",
+    "sql": "CREATE TRIGGER message_body_metadata_update AFTER UPDATE OF html_body, text_body ON messages BEGIN UPDATE messages SET has_body = (COALESCE(trim(NEW.html_body, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)), '') != '' OR COALESCE(trim(NEW.text_body, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)), '') != '') WHERE id = NEW.id; END"
+  },
+  {
+    "name": "messages_body_metadata_pending",
+    "type": "index",
+    "sql": "CREATE INDEX messages_body_metadata_pending ON messages(id) WHERE has_body IS NULL"
+  }
+]

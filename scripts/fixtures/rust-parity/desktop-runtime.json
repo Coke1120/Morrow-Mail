@@ -1,0 +1,5898 @@
+{
+  "requests": [
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "fallback": "../Alternate/",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "fallback": "",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "electron": " available ",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "electron": null,
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "electron": "/electron",
+      "env": {
+        "morrow_user_data": " ﻿ ",
+        "morrow_mail_dir": "/ignored"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "electron": "ignored",
+      "env": {
+        "morrow_user_data": "  ./first  ",
+        "morrow_mail_dir": "second",
+        "morrow_ai_config_dir": "third"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "env": {
+        "morrow_user_data": "",
+        "morrow_mail_dir": " ./second ",
+        "morrow_ai_config_dir": "third"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "env": {
+        "morrow_ai_config_dir": " ./legacy/../old/ "
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "env": {
+        "appdata": "//server/share/appdata"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "env": {
+        "appdata": " "
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "win32",
+      "home": "C:\\Users\\Fixture",
+      "env": {
+        "morrow_mail_dir": "C:relative"
+      }
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": []
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "",
+        ""
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "/",
+        "..",
+        "a"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "a",
+        "/b",
+        "..",
+        "c/"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "../../",
+        "./"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "//",
+        "server",
+        "share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "///server",
+        "share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "//server",
+        "share",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "//server//share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "//server",
+        "share/"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "C:",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "C:foo",
+        "../"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "α/../名",
+        "🌔"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "C:foo/.."
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "a",
+        "..",
+        "a:b"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "b:foo",
+        "..",
+        "a:b"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        ":"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "//?/C:/fixture",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "fallback": "../Alternate/",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "fallback": "",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "electron": " available ",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "electron": null,
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "electron": "/electron",
+      "env": {
+        "morrow_user_data": " ﻿ ",
+        "morrow_mail_dir": "/ignored"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "electron": "ignored",
+      "env": {
+        "morrow_user_data": "  ./first  ",
+        "morrow_mail_dir": "second",
+        "morrow_ai_config_dir": "third"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "env": {
+        "morrow_user_data": "",
+        "morrow_mail_dir": " ./second ",
+        "morrow_ai_config_dir": "third"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "env": {
+        "morrow_ai_config_dir": " ./legacy/../old/ "
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "env": {
+        "appdata": "//server/share/appdata"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "env": {
+        "appdata": " "
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "darwin",
+      "home": "/home/fixture",
+      "env": {
+        "morrow_mail_dir": "C:relative"
+      }
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": []
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "",
+        ""
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "/",
+        "..",
+        "a"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "a",
+        "/b",
+        "..",
+        "c/"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "../../",
+        "./"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "//",
+        "server",
+        "share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "///server",
+        "share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "//server",
+        "share",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "//server//share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "//server",
+        "share/"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "C:",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "C:foo",
+        "../"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "α/../名",
+        "🌔"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "C:foo/.."
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "a",
+        "..",
+        "a:b"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "b:foo",
+        "..",
+        "a:b"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        ":"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "darwin",
+      "parts": [
+        "//?/C:/fixture",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "fallback": "../Alternate/",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "fallback": "",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "electron": " available ",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "electron": null,
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "electron": "/electron",
+      "env": {
+        "morrow_user_data": " ﻿ ",
+        "morrow_mail_dir": "/ignored"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "electron": "ignored",
+      "env": {
+        "morrow_user_data": "  ./first  ",
+        "morrow_mail_dir": "second",
+        "morrow_ai_config_dir": "third"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "env": {
+        "morrow_user_data": "",
+        "morrow_mail_dir": " ./second ",
+        "morrow_ai_config_dir": "third"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "env": {
+        "morrow_ai_config_dir": " ./legacy/../old/ "
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "env": {
+        "appdata": "//server/share/appdata"
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "env": {
+        "appdata": " "
+      }
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "",
+      "env": {}
+    },
+    {
+      "op": "paths",
+      "platform": "linux",
+      "home": "/home/fixture",
+      "env": {
+        "morrow_mail_dir": "C:relative"
+      }
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": []
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "",
+        ""
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "/",
+        "..",
+        "a"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "a",
+        "/b",
+        "..",
+        "c/"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "../../",
+        "./"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "//",
+        "server",
+        "share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "///server",
+        "share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "//server",
+        "share",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "//server//share"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "//server",
+        "share/"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "C:",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "C:foo",
+        "../"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "α/../名",
+        "🌔"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "C:foo/.."
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "a",
+        "..",
+        "a:b"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "b:foo",
+        "..",
+        "a:b"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        ":"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "linux",
+      "parts": [
+        "//?/C:/fixture",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "NUL:"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "a",
+        "NUL:",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "join",
+      "platform": "win32",
+      "parts": [
+        "C:\\Users\\fixture",
+        "NUL:",
+        "..",
+        "leaf"
+      ]
+    },
+    {
+      "op": "settings",
+      "file": null
+    },
+    {
+      "op": "settings",
+      "file": ""
+    },
+    {
+      "op": "settings",
+      "file": "{"
+    },
+    {
+      "op": "settings",
+      "file": "[]"
+    },
+    {
+      "op": "settings",
+      "file": "null"
+    },
+    {
+      "op": "settings",
+      "file": "true"
+    },
+    {
+      "op": "settings",
+      "file": "{}"
+    },
+    {
+      "op": "settings",
+      "file": "{\"brainRefreshCadence\":null}"
+    },
+    {
+      "op": "settings",
+      "file": "{\"brainRefreshCadence\":\"DAILY\"}"
+    },
+    {
+      "op": "settings",
+      "file": "{\"accent\":\"#7c3aed\",\"syncHorizonDays\":180.0,\"unknown\":true}"
+    },
+    {
+      "op": "settings",
+      "file": "{\"theme\":\"dark\",\"undoSendDelaySeconds\":1e400,\"brainRefreshCadence\":\"weekly\"}"
+    },
+    {
+      "op": "settings",
+      "file": "{\"accent\":\"#aabbcc\",\"theme\":\"  DARK﻿\",\"timeFormat\":\" 24h \",\"dateFormat\":\" dd/mmmm/yyyy \",\"translateTargetLanguage\":\" Traditional\\t Chinese \",\"conversationView\":false,\"remoteImages\":false,\"undoSendDelaySeconds\":7,\"snooze\":true,\"aiWriteAutoOpenOnReply\":false,\"markReadCompletesAgentTodos\":true,\"showFolderChips\":false,\"sidebarGmailFoldersExpanded\":false,\"sidebarOutlookFoldersExpanded\":true,\"sidebarCollapsedFolders\":{\"a\":[\" x \",\"x\",\"constructor\",\" y \"],\" a \":[\"other\"],\" spaced \":[\"ignored\"],\"__proto__\":[\"bad\"]},\"sidebarAccountFoldersExpanded\":{\" a \":true,\"a\":false,\"b\":true,\"c\":\"false\"},\"composeQuoteWidth\":300,\"brainRefreshCadence\":\"weekly\",\"syncHorizonDays\":365,\"compactMessageList\":false,\"mailNotificationsEnabled\":false,\"mailNotificationPreview\":\"sender\",\"defaultScheduleDelayMinutes\":10080,\"layoutPanes\":{\"folders\":140,\"list\":200,\"reading\":4000,\"unexpected\":7},\"mailView\":{\"layout\":\"window\",\"listHeight\":1600,\"unexpected\":7},\"changelogSeen\":\" 2.10.0-rc.1 \",\"onboarding\":{\"status\":\"active\",\"step\":4,\"accountId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"mailColumnOrder\":[\"subject\",\"unknown\",\"location\",\"star\",\"location\"],\"mailHiddenColumns\":[\"location\",\"subject\",\"star\",\"sender\"],\"mailColumnWidths\":{\"star\":30,\"recipient\":275.5,\"sender\":\"140\",\"location\":700},\"brainCompose\":{\"ccByDomain\":{\"@Example.Invalid\":[\"Ada <ADA@example.invalid>\",\"ada@example.invalid\"]},\"accounts\":{\"box\":{\"aliases\":[{\"address\":\"Me@alias.invalid\"}],\"senderNames\":{\"Me@alias.invalid\":\"  \"}}}}}"
+    },
+    {
+      "op": "settings",
+      "file": "{\"accent\":false,\"theme\":{},\"timeFormat\":\" 24h \",\"dateFormat\":\" dd/mmmm/yyyy \",\"translateTargetLanguage\":\"ES\",\"conversationView\":false,\"remoteImages\":false,\"undoSendDelaySeconds\":-1,\"snooze\":true,\"aiWriteAutoOpenOnReply\":false,\"markReadCompletesAgentTodos\":true,\"showFolderChips\":false,\"sidebarGmailFoldersExpanded\":false,\"sidebarOutlookFoldersExpanded\":true,\"sidebarCollapsedFolders\":{\"a\":[\" x \",\"x\",\"constructor\",\" y \"],\" a \":[\"other\"],\" spaced \":[\"ignored\"],\"__proto__\":[\"bad\"]},\"sidebarAccountFoldersExpanded\":{\" a \":true,\"a\":false,\"b\":true,\"c\":\"false\"},\"composeQuoteWidth\":720.5,\"brainRefreshCadence\":\"weekly\",\"syncHorizonDays\":\"180\",\"compactMessageList\":false,\"mailNotificationsEnabled\":false,\"mailNotificationPreview\":\"bad\",\"defaultScheduleDelayMinutes\":10080,\"layoutPanes\":{\"folders\":260,\"list\":360},\"mailView\":{\"layout\":\"window\",\"listHeight\":199},\"changelogSeen\":\"1.2.3 invalid\",\"onboarding\":{\"status\":\"wrong\",\"step\":1},\"mailColumnOrder\":[\"subject\",\"unknown\",\"location\",\"star\",\"location\"],\"mailHiddenColumns\":[\"location\",\"subject\",\"star\",\"sender\"],\"mailColumnWidths\":{\"star\":30,\"recipient\":275.5,\"sender\":\"140\",\"location\":700},\"brainCompose\":{\"ccByDomain\":{\"bad\":[]}}}"
+    },
+    {
+      "op": "settings",
+      "file": "{\"sidebarCollapsedFolders\":{\"1\":[\"old\"],\"2\":[\"old\"],\"box-0\":[\"a\"],\"box-1\":[\"a\"],\"box-2\":[\"a\"],\"box-3\":[\"a\"],\"box-4\":[\"a\"],\"box-5\":[\"a\"],\"box-6\":[\"a\"],\"box-7\":[\"a\"],\"box-8\":[\"a\"],\"box-9\":[\"a\"],\"box-10\":[\"a\"],\"box-11\":[\"a\"],\"box-12\":[\"a\"],\"box-13\":[\"a\"],\"box-14\":[\"a\"],\"box-15\":[\"a\"],\"box-16\":[\"a\"],\"box-17\":[\"a\"],\"box-18\":[\"a\"],\"box-19\":[\"a\"],\"box-20\":[\"a\"],\"box-21\":[\"a\"],\"box-22\":[\"a\"],\"box-23\":[\"a\"],\"box-24\":[\"a\"],\"box-25\":[\"a\"],\"box-26\":[\"a\"],\"box-27\":[\"a\"],\"box-28\":[\"a\"],\"box-29\":[\"a\"],\"box-30\":[\"a\"],\"box-31\":[\"a\"],\"box-32\":[\"a\"],\"box-33\":[\"a\"],\"box-34\":[\"a\"],\"box-35\":[\"a\"],\"box-36\":[\"a\"],\"box-37\":[\"a\"],\"box-38\":[\"a\"],\"box-39\":[\"a\"],\"box-40\":[\"a\"],\"box-41\":[\"a\"],\"box-42\":[\"a\"],\"box-43\":[\"a\"],\"box-44\":[\"a\"],\"box-45\":[\"a\"],\"box-46\":[\"a\"],\"box-47\":[\"a\"],\"box-48\":[\"a\"],\"box-49\":[\"a\"],\"box-50\":[\"a\"],\"box-51\":[\"a\"],\"box-52\":[\"a\"],\"box-53\":[\"a\"],\"box-54\":[\"a\"],\"box-55\":[\"a\"],\"box-56\":[\"a\"],\"box-57\":[\"a\"],\"box-58\":[\"a\"],\"box-59\":[\"a\"],\"box-60\":[\"a\"],\"box-61\":[\"a\"],\"box-62\":[\"a\"],\"box-63\":[\"a\"],\"box-64\":[\"a\"],\"box-65\":[\"a\"],\"box-66\":[\"a\"],\"box-67\":[\"a\"],\"box-68\":[\"a\"],\"box-69\":[\"a\"],\"box-70\":[\"a\"],\"box-71\":[\"a\"],\"box-72\":[\"a\"],\"box-73\":[\"a\"],\"box-74\":[\"a\"],\"box-75\":[\"a\"],\"box-76\":[\"a\"],\"box-77\":[\"a\"],\"box-78\":[\"a\"],\"box-79\":[\"a\"],\"box-80\":[\"a\"],\"box-81\":[\"a\"],\"box-82\":[\"a\"],\"box-83\":[\"folder-0\",\"folder-1\",\"folder-2\",\"folder-3\",\"folder-4\",\"folder-5\",\"folder-6\",\"folder-7\",\"folder-8\",\"folder-9\",\"folder-10\",\"folder-11\",\"folder-12\",\"folder-13\",\"folder-14\",\"folder-15\",\"folder-16\",\"folder-17\",\"folder-18\",\"folder-19\",\"folder-20\",\"folder-21\",\"folder-22\",\"folder-23\",\"folder-24\",\"folder-25\",\"folder-26\",\"folder-27\",\"folder-28\",\"folder-29\",\"folder-30\",\"folder-31\",\"folder-32\",\"folder-33\",\"folder-34\",\"folder-35\",\"folder-36\",\"folder-37\",\"folder-38\",\"folder-39\",\"folder-40\",\"folder-41\",\"folder-42\",\"folder-43\",\"folder-44\",\"folder-45\",\"folder-46\",\"folder-47\",\"folder-48\",\"folder-49\",\"folder-50\",\"folder-51\",\"folder-52\",\"folder-53\",\"folder-54\",\"folder-55\",\"folder-56\",\"folder-57\",\"folder-58\",\"folder-59\",\"folder-60\",\"folder-61\",\"folder-62\",\"folder-63\",\"folder-64\",\"folder-65\",\"folder-66\",\"folder-67\",\"folder-68\",\"folder-69\",\"folder-70\",\"folder-71\",\"folder-72\",\"folder-73\",\"folder-74\",\"folder-75\",\"folder-76\",\"folder-77\",\"folder-78\",\"folder-79\",\"folder-80\",\"folder-81\",\"folder-82\",\"folder-83\",\"folder-84\",\"folder-85\",\"folder-86\",\"folder-87\",\"folder-88\",\"folder-89\",\"folder-90\",\"folder-91\",\"folder-92\",\"folder-93\",\"folder-94\",\"folder-95\",\"folder-96\",\"folder-97\",\"folder-98\",\"folder-99\",\"folder-100\",\"folder-101\",\"folder-102\",\"folder-103\",\"folder-104\",\"folder-105\",\"folder-106\",\"folder-107\",\"folder-108\",\"folder-109\",\"folder-110\",\"folder-111\",\"folder-112\",\"folder-113\",\"folder-114\",\"folder-115\",\"folder-116\",\"folder-117\",\"folder-118\",\"folder-119\",\"folder-120\",\"folder-121\",\"folder-122\",\"folder-123\",\"folder-124\",\"folder-125\",\"folder-126\",\"folder-127\",\"folder-128\",\"folder-129\",\"folder-130\",\"folder-131\",\"folder-132\",\"folder-133\",\"folder-134\",\"folder-135\",\"folder-136\",\"folder-137\",\"folder-138\",\"folder-139\",\"folder-140\",\"folder-141\",\"folder-142\",\"folder-143\",\"folder-144\",\"folder-145\",\"folder-146\",\"folder-147\",\"folder-148\",\"folder-149\",\"folder-150\",\"folder-151\",\"folder-152\",\"folder-153\",\"folder-154\",\"folder-155\",\"folder-156\",\"folder-157\",\"folder-158\",\"folder-159\",\"folder-160\",\"folder-161\",\"folder-162\",\"folder-163\",\"folder-164\",\"folder-165\",\"folder-166\",\"folder-167\",\"folder-168\",\"folder-169\",\"folder-170\",\"folder-171\",\"folder-172\",\"folder-173\",\"folder-174\",\"folder-175\",\"folder-176\",\"folder-177\",\"folder-178\",\"folder-179\",\"folder-180\",\"folder-181\",\"folder-182\",\"folder-183\",\"folder-184\",\"folder-185\",\"folder-186\",\"folder-187\",\"folder-188\",\"folder-189\",\"folder-190\",\"folder-191\",\"folder-192\",\"folder-193\",\"folder-194\",\"folder-195\",\"folder-196\",\"folder-197\",\"folder-198\",\"folder-199\",\"folder-200\",\"folder-201\",\"folder-202\",\"folder-203\",\"folder-204\",\"folder-205\",\"folder-206\",\"folder-207\",\"folder-208\",\"folder-209\",\"folder-210\",\"folder-211\",\"folder-212\",\"folder-213\",\"folder-214\",\"folder-215\",\"folder-216\",\"folder-217\",\"folder-218\",\"folder-219\",\"folder-220\",\"folder-221\",\"folder-222\",\"folder-223\",\"folder-224\",\"folder-225\",\"folder-226\",\"folder-227\",\"folder-228\",\"folder-229\",\"folder-230\",\"folder-231\",\"folder-232\",\"folder-233\",\"folder-234\",\"folder-235\",\"folder-236\",\"folder-237\",\"folder-238\",\"folder-239\",\"folder-240\",\"folder-241\",\"folder-242\",\"folder-243\",\"folder-244\",\"folder-245\",\"folder-246\",\"folder-247\",\"folder-248\",\"folder-249\",\"folder-250\",\"folder-251\",\"folder-252\",\"folder-253\",\"folder-254\",\"folder-255\",\"folder-256\",\"folder-257\",\"folder-258\",\"folder-259\",\"folder-260\",\"folder-261\",\"folder-262\",\"folder-263\",\"folder-264\",\"folder-265\",\"folder-266\",\"folder-267\",\"folder-268\",\"folder-269\",\"folder-270\",\"folder-271\",\"folder-272\",\"folder-273\",\"folder-274\",\"folder-275\",\"folder-276\",\"folder-277\",\"folder-278\",\"folder-279\",\"folder-280\",\"folder-281\",\"folder-282\",\"folder-283\",\"folder-284\",\"folder-285\",\"folder-286\",\"folder-287\",\"folder-288\",\"folder-289\",\"folder-290\",\"folder-291\",\"folder-292\",\"folder-293\",\"folder-294\",\"folder-295\",\"folder-296\",\"folder-297\",\"folder-298\",\"folder-299\",\"folder-300\",\"folder-301\",\"folder-302\",\"folder-303\",\"folder-304\"]},\"sidebarAccountFoldersExpanded\":{\"1\":true,\"2\":true,\"box-0\":true,\"box-1\":true,\"box-2\":true,\"box-3\":true,\"box-4\":true,\"box-5\":true,\"box-6\":true,\"box-7\":true,\"box-8\":true,\"box-9\":true,\"box-10\":true,\"box-11\":true,\"box-12\":true,\"box-13\":true,\"box-14\":true,\"box-15\":true,\"box-16\":true,\"box-17\":true,\"box-18\":true,\"box-19\":true,\"box-20\":true,\"box-21\":true,\"box-22\":true,\"box-23\":true,\"box-24\":true,\"box-25\":true,\"box-26\":true,\"box-27\":true,\"box-28\":true,\"box-29\":true,\"box-30\":true,\"box-31\":true,\"box-32\":true,\"box-33\":true,\"box-34\":true,\"box-35\":true,\"box-36\":true,\"box-37\":true,\"box-38\":true,\"box-39\":true,\"box-40\":true,\"box-41\":true,\"box-42\":true,\"box-43\":true,\"box-44\":true,\"box-45\":true,\"box-46\":true,\"box-47\":true,\"box-48\":true,\"box-49\":true,\"box-50\":true,\"box-51\":true,\"box-52\":true,\"box-53\":true,\"box-54\":true,\"box-55\":true,\"box-56\":true,\"box-57\":true,\"box-58\":true,\"box-59\":true,\"box-60\":true,\"box-61\":true,\"box-62\":true,\"box-63\":true,\"box-64\":true,\"box-65\":true,\"box-66\":true,\"box-67\":true,\"box-68\":true,\"box-69\":true,\"box-70\":true,\"box-71\":true,\"box-72\":true,\"box-73\":true,\"box-74\":true,\"box-75\":true,\"box-76\":true,\"box-77\":true,\"box-78\":true,\"box-79\":true,\"box-80\":true,\"box-81\":true,\"box-82\":true,\"box-83\":true}}"
+    },
+    {
+      "op": "settings",
+      "file": "{\n  \"theme\": \"light\",\n  \"accent\": \"#193C34\",\n  \"timeFormat\": \"system\",\n  \"dateFormat\": \"system\",\n  \"translateTargetLanguage\": \"zh-Hant\",\n  \"conversationView\": true,\n  \"remoteImages\": false,\n  \"undoSendDelaySeconds\": 30,\n  \"snooze\": false,\n  \"aiWriteAutoOpenOnReply\": true,\n  \"markReadCompletesAgentTodos\": false,\n  \"showFolderChips\": true,\n  \"sidebarGmailFoldersExpanded\": true,\n  \"sidebarOutlookFoldersExpanded\": false,\n  \"sidebarCollapsedFolders\": {},\n  \"sidebarAccountFoldersExpanded\": {},\n  \"composeQuoteWidth\": 420,\n  \"brainCompose\": {\n    \"ccByDomain\": {},\n    \"bccByDomain\": {},\n    \"accounts\": {}\n  },\n  \"brainRefreshCadence\": \"daily\",\n  \"syncHorizonDays\": 0,\n  \"compactMessageList\": true,\n  \"mailNotificationsEnabled\": true,\n  \"mailNotificationPreview\": \"hidden\",\n  \"defaultScheduleDelayMinutes\": 0,\n  \"layoutPanes\": {\n    \"folders\": 260,\n    \"list\": 360,\n    \"reading\": 0\n  },\n  \"mailView\": {\n    \"layout\": \"right\",\n    \"listHeight\": 320\n  },\n  \"changelogSeen\": \"\",\n  \"onboarding\": {\n    \"status\": \"active\",\n    \"step\": 4,\n    \"accountId\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\ud83d\"\n  },\n  \"mailColumnOrder\": [\n    \"star\",\n    \"date\",\n    \"recipient\",\n    \"sender\",\n    \"subject\"\n  ],\n  \"mailHiddenColumns\": [],\n  \"mailColumnWidths\": {}\n}"
+    },
+    {
+      "op": "windows",
+      "shell": null,
+      "reader": null,
+      "shellPatch": {
+        "width": 901,
+        "fullscreen": true
+      },
+      "readerPatch": {
+        "x": 40,
+        "y": -30,
+        "width": 960,
+        "height": 760,
+        "zoomLevel": 8
+      }
+    },
+    {
+      "op": "windows",
+      "shell": "{",
+      "reader": "null",
+      "shellPatch": {
+        "width": "0x300",
+        "height": [
+          480
+        ],
+        "x": "-0.5",
+        "y": "0x10",
+        "zoomLevel": -2.125
+      },
+      "readerPatch": [
+        "ignored"
+      ]
+    },
+    {
+      "op": "windows",
+      "shell": "{\"x\":-5,\"y\":6,\"maximized\":true,\"zoomLevel\":2}",
+      "reader": "{\"width\":900,\"height\":700,\"x\":29,\"y\":30,\"fullscreen\":true}",
+      "shellPatch": {
+        "width": 639.49,
+        "height": 480,
+        "y": "",
+        "zoomLevel": 9.88
+      },
+      "readerPatch": {
+        "y": 100001,
+        "width": null,
+        "height": 15999.8,
+        "maximized": true
+      }
+    },
+    {
+      "op": "windows",
+      "shell": "[]",
+      "reader": "{\"x\":[],\"y\":false,\"width\":16001,\"height\":true}",
+      "shellPatch": null,
+      "readerPatch": {
+        "x": " ﻿ ",
+        "width": "640.5"
+      }
+    },
+    {
+      "op": "placement",
+      "saved": {
+        "x": -500,
+        "y": 80,
+        "width": 1200,
+        "height": 500,
+        "maximized": true
+      },
+      "displays": [
+        {
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 800,
+            "height": 600
+          }
+        },
+        {
+          "workArea": {
+            "x": -900,
+            "y": 0,
+            "width": 900,
+            "height": 900
+          }
+        }
+      ],
+      "platform": "win32"
+    },
+    {
+      "op": "placement",
+      "saved": {
+        "x": -60,
+        "y": 80,
+        "width": 1600,
+        "height": 1000,
+        "fullscreen": true,
+        "zoomLevel": 5.579
+      },
+      "displays": [
+        {
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 800,
+            "height": 600
+          }
+        },
+        {
+          "workArea": {
+            "x": -900,
+            "y": 0,
+            "width": 900,
+            "height": 900
+          }
+        }
+      ],
+      "platform": "win32"
+    },
+    {
+      "op": "placement",
+      "saved": {
+        "x": 754,
+        "y": 5,
+        "width": 640,
+        "height": 480
+      },
+      "displays": [
+        {
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 800,
+            "height": 600
+          }
+        }
+      ],
+      "platform": "win32"
+    },
+    {
+      "op": "placement",
+      "saved": {
+        "x": 752,
+        "y": 552,
+        "width": 640,
+        "height": 480
+      },
+      "displays": [
+        {
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 800,
+            "height": 600
+          }
+        }
+      ],
+      "platform": "win32"
+    },
+    {
+      "op": "placement",
+      "saved": {
+        "x": -9800,
+        "y": 10
+      },
+      "displays": [
+        {
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 800,
+            "height": 600
+          }
+        },
+        {
+          "workArea": {
+            "x": -900,
+            "y": 0,
+            "width": 900,
+            "height": 900
+          }
+        }
+      ],
+      "platform": "win32"
+    },
+    {
+      "op": "placement",
+      "saved": {
+        "x": null,
+        "y": null
+      },
+      "displays": [
+        null,
+        {},
+        {
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 510,
+            "height": 400
+          }
+        }
+      ],
+      "fallback": {
+        "width": 960,
+        "height": 760
+      },
+      "platform": "win32"
+    },
+    {
+      "op": "placement",
+      "saved": {},
+      "displays": [],
+      "fallback": {
+        "width": 960,
+        "height": 760
+      },
+      "platform": "darwin"
+    },
+    {
+      "op": "placement",
+      "saved": null,
+      "displays": null,
+      "platform": "linux"
+    },
+    {
+      "op": "placement",
+      "saved": {
+        "x": -20,
+        "y": 7,
+        "width": 640,
+        "height": 480
+      },
+      "displays": [
+        {
+          "workArea": {
+            "x": "-50",
+            "y": "0",
+            "width": "700",
+            "height": "500"
+          }
+        }
+      ],
+      "platform": "win32"
+    },
+    {
+      "op": "cron",
+      "expr": " ﻿*/15 \t 9-17/2  *  1,12  1-5 ",
+      "from": 1796375723456
+    },
+    {
+      "op": "cron",
+      "expr": "0 10 13 * 7",
+      "from": 1796551200000
+    },
+    {
+      "op": "cron",
+      "expr": "0 10 13 * 0",
+      "from": 1797156000000
+    },
+    {
+      "op": "cron",
+      "expr": "0 10 31 * 7",
+      "from": 1796551200000
+    },
+    {
+      "op": "cron",
+      "expr": "0 10 1 * 1",
+      "from": 1796119200000
+    },
+    {
+      "op": "cron",
+      "expr": "5 6 */2 12 7",
+      "from": 1796537100000
+    },
+    {
+      "op": "cron",
+      "expr": "5 6 */2,2 12 */7",
+      "from": 1796537100000
+    },
+    {
+      "op": "cron",
+      "expr": "*/99999999999999999999999 * * * 0-7/7",
+      "from": 1796536800000
+    },
+    {
+      "op": "cron",
+      "expr": "59 23 31 2 *",
+      "from": 1796119200000
+    },
+    {
+      "op": "cron",
+      "expr": "0 0 29 2 *",
+      "from": 1803859200000
+    },
+    {
+      "op": "cron",
+      "expr": "",
+      "from": null
+    },
+    {
+      "op": "cron",
+      "expr": "* * * * *",
+      "from": null
+    },
+    {
+      "op": "cron",
+      "expr": "60 1 * * *",
+      "from": null
+    },
+    {
+      "op": "cron",
+      "expr": "1/2 * * * *",
+      "from": null
+    },
+    {
+      "op": "cron",
+      "expr": "*/0 * * * *",
+      "from": null
+    },
+    {
+      "op": "cron",
+      "expr": "*,1 * * * *",
+      "from": null
+    },
+    {
+      "op": "cron",
+      "expr": "1,,2 * * * *",
+      "from": null
+    },
+    {
+      "op": "cron",
+      "expr": "1 2 3 4 8",
+      "from": null
+    },
+    {
+      "op": "cron",
+      "expr": "0 2 * * *",
+      "from": 1772953199000,
+      "zone": "EST5EDT,M3.2.0,M11.1.0"
+    },
+    {
+      "op": "cron",
+      "expr": "30 1 * * *",
+      "from": 1793511300000,
+      "zone": "EST5EDT,M3.2.0,M11.1.0"
+    },
+    {
+      "op": "cron",
+      "expr": "30 1 * * *",
+      "from": 1793513730000,
+      "zone": "EST5EDT,M3.2.0,M11.1.0"
+    },
+    {
+      "op": "cron",
+      "expr": "0 3 * * *",
+      "from": 1772953140000,
+      "zone": "EST5EDT,M3.2.0,M11.1.0"
+    },
+    {
+      "op": "ipc",
+      "source": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst INVOKE = [\n  \"timeline:check\",\n  \"timeline:search\",\n  \"timeline:source\",\n  \"timeline:prepare\",\n  \"timeline:download\",\n  \"timeline:generate\",\n  \"timeline:cancel\",\n  \"timeline:list\",\n  \"timeline:get\",\n  \"timeline:delete\",\n  \"timeline:export\",\n  \"app:getVersion\",\n  \"host:updateGetState\",\n  \"host:updateCheck\",\n  \"host:updateInstall\",\n  \"host:updateManual\",\n  \"config:getTheme\",\n  \"config:setTheme\",\n  \"morrow:configGetAccent\",\n  \"morrow:configSetAccent\",\n  \"morrow:configGetTimeFormat\",\n  \"morrow:configSetTimeFormat\",\n  \"morrow:configGetDateFormat\",\n  \"morrow:configSetDateFormat\",\n  \"morrow:configGetTranslateTargetLanguage\",\n  \"morrow:configSetTranslateTargetLanguage\",\n  \"morrow:configGetConversationViewEnabled\",\n  \"morrow:configSetConversationViewEnabled\",\n  \"morrow:configGetAutoLoadRemoteImages\",\n  \"morrow:configSetAutoLoadRemoteImages\",\n  \"morrow:configGetUndoSendDelaySeconds\",\n  \"morrow:configSetUndoSendDelaySeconds\",\n  \"morrow:configGetSnoozeEffective\",\n  \"morrow:configSetSnoozeEffective\",\n  \"morrow:configGetAiWriteAutoOpenOnReply\",\n  \"morrow:configSetAiWriteAutoOpenOnReply\",\n  \"morrow:configGetShowFolderChips\",\n  \"morrow:configSetShowFolderChips\",\n  \"morrow:configGetSidebarGmailFoldersExpanded\",\n  \"morrow:configSetSidebarGmailFoldersExpanded\",\n  \"morrow:configGetSidebarOutlookFoldersExpanded\",\n  \"morrow:configSetSidebarOutlookFoldersExpanded\",\n  \"morrow:configGetMarkReadCompletesAgentTodos\",\n  \"morrow:configSetMarkReadCompletesAgentTodos\",\n  \"morrow:configGetSidebarCollapsedFolders\",\n  \"morrow:configSetSidebarCollapsedFolders\",\n  \"morrow:configGetSidebarAccountFoldersExpanded\",\n  \"morrow:configSetSidebarAccountFoldersExpanded\",\n  \"morrow:configGetComposeQuoteWidth\",\n  \"morrow:configSetComposeQuoteWidth\",\n  \"morrow:configGetBrainRefreshCadence\",\n  \"morrow:configSetBrainRefreshCadence\",\n  \"morrow:configGetSyncHorizonDays\",\n  \"morrow:configSetSyncHorizonDays\",\n  \"morrow:configGetCompactMessageList\",\n  \"morrow:configSetCompactMessageList\",\n  \"morrow:configGetMailNotificationsEnabled\",\n  \"morrow:configSetMailNotificationsEnabled\",\n  \"morrow:configGetMailNotificationPreview\",\n  \"morrow:configSetMailNotificationPreview\",\n  \"mail:getNotificationSettings\",\n  \"mail:takeNotificationTarget\",\n  \"morrow:configGetDefaultScheduleDelayMinutes\",\n  \"morrow:configSetDefaultScheduleDelayMinutes\",\n  \"morrow:configGetLayoutPanes\",\n  \"morrow:configSetLayoutPanes\",\n  \"morrow:configGetMailView\",\n  \"morrow:configSetMailView\",\n  \"morrow:configGetMailColumnOrder\",\n  \"morrow:configSetMailColumnOrder\",\n  \"morrow:configGetMailColumnWidths\",\n  \"morrow:configSetMailColumnWidths\",\n  \"morrow:configGetMailHiddenColumns\",\n  \"morrow:configSetMailHiddenColumns\",\n  \"morrow:configGetOnboarding\",\n  \"morrow:configSetOnboarding\",\n  \"morrow:configGetChangelogSeen\",\n  \"morrow:configSetChangelogSeen\",\n  \"host:aiGetConfig\",\n  \"host:chatgptStatus\",\n  \"host:chatgptStart\",\n  \"host:chatgptCallback\",\n  \"host:chatgptCancel\",\n  \"host:chatgptSignOut\",\n  \"host:chatgptSelect\",\n  \"host:chatgptPreferences\",\n  \"host:chatgptResumeUsage\",\n  \"host:aiSaveConfig\",\n  \"host:aiTest\",\n  \"host:aiListModels\",\n  \"host:aiConsentStatus\",\n  \"host:aiConsentGrant\",\n  \"host:aiConsentRevoke\",\n  \"compose:translateSelection\",\n  \"mail:listAccounts\",\n  \"mail:localFolders\",\n  \"mail:mboxPick\",\n  \"mail:emlPick\",\n  \"mail:mboxJobs\",\n  \"mail:mboxStatus\",\n  \"mail:mboxStart\",\n  \"mail:mboxCancel\",\n  \"mail:mboxDiscard\",\n  \"mail:manageLocalFolder\",\n  \"mail:transferToLocal\",\n  \"mail:crossMailboxCopy\",\n  \"mail:crossMailboxMove\",\n  \"mail:moveLocalMessage\",\n  \"mail:exportLocalMessage\",\n  \"mail:exportLocalMbox\",\n  \"mail:reviewForwardOriginals\",\n  \"mail:stageForwardOriginals\",\n  \"mail:getComposeContext\",\n  \"emailBrain:getComposeSettings\",\n  \"emailBrain:saveComposeSettings\",\n  \"mail:listImapSmtpPresets\",\n  \"mail:discoverMail\",\n  \"mail:connectImapSmtp\",\n  \"mail:addAccount\",\n  \"mail:migrateGmail\",\n  \"mail:cancelOAuth\",\n  \"mail:oauthStatus\",\n  \"mail:googleOauthStatus\",\n  \"mail:importGoogleOauth\",\n  \"mail:clearGoogleOauth\",\n  \"mail:grantOrganize\",\n  \"mail:grantVacation\",\n  \"mail:vacationGet\",\n  \"mail:vacationPut\",\n  \"mail:listProviderFolders\",\n  \"mail:folderManagement\",\n  \"mail:createProviderFolder\",\n  \"mail:renameProviderFolder\",\n  \"mail:deleteProviderFolder\",\n  \"mail:moveProviderFolder\",\n  \"mail:moveFolder\",\n  \"mail:modifyMessageLabels\",\n  \"mail:moveProviderMessage\",\n  \"mail:listInboxRules\",\n  \"mail:saveInboxRule\",\n  \"mail:deleteInboxRule\",\n  \"mail:grantRules\",\n  \"mail:removeAccount\",\n  \"mail:setAccountLabel\",\n  \"mail:setOnline\",\n  \"calendar:status\",\n  \"calendar:connect\",\n  \"calendar:list\",\n  \"calendar:createEvent\",\n  \"calendar:updateEvent\",\n  \"calendar:deleteEvent\",\n  \"mail:listFromCache\",\n  \"mail:getSyncStatus\",\n  \"mail:getBodySyncStatus\",\n  \"mail:getIncompleteBodyTarget\",\n  \"mail:listFromNetwork\",\n  \"host:getDebugLog\",\n  \"mail:openEmail\",\n  \"mail:unsubscribe\",\n  \"mail:readCachedBody\",\n  \"mail:sentFollowups\",\n  \"mail:prepareDraft\",\n  \"mail:prepareForward\",\n  \"mail:dsnRedraft\",\n  \"mail:markRead\",\n  \"mail:markReadBatch\",\n  \"mail:toggleStar\",\n  \"mail:toggleStarBatch\",\n  \"mail:search\",\n  \"mail:searchLocal\",\n  \"mail:searchSender\",\n  \"mail:suggestRecipients\",\n  \"mail:listThreadMessages\",\n  \"mail:downloadAttachment\",\n  \"mail:revealSavedAttachment\",\n  \"mail:downloadAttachmentsZip\",\n  \"mail:attachmentSaveList\",\n  \"mail:fetchAttachmentBytes\",\n  \"mail:previewAttachedMessage\",\n  \"mail:previewAttachmentData\",\n  \"mail:cancelAttachmentRequest\",\n  \"mail:uploadAttachment\",\n  \"mail:openAttachmentExternally\",\n  \"mail:archive\",\n  \"mail:archiveBatch\",\n  \"mail:threadArchive\",\n  \"mail:delete\",\n  \"mail:deleteBatch\",\n  \"mail:threadTrash\",\n  \"mail:moveToFolder\",\n  \"mail:undoRemoval\",\n  \"mail:snoozeThread\",\n  \"mail:unsnoozeThread\",\n  \"mail:listSnoozed\",\n  \"mail:upsertDraft\",\n  \"mail:readDraftWording\",\n  \"mail:send\",\n  \"mail:scheduleSend\",\n  \"mail:listScheduled\",\n  \"mail:cancelScheduled\",\n  \"mail:restoreScheduled\",\n  \"mail:editScheduled\",\n  \"mail:listTemplates\",\n  \"mail:saveTemplate\",\n  \"mail:deleteTemplate\",\n  \"mail:listSignatures\",\n  \"mail:upsertSignature\",\n  \"mail:deleteSignature\",\n  \"mail:translateStart\",\n  \"mail:translateCancel\",\n  \"mail:prepareSummary\",\n  \"mail:summarizeEmail\",\n  \"mail:cancelSummary\",\n  \"aiDraftWrite:start\",\n  \"aiDraftWrite:cancel\",\n  \"aiDraftWrite:replySuggestions\",\n  \"emailBrain:getCached\",\n  \"emailBrain:getRefreshStatus\",\n  \"emailBrain:refresh\",\n  \"emailBrain:rebuild\",\n  \"emailBrain:addWritingRule\",\n  \"emailBrain:setWritingRule\",\n  \"emailBrain:deleteWritingRule\",\n  \"emailBrain:getCategories\",\n  \"emailBrain:saveCategories\",\n  \"emailBrain:addCategoryViaPrompt\",\n  \"emailBrain:fixCategory\",\n  \"emailBrain:fixItem\",\n  \"emailBrain:forgetItem\",\n  \"emailBrain:getSkills\",\n  \"emailBrain:getLibrarySkills\",\n  \"emailBrain:installSkill\",\n  \"emailBrain:removeSkill\",\n  \"emailBrain:saveCustomSkill\",\n  \"emailBrain:deleteCustomSkill\",\n  \"emailBrain:runSkill\",\n  \"emailBrain:setSkillSchedule\",\n  \"emailBrain:deleteSkillSchedule\",\n  \"emailBrain:confirmProposal\",\n  \"emailBrain:dismissProposal\",\n  \"nativeAgent:home\",\n  \"nativeAgent:home:skills\",\n  \"nativeAgent:home:librarySkills\",\n  \"nativeAgent:home:todosCached\",\n  \"nativeAgent:home:refreshTaxonomy\",\n  \"nativeAgent:home:todoUpdate\",\n  \"nativeAgent:home:replyTarget\",\n  \"nativeAgent:learning:list\",\n  \"nativeAgent:learning:forget\",\n  \"nativeAgent:learning:observe\",\n  \"nativeAgent:learning:moveCategory\",\n  \"nativeAgent:getTriage\",\n  \"nativeAgent:triage\",\n  \"nativeAgent:history\",\n  \"nativeAgent:chat\",\n  \"nativeAgent:chatHistory\",\n  \"nativeAgent:chatShow\",\n  \"nativeAgent:memoryGet\",\n  \"nativeAgent:memorySet\",\n  \"bot:getAccess\",\n  \"bot:setupText\",\n  \"bot:setEnabled\",\n  \"bot:setServeHost\",\n  \"bot:mintGrant\",\n  \"bot:configureProactive\",\n  \"bot:rotateGrant\",\n  \"bot:revokeGrant\",\n  \"bot:deleteGrant\",\n  \"bot:probeServe\",\n  \"bot:draftComposeSeed\",\n  \"bot:dismissDraftProposal\",\n  \"compose:open\",\n  \"compose:pullSeed\",\n  \"compose:setTitle\",\n  \"reader:open\",\n  \"reader:pullSeed\",\n  \"reader:copyLocalMessageLink\",\n  \"mail-list:copyAsTable\",\n  \"reader:privateChecklist\",\n  \"reader:clearLocalMessageLink\",\n  \"translate:open\",\n  \"translate:pullSeed\",\n  \"translate:report\",\n];\n\nconst EVENTS = [\n  \"timeline:progress\",\n  \"host:updatePrepareForInstall\",\n  \"host:updateResume\",\n  \"host:updateState\",\n  \"mail:accountsUpdated\",\n  \"mail:localFoldersUpdated\",\n  \"mail:folderManagementChanged\",\n  \"mail:emailsUpdated\",\n  \"mail:notificationClicked\",\n  \"mail:bodyUpdated\",\n  \"mail:attachmentProgress\",\n  \"mail:actionsSettled\",\n  \"mail:syncStatus\",\n  \"mail:bodySyncStatus\",\n  \"mail:translate:event\",\n  \"translate:update\",\n  \"aiDraftWrite:event\",\n  \"emailBrain:updated\",\n  \"emailBrain:refreshState\",\n  \"emailBrain:rebuildState\",\n  \"emailBrain:scheduleFired\",\n  \"nativeAgent:homeUpdated\",\n  \"host:menuAction\",\n  \"app:confirmQuitScheduled\",\n  \"app:dismissQuitScheduled\",\n  \"compose:requestClose\",\n  \"reader:openFailed\",\n];\n\nconst invokeSet = new Set(INVOKE);\nconst eventSet = new Set(EVENTS);\n\ncontextBridge.exposeInMainWorld(\"morrow\", {\n  reportUpdateReady() { ipcRenderer.send(\"host:updateStartupReady\"); },\n  replyUpdatePreparation(payload) {\n    if (typeof payload?.nonce === \"string\" && typeof payload.ok === \"boolean\") {\n      ipcRenderer.send(\"host:updatePrepared\", { nonce: payload.nonce, ok: payload.ok });\n    }\n  },\n  replyQuitScheduledShown(payload) {\n    if (typeof payload?.nonce === \"string\") {\n      ipcRenderer.send(\"app:quitScheduledShown\", { nonce: payload.nonce });\n    }\n  },\n  replyQuitScheduled(payload) {\n    const choice = payload && payload.choice;\n    if (typeof payload?.nonce === \"string\" && (choice === \"quit\" || choice === \"stay\" || choice === \"view\")) {\n      ipcRenderer.send(\"app:quitScheduledChoice\", { nonce: payload.nonce, choice });\n    }\n  },\n  openComposeWindow(seed) {\n    return ipcRenderer.invoke(\"compose:open\", seed);\n  },\n  pullComposeSeed() {\n    return ipcRenderer.invoke(\"compose:pullSeed\");\n  },\n  allowComposeClose() {\n    ipcRenderer.send(\"compose:allowClose\");\n  },\n  setComposeTitle(title) {\n    const text = typeof title === \"string\" ? title : \"\";\n    return ipcRenderer.invoke(\"compose:setTitle\", text);\n  },\n  openReaderWindow(seed) {\n    return ipcRenderer.invoke(\"reader:open\", seed);\n  },\n  openEmailForReader(payload) {\n    return ipcRenderer.invoke(\"mail:openEmail\", { ...payload, bindReaderLocalLink: true });\n  },\n  pullReaderSeed() {\n    return ipcRenderer.invoke(\"reader:pullSeed\");\n  },\n  arrangeReaderPair() {\n    return ipcRenderer.invoke(\"reader:arrangePair\");\n  },\n  openTranslateWindow(seed) {\n    return ipcRenderer.invoke(\"translate:open\", seed);\n  },\n  pullTranslateSeed() {\n    return ipcRenderer.invoke(\"translate:pullSeed\");\n  },\n  reportTranslate(payload) {\n    return ipcRenderer.invoke(\"translate:report\", payload);\n  },\n  invoke(channel, payload) {\n    if (!invokeSet.has(channel)) {\n      return Promise.reject(new Error(\"Unsupported channel\"));\n    }\n    return ipcRenderer.invoke(channel, payload);\n  },\n  on(channel, handler) {\n    if (!eventSet.has(channel) || typeof handler !== \"function\") return function () {};\n    const wrapped = (_event, data) => handler(data);\n    ipcRenderer.on(channel, wrapped);\n    return () => ipcRenderer.removeListener(channel, wrapped);\n  },\n});\n",
+      "events": [
+        {
+          "type": "ipc",
+          "kind": "send",
+          "channel": "mail:listFromCache",
+          "argc": 2
+        },
+        {
+          "type": "ipc",
+          "kind": "send",
+          "channel": "mail:listFromCache",
+          "argc": 9
+        },
+        {
+          "type": "ipc",
+          "kind": "unexpected",
+          "channel": "mail:listFromCache",
+          "argc": 1000001
+        },
+        {
+          "type": "ipc",
+          "kind": "send",
+          "channel": "mail:private@example.invalid",
+          "argc": 0
+        },
+        {
+          "type": "ipc",
+          "kind": "send",
+          "channel": "mail:unlisted",
+          "argc": 4
+        },
+        {
+          "type": "ipc",
+          "kind": "invoke",
+          "channel": 123,
+          "argc": "2"
+        },
+        {
+          "type": "ipc",
+          "kind": "invoke",
+          "channel": "mail:openEmail",
+          "argc": 1000000
+        },
+        {
+          "type": "console",
+          "level": 1,
+          "line": 0
+        },
+        {
+          "type": "console",
+          "level": 2,
+          "line": 10000000
+        },
+        {
+          "type": "console",
+          "level": 3,
+          "line": 10000001
+        },
+        {
+          "type": "console",
+          "level": 4,
+          "line": -1
+        },
+        {
+          "type": "console",
+          "level": "2",
+          "line": 1.1
+        },
+        {
+          "type": "console",
+          "level": null,
+          "line": 0
+        },
+        {
+          "type": "loadFailure",
+          "code": -65535
+        },
+        {
+          "type": "loadFailure",
+          "code": 65535
+        },
+        {
+          "type": "loadFailure",
+          "code": -65536
+        },
+        {
+          "type": "loadFailure",
+          "code": "42"
+        },
+        {
+          "type": "loadFailure",
+          "code": 1.2
+        }
+      ]
+    },
+    {
+      "op": "ipc",
+      "source": null,
+      "events": [
+        {
+          "type": "ipc",
+          "kind": "send",
+          "channel": "mail:listFromCache",
+          "argc": 2
+        },
+        {
+          "type": "ipc",
+          "kind": "send",
+          "channel": "mail:listFromCache",
+          "argc": 9
+        },
+        {
+          "type": "ipc",
+          "kind": "unexpected",
+          "channel": "mail:listFromCache",
+          "argc": 1000001
+        },
+        {
+          "type": "ipc",
+          "kind": "send",
+          "channel": "mail:private@example.invalid",
+          "argc": 0
+        },
+        {
+          "type": "ipc",
+          "kind": "send",
+          "channel": "mail:unlisted",
+          "argc": 4
+        },
+        {
+          "type": "ipc",
+          "kind": "invoke",
+          "channel": 123,
+          "argc": "2"
+        },
+        {
+          "type": "ipc",
+          "kind": "invoke",
+          "channel": "mail:openEmail",
+          "argc": 1000000
+        },
+        {
+          "type": "console",
+          "level": 1,
+          "line": 0
+        },
+        {
+          "type": "console",
+          "level": 2,
+          "line": 10000000
+        },
+        {
+          "type": "console",
+          "level": 3,
+          "line": 10000001
+        },
+        {
+          "type": "console",
+          "level": 4,
+          "line": -1
+        },
+        {
+          "type": "console",
+          "level": "2",
+          "line": 1.1
+        },
+        {
+          "type": "console",
+          "level": null,
+          "line": 0
+        },
+        {
+          "type": "loadFailure",
+          "code": -65535
+        },
+        {
+          "type": "loadFailure",
+          "code": 65535
+        },
+        {
+          "type": "loadFailure",
+          "code": -65536
+        },
+        {
+          "type": "loadFailure",
+          "code": "42"
+        },
+        {
+          "type": "loadFailure",
+          "code": 1.2
+        }
+      ]
+    },
+    {
+      "op": "performance",
+      "enabled": true,
+      "events": [
+        {
+          "type": "ipc",
+          "channel": "mail:listFromCache",
+          "duration": 0.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:listFromCacheAggregate",
+          "duration": 1.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:listWindowRead",
+          "duration": 2.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:loadMoreAggregate",
+          "duration": 3.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:openEmail",
+          "duration": 4.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:readEmail",
+          "duration": 5.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:readCachedBody",
+          "duration": 6.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:listThreadMessages",
+          "duration": 7.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:getLocalThreadMembers",
+          "duration": 8.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:listFromNetwork",
+          "duration": 9.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:synthetic@example.invalid",
+          "duration": 10.125
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 50
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 50.001
+        },
+        {
+          "type": "stage",
+          "stage": "startup.mail",
+          "duration": 0
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 100
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 100.001
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 100.129
+        },
+        {
+          "type": "stage",
+          "stage": "private@example.invalid",
+          "duration": 70
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": -1
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": null
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": "10"
+        },
+        {
+          "type": "stage",
+          "stage": "ipc.other",
+          "duration": 4,
+          "repeat": 1000001
+        },
+        {
+          "type": "snapshot",
+          "reset": false
+        },
+        {
+          "type": "snapshot",
+          "reset": true
+        },
+        {
+          "type": "snapshot",
+          "reset": false
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 50
+        },
+        {
+          "type": "snapshot",
+          "reset": false
+        }
+      ]
+    },
+    {
+      "op": "performance",
+      "enabled": false,
+      "events": [
+        {
+          "type": "ipc",
+          "channel": "mail:listFromCache",
+          "duration": 0.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:listFromCacheAggregate",
+          "duration": 1.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:listWindowRead",
+          "duration": 2.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:loadMoreAggregate",
+          "duration": 3.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:openEmail",
+          "duration": 4.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:readEmail",
+          "duration": 5.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:readCachedBody",
+          "duration": 6.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:listThreadMessages",
+          "duration": 7.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:getLocalThreadMembers",
+          "duration": 8.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:listFromNetwork",
+          "duration": 9.125
+        },
+        {
+          "type": "ipc",
+          "channel": "mail:synthetic@example.invalid",
+          "duration": 10.125
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 50
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 50.001
+        },
+        {
+          "type": "stage",
+          "stage": "startup.mail",
+          "duration": 0
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 100
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 100.001
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 100.129
+        },
+        {
+          "type": "stage",
+          "stage": "private@example.invalid",
+          "duration": 70
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": -1
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": null
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": "10"
+        },
+        {
+          "type": "stage",
+          "stage": "ipc.other",
+          "duration": 4,
+          "repeat": 1000001
+        },
+        {
+          "type": "snapshot",
+          "reset": false
+        },
+        {
+          "type": "snapshot",
+          "reset": true
+        },
+        {
+          "type": "snapshot",
+          "reset": false
+        },
+        {
+          "type": "stage",
+          "stage": "db.search",
+          "duration": 50
+        },
+        {
+          "type": "snapshot",
+          "reset": false
+        }
+      ]
+    },
+    {
+      "op": "phase",
+      "enabled": true,
+      "stage": "startup.mail",
+      "event": "complete"
+    },
+    {
+      "op": "phase",
+      "enabled": true,
+      "stage": "ipc.other",
+      "event": "cancelled"
+    },
+    {
+      "op": "phase",
+      "enabled": true,
+      "stage": "secret",
+      "event": "start"
+    },
+    {
+      "op": "phase",
+      "enabled": true,
+      "stage": "db.search",
+      "event": "secret"
+    },
+    {
+      "op": "eventLoop",
+      "mean": 1635000,
+      "p99": 20000000,
+      "max": 40010000
+    },
+    {
+      "op": "readerWindow",
+      "subject": "  Quarterly Report   ",
+      "seed": {
+        "accountId": "acc-1",
+        "messageId": "msg-1",
+        "keepUnread": true
+      },
+      "parent": {
+        "x": 100,
+        "y": 80
+      },
+      "index": 2,
+      "saved": {
+        "x": 120,
+        "y": 90,
+        "width": 980,
+        "height": 780
+      },
+      "displays": [
+        {
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 1600,
+            "height": 1000
+          }
+        }
+      ],
+      "bounds": {
+        "x": 176,
+        "y": 146,
+        "width": 980,
+        "height": 780
+      },
+      "originShift": 56,
+      "pairLeft": {
+        "x": 20,
+        "y": 30,
+        "width": 960,
+        "height": 760
+      },
+      "pairRight": {
+        "x": 500,
+        "y": 40,
+        "width": 900,
+        "height": 720
+      },
+      "pairArea": {
+        "x": 0,
+        "y": 0,
+        "width": 1400,
+        "height": 800
+      }
+    },
+    {
+      "op": "readerWindow",
+      "subject": "",
+      "seed": {
+        "accountId": "",
+        "messageId": "msg-1"
+      },
+      "parent": null,
+      "index": 7,
+      "saved": {
+        "x": null,
+        "y": "",
+        "width": 700
+      },
+      "displays": [
+        {
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 1600,
+            "height": 1000
+          }
+        }
+      ],
+      "bounds": {
+        "x": "bad",
+        "y": 10,
+        "width": 700,
+        "height": 500
+      },
+      "originShift": 0,
+      "pairLeft": {
+        "x": 0,
+        "y": 0,
+        "width": 800,
+        "height": 600
+      },
+      "pairRight": {
+        "x": 100,
+        "y": 0,
+        "width": 800,
+        "height": 600
+      },
+      "pairArea": {
+        "x": 0,
+        "y": 0,
+        "width": 1200,
+        "height": 800
+      }
+    },
+    {
+      "op": "composeWindow",
+      "seed": {
+        "title": "  Follow up  ",
+        "to": [
+          "a@example.invalid"
+        ]
+      },
+      "parent": {
+        "x": 40,
+        "y": 50
+      },
+      "index": 1,
+      "workArea": {
+        "x": 0,
+        "y": 0,
+        "width": 1280,
+        "height": 900
+      }
+    },
+    {
+      "op": "composeWindow",
+      "seed": null,
+      "parent": null,
+      "index": 0,
+      "workArea": {
+        "x": 0,
+        "y": 0,
+        "width": 1000,
+        "height": 700
+      }
+    },
+    {
+      "op": "composeWindow",
+      "seed": [
+        "not-an-object"
+      ],
+      "parent": null,
+      "index": 0,
+      "workArea": null
+    },
+    {
+      "op": "translateWindow",
+      "subject": "Hello\n\tWorld",
+      "language": "zh-Hant",
+      "seed": {
+        "reqId": "tr-1",
+        "subject": "Hello\n\tWorld",
+        "language": "zh-Hant",
+        "original": "Line 1\nLine 2\u0007",
+        "nodeIds": [
+          "n1",
+          "n1",
+          "n2"
+        ]
+      },
+      "parent": {
+        "x": 10,
+        "y": 20
+      },
+      "index": 3,
+      "events": [
+        {
+          "reqId": "tr-1",
+          "type": "progress",
+          "current": 1,
+          "total": 2
+        },
+        {
+          "reqId": "tr-1",
+          "type": "node",
+          "nodeId": "n1",
+          "status": "success",
+          "translatedText": "第一段"
+        },
+        {
+          "reqId": "tr-1",
+          "type": "node",
+          "nodeId": "n2",
+          "status": "success",
+          "translatedText": null,
+          "error": "Node failed"
+        },
+        {
+          "reqId": "tr-1",
+          "type": "node",
+          "nodeId": "n2",
+          "status": "success",
+          "translatedText": "第二段"
+        },
+        {
+          "reqId": "tr-1",
+          "type": "done"
+        }
+      ]
+    },
+    {
+      "op": "mailListTable",
+      "rows": [
+        {
+          "from": "​=CMD()",
+          "subject": "Line1\nLine2 \"Quote\"",
+          "received": "2026-12-05T12:00:00Z",
+          "link": {
+            "accountId": "a1",
+            "messageId": "m1",
+            "bodyEpoch": 2
+          }
+        },
+        {
+          "from": "＋Danger",
+          "subject": "Normal",
+          "received": 1764936000000,
+          "link": {
+            "accountId": "a1",
+            "messageId": "m2",
+            "bodyEpoch": -1
+          }
+        }
+      ]
+    },
+    {
+      "op": "mailListTable",
+      "rows": []
+    },
+    {
+      "op": "mailListTable",
+      "rows": [
+        {
+          "from": 123,
+          "subject": "bad"
+        }
+      ]
+    },
+    {
+      "op": "privateChecklist",
+      "actions": [
+        {
+          "action": "list"
+        },
+        {
+          "action": "add",
+          "text": "  Check invoice  "
+        },
+        {
+          "action": "add",
+          "text": "Check invoice"
+        },
+        {
+          "action": "set",
+          "id": "00000000-0000-4000-8000-000000000001",
+          "done": true
+        },
+        {
+          "action": "remove",
+          "id": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "action": "add",
+          "text": ""
+        },
+        {
+          "action": "bogus"
+        }
+      ]
+    },
+    {
+      "op": "prompt"
+    },
+    {
+      "op": "prompt",
+      "rows": []
+    },
+    {
+      "op": "prompt",
+      "rows": [
+        null,
+        {
+          "status": "failed"
+        },
+        {
+          "subject": "  ",
+          "status": "sending",
+          "sendAt": "2026-12-05T12:00:00Z"
+        },
+        {
+          "subject": " Fixture ",
+          "sendAt": "invalid"
+        },
+        {
+          "subject": "message 0"
+        },
+        {
+          "subject": "message 1"
+        },
+        {
+          "subject": "message 2"
+        },
+        {
+          "subject": "message 3"
+        }
+      ]
+    },
+    {
+      "op": "prompt",
+      "rows": [
+        null,
+        {
+          "status": "failed"
+        },
+        {
+          "subject": "  ",
+          "status": "sending",
+          "sendAt": "2026-12-05T12:00:00Z"
+        }
+      ]
+    },
+    {
+      "op": "prompt",
+      "rows": [
+        {
+          "subject": 12,
+          "sendAt": 1
+        }
+      ]
+    },
+    {
+      "op": "quit",
+      "platform": "darwin",
+      "steps": [
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": true,
+            "aborted": false,
+            "busy": true
+          }
+        ],
+        [
+          {
+            "action": "ordinaryChoice",
+            "quit": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "ordinaryChoice",
+            "quit": true,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "ordinaryCleanupFinished",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ]
+      ]
+    },
+    {
+      "op": "quit",
+      "platform": "win32",
+      "steps": [
+        [
+          {
+            "action": "close",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "ordinaryChoice",
+            "quit": true,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "ordinaryCleanupFinished",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "resumeUpdate",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ]
+      ]
+    },
+    {
+      "op": "quit",
+      "platform": "darwin",
+      "steps": [
+        [
+          {
+            "action": "startUpdate",
+            "warning": true,
+            "aborted": true
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": true,
+            "aborted": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "updateChoice",
+            "quit": false,
+            "aborted": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": true,
+            "aborted": false
+          }
+        ],
+        [
+          {
+            "action": "abortUpdatePrompt",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": false,
+            "aborted": false,
+            "busy": true
+          }
+        ],
+        [
+          {
+            "action": "updateChoice",
+            "quit": true,
+            "aborted": true,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": false,
+            "aborted": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "updateCleanupFinished",
+            "ok": true,
+            "aborted": true,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": false,
+            "aborted": false
+          }
+        ],
+        [
+          {
+            "action": "updateCleanupFinished",
+            "ok": false,
+            "aborted": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": false,
+            "aborted": false
+          }
+        ],
+        [
+          {
+            "action": "updateCleanupFinished",
+            "ok": true,
+            "aborted": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "updateBeforeExitFinished",
+            "ok": true,
+            "aborted": true,
+            "failQuit": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": false,
+            "aborted": false
+          }
+        ],
+        [
+          {
+            "action": "updateCleanupFinished",
+            "ok": true,
+            "aborted": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "updateBeforeExitFinished",
+            "ok": false,
+            "aborted": false,
+            "failQuit": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": false,
+            "aborted": false
+          }
+        ],
+        [
+          {
+            "action": "updateCleanupFinished",
+            "ok": true,
+            "aborted": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "updateBeforeExitFinished",
+            "ok": true,
+            "aborted": false,
+            "failQuit": true,
+            "warning": false
+          },
+          {
+            "action": "updateQuitFinished",
+            "ok": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "startUpdate",
+            "warning": true,
+            "aborted": false
+          }
+        ],
+        [
+          {
+            "action": "updateChoice",
+            "quit": true,
+            "aborted": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "updateCleanupFinished",
+            "ok": true,
+            "aborted": false,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "updateBeforeExitFinished",
+            "ok": true,
+            "aborted": false,
+            "failQuit": false,
+            "warning": false
+          },
+          {
+            "action": "updateQuitFinished",
+            "ok": true,
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "resumeUpdate",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "close",
+            "warning": true
+          }
+        ],
+        [
+          {
+            "action": "beforeQuit",
+            "warning": false
+          }
+        ],
+        [
+          {
+            "action": "ordinaryCleanupFinished",
+            "warning": false
+          }
+        ]
+      ]
+    }
+  ],
+  "expected": [
+    {
+      "userData": "C:\\Users\\Fixture\\AppData\\Roaming\\Morrow Mail",
+      "preload": "C:\\Users\\Fixture\\AppData\\Roaming\\Morrow Mail\\preload.mjs"
+    },
+    {
+      "userData": "C:\\Users\\Fixture\\AppData\\Alternate\\",
+      "preload": "C:\\Users\\Fixture\\AppData\\Roaming\\Morrow Mail\\preload.mjs"
+    },
+    {
+      "userData": "C:\\Users\\Fixture\\AppData\\Roaming",
+      "preload": "C:\\Users\\Fixture\\AppData\\Roaming\\Morrow Mail\\preload.mjs"
+    },
+    {
+      "userData": " available ",
+      "preload": " available \\preload.mjs"
+    },
+    {
+      "userData": "C:\\Users\\Fixture\\AppData\\Roaming\\Morrow Mail",
+      "preload": "C:\\Users\\Fixture\\AppData\\Roaming\\Morrow Mail\\preload.mjs"
+    },
+    {
+      "userData": "/electron",
+      "preload": "\\electron\\preload.mjs"
+    },
+    {
+      "userData": "./first",
+      "preload": "first\\preload.mjs"
+    },
+    {
+      "userData": "./second",
+      "preload": "second\\preload.mjs"
+    },
+    {
+      "userData": "./legacy/../old/",
+      "preload": "old\\preload.mjs"
+    },
+    {
+      "userData": "\\\\server\\share\\appdata\\Morrow Mail",
+      "preload": "\\\\server\\share\\appdata\\Morrow Mail\\preload.mjs"
+    },
+    {
+      "userData": " \\Morrow Mail",
+      "preload": " \\Morrow Mail\\preload.mjs"
+    },
+    {
+      "userData": "AppData\\Roaming\\Morrow Mail",
+      "preload": "AppData\\Roaming\\Morrow Mail\\preload.mjs"
+    },
+    {
+      "userData": "C:relative",
+      "preload": "C:relative\\preload.mjs"
+    },
+    ".",
+    ".",
+    "\\a",
+    "a\\c\\",
+    "..\\..\\",
+    "\\server\\share",
+    "\\server\\share",
+    "\\\\server\\share\\leaf",
+    "\\\\server\\share\\",
+    "\\\\server\\share\\",
+    "C:\\leaf",
+    "C:.\\",
+    "名\\🌔",
+    "C:.",
+    ".\\a:b",
+    "b:a:b",
+    ":",
+    "\\\\?\\C:\\leaf",
+    {
+      "userData": "/home/fixture/Library/Application Support/Morrow Mail",
+      "preload": "/home/fixture/Library/Application Support/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/Library/Alternate/",
+      "preload": "/home/fixture/Library/Application Support/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/Library/Application Support",
+      "preload": "/home/fixture/Library/Application Support/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": " available ",
+      "preload": " available /preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/Library/Application Support/Morrow Mail",
+      "preload": "/home/fixture/Library/Application Support/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "/electron",
+      "preload": "/electron/preload.mjs"
+    },
+    {
+      "userData": "./first",
+      "preload": "first/preload.mjs"
+    },
+    {
+      "userData": "./second",
+      "preload": "second/preload.mjs"
+    },
+    {
+      "userData": "./legacy/../old/",
+      "preload": "old/preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/Library/Application Support/Morrow Mail",
+      "preload": "/home/fixture/Library/Application Support/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/Library/Application Support/Morrow Mail",
+      "preload": "/home/fixture/Library/Application Support/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "Library/Application Support/Morrow Mail",
+      "preload": "Library/Application Support/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "C:relative",
+      "preload": "C:relative/preload.mjs"
+    },
+    ".",
+    ".",
+    "/a",
+    "a/c/",
+    "../../",
+    "/server/share",
+    "/server/share",
+    "/server/leaf",
+    "/server/share",
+    "/server/share/",
+    "leaf",
+    "./",
+    "名/🌔",
+    ".",
+    "a:b",
+    "a:b",
+    ":",
+    "/?/C:/leaf",
+    {
+      "userData": "/home/fixture/.config/Morrow Mail",
+      "preload": "/home/fixture/.config/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/Alternate/",
+      "preload": "/home/fixture/.config/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/.config",
+      "preload": "/home/fixture/.config/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": " available ",
+      "preload": " available /preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/.config/Morrow Mail",
+      "preload": "/home/fixture/.config/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "/electron",
+      "preload": "/electron/preload.mjs"
+    },
+    {
+      "userData": "./first",
+      "preload": "first/preload.mjs"
+    },
+    {
+      "userData": "./second",
+      "preload": "second/preload.mjs"
+    },
+    {
+      "userData": "./legacy/../old/",
+      "preload": "old/preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/.config/Morrow Mail",
+      "preload": "/home/fixture/.config/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "/home/fixture/.config/Morrow Mail",
+      "preload": "/home/fixture/.config/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": ".config/Morrow Mail",
+      "preload": ".config/Morrow Mail/preload.mjs"
+    },
+    {
+      "userData": "C:relative",
+      "preload": "C:relative/preload.mjs"
+    },
+    ".",
+    ".",
+    "/a",
+    "a/c/",
+    "../../",
+    "/server/share",
+    "/server/share",
+    "/server/leaf",
+    "/server/share",
+    "/server/share/",
+    "leaf",
+    "./",
+    "名/🌔",
+    ".",
+    "a:b",
+    "a:b",
+    ":",
+    "/?/C:/leaf",
+    ".\\NUL:.",
+    ".\\a\\leaf",
+    "C:\\Users\\fixture\\leaf",
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "daily",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "manual",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "manual",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "manual",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "manual",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "manual",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "daily",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "manual",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "manual",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "daily",
+      "syncHorizonDays": 180,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "dark",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "weekly",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "dark",
+      "accent": "#AABBCC",
+      "timeFormat": "24h",
+      "dateFormat": "dd/mmmm/yyyy",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": false,
+      "remoteImages": false,
+      "undoSendDelaySeconds": 7,
+      "snooze": true,
+      "aiWriteAutoOpenOnReply": false,
+      "markReadCompletesAgentTodos": true,
+      "showFolderChips": false,
+      "sidebarGmailFoldersExpanded": false,
+      "sidebarOutlookFoldersExpanded": true,
+      "sidebarCollapsedFolders": {
+        "a": [
+          "x",
+          "y"
+        ]
+      },
+      "sidebarAccountFoldersExpanded": {
+        "a": false,
+        "b": true
+      },
+      "composeQuoteWidth": 300,
+      "brainCompose": {
+        "ccByDomain": {
+          "example.invalid": [
+            "ada@example.invalid"
+          ]
+        },
+        "bccByDomain": {},
+        "accounts": {
+          "box": {
+            "aliases": [
+              {
+                "address": "me@alias.invalid",
+                "domain": ""
+              }
+            ],
+            "preferredFromAddress": "",
+            "defaultDomain": "",
+            "senderNames": {
+              "me@alias.invalid": ""
+            }
+          }
+        }
+      },
+      "brainRefreshCadence": "weekly",
+      "syncHorizonDays": 365,
+      "compactMessageList": false,
+      "mailNotificationsEnabled": false,
+      "mailNotificationPreview": "sender",
+      "defaultScheduleDelayMinutes": 10080,
+      "layoutPanes": {
+        "folders": 140,
+        "list": 200,
+        "reading": 4000
+      },
+      "mailView": {
+        "layout": "window",
+        "listHeight": 1600
+      },
+      "changelogSeen": "2.10.0-rc.1",
+      "onboarding": {
+        "status": "active",
+        "step": 4,
+        "accountId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "mailColumnOrder": [
+        "subject",
+        "location",
+        "star",
+        "date",
+        "recipient",
+        "sender"
+      ],
+      "mailHiddenColumns": [
+        "star",
+        "sender",
+        "location"
+      ],
+      "mailColumnWidths": {
+        "star": 32,
+        "recipient": 276,
+        "location": 640
+      }
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "24h",
+      "dateFormat": "dd/mmmm/yyyy",
+      "translateTargetLanguage": "es",
+      "conversationView": false,
+      "remoteImages": false,
+      "undoSendDelaySeconds": 30,
+      "snooze": true,
+      "aiWriteAutoOpenOnReply": false,
+      "markReadCompletesAgentTodos": true,
+      "showFolderChips": false,
+      "sidebarGmailFoldersExpanded": false,
+      "sidebarOutlookFoldersExpanded": true,
+      "sidebarCollapsedFolders": {
+        "a": [
+          "x",
+          "y"
+        ]
+      },
+      "sidebarAccountFoldersExpanded": {
+        "a": false,
+        "b": true
+      },
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "weekly",
+      "syncHorizonDays": 0,
+      "compactMessageList": false,
+      "mailNotificationsEnabled": false,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 10080,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "subject",
+        "location",
+        "star",
+        "date",
+        "recipient",
+        "sender"
+      ],
+      "mailHiddenColumns": [
+        "star",
+        "sender",
+        "location"
+      ],
+      "mailColumnWidths": {
+        "star": 32,
+        "recipient": 276,
+        "location": 640
+      }
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": true,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {
+        "box-4": [
+          "a"
+        ],
+        "box-5": [
+          "a"
+        ],
+        "box-6": [
+          "a"
+        ],
+        "box-7": [
+          "a"
+        ],
+        "box-8": [
+          "a"
+        ],
+        "box-9": [
+          "a"
+        ],
+        "box-10": [
+          "a"
+        ],
+        "box-11": [
+          "a"
+        ],
+        "box-12": [
+          "a"
+        ],
+        "box-13": [
+          "a"
+        ],
+        "box-14": [
+          "a"
+        ],
+        "box-15": [
+          "a"
+        ],
+        "box-16": [
+          "a"
+        ],
+        "box-17": [
+          "a"
+        ],
+        "box-18": [
+          "a"
+        ],
+        "box-19": [
+          "a"
+        ],
+        "box-20": [
+          "a"
+        ],
+        "box-21": [
+          "a"
+        ],
+        "box-22": [
+          "a"
+        ],
+        "box-23": [
+          "a"
+        ],
+        "box-24": [
+          "a"
+        ],
+        "box-25": [
+          "a"
+        ],
+        "box-26": [
+          "a"
+        ],
+        "box-27": [
+          "a"
+        ],
+        "box-28": [
+          "a"
+        ],
+        "box-29": [
+          "a"
+        ],
+        "box-30": [
+          "a"
+        ],
+        "box-31": [
+          "a"
+        ],
+        "box-32": [
+          "a"
+        ],
+        "box-33": [
+          "a"
+        ],
+        "box-34": [
+          "a"
+        ],
+        "box-35": [
+          "a"
+        ],
+        "box-36": [
+          "a"
+        ],
+        "box-37": [
+          "a"
+        ],
+        "box-38": [
+          "a"
+        ],
+        "box-39": [
+          "a"
+        ],
+        "box-40": [
+          "a"
+        ],
+        "box-41": [
+          "a"
+        ],
+        "box-42": [
+          "a"
+        ],
+        "box-43": [
+          "a"
+        ],
+        "box-44": [
+          "a"
+        ],
+        "box-45": [
+          "a"
+        ],
+        "box-46": [
+          "a"
+        ],
+        "box-47": [
+          "a"
+        ],
+        "box-48": [
+          "a"
+        ],
+        "box-49": [
+          "a"
+        ],
+        "box-50": [
+          "a"
+        ],
+        "box-51": [
+          "a"
+        ],
+        "box-52": [
+          "a"
+        ],
+        "box-53": [
+          "a"
+        ],
+        "box-54": [
+          "a"
+        ],
+        "box-55": [
+          "a"
+        ],
+        "box-56": [
+          "a"
+        ],
+        "box-57": [
+          "a"
+        ],
+        "box-58": [
+          "a"
+        ],
+        "box-59": [
+          "a"
+        ],
+        "box-60": [
+          "a"
+        ],
+        "box-61": [
+          "a"
+        ],
+        "box-62": [
+          "a"
+        ],
+        "box-63": [
+          "a"
+        ],
+        "box-64": [
+          "a"
+        ],
+        "box-65": [
+          "a"
+        ],
+        "box-66": [
+          "a"
+        ],
+        "box-67": [
+          "a"
+        ],
+        "box-68": [
+          "a"
+        ],
+        "box-69": [
+          "a"
+        ],
+        "box-70": [
+          "a"
+        ],
+        "box-71": [
+          "a"
+        ],
+        "box-72": [
+          "a"
+        ],
+        "box-73": [
+          "a"
+        ],
+        "box-74": [
+          "a"
+        ],
+        "box-75": [
+          "a"
+        ],
+        "box-76": [
+          "a"
+        ],
+        "box-77": [
+          "a"
+        ],
+        "box-78": [
+          "a"
+        ],
+        "box-79": [
+          "a"
+        ],
+        "box-80": [
+          "a"
+        ],
+        "box-81": [
+          "a"
+        ],
+        "box-82": [
+          "a"
+        ],
+        "box-83": [
+          "folder-5",
+          "folder-6",
+          "folder-7",
+          "folder-8",
+          "folder-9",
+          "folder-10",
+          "folder-11",
+          "folder-12",
+          "folder-13",
+          "folder-14",
+          "folder-15",
+          "folder-16",
+          "folder-17",
+          "folder-18",
+          "folder-19",
+          "folder-20",
+          "folder-21",
+          "folder-22",
+          "folder-23",
+          "folder-24",
+          "folder-25",
+          "folder-26",
+          "folder-27",
+          "folder-28",
+          "folder-29",
+          "folder-30",
+          "folder-31",
+          "folder-32",
+          "folder-33",
+          "folder-34",
+          "folder-35",
+          "folder-36",
+          "folder-37",
+          "folder-38",
+          "folder-39",
+          "folder-40",
+          "folder-41",
+          "folder-42",
+          "folder-43",
+          "folder-44",
+          "folder-45",
+          "folder-46",
+          "folder-47",
+          "folder-48",
+          "folder-49",
+          "folder-50",
+          "folder-51",
+          "folder-52",
+          "folder-53",
+          "folder-54",
+          "folder-55",
+          "folder-56",
+          "folder-57",
+          "folder-58",
+          "folder-59",
+          "folder-60",
+          "folder-61",
+          "folder-62",
+          "folder-63",
+          "folder-64",
+          "folder-65",
+          "folder-66",
+          "folder-67",
+          "folder-68",
+          "folder-69",
+          "folder-70",
+          "folder-71",
+          "folder-72",
+          "folder-73",
+          "folder-74",
+          "folder-75",
+          "folder-76",
+          "folder-77",
+          "folder-78",
+          "folder-79",
+          "folder-80",
+          "folder-81",
+          "folder-82",
+          "folder-83",
+          "folder-84",
+          "folder-85",
+          "folder-86",
+          "folder-87",
+          "folder-88",
+          "folder-89",
+          "folder-90",
+          "folder-91",
+          "folder-92",
+          "folder-93",
+          "folder-94",
+          "folder-95",
+          "folder-96",
+          "folder-97",
+          "folder-98",
+          "folder-99",
+          "folder-100",
+          "folder-101",
+          "folder-102",
+          "folder-103",
+          "folder-104",
+          "folder-105",
+          "folder-106",
+          "folder-107",
+          "folder-108",
+          "folder-109",
+          "folder-110",
+          "folder-111",
+          "folder-112",
+          "folder-113",
+          "folder-114",
+          "folder-115",
+          "folder-116",
+          "folder-117",
+          "folder-118",
+          "folder-119",
+          "folder-120",
+          "folder-121",
+          "folder-122",
+          "folder-123",
+          "folder-124",
+          "folder-125",
+          "folder-126",
+          "folder-127",
+          "folder-128",
+          "folder-129",
+          "folder-130",
+          "folder-131",
+          "folder-132",
+          "folder-133",
+          "folder-134",
+          "folder-135",
+          "folder-136",
+          "folder-137",
+          "folder-138",
+          "folder-139",
+          "folder-140",
+          "folder-141",
+          "folder-142",
+          "folder-143",
+          "folder-144",
+          "folder-145",
+          "folder-146",
+          "folder-147",
+          "folder-148",
+          "folder-149",
+          "folder-150",
+          "folder-151",
+          "folder-152",
+          "folder-153",
+          "folder-154",
+          "folder-155",
+          "folder-156",
+          "folder-157",
+          "folder-158",
+          "folder-159",
+          "folder-160",
+          "folder-161",
+          "folder-162",
+          "folder-163",
+          "folder-164",
+          "folder-165",
+          "folder-166",
+          "folder-167",
+          "folder-168",
+          "folder-169",
+          "folder-170",
+          "folder-171",
+          "folder-172",
+          "folder-173",
+          "folder-174",
+          "folder-175",
+          "folder-176",
+          "folder-177",
+          "folder-178",
+          "folder-179",
+          "folder-180",
+          "folder-181",
+          "folder-182",
+          "folder-183",
+          "folder-184",
+          "folder-185",
+          "folder-186",
+          "folder-187",
+          "folder-188",
+          "folder-189",
+          "folder-190",
+          "folder-191",
+          "folder-192",
+          "folder-193",
+          "folder-194",
+          "folder-195",
+          "folder-196",
+          "folder-197",
+          "folder-198",
+          "folder-199",
+          "folder-200",
+          "folder-201",
+          "folder-202",
+          "folder-203",
+          "folder-204",
+          "folder-205",
+          "folder-206",
+          "folder-207",
+          "folder-208",
+          "folder-209",
+          "folder-210",
+          "folder-211",
+          "folder-212",
+          "folder-213",
+          "folder-214",
+          "folder-215",
+          "folder-216",
+          "folder-217",
+          "folder-218",
+          "folder-219",
+          "folder-220",
+          "folder-221",
+          "folder-222",
+          "folder-223",
+          "folder-224",
+          "folder-225",
+          "folder-226",
+          "folder-227",
+          "folder-228",
+          "folder-229",
+          "folder-230",
+          "folder-231",
+          "folder-232",
+          "folder-233",
+          "folder-234",
+          "folder-235",
+          "folder-236",
+          "folder-237",
+          "folder-238",
+          "folder-239",
+          "folder-240",
+          "folder-241",
+          "folder-242",
+          "folder-243",
+          "folder-244",
+          "folder-245",
+          "folder-246",
+          "folder-247",
+          "folder-248",
+          "folder-249",
+          "folder-250",
+          "folder-251",
+          "folder-252",
+          "folder-253",
+          "folder-254",
+          "folder-255",
+          "folder-256",
+          "folder-257",
+          "folder-258",
+          "folder-259",
+          "folder-260",
+          "folder-261",
+          "folder-262",
+          "folder-263",
+          "folder-264",
+          "folder-265",
+          "folder-266",
+          "folder-267",
+          "folder-268",
+          "folder-269",
+          "folder-270",
+          "folder-271",
+          "folder-272",
+          "folder-273",
+          "folder-274",
+          "folder-275",
+          "folder-276",
+          "folder-277",
+          "folder-278",
+          "folder-279",
+          "folder-280",
+          "folder-281",
+          "folder-282",
+          "folder-283",
+          "folder-284",
+          "folder-285",
+          "folder-286",
+          "folder-287",
+          "folder-288",
+          "folder-289",
+          "folder-290",
+          "folder-291",
+          "folder-292",
+          "folder-293",
+          "folder-294",
+          "folder-295",
+          "folder-296",
+          "folder-297",
+          "folder-298",
+          "folder-299",
+          "folder-300",
+          "folder-301",
+          "folder-302",
+          "folder-303",
+          "folder-304"
+        ]
+      },
+      "sidebarAccountFoldersExpanded": {
+        "box-4": true,
+        "box-5": true,
+        "box-6": true,
+        "box-7": true,
+        "box-8": true,
+        "box-9": true,
+        "box-10": true,
+        "box-11": true,
+        "box-12": true,
+        "box-13": true,
+        "box-14": true,
+        "box-15": true,
+        "box-16": true,
+        "box-17": true,
+        "box-18": true,
+        "box-19": true,
+        "box-20": true,
+        "box-21": true,
+        "box-22": true,
+        "box-23": true,
+        "box-24": true,
+        "box-25": true,
+        "box-26": true,
+        "box-27": true,
+        "box-28": true,
+        "box-29": true,
+        "box-30": true,
+        "box-31": true,
+        "box-32": true,
+        "box-33": true,
+        "box-34": true,
+        "box-35": true,
+        "box-36": true,
+        "box-37": true,
+        "box-38": true,
+        "box-39": true,
+        "box-40": true,
+        "box-41": true,
+        "box-42": true,
+        "box-43": true,
+        "box-44": true,
+        "box-45": true,
+        "box-46": true,
+        "box-47": true,
+        "box-48": true,
+        "box-49": true,
+        "box-50": true,
+        "box-51": true,
+        "box-52": true,
+        "box-53": true,
+        "box-54": true,
+        "box-55": true,
+        "box-56": true,
+        "box-57": true,
+        "box-58": true,
+        "box-59": true,
+        "box-60": true,
+        "box-61": true,
+        "box-62": true,
+        "box-63": true,
+        "box-64": true,
+        "box-65": true,
+        "box-66": true,
+        "box-67": true,
+        "box-68": true,
+        "box-69": true,
+        "box-70": true,
+        "box-71": true,
+        "box-72": true,
+        "box-73": true,
+        "box-74": true,
+        "box-75": true,
+        "box-76": true,
+        "box-77": true,
+        "box-78": true,
+        "box-79": true,
+        "box-80": true,
+        "box-81": true,
+        "box-82": true,
+        "box-83": true
+      },
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "daily",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": null,
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "theme": "light",
+      "accent": "#193C34",
+      "timeFormat": "system",
+      "dateFormat": "system",
+      "translateTargetLanguage": "zh-Hant",
+      "conversationView": true,
+      "remoteImages": false,
+      "undoSendDelaySeconds": 30,
+      "snooze": false,
+      "aiWriteAutoOpenOnReply": true,
+      "markReadCompletesAgentTodos": false,
+      "showFolderChips": true,
+      "sidebarGmailFoldersExpanded": true,
+      "sidebarOutlookFoldersExpanded": false,
+      "sidebarCollapsedFolders": {},
+      "sidebarAccountFoldersExpanded": {},
+      "composeQuoteWidth": 420,
+      "brainCompose": {
+        "ccByDomain": {},
+        "bccByDomain": {},
+        "accounts": {}
+      },
+      "brainRefreshCadence": "daily",
+      "syncHorizonDays": 0,
+      "compactMessageList": true,
+      "mailNotificationsEnabled": true,
+      "mailNotificationPreview": "hidden",
+      "defaultScheduleDelayMinutes": 0,
+      "layoutPanes": {
+        "folders": 260,
+        "list": 360,
+        "reading": 0
+      },
+      "mailView": {
+        "layout": "right",
+        "listHeight": 320
+      },
+      "changelogSeen": "",
+      "onboarding": {
+        "status": "active",
+        "step": 4,
+        "accountId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa�"
+      },
+      "mailColumnOrder": [
+        "star",
+        "date",
+        "recipient",
+        "sender",
+        "subject"
+      ],
+      "mailHiddenColumns": [],
+      "mailColumnWidths": {}
+    },
+    {
+      "shell": {
+        "x": null,
+        "y": null,
+        "width": null,
+        "height": null,
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "reader": {
+        "x": null,
+        "y": null,
+        "width": null,
+        "height": null
+      },
+      "shellUpdate": {
+        "x": null,
+        "y": null,
+        "width": 901,
+        "height": null,
+        "maximized": false,
+        "fullscreen": true,
+        "zoomLevel": 0
+      },
+      "readerUpdate": {
+        "x": 40,
+        "y": -30,
+        "width": 960,
+        "height": 760
+      }
+    },
+    {
+      "shell": {
+        "x": null,
+        "y": null,
+        "width": null,
+        "height": null,
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "reader": {
+        "x": null,
+        "y": null,
+        "width": null,
+        "height": null
+      },
+      "shellUpdate": {
+        "x": 0,
+        "y": 16,
+        "width": 768,
+        "height": 480,
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": -2.12
+      },
+      "readerUpdate": {
+        "x": null,
+        "y": null,
+        "width": null,
+        "height": null
+      }
+    },
+    {
+      "shell": {
+        "x": -5,
+        "y": 6,
+        "width": null,
+        "height": null,
+        "maximized": true,
+        "fullscreen": false,
+        "zoomLevel": 2
+      },
+      "reader": {
+        "x": 29,
+        "y": 30,
+        "width": 900,
+        "height": 700
+      },
+      "shellUpdate": {
+        "x": -5,
+        "y": null,
+        "width": null,
+        "height": 480,
+        "maximized": true,
+        "fullscreen": false,
+        "zoomLevel": 9
+      },
+      "readerUpdate": {
+        "x": 29,
+        "y": null,
+        "width": null,
+        "height": 16000
+      }
+    },
+    {
+      "shell": {
+        "x": null,
+        "y": null,
+        "width": null,
+        "height": null,
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "reader": {
+        "x": null,
+        "y": null,
+        "width": null,
+        "height": null
+      },
+      "shellUpdate": {
+        "x": null,
+        "y": null,
+        "width": null,
+        "height": null,
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "readerUpdate": {
+        "x": null,
+        "y": null,
+        "width": 641,
+        "height": null
+      }
+    },
+    {
+      "placed": {
+        "bounds": {
+          "x": -500,
+          "y": 80,
+          "width": 1200,
+          "height": 500
+        },
+        "maximized": true,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "minimum": {
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    },
+    {
+      "placed": {
+        "bounds": {
+          "x": -900,
+          "y": 0,
+          "width": 900,
+          "height": 900
+        },
+        "maximized": false,
+        "fullscreen": true,
+        "zoomLevel": 5.58
+      },
+      "minimum": {
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    },
+    {
+      "placed": {
+        "bounds": {
+          "width": 640,
+          "height": 480
+        },
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "minimum": {
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    },
+    {
+      "placed": {
+        "bounds": {
+          "x": 160,
+          "y": 120,
+          "width": 640,
+          "height": 480
+        },
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "minimum": {
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    },
+    {
+      "placed": {
+        "bounds": {
+          "width": 1200,
+          "height": 800
+        },
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "minimum": {
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    },
+    {
+      "placed": {
+        "bounds": {
+          "width": 510,
+          "height": 400
+        },
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "minimum": {
+        "minWidth": 510,
+        "minHeight": 400
+      }
+    },
+    {
+      "placed": {
+        "bounds": {
+          "width": 960,
+          "height": 760
+        },
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "minimum": {}
+    },
+    {
+      "placed": {
+        "bounds": {
+          "width": 1200,
+          "height": 800
+        },
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "minimum": {}
+    },
+    {
+      "placed": {
+        "bounds": {
+          "width": 640,
+          "height": 480
+        },
+        "maximized": false,
+        "fullscreen": false,
+        "zoomLevel": 0
+      },
+      "minimum": {
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    },
+    {
+      "parsed": {
+        "minute": "*/15",
+        "hour": "9-17/2",
+        "dom": "*",
+        "month": "1,12",
+        "dow": "1-5"
+      },
+      "matches": true,
+      "next": 1796376600000
+    },
+    {
+      "parsed": {
+        "minute": "0",
+        "hour": "10",
+        "dom": "13",
+        "month": "*",
+        "dow": "7"
+      },
+      "matches": true,
+      "next": 1797156000000
+    },
+    {
+      "parsed": {
+        "minute": "0",
+        "hour": "10",
+        "dom": "13",
+        "month": "*",
+        "dow": "0"
+      },
+      "matches": true,
+      "next": 1797760800000
+    },
+    {
+      "parsed": {
+        "minute": "0",
+        "hour": "10",
+        "dom": "31",
+        "month": "*",
+        "dow": "7"
+      },
+      "matches": true,
+      "next": 1797156000000
+    },
+    {
+      "parsed": {
+        "minute": "0",
+        "hour": "10",
+        "dom": "1",
+        "month": "*",
+        "dow": "1"
+      },
+      "matches": true,
+      "next": 1796637600000
+    },
+    {
+      "parsed": {
+        "minute": "5",
+        "hour": "6",
+        "dom": "*/2",
+        "month": "12",
+        "dow": "7"
+      },
+      "matches": false,
+      "next": 1797141900000
+    },
+    {
+      "parsed": {
+        "minute": "5",
+        "hour": "6",
+        "dom": "*/2,2",
+        "month": "12",
+        "dow": "*/7"
+      },
+      "matches": false,
+      "next": 1797141900000
+    },
+    {
+      "parsed": {
+        "minute": "*/99999999999999999999999",
+        "hour": "*",
+        "dom": "*",
+        "month": "*",
+        "dow": "0-7/7"
+      },
+      "matches": true,
+      "next": 1796540400000
+    },
+    {
+      "parsed": {
+        "minute": "59",
+        "hour": "23",
+        "dom": "31",
+        "month": "2",
+        "dow": "*"
+      },
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": {
+        "minute": "0",
+        "hour": "0",
+        "dom": "29",
+        "month": "2",
+        "dow": "*"
+      },
+      "matches": false,
+      "next": 1835395200000
+    },
+    {
+      "parsed": null,
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": {
+        "minute": "*",
+        "hour": "*",
+        "dom": "*",
+        "month": "*",
+        "dow": "*"
+      },
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": null,
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": null,
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": null,
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": null,
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": null,
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": null,
+      "matches": false,
+      "next": null
+    },
+    {
+      "parsed": {
+        "minute": "0",
+        "hour": "2",
+        "dom": "*",
+        "month": "*",
+        "dow": "*"
+      },
+      "matches": false,
+      "next": 1773036000000
+    },
+    {
+      "parsed": {
+        "minute": "30",
+        "hour": "1",
+        "dom": "*",
+        "month": "*",
+        "dow": "*"
+      },
+      "matches": false,
+      "next": 1793601000000
+    },
+    {
+      "parsed": {
+        "minute": "30",
+        "hour": "1",
+        "dom": "*",
+        "month": "*",
+        "dow": "*"
+      },
+      "matches": false,
+      "next": 1793511000000
+    },
+    {
+      "parsed": {
+        "minute": "0",
+        "hour": "3",
+        "dom": "*",
+        "month": "*",
+        "dow": "*"
+      },
+      "matches": false,
+      "next": 1772953200000
+    },
+    {
+      "lines": [
+        "send mail:listFromCache argc=2",
+        "invoke mail:listFromCache argc=unknown",
+        "send unknown argc=0",
+        "invoke unknown argc=unknown",
+        "invoke mail:openEmail argc=1000000",
+        "[console] level=1 line=0",
+        "[console] level=2 line=10000000",
+        "[console] level=3 line=unknown",
+        "[console] level=unknown line=unknown",
+        "[console] level=unknown line=unknown",
+        "[console] level=unknown line=0",
+        "[fail-load] code=-65535",
+        "[fail-load] code=65535",
+        "[fail-load] code=unknown",
+        "[fail-load] code=unknown",
+        "[fail-load] code=unknown"
+      ],
+      "error": [
+        "[console] level=2 line=10000000",
+        "[console] level=3 line=unknown",
+        "[fail-load] code=-65535",
+        "[fail-load] code=65535",
+        "[fail-load] code=unknown",
+        "[fail-load] code=unknown",
+        "[fail-load] code=unknown"
+      ],
+      "note": [
+        "[console] level=2 line=10000000",
+        "[console] level=3 line=unknown"
+      ]
+    },
+    {
+      "lines": [
+        "send unknown argc=2",
+        "invoke unknown argc=unknown",
+        "[console] level=1 line=0",
+        "[console] level=2 line=10000000",
+        "[console] level=3 line=unknown",
+        "[console] level=unknown line=unknown",
+        "[console] level=unknown line=unknown",
+        "[console] level=unknown line=0",
+        "[fail-load] code=-65535",
+        "[fail-load] code=65535",
+        "[fail-load] code=unknown",
+        "[fail-load] code=unknown",
+        "[fail-load] code=unknown"
+      ],
+      "error": [
+        "[console] level=2 line=10000000",
+        "[console] level=3 line=unknown",
+        "[fail-load] code=-65535",
+        "[fail-load] code=65535",
+        "[fail-load] code=unknown",
+        "[fail-load] code=unknown",
+        "[fail-load] code=unknown"
+      ],
+      "note": [
+        "[console] level=2 line=10000000",
+        "[console] level=3 line=unknown"
+      ]
+    },
+    [
+      {
+        "enabled": true,
+        "stages": [
+          {
+            "stage": "ipc.mail.list",
+            "count": 4,
+            "meanMs": 1.63,
+            "maxMs": 3.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "ipc.mail.open",
+            "count": 3,
+            "meanMs": 5.13,
+            "maxMs": 6.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "ipc.mail.thread",
+            "count": 2,
+            "meanMs": 7.63,
+            "maxMs": 8.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "ipc.mail.sync",
+            "count": 1,
+            "meanMs": 9.13,
+            "maxMs": 9.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "ipc.other",
+            "count": 1000000,
+            "meanMs": 4,
+            "maxMs": 10.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "db.search",
+            "count": 5,
+            "meanMs": 80.03,
+            "maxMs": 100.13,
+            "over50ms": 4,
+            "over100ms": 2
+          },
+          {
+            "stage": "startup.mail",
+            "count": 1,
+            "meanMs": 0,
+            "maxMs": 0,
+            "over50ms": 0,
+            "over100ms": 0
+          }
+        ]
+      },
+      {
+        "enabled": true,
+        "stages": [
+          {
+            "stage": "ipc.mail.list",
+            "count": 4,
+            "meanMs": 1.63,
+            "maxMs": 3.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "ipc.mail.open",
+            "count": 3,
+            "meanMs": 5.13,
+            "maxMs": 6.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "ipc.mail.thread",
+            "count": 2,
+            "meanMs": 7.63,
+            "maxMs": 8.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "ipc.mail.sync",
+            "count": 1,
+            "meanMs": 9.13,
+            "maxMs": 9.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "ipc.other",
+            "count": 1000000,
+            "meanMs": 4,
+            "maxMs": 10.13,
+            "over50ms": 0,
+            "over100ms": 0
+          },
+          {
+            "stage": "db.search",
+            "count": 5,
+            "meanMs": 80.03,
+            "maxMs": 100.13,
+            "over50ms": 4,
+            "over100ms": 2
+          },
+          {
+            "stage": "startup.mail",
+            "count": 1,
+            "meanMs": 0,
+            "maxMs": 0,
+            "over50ms": 0,
+            "over100ms": 0
+          }
+        ]
+      },
+      {
+        "enabled": true,
+        "stages": []
+      },
+      {
+        "enabled": true,
+        "stages": [
+          {
+            "stage": "db.search",
+            "count": 1,
+            "meanMs": 50,
+            "maxMs": 50,
+            "over50ms": 0,
+            "over100ms": 0
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "enabled": false,
+        "stages": []
+      },
+      {
+        "enabled": false,
+        "stages": []
+      },
+      {
+        "enabled": false,
+        "stages": []
+      },
+      {
+        "enabled": false,
+        "stages": []
+      }
+    ],
+    {
+      "stage": "startup.mail",
+      "event": "complete"
+    },
+    {
+      "stage": "ipc.other",
+      "event": "cancelled"
+    },
+    null,
+    null,
+    {
+      "stage": "main.loop",
+      "resolutionMs": 20,
+      "meanMs": 1.64,
+      "p99Ms": 20,
+      "maxMs": 40.01
+    },
+    {
+      "title": "Quarterly Report — Morrow Mail",
+      "seed": {
+        "ok": true,
+        "seed": {
+          "accountId": "acc-1",
+          "messageId": "msg-1",
+          "keepUnread": true
+        }
+      },
+      "bounds": {
+        "x": 176,
+        "y": 146,
+        "width": 980,
+        "height": 780,
+        "minWidth": 640,
+        "minHeight": 480,
+        "originShift": 56
+      },
+      "canonical": {
+        "x": 120,
+        "y": 90,
+        "width": 980,
+        "height": 780
+      },
+      "pair": [
+        {
+          "x": 0,
+          "y": 30,
+          "width": 700,
+          "height": 760
+        },
+        {
+          "x": 700,
+          "y": 30,
+          "width": 700,
+          "height": 720
+        }
+      ]
+    },
+    {
+      "title": "Message — Morrow Mail",
+      "seed": {
+        "ok": false,
+        "error": "That message could not be opened."
+      },
+      "bounds": {
+        "width": 700,
+        "height": 760,
+        "minWidth": 640,
+        "minHeight": 480
+      },
+      "canonical": null,
+      "pair": null
+    },
+    {
+      "title": "Follow up — Morrow Mail",
+      "seed": {
+        "ok": true,
+        "seed": {
+          "title": "  Follow up  ",
+          "to": [
+            "a@example.invalid"
+          ]
+        }
+      },
+      "bounds": {
+        "x": 64,
+        "y": 16,
+        "width": 1200,
+        "height": 868,
+        "minWidth": 720,
+        "minHeight": 560
+      }
+    },
+    {
+      "title": "New message — Morrow Mail",
+      "seed": {
+        "ok": true,
+        "seed": {}
+      },
+      "bounds": {
+        "x": 16,
+        "y": 16,
+        "width": 968,
+        "height": 668,
+        "minWidth": 720,
+        "minHeight": 560
+      }
+    },
+    {
+      "title": "New message — Morrow Mail",
+      "seed": {
+        "ok": false,
+        "error": "Compose could not be opened."
+      },
+      "bounds": {
+        "width": 1200,
+        "height": 900,
+        "minWidth": 720,
+        "minHeight": 560
+      }
+    },
+    {
+      "title": "Hello World — zh-Hant — Morrow Mail",
+      "seed": {
+        "ok": true,
+        "seed": {
+          "reqId": "tr-1",
+          "subject": "Hello World",
+          "language": "zh-Hant",
+          "original": "Line 1\nLine 2",
+          "nodeIds": [
+            "n1",
+            "n2"
+          ]
+        }
+      },
+      "bounds": {
+        "x": 142,
+        "y": 152,
+        "width": 1100,
+        "height": 760,
+        "minWidth": 760,
+        "minHeight": 480
+      },
+      "snapshots": [
+        {
+          "seq": 1,
+          "reqId": "tr-1",
+          "subject": "Hello World",
+          "language": "zh-Hant",
+          "original": "Line 1\nLine 2",
+          "translated": "",
+          "error": "",
+          "pending": true,
+          "current": 0,
+          "total": 2
+        },
+        {
+          "title": "Hello World — zh-Hant — Morrow Mail",
+          "snapshot": {
+            "seq": 2,
+            "reqId": "tr-1",
+            "subject": "Hello World",
+            "language": "zh-Hant",
+            "original": "Line 1\nLine 2",
+            "translated": "",
+            "error": "",
+            "pending": true,
+            "current": 1,
+            "total": 2
+          }
+        },
+        {
+          "title": "Hello World — zh-Hant — Morrow Mail",
+          "snapshot": {
+            "seq": 3,
+            "reqId": "tr-1",
+            "subject": "Hello World",
+            "language": "zh-Hant",
+            "original": "Line 1\nLine 2",
+            "translated": "第一段",
+            "error": "",
+            "pending": true,
+            "current": 1,
+            "total": 2
+          }
+        },
+        {
+          "title": "Hello World — zh-Hant — Morrow Mail",
+          "snapshot": {
+            "seq": 4,
+            "reqId": "tr-1",
+            "subject": "Hello World",
+            "language": "zh-Hant",
+            "original": "Line 1\nLine 2",
+            "translated": "第一段",
+            "error": "Node failed",
+            "pending": true,
+            "current": 1,
+            "total": 2
+          }
+        },
+        {
+          "title": "Hello World — zh-Hant — Morrow Mail",
+          "snapshot": {
+            "seq": 5,
+            "reqId": "tr-1",
+            "subject": "Hello World",
+            "language": "zh-Hant",
+            "original": "Line 1\nLine 2",
+            "translated": "第一段\n\n第二段",
+            "error": "Node failed",
+            "pending": true,
+            "current": 1,
+            "total": 2
+          }
+        },
+        {
+          "title": "Hello World — zh-Hant — Morrow Mail",
+          "snapshot": {
+            "seq": 6,
+            "reqId": "tr-1",
+            "subject": "Hello World",
+            "language": "zh-Hant",
+            "original": "Line 1\nLine 2",
+            "translated": "第一段\n\n第二段",
+            "error": "Node failed",
+            "pending": false,
+            "current": 1,
+            "total": 2
+          }
+        }
+      ]
+    },
+    {
+      "reply": {
+        "ok": true,
+        "count": 2
+      },
+      "text": "From\tSubject\tReceived\tMorrow link\r\n'​=CMD()\t\"Line1 Line2 \"\"Quote\"\"\"\t2026-12-05T12:00:00.000Z\tmorrow-message://open/v1/a1/m1/2\r\n'＋Danger\tNormal\t2025-12-05T12:00:00.000Z\t"
+    },
+    {
+      "reply": {
+        "ok": false,
+        "message": "Select up to 500 visible messages with supported headers and try again."
+      },
+      "text": null
+    },
+    {
+      "reply": {
+        "ok": false,
+        "message": "Select up to 500 visible messages with supported headers and try again."
+      },
+      "text": null
+    },
+    [
+      {
+        "ok": true,
+        "items": []
+      },
+      {
+        "ok": true,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "text": "Check invoice",
+            "done": false
+          }
+        ]
+      },
+      {
+        "ok": true,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "text": "Check invoice",
+            "done": false
+          }
+        ]
+      },
+      {
+        "ok": true,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "text": "Check invoice",
+            "done": true
+          }
+        ]
+      },
+      {
+        "ok": true,
+        "items": []
+      },
+      {
+        "ok": false,
+        "message": "Select visible message text of 1–512 characters."
+      },
+      {
+        "ok": false,
+        "message": "Unsupported private checklist action."
+      }
+    ],
+    {
+      "count": 0,
+      "items": [],
+      "hidden": 0,
+      "uncertain": true
+    },
+    null,
+    {
+      "count": 6,
+      "items": [
+        {
+          "subject": "(no subject)",
+          "sendAt": "2026-12-05T12:00:00Z",
+          "status": "sending"
+        },
+        {
+          "subject": "Fixture",
+          "sendAt": "invalid",
+          "status": "pending"
+        },
+        {
+          "subject": "message 0",
+          "sendAt": "",
+          "status": "pending"
+        },
+        {
+          "subject": "message 1",
+          "sendAt": "",
+          "status": "pending"
+        },
+        {
+          "subject": "message 2",
+          "sendAt": "",
+          "status": "pending"
+        }
+      ],
+      "hidden": 1,
+      "uncertain": false
+    },
+    {
+      "count": 1,
+      "items": [
+        {
+          "subject": "(no subject)",
+          "sendAt": "2026-12-05T12:00:00Z",
+          "status": "sending"
+        }
+      ],
+      "hidden": 0,
+      "uncertain": false
+    },
+    {
+      "count": 1,
+      "items": [
+        {
+          "subject": "12",
+          "sendAt": 1,
+          "status": "pending"
+        }
+      ],
+      "hidden": 0,
+      "uncertain": false
+    },
+    [
+      {
+        "trace": [
+          [
+            "close",
+            "hide",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "blocked",
+            true
+          ],
+          "prompt"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "busy"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "hide",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "blocked",
+            true
+          ],
+          "prompt"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "quitApp"
+        ],
+        "state": {
+          "confirmed": true,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": true,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "cleanup",
+            true
+          ],
+          "cleanup"
+        ],
+        "state": {
+          "confirmed": true,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": true,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": true,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "quitApp"
+        ],
+        "state": {
+          "confirmed": true,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "allow",
+            false
+          ]
+        ],
+        "state": {
+          "confirmed": true,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "allow",
+            false
+          ]
+        ],
+        "state": {
+          "confirmed": true,
+          "cleaning": true,
+          "updateReady": false
+        }
+      }
+    ],
+    [
+      {
+        "trace": [
+          [
+            "close",
+            "allow",
+            false
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "blocked",
+            true
+          ],
+          "prompt"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "cleanup",
+            true
+          ],
+          "cleanup"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "quitApp"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "allow",
+            false
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      }
+    ],
+    [
+      {
+        "trace": [
+          "aborted"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "prompt"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "stayed"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "prompt"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "aborted"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "busy"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "hide",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "cleanupForUpdate"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "aborted"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "hide",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "cleanupForUpdate"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "failed"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "cleanupForUpdate"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "beforeExit"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "aborted"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "hide",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "cleanupForUpdate"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "beforeExit"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "failed"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "cleanupForUpdate"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "beforeExit"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "quitApp",
+          "failed"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "hide",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "prompt"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "cleanupForUpdate"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "blocked",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "beforeExit"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "quitApp",
+          "updated"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": true
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "allow",
+            false
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": true
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "allow",
+            false
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": true
+        }
+      },
+      {
+        "trace": [],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "close",
+            "hide",
+            true
+          ]
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": false,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          [
+            "beforeQuit",
+            "cleanup",
+            true
+          ],
+          "cleanup"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      },
+      {
+        "trace": [
+          "quitApp"
+        ],
+        "state": {
+          "confirmed": false,
+          "cleaning": true,
+          "updateReady": false
+        }
+      }
+    ]
+  ]
+}

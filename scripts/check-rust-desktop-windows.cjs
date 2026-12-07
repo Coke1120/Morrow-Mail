@@ -73,7 +73,7 @@ async function checkPreload() {
   assert.deepEqual(active, [undefined, 1, 2]);
 
   const electron = {};
-  vm.runInNewContext(fs.readFileSync(path.join(root, "host/receipt-pdf-preview-preload.js"), "utf8"), {
+  vm.runInNewContext(fs.readFileSync(path.join(root, "scripts/fixtures/rust-parity/receipt-pdf-preview-preload.js"), "utf8"), {
     require: () => ({
       contextBridge: { exposeInMainWorld(name, api) { electron[name] = api; } },
       ipcRenderer: { invoke(channel) { return channel; } },

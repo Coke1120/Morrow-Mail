@@ -8,10 +8,10 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
-const { API_VERSION, CALL_PATH, ERRORS, HOST, PORT, MAX_RESPONSE_BYTES } = require("../host/bot/constants");
-const catalog = require("../host/bot/catalog");
-const { PROTOCOLS, MAX_INPUT } = require("../host/bot/mcp-client");
-const { toolsFor, uuid } = require("../host/bot/mcp-catalog");
+const { API_VERSION, CALL_PATH, ERRORS, HOST, PORT, MAX_RESPONSE_BYTES } = require("./fixtures/rust-parity/bot/constants");
+const catalog = require("./fixtures/rust-parity/bot/catalog");
+const { PROTOCOLS, MAX_INPUT } = require("./fixtures/rust-parity/bot/mcp-client");
+const { toolsFor, uuid } = require("./fixtures/rust-parity/bot/mcp-catalog");
 
 const crateDir = path.resolve(__dirname, "../rust/morrow-mcp-native");
 const launcher = path.resolve(__dirname, "morrow-mcp.js");

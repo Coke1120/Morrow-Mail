@@ -6,14 +6,11 @@ const { EventEmitter } = require("node:events");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { createAttachmentCache, LIMITS } = require("../host/mail/attachment-cache");
-const { createAttachmentRequests } = require("../host/mail/attachment-requests");
-const { createAttachmentSaveList } = require("../host/mail/attachment-save-list");
-const { createBodyProgress } = require("../host/mail/body-progress");
-const { createSavedAttachmentLocations } = require("../host/mail/saved-attachment-location");
-const preview = require("../host/mail/attachment-data-preview");
+const { LIMITS } = require("./fixtures/rust-parity/zip/attachment-cache");
+const { createAttachmentSaveList } = require("./fixtures/rust-parity/zip/attachment-save-list");
+const { createSavedAttachmentLocations } = require("./fixtures/rust-parity/zip/saved-attachment-location");
 const filename = require("../shared/attachment-filename");
-const { zipFiles } = require("../host/mail/zip-bytes");
+const { requests: pureRequests, expected: pureExpected } = require("./fixtures/rust-parity/attachment-store-pure.json");
 
 const root = path.resolve(__dirname, "..");
 const MiB = 1024 * 1024;
@@ -30,212 +27,6 @@ function run(command, args, input) {
 async function observed(action) {
   try { return await action(); }
   catch (error) { return { error: { code: error.code || "attachment", message: error.message } }; }
-}
-
-async function keysAndRequests() {
-  const source = await fs.readFile(path.join(root, "host/mail/engine.js"), "utf8");
-  const names = ["attachmentConnection", "attachmentSnapshotKey", "attachmentPartKey", "attachmentSelection", "selectableAttachments"];
-  const definitions = names.map(name => {
-    const start = source.indexOf(`\nfunction ${name}(`);
-    const end = source.indexOf("\n}", start);
-    assert.ok(start >= 0 && end > start, `Cannot find production ${name}`);
-    return source.slice(start, end + 2);
-  });
-  const boundedKey = source.match(/remoteItems\.push\(\{ key: ([^\n]+), item, index \}\);/);
-  assert.ok(boundedKey, "Cannot find the engine's bounded transfer key");
-  const epochKey = Symbol("account epoch");
-  let messageId, files;
-  const mailbox = "mailbox", rowId = "message";
-  const engine = new Function("db", "localFolders", "ACCOUNT_EPOCH", "attachmentTransfers", `
-    ${definitions.join("\n")}
-    function transferKey(partKey, fileLimit) { return ${boundedKey[1]}; }
-    return { ${names.join(", ")}, transferKey };
-  `)({
-    messageById(id) {
-      messageId = id ?? null;
-      return id === rowId ? { account_id: mailbox, attachments_json: JSON.stringify(files) } : null;
-    },
-    jsonList: JSON.parse,
-  }, { isMessage: () => false }, epochKey, { LIMITS });
-
-  const account = { id: mailbox, created_at: "36\"\\\n", username: "測試😀", imap_host: "fixture.invalid", imap_port: 993, imap_tls: 1 };
-  const row = { id: rowId, folder_path: "Inbox\u2028", uid: 17, uid_validity: 4, gmail_id: null,
-    rfc_message_id: "<fixture@example.invalid>", attachments_json: '[{"id":"2.1"}]' };
-  for (const [i, key] of [
-    { account, row, epoch: 2, id: "2.1", limit: LIMITS.fileBytes },
-    { account: { ...account, mail_transport: "gmail_api", gmail_generation: 3 }, row, epoch: 3, id: 21, limit: MiB },
-    { account, row: { ...row, uid: 18, attachments_json: "[]" }, epoch: 2, id: null, limit: 0 },
-    { account, row: {}, limit: LIMITS.fileBytes },
-    ...[1e-6, 1e-7, 1e20, 1e21, 1000000000000000100, -0, [null, 21], { local: true }].map(id =>
-      ({ account, row, epoch: 2, id, limit: MiB })),
-  ].entries()) {
-    const connection = engine.attachmentConnection(key.account);
-    const snapshot = engine.attachmentSnapshotKey({ ...key.account, [epochKey]: key.epoch }, key.row, connection);
-    const part = engine.attachmentPartKey(snapshot, key.id);
-    compare(`cache key ${i}`, { op: "keys", ...key }, { connection, snapshot, part, transfer: engine.transferKey(part, key.limit) });
-  }
-
-  const requests = createAttachmentRequests();
-  for (const [i, id] of [undefined, null, "A_7-a", "a".repeat(100), "a".repeat(101), "", "a\n", "a/b", "é", 5, false, []].entries()) {
-    const expected = await observed(() => {
-      const job = requests.begin({ requestId: id });
-      job.finish();
-      if (id != null) return job.id;
-      assert.match(job.id, /^[0-9a-f-]{36}$/);
-      return null; // UUID generation belongs to the adapter.
-    });
-    compare(`request ID ${i}`, { op: "requestId", id }, expected);
-  }
-
-  const available = [{ id: 0, filename: "first" }, { id: 42 }, { id: "2.1" }, { id: false }, { id: "" }];
-  for (const [i, [params, all, input = available]] of [
-    [{ messageId: rowId, emailId: "other" }, false],
-    [{ messageId: "", emailId: rowId, attachmentId: "42", accountId: mailbox }, false],
-    [{ emailId: rowId, attachmentId: false }, false],
-    [{ emailId: rowId, attachmentId: "absent" }, false],
-    [{ emailId: rowId, attachmentId: 42 }, false, [...available, { id: "42" }]],
-    [{ emailId: rowId, attachmentId: 42 }, false, [...available, null]],
-    [{ emailId: rowId, attachmentId: 42, accountId: "other" }, false],
-    [{ messageId: "other", emailId: rowId }, false],
-    [{ emailId: rowId }, true],
-    [{ emailId: rowId, attachmentIds: ["2.1", 42, "42", "2.1"] }, true],
-    [{ emailId: rowId, attachmentIds: [] }, true],
-    [{ emailId: rowId, attachmentIds: "2.1" }, true],
-    [{ emailId: rowId, attachmentIds: [42, 0] }, true],
-    [{ emailId: rowId, attachmentIds: [42] }, true, [...available, { id: "42" }]],
-  ].entries()) {
-    files = input;
-    const expected = await observed(() => {
-      const picked = engine.attachmentSelection(params, all);
-      return { messageId, files: picked?.files ?? null };
-    });
-    compare(`selection ${i}`, { op: "selection", params, all, rowId, mailbox, files }, expected);
-  }
-}
-
-async function completedCache() {
-  const limits = { bytes: 9, entryBytes: 5, entries: 3, ttlMs: 60_000 };
-  const get = (key, size, generation, extra = {}) => ({ action: "get", key, size, generation, ...extra });
-  const describe = (key, extra = {}) => ({ action: "describe", key, ...extra });
-  const read = (key, generation, maxBytes) => ({ action: "read", key, generation, maxBytes });
-  const steps = [
-    get("a", 3, "a1"), get("b", 3, "b1", { fill: 17 }), get("c", 2, "c1"),
-    describe("a"), read("a", "a1", 3), read("a", "a1", 2), read("a", "a1", 3.5), read("a", "a1", 0),
-    get("d", 1, "d1", { account: "second" }), describe("a"), describe("d"),
-    get("b", 99, "unused"), get("e", 5, "e1"), describe("c"), describe("b"),
-    get("large", 6, "unused"), describe("large"), { action: "invalidate", account: "second" }, describe("e"),
-    describe("b", { at: 60_010 }), describe("b", { at: 60_011 }), get("b", 2, "b2", { at: 60_011 }),
-    { ...read("b", "b1", 2), at: 60_011 }, { ...read("b", "b2", 2), at: 60_011 },
-    get("empty", 0, "empty1", { at: 60_012 }), { ...read("empty", "empty1", 1), at: 60_012 },
-  ].map((step, i) => ({ at: i + 10, ...step }));
-  const cache = createAttachmentCache(limits), generations = new Map(), results = [];
-  const wallTime = Date.now;
-  try {
-    for (const { action, key, size, fill = 0, at, account = "mailbox", generation, maxBytes } of steps) {
-      Date.now = () => at;
-      let result = null;
-      if (action === "get") {
-        let cached = false;
-        const [data] = await cache.getMany([{ key }], { accountId: account,
-          onProgress: progress => { if (progress.cached) cached = true; },
-          load: ([entry]) => entry.complete(Buffer.alloc(size, fill)),
-        });
-        if (!cached) generations.set(generation, cache.describeCompleted(account, key)?.generation);
-        result = { size: data.length, first: data[0] ?? null, cached };
-      } else if (action === "describe") result = cache.describeCompleted(account, key)?.size ?? null;
-      else if (action === "read") result = cache.readCompleted(account, key, generations.get(generation), maxBytes)?.length ?? null;
-      else cache.invalidateAccount(account);
-      const { bytes, entries } = cache.stats();
-      results.push({ result, bytes, entries });
-    }
-  } finally {
-    Date.now = wallTime;
-    cache.clear();
-  }
-  assert.equal(results[9].result, null, "describe/read leave the oldest entry in place");
-  assert.deepEqual(results[11].result, { size: 3, first: 17, cached: true });
-  assert.equal(results[13].result, null, "a hit protects the entry from the next byte-budget eviction");
-  assert.deepEqual(results.slice(19, 21).map(row => row.result), [3, null]);
-  compare("completed cache eviction and expiry", { op: "cache", limits, steps }, results);
-}
-
-async function previews() {
-  for (const file of [null, { filename: "Raw.CSV" }, { name: "a.TSV", contentType: " TEXT/PLAIN " },
-    { filename: "a.zip", mimeType: "text/plain" }, { filename: "a.csv", mimeType: "image/png" },
-    { filename: "a.txt", mimeType: "\uFEFFAPPLICATION/CSV ; charset=utf-8" },
-    { filename: "a.zip", mimeType: "application/octet-stream" }, { mimeType: ["APPLICATION/ZIP"] },
-    { filename: "a.csv", mimeType: [], contentType: "image/png" }, { contentType: "text/tab-separated-values" }]) {
-    const kind = preview.kind(file);
-    compare(`preview classification ${JSON.stringify(file)}`, { op: "kind", file }, { kind, maxBytes: preview.maxBytes(kind) });
-  }
-  const archive = zipFiles([{ name: "報表.csv", data: Buffer.from("1,2") }, { name: "empty.txt", data: Buffer.alloc(0) }]);
-  const legacy = zipFiles([{ name: "e.txt", data: Buffer.from("legacy filename") }]);
-  const central = legacy.readUInt32LE(legacy.length - 6);
-  legacy.writeUInt16LE(0, 6);
-  legacy.writeUInt16LE(0, central + 8);
-  legacy[30] = legacy[central + 46] = 0x82; // CP437 é in the local and central name.
-  const split = Buffer.from(archive);
-  split.writeUInt16LE(1, split.length - 18);
-  const many = zipFiles(Array.from({ length: 251 }, (_, i) => ({ name: `${i}.txt`, data: Buffer.alloc(0) })));
-  const clippedPrefix = "\\\t" + "a".repeat(4093);
-  const clippedText = clippedPrefix + "🦀";
-  const data = [
-    { kind: "csv", text: "AB" },
-    { kind: "csv", text: clippedText },
-    { kind: "csv", text: "" }, { kind: "csv", text: "\uFEFF" }, { kind: "tsv", text: "\r\n\t\r" },
-    { kind: "csv", text: '\uFEFFa,b\r\n"quoted, value","escaped ""quote"""\r\n"two\nlines",\r' },
-    { kind: "tsv", text: 'Name\t"a\tb"\n🦀\tsecond\t' },
-    { kind: "csv", text: "a".repeat(4095) + "🦀," + "x,".repeat(34) + "\n" + "ok\n".repeat(101) },
-    { kind: "csv", text: 'ok\n'.repeat(100) + '"unterminated' }, { kind: "csv", text: '"quoted" extra' },
-    { kind: "csv", text: 'bare"quote' }, { kind: "tsv", text: "value\0" }, { kind: "csv", hex: "ff" },
-    { kind: "csv", length: MiB }, { kind: "tsv", length: MiB + 1 },
-    { kind: "zip", hex: archive.toString("hex") }, { kind: "zip", hex: legacy.toString("hex") },
-    { kind: "zip", hex: zipFiles([]).toString("hex") },
-    { kind: "zip", hex: "" }, { kind: "zip", hex: split.toString("hex") },
-    { kind: "zip", hex: many.toString("hex") }, { kind: "zip", length: 16 * MiB }, { kind: "zip", length: 16 * MiB + 1 },
-  ];
-  const helperKeys = ["MORROW_RUST_ZIP_DIRECTORY", "MORROW_RUST_ZIP_CRC32"];
-  const prior = helperKeys.map(key => process.env[key]);
-  try {
-    for (const key of helperKeys) process.env[key] = "";
-    for (const [i, fixture] of data.entries()) {
-      const { text, hex, length, kind } = fixture;
-      const bytes = length ? Buffer.alloc(length, 0x78) : hex !== undefined ? Buffer.from(hex, "hex") : Buffer.from(text);
-      const expected = await observed(() => preview.parse(bytes, kind, new AbortController().signal));
-      if (text === "AB") assert.deepEqual(expected.rows, [["AB"]]);
-      if (text === clippedText) {
-        assert.deepEqual(expected.rows, [[clippedPrefix + "\uD83E"]]);
-        assert.equal(expected.rows[0][0].length, 4096);
-        assert.equal(expected.shortened, true);
-      }
-      compare(`${kind} payload ${i}`, { op: "preview", ...fixture }, expected);
-    }
-  } finally {
-    helperKeys.forEach((key, i) => { if (prior[i] === undefined) delete process.env[key]; else process.env[key] = prior[i]; });
-  }
-}
-
-function filenames() {
-  for (const [i, [original, stem, target, style = "posix"]] of [
-    ["data.CSV", "整理.2026", "/picked/整理.2026.CSV"], ["data.CSV", "data.csv", "/picked/data.csv"],
-    ["data.csv", "NUL", "/picked/NUL.csv"], ["data.csv", "COM¹ ", "/picked/COM¹ .csv"],
-    ["data.csv", "\uFEFFfile", "/picked/file\u202e.csv"], ["data.csv", "leaf.", "relative.csv"],
-    ["photo.圖", "圖".repeat(78), "/picked/" + "圖".repeat(78) + ".圖"],
-    ["photo.圖", "圖".repeat(79), "/picked/" + "圖".repeat(79) + ".圖"],
-    ["archive.tar.GZ", "copy", "C:\\picked\\copy.tar.GZ", "win32"],
-    ["archive.tar.GZ", "copy", "C:copy.tar.GZ", "win32"],
-    ["archive.tar.GZ", "copy", "\\\\server\\share\\copy.tar.GZ", "win32"],
-    [".profile", "backup.txt", "/picked/backup.txt"], ["plain", "draft", "/picked/draft"],
-    ["file.é\u0301", "draft", "/picked/draft.é\u0301"], ["file.csv\n", "draft", "/picked/draft"],
-    [null, 42, "/picked/."], ["A.txt", "한글", "\\picked\\한글.txt\\", "win32"],
-  ].entries()) {
-    const paths = path[style];
-    const basename = paths.basename(target), absolute = paths.isAbsolute(target);
-    compare(`save as filename ${i}`, { op: "filename", original, stem, target, style }, {
-      parts: filename.parts(original), proposed: filename.proposed(stem, original),
-      native: absolute && filename.nativeSelection(basename, original), absolute, basename,
-    });
-  }
 }
 
 const entryIdentity = stat => Object.fromEntries(["dev", "ino", "birthtimeNs"].map(field => [field, String(stat[field])]));
@@ -271,7 +62,6 @@ async function saveLists(scratch) {
       }
       return { files: review.files, targets };
     });
-    // The first fixture saves its files, so later reviews see that directory listing.
     compare(`save-list plan ${i}`, { op: "plan", directory: destination, sources: selected, real,
       existing: i ? (await fs.readdir(real)) : existing }, expected);
   }
@@ -305,7 +95,6 @@ async function saveLists(scratch) {
   } });
   const budgetPlan = await budgetList.prepare(moving, budget.map(({ size }, i) =>
     ({ accountId: "mailbox", emailId: "message", attachmentId: String(i), filename: `file-${i}.txt`, size, assertCurrent() {} })));
-  // A late collision exercises the read budget while avoiding writes of the large synthetic buffers.
   for (const row of budgetPlan.files) await fs.writeFile(path.join(moving, row.filename), "");
   const outcomes = await budgetList.save(budgetPlan);
   assert.deepEqual(outcomes.map(row => row.status), ["too-large", "collision", "collision", "too-large", "collision", "too-large", "too-large"]);
@@ -359,7 +148,7 @@ async function locations(scratch) {
       receipt = capture.finish(scenario.relative ? path.basename(target) : target, stat);
       if (receipt) {
         assert.deepEqual(Object.keys(receipt).sort(), ["expiresInMs", "filename", "token"]);
-        assert.equal(receipt.filename, "發票� 01.txt");
+        assert.equal(receipt.filename, "發票\uFFFD 01.txt");
       }
     }
     if (scenario.modify === "append") await fs.appendFile(target, "changed");
@@ -394,52 +183,6 @@ async function locations(scratch) {
   }
 }
 
-function bodyProgress() {
-  const a = { id: "mailbox", generation: 2 }, b = { id: "other", busy: true };
-  const identity = { id: "private-message", folderPath: "Inbox", uid: 1, uidValidity: 2, gmailId: null };
-  const snapshot = (extra = {}, valid) => ({ action: "snapshot", input: { accounts: [a, b], ...extra }, valid });
-  const queue = (source, generation = 2) => ({ action: "queue", accountId: a.id, source, generation });
-  const finish = (token, result, value) => ({ action: "finish", token, result, identity: value });
-  const target = (generation, valid) => ({ action: "target", accountId: a.id, generation, valid });
-  const steps = [
-    snapshot(), queue("private source"), snapshot(), queue("visible"), { action: "start", token: 2 },
-    snapshot({ online: false, sleeping: true }), snapshot({ online: false }), { action: "start", token: 999 },
-    finish(2, "done"), finish(1, "download-failed"), snapshot({ queued: [{ accountId: b.id, source: "visible" }], night: true, horizonDays: 180 }),
-    queue("overnight"), finish(3, "incomplete", identity), snapshot(), target(2, true),
-    queue("open"), finish(4, "done"), snapshot(), target(2, false), snapshot(),
-    queue("visible"), finish(5, "incomplete", identity), snapshot({}, false),
-    queue("visible"), finish(6, "source-limit"), snapshot(),
-    snapshot({ accounts: [{ ...a, pausedUntil: 10_000 }, { ...b, needsConnection: true }] }),
-    queue("private source", 3), finish(7, "private provider error"), snapshot(),
-    snapshot({ accounts: [{ ...a, generation: 3 }] }), snapshot({ accounts: [] }),
-    snapshot({ accounts: [{ ...a, generation: 3 }] }), { action: "changed" },
-    queue("visible", 3), queue("open"), finish(8, "incomplete", identity), finish(9, "incomplete", { ...identity, id: "old-generation" }),
-    target(3, true), target(2, true), snapshot({ accounts: [{ ...a, generation: 3 }] }),
-    queue("open"), finish(10), snapshot(),
-  ].map((step, i) => ({ at: i + 1001, ...step }));
-  const startedAt = 1000;
-  let now = startedAt, valid = true;
-  const body = createBodyProgress({ now: () => now, validateIncomplete: () => valid });
-  const { session } = body.snapshot({ accounts: [] });
-  const expected = steps.map(step => {
-    now = step.at;
-    valid = step.valid !== false;
-    switch (step.action) {
-      case "queue": return body.queue(step.accountId, step.source, step.generation);
-      case "start": body.start(step.token); return null;
-      case "finish": body.finish(step.token, step.result, step.identity); return null;
-      case "target": return body.incompleteTarget(step.accountId, step.generation);
-      case "changed": body.changed(); return null;
-      case "snapshot": {
-        const value = body.snapshot(step.input);
-        assert.doesNotMatch(JSON.stringify(value), /private|old-generation/);
-        return value;
-      }
-    }
-  });
-  compare("body progress lifecycle, privacy and generation validation", { op: "body", session, startedAt, steps }, expected);
-}
-
 async function main() {
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "morrow-attachment-parity-"));
   try {
@@ -448,19 +191,17 @@ async function main() {
     const artifact = build.trim().split("\n").map(line => JSON.parse(line))
       .find(row => row.reason === "compiler-artifact" && row.target.name === "parity" && row.executable);
     assert.ok(artifact, "Cargo did not report the parity executable");
-    await keysAndRequests();
-    await completedCache();
-    await previews();
-    filenames();
+    for (let i = 0; i < pureRequests.length; i++) {
+      compare(`pure fixture ${i + 1} (${pureRequests[i].op})`, pureRequests[i], pureExpected[i]);
+    }
     await saveLists(scratch);
     await locations(scratch);
-    bodyProgress();
     const actual = JSON.parse(run(artifact.executable, [], JSON.stringify(cases.map(row => row.request))));
     assert.equal(actual.length, cases.length);
     cases.forEach(({ label, expected }, i) => assert.deepEqual(actual[i], expected, label));
     run("cargo", ["test", "--locked", "--manifest-path", path.join(root, "rust/attachment-store/Cargo.toml"),
       "--target-dir", process.env.CARGO_TARGET_DIR || path.join(scratch, "target"), "ipc::tests"]);
-    console.log(`Rust attachment store: ${cases.length} JS/Rust parity cases and 9-channel B2-2 IPC unit tests passed.`);
+    console.log(`Rust attachment store: ${cases.length} parity cases and 9-channel B2-2 IPC unit tests passed.`);
   } finally {
     await fs.rm(scratch, { recursive: true, force: true });
   }

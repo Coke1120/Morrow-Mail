@@ -1,3 +1,3 @@
 #!/usr/bin/env node
 "use strict";
-require("../host/bot/mcp-client").main();
+require("./fixtures/rust-parity/bot/mcp-client").main();

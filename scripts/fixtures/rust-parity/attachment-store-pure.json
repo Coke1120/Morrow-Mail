@@ -1,0 +1,3367 @@
+{
+  "requests": [
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": "2.1",
+      "limit": 67108864
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1,
+        "mail_transport": "gmail_api",
+        "gmail_generation": 3
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 3,
+      "id": 21,
+      "limit": 1048576
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 18,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[]"
+      },
+      "epoch": 2,
+      "id": null,
+      "limit": 0
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {},
+      "limit": 67108864
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": 0.000001,
+      "limit": 1048576
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": 1e-7,
+      "limit": 1048576
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": 100000000000000000000,
+      "limit": 1048576
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": 1e+21,
+      "limit": 1048576
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": 1000000000000000100,
+      "limit": 1048576
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": 0,
+      "limit": 1048576
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": [
+        null,
+        21
+      ],
+      "limit": 1048576
+    },
+    {
+      "op": "keys",
+      "account": {
+        "id": "mailbox",
+        "created_at": "36\"\\\n",
+        "username": "測試😀",
+        "imap_host": "fixture.invalid",
+        "imap_port": 993,
+        "imap_tls": 1
+      },
+      "row": {
+        "id": "message",
+        "folder_path": "Inbox ",
+        "uid": 17,
+        "uid_validity": 4,
+        "gmail_id": null,
+        "rfc_message_id": "<fixture@example.invalid>",
+        "attachments_json": "[{\"id\":\"2.1\"}]"
+      },
+      "epoch": 2,
+      "id": {
+        "local": true
+      },
+      "limit": 1048576
+    },
+    {
+      "op": "requestId"
+    },
+    {
+      "op": "requestId",
+      "id": null
+    },
+    {
+      "op": "requestId",
+      "id": "A_7-a"
+    },
+    {
+      "op": "requestId",
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "op": "requestId",
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "op": "requestId",
+      "id": ""
+    },
+    {
+      "op": "requestId",
+      "id": "a\n"
+    },
+    {
+      "op": "requestId",
+      "id": "a/b"
+    },
+    {
+      "op": "requestId",
+      "id": "é"
+    },
+    {
+      "op": "requestId",
+      "id": 5
+    },
+    {
+      "op": "requestId",
+      "id": false
+    },
+    {
+      "op": "requestId",
+      "id": []
+    },
+    {
+      "op": "selection",
+      "params": {
+        "messageId": "message",
+        "emailId": "other"
+      },
+      "all": false,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "messageId": "",
+        "emailId": "message",
+        "attachmentId": "42",
+        "accountId": "mailbox"
+      },
+      "all": false,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentId": false
+      },
+      "all": false,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentId": "absent"
+      },
+      "all": false,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentId": 42
+      },
+      "all": false,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        },
+        {
+          "id": "42"
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentId": 42
+      },
+      "all": false,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        },
+        null
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentId": 42,
+        "accountId": "other"
+      },
+      "all": false,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "messageId": "other",
+        "emailId": "message"
+      },
+      "all": false,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message"
+      },
+      "all": true,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentIds": [
+          "2.1",
+          42,
+          "42",
+          "2.1"
+        ]
+      },
+      "all": true,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentIds": []
+      },
+      "all": true,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentIds": "2.1"
+      },
+      "all": true,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentIds": [
+          42,
+          0
+        ]
+      },
+      "all": true,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        }
+      ]
+    },
+    {
+      "op": "selection",
+      "params": {
+        "emailId": "message",
+        "attachmentIds": [
+          42
+        ]
+      },
+      "all": true,
+      "rowId": "message",
+      "mailbox": "mailbox",
+      "files": [
+        {
+          "id": 0,
+          "filename": "first"
+        },
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        },
+        {
+          "id": false
+        },
+        {
+          "id": ""
+        },
+        {
+          "id": "42"
+        }
+      ]
+    },
+    {
+      "op": "cache",
+      "limits": {
+        "bytes": 9,
+        "entryBytes": 5,
+        "entries": 3,
+        "ttlMs": 60000
+      },
+      "steps": [
+        {
+          "at": 10,
+          "action": "get",
+          "key": "a",
+          "size": 3,
+          "generation": "a1"
+        },
+        {
+          "at": 11,
+          "action": "get",
+          "key": "b",
+          "size": 3,
+          "generation": "b1",
+          "fill": 17
+        },
+        {
+          "at": 12,
+          "action": "get",
+          "key": "c",
+          "size": 2,
+          "generation": "c1"
+        },
+        {
+          "at": 13,
+          "action": "describe",
+          "key": "a"
+        },
+        {
+          "at": 14,
+          "action": "read",
+          "key": "a",
+          "generation": "a1",
+          "maxBytes": 3
+        },
+        {
+          "at": 15,
+          "action": "read",
+          "key": "a",
+          "generation": "a1",
+          "maxBytes": 2
+        },
+        {
+          "at": 16,
+          "action": "read",
+          "key": "a",
+          "generation": "a1",
+          "maxBytes": 3.5
+        },
+        {
+          "at": 17,
+          "action": "read",
+          "key": "a",
+          "generation": "a1",
+          "maxBytes": 0
+        },
+        {
+          "at": 18,
+          "action": "get",
+          "key": "d",
+          "size": 1,
+          "generation": "d1",
+          "account": "second"
+        },
+        {
+          "at": 19,
+          "action": "describe",
+          "key": "a"
+        },
+        {
+          "at": 20,
+          "action": "describe",
+          "key": "d"
+        },
+        {
+          "at": 21,
+          "action": "get",
+          "key": "b",
+          "size": 99,
+          "generation": "unused"
+        },
+        {
+          "at": 22,
+          "action": "get",
+          "key": "e",
+          "size": 5,
+          "generation": "e1"
+        },
+        {
+          "at": 23,
+          "action": "describe",
+          "key": "c"
+        },
+        {
+          "at": 24,
+          "action": "describe",
+          "key": "b"
+        },
+        {
+          "at": 25,
+          "action": "get",
+          "key": "large",
+          "size": 6,
+          "generation": "unused"
+        },
+        {
+          "at": 26,
+          "action": "describe",
+          "key": "large"
+        },
+        {
+          "at": 27,
+          "action": "invalidate",
+          "account": "second"
+        },
+        {
+          "at": 28,
+          "action": "describe",
+          "key": "e"
+        },
+        {
+          "at": 60010,
+          "action": "describe",
+          "key": "b"
+        },
+        {
+          "at": 60011,
+          "action": "describe",
+          "key": "b"
+        },
+        {
+          "at": 60011,
+          "action": "get",
+          "key": "b",
+          "size": 2,
+          "generation": "b2"
+        },
+        {
+          "at": 60011,
+          "action": "read",
+          "key": "b",
+          "generation": "b1",
+          "maxBytes": 2
+        },
+        {
+          "at": 60011,
+          "action": "read",
+          "key": "b",
+          "generation": "b2",
+          "maxBytes": 2
+        },
+        {
+          "at": 60012,
+          "action": "get",
+          "key": "empty",
+          "size": 0,
+          "generation": "empty1"
+        },
+        {
+          "at": 60012,
+          "action": "read",
+          "key": "empty",
+          "generation": "empty1",
+          "maxBytes": 1
+        }
+      ]
+    },
+    {
+      "op": "kind",
+      "file": null
+    },
+    {
+      "op": "kind",
+      "file": {
+        "filename": "Raw.CSV"
+      }
+    },
+    {
+      "op": "kind",
+      "file": {
+        "name": "a.TSV",
+        "contentType": " TEXT/PLAIN "
+      }
+    },
+    {
+      "op": "kind",
+      "file": {
+        "filename": "a.zip",
+        "mimeType": "text/plain"
+      }
+    },
+    {
+      "op": "kind",
+      "file": {
+        "filename": "a.csv",
+        "mimeType": "image/png"
+      }
+    },
+    {
+      "op": "kind",
+      "file": {
+        "filename": "a.txt",
+        "mimeType": "﻿APPLICATION/CSV ; charset=utf-8"
+      }
+    },
+    {
+      "op": "kind",
+      "file": {
+        "filename": "a.zip",
+        "mimeType": "application/octet-stream"
+      }
+    },
+    {
+      "op": "kind",
+      "file": {
+        "mimeType": [
+          "APPLICATION/ZIP"
+        ]
+      }
+    },
+    {
+      "op": "kind",
+      "file": {
+        "filename": "a.csv",
+        "mimeType": [],
+        "contentType": "image/png"
+      }
+    },
+    {
+      "op": "kind",
+      "file": {
+        "contentType": "text/tab-separated-values"
+      }
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": "AB"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": "\\\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa🦀"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": ""
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": "﻿"
+    },
+    {
+      "op": "preview",
+      "kind": "tsv",
+      "text": "\r\n\t\r"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": "﻿a,b\r\n\"quoted, value\",\"escaped \"\"quote\"\"\"\r\n\"two\nlines\",\r"
+    },
+    {
+      "op": "preview",
+      "kind": "tsv",
+      "text": "Name\t\"a\tb\"\n🦀\tsecond\t"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa🦀,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\n"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": "ok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\n\"unterminated"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": "\"quoted\" extra"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "text": "bare\"quote"
+    },
+    {
+      "op": "preview",
+      "kind": "tsv",
+      "text": "value\u0000"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "hex": "ff"
+    },
+    {
+      "op": "preview",
+      "kind": "csv",
+      "length": 1048576
+    },
+    {
+      "op": "preview",
+      "kind": "tsv",
+      "length": 1048577
+    },
+    {
+      "op": "preview",
+      "kind": "zip",
+      "hex": "504b03041400000808006c96875d9b6c0e2b05000000030000000a000000e5a0b1e8a1a82e63737633d4310200504b03041400000808006c96875d00000000020000000000000009000000656d7074792e7478740300504b010214001400000808006c96875d9b6c0e2b05000000030000000a0000000000000000000000000000000000e5a0b1e8a1a82e637376504b010214001400000808006c96875d00000000020000000000000009000000000000000000000000002d000000656d7074792e747874504b050600000000020002006f000000560000000000"
+    },
+    {
+      "op": "preview",
+      "kind": "zip",
+      "hex": "504b03041400000008006c96875d0118a300110000000f00000005000000822e747874cb494d4f4cae5448cbcc49cd4bcc4d0500504b010214001400000008006c96875d0118a300110000000f000000050000000000000000000000000000000000822e747874504b0506000000000100010033000000340000000000"
+    },
+    {
+      "op": "preview",
+      "kind": "zip",
+      "hex": "504b0506000000000000000000000000000000000000"
+    },
+    {
+      "op": "preview",
+      "kind": "zip",
+      "hex": ""
+    },
+    {
+      "op": "preview",
+      "kind": "zip",
+      "hex": "504b03041400000808006c96875d9b6c0e2b05000000030000000a000000e5a0b1e8a1a82e63737633d4310200504b03041400000808006c96875d00000000020000000000000009000000656d7074792e7478740300504b010214001400000808006c96875d9b6c0e2b05000000030000000a0000000000000000000000000000000000e5a0b1e8a1a82e637376504b010214001400000808006c96875d00000000020000000000000009000000000000000000000000002d000000656d7074792e747874504b050601000000020002006f000000560000000000"
+    },
+    {
+      "op": "preview",
+      "kind": "zip",
+      "hex": "504b03041400000808006c96875d00000000020000000000000005000000302e7478740300504b03041400000808006c96875d00000000020000000000000005000000312e7478740300504b03041400000808006c96875d00000000020000000000000005000000322e7478740300504b03041400000808006c96875d00000000020000000000000005000000332e7478740300504b03041400000808006c96875d00000000020000000000000005000000342e7478740300504b03041400000808006c96875d00000000020000000000000005000000352e7478740300504b03041400000808006c96875d00000000020000000000000005000000362e7478740300504b03041400000808006c96875d00000000020000000000000005000000372e7478740300504b03041400000808006c96875d00000000020000000000000005000000382e7478740300504b03041400000808006c96875d00000000020000000000000005000000392e7478740300504b03041400000808006c96875d0000000002000000000000000600000031302e7478740300504b03041400000808006c96875d0000000002000000000000000600000031312e7478740300504b03041400000808006c96875d0000000002000000000000000600000031322e7478740300504b03041400000808006c96875d0000000002000000000000000600000031332e7478740300504b03041400000808006c96875d0000000002000000000000000600000031342e7478740300504b03041400000808006c96875d0000000002000000000000000600000031352e7478740300504b03041400000808006c96875d0000000002000000000000000600000031362e7478740300504b03041400000808006c96875d0000000002000000000000000600000031372e7478740300504b03041400000808006c96875d0000000002000000000000000600000031382e7478740300504b03041400000808006c96875d0000000002000000000000000600000031392e7478740300504b03041400000808006c96875d0000000002000000000000000600000032302e7478740300504b03041400000808006c96875d0000000002000000000000000600000032312e7478740300504b03041400000808006c96875d0000000002000000000000000600000032322e7478740300504b03041400000808006c96875d0000000002000000000000000600000032332e7478740300504b03041400000808006c96875d0000000002000000000000000600000032342e7478740300504b03041400000808006c96875d0000000002000000000000000600000032352e7478740300504b03041400000808006c96875d0000000002000000000000000600000032362e7478740300504b03041400000808006c96875d0000000002000000000000000600000032372e7478740300504b03041400000808006c96875d0000000002000000000000000600000032382e7478740300504b03041400000808006c96875d0000000002000000000000000600000032392e7478740300504b03041400000808006c96875d0000000002000000000000000600000033302e7478740300504b03041400000808006c96875d0000000002000000000000000600000033312e7478740300504b03041400000808006c96875d0000000002000000000000000600000033322e7478740300504b03041400000808006c96875d0000000002000000000000000600000033332e7478740300504b03041400000808006c96875d0000000002000000000000000600000033342e7478740300504b03041400000808006c96875d0000000002000000000000000600000033352e7478740300504b03041400000808006c96875d0000000002000000000000000600000033362e7478740300504b03041400000808006c96875d0000000002000000000000000600000033372e7478740300504b03041400000808006c96875d0000000002000000000000000600000033382e7478740300504b03041400000808006c96875d0000000002000000000000000600000033392e7478740300504b03041400000808006c96875d0000000002000000000000000600000034302e7478740300504b03041400000808006c96875d0000000002000000000000000600000034312e7478740300504b03041400000808006c96875d0000000002000000000000000600000034322e7478740300504b03041400000808006c96875d0000000002000000000000000600000034332e7478740300504b03041400000808006c96875d0000000002000000000000000600000034342e7478740300504b03041400000808006c96875d0000000002000000000000000600000034352e7478740300504b03041400000808006c96875d0000000002000000000000000600000034362e7478740300504b03041400000808006c96875d0000000002000000000000000600000034372e7478740300504b03041400000808006c96875d0000000002000000000000000600000034382e7478740300504b03041400000808006c96875d0000000002000000000000000600000034392e7478740300504b03041400000808006c96875d0000000002000000000000000600000035302e7478740300504b03041400000808006c96875d0000000002000000000000000600000035312e7478740300504b03041400000808006c96875d0000000002000000000000000600000035322e7478740300504b03041400000808006c96875d0000000002000000000000000600000035332e7478740300504b03041400000808006c96875d0000000002000000000000000600000035342e7478740300504b03041400000808006c96875d0000000002000000000000000600000035352e7478740300504b03041400000808006c96875d0000000002000000000000000600000035362e7478740300504b03041400000808006c96875d0000000002000000000000000600000035372e7478740300504b03041400000808006c96875d0000000002000000000000000600000035382e7478740300504b03041400000808006c96875d0000000002000000000000000600000035392e7478740300504b03041400000808006c96875d0000000002000000000000000600000036302e7478740300504b03041400000808006c96875d0000000002000000000000000600000036312e7478740300504b03041400000808006c96875d0000000002000000000000000600000036322e7478740300504b03041400000808006c96875d0000000002000000000000000600000036332e7478740300504b03041400000808006c96875d0000000002000000000000000600000036342e7478740300504b03041400000808006c96875d0000000002000000000000000600000036352e7478740300504b03041400000808006c96875d0000000002000000000000000600000036362e7478740300504b03041400000808006c96875d0000000002000000000000000600000036372e7478740300504b03041400000808006c96875d0000000002000000000000000600000036382e7478740300504b03041400000808006c96875d0000000002000000000000000600000036392e7478740300504b03041400000808006c96875d0000000002000000000000000600000037302e7478740300504b03041400000808006c96875d0000000002000000000000000600000037312e7478740300504b03041400000808006c96875d0000000002000000000000000600000037322e7478740300504b03041400000808006c96875d0000000002000000000000000600000037332e7478740300504b03041400000808006c96875d0000000002000000000000000600000037342e7478740300504b03041400000808006c96875d0000000002000000000000000600000037352e7478740300504b03041400000808006c96875d0000000002000000000000000600000037362e7478740300504b03041400000808006c96875d0000000002000000000000000600000037372e7478740300504b03041400000808006c96875d0000000002000000000000000600000037382e7478740300504b03041400000808006c96875d0000000002000000000000000600000037392e7478740300504b03041400000808006c96875d0000000002000000000000000600000038302e7478740300504b03041400000808006c96875d0000000002000000000000000600000038312e7478740300504b03041400000808006c96875d0000000002000000000000000600000038322e7478740300504b03041400000808006c96875d0000000002000000000000000600000038332e7478740300504b03041400000808006c96875d0000000002000000000000000600000038342e7478740300504b03041400000808006c96875d0000000002000000000000000600000038352e7478740300504b03041400000808006c96875d0000000002000000000000000600000038362e7478740300504b03041400000808006c96875d0000000002000000000000000600000038372e7478740300504b03041400000808006c96875d0000000002000000000000000600000038382e7478740300504b03041400000808006c96875d0000000002000000000000000600000038392e7478740300504b03041400000808006c96875d0000000002000000000000000600000039302e7478740300504b03041400000808006c96875d0000000002000000000000000600000039312e7478740300504b03041400000808006c96875d0000000002000000000000000600000039322e7478740300504b03041400000808006c96875d0000000002000000000000000600000039332e7478740300504b03041400000808006c96875d0000000002000000000000000600000039342e7478740300504b03041400000808006c96875d0000000002000000000000000600000039352e7478740300504b03041400000808006c96875d0000000002000000000000000600000039362e7478740300504b03041400000808006c96875d0000000002000000000000000600000039372e7478740300504b03041400000808006c96875d0000000002000000000000000600000039382e7478740300504b03041400000808006c96875d0000000002000000000000000600000039392e7478740300504b03041400000808006c96875d000000000200000000000000070000003130302e7478740300504b03041400000808006c96875d000000000200000000000000070000003130312e7478740300504b03041400000808006c96875d000000000200000000000000070000003130322e7478740300504b03041400000808006c96875d000000000200000000000000070000003130332e7478740300504b03041400000808006c96875d000000000200000000000000070000003130342e7478740300504b03041400000808006c96875d000000000200000000000000070000003130352e7478740300504b03041400000808006c96875d000000000200000000000000070000003130362e7478740300504b03041400000808006c96875d000000000200000000000000070000003130372e7478740300504b03041400000808006c96875d000000000200000000000000070000003130382e7478740300504b03041400000808006c96875d000000000200000000000000070000003130392e7478740300504b03041400000808006c96875d000000000200000000000000070000003131302e7478740300504b03041400000808006c96875d000000000200000000000000070000003131312e7478740300504b03041400000808006c96875d000000000200000000000000070000003131322e7478740300504b03041400000808006c96875d000000000200000000000000070000003131332e7478740300504b03041400000808006c96875d000000000200000000000000070000003131342e7478740300504b03041400000808006c96875d000000000200000000000000070000003131352e7478740300504b03041400000808006c96875d000000000200000000000000070000003131362e7478740300504b03041400000808006c96875d000000000200000000000000070000003131372e7478740300504b03041400000808006c96875d000000000200000000000000070000003131382e7478740300504b03041400000808006c96875d000000000200000000000000070000003131392e7478740300504b03041400000808006c96875d000000000200000000000000070000003132302e7478740300504b03041400000808006c96875d000000000200000000000000070000003132312e7478740300504b03041400000808006c96875d000000000200000000000000070000003132322e7478740300504b03041400000808006c96875d000000000200000000000000070000003132332e7478740300504b03041400000808006c96875d000000000200000000000000070000003132342e7478740300504b03041400000808006c96875d000000000200000000000000070000003132352e7478740300504b03041400000808006c96875d000000000200000000000000070000003132362e7478740300504b03041400000808006c96875d000000000200000000000000070000003132372e7478740300504b03041400000808006c96875d000000000200000000000000070000003132382e7478740300504b03041400000808006c96875d000000000200000000000000070000003132392e7478740300504b03041400000808006c96875d000000000200000000000000070000003133302e7478740300504b03041400000808006c96875d000000000200000000000000070000003133312e7478740300504b03041400000808006c96875d000000000200000000000000070000003133322e7478740300504b03041400000808006c96875d000000000200000000000000070000003133332e7478740300504b03041400000808006c96875d000000000200000000000000070000003133342e7478740300504b03041400000808006c96875d000000000200000000000000070000003133352e7478740300504b03041400000808006c96875d000000000200000000000000070000003133362e7478740300504b03041400000808006c96875d000000000200000000000000070000003133372e7478740300504b03041400000808006c96875d000000000200000000000000070000003133382e7478740300504b03041400000808006c96875d000000000200000000000000070000003133392e7478740300504b03041400000808006c96875d000000000200000000000000070000003134302e7478740300504b03041400000808006c96875d000000000200000000000000070000003134312e7478740300504b03041400000808006c96875d000000000200000000000000070000003134322e7478740300504b03041400000808006c96875d000000000200000000000000070000003134332e7478740300504b03041400000808006c96875d000000000200000000000000070000003134342e7478740300504b03041400000808006c96875d000000000200000000000000070000003134352e7478740300504b03041400000808006c96875d000000000200000000000000070000003134362e7478740300504b03041400000808006c96875d000000000200000000000000070000003134372e7478740300504b03041400000808006c96875d000000000200000000000000070000003134382e7478740300504b03041400000808006c96875d000000000200000000000000070000003134392e7478740300504b03041400000808006c96875d000000000200000000000000070000003135302e7478740300504b03041400000808006c96875d000000000200000000000000070000003135312e7478740300504b03041400000808006c96875d000000000200000000000000070000003135322e7478740300504b03041400000808006c96875d000000000200000000000000070000003135332e7478740300504b03041400000808006c96875d000000000200000000000000070000003135342e7478740300504b03041400000808006c96875d000000000200000000000000070000003135352e7478740300504b03041400000808006c96875d000000000200000000000000070000003135362e7478740300504b03041400000808006c96875d000000000200000000000000070000003135372e7478740300504b03041400000808006c96875d000000000200000000000000070000003135382e7478740300504b03041400000808006c96875d000000000200000000000000070000003135392e7478740300504b03041400000808006c96875d000000000200000000000000070000003136302e7478740300504b03041400000808006c96875d000000000200000000000000070000003136312e7478740300504b03041400000808006c96875d000000000200000000000000070000003136322e7478740300504b03041400000808006c96875d000000000200000000000000070000003136332e7478740300504b03041400000808006c96875d000000000200000000000000070000003136342e7478740300504b03041400000808006c96875d000000000200000000000000070000003136352e7478740300504b03041400000808006c96875d000000000200000000000000070000003136362e7478740300504b03041400000808006c96875d000000000200000000000000070000003136372e7478740300504b03041400000808006c96875d000000000200000000000000070000003136382e7478740300504b03041400000808006c96875d000000000200000000000000070000003136392e7478740300504b03041400000808006c96875d000000000200000000000000070000003137302e7478740300504b03041400000808006c96875d000000000200000000000000070000003137312e7478740300504b03041400000808006c96875d000000000200000000000000070000003137322e7478740300504b03041400000808006c96875d000000000200000000000000070000003137332e7478740300504b03041400000808006c96875d000000000200000000000000070000003137342e7478740300504b03041400000808006c96875d000000000200000000000000070000003137352e7478740300504b03041400000808006c96875d000000000200000000000000070000003137362e7478740300504b03041400000808006c96875d000000000200000000000000070000003137372e7478740300504b03041400000808006c96875d000000000200000000000000070000003137382e7478740300504b03041400000808006c96875d000000000200000000000000070000003137392e7478740300504b03041400000808006c96875d000000000200000000000000070000003138302e7478740300504b03041400000808006c96875d000000000200000000000000070000003138312e7478740300504b03041400000808006c96875d000000000200000000000000070000003138322e7478740300504b03041400000808006c96875d000000000200000000000000070000003138332e7478740300504b03041400000808006c96875d000000000200000000000000070000003138342e7478740300504b03041400000808006c96875d000000000200000000000000070000003138352e7478740300504b03041400000808006c96875d000000000200000000000000070000003138362e7478740300504b03041400000808006c96875d000000000200000000000000070000003138372e7478740300504b03041400000808006c96875d000000000200000000000000070000003138382e7478740300504b03041400000808006c96875d000000000200000000000000070000003138392e7478740300504b03041400000808006c96875d000000000200000000000000070000003139302e7478740300504b03041400000808006c96875d000000000200000000000000070000003139312e7478740300504b03041400000808006c96875d000000000200000000000000070000003139322e7478740300504b03041400000808006c96875d000000000200000000000000070000003139332e7478740300504b03041400000808006c96875d000000000200000000000000070000003139342e7478740300504b03041400000808006c96875d000000000200000000000000070000003139352e7478740300504b03041400000808006c96875d000000000200000000000000070000003139362e7478740300504b03041400000808006c96875d000000000200000000000000070000003139372e7478740300504b03041400000808006c96875d000000000200000000000000070000003139382e7478740300504b03041400000808006c96875d000000000200000000000000070000003139392e7478740300504b03041400000808006c96875d000000000200000000000000070000003230302e7478740300504b03041400000808006c96875d000000000200000000000000070000003230312e7478740300504b03041400000808006c96875d000000000200000000000000070000003230322e7478740300504b03041400000808006c96875d000000000200000000000000070000003230332e7478740300504b03041400000808006c96875d000000000200000000000000070000003230342e7478740300504b03041400000808006c96875d000000000200000000000000070000003230352e7478740300504b03041400000808006c96875d000000000200000000000000070000003230362e7478740300504b03041400000808006c96875d000000000200000000000000070000003230372e7478740300504b03041400000808006c96875d000000000200000000000000070000003230382e7478740300504b03041400000808006c96875d000000000200000000000000070000003230392e7478740300504b03041400000808006c96875d000000000200000000000000070000003231302e7478740300504b03041400000808006c96875d000000000200000000000000070000003231312e7478740300504b03041400000808006c96875d000000000200000000000000070000003231322e7478740300504b03041400000808006c96875d000000000200000000000000070000003231332e7478740300504b03041400000808006c96875d000000000200000000000000070000003231342e7478740300504b03041400000808006c96875d000000000200000000000000070000003231352e7478740300504b03041400000808006c96875d000000000200000000000000070000003231362e7478740300504b03041400000808006c96875d000000000200000000000000070000003231372e7478740300504b03041400000808006c96875d000000000200000000000000070000003231382e7478740300504b03041400000808006c96875d000000000200000000000000070000003231392e7478740300504b03041400000808006c96875d000000000200000000000000070000003232302e7478740300504b03041400000808006c96875d000000000200000000000000070000003232312e7478740300504b03041400000808006c96875d000000000200000000000000070000003232322e7478740300504b03041400000808006c96875d000000000200000000000000070000003232332e7478740300504b03041400000808006c96875d000000000200000000000000070000003232342e7478740300504b03041400000808006c96875d000000000200000000000000070000003232352e7478740300504b03041400000808006c96875d000000000200000000000000070000003232362e7478740300504b03041400000808006c96875d000000000200000000000000070000003232372e7478740300504b03041400000808006c96875d000000000200000000000000070000003232382e7478740300504b03041400000808006c96875d000000000200000000000000070000003232392e7478740300504b03041400000808006c96875d000000000200000000000000070000003233302e7478740300504b03041400000808006c96875d000000000200000000000000070000003233312e7478740300504b03041400000808006c96875d000000000200000000000000070000003233322e7478740300504b03041400000808006c96875d000000000200000000000000070000003233332e7478740300504b03041400000808006c96875d000000000200000000000000070000003233342e7478740300504b03041400000808006c96875d000000000200000000000000070000003233352e7478740300504b03041400000808006c96875d000000000200000000000000070000003233362e7478740300504b03041400000808006c96875d000000000200000000000000070000003233372e7478740300504b03041400000808006c96875d000000000200000000000000070000003233382e7478740300504b03041400000808006c96875d000000000200000000000000070000003233392e7478740300504b03041400000808006c96875d000000000200000000000000070000003234302e7478740300504b03041400000808006c96875d000000000200000000000000070000003234312e7478740300504b03041400000808006c96875d000000000200000000000000070000003234322e7478740300504b03041400000808006c96875d000000000200000000000000070000003234332e7478740300504b03041400000808006c96875d000000000200000000000000070000003234342e7478740300504b03041400000808006c96875d000000000200000000000000070000003234352e7478740300504b03041400000808006c96875d000000000200000000000000070000003234362e7478740300504b03041400000808006c96875d000000000200000000000000070000003234372e7478740300504b03041400000808006c96875d000000000200000000000000070000003234382e7478740300504b03041400000808006c96875d000000000200000000000000070000003234392e7478740300504b03041400000808006c96875d000000000200000000000000070000003235302e7478740300504b010214001400000808006c96875d000000000200000000000000050000000000000000000000000000000000302e747874504b010214001400000808006c96875d000000000200000000000000050000000000000000000000000025000000312e747874504b010214001400000808006c96875d00000000020000000000000005000000000000000000000000004a000000322e747874504b010214001400000808006c96875d00000000020000000000000005000000000000000000000000006f000000332e747874504b010214001400000808006c96875d000000000200000000000000050000000000000000000000000094000000342e747874504b010214001400000808006c96875d0000000002000000000000000500000000000000000000000000b9000000352e747874504b010214001400000808006c96875d0000000002000000000000000500000000000000000000000000de000000362e747874504b010214001400000808006c96875d000000000200000000000000050000000000000000000000000003010000372e747874504b010214001400000808006c96875d000000000200000000000000050000000000000000000000000028010000382e747874504b010214001400000808006c96875d00000000020000000000000005000000000000000000000000004d010000392e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000007201000031302e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000009801000031312e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000be01000031322e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000e401000031332e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000000a02000031342e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000003002000031352e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000005602000031362e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000007c02000031372e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000a202000031382e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000c802000031392e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000ee02000032302e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000001403000032312e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000003a03000032322e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000006003000032332e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000008603000032342e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000ac03000032352e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000d203000032362e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000f803000032372e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000001e04000032382e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000004404000032392e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000006a04000033302e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000009004000033312e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000b604000033322e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000dc04000033332e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000000205000033342e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000002805000033352e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000004e05000033362e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000007405000033372e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000009a05000033382e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000c005000033392e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000e605000034302e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000000c06000034312e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000003206000034322e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000005806000034332e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000007e06000034342e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000a406000034352e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000ca06000034362e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000f006000034372e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000001607000034382e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000003c07000034392e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000006207000035302e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000008807000035312e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000ae07000035322e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000d407000035332e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000fa07000035342e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000002008000035352e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000004608000035362e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000006c08000035372e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000009208000035382e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000b808000035392e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000de08000036302e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000000409000036312e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000002a09000036322e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000005009000036332e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000007609000036342e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000009c09000036352e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000c209000036362e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000e809000036372e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000000e0a000036382e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000340a000036392e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000005a0a000037302e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000800a000037312e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000a60a000037322e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000cc0a000037332e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000f20a000037342e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000180b000037352e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000003e0b000037362e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000640b000037372e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000008a0b000037382e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000b00b000037392e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000d60b000038302e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000fc0b000038312e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000220c000038322e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000480c000038332e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000006e0c000038342e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000940c000038352e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000ba0c000038362e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000e00c000038372e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000060d000038382e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000002c0d000038392e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000520d000039302e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000780d000039312e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000009e0d000039322e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000c40d000039332e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000ea0d000039342e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000100e000039352e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000360e000039362e747874504b010214001400000808006c96875d00000000020000000000000006000000000000000000000000005c0e000039372e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000820e000039382e747874504b010214001400000808006c96875d0000000002000000000000000600000000000000000000000000a80e000039392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000ce0e00003130302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000f50e00003130312e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000001c0f00003130322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000430f00003130332e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000006a0f00003130342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000910f00003130352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000b80f00003130362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000df0f00003130372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000061000003130382e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000002d1000003130392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000541000003131302e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000007b1000003131312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000a21000003131322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000c91000003131332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000f01000003131342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000171100003131352e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000003e1100003131362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000651100003131372e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000008c1100003131382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000b31100003131392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000da1100003132302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000011200003132312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000281200003132322e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000004f1200003132332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000761200003132342e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000009d1200003132352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000c41200003132362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000eb1200003132372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000121300003132382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000391300003132392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000601300003133302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000871300003133312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000ae1300003133322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000d51300003133332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000fc1300003133342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000231400003133352e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000004a1400003133362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000711400003133372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000981400003133382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000bf1400003133392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000e61400003134302e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000000d1500003134312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000341500003134322e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000005b1500003134332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000821500003134342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000a91500003134352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000d01500003134362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000f71500003134372e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000001e1600003134382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000451600003134392e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000006c1600003135302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000931600003135312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000ba1600003135322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000e11600003135332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000081700003135342e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000002f1700003135352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000561700003135362e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000007d1700003135372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000a41700003135382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000cb1700003135392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000f21700003136302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000191800003136312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000401800003136322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000671800003136332e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000008e1800003136342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000b51800003136352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000dc1800003136362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000031900003136372e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000002a1900003136382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000511900003136392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000781900003137302e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000009f1900003137312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000c61900003137322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000ed1900003137332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000141a00003137342e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000003b1a00003137352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000621a00003137362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000891a00003137372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000b01a00003137382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000d71a00003137392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000fe1a00003138302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000251b00003138312e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000004c1b00003138322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000731b00003138332e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000009a1b00003138342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000c11b00003138352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000e81b00003138362e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000000f1c00003138372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000361c00003138382e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000005d1c00003138392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000841c00003139302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000ab1c00003139312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000d21c00003139322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000f91c00003139332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000201d00003139342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000471d00003139352e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000006e1d00003139362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000951d00003139372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000bc1d00003139382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000e31d00003139392e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000000a1e00003230302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000311e00003230312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000581e00003230322e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000007f1e00003230332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000a61e00003230342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000cd1e00003230352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000f41e00003230362e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000001b1f00003230372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000421f00003230382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000691f00003230392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000901f00003231302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000b71f00003231312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000de1f00003231322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000052000003231332e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000002c2000003231342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000532000003231352e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000007a2000003231362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000a12000003231372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000c82000003231382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000ef2000003231392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000162100003232302e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000003d2100003232312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000642100003232322e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000008b2100003232332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000b22100003232342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000d92100003232352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000002200003232362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000272200003232372e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000004e2200003232382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000752200003232392e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000009c2200003233302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000c32200003233312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000ea2200003233322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000112300003233332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000382300003233342e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000005f2300003233352e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000862300003233362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000ad2300003233372e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000d42300003233382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000fb2300003233392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000222400003234302e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000492400003234312e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000702400003234322e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000972400003234332e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000be2400003234342e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000e52400003234352e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000000c2500003234362e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000332500003234372e747874504b010214001400000808006c96875d00000000020000000000000007000000000000000000000000005a2500003234382e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000812500003234392e747874504b010214001400000808006c96875d0000000002000000000000000700000000000000000000000000a82500003235302e747874504b050600000000fb00fb0089330000cf2500000000"
+    },
+    {
+      "op": "preview",
+      "kind": "zip",
+      "length": 16777216
+    },
+    {
+      "op": "preview",
+      "kind": "zip",
+      "length": 16777217
+    },
+    {
+      "op": "filename",
+      "original": "data.CSV",
+      "stem": "整理.2026",
+      "target": "/picked/整理.2026.CSV",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "data.CSV",
+      "stem": "data.csv",
+      "target": "/picked/data.csv",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "data.csv",
+      "stem": "NUL",
+      "target": "/picked/NUL.csv",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "data.csv",
+      "stem": "COM¹ ",
+      "target": "/picked/COM¹ .csv",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "data.csv",
+      "stem": "﻿file",
+      "target": "/picked/file‮.csv",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "data.csv",
+      "stem": "leaf.",
+      "target": "relative.csv",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "photo.圖",
+      "stem": "圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖",
+      "target": "/picked/圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖.圖",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "photo.圖",
+      "stem": "圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖",
+      "target": "/picked/圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖.圖",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "archive.tar.GZ",
+      "stem": "copy",
+      "target": "C:\\picked\\copy.tar.GZ",
+      "style": "win32"
+    },
+    {
+      "op": "filename",
+      "original": "archive.tar.GZ",
+      "stem": "copy",
+      "target": "C:copy.tar.GZ",
+      "style": "win32"
+    },
+    {
+      "op": "filename",
+      "original": "archive.tar.GZ",
+      "stem": "copy",
+      "target": "\\\\server\\share\\copy.tar.GZ",
+      "style": "win32"
+    },
+    {
+      "op": "filename",
+      "original": ".profile",
+      "stem": "backup.txt",
+      "target": "/picked/backup.txt",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "plain",
+      "stem": "draft",
+      "target": "/picked/draft",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "file.é́",
+      "stem": "draft",
+      "target": "/picked/draft.é́",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "file.csv\n",
+      "stem": "draft",
+      "target": "/picked/draft",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": null,
+      "stem": 42,
+      "target": "/picked/.",
+      "style": "posix"
+    },
+    {
+      "op": "filename",
+      "original": "A.txt",
+      "stem": "한글",
+      "target": "\\picked\\한글.txt\\",
+      "style": "win32"
+    },
+    {
+      "op": "budget",
+      "sources": [
+        {
+          "size": 67108865,
+          "actual": 0
+        },
+        {
+          "actual": 67108864
+        },
+        {
+          "actual": 66060288
+        },
+        {
+          "actual": 2097152
+        },
+        {
+          "size": 0,
+          "actual": 0
+        },
+        {
+          "actual": 0
+        },
+        {
+          "size": "0",
+          "actual": 0
+        }
+      ]
+    },
+    {
+      "op": "location",
+      "readerUrl": "file:///synthetic/reader/index.html",
+      "frame": {
+        "ownerUrl": "file:///synthetic/reader/index.html?role=reader#message",
+        "frameUrl": "file:///synthetic/reader/index.html?role=reader#message",
+        "mainFrame": true,
+        "destroyed": false,
+        "detached": false
+      },
+      "at": 12.5,
+      "steps": [],
+      "current": {
+        "dev": "16777230",
+        "ino": "850038200",
+        "birthtimeNs": "1796640686201687933",
+        "mtimeNs": "1796640686201732058",
+        "ctimeNs": "1796640686201732058",
+        "size": "15"
+      },
+      "target": "發票‮ 01.txt",
+      "token": "unused",
+      "written": {
+        "dev": "16777230",
+        "ino": "850038200",
+        "birthtimeNs": "1796640686201687933",
+        "mtimeNs": "1796640686201732058",
+        "ctimeNs": "1796640686201732058",
+        "size": "15"
+      }
+    },
+    {
+      "op": "body",
+      "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+      "startedAt": 1000,
+      "steps": [
+        {
+          "at": 1001,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          }
+        },
+        {
+          "at": 1002,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "private source",
+          "generation": 2
+        },
+        {
+          "at": 1003,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          }
+        },
+        {
+          "at": 1004,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "visible",
+          "generation": 2
+        },
+        {
+          "at": 1005,
+          "action": "start",
+          "token": 2
+        },
+        {
+          "at": 1006,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ],
+            "online": false,
+            "sleeping": true
+          }
+        },
+        {
+          "at": 1007,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ],
+            "online": false
+          }
+        },
+        {
+          "at": 1008,
+          "action": "start",
+          "token": 999
+        },
+        {
+          "at": 1009,
+          "action": "finish",
+          "token": 2,
+          "result": "done"
+        },
+        {
+          "at": 1010,
+          "action": "finish",
+          "token": 1,
+          "result": "download-failed"
+        },
+        {
+          "at": 1011,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ],
+            "queued": [
+              {
+                "accountId": "other",
+                "source": "visible"
+              }
+            ],
+            "night": true,
+            "horizonDays": 180
+          }
+        },
+        {
+          "at": 1012,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "overnight",
+          "generation": 2
+        },
+        {
+          "at": 1013,
+          "action": "finish",
+          "token": 3,
+          "result": "incomplete",
+          "identity": {
+            "id": "private-message",
+            "folderPath": "Inbox",
+            "uid": 1,
+            "uidValidity": 2,
+            "gmailId": null
+          }
+        },
+        {
+          "at": 1014,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          }
+        },
+        {
+          "at": 1015,
+          "action": "target",
+          "accountId": "mailbox",
+          "generation": 2,
+          "valid": true
+        },
+        {
+          "at": 1016,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "open",
+          "generation": 2
+        },
+        {
+          "at": 1017,
+          "action": "finish",
+          "token": 4,
+          "result": "done"
+        },
+        {
+          "at": 1018,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          }
+        },
+        {
+          "at": 1019,
+          "action": "target",
+          "accountId": "mailbox",
+          "generation": 2,
+          "valid": false
+        },
+        {
+          "at": 1020,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          }
+        },
+        {
+          "at": 1021,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "visible",
+          "generation": 2
+        },
+        {
+          "at": 1022,
+          "action": "finish",
+          "token": 5,
+          "result": "incomplete",
+          "identity": {
+            "id": "private-message",
+            "folderPath": "Inbox",
+            "uid": 1,
+            "uidValidity": 2,
+            "gmailId": null
+          }
+        },
+        {
+          "at": 1023,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          },
+          "valid": false
+        },
+        {
+          "at": 1024,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "visible",
+          "generation": 2
+        },
+        {
+          "at": 1025,
+          "action": "finish",
+          "token": 6,
+          "result": "source-limit"
+        },
+        {
+          "at": 1026,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          }
+        },
+        {
+          "at": 1027,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2,
+                "pausedUntil": 10000
+              },
+              {
+                "id": "other",
+                "busy": true,
+                "needsConnection": true
+              }
+            ]
+          }
+        },
+        {
+          "at": 1028,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "private source",
+          "generation": 3
+        },
+        {
+          "at": 1029,
+          "action": "finish",
+          "token": 7,
+          "result": "private provider error"
+        },
+        {
+          "at": 1030,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          }
+        },
+        {
+          "at": 1031,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 3
+              }
+            ]
+          }
+        },
+        {
+          "at": 1032,
+          "action": "snapshot",
+          "input": {
+            "accounts": []
+          }
+        },
+        {
+          "at": 1033,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 3
+              }
+            ]
+          }
+        },
+        {
+          "at": 1034,
+          "action": "changed"
+        },
+        {
+          "at": 1035,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "visible",
+          "generation": 3
+        },
+        {
+          "at": 1036,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "open",
+          "generation": 2
+        },
+        {
+          "at": 1037,
+          "action": "finish",
+          "token": 8,
+          "result": "incomplete",
+          "identity": {
+            "id": "private-message",
+            "folderPath": "Inbox",
+            "uid": 1,
+            "uidValidity": 2,
+            "gmailId": null
+          }
+        },
+        {
+          "at": 1038,
+          "action": "finish",
+          "token": 9,
+          "result": "incomplete",
+          "identity": {
+            "id": "old-generation",
+            "folderPath": "Inbox",
+            "uid": 1,
+            "uidValidity": 2,
+            "gmailId": null
+          }
+        },
+        {
+          "at": 1039,
+          "action": "target",
+          "accountId": "mailbox",
+          "generation": 3,
+          "valid": true
+        },
+        {
+          "at": 1040,
+          "action": "target",
+          "accountId": "mailbox",
+          "generation": 2,
+          "valid": true
+        },
+        {
+          "at": 1041,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 3
+              }
+            ]
+          }
+        },
+        {
+          "at": 1042,
+          "action": "queue",
+          "accountId": "mailbox",
+          "source": "open",
+          "generation": 2
+        },
+        {
+          "at": 1043,
+          "action": "finish",
+          "token": 10
+        },
+        {
+          "at": 1044,
+          "action": "snapshot",
+          "input": {
+            "accounts": [
+              {
+                "id": "mailbox",
+                "generation": 2
+              },
+              {
+                "id": "other",
+                "busy": true
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "expected": [
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"2.1\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"2.1\"]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,\"gmail_api\",3,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",3,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,\\\\\\\"gmail_api\\\\\\\",3,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"21\"]",
+      "snapshot": "[\"mailbox\",3,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,\\\"gmail_api\\\",3,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",3,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,\\\\\\\\\\\\\\\"gmail_api\\\\\\\\\\\\\\\",3,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\"21\\\"]\",1048576]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",18,4,null,\\\"<fixture@example.invalid>\\\",\\\"[]\\\"]\",\"null\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",18,4,null,\"<fixture@example.invalid>\",\"[]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",18,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[]\\\\\\\"]\\\",\\\"null\\\"]\",0]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",null,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",null,null,null,null,null,null,null]\",\"undefined\"]",
+      "snapshot": "[\"mailbox\",null,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",null,null,null,null,null,null,null]",
+      "transfer": "[\"[\\\"mailbox\\\",null,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",null,null,null,null,null,null,null]\",\"undefined\"]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"0.000001\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\"0.000001\\\"]\",1048576]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"1e-7\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\"1e-7\\\"]\",1048576]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"100000000000000000000\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\"100000000000000000000\\\"]\",1048576]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"1e+21\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\"1e+21\\\"]\",1048576]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"1000000000000000100\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\"1000000000000000100\\\"]\",1048576]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"0\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\"0\\\"]\",1048576]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\",21\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\",21\\\"]\",1048576]"
+    },
+    {
+      "connection": "[\"36\\\"\\\\\\n\",null,null,null,\"測試😀\",\"fixture.invalid\",993,1]",
+      "part": "[\"[\\\"mailbox\\\",2,\\\"[\\\\\\\"36\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\",null,null,null,\\\\\\\"測試😀\\\\\\\",\\\\\\\"fixture.invalid\\\\\\\",993,1]\\\",\\\"message\\\",\\\"Inbox \\\",17,4,null,\\\"<fixture@example.invalid>\\\",\\\"[{\\\\\\\"id\\\\\\\":\\\\\\\"2.1\\\\\\\"}]\\\"]\",\"[object Object]\"]",
+      "snapshot": "[\"mailbox\",2,\"[\\\"36\\\\\\\"\\\\\\\\\\\\n\\\",null,null,null,\\\"測試😀\\\",\\\"fixture.invalid\\\",993,1]\",\"message\",\"Inbox \",17,4,null,\"<fixture@example.invalid>\",\"[{\\\"id\\\":\\\"2.1\\\"}]\"]",
+      "transfer": "[\"[\\\"[\\\\\\\"mailbox\\\\\\\",2,\\\\\\\"[\\\\\\\\\\\\\\\"36\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n\\\\\\\\\\\\\\\",null,null,null,\\\\\\\\\\\\\\\"測試😀\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"fixture.invalid\\\\\\\\\\\\\\\",993,1]\\\\\\\",\\\\\\\"message\\\\\\\",\\\\\\\"Inbox \\\\\\\",17,4,null,\\\\\\\"<fixture@example.invalid>\\\\\\\",\\\\\\\"[{\\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"2.1\\\\\\\\\\\\\\\"}]\\\\\\\"]\\\",\\\"[object Object]\\\"]\",1048576]"
+    },
+    null,
+    null,
+    "A_7-a",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    {
+      "error": {
+        "code": "attachment",
+        "message": "A valid attachment request id is required."
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "A valid attachment request id is required."
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "A valid attachment request id is required."
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "A valid attachment request id is required."
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "A valid attachment request id is required."
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "A valid attachment request id is required."
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "A valid attachment request id is required."
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "A valid attachment request id is required."
+      }
+    },
+    {
+      "files": [
+        {
+          "filename": "first",
+          "id": 0
+        }
+      ],
+      "messageId": "message"
+    },
+    {
+      "files": [
+        {
+          "id": 42
+        }
+      ],
+      "messageId": "message"
+    },
+    {
+      "files": [
+        {
+          "id": false
+        }
+      ],
+      "messageId": "message"
+    },
+    {
+      "files": null,
+      "messageId": "message"
+    },
+    {
+      "files": null,
+      "messageId": "message"
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "Cannot read properties of null (reading 'id')"
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "That attachment does not belong to this mailbox."
+      }
+    },
+    {
+      "files": null,
+      "messageId": "other"
+    },
+    {
+      "files": [
+        {
+          "id": 42
+        },
+        {
+          "id": "2.1"
+        }
+      ],
+      "messageId": "message"
+    },
+    {
+      "files": [
+        {
+          "id": "2.1"
+        },
+        {
+          "id": 42
+        }
+      ],
+      "messageId": "message"
+    },
+    {
+      "files": [],
+      "messageId": "message"
+    },
+    {
+      "files": [],
+      "messageId": "message"
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "An attachment changed or is no longer available. Reopen the message before saving its files."
+      }
+    },
+    {
+      "error": {
+        "code": "attachment",
+        "message": "An attachment changed or is no longer available. Reopen the message before saving its files."
+      }
+    },
+    [
+      {
+        "bytes": 3,
+        "entries": 1,
+        "result": {
+          "cached": false,
+          "first": 0,
+          "size": 3
+        }
+      },
+      {
+        "bytes": 6,
+        "entries": 2,
+        "result": {
+          "cached": false,
+          "first": 17,
+          "size": 3
+        }
+      },
+      {
+        "bytes": 8,
+        "entries": 3,
+        "result": {
+          "cached": false,
+          "first": 0,
+          "size": 2
+        }
+      },
+      {
+        "bytes": 8,
+        "entries": 3,
+        "result": 3
+      },
+      {
+        "bytes": 8,
+        "entries": 3,
+        "result": 3
+      },
+      {
+        "bytes": 8,
+        "entries": 3,
+        "result": null
+      },
+      {
+        "bytes": 8,
+        "entries": 3,
+        "result": null
+      },
+      {
+        "bytes": 8,
+        "entries": 3,
+        "result": null
+      },
+      {
+        "bytes": 6,
+        "entries": 3,
+        "result": {
+          "cached": false,
+          "first": 0,
+          "size": 1
+        }
+      },
+      {
+        "bytes": 6,
+        "entries": 3,
+        "result": null
+      },
+      {
+        "bytes": 6,
+        "entries": 3,
+        "result": null
+      },
+      {
+        "bytes": 6,
+        "entries": 3,
+        "result": {
+          "cached": true,
+          "first": 17,
+          "size": 3
+        }
+      },
+      {
+        "bytes": 9,
+        "entries": 3,
+        "result": {
+          "cached": false,
+          "first": 0,
+          "size": 5
+        }
+      },
+      {
+        "bytes": 9,
+        "entries": 3,
+        "result": null
+      },
+      {
+        "bytes": 9,
+        "entries": 3,
+        "result": 3
+      },
+      {
+        "bytes": 9,
+        "entries": 3,
+        "result": {
+          "cached": false,
+          "first": 0,
+          "size": 6
+        }
+      },
+      {
+        "bytes": 9,
+        "entries": 3,
+        "result": null
+      },
+      {
+        "bytes": 8,
+        "entries": 2,
+        "result": null
+      },
+      {
+        "bytes": 8,
+        "entries": 2,
+        "result": 5
+      },
+      {
+        "bytes": 8,
+        "entries": 2,
+        "result": 3
+      },
+      {
+        "bytes": 8,
+        "entries": 2,
+        "result": null
+      },
+      {
+        "bytes": 7,
+        "entries": 2,
+        "result": {
+          "cached": false,
+          "first": 0,
+          "size": 2
+        }
+      },
+      {
+        "bytes": 7,
+        "entries": 2,
+        "result": null
+      },
+      {
+        "bytes": 7,
+        "entries": 2,
+        "result": 2
+      },
+      {
+        "bytes": 7,
+        "entries": 3,
+        "result": {
+          "cached": false,
+          "first": null,
+          "size": 0
+        }
+      },
+      {
+        "bytes": 7,
+        "entries": 3,
+        "result": 0
+      }
+    ],
+    {
+      "kind": "",
+      "maxBytes": 1048576
+    },
+    {
+      "kind": "csv",
+      "maxBytes": 1048576
+    },
+    {
+      "kind": "tsv",
+      "maxBytes": 1048576
+    },
+    {
+      "kind": "",
+      "maxBytes": 1048576
+    },
+    {
+      "kind": "",
+      "maxBytes": 1048576
+    },
+    {
+      "kind": "csv",
+      "maxBytes": 1048576
+    },
+    {
+      "kind": "zip",
+      "maxBytes": 16777216
+    },
+    {
+      "kind": "zip",
+      "maxBytes": 16777216
+    },
+    {
+      "kind": "csv",
+      "maxBytes": 1048576
+    },
+    {
+      "kind": "tsv",
+      "maxBytes": 1048576
+    },
+    {
+      "type": "csv",
+      "rows": [
+        [
+          "AB"
+        ]
+      ],
+      "total": 1,
+      "columns": 1,
+      "shortened": false
+    },
+    {
+      "type": "csv",
+      "rows": [
+        [
+          "\\\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83e"
+        ]
+      ],
+      "total": 1,
+      "columns": 1,
+      "shortened": true
+    },
+    {
+      "type": "csv",
+      "rows": [],
+      "total": 0,
+      "columns": 0,
+      "shortened": false
+    },
+    {
+      "type": "csv",
+      "rows": [],
+      "total": 0,
+      "columns": 0,
+      "shortened": false
+    },
+    {
+      "type": "tsv",
+      "rows": [
+        [
+          ""
+        ],
+        [
+          "",
+          ""
+        ]
+      ],
+      "total": 2,
+      "columns": 2,
+      "shortened": false
+    },
+    {
+      "type": "csv",
+      "rows": [
+        [
+          "a",
+          "b"
+        ],
+        [
+          "quoted, value",
+          "escaped \"quote\""
+        ],
+        [
+          "two\nlines",
+          ""
+        ]
+      ],
+      "total": 3,
+      "columns": 2,
+      "shortened": false
+    },
+    {
+      "type": "tsv",
+      "rows": [
+        [
+          "Name",
+          "a\tb"
+        ],
+        [
+          "🦀",
+          "second",
+          ""
+        ]
+      ],
+      "total": 2,
+      "columns": 3,
+      "shortened": false
+    },
+    {
+      "type": "csv",
+      "rows": [
+        [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83e",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ],
+        [
+          "ok"
+        ]
+      ],
+      "total": 102,
+      "columns": 32,
+      "shortened": true
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "This file is not a supported UTF-8 table."
+      }
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "This file is not a supported UTF-8 table."
+      }
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "This file is not a supported UTF-8 table."
+      }
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "This file is not a supported UTF-8 table."
+      }
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "This file is not a supported UTF-8 table."
+      }
+    },
+    {
+      "type": "csv",
+      "rows": [
+        [
+          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        ]
+      ],
+      "total": 1,
+      "columns": 1,
+      "shortened": true
+    },
+    {
+      "error": {
+        "code": "too-large",
+        "message": "This file exceeds the 1 MiB preview limit."
+      }
+    },
+    {
+      "entries": [
+        {
+          "bytes": 3,
+          "name": "報表.csv"
+        },
+        {
+          "bytes": 0,
+          "name": "empty.txt"
+        }
+      ],
+      "type": "zip"
+    },
+    {
+      "entries": [
+        {
+          "bytes": 15,
+          "name": "é.txt"
+        }
+      ],
+      "type": "zip"
+    },
+    {
+      "entries": [],
+      "type": "zip"
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "This ZIP directory is missing or malformed."
+      }
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "Encrypted, split and ZIP64 archives cannot be previewed."
+      }
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "This ZIP exceeds the preview limit of 250 entries or 1 MiB of directory metadata."
+      }
+    },
+    {
+      "error": {
+        "code": "invalid-data-preview",
+        "message": "This ZIP directory is missing or malformed."
+      }
+    },
+    {
+      "error": {
+        "code": "too-large",
+        "message": "This file exceeds the 16 MiB preview limit."
+      }
+    },
+    {
+      "absolute": true,
+      "basename": "整理.2026.CSV",
+      "native": true,
+      "parts": {
+        "stem": "data",
+        "suffix": ".CSV"
+      },
+      "proposed": "整理.2026.CSV"
+    },
+    {
+      "absolute": true,
+      "basename": "data.csv",
+      "native": false,
+      "parts": {
+        "stem": "data",
+        "suffix": ".CSV"
+      },
+      "proposed": ""
+    },
+    {
+      "absolute": true,
+      "basename": "NUL.csv",
+      "native": false,
+      "parts": {
+        "stem": "data",
+        "suffix": ".csv"
+      },
+      "proposed": ""
+    },
+    {
+      "absolute": true,
+      "basename": "COM¹ .csv",
+      "native": false,
+      "parts": {
+        "stem": "data",
+        "suffix": ".csv"
+      },
+      "proposed": ""
+    },
+    {
+      "absolute": true,
+      "basename": "file‮.csv",
+      "native": false,
+      "parts": {
+        "stem": "data",
+        "suffix": ".csv"
+      },
+      "proposed": ""
+    },
+    {
+      "absolute": false,
+      "basename": "relative.csv",
+      "native": false,
+      "parts": {
+        "stem": "data",
+        "suffix": ".csv"
+      },
+      "proposed": ""
+    },
+    {
+      "absolute": true,
+      "basename": "圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖.圖",
+      "native": true,
+      "parts": {
+        "stem": "photo",
+        "suffix": ".圖"
+      },
+      "proposed": "圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖.圖"
+    },
+    {
+      "absolute": true,
+      "basename": "圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖圖.圖",
+      "native": false,
+      "parts": {
+        "stem": "photo",
+        "suffix": ".圖"
+      },
+      "proposed": ""
+    },
+    {
+      "absolute": true,
+      "basename": "copy.tar.GZ",
+      "native": true,
+      "parts": {
+        "stem": "archive",
+        "suffix": ".tar.GZ"
+      },
+      "proposed": "copy.tar.GZ"
+    },
+    {
+      "absolute": false,
+      "basename": "copy.tar.GZ",
+      "native": false,
+      "parts": {
+        "stem": "archive",
+        "suffix": ".tar.GZ"
+      },
+      "proposed": "copy.tar.GZ"
+    },
+    {
+      "absolute": true,
+      "basename": "copy.tar.GZ",
+      "native": true,
+      "parts": {
+        "stem": "archive",
+        "suffix": ".tar.GZ"
+      },
+      "proposed": "copy.tar.GZ"
+    },
+    {
+      "absolute": true,
+      "basename": "backup.txt",
+      "native": false,
+      "parts": {
+        "stem": ".profile",
+        "suffix": ""
+      },
+      "proposed": ""
+    },
+    {
+      "absolute": true,
+      "basename": "draft",
+      "native": true,
+      "parts": {
+        "stem": "plain",
+        "suffix": ""
+      },
+      "proposed": "draft"
+    },
+    {
+      "absolute": true,
+      "basename": "draft.é́",
+      "native": true,
+      "parts": {
+        "stem": "file",
+        "suffix": ".é́"
+      },
+      "proposed": "draft.é́"
+    },
+    {
+      "absolute": true,
+      "basename": "draft",
+      "native": true,
+      "parts": {
+        "stem": "file.csv\n",
+        "suffix": ""
+      },
+      "proposed": "draft"
+    },
+    {
+      "absolute": true,
+      "basename": ".",
+      "native": false,
+      "parts": {
+        "stem": "attachment",
+        "suffix": ""
+      },
+      "proposed": ""
+    },
+    {
+      "absolute": true,
+      "basename": "한글.txt",
+      "native": true,
+      "parts": {
+        "stem": "A",
+        "suffix": ".txt"
+      },
+      "proposed": "한글.txt"
+    },
+    [
+      {
+        "accepted": false,
+        "limit": null
+      },
+      {
+        "accepted": true,
+        "limit": 67108864
+      },
+      {
+        "accepted": true,
+        "limit": 67108864
+      },
+      {
+        "accepted": false,
+        "limit": 1048576
+      },
+      {
+        "accepted": true,
+        "limit": 0
+      },
+      {
+        "accepted": false,
+        "limit": null
+      },
+      {
+        "accepted": false,
+        "limit": null
+      }
+    ],
+    {
+      "attempts": [],
+      "captured": true,
+      "receipt": null
+    },
+    [
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1001,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 0,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      1,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "turn",
+            "source": "open",
+            "state": "queued"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1003,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 1,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      2,
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "sleeping",
+            "source": "visible",
+            "state": "running"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "sleeping",
+            "source": "",
+            "state": "paused"
+          }
+        ],
+        "at": 1006,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 3,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "offline",
+            "source": "visible",
+            "state": "running"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "offline",
+            "source": "",
+            "state": "paused"
+          }
+        ],
+        "at": 1007,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 3,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      null,
+      null,
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": 1009,
+            "lastResult": "done",
+            "reason": "",
+            "source": "visible",
+            "state": "idle"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "mail-work",
+            "source": "visible",
+            "state": "queued"
+          }
+        ],
+        "at": 1011,
+        "horizonDays": 180,
+        "night": true,
+        "sequence": 5,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      3,
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": true,
+            "lastActivityAt": 1013,
+            "lastResult": "error",
+            "reason": "incomplete",
+            "source": "overnight",
+            "state": "error"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1014,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 7,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      {
+        "accountId": "mailbox",
+        "messageId": "private-message"
+      },
+      4,
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": true,
+            "lastActivityAt": 1017,
+            "lastResult": "done",
+            "reason": "",
+            "source": "open",
+            "state": "idle"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1018,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 9,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": 1017,
+            "lastResult": "done",
+            "reason": "",
+            "source": "open",
+            "state": "idle"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1020,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 9,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      5,
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1023,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 11,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      6,
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": 1025,
+            "lastResult": "limited",
+            "reason": "source-limit",
+            "source": "visible",
+            "state": "limited"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1026,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 13,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": 1025,
+            "lastResult": "limited",
+            "reason": "rate-limit",
+            "source": "visible",
+            "state": "paused"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "connection",
+            "source": "",
+            "state": "paused"
+          }
+        ],
+        "at": 1027,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 13,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      7,
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1030,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 15,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": 1029,
+            "lastResult": "error",
+            "reason": "",
+            "source": "open",
+            "state": "error"
+          }
+        ],
+        "at": 1031,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 15,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      {
+        "accounts": [],
+        "at": 1032,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 15,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1033,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 15,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      null,
+      8,
+      9,
+      null,
+      null,
+      {
+        "accountId": "mailbox",
+        "messageId": "private-message"
+      },
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1041,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 20,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      },
+      10,
+      null,
+      {
+        "accounts": [
+          {
+            "accountId": "mailbox",
+            "canOpenIncomplete": false,
+            "lastActivityAt": 1038,
+            "lastResult": "error",
+            "reason": "incomplete",
+            "source": "open",
+            "state": "error"
+          },
+          {
+            "accountId": "other",
+            "canOpenIncomplete": false,
+            "lastActivityAt": null,
+            "lastResult": "",
+            "reason": "",
+            "source": "",
+            "state": "idle"
+          }
+        ],
+        "at": 1044,
+        "horizonDays": 0,
+        "night": false,
+        "sequence": 22,
+        "session": "1d875f68-d1ea-461c-b6f0-6d70a39ad25e",
+        "startedAt": 1000
+      }
+    ]
+  ]
+}

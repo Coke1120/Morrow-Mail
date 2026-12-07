@@ -1,0 +1,252 @@
+{
+  "fixture": {
+    "now": 1796640791163,
+    "model": {
+      "title": " Planning mail ",
+      "sections": [
+        {
+          "items": [
+            "  Review notes ",
+            " "
+          ]
+        }
+      ],
+      "drafts": [
+        {
+          "messageId": "mail-1",
+          "accountId": "forged",
+          "body": "Please review."
+        },
+        {
+          "messageId": "missing",
+          "body": "Ignore."
+        }
+      ],
+      "followUps": [
+        {
+          "kind": "open",
+          "messageId": "mail-1"
+        },
+        {
+          "kind": "send",
+          "messageId": "mail-1"
+        }
+      ],
+      "moves": [
+        {
+          "messageId": "mail-1",
+          "labelName": "Planning"
+        },
+        {
+          "messageId": "missing",
+          "labelName": "Unrelated"
+        }
+      ]
+    },
+    "accounts": {
+      "mail-1": "mailbox-1"
+    },
+    "schedule": {
+      "everyMinutes": 5,
+      "paused": false,
+      "nextRunAt": 1796640791163
+    },
+    "document": {
+      "$schema": "urn:morrow-mail:timeline:1.0.0",
+      "schema_version": "1.0.0",
+      "timeline_id": "df95fc60-4488-4fb7-ac34-fb225322ee98",
+      "source_namespace": "bc42a97b-0423-49d8-a7ec-ff4c2e124f99",
+      "generator": {
+        "name": "Morrow Mail",
+        "version": "0.0.0"
+      },
+      "generated_at": "2026-12-05T09:00:00.000Z",
+      "title": "Planning correspondence",
+      "display_timezone": "UTC",
+      "time_basis": "mail_timestamp",
+      "coverage": {
+        "selected_message_count": 1,
+        "included_message_count": 1,
+        "omitted_message_count": 0,
+        "selection_truncated": false
+      },
+      "source_threads": [
+        {
+          "thread_id": "9e2f362b-4ac8-443a-918f-9460fe654a40",
+          "selected_message_count": 1
+        }
+      ],
+      "events": [
+        {
+          "event_id": "8dc66182-11e9-4d3e-ba9e-715b0bed8c45",
+          "source_thread_id": "9e2f362b-4ac8-443a-918f-9460fe654a40",
+          "source_message_id": "bee167ac-4e09-479e-a03c-bf2e0e6b60e5",
+          "occurred_at": "2026-12-05T09:00:00.000Z",
+          "date_source": "header",
+          "from": {
+            "address": "ada@example.test"
+          },
+          "to": [
+            {
+              "address": "owner@example.test"
+            }
+          ],
+          "cc": [],
+          "via_alias": null,
+          "attachments": [],
+          "summary": "Planning notes shared.",
+          "open_actions": [],
+          "unclear": []
+        }
+      ]
+    },
+    "suggestions": {
+      "bee167ac-4e09-479e-a03c-bf2e0e6b60e5": {
+        "summary": "Planning notes shared.",
+        "open_actions": [],
+        "unclear": []
+      }
+    },
+    "calls": 1,
+    "timeline_elapsed_ms": 350000
+  },
+  "expected": {
+    "jobs": {
+      "blocked": true,
+      "canDrain": true,
+      "drained": 0,
+      "duplicate": true,
+      "pending": 1
+    },
+    "result": {
+      "drafts": [
+        {
+          "accountId": "mailbox-1",
+          "body": "Please review.",
+          "messageId": "mail-1",
+          "subject": "",
+          "to": ""
+        }
+      ],
+      "followUps": [
+        {
+          "body": "",
+          "kind": "open",
+          "label": "Open",
+          "messageId": "mail-1"
+        }
+      ],
+      "moves": [
+        {
+          "labelName": "Planning",
+          "messageId": "mail-1",
+          "reason": ""
+        }
+      ],
+      "sections": [
+        {
+          "items": [
+            "Review notes"
+          ],
+          "title": "Notes"
+        }
+      ],
+      "summary": "The model returned no summary.",
+      "title": "Planning mail"
+    },
+    "revoked": true,
+    "scopes": {
+      "background": true,
+      "before": false,
+      "case": true,
+      "caseBackground": false,
+      "core": true,
+      "stale": false,
+      "timeline": true,
+      "timelineBackground": false
+    },
+    "settings": {
+      "background": true,
+      "brainRetried": false,
+      "nextBrainDue": 1797245591163,
+      "schedule": {
+        "everyMinutes": 5,
+        "nextRunAt": 1796641091163,
+        "paused": false
+      }
+    },
+    "switched": true,
+    "timeline": {
+      "changed": "timeline-source-changed",
+      "document": {
+        "$schema": "urn:morrow-mail:timeline:1.0.0",
+        "coverage": {
+          "included_message_count": 1,
+          "omitted_message_count": 0,
+          "selected_message_count": 1,
+          "selection_truncated": false
+        },
+        "display_timezone": "UTC",
+        "events": [
+          {
+            "attachments": [],
+            "cc": [],
+            "date_source": "header",
+            "event_id": "8dc66182-11e9-4d3e-ba9e-715b0bed8c45",
+            "from": {
+              "address": "ada@example.test"
+            },
+            "occurred_at": "2026-12-05T09:00:00.000Z",
+            "open_actions": [],
+            "source_message_id": "bee167ac-4e09-479e-a03c-bf2e0e6b60e5",
+            "source_thread_id": "9e2f362b-4ac8-443a-918f-9460fe654a40",
+            "summary": "Planning notes shared.",
+            "to": [
+              {
+                "address": "owner@example.test"
+              }
+            ],
+            "unclear": [],
+            "via_alias": null
+          }
+        ],
+        "generated_at": "2026-12-05T09:00:00.000Z",
+        "generator": {
+          "name": "Morrow Mail",
+          "version": "0.0.0"
+        },
+        "schema_version": "1.0.0",
+        "source_namespace": "bc42a97b-0423-49d8-a7ec-ff4c2e124f99",
+        "source_threads": [
+          {
+            "selected_message_count": 1,
+            "thread_id": "9e2f362b-4ac8-443a-918f-9460fe654a40"
+          }
+        ],
+        "time_basis": "mail_timestamp",
+        "timeline_id": "df95fc60-4488-4fb7-ac34-fb225322ee98",
+        "title": "Planning correspondence"
+      },
+      "receipt": {
+        "calls": 1,
+        "phase": "completed",
+        "revision": 1,
+        "timelineId": "df95fc60-4488-4fb7-ac34-fb225322ee98"
+      },
+      "replay": "timeline-manifest",
+      "settledProofs": {
+        "cancelled": {
+          "expired": "timeline-manifest",
+          "valid": true
+        },
+        "failed": {
+          "expired": "timeline-manifest",
+          "valid": true
+        }
+      },
+      "unchanged": true,
+      "unreviewed": "timeline-input",
+      "wrongOwner": "timeline-manifest"
+    }
+  }
+}

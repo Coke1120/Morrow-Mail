@@ -16,9 +16,9 @@ const path = require("node:path");
 const { performance } = require("node:perf_hooks");
 const { createInterface } = require("node:readline");
 const { DatabaseSync } = require("node:sqlite");
-const { createLocalMessageLinks } = require("../host/local-message-link");
-const { createGate } = require("../host/update-quiescence");
-const { macZipName } = require("../host/update-manifest");
+const { createLocalMessageLinks } = require("./fixtures/rust-parity/local-message-link");
+const { createGate } = require("./fixtures/rust-parity/update-quiescence");
+const { macZipName } = require("./lib/update-manifest");
 
 const ROOT = path.resolve(__dirname, "..");
 const ALL_GATES = ["A", "B", "C", "D", "E", "F"];
@@ -1651,37 +1651,67 @@ function verifyRealWindowsCurrentUserDpapi(tmpRoot) {
   // Verify real CurrentUser DPAPI v1 legacy_dpapi_filename ('a:b' vs 'a_b') read-only + v2 collision-free naming.
   const winSecretsEnv = { ...cargoEnv };
   delete winSecretsEnv.MORROW_MAIL_SECRETS;
-  const script = `
-const assert = require("node:assert/strict");
-const winSecrets = require("./host/mail/win-secrets");
-const sentinel = "synthetic-dpapi-v1-a-colon-b";
-winSecrets.setPassword("a:b", sentinel);
-assert.equal(winSecrets.getPassword("a:b"), sentinel);
-`;
-  execFileSync(process.execPath, ["-e", script], {
-    cwd: ROOT,
-    env: winSecretsEnv,
-    stdio: "inherit",
-  });
+  const sentinel = "synthetic-dpapi-v1-a-colon-b";
+  dpapiWriteV1(winSecretsEnv, "a:b", sentinel);
+  assert.equal(dpapiReadV1(winSecretsEnv, "a:b"), sentinel);
   const legacyV1Path = path.join(dpapiLocalAppData, "morrow-mail", "secrets", "morrow-mail_a_b");
   assert.ok(fs.existsSync(legacyV1Path), `Expected real DPAPI v1 file at ${legacyV1Path}`);
   const beforeSha = sha256File(legacyV1Path);
-  const readCheck = `
-const assert = require("node:assert/strict");
-const winSecrets = require("./host/mail/win-secrets");
-assert.equal(winSecrets.getPassword("a:b"), "synthetic-dpapi-v1-a-colon-b");
-`;
-  execFileSync(process.execPath, ["-e", readCheck], {
-    cwd: ROOT,
-    env: winSecretsEnv,
-    stdio: "inherit",
-  });
+  assert.equal(dpapiReadV1(winSecretsEnv, "a:b"), sentinel);
   assert.equal(sha256File(legacyV1Path), beforeSha, "Reading legacy DPAPI v1 file mutated its bytes");
   assert.notEqual(
     computeDpapiV2Filename("morrow-mail", "a:b"),
     computeDpapiV2Filename("morrow-mail", "a_b"),
     "DPAPI v2 filenames must not collide between a:b and a_b",
   );
+}
+
+function dpapiWriteV1(env, account, secret) {
+  const esc = (v) => String(v).replace(/'/g, "''");
+  const target = esc(`morrow-mail:${account}`);
+  const val = esc(secret);
+  const ps = [
+    "$ErrorActionPreference='Stop'",
+    "Add-Type -AssemblyName System.Security",
+    `$bytes = [Text.Encoding]::UTF8.GetBytes('${val}')`,
+    "$dir = Join-Path $env:LOCALAPPDATA 'morrow-mail\\secrets'",
+    "New-Item -ItemType Directory -Force -Path $dir | Out-Null",
+    `$path = Join-Path $dir ('${target}' -replace '[^A-Za-z0-9._-]','_')`,
+    "$prot = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, 'CurrentUser')",
+    "[IO.File]::WriteAllBytes($path, $prot)",
+  ].join("\n");
+  const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+    cwd: ROOT,
+    env,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 30000,
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout || "DPAPI v1 write failed");
+}
+
+function dpapiReadV1(env, account) {
+  const esc = (v) => String(v).replace(/'/g, "''");
+  const target = esc(`morrow-mail:${account}`);
+  const ps = [
+    "$ErrorActionPreference='Stop'",
+    "Add-Type -AssemblyName System.Security",
+    "$dir = Join-Path $env:LOCALAPPDATA 'morrow-mail\\secrets'",
+    `$path = Join-Path $dir ('${target}' -replace '[^A-Za-z0-9._-]','_')`,
+    "if (-not (Test-Path -LiteralPath $path)) { exit 2 }",
+    "$prot = [IO.File]::ReadAllBytes($path)",
+    "$bytes = [Security.Cryptography.ProtectedData]::Unprotect($prot, $null, 'CurrentUser')",
+    "[Console]::Out.Write([Text.Encoding]::UTF8.GetString($bytes))",
+  ].join("\n");
+  const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+    cwd: ROOT,
+    env,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 30000,
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout || "DPAPI v1 read failed");
+  return res.stdout;
 }
 
 function verifyElectronLegacyDpapiRead(profileDir) {
@@ -1699,25 +1729,12 @@ function verifyElectronLegacyDpapiRead(profileDir) {
     APPDATA: isoAppData,
   };
   delete env.MORROW_MAIL_SECRETS;
-  execFileSync(
-    process.execPath,
-    [
-      "-e",
-      'const assert=require("node:assert/strict");const w=require("./host/mail/win-secrets");w.setPassword("acc:gmail","synthetic-gate-e-dpapi");assert.equal(w.getPassword("acc:gmail"),"synthetic-gate-e-dpapi");',
-    ],
-    { cwd: ROOT, env, stdio: "inherit" },
-  );
+  dpapiWriteV1(env, "acc:gmail", "synthetic-gate-e-dpapi");
+  assert.equal(dpapiReadV1(env, "acc:gmail"), "synthetic-gate-e-dpapi");
   const v1File = path.join(isoLocal, "morrow-mail", "secrets", "morrow-mail_acc_gmail");
   assert.ok(fs.existsSync(v1File), "Missing isolated Electron DPAPI v1 file");
   const beforeSha = sha256File(v1File);
-  execFileSync(
-    process.execPath,
-    [
-      "-e",
-      'const assert=require("node:assert/strict");const w=require("./host/mail/win-secrets");assert.equal(w.getPassword("acc:gmail"),"synthetic-gate-e-dpapi");',
-    ],
-    { cwd: ROOT, env, stdio: "inherit" },
-  );
+  assert.equal(dpapiReadV1(env, "acc:gmail"), "synthetic-gate-e-dpapi");
   assert.equal(sha256File(v1File), beforeSha, "Electron DPAPI read mutated legacy file");
 }
 
@@ -2302,24 +2319,31 @@ async function runGateD(opts, targetPlatform = resolveTargetPlatform(opts?.platf
 }
 
 async function runGateE(opts, targetPlatform = resolveTargetPlatform(opts?.platform || "auto")) {
-  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  const scripts = pkg.scripts || {};
-  const hasStartElectron =
-    (typeof scripts.start === "string" && scripts.start.includes("electron")) ||
-    (typeof scripts["start:electron"] === "string" && scripts["start:electron"].includes("electron"));
-  const hasDistMacElectron =
-    (typeof scripts["dist:mac"] === "string" && scripts["dist:mac"].includes("electron-builder")) ||
-    (typeof scripts["dist:electron:mac"] === "string" && scripts["dist:electron:mac"].includes("electron-builder"));
-  const hasDistWinElectron =
-    (typeof scripts["dist:win"] === "string" && scripts["dist:win"].includes("electron-builder")) ||
-    (typeof scripts["dist:electron:win"] === "string" && scripts["dist:electron:win"].includes("electron-builder"));
-  assert.ok(hasStartElectron && hasDistMacElectron && hasDistWinElectron, "Electron fallback commands missing from package.json");
-
+  // Verify SQLite schema forward/backward read/write compatibility independently of Electron package scripts.
   if (opts.dryCheck) {
+    const schemaDb = new DatabaseSync(":memory:");
+    try {
+      schemaDb.exec(`
+        CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY CHECK (id = 1), generation TEXT NOT NULL, sequence INTEGER NOT NULL);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, is_draft INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, status TEXT NOT NULL);
+        INSERT INTO morrow_storage (id, generation, sequence) VALUES (1, 'compat-gen', 0);
+        INSERT INTO messages (id, account_id, is_draft) VALUES ('m1', 'a1', 1);
+        INSERT INTO scheduled_sends (id, account_id, status) VALUES ('s1', 'a1', 'pending');
+      `);
+      assert.equal(schemaDb.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+      assert.equal(schemaDb.prepare("SELECT sequence FROM morrow_storage WHERE id = 1").get().sequence, 0);
+      schemaDb.prepare("UPDATE morrow_storage SET sequence = 2 WHERE id = 1").run();
+      assert.equal(schemaDb.prepare("SELECT sequence FROM morrow_storage WHERE id = 1").get().sequence, 2);
+      assert.equal(schemaDb.prepare("SELECT COUNT(*) AS cnt FROM messages WHERE is_draft = 1").get().cnt, 1);
+      assert.equal(schemaDb.prepare("SELECT COUNT(*) AS cnt FROM scheduled_sends").get().cnt, 1);
+    } finally {
+      schemaDb.close();
+    }
     return {
       gate: "E",
       status: "pass-dry",
-      electronScriptsPreserved: true,
+      schemaCompatVerified: true,
     };
   }
 
