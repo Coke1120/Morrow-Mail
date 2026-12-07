@@ -575,3 +575,59 @@ test('boot isolates non-critical loader failures with Promise.allSettled so the 
   assert.equal(f.ui.run('state.prefs.compactList'), true);
   assert.equal(events.at(-1), 'configured-list');
 });
+
+test('delegated row actions hydrate SVGs only on hover/focus and route actions cleanly', async t => {
+  const f = uiFixture(t);
+  f.ui.run(`
+    renderList = productionRenderList;
+    state.accounts = [{ id: 'a', email: 'a@fixture.invalid', folders: { primary: [{ id: 'INBOX', name: 'Inbox' }], more: [] } }];
+    state.accountId = 'a'; state.folderId = 'INBOX'; state.view = 'mail';
+    state.emails = ['m1', 'm2', 'm3'].map((id, i) => ({
+      id, accountId: 'a', folderId: 'INBOX', from: 'sender@fixture.invalid', to: ['a@fixture.invalid'],
+      subject: 'Sub ' + id, snippet: 'Body ' + id, date: '2026-12-07T08:00:00Z', unread: i === 0, isStarred: false,
+    }));
+    globalThis.delegatedActions = [];
+    setRead = async (email, isRead) => delegatedActions.push(['read', email.id, isRead]);
+    replyFromList = async (email, kind) => delegatedActions.push(['reply', email.id, kind]);
+    deleteFromList = async (email) => delegatedActions.push(['delete', email.id]);
+    renderList();
+  `);
+  const list = f.get('message-list');
+  const rows = [...list.querySelectorAll('.message-row')];
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(row.querySelector('.row-check').childElementCount, 0);
+    assert.equal(row.querySelectorAll('.row-actions svg').length, 0);
+    const labels = [...row.querySelectorAll('.row-actions button')].map(b => b.getAttribute('aria-label'));
+    assert.equal(labels.length, 5);
+    assert.ok(labels.every(Boolean));
+  }
+  rows[0].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  assert.equal(rows[0].querySelectorAll('.row-actions svg').length, 5);
+  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 0);
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[0].querySelectorAll('.row-actions svg').length, 0);
+
+  rows[1].querySelector('button.message').dispatchEvent(new f.window.FocusEvent('focusin', { bubbles: true }));
+  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 5);
+  rows[1].querySelector('button.message').dispatchEvent(new f.window.FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 0);
+
+  rows[0].querySelector('[data-action="read"]').click();
+  await settle();
+  rows[0].querySelector('[data-action="forward"]').click();
+  await settle();
+  rows[1].querySelector('[data-action="delete"]').click();
+  await settle();
+  assert.deepEqual(JSON.parse(f.ui.run('JSON.stringify(delegatedActions)')), [
+    ['read', 'm1', true],
+    ['reply', 'm1', 'forward'],
+    ['delete', 'm2'],
+  ]);
+});
+
+test('collapsed thread and quote blocks declare content-visibility: auto with intrinsic sizes', () => {
+  const css = fs.readFileSync(require.resolve('../renderer/app.css'), 'utf8');
+  assert.match(css, /button\.thread-item\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+30px;/s);
+  assert.match(css, /\.compose-quote-message,\s*\.reader-quote-fold\[open\]\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+180px;/s);
+});
