@@ -194,6 +194,7 @@ const syntax = [
   "scripts/check-bot-send-authorization.js",
   "scripts/check-cli-capabilities.js",
   "renderer/preload.js",
+  "renderer/window-scripts.js",
   "renderer/compose-attachments.js",
   "renderer/app.js",
   "renderer/mail-html-sanitizer.js",
@@ -1177,7 +1178,7 @@ assert.ok(html.includes('href="https://buymeacoffee.com/coke1120" target="_blank
   assert.ok(readme.includes("https://buymeacoffee.com/coke1120"));
   assert.ok(readme.includes("Support: [GitHub Sponsors](https://github.com/sponsors/Coke1120)"));
 }
-assert.ok(html.includes('id="list-chips"') && html.includes('aria-label="Mail views"') && html.includes('src="./mail-chips.js"'));
+assert.ok(html.includes('id="list-chips"') && html.includes('aria-label="Mail views"') && html.includes('"./mail-chips.js"'));
 assert.ok(html.includes('aria-label="Email Brain"') && html.includes('id="rail-brain"'));
 assert.ok(!html.includes('id="agent-open"') && !html.includes('id="brain-open"'));
 assert.ok(main.includes('getElementById("rail-brain")') && main.includes('getElementById("rail-agent")'));
@@ -1213,7 +1214,7 @@ assert.strictEqual(dataPaths.PRODUCT_DATA_DIR, "Morrow Mail");
 assert.ok(!Object.prototype.hasOwnProperty.call(dataPaths, "migrateLegacyUserData"));
 assert.ok(!main.includes("migrateLegacyUserData"));
 assert.ok(html.includes('id="search-query"'), "toolbar has no search box");
-assert.ok(html.includes('src="./motion.bundle.js"'), "renderer does not load the Motion bundle");
+assert.ok(html.includes('src="./window-scripts.js"') && html.includes('"./motion.bundle.js"'), "renderer does not load the Motion bundle");
 assert.ok(pkg.dependencies && pkg.dependencies.motion, "motion is not a dependency");
 const motionSrc = fs.readFileSync(path.join(root, "renderer/motion-ui.js"), "utf8");
 assert.ok(motionSrc.includes('from "motion"'), "Motion UI does not import motion");
@@ -1453,11 +1454,11 @@ assert.ok(!html.includes("unsafe-eval") && !html.includes("unsafe-inline") && !h
 assert.ok(!html.includes("img-src *"));
 assert.ok(html.includes('id="attachment-preview"') && html.includes('id="attachment-preview-pages"'));
 assert.ok(html.includes('href="./image-preview.css"'));
-assert.ok(html.indexOf('src="./image-preview.js"') >= 0 &&
-  html.indexOf('src="./image-preview.js"') < html.indexOf('src="./app.js"'));
+assert.ok(html.indexOf('"./image-preview.js"') >= 0 &&
+  html.indexOf('"./image-preview.js"') < html.indexOf('"./app.js"'));
 assert.ok(html.includes('id="attachment-preview-message"') &&
-  html.indexOf('src="../shared/attached-message-preview.js"') >= 0 &&
-  html.indexOf('src="../shared/attached-message-preview.js"') < html.indexOf('src="./app.js"'));
+  html.indexOf('"../shared/attached-message-preview.js"') >= 0 &&
+  html.indexOf('"../shared/attached-message-preview.js"') < html.indexOf('"./app.js"'));
 assert.ok(!html.includes("attachment-preview-frame"), "PDF preview still embeds the Chromium viewer");
 assert.ok(css.includes(".attachment-preview-page") && css.includes("#attachment-preview-stage.is-pdf"));
 assert.ok(css.includes("#attachment-preview-stage.is-pdf::-webkit-scrollbar { width: 12px;"));
@@ -2071,7 +2072,7 @@ assert.ok(settingsHtml.includes('type="password"') && settingsHtml.includes('id=
 assert.ok(settingsHtml.includes('id="ai-model-chooser"') && !settingsHtml.includes("<datalist") && !settingsHtml.includes('list="ai-model-list"'));
 assert.match(settingsHtml, /id="pref-accent-help"/);
 assert.match(settingsHtml, /Theme sets the light or dark shell/);
-assert.ok(html.includes('src="../shared/display-format.js"'), "renderer does not load the display format helper");
+assert.ok(html.includes('"../shared/display-format.js"'), "renderer does not load the display format helper");
 assert.ok(settingsHtml.includes('id="pref-time-format"') && settingsHtml.includes('id="pref-date-format"'));
 assert.ok(settingsHtml.includes(">System<") && settingsHtml.includes(">12-hour<") && settingsHtml.includes(">24-hour<"));
 assert.ok(settingsHtml.includes("22/10/2026") && settingsHtml.includes("22 October 2026"));
@@ -4028,8 +4029,8 @@ assert.ok(appJs.includes("morrow:configGetSidebarCollapsedFolders"));
 assert.ok(css.includes("button.folder-twist"));
 assert.ok(html.includes("shared/mailbox-roles.js"));
 assert.ok(html.includes("shared/primary-mailboxes.js"));
-assert.ok(html.indexOf('src="../shared/mailbox-roles.js"') < html.indexOf('src="../shared/primary-mailboxes.js"'));
-assert.ok(html.indexOf('src="../shared/primary-mailboxes.js"') < html.indexOf('src="./app.js"'));
+assert.ok(html.indexOf('"../shared/mailbox-roles.js"') < html.indexOf('"../shared/primary-mailboxes.js"'));
+assert.ok(html.indexOf('"../shared/primary-mailboxes.js"') < html.indexOf('"./app.js"'));
 assert.ok(html.includes("shared/folder-collapse.js"));
 assert.ok(independentDoc.includes("Right-click"));
 assert.ok(independentDoc.includes("Drag a message row"));
@@ -4454,17 +4455,63 @@ assert.ok(railFeatures.includes(">Features</span>") && railFeatures.includes('vi
 assert.ok(html.includes('id="features-tabs"') && html.includes('id="features-tab-catalog"') && html.includes('id="features-tab-shortcuts"') && html.includes('id="features-tab-cli"'));
 assert.ok(html.includes('id="features-title"') && html.includes('id="features-catalog"') && html.includes('id="features-empty"') && html.includes("No features listed"));
 const activeHtml = html.replace(/<!--[^]*?-->/g, "");
-const catalogScript = activeHtml.indexOf('<script src="./features-catalog.js"></script>');
-const appScript = activeHtml.indexOf('<script src="./app.js"></script>');
-const mailSanitizerScript = activeHtml.indexOf('<script src="./mail-html-sanitizer.js"></script>');
-const composeFormatScript = activeHtml.indexOf('<script src="./compose-format.js"></script>');
+const manifestMatch = activeHtml.match(/<script\s+type="application\/json"\s+id="renderer-script-manifest">([\s\S]*?)<\/script>/);
+assert.ok(manifestMatch, "renderer/index.html must define #renderer-script-manifest");
+const windowScriptsLoaderAt = activeHtml.indexOf('<script src="./window-scripts.js"></script>');
+assert.ok(windowScriptsLoaderAt > manifestMatch.index, "window-scripts.js must follow #renderer-script-manifest");
+const scriptManifest = JSON.parse(manifestMatch[1]);
+const windowScripts = require("../renderer/window-scripts.js");
+assert.ok(Array.isArray(scriptManifest.scripts) && scriptManifest.scripts.length > 0, "renderer script manifest must list scripts");
+const seenScriptSrcs = new Set();
+for (const entry of scriptManifest.scripts) {
+  assert.ok(entry && typeof entry.src === "string" && entry.src.endsWith(".js"), `Invalid manifest script entry: ${JSON.stringify(entry)}`);
+  assert.ok(!seenScriptSrcs.has(entry.src), `Duplicate manifest script entry: ${entry.src}`);
+  seenScriptSrcs.add(entry.src);
+  assert.ok(fs.existsSync(path.resolve(root, "renderer", entry.src)), `Missing manifest script file: ${entry.src}`);
+  if (entry.roles !== undefined) {
+    assert.ok(Array.isArray(entry.roles), `Invalid roles array for ${entry.src}`);
+    for (const role of entry.roles) assert.ok(windowScripts.SUBWINDOW_ROLES.has(role), `Unexpected role ${role} for ${entry.src}`);
+  }
+}
+const mainScripts = windowScripts.scriptsForRole("main", scriptManifest);
+const readerScripts = windowScripts.scriptsForRole("reader", scriptManifest);
+const composeScripts = windowScripts.scriptsForRole("compose", scriptManifest);
+const translateScripts = windowScripts.scriptsForRole("translate", scriptManifest);
+for (const roleList of [mainScripts, readerScripts, composeScripts, translateScripts]) {
+  assert.strictEqual(roleList[roleList.length - 1], "./app.js", "Each window role must load ./app.js last");
+}
+const catalogScript = mainScripts.indexOf("./features-catalog.js");
+const appScript = mainScripts.indexOf("./app.js");
+const mailSanitizerScript = mainScripts.indexOf("./mail-html-sanitizer.js");
+const composeFormatScript = mainScripts.indexOf("./compose-format.js");
 assert.ok(mailSanitizerScript >= 0 && mailSanitizerScript < composeFormatScript && composeFormatScript < appScript,
   "The renderer loads the sanitizer and Compose body format before boot");
 assert.ok(catalogScript >= 0 && appScript >= 0 && catalogScript < appScript,
   "Features catalog and app scripts must both be present, with the catalog first");
-const composeAttachmentsScript = activeHtml.indexOf('<script src="./compose-attachments.js"></script>');
+const composeAttachmentsScript = mainScripts.indexOf("./compose-attachments.js");
 assert.ok(composeAttachmentsScript >= 0 && appScript >= 0 && composeAttachmentsScript < appScript,
   "Compose attachments and app scripts must both be present, with compose attachments first");
+assert.ok(mainScripts.indexOf("./motion.bundle.js") >= 0 && mainScripts.indexOf("./motion.bundle.js") < appScript,
+  "Main window must load ./motion.bundle.js before ./app.js");
+assert.ok(composeScripts.includes("./mail-html-sanitizer.js")
+  && composeScripts.indexOf("./mail-html-sanitizer.js") < composeScripts.indexOf("./compose-format.js")
+  && composeScripts.indexOf("./compose-format.js") < composeScripts.indexOf("./app.js")
+  && composeScripts.includes("./compose-attachments.js")
+  && composeScripts.includes("./compose-translation.js"),
+  "Compose role must keep compose and sanitizer scripts before app.js");
+assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
+  && readerScripts.includes("./reader-attachment-save-list.js")
+  && readerScripts.includes("./reader-find.js")
+  && readerScripts.includes("./reader-links.js"),
+  "Reader role must keep reader and attachment scripts before app.js");
+for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./sent-followup.js"]) {
+  assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);
+  assert.ok(!composeScripts.includes(mainOnly), `Compose role must skip main-only script ${mainOnly}`);
+}
+assert.deepStrictEqual(translateScripts, ["./app.js"], "Translate role must load only ./app.js beyond the role/loader scripts");
+assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: { window: "reader" } } }, null), "reader");
+assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: {} } }, { location: { search: "?role=compose" } }), "compose");
+assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: {} } }, { location: { search: "?role=unknown" } }), "main");
 const featureCatalog = require("../renderer/features-catalog.js");
 const featureSeed = readExpectedFeatures();
 assert.deepStrictEqual(featureCatalog.items.map((row) => [row.id, row.title, row.category, row.blurb]), featureSeed);

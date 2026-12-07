@@ -690,9 +690,13 @@ test("Features and preview help disclose formatting, remote blocking and attachm
   assert.match(text, /highlight that occurrence in the message without opening the destination/);
   assert.match(text, /Check Bcc roster before sending/);
   assert.match(text, /closing the preview clears the roster/);
-  const scripts = [...f.document.scripts].map(script => script.getAttribute("src"));
-  assert.ok(scripts.indexOf("./compose-bcc-roster.js") >= 0);
-  assert.ok(scripts.indexOf("./compose-bcc-roster.js") < scripts.indexOf("./app.js"));
+  const { readScriptManifest, scriptsForRole } = require("../renderer/window-scripts");
+  const manifest = readScriptManifest(f.document);
+  for (const role of ["main", "compose"]) {
+    const scripts = scriptsForRole(role, manifest);
+    assert.ok(scripts.indexOf("./compose-bcc-roster.js") >= 0);
+    assert.ok(scripts.indexOf("./compose-bcc-roster.js") < scripts.indexOf("./app.js"));
+  }
   assert.match(f.get("compose-preview-links").textContent, /highlight its location in the message without opening it/);
   assert.match(f.get("compose-preview").textContent, /Remote images stay blocked/);
 });
