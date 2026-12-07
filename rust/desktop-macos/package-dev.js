@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { generateFeatureCatalog } = require("../../scripts/check-boot-path/feature-catalog");
-const { parseCargoBuild, copyCrateLicenses } = require("../../scripts/rust-crate-licenses");
+const { parseCargoBuild, copyCrateLicenses, copyRustStandardLibraryNotices } = require("../../scripts/rust-crate-licenses");
 
 const root = path.resolve(__dirname, "../..");
 const target = "aarch64-apple-darwin";
@@ -71,11 +71,7 @@ try {
   for (const file of ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
     copy(path.join(root, file), path.join(licenses, file));
   }
-  const sysroot = run("rustc", "--print", "sysroot").trim();
-  const rustDocs = path.join(sysroot, "share/doc/rustc");
-  const standard = path.join(licenses, "rust-standard-library");
-  copy(path.join(rustDocs, "COPYRIGHT-library.html"), path.join(standard, "COPYRIGHT-library.html"));
-  fs.cpSync(path.join(rustDocs, "licenses"), path.join(standard, "licenses"), { recursive: true });
+  copyRustStandardLibraryNotices(root, path.join(licenses, "rust-standard-library"));
   fs.writeFileSync(path.join(licenses, "README.txt"),
     "The repository notices also describe the Electron distribution. The Rust desktop uses native WebKit and bundles the standalone native Rust morrow-mcp-native adapter with its Cargo crate licenses.\n");
 

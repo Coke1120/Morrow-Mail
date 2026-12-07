@@ -92,6 +92,9 @@ function checkDesktop(load, binaries, files) {
     "Windows dev packager must bundle morrow-mcp-native without Node morrow-mcp.cjs or morrow-mcp-initialize");
   assert.doesNotMatch(nsis, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize)\b/,
     "Windows dev installer must bundle morrow-mcp-native without Node morrow-mcp.cjs or morrow-mcp-initialize");
+  assertIncludes(macPack, "copyCrateLicenses");
+  assertIncludes(macPack, "copyRustStandardLibraryNotices");
+  assert.doesNotMatch(macPack, /share\/doc\/rustc/, "macOS dev packager must delegate stdlib notices to copyRustStandardLibraryNotices");
   assertIncludes(winStage, "copyCrateLicenses");
   assertIncludes(winStage, "copyRustStandardLibraryNotices");
   assertIncludes(nsis, 'File /r "${STAGE_DIR}\\licenses"');
