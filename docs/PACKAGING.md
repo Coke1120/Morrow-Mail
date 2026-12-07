@@ -2,22 +2,9 @@
 
 ## UI
 
-The packaged app boots the first-party renderer shipped in `renderer/` (see [INDEPENDENT_UI.md](INDEPENDENT_UI.md)). On the `rust` branch, the default desktop packagers (`npm run dist:mac` → `scripts/pack-native-macos.js` and `npm run dist:win` → `scripts/pack-native-windows.js`) output native Rust bundles directly to `dist/` with zero Node.js or Electron runtime dependencies and bundle `morrow-mcp-native`. The Electron packaging scripts (`pack:electron`, `dist:electron`, `dist:electron:mac`, `predist:electron:win`, `dist:electron:win`) and `build` configuration remain preserved in `package.json` as an explicit fallback (where `electron-builder` includes `renderer/` via `build.files`). An external `app.asar` is not required.
+The packaged app boots the first-party renderer shipped in `renderer/` (see [INDEPENDENT_UI.md](INDEPENDENT_UI.md)). The default desktop packagers (`npm run dist:mac` → `scripts/pack-native-macos.js` and `npm run dist:win` → `scripts/pack-native-windows.js`) output native Rust bundles directly to `dist/` with zero Node.js or Electron runtime dependencies and bundle `morrow-mcp-native`.
 
-`build.files` includes the Apache 2.0 `LICENSE`, the unchanged earlier
-`LICENSE-MIT`, `NOTICE`, and `THIRD_PARTY_NOTICES.md` inside `app.asar` on all
-platforms. `npm ci` regenerates the bundled Motion/PDF.js license text from the
-locked installed packages. Keep runtime dependency licenses in `node_modules`,
-PDF font/character-map license files in `renderer/vendor/pdfjs`, and Electron's
-own license and Chromium notices. `extraResources` copies those two files from
-the installed native Electron distribution into `resources/licenses` (macOS:
-`Contents/Resources/licenses`), because electron-builder removes the original
-top-level copies on macOS. Use the native release runner for each platform so
-the copied notices match its Electron build. Packaging must retain these files;
-project metadata does not relicense those components. Validate an archive with
-`node scripts/check-packaged-licenses.js /path/to/resources/app.asar`.
-
-`MORROW_ASAR` is an optional override that loads an external `app.asar` instead. The app does not look for `resources/ui.asar` on its own. Do not commit an external asar.
+The native packagers copy the Apache 2.0 `LICENSE`, the unchanged earlier `LICENSE-MIT`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, Cargo crate license notices (`scripts/rust-crate-licenses.js`), and Rust standard library notices into each distribution's `licenses` directory (`Contents/Resources/licenses` on macOS). `npm ci` regenerates the bundled Motion/PDF.js license text in `THIRD_PARTY_NOTICES.md` from the locked installed packages, while PDF font/character-map license files stay in `renderer/vendor/pdfjs` unchanged. Packaging must retain these files; project metadata does not relicense those components.
 
 ## Windows packaging
 
@@ -33,9 +20,9 @@ Workflow: `.github/workflows/release.yml` (Actions tab → **release**). It runs
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win -- --publish never
 ```
 
-`dist:win` is `node scripts/pack-native-windows.js` (outputting `Morrow-Mail-Setup.exe`, `Morrow-Mail-Setup.exe.blockmap`, `Morrow-Mail.exe`, and `latest.yml` to `dist/` by default; use `npm run dist:electron:win` for the Electron fallback `electron-builder --win nsis portable --x64`). `build.win.signAndEditExecutable` is `false`. Authenticode is not configured. SignPath Foundation signing is pending approval and is not in this workflow. See [Code signing policy](../CODE_SIGNING_POLICY.md) and [SIGNPATH.md](SIGNPATH.md).
+`dist:win` is `node scripts/pack-native-windows.js` (outputting `Morrow-Mail-Setup.exe`, `Morrow-Mail-Setup.exe.blockmap`, `Morrow-Mail.exe`, and `latest.yml` to `dist/` by default). Authenticode is not configured. SignPath Foundation signing is pending approval and is not in this workflow. See [Code signing policy](../CODE_SIGNING_POLICY.md) and [SIGNPATH.md](SIGNPATH.md).
 
-That flag also skips electron-builder's own resource edit, which would leave the installed `Morrow Mail.exe` as Electron's icon and product name. `build.afterPack` (`scripts/windows-icon.js`) writes `build/icon.ico` and the Morrow Mail version strings into that exe after the pack, and does not sign it. The hook reopens the edited executable and verifies every icon image and product version, plus preservation of unrelated resources (including Electron's ASAR integrity record). The NSIS installer and uninstaller icons are the same `build/icon.ico`. The taskbar, desktop shortcut, and installed exe use the icon inside `Morrow Mail.exe`.
+The native Windows packager embeds `build/icon.ico` and Morrow Mail version resources directly into the generated NSIS installer and unsigned Windows executable and verifies icon and version metadata integrity via `scripts/windows-icon.js`.
 
 4. After both builds succeed, the final publisher uploads the NSIS setup exe, its `.blockmap`, the portable exe, `latest.yml`, the macOS ZIP/feed/blockmap, signed manifest pair and provenance records to a draft release. It verifies downloaded bytes before promotion. `latest.yml` remains the Windows electron-updater feed and names the NSIS setup; the portable exe is a no-install download.
 

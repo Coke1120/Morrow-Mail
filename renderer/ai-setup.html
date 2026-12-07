@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>AI Setup — Morrow Mail</title>
+    <link rel="stylesheet" href="./ai-consent.css" />
+    <style>
+      body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; background: #e7f0e4; color: #102822; }
+      main { max-width: 520px; margin: 28px auto; padding: 0 20px 32px; }
+      h1 { font-size: 20px; margin: 0 0 8px; }
+      .kicker { margin: 0 0 4px; color: #193c34; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+      p { margin: 0 0 16px; color: #5d756c; }
+      label { display: block; font-weight: 600; margin: 14px 0 6px; }
+      input:not([type="checkbox"]), select { width: 100%; box-sizing: border-box; border: 1px solid #d7e6dc; border-radius: 8px; padding: 8px 10px; font: inherit; }
+      .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+      button { border: 0; border-radius: 999px; padding: 8px 14px; font: inherit; cursor: pointer; }
+      button.primary { background: #193c34; color: white; }
+      button.ghost { background: white; color: #193c34; border: 1px solid #d7e6dc; }
+      [hidden] { display: none !important; }
+      input[type="checkbox"] { width: auto; }
+      .hint { margin: 10px 0; font-size: 12px; }
+      #status { min-height: 1.4em; margin-top: 12px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="kicker">Morrow Mail</p>
+      <h1>AI Setup</h1>
+      <p>Choose ChatGPT or keep your API key and custom endpoint for Email Brain, AI Write, reply suggestions and translation.</p>
+      <div id="ai-account-settings"></div>
+      <div id="api-fields">
+      <label for="baseUrl">Base URL</label>
+      <input id="baseUrl" spellcheck="false" placeholder="https://api.x.ai/v1" />
+      <label for="model">Model id</label>
+      <input id="model" spellcheck="false" placeholder="grok-4.7" />
+      <label for="apiKey">API key</label>
+      <input id="apiKey" type="password" spellcheck="false" autocomplete="off" />
+      </div>
+      <div class="row">
+        <button class="primary" id="save" type="button">Save</button>
+        <button class="ghost" id="fetch" type="button">Fetch models</button>
+        <button class="ghost" id="test" type="button">Test connection</button>
+      </div>
+      <p class="hint">Save the connection before testing it.</p>
+    <div id="status" role="status" aria-live="polite"></div>
+      <div id="ai-data-settings"></div>
+    </main>
+    <script src="./chatgpt-settings.js"></script>
+    <script src="./ai-setup.js"></script>
+  </body>
+</html>

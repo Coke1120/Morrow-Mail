@@ -16,8 +16,18 @@ const shards = {
       run("check-rust-desktop-windows-live.cjs", 0);
       run("check-rust-windows-package-mcp.cjs", 0);
     }
+    if (process.platform === "darwin" && process.arch === "arm64") {
+      run("check-rust-desktop-macos.cjs", 0);
+      run("check-rust-desktop-macos-live.cjs", 0);
+      run("check-rust-macos-package-mcp.cjs", 0);
+    }
     run("check-rust-secrets-store.cjs", 0);
     run("check-rust-updater-policy.cjs", 0);
+    run("check-rust-security-invariants.cjs", 0);
+    run("check-rust-native-installers.cjs", 0);
+    run("check-rust-clean-host-cutover.cjs", 0);
+    run("check-rust-cutover-readiness.cjs", 0);
+    run("check-rust-packaging-audit.cjs", 0);
     run("check-boot-path.js", 0, ["--inline-checks"]);
   },
 };

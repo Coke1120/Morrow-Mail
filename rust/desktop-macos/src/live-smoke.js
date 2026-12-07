@@ -151,9 +151,12 @@ assert(await rejection("morrow:configSetUndoSendDelaySeconds", 99) === "Undo sen
 
 // 2. Window state save + placement (desktop-runtime)
 const placement = await morrow.invoke("live:smokeWindowAction", {
-  action: "saveMainBounds", width: 1040, height: 710,
+  action: "saveMainBounds", width: 860, height: 560,
 });
-assert(placement?.bounds?.width === 1040 && placement?.bounds?.height === 710, "Saved main window bounds did not round-trip");
+assert(
+  placement?.bounds?.width === 860 && placement?.bounds?.height === 560,
+  `Saved main window bounds did not round-trip: ${JSON.stringify(placement?.bounds)}`,
+);
 
 // 3. SQLite/FTS synthetic mailbox list, search, openEmail, readCachedBody, error envelopes
 const accounts = await morrow.invoke("mail:listAccounts");
@@ -236,6 +239,10 @@ await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: compose
 // 6. Open Reader window -> triggers inert Receipt PDF generation + preview + cancel + Reader close
 const openedReader = await morrow.openReaderWindow({ accountId: "syn-live", messageId: "msg-1" });
 assert(openedReader?.ok === true, "Failed to open Reader window");
+const savedReaderBounds = await morrow.invoke("live:smokeWindowAction", {
+  action: "saveReaderBounds", width: 780, height: 520,
+});
+assert(savedReaderBounds === true, "Failed to save Reader window bounds");
 await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.readersClosed === 1,
   "Live Reader + Receipt PDF preview did not complete", 320);
 

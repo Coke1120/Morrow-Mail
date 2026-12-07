@@ -2,12 +2,13 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { once } = require("node:events");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const vm = require("node:vm");
-const { bindRustIpc, normalizeRustIpcError } = require("../host/ipc-rust-dispatch");
+const { bindRustIpc, normalizeRustIpcError } = require("./fixtures/rust-parity/ipc-rust-dispatch");
 
 const root = path.join(__dirname, "..");
 const read = file => readFileSync(path.join(root, file), "utf8");
@@ -33,8 +34,8 @@ function preload(file) {
 
 async function check(decide) {
   const renderer = preload("renderer/preload.js");
-  const ai = preload("host/setup-preload.js");
-  const pdf = preload("host/receipt-pdf-preview-preload.js");
+  const ai = preload("scripts/fixtures/rust-parity/setup-preload.js");
+  const pdf = preload("scripts/fixtures/rust-parity/receipt-pdf-preview-preload.js");
   const invokes = Array.from(vm.runInContext("INVOKE", renderer.context));
   const events = Array.from(vm.runInContext("EVENTS", renderer.context));
   assert.equal(invokes.length, 283);
@@ -43,8 +44,9 @@ async function check(decide) {
   assert.equal(new Set(events).size, 27);
 
   const owner = new Map();
+  const windowChannels = require("./fixtures/rust-parity/window-channels.json");
   for (const name of ["reader", "compose", "translate"]) {
-    for (const channel of require(`../host/${name}-window`).CHANNELS) owner.set(channel, name);
+    for (const channel of windowChannels[name]) owner.set(channel, name);
   }
   for (const method of Object.keys(ai.api)) owner.set(ai.call(method, "sample")[1], "aiSetup");
   for (const method of Object.keys(pdf.api)) owner.set(pdf.call(method)[1], "receiptPdf");
@@ -133,26 +135,19 @@ async function check(decide) {
   await assert.rejects(pending, { message: "Unsupported channel" });
   await closing.ipc.publish("reader:openFailed", {});
 
-  // Load the real host bus with isolated feature endpoints.
+  // Exercise the dispatch bridge against an isolated synthetic bus endpoint.
   const error = { code: "temporary", message: "Try again", status: 429, retryable: true };
   const failure = { success: false, error };
   const richFailure = { success: false, error: { ...error, retryAfterMs: 1000 }, receipt: "fixture" };
   const transportError = new Error("Host rejected the operation");
-  const host = { exports: {} };
-  vm.runInNewContext(read("host/ipc.js"), {
-    module: host,
-    require(name) {
-      if (name === "./ipc-diagnostics") return { createDiagnostics: () => ({ ipc() {} }) };
-      if (name === "./performance-diagnostics") return { ipc: (_channel, run) => run() };
-      if (name === "./mail/engine") return { answer: channel => {
-        if (channel === "mail:listFromCache") return failure;
-        if (channel === "mail:listFromNetwork") return Promise.resolve(richFailure);
-        if (channel === "mail:send") throw transportError;
-      } };
-      return { answer() {} };
+  const bus = {
+    handle(_event, channel) {
+      if (channel === "mail:listFromCache") return failure;
+      if (channel === "mail:listFromNetwork") return Promise.resolve(richFailure);
+      if (channel === "mail:send") throw transportError;
+      return undefined;
     },
-  }, { filename: "host/ipc.js" });
-  const bus = host.exports.createIpc();
+  };
   const bridge = bind("main", { handlers: { bus: { invoke: bus.handle } } });
   for (const channel of ["mail:listFromCache", "mail:listFromNetwork", "config:getTheme"]) {
     assert.equal(await bridge.ipc.invoke(bridge.event, channel), await bus.handle(bridge.event, channel));
@@ -300,10 +295,11 @@ async function main() {
     child.stdin.end();
     assert.deepEqual(await exited, [0, null], "Rust dispatcher exit");
   }
-  const { execFileSync } = require("node:child_process");
-  execFileSync("cargo", [
-    "test", "--locked", "--offline", "--manifest-path", "rust/ipc-dispatcher/Cargo.toml",
+  const testRes = spawnCargo([
+    "test", "--locked", "--manifest-path", "rust/ipc-dispatcher/Cargo.toml",
   ], { cwd: root, stdio: "inherit" });
+  assert.ifError(testRes.error);
+  assert.equal(testRes.status, 0);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

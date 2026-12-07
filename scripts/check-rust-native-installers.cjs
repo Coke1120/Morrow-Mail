@@ -8,6 +8,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const {
   APP_BUNDLE_NAME,
   APP_ID,
@@ -31,8 +32,8 @@ const {
   packNativeWindows,
   parseCliArgs: parseWindowsCliArgs,
 } = require("./pack-native-windows");
-const { extractZip, verifyBundle } = require("../host/update-installer");
-const { macZipName, verifyManifest, validateArtifact } = require("../host/update-manifest");
+const { extractZip, verifyBundle } = require("./lib/update-installer");
+const { macZipName, verifyManifest, validateArtifact } = require("./lib/update-manifest");
 
 const ROOT = path.resolve(__dirname, "..");
 const ROOT_NOTICES = ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
@@ -117,10 +118,13 @@ function assertLicensesComplete(licensesDir, crates, targetTriple) {
   const noticeDirs = new Set(fs.readdirSync(licensesDir));
   let crateNoticeCount = 0;
   for (const [crate] of crates) {
-    const metadata = JSON.parse(execFileSync("cargo", [
-      "metadata", "--locked", "--offline", "--manifest-path", path.join(ROOT, "rust", crate, "Cargo.toml"),
+    const metaRes = spawnCargo([
+      "metadata", "--locked", "--manifest-path", path.join(ROOT, "rust", crate, "Cargo.toml"),
       "--format-version", "1", "--filter-platform", targetTriple,
-    ], { cwd: ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
+    ], { cwd: ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    assert.ifError(metaRes.error);
+    assert.equal(metaRes.status, 0, metaRes.stderr);
+    const metadata = JSON.parse(metaRes.stdout);
     for (const pkg of metadata.packages.filter((item) => item.source)) {
       const dirName = `${pkg.name}-${pkg.version}`;
       if (noticeDirs.has(dirName)) {

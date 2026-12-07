@@ -1,0 +1,1 @@
+{"reader":["reader:open","reader:pullSeed","reader:arrangePair"],"compose":["compose:open","compose:pullSeed","compose:allowClose","compose:setTitle","compose:translateSelection"],"translate":["translate:open","translate:pullSeed","translate:report"]}

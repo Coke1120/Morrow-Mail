@@ -6,6 +6,21 @@ use crate::{saved_location::FileIdentity, EntryIdentity, Error};
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+
+#[cfg(windows)]
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+#[cfg(windows)]
+const GENERIC_WRITE: u32 = 0x4000_0000;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x0010;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x0400;
 
 #[cfg(unix)]
 const O_NOFOLLOW_FLAG: i32 = {
@@ -106,11 +121,7 @@ pub fn file_identity_from_meta(meta: &fs::Metadata) -> FileIdentity {
     }
     #[cfg(not(unix))]
     {
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as i128);
+        let mtime_ns = system_time_ns(meta.modified());
         FileIdentity {
             entry: entry_identity_from_meta(meta),
             mtime_ns,
@@ -120,12 +131,69 @@ pub fn file_identity_from_meta(meta: &fs::Metadata) -> FileIdentity {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn birthtime_ns(meta: &fs::Metadata) -> i128 {
-    meta.created()
+    system_time_ns(meta.created())
+}
+
+fn system_time_ns(value: io::Result<std::time::SystemTime>) -> i128 {
+    value
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos() as i128)
+}
+
+#[cfg(windows)]
+fn open_nofollow_attributes_handle(path: &Path, is_dir: bool) -> io::Result<File> {
+    let flags = if is_dir {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    } else {
+        FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(flags)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn windows_entry_identity(
+    meta: &fs::Metadata,
+    info: &winapi_util::file::Information,
+) -> EntryIdentity {
+    EntryIdentity {
+        dev: info.volume_serial_number(),
+        ino: info.file_index(),
+        birthtime_ns: birthtime_ns(meta),
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_identity(
+    meta: &fs::Metadata,
+    info: &winapi_util::file::Information,
+) -> FileIdentity {
+    let mtime_ns = system_time_ns(meta.modified());
+    FileIdentity {
+        entry: windows_entry_identity(meta, info),
+        mtime_ns,
+        ctime_ns: mtime_ns,
+        size: info.file_size(),
+    }
+}
+
+fn file_identity_from_open_file(file: &File, meta: &fs::Metadata) -> Result<FileIdentity, Error> {
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file)
+            .map_err(|_| Error::new("write-failed", "Saved file metadata could not be verified."))?;
+        Ok(windows_file_identity(meta, &info))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        Ok(file_identity_from_meta(meta))
+    }
 }
 
 pub fn ensure_clean_dir_chain(dir: &Path) -> Result<PathBuf, Error> {
@@ -174,6 +242,22 @@ pub fn inspect_regular_dir(dir: &Path) -> Result<(PathBuf, EntryIdentity), Error
             "Choose an available folder.",
         ));
     }
+    #[cfg(windows)]
+    {
+        let handle = open_nofollow_attributes_handle(&real, true)
+            .map_err(|err| map_dir_io_err(&err))?;
+        let info = winapi_util::file::information(&handle).map_err(|err| map_dir_io_err(&err))?;
+        if (info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(Error::new(
+                "destination-changed",
+                "Choose an available folder.",
+            ));
+        }
+        return Ok((real, windows_entry_identity(&meta, &info)));
+    }
+    #[cfg(not(windows))]
     Ok((real, entry_identity_from_meta(&meta)))
 }
 
@@ -241,6 +325,36 @@ pub fn stat_regular_nofollow(path: &Path) -> Result<FileIdentity, Error> {
             "The file has unexpected extra links.",
         ));
     }
+    #[cfg(windows)]
+    {
+        let handle = open_nofollow_attributes_handle(path, false).map_err(|_| {
+            Error::new(
+                "saved-location-unavailable",
+                "The file is no longer available.",
+            )
+        })?;
+        let info = winapi_util::file::information(&handle).map_err(|_| {
+            Error::new(
+                "saved-location-unavailable",
+                "The file is no longer available.",
+            )
+        })?;
+        if (info.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        {
+            return Err(Error::new(
+                "saved-location-unavailable",
+                "The file is not a regular file.",
+            ));
+        }
+        if info.number_of_links() != 1 {
+            return Err(Error::new(
+                "saved-location-unavailable",
+                "The file has unexpected extra links.",
+            ));
+        }
+        return Ok(windows_file_identity(&meta, &info));
+    }
+    #[cfg(not(windows))]
     Ok(file_identity_from_meta(&meta))
 }
 
@@ -256,6 +370,11 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), E
     #[cfg(unix)]
     if O_NOFOLLOW_FLAG != 0 {
         opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    #[cfg(windows)]
+    {
+        opts.access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES);
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts
         .open(path)
@@ -273,6 +392,22 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), E
             "Target file identity changed or has extra links.",
         ));
     }
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(&file)
+            .map_err(|_| Error::new("invalid", "Target file metadata could not be verified."))?;
+        if (info.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+            || info.number_of_links() != 1
+            || info.file_size() != lmeta.len()
+        {
+            return Err(Error::new(
+                "invalid",
+                "Target file identity changed or has extra links.",
+            ));
+        }
+        return Ok((file, windows_file_identity(&fmeta, &info)));
+    }
+    #[cfg(not(windows))]
     Ok((file, file_identity_from_meta(&fmeta)))
 }
 
@@ -344,6 +479,11 @@ pub fn write_file_nofollow(
             opts.custom_flags(O_NOFOLLOW_FLAG);
         }
     }
+    #[cfg(windows)]
+    {
+        opts.access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES);
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
 
     let mut file = opts.open(&target).map_err(|err| match err.kind() {
         io::ErrorKind::AlreadyExists => Error::new(
@@ -358,7 +498,10 @@ pub fn write_file_nofollow(
     })?;
 
     if file.write_all(bytes).and_then(|()| file.flush()).is_err() {
-        let handle_id = file.metadata().ok().map(|m| file_identity_from_meta(&m));
+        let handle_id = file
+            .metadata()
+            .ok()
+            .and_then(|m| file_identity_from_open_file(&file, &m).ok());
         drop(file);
         if let Some(id) = handle_id {
             let _ = remove_matching_regular_file(&target, &id);
@@ -369,7 +512,7 @@ pub fn write_file_nofollow(
     let handle_meta = file
         .metadata()
         .map_err(|_| Error::new("write-failed", "Saved file metadata could not be verified."))?;
-    let handle_id = file_identity_from_meta(&handle_meta);
+    let handle_id = file_identity_from_open_file(&file, &handle_meta)?;
     drop(file);
 
     let lstat_id = stat_regular_nofollow(&target).map_err(|_| {

@@ -1035,4 +1035,118 @@ mod tests {
         t_handle.join().unwrap();
         a_handle.join().unwrap();
     }
+
+    #[test]
+    fn gmail_batch_sync_25_messages_loopback_commits_all_rows() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _cleanup = EnvGuard;
+
+        let mut host = TestHost::new("gmail-batch-25");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES ('g25', 'batch@gmail.com', 'batch@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 100, 'oauth2', 'gmail_api')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES ('g25', 'INBOX', 'Inbox', 'inbox', 'INBOX')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-25.apps.googleusercontent.com", "client_secret": "sec-25" } }).to_string(),
+        );
+        host.write_secret(
+            "g25",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "googleClientId": "cid-25.apps.googleusercontent.com",
+                "accessToken": "access-25",
+                "refreshToken": "rt-25",
+                "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                "expiresAtMs": 9_999_999_999_999i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        let server_handle = thread::spawn(move || {
+            for _ in 0..26 {
+                let (mut s, _) = api_srv.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let resp = if target.starts_with("/gmail/v1/users/me/messages?") {
+                    let ids: Vec<Value> = (0..25).map(|i| json!({ "id": format!("gm-{i}") })).collect();
+                    json!({ "messages": ids }).to_string()
+                } else {
+                    let gid = target
+                        .strip_prefix("/gmail/v1/users/me/messages/")
+                        .and_then(|s| s.split('?').next())
+                        .unwrap_or("gm-0");
+                    let idx: i64 = gid.strip_prefix("gm-").and_then(|n| n.parse().ok()).unwrap_or(0);
+                    json!({
+                        "id": gid,
+                        "threadId": format!("th-{idx}"),
+                        "snippet": format!("Snippet {idx}"),
+                        "internalDate": format!("{}", 1_700_000_000_000i64 + idx),
+                        "labelIds": if idx % 2 == 0 { json!(["INBOX", "UNREAD"]) } else { json!(["INBOX"]) },
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": format!("Batch {idx}") },
+                                { "name": "From", "value": format!("Sender {idx} <s{idx}@example.test>") }
+                            ]
+                        }
+                    })
+                    .to_string()
+                };
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "apiPort": api_port, "nowMs": 50_000 }).to_string(),
+        );
+        let res = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "g25", "folderId": "INBOX", "limit": 50 }),
+        )
+        .unwrap();
+        assert_eq!(res["value"]["success"], true, "unexpected reply: {res}");
+        assert_eq!(res["value"]["data"]["total"], 25);
+        assert_eq!(res["value"]["data"]["emails"].as_array().unwrap().len(), 25);
+        server_handle.join().unwrap();
+    }
 }

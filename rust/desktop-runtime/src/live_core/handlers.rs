@@ -20,13 +20,25 @@ use serde_json::{json, Value};
 use crate::{mail_list_table, private_checklist, settings};
 
 use super::{
-    db, ClipboardOutput, LiveCore, PlatformEffects, SummaryPlan, CHECKLISTS_FILE,
-    LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    async_ipc::ActiveSpokeGuard, db, resolve_local_link_for_dir, ClipboardOutput, LiveCore,
+    PlatformEffects, SummaryPlan, CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
 };
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
-    pub(super) core: &'a mut LiveCore<E>,
+    pub(super) core: &'a LiveCore<E>,
     pub(super) window: Window,
+    pub(super) reader_seed: Option<Value>,
+}
+
+impl<'a, E: PlatformEffects> CoreSpokeHost<'a, E> {
+    pub(super) fn new(core: &'a LiveCore<E>, window: Window) -> Self {
+        let reader_seed = core.with_state(|state| state.reader_seed.clone());
+        Self {
+            core,
+            window,
+            reader_seed,
+        }
+    }
 }
 
 impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
@@ -39,23 +51,29 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
     }
 
     fn reader_seed(&self) -> Option<&Value> {
-        self.core.reader_seed.as_ref()
+        self.reader_seed.as_ref()
     }
 
     fn emit_event(&mut self, channel: &str, payload: Value) {
-        let _ = self.core.session.broadcast(channel, payload);
+        self.core.with_session(|session| {
+            let _ = session.broadcast(channel, payload);
+        });
+        self.core.notify_event_wake();
     }
 
     fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
-        self.core.effects.read_secret(account)
+        self.core
+            .with_effects(|effects| effects.read_secret(account))
     }
 
     fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
-        self.core.effects.write_secret(account, secret_json)
+        self.core
+            .with_effects(|effects| effects.write_secret(account, secret_json))
     }
 
     fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
-        self.core.effects.delete_secret(account)
+        self.core
+            .with_effects(|effects| effects.delete_secret(account))
     }
 
     fn diagnostics_note(&mut self, stage: &str, message: &str) {
@@ -63,12 +81,14 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
     }
 
     fn list_accounts(&self) -> Result<Value, String> {
-        db::list_spoke_accounts(&self.core.effects, &self.core.directory)
+        self.core
+            .with_effects(|effects| db::list_spoke_accounts(effects, &self.core.directory))
     }
 
     fn open_external_url(&mut self, url: &str) -> Result<(), String> {
         let validated = validate_external_url(url)?;
-        self.core.effects.open_external_url(validated).map(|_| ())
+        self.core
+            .with_effects(|effects| effects.open_external_url(validated).map(|_| ()))
     }
 
     fn probe_https_get(
@@ -198,12 +218,14 @@ fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
 }
 
 pub fn reply_with_key<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     window_key: WindowKey,
     body: &Value,
 ) -> Value {
-    core.session.ensure_window(window_key);
-    if let Some(control_reply) = core.session.handle_subscription_control(window_key, body) {
+    core.with_session(|session| session.ensure_window(window_key));
+    if let Some(control_reply) =
+        core.with_session(|session| session.handle_subscription_control(window_key, body))
+    {
         return control_reply;
     }
     let window = window_key.window();
@@ -224,61 +246,54 @@ pub fn reply_with_key<E: PlatformEffects>(
         reply["value"] = json!(normalize_error(&reply["value"]["error"]));
     }
 
-    for (ev_channel, reply_key) in [
-        ("mail:syncStatus", "syncStatus"),
-        ("mail:translate:event", "mailTranslateEvent"),
-        ("aiDraftWrite:event", "aiDraftWriteEvent"),
-        ("host:updatePrepareForInstall", "updatePrepareForInstall"),
-        ("host:updateResume", "updateResume"),
-        ("host:updateState", "updateState"),
-    ] {
-        if let Some(ev_payload) = reply.get(reply_key).cloned() {
-            if matches!(ev_channel, "mail:translate:event" | "aiDraftWrite:event") {
-                let _ = core
-                    .session
-                    .publish_to_window(window_key, ev_channel, ev_payload);
-            } else {
-                let _ = core.session.broadcast(ev_channel, ev_payload);
+    let events = core.with_session(|session| {
+        for (ev_channel, reply_key) in [
+            ("mail:syncStatus", "syncStatus"),
+            ("mail:translate:event", "mailTranslateEvent"),
+            ("aiDraftWrite:event", "aiDraftWriteEvent"),
+            ("host:updatePrepareForInstall", "updatePrepareForInstall"),
+            ("host:updateResume", "updateResume"),
+            ("host:updateState", "updateState"),
+        ] {
+            if let Some(ev_payload) = reply.get(reply_key).cloned() {
+                if matches!(ev_channel, "mail:translate:event" | "aiDraftWrite:event") {
+                    let _ = session.publish_to_window(window_key, ev_channel, ev_payload);
+                } else {
+                    let _ = session.broadcast(ev_channel, ev_payload);
+                }
             }
         }
-    }
-
-    let events = core.session.drain_window(window_key);
+        session.drain_window(window_key)
+    });
     if !events.is_empty() {
         reply["events"] = json!(events);
     }
     reply
 }
 
-fn reply_translate_boot<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str) -> Value {
+fn reply_translate_boot<E: PlatformEffects>(core: &LiveCore<E>, channel: &str) -> Value {
     if matches!(channel, "config:getTheme" | "morrow:configGetAccent") {
         return reply_setting_get(core, channel);
     }
     json!({ "error": "Unsupported channel" })
 }
 
-fn reply_ai_setup<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
-    channel: &str,
-    payload: &Value,
-) -> Value {
+fn reply_ai_setup<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
     if let Some(val) = dispatch_spoke(core, Window::AiSetup, channel, payload) {
         return val;
     }
     json!({ "error": "Unsupported channel" })
 }
 
-fn reply_compose<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
-    channel: &str,
-    payload: &Value,
-) -> Value {
+fn reply_compose<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
     if window_boot_read(channel) {
         return reply_setting_or_boot(core, channel);
     }
     match channel {
         "mail:suggestRecipients" => {
-            let res = db::handle_suggest_recipients(&core.effects, &core.directory, payload);
+            let res = core.with_mail_db(|cached| {
+                db::handle_suggest_recipients_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "compose:translateSelection" => handle_compose_translate_selection(core, payload),
@@ -296,12 +311,8 @@ fn matches_reader_email(seed: &Value, payload: &Value, id_key: &str) -> bool {
         && payload.get(id_key).is_some_and(|v| v == &seed["messageId"])
 }
 
-fn reply_reader<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
-    channel: &str,
-    payload: &Value,
-) -> Value {
-    let Some(seed) = core.reader_seed.clone() else {
+fn reply_reader<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
+    let Some(seed) = core.with_state(|state| state.reader_seed.clone()) else {
         return json!({ "error": "Reader is closed" });
     };
     if window_boot_read(channel) {
@@ -309,17 +320,18 @@ fn reply_reader<E: PlatformEffects>(
     }
     match channel {
         "reader:pullSeed" => {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             json!({ "value": seed })
         }
         "reader:arrangePair" => {
-            core.live_reads += 1;
-            json!({ "value": core.effects.arrange_reader_pair() })
+            core.with_state(|state| state.live_reads += 1);
+            let arranged = core.with_effects(|effects| effects.arrange_reader_pair());
+            json!({ "value": arranged })
         }
         "reader:privateChecklist" => handle_private_checklist(core, Some(&seed), payload),
         "mail:localFolders" | "mail:listSnoozed" => {
             spoke_or(core, Window::Reader, channel, payload, |core| {
-                core.live_reads += 1;
+                core.with_state(|state| state.live_reads += 1);
                 json!({ "value": { "success": true, "data": null } })
             })
         }
@@ -327,23 +339,22 @@ fn reply_reader<E: PlatformEffects>(
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            let res = db::handle_open_email(&core.effects, &core.directory, payload, false);
+            let res = core
+                .with_mail_db(|cached| db::handle_open_email_with_db(&cached.conn, payload, false));
             core.wrap_result(res)
         }
         "mail:readCachedBody" => {
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            let res = db::handle_read_cached_body(&core.effects, &core.directory, payload);
+            let res = core
+                .with_mail_db(|cached| db::handle_read_cached_body_with_db(&cached.conn, payload));
             core.wrap_result(res)
         }
         "mail:previewAttachmentData" => {
-            let res = db::handle_preview_attachment_data(
-                &core.effects,
-                &core.directory,
-                Some(&seed),
-                payload,
-            );
+            let res = core.with_mail_db(|cached| {
+                db::handle_preview_attachment_data_with_db(&cached.conn, Some(&seed), payload)
+            });
             core.wrap_result(res)
         }
         "mail:prepareSummary" => {
@@ -368,7 +379,7 @@ fn reply_reader<E: PlatformEffects>(
             handle_copy_local_link(core, payload)
         }
         "reader:clearLocalMessageLink" => {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             json!({ "value": null })
         }
         _ => dispatch_spoke(core, Window::Reader, channel, payload)
@@ -376,19 +387,22 @@ fn reply_reader<E: PlatformEffects>(
     }
 }
 
-fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload: &Value) -> Value {
+fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
     if channel == "reader:open" {
         return handle_reader_open(core, payload);
     }
     if channel == "reader:arrangePair" {
-        core.live_reads += 1;
-        return json!({ "value": core.effects.arrange_reader_pair() });
+        core.with_state(|state| state.live_reads += 1);
+        let arranged = core.with_effects(|effects| effects.arrange_reader_pair());
+        return json!({ "value": arranged });
     }
     if let Some(key) = domain::setting_get_key(channel) {
         return reply_setting_key(core, key);
     }
     if let Some(key) = domain::setting_set_key(channel) {
-        if let Err(err) = quiescence::admit(core.updater.gate_closed(), false) {
+        if let Err(err) =
+            core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false))
+        {
             return json!({ "error": err.to_string() });
         }
         return handle_setting_set(core, key, payload);
@@ -396,7 +410,7 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
 
     match channel {
         "app:getVersion" => {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             match serde_json::from_str::<Value>(include_str!("../../../../package.json"))
                 .ok()
                 .and_then(|pkg| {
@@ -413,7 +427,7 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
         "host:getDebugLog" => handle_get_debug_log(core, payload),
         "mail:getNotificationSettings" => handle_notification_settings(core),
         "mail:listImapSmtpPresets" => {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             match serde_json::from_str::<Value>(include_str!(
                 "../../../../shared/imap-smtp-preset-cards.json"
             )) {
@@ -422,58 +436,70 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
             }
         }
         "mail:listAccounts" => {
-            let res = db::handle_list_accounts(&core.effects, &core.directory);
+            let res = core.with_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn));
             core.wrap_result(res)
         }
         "mail:listTemplates" => {
-            let res = db::handle_list_templates(&core.effects, &core.directory, payload);
+            let res = core.with_templates_db(|cached| {
+                db::handle_list_templates_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:listFromCache" => {
-            let res = db::handle_list_from_cache(&core.effects, &core.directory, payload);
+            let res =
+                core.with_mail_db(|cached| db::handle_list_from_cache_with_db(cached, payload));
             core.wrap_result(res)
         }
         "mail:searchLocal" | "mail:search" => {
-            let res = db::handle_search(&core.effects, &core.directory, payload);
+            let res = core.with_mail_db(|cached| db::handle_search_with_db(&cached.conn, payload));
             core.wrap_result(res)
         }
         "mail:openEmail" => {
-            let res = db::handle_open_email(&core.effects, &core.directory, payload, true);
+            let res = core
+                .with_mail_db(|cached| db::handle_open_email_with_db(&cached.conn, payload, true));
             core.wrap_result(res)
         }
         "mail:readCachedBody" => {
-            let res = db::handle_read_cached_body(&core.effects, &core.directory, payload);
+            let res = core
+                .with_mail_db(|cached| db::handle_read_cached_body_with_db(&cached.conn, payload));
             core.wrap_result(res)
         }
         "mail:previewAttachmentData" => {
-            let res =
-                db::handle_preview_attachment_data(&core.effects, &core.directory, None, payload);
+            let res = core.with_mail_db(|cached| {
+                db::handle_preview_attachment_data_with_db(&cached.conn, None, payload)
+            });
             core.wrap_result(res)
         }
         "mail:listThreadMessages" => {
-            let res = db::handle_list_thread_messages(&core.effects, &core.directory, payload);
+            let res = core.with_mail_db(|cached| {
+                db::handle_list_thread_messages_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:searchSender" => {
-            let res = db::handle_search_sender(&core.effects, &core.directory, payload);
+            let res =
+                core.with_mail_db(|cached| db::handle_search_sender_with_db(&cached.conn, payload));
             core.wrap_result(res)
         }
         "mail:suggestRecipients" => {
-            let res = db::handle_suggest_recipients(&core.effects, &core.directory, payload);
+            let res = core.with_mail_db(|cached| {
+                db::handle_suggest_recipients_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:listSnoozed" => spoke_or(core, Window::Main, channel, payload, |core| {
-            let res = db::handle_list_snoozed(&core.effects, &core.directory, payload);
+            let res =
+                core.with_mail_db(|cached| db::handle_list_snoozed_with_db(&cached.conn, payload));
             core.wrap_result(res)
         }),
         "mail-list:copyAsTable" => handle_mail_list_copy_as_table(core, payload),
         "reader:privateChecklist" => handle_private_checklist(core, None, payload),
         "mail:localFolders" => spoke_or(core, Window::Main, channel, payload, |core| {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             json!({ "value": { "success": true, "data": null } })
         }),
         "mail:getSyncStatus" => spoke_or(core, Window::Main, channel, payload, |core| {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             json!({
                 "value": { "success": true, "data": null },
                 "syncStatus": { "accountId": "synthetic", "state": "done", "message": "Isolated profile checked" }
@@ -481,13 +507,15 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
         }),
         "mail:getBodySyncStatus" | "mail:takeNotificationTarget" | "mail:listScheduled" => {
             spoke_or(core, Window::Main, channel, payload, |core| {
-                core.live_reads += 1;
+                core.with_state(|state| state.live_reads += 1);
                 json!({ "value": { "success": true, "data": null } })
             })
         }
         "bot:getAccess" => spoke_or(core, Window::Main, channel, payload, |core| {
-            core.live_reads += 1;
-            db::handle_bot_get_access(&core.effects, &core.directory)
+            core.with_state(|state| state.live_reads += 1);
+            core.with_optional_mail_db(|cached_opt| {
+                db::handle_bot_get_access_with_db(cached_opt.map(|c| &c.conn))
+            })
         }),
         "mail:prepareSummary" => handle_prepare_summary(core, payload, false),
         "mail:summarizeEmail" => handle_summarize_email(core, payload, false),
@@ -498,32 +526,40 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
         "aiDraftWrite:cancel" => handle_draft_write_cancel(core, payload),
         "reader:copyLocalMessageLink" => handle_copy_local_link(core, payload),
         "reader:clearLocalMessageLink" => {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             json!({ "value": null })
         }
-        "host:updateGetState" => {
-            core.live_reads += 1;
-            json!({ "value": core.updater.snapshot() })
-        }
-        "host:updateCheck" => {
-            core.live_reads += 1;
-            core.updater.check()
-        }
+        "host:updateGetState" => core.with_state(|state| {
+            state.live_reads += 1;
+            json!({ "value": state.updater.snapshot() })
+        }),
+        "host:updateCheck" => core.with_state(|state| {
+            state.live_reads += 1;
+            state.updater.check()
+        }),
         "host:updateInstall" => {
-            core.live_reads += 1;
-            core.updater.install()
+            core.close_cached_db();
+            core.with_state(|state| {
+                state.live_reads += 1;
+                state.updater.install()
+            })
         }
-        "host:updateManual" => {
-            core.live_reads += 1;
-            core.updater.manual()
-        }
+        "host:updateManual" => core.with_state(|state| {
+            state.live_reads += 1;
+            state.updater.manual()
+        }),
         "host:updatePrepared" => {
-            core.live_reads += 1;
-            core.updater.prepared(payload)
+            core.close_cached_db();
+            core.with_state(|state| {
+                state.live_reads += 1;
+                state.updater.prepared(payload)
+            })
         }
         "host:updateStartupReady" => {
-            core.live_reads += 1;
-            core.updater.mark_startup_ready();
+            core.with_state(|state| {
+                state.live_reads += 1;
+                state.updater.mark_startup_ready();
+            });
             json!({ "value": Value::Null })
         }
         _ => dispatch_spoke(core, Window::Main, channel, payload)
@@ -532,11 +568,11 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
 }
 
 pub(super) fn spoke_or<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     window: Window,
     channel: &str,
     payload: &Value,
-    fallback: impl FnOnce(&mut LiveCore<E>) -> Value,
+    fallback: impl FnOnce(&LiveCore<E>) -> Value,
 ) -> Value {
     dispatch_spoke(core, window, channel, payload).unwrap_or_else(|| fallback(core))
 }
@@ -544,12 +580,14 @@ pub(super) fn spoke_or<E: PlatformEffects>(
 pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
 
 fn dispatch_spoke<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     window: Window,
     channel: &str,
     payload: &Value,
 ) -> Option<Value> {
-    let mut host = CoreSpokeHost { core, window };
+    let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    core.close_cached_db();
+    let mut host = CoreSpokeHost::new(core, window);
     let dispatches: [SpokeDispatch; 13] = [
         morrow_mbox_archive::ipc::dispatch,
         morrow_attachment_store::ipc::dispatch,
@@ -565,7 +603,9 @@ fn dispatch_spoke<E: PlatformEffects>(
         morrow_calendar_dates::ipc::dispatch,
         morrow_bot_server::ipc::dispatch,
     ];
-    dispatch_spoke_with(&mut host, &dispatches, channel, payload)
+    let reply = dispatch_spoke_with(&mut host, &dispatches, channel, payload);
+    core.close_cached_db();
+    reply
 }
 
 pub(super) fn dispatch_spoke_with<E: PlatformEffects>(
@@ -576,15 +616,16 @@ pub(super) fn dispatch_spoke_with<E: PlatformEffects>(
 ) -> Option<Value> {
     for handler in dispatches {
         if let Some(reply) = handler(host, channel, payload) {
-            host.core.live_reads += 1;
+            host.core.with_state(|state| state.live_reads += 1);
             return Some(reply);
         }
     }
     None
 }
 
-fn handle_reader_open<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Value) -> Value {
-    if let Err(err) = quiescence::admit(core.updater.gate_closed(), false) {
+fn handle_reader_open<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    if let Err(err) = core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false))
+    {
         return json!({ "error": err.to_string() });
     }
     let (from_link, account_id, message_id) = if let Some(link_value) = payload.get("link") {
@@ -614,25 +655,26 @@ fn handle_reader_open<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Valu
         };
         (false, account_id.to_owned(), message_id.to_owned())
     };
-    let Ok(db) = db::open_mail_db(&core.effects, &core.directory) else {
+    let exists = core.with_mail_db(|cached| {
+        let exists: bool = cached
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
+            )
+            .map_err(|_| Value::Null)?
+            .query_row(params![account_id, message_id], |row| row.get(0))
+            .unwrap_or(false);
+        Ok(exists)
+    });
+    let Ok(exists) = exists else {
         return json!({
             "error": if from_link { LOCAL_LINK_UNAVAILABLE } else { "Mailbox unavailable" }
         });
     };
-    let exists: bool = db
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
-            params![account_id, message_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
     if !exists {
         return json!({
             "error": if from_link { LOCAL_LINK_UNAVAILABLE } else { "Unknown message" }
         });
-    }
-    if core.reader_seed.is_some() {
-        return json!({ "error": "Reader is already open" });
     }
     let keep_unread = payload["keepUnread"].as_bool().unwrap_or(from_link);
     let seed = json!({
@@ -640,9 +682,18 @@ fn handle_reader_open<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Valu
         "messageId": message_id,
         "keepUnread": keep_unread,
     });
-    core.reader_seed = Some(seed.clone());
-    core.effects.on_reader_open(&seed);
-    core.live_reads += 1;
+    let already_open = core.with_state(|state| {
+        if state.reader_seed.is_some() {
+            return true;
+        }
+        state.reader_seed = Some(seed.clone());
+        state.live_reads += 1;
+        false
+    });
+    if already_open {
+        return json!({ "error": "Reader is already open" });
+    }
+    core.with_effects(|effects| effects.on_reader_open(&seed));
     json!({
         "value": { "ok": true },
         "openReader": true,
@@ -650,35 +701,35 @@ fn handle_reader_open<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Valu
     })
 }
 
-fn reply_setting_or_boot<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str) -> Value {
+fn reply_setting_or_boot<E: PlatformEffects>(core: &LiveCore<E>, channel: &str) -> Value {
     if channel == "mail:listAccounts" {
-        let res = db::handle_list_accounts(&core.effects, &core.directory);
+        let res = core.with_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn));
         return core.wrap_result(res);
     }
     reply_setting_get(core, channel)
 }
 
-fn reply_setting_get<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str) -> Value {
+fn reply_setting_get<E: PlatformEffects>(core: &LiveCore<E>, channel: &str) -> Value {
     match domain::setting_get_key(channel) {
         Some(key) => reply_setting_key(core, key),
         None => json!({ "error": "Unsupported channel" }),
     }
 }
 
-fn reply_setting_key<E: PlatformEffects>(core: &mut LiveCore<E>, key: &str) -> Value {
+fn reply_setting_key<E: PlatformEffects>(core: &LiveCore<E>, key: &str) -> Value {
     match core.read_settings_store() {
         Ok(store) => {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             json!({ "value": store[key] })
         }
         Err(err) => json!({ "error": err.to_string() }),
     }
 }
 
-fn handle_notification_settings<E: PlatformEffects>(core: &mut LiveCore<E>) -> Value {
+fn handle_notification_settings<E: PlatformEffects>(core: &LiveCore<E>) -> Value {
     match core.read_settings_store() {
         Ok(store) => {
-            core.live_reads += 1;
+            core.with_state(|state| state.live_reads += 1);
             json!({
                 "value": {
                     "success": true,
@@ -694,11 +745,7 @@ fn handle_notification_settings<E: PlatformEffects>(core: &mut LiveCore<E>) -> V
     }
 }
 
-fn handle_setting_set<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
-    key: &str,
-    payload: &Value,
-) -> Value {
+fn handle_setting_set<E: PlatformEffects>(core: &LiveCore<E>, key: &str, payload: &Value) -> Value {
     let mut store = match core.read_settings_store() {
         Ok(store) => store,
         Err(err) => return json!({ "error": err.to_string() }),
@@ -712,57 +759,63 @@ fn handle_setting_set<E: PlatformEffects>(
     if let Err(err) = core.write_json_atomic(SETTINGS_FILE, &normalized) {
         return json!({ "error": err.to_string() });
     }
-    core.live_reads += 1;
+    core.with_state(|state| state.live_reads += 1);
     json!({ "value": normalized[key] })
 }
 
-fn handle_get_debug_log<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Value) -> Value {
-    core.live_reads += 1;
+fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    core.with_state(|state| state.live_reads += 1);
     let limit = payload
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(200)
         .clamp(1, 200) as usize;
-    let start = core.debug_lines.len().saturating_sub(limit);
+    let lines = match core.debug_lines.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let start = lines.len().saturating_sub(limit);
     json!({
         "value": {
             "success": true,
             "data": {
-                "lines": &core.debug_lines[start..],
+                "lines": &lines[start..],
             }
         }
     })
 }
 
 fn handle_mail_list_copy_as_table<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     payload: &Value,
 ) -> Value {
-    core.live_reads += 1;
-    if quiescence::admit(core.updater.gate_closed(), false).is_err() {
+    core.with_state(|state| state.live_reads += 1);
+    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
         return json!({ "value": { "ok": false, "message": "Close any active update confirmation and try again." } });
     }
-    let db = db::open_mail_db(&core.effects, &core.directory).ok();
     let dir = core.directory.clone();
-    let (result, tsv) = mail_list_table::copy_mail_list_table(payload, |target| {
-        let Some(ref db) = db else {
-            return String::new();
-        };
-        let Some(account_id) = target["accountId"].as_str().filter(|s| !s.is_empty()) else {
-            return String::new();
-        };
-        let Some(message_id) = target["messageId"].as_str().filter(|s| !s.is_empty()) else {
-            return String::new();
-        };
-        let body_epoch = target.get("bodyEpoch").and_then(Value::as_i64);
-        let Some(proof) = db::derive_db_local_link_proof(db, account_id, message_id, body_epoch)
-        else {
-            return String::new();
-        };
-        local_link::seal(&dir, account_id, message_id, &proof, false).unwrap_or_default()
+    let (result, tsv) = core.with_optional_mail_db(|cached_opt| {
+        mail_list_table::copy_mail_list_table(payload, |target| {
+            let Some(ref cached) = cached_opt else {
+                return String::new();
+            };
+            let Some(account_id) = target["accountId"].as_str().filter(|s| !s.is_empty()) else {
+                return String::new();
+            };
+            let Some(message_id) = target["messageId"].as_str().filter(|s| !s.is_empty()) else {
+                return String::new();
+            };
+            let body_epoch = target.get("bodyEpoch").and_then(Value::as_i64);
+            let Some(proof) =
+                db::derive_db_local_link_proof(&cached.conn, account_id, message_id, body_epoch)
+            else {
+                return String::new();
+            };
+            local_link::seal(&dir, account_id, message_id, &proof, false).unwrap_or_default()
+        })
     });
     if let Some(tsv_text) = tsv {
-        match core.effects.write_clipboard(&tsv_text) {
+        match core.with_effects(|effects| effects.write_clipboard(&tsv_text)) {
             Ok(ClipboardOutput::NativePasteboard(text)) => {
                 return json!({ "value": result, "clipboardText": text });
             }
@@ -776,14 +829,14 @@ fn handle_mail_list_copy_as_table<E: PlatformEffects>(
 }
 
 fn handle_private_checklist<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     seed: Option<&Value>,
     payload: &Value,
 ) -> Value {
-    core.live_reads += 1;
+    core.with_state(|state| state.live_reads += 1);
     let unavailable =
         || json!({ "value": { "ok": false, "message": private_checklist::UNAVAILABLE } });
-    if quiescence::admit(core.updater.gate_closed(), false).is_err() {
+    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
         return unavailable();
     }
     let account_id = payload["accountId"]
@@ -804,17 +857,18 @@ fn handle_private_checklist<E: PlatformEffects>(
             return unavailable();
         }
     }
-    let Ok(db) = db::open_mail_db(&core.effects, &core.directory) else {
-        return unavailable();
-    };
-    let row = db
-        .query_row(
-            "SELECT account_id, is_draft, draft_pending, body_complete,
-                    EXISTS(SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = m.account_id)
-             FROM main.messages m
-             WHERE m.account_id COLLATE BINARY = ?1 AND m.id COLLATE BINARY = ?2",
-            params![account_id, message_id],
-            |row| {
+    let Ok(row) = core.with_mail_db(|cached| {
+        let mut stmt = cached
+            .conn
+            .prepare_cached(
+                "SELECT account_id, is_draft, draft_pending, body_complete,
+                        EXISTS(SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = m.account_id)
+                 FROM main.messages m
+                 WHERE m.account_id COLLATE BINARY = ?1 AND m.id COLLATE BINARY = ?2",
+            )
+            .map_err(|_| Value::Null)?;
+        Ok(stmt
+            .query_row(params![account_id, message_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)? != 0,
@@ -822,9 +876,11 @@ fn handle_private_checklist<E: PlatformEffects>(
                     row.get::<_, i64>(3)? != 0,
                     row.get::<_, bool>(4)?,
                 ))
-            },
-        )
-        .ok();
+            })
+            .ok())
+    }) else {
+        return unavailable();
+    };
     let Some((row_acct, is_draft, draft_pending, body_complete, account_exists)) = row else {
         return unavailable();
     };
@@ -855,8 +911,10 @@ fn handle_private_checklist<E: PlatformEffects>(
     let mut all = core.read_checklists_store();
     let key = format!("{account_id}\0{message_id}");
     let current = all.get(&key).cloned().unwrap_or_default();
-    core.next_checklist_seq += 1;
-    let seq = core.next_checklist_seq;
+    let seq = core.with_state(|state| {
+        state.next_checklist_seq += 1;
+        state.next_checklist_seq
+    });
     let updated = match private_checklist::apply_action(current, action, || {
         format!("00000000-0000-4000-8000-{seq:012x}")
     }) {
@@ -883,8 +941,8 @@ fn handle_private_checklist<E: PlatformEffects>(
     json!({ "value": { "ok": true, "items": updated } })
 }
 
-fn handle_draft_write_start<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Value) -> Value {
-    core.live_reads += 1;
+fn handle_draft_write_start<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    core.with_state(|state| state.live_reads += 1);
     let Some(req_id) = payload["reqId"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)
@@ -903,7 +961,7 @@ fn handle_draft_write_start<E: PlatformEffects>(core: &mut LiveCore<E>, payload:
     }
     match draft_request(req_id, body, "") {
         Ok(req) => {
-            core.active_drafts.insert(req_id.to_owned());
+            core.with_state(|state| state.active_drafts.insert(req_id.to_owned()));
             json!({
                 "value": {
                     "success": true,
@@ -919,12 +977,12 @@ fn handle_draft_write_start<E: PlatformEffects>(core: &mut LiveCore<E>, payload:
     }
 }
 
-fn handle_draft_write_cancel<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Value) -> Value {
-    core.live_reads += 1;
+fn handle_draft_write_cancel<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    core.with_state(|state| state.live_reads += 1);
     let Some(req_id) = payload["reqId"].as_str().filter(|s| !s.is_empty()) else {
         return json!({ "value": { "success": true, "data": false } });
     };
-    let cancelled = core.active_drafts.remove(req_id);
+    let cancelled = core.with_state(|state| state.active_drafts.remove(req_id));
     let mut reply = json!({ "value": { "success": true, "data": true, "cancelled": cancelled } });
     if cancelled {
         reply["aiDraftWriteEvent"] = json!({
@@ -937,10 +995,10 @@ fn handle_draft_write_cancel<E: PlatformEffects>(core: &mut LiveCore<E>, payload
 }
 
 fn handle_compose_translate_selection<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     payload: &Value,
 ) -> Value {
-    core.live_reads += 1;
+    core.with_state(|state| state.live_reads += 1);
     let action = payload["action"].as_str().unwrap_or_default();
     if action != "prepare" {
         return json!({
@@ -975,11 +1033,11 @@ fn handle_compose_translate_selection<E: PlatformEffects>(
 }
 
 fn handle_translate_start<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     payload: &Value,
     from_reader: bool,
 ) -> Value {
-    core.live_reads += 1;
+    core.with_state(|state| state.live_reads += 1);
     let Some(req_id) = payload["reqId"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)
@@ -1009,8 +1067,11 @@ fn handle_translate_start<E: PlatformEffects>(
     }
     let batches = plan_translate(&nodes);
     let pieces: usize = batches.iter().map(Vec::len).sum();
-    core.active_translations
-        .insert((from_reader, req_id.to_owned()), pieces);
+    core.with_state(|state| {
+        state
+            .active_translations
+            .insert((from_reader, req_id.to_owned()), pieces);
+    });
     json!({
         "value": {
             "success": true,
@@ -1027,17 +1088,19 @@ fn handle_translate_start<E: PlatformEffects>(
 }
 
 fn handle_translate_cancel<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     payload: &Value,
     from_reader: bool,
 ) -> Value {
-    core.live_reads += 1;
+    core.with_state(|state| state.live_reads += 1);
     let req_id = payload["reqId"].as_str().unwrap_or_default();
     let cancelled = !req_id.is_empty()
-        && core
-            .active_translations
-            .remove(&(from_reader, req_id.to_owned()))
-            .is_some();
+        && core.with_state(|state| {
+            state
+                .active_translations
+                .remove(&(from_reader, req_id.to_owned()))
+                .is_some()
+        });
     let mut reply = json!({ "value": { "success": true, "data": true, "cancelled": cancelled } });
     if cancelled {
         reply["mailTranslateEvent"] = json!({
@@ -1050,11 +1113,11 @@ fn handle_translate_cancel<E: PlatformEffects>(
 }
 
 fn handle_prepare_summary<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     payload: &Value,
     from_reader: bool,
 ) -> Value {
-    core.live_reads += 1;
+    core.with_state(|state| state.live_reads += 1);
     let req_id = payload["reqId"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128);
@@ -1066,15 +1129,12 @@ fn handle_prepare_summary<E: PlatformEffects>(
     else {
         return json!({ "value": super::error_envelope("summary-invalid", "Reopen the message before choosing Summary.") });
     };
-    let db = match db::open_mail_db(&core.effects, &core.directory) {
-        Ok(db) => db,
-        Err(envelope) => return json!({ "value": envelope }),
-    };
-    let email = match db::read_full_email(&db, Some(account_id), email_id) {
-        Ok(Some(email)) => email,
-        Ok(None) => {
-            return json!({ "value": super::error_envelope("email-gone", "That message is no longer in this mailbox.") });
-        }
+    let email = match core.with_mail_db(|cached| {
+        db::read_full_email(&cached.conn, Some(account_id), email_id)?.ok_or_else(|| {
+            super::error_envelope("email-gone", "That message is no longer in this mailbox.")
+        })
+    }) {
+        Ok(email) => email,
         Err(envelope) => return json!({ "value": envelope }),
     };
     let mail = Mail {
@@ -1107,8 +1167,10 @@ fn handle_prepare_summary<E: PlatformEffects>(
         true,
     );
 
-    core.next_plan_id += 1;
-    let plan_id = format!("plan-{}", core.next_plan_id);
+    let plan_id = core.with_state(|state| {
+        state.next_plan_id += 1;
+        format!("plan-{}", state.next_plan_id)
+    });
     let full_available = input.full_reason.is_empty();
     let full_calls = if full_available {
         input.parts.len().saturating_mul(2).saturating_sub(1)
@@ -1142,73 +1204,80 @@ fn handle_prepare_summary<E: PlatformEffects>(
             }
         }
     });
-    core.summary_plans.insert(
-        plan_id,
-        SummaryPlan {
-            req_id: req_id.to_owned(),
-            from_reader,
-            account_id: account_id.to_owned(),
-            email_id: email_id.to_owned(),
-            body_epoch,
-            full_available,
-            full_reason: input.full_reason.to_owned(),
-            needs_review: input.needs_review,
-        },
-    );
+    core.with_state(|state| {
+        state.summary_plans.insert(
+            plan_id,
+            SummaryPlan {
+                req_id: req_id.to_owned(),
+                from_reader,
+                account_id: account_id.to_owned(),
+                email_id: email_id.to_owned(),
+                body_epoch,
+                full_available,
+                full_reason: input.full_reason.to_owned(),
+                needs_review: input.needs_review,
+            },
+        );
+    });
     reply
 }
 
 fn handle_summarize_email<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     payload: &Value,
     from_reader: bool,
 ) -> Value {
-    core.live_reads += 1;
-    let plan_id = payload["planId"].as_str().unwrap_or_default();
-    let req_id = payload["reqId"].as_str().unwrap_or_default();
-    let account_id = payload["accountId"].as_str().unwrap_or_default();
-    let email_id = payload["emailId"].as_str().unwrap_or_default();
-    let body_epoch = payload["bodyEpoch"].as_i64();
-    let Some(plan) = core.summary_plans.get(plan_id) else {
-        return json!({ "value": super::error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
-    };
-    if plan.from_reader != from_reader
-        || plan.req_id != req_id
-        || plan.account_id != account_id
-        || plan.email_id != email_id
-        || Some(plan.body_epoch) != body_epoch
-    {
-        return json!({ "value": super::error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
-    }
-    let scope = payload["scope"].as_str().unwrap_or_default();
-    let accepted = payload["accepted"] == true;
-    if !matches!(scope, "full" | "excerpt")
-        || ((plan.needs_review || scope == "excerpt") && !accepted)
-    {
-        return json!({ "value": super::error_envelope("summary-review-required", "Review the downloaded text coverage before starting this summary.") });
-    }
-    if scope == "full" && !plan.full_available {
-        return json!({ "value": super::error_envelope("summary-budget", &format!("{} Nothing was sent. Choose an excerpt instead.", plan.full_reason)) });
-    }
-    json!({ "value": super::error_envelope("ai-unconfigured", "Set up a saved AI connection first.") })
+    core.with_state(|state| {
+        state.live_reads += 1;
+        let plan_id = payload["planId"].as_str().unwrap_or_default();
+        let req_id = payload["reqId"].as_str().unwrap_or_default();
+        let account_id = payload["accountId"].as_str().unwrap_or_default();
+        let email_id = payload["emailId"].as_str().unwrap_or_default();
+        let body_epoch = payload["bodyEpoch"].as_i64();
+        let Some(plan) = state.summary_plans.get(plan_id) else {
+            return json!({ "value": super::error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
+        };
+        if plan.from_reader != from_reader
+            || plan.req_id != req_id
+            || plan.account_id != account_id
+            || plan.email_id != email_id
+            || Some(plan.body_epoch) != body_epoch
+        {
+            return json!({ "value": super::error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
+        }
+        let scope = payload["scope"].as_str().unwrap_or_default();
+        let accepted = payload["accepted"] == true;
+        if !matches!(scope, "full" | "excerpt")
+            || ((plan.needs_review || scope == "excerpt") && !accepted)
+        {
+            return json!({ "value": super::error_envelope("summary-review-required", "Review the downloaded text coverage before starting this summary.") });
+        }
+        if scope == "full" && !plan.full_available {
+            return json!({ "value": super::error_envelope("summary-budget", &format!("{} Nothing was sent. Choose an excerpt instead.", plan.full_reason)) });
+        }
+        json!({ "value": super::error_envelope("ai-unconfigured", "Set up a saved AI connection first.") })
+    })
 }
 
 fn handle_cancel_summary<E: PlatformEffects>(
-    core: &mut LiveCore<E>,
+    core: &LiveCore<E>,
     payload: &Value,
     from_reader: bool,
 ) -> Value {
-    core.live_reads += 1;
-    let req_id = payload["reqId"].as_str().unwrap_or_default();
-    core.summary_plans
-        .retain(|_, plan| plan.from_reader != from_reader || plan.req_id != req_id);
+    core.with_state(|state| {
+        state.live_reads += 1;
+        let req_id = payload["reqId"].as_str().unwrap_or_default();
+        state
+            .summary_plans
+            .retain(|_, plan| plan.from_reader != from_reader || plan.req_id != req_id);
+    });
     json!({ "value": { "success": true, "data": true } })
 }
 
-fn handle_copy_local_link<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Value) -> Value {
-    core.live_reads += 1;
+fn handle_copy_local_link<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    core.with_state(|state| state.live_reads += 1);
     let unavailable = || json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } });
-    if quiescence::admit(core.updater.gate_closed(), false).is_err() {
+    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
         return unavailable();
     }
     if payload.get("link").is_some() || payload.get("proof").is_some_and(|v| !v.is_null()) {
@@ -1227,32 +1296,38 @@ fn handle_copy_local_link<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &
             None => return unavailable(),
         },
     };
-    let Ok(db) = db::open_mail_db(&core.effects, &core.directory) else {
-        return unavailable();
-    };
-    let Some(host_proof) = db::derive_db_local_link_proof(&db, account_id, message_id, body_epoch)
-    else {
-        return unavailable();
-    };
-    let link = match local_link::seal(&core.directory, account_id, message_id, &host_proof, false) {
-        Ok(link) => link,
-        Err(local_link::LinkError::Storage) => {
-            return json!({
-                "value": {
-                    "ok": false,
-                    "message": local_link::LinkError::Storage.to_string(),
-                }
-            });
+    let directory = &core.directory;
+    let link_res = core.with_mail_db(|cached| {
+        let Some(host_proof) =
+            db::derive_db_local_link_proof(&cached.conn, account_id, message_id, body_epoch)
+        else {
+            return Err(unavailable());
+        };
+        let link = match local_link::seal(directory, account_id, message_id, &host_proof, false) {
+            Ok(link) => link,
+            Err(local_link::LinkError::Storage) => {
+                return Err(json!({
+                    "value": {
+                        "ok": false,
+                        "message": local_link::LinkError::Storage.to_string(),
+                    }
+                }));
+            }
+            Err(_) => return Err(unavailable()),
+        };
+        if resolve_local_link_for_dir(directory, &cached.conn, &link).is_err() {
+            return Err(unavailable());
         }
-        Err(_) => return unavailable(),
+        Ok(link)
+    });
+    let link = match link_res {
+        Ok(link) => link,
+        Err(reply) => return reply,
     };
-    if core.resolve_local_link_with_db(&db, &link).is_err() {
-        return unavailable();
-    }
-    if let Err(message) = core.effects.ensure_protocol_registered() {
+    if let Err(message) = core.with_effects(|effects| effects.ensure_protocol_registered()) {
         return json!({ "value": { "ok": false, "message": message } });
     }
-    match core.effects.write_clipboard(&link) {
+    match core.with_effects(|effects| effects.write_clipboard(&link)) {
         Ok(ClipboardOutput::NativePasteboard(text)) => json!({
             "value": { "ok": true },
             "clipboardText": text,
@@ -1264,7 +1339,7 @@ fn handle_copy_local_link<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &
     }
 }
 
-fn window_boot_read(channel: &str) -> bool {
+pub(crate) fn window_boot_read(channel: &str) -> bool {
     matches!(
         channel,
         "mail:listAccounts"

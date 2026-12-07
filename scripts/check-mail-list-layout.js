@@ -1,11 +1,10 @@
 // Synthetic renderer/preload/settings and real paged database; no provider traffic.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), vm = require('node:vm');
+const fs = require('node:fs'), vm = require('node:vm');
 const { JSDOM } = require('jsdom');
 const { renderer } = require('./check-ux-workflows');
 const columns = require('../shared/mail-columns');
-const fixture = require('./mail-performance-fixture');
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0)); };
 function uiFixture(t) {
   const dom = new JSDOM(fs.readFileSync(require.resolve('../renderer/index.html'),'utf8'),{url:'https://fixture.invalid'});
@@ -36,22 +35,6 @@ test('column normalization upgrades missing/new columns and rejects unknown/dupl
   assert.deepEqual(columns.normalize(['time','subject','date','recipient','sender']),['star','subject','date','recipient','sender']);
   assert.deepEqual(columns.normalizeHidden(['time','time','subject','status']),[]);
   assert.deepEqual(columns.normalizeHidden(['status','sender']),['sender']);
-});
-test('actual preload/settings persist order independently of sorting and other preferences',async t=>{
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'morrow-layout-')),old=process.env.MORROW_USER_DATA;process.env.MORROW_USER_DATA=dir;
-  t.after(()=>{if(old===undefined)delete process.env.MORROW_USER_DATA;else process.env.MORROW_USER_DATA=old;fs.rmSync(dir,{recursive:true,force:true})});
-  const settings=require('../host/settings');let bridge;
-  vm.runInNewContext(fs.readFileSync(require.resolve('../renderer/preload'),'utf8'),{require:()=>({contextBridge:{exposeInMainWorld:(name,value)=>{if(name==='morrow')bridge=value}},ipcRenderer:{invoke:async(channel,payload)=>settings.answer(channel,[payload])}})});
-  await bridge.invoke('config:setTheme','dark');
-  await bridge.invoke('morrow:configSetMailColumnOrder',['subject','date','recipient']);
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnOrder'),['star','subject','date','recipient','sender']);
-  assert.equal(settings.answer('config:getTheme'),'dark');
-  await bridge.invoke('morrow:configSetMailHiddenColumns',['date','date','subject','unknown','status']);
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailHiddenColumns'),['date']);
-  await bridge.invoke('morrow:configSetMailHiddenColumns',['time','sender']);
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailHiddenColumns'),['sender']);
-  assert.deepEqual(columns.visible(['subject','date'],columns.defaults),['subject']);
-  await assert.rejects(bridge.invoke('unknown:layout'),/Unsupported/);
 });
 test('keyboard and dialog movement reorder headers and cells without sorting; reset restores defaults',async t=>{
   const f=uiFixture(t);const subject=f.document.querySelector('[data-sort-key="subject"] button');
@@ -110,53 +93,6 @@ test('Sent and Drafts invalidations resolve paths in the changed account', t => 
   assert.equal(f.ui.run('refreshes'), 2);
 });
 
-test('host aggregate lists match per-account flags and counts, with bounded pages and account-specific exclusions',async t=>{
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'morrow-aggregate-')),old={...process.env};
-  Object.assign(process.env,{MORROW_MAIL_DIR:dir,MORROW_USER_DATA:dir,MORROW_MAIL_SECRETS:'memory'});
-  const db=require('../host/mail/db'),engine=require('../host/mail/engine');
-  t.after(async()=>{await db.close();for(const key of ['MORROW_MAIL_DIR','MORROW_USER_DATA','MORROW_MAIL_SECRETS']){if(old[key]===undefined)delete process.env[key];else process.env[key]=old[key]}fs.rmSync(dir,{recursive:true,force:true})});
-  await engine.init();
-  const ask=async params=>{const result=await engine.answer('mail:listFromCache',[params]);assert.equal(result.success,true,JSON.stringify(result));return result.data};
-  for(const id of ['a','b']){
-    db.insertAccount({...fixture.account,id,email:id+'@fixture.invalid'});
-    db.replaceFolders(id,[...fixture.folders,{path:'Notes',name:'Notes'},{path:'Shared',name:'Shared',wellKnown:id==='a'?'deleteditems':null},{path:'Drafts',name:'Drafts',wellKnown:'drafts'},{path:'Spam',name:'Spam',wellKnown:'junkemail'}]);
-    for(const folder of ['INBOX','Sent','Notes','Shared','Drafts','Spam','Orphan','__search__']) db.applyFolderSync(id,folder,fixture.report(Array.from({length:81},(_,n)=>fixture.message(n+1,{id:`${id}-${folder}-${n}`,threadId:`${id}-${folder}-${n}`,unread:n%2===0,starred:n%3===0}))));
-  }
-  for (const [kind, folderId] of [['sent', 'Sent'], ['drafts', 'Drafts']]) {
-    const expected = (await Promise.all(['a', 'b'].map(accountId => ask({accountId, folderId, limit: 2000}))))
-      .flatMap(result => result.emails.map(row => row.id)).sort();
-    const ids = [];
-    let pageCursor;
-    for (let offset = 0; offset < expected.length; offset += 37) {
-      const page = await ask({aggregateView: kind, offset, limit: 37, pageCursor});
-      assert.equal(page.total, expected.length);
-      assert.ok(page.emails.length <= 37);
-      assert.ok(page.emails.every(row => row.folderId === folderId && !Object.hasOwn(row, 'htmlBody')));
-      ids.push(...page.emails.map(row => row.id));
-      pageCursor = page.nextCursor;
-    }
-    assert.deepEqual(ids.sort(), expected);
-    const scoped = await ask({aggregateView: kind, accountId: 'b', folderId: 'Shared',
-      mailboxes: [{accountId: 'a', path: 'INBOX'}], limit: 100});
-    assert.equal(scoped.total, 81);
-    assert.ok(scoped.emails.every(row => row.accountId === 'b' && row.folderId === folderId));
-  }
-  db.setSnooze('a','a-INBOX-0',new Date(Date.now()+3600000).toISOString());
-  for(const kind of ['starred','unread']){
-    const folderId=kind==='starred'?'__morrow_starred__':'__morrow_unread__';
-    const expected=(await Promise.all(['a','b'].map(accountId=>ask({accountId,folderId,limit:2000})))).flatMap(r=>r.emails).map(r=>r.id).sort();
-    const scoped=await ask({aggregateView:kind,accountId:'a',limit:2000});assert.ok(scoped.emails.every(row=>row.accountId==='a'));assert.equal(scoped.total,expected.filter(id=>id.startsWith('a-')).length);
-    const actual=[];
-    for(let offset=0;offset<expected.length;offset+=37){const result=await ask({aggregateView:kind,limit:37,offset,sortBy:'subject',sortDirection:'asc'});assert.equal(result.total,expected.length);assert.ok(result.emails.length<=37);actual.push(...result.emails.map(r=>r.id));}
-    assert.deepEqual(actual.sort(),expected);
-    if(kind==='unread'){assert.ok(!actual.includes('a-Shared-0'));assert.ok(actual.includes('b-Shared-0'));assert.ok(actual.includes('b-Orphan-0'));assert.ok(!actual.includes('a-INBOX-0'));}
-    const accounts=(await engine.answer('mail:listAccounts',[])).data;
-    const count=accounts.reduce((sum,a)=>sum+a.folders.primary.find(f=>f.id===folderId).totalCount,0);assert.equal(count,expected.length);
-  }
-  const before=await ask({aggregateView:'starred',limit:20});db.updateMessage('a-Notes-0',{starred:0});const after=await ask({aggregateView:'starred',limit:20});assert.equal(after.total,before.total-1);
-  const unread=await ask({aggregateView:'unread',limit:20});db.updateMessage('b-Notes-0',{unread:0});const read=await ask({aggregateView:'unread',limit:20});assert.equal(read.total,unread.total-1);
-  const held=await ask({aggregateView:'unread',retainIds:['b-Notes-0'],limit:2000});assert.ok(held.emails.some(r=>r.id==='b-Notes-0'));assert.equal(held.total,read.total+1);
-});
 test('repainting an unchanged header preserves keyboard focus and pending load cannot overwrite an edit',async t=>{
   const f=uiFixture(t),button=f.document.querySelector('[data-sort-key="subject"] button');button.focus();f.ui.run("paintMailListColumns($('message-list'))");assert.equal(f.document.activeElement,button);
   let finish;f.window.morrow.invoke=async channel=>channel==='morrow:configGetMailColumnOrder'?new Promise(resolve=>{finish=resolve}):null;
@@ -282,37 +218,6 @@ test('column width normalization accepts only finite own per-ID pixels, clamps b
   assert.deepEqual(columns.normalizeWidths(inherited), { subject: 420 });
   assert.deepEqual(columns.normalizeWidths({ date: 360, star: 2, recipient: 640, sender: 100, subject: 140 }),
     { star: 32, date: 360, recipient: 640, sender: 100, subject: 140 });
-});
-
-test('real preload and durable settings round-trip widths independently of visibility, ordering and pane sizes', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-column-widths-')), old = process.env.MORROW_USER_DATA;
-  process.env.MORROW_USER_DATA = dir;
-  t.after(() => { if (old === undefined) delete process.env.MORROW_USER_DATA; else process.env.MORROW_USER_DATA = old; fs.rmSync(dir, {recursive:true,force:true}); });
-  const settings = require('../host/settings'); let bridge;
-  vm.runInNewContext(fs.readFileSync(require.resolve('../renderer/preload'), 'utf8'), {
-    require: () => ({ contextBridge: { exposeInMainWorld(name, value) { if (name === 'morrow') bridge = value; } },
-      ipcRenderer: { invoke: async (channel, payload) => settings.answer(channel, [payload]) } })
-  });
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnWidths'), {});
-  await bridge.invoke('config:setTheme', 'dark');
-  await bridge.invoke('morrow:configSetMailColumnOrder', ['star','subject','sender','date','recipient']);
-  await bridge.invoke('morrow:configSetMailHiddenColumns', ['sender']);
-  const panes = settings.answer('morrow:configGetLayoutPanes');
-  await bridge.invoke('morrow:configSetMailColumnWidths', { sender: 280, subject: 520, date: 'bad', unknown: 900 });
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnWidths'), { sender: 280, subject: 520 });
-  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
-  assert.deepEqual(persisted.mailColumnWidths, { sender: 280, subject: 520 });
-  assert.deepEqual(persisted.mailHiddenColumns, ['sender']);
-  assert.deepEqual(persisted.mailColumnOrder, ['star','subject','sender','date','recipient']);
-  assert.equal(settings.answer('config:getTheme'), 'dark');
-  assert.deepEqual(settings.answer('morrow:configGetLayoutPanes'), panes);
-  delete require.cache[require.resolve('../host/settings')];
-  assert.deepEqual(require('../host/settings').answer('morrow:configGetMailColumnWidths'), {sender:280,subject:520});
-  persisted.mailColumnWidths = { sender: 'bad', date: -500, time: 99999, recipient: null, subject: 400.4 };
-  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(persisted));
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnWidths'), {date:80,subject:400});
-  await bridge.invoke('morrow:configSetMailColumnWidths', {});
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnWidths'), {});
 });
 
 test('per-ID widths follow hide, reorder, reload and reset without changing order or other preferences', async t => {
@@ -534,16 +439,127 @@ test('main-shell startup overlaps independent reads and presents the first list 
     loadScheduled = async () => {};
   `);
   const booted = f.ui.run('boot()');
-  assert.deepEqual(events, [version, theme, accent, body, sync]);
+  assert.deepEqual(events, [version, theme, accent, body, sync, 'preferences', 'reading-layout', 'columns']);
   pending.get(version)('1.0.0');
   await settle();
   assert.equal(events.at(-1), updater);
   assert.equal(f.ui.run('appVersion'), '1.0.0');
-  assert.equal(events.includes('preferences'), false);
+  assert.equal(events.includes('configured-list'), false);
   f.ui.run("rememberSyncStatus({state:'syncing', accountId:'current'})");
   for (const channel of [theme, accent, body, updater]) pending.get(channel)(null);
   pending.get(sync)({ state: 'done', accountId: 'older' });
   await booted;
-  assert.deepEqual(events.slice(-4), ['preferences', 'reading-layout', 'columns', 'configured-list']);
+  assert.equal(events.at(-1), 'configured-list');
   assert.equal(f.ui.run('state.sync.accountId'), 'current');
+});
+
+test('boot isolates non-critical loader failures with Promise.allSettled so the mailbox list still opens', async t => {
+  const f = uiFixture(t);
+  const events = [];
+  f.window.morrow.invoke = async (channel) => {
+    if (channel === 'morrow:configGetCompactMessageList') return true;
+    if (channel === 'morrow:configGetAccent') throw new Error('Synthetic accent failure');
+    return null;
+  };
+  f.ui.context.bootEvents = events;
+  f.ui.run(`
+    wire = () => {};
+    watchMailListDates = () => {};
+    setNavCollapsed = () => {};
+    watchNetwork = () => {};
+    call = async () => null;
+    loadPresets = async () => { throw new Error('Synthetic preset failure'); };
+    loadOauthStatus = async () => {};
+    loadMailView = async () => { bootEvents.push('reading-layout'); };
+    loadMailColumnOrder = async () => { bootEvents.push('columns'); };
+    loadAccounts = async () => { bootEvents.push(state.prefs.compactList ? 'configured-list' : 'default-list'); };
+    onMailNotificationClick = applyFeaturesHash = startSetupGuide = async () => {};
+    loadScheduled = async () => {};
+  `);
+  await f.ui.run('boot()');
+  assert.equal(f.ui.run('state.prefs.compactList'), true);
+  assert.equal(events.at(-1), 'configured-list');
+});
+
+test('delegated row actions hydrate SVGs only on hover/focus and route actions cleanly', async t => {
+  const f = uiFixture(t);
+  f.ui.run(`
+    renderList = productionRenderList;
+    state.accounts = [{ id: 'a', email: 'a@fixture.invalid', folders: { primary: [{ id: 'INBOX', name: 'Inbox' }], more: [] } }];
+    state.accountId = 'a'; state.folderId = 'INBOX'; state.view = 'mail';
+    state.emails = ['m1', 'm2', 'm3'].map((id, i) => ({
+      id, accountId: 'a', folderId: 'INBOX', from: 'sender@fixture.invalid', to: ['a@fixture.invalid'],
+      subject: 'Sub ' + id, snippet: 'Body ' + id, date: '2026-12-07T08:00:00Z', unread: i === 0, isStarred: false,
+    }));
+    globalThis.delegatedActions = [];
+    setRead = async (email, isRead) => delegatedActions.push(['read', email.id, isRead]);
+    replyFromList = async (email, kind) => delegatedActions.push(['reply', email.id, kind]);
+    deleteFromList = async (email) => delegatedActions.push(['delete', email.id]);
+    renderList();
+  `);
+  const list = f.get('message-list');
+  const rows = [...list.querySelectorAll('.message-row')];
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(row.querySelector('.row-check').childElementCount, 0);
+    assert.equal(row.querySelectorAll('.row-actions svg').length, 0);
+    const labels = [...row.querySelectorAll('.row-actions button')].map(b => b.getAttribute('aria-label'));
+    assert.equal(labels.length, 5);
+    assert.ok(labels.every(Boolean));
+  }
+  rows[0].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  assert.equal(rows[0].querySelectorAll('.row-actions svg').length, 5);
+  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 0);
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[0].querySelectorAll('.row-actions svg').length, 0);
+
+  rows[1].querySelector('button.message').dispatchEvent(new f.window.FocusEvent('focusin', { bubbles: true }));
+  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 5);
+  rows[1].querySelector('button.message').dispatchEvent(new f.window.FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 0);
+
+  rows[0].querySelector('[data-action="read"]').click();
+  await settle();
+  rows[0].querySelector('[data-action="forward"]').click();
+  await settle();
+  rows[1].querySelector('[data-action="delete"]').click();
+  await settle();
+  assert.deepEqual(JSON.parse(f.ui.run('JSON.stringify(delegatedActions)')), [
+    ['read', 'm1', true],
+    ['reply', 'm1', 'forward'],
+    ['delete', 'm2'],
+  ]);
+});
+
+test('replacing a hovered or focused row during renderList keeps row action SVGs hydrated without a fresh mouseover', t => {
+  const f = uiFixture(t);
+  f.ui.run(`
+    renderList = productionRenderList;
+    state.accounts = [{ id: 'a', email: 'a@fixture.invalid', folders: { primary: [{ id: 'INBOX', name: 'Inbox' }], more: [] } }];
+    state.accountId = 'a'; state.folderId = 'INBOX'; state.view = 'mail';
+    state.emails = [{
+      id: 'm1', accountId: 'a', folderId: 'INBOX', from: 'sender@fixture.invalid', to: ['a@fixture.invalid'],
+      subject: 'Sub m1', snippet: 'Body m1', date: '2026-12-07T08:00:00Z', unread: true, isStarred: false,
+    }];
+    renderList();
+  `);
+  const list = f.get('message-list');
+  const oldRow = list.querySelector('.message-row[data-email-id="m1"]');
+  oldRow.dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  assert.equal(oldRow.querySelectorAll('.row-actions svg').length, 5);
+
+  f.ui.run('state.emails[0].unread = false; renderList();');
+  const newRow = list.querySelector('.message-row[data-email-id="m1"]');
+  assert.notEqual(newRow, oldRow);
+  assert.equal(newRow.querySelectorAll('.row-actions svg').length, 5);
+  assert.equal(newRow.querySelector('[data-action="read"]').getAttribute('aria-label'), 'Mark unread');
+
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(newRow.querySelectorAll('.row-actions svg').length, 0);
+});
+
+test('collapsed thread and quote blocks declare content-visibility: auto with intrinsic sizes', () => {
+  const css = fs.readFileSync(require.resolve('../renderer/app.css'), 'utf8');
+  assert.match(css, /button\.thread-item\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+30px;/s);
+  assert.match(css, /\.compose-quote-message,\s*\.reader-quote-fold\[open\]\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+180px;/s);
 });

@@ -3,12 +3,12 @@ name: rust-windows-cutover-verify
 on:
   pull_request:
     branches:
-      - rust
+      - dev
+      - main
     paths:
       - '.github/workflows/rust-windows-cutover-verify.yml'
       - 'rust/**'
       - 'scripts/**'
-      - 'host/**'
       - 'shared/**'
       - 'renderer/**'
       - 'build/**'
@@ -19,12 +19,12 @@ on:
       - 'THIRD_PARTY_NOTICES.md'
   push:
     branches:
-      - rust
+      - dev
+      - main
     paths:
       - '.github/workflows/rust-windows-cutover-verify.yml'
       - 'rust/**'
       - 'scripts/**'
-      - 'host/**'
       - 'shared/**'
       - 'renderer/**'
       - 'build/**'
@@ -57,10 +57,6 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-
-      # Match ci.yml/release.yml if node-gyp needs distutils under Python 3.12.
-      - name: Install native module build prerequisite
-        run: python3 -m pip install --upgrade setuptools
 
       - run: npm ci
 

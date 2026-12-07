@@ -2510,66 +2510,73 @@
         <button type="button" id="attachment-reveal-location" class="ghost">Show in folder</button>
       </div>
     </aside>
-    <script src="./motion.bundle.js"></script>
-    <script src="../shared/compose-policy.js"></script>
-    <script src="../shared/mail-context-owner.js"></script>
-    <script src="../shared/recipient-suggest.js"></script>
-    <script src="../shared/mailbox-roles.js"></script>
-    <script src="../shared/primary-mailboxes.js"></script>
-    <script src="../shared/folder-collapse.js"></script>
-    <script src="../shared/translate-lang.js"></script>
-    <script src="../shared/sync-retry.js"></script>
-    <script src="./brain-compose.js"></script>
-    <script src="./features-catalog.js"></script>
-    <script src="../shared/sender-history.js"></script>
-    <script src="../shared/display-format.js"></script>
-    <script src="../shared/changelog.js"></script>
-    <script src="./chatgpt-settings.js"></script>
-    <script src="./ai-provider-indicator.js"></script>
-    <script src="./timeline.js"></script>
-    <script src="../shared/mail-columns.js"></script>
-    <script src="./agent-safety-review.js"></script>
-    <script src="./agent-actions.js"></script>
-    <script src="./compose-attachments.js"></script>
-    <script src="../shared/attachment-filename.js"></script>
-    <script src="./reader-attachment-save-list.js"></script>
-    <script src="./forward-originals.js"></script>
-    <script src="./compose-calendar-slots.js"></script>
-    <script src="./calendar-overlaps.js"></script>
-    <script src="./reader-table-columns.js"></script>
-    <script src="./reply-selection.js"></script>
-    <script src="./reader-local-time.js"></script>
-    <script src="./reader-calendar-selection.js"></script>
-    <script src="./compose-bcc-roster.js"></script>
-    <script src="./compose-schedule-zone.js"></script>
-    <script src="./compose-draft-tools.js"></script>
-    <script src="./compose-recipient-review.js"></script>
-    <script src="./compose-recipient-move.js"></script>
-    <script src="./compose-attachment-review.js"></script>
-    <script src="./compose-attachment-promises.js"></script>
-    <script src="./sent-followup.js"></script>
-    <script src="./compose-find.js"></script>
-    <script src="./reader-checklist.js"></script>
-    <script src="./reader-quote-fold.js"></script>
-    <script src="./reader-presentation.js"></script>
-    <script src="./reader-find.js"></script>
-    <script src="./reader-position.js"></script>
-    <script src="./reader-navigation.js"></script>
-    <script src="./reader-links.js"></script>
-    <script src="./image-preview.js"></script>
-    <script src="../shared/attached-message-preview.js"></script>
-    <script src="../shared/attachment-data-kind.js"></script>
-    <script src="./attachment-data-preview.js"></script>
-    <script src="./compose-translation.js"></script>
-    <script src="./mail-chips.js"></script>
-    <script src="./mail-html-sanitizer.js"></script>
-    <script src="./compose-format.js"></script>
-    <script src="./compose-selection-format.js"></script>
-    <script src="./compose-table-paste.js"></script>
-    <script src="./mail-retrieval.js"></script>
-    <script src="./mail-triage.js"></script>
-    <script src="./compact-mail.js"></script>
-    <script src="./mail-templates.js"></script>
-    <script src="./app.js"></script>
+    <script type="application/json" id="renderer-script-manifest">
+{
+  "scripts": [
+    { "src": "./motion.bundle.js" },
+    { "src": "../shared/compose-policy.js", "roles": ["reader", "compose"] },
+    { "src": "../shared/mail-context-owner.js", "roles": ["reader", "compose"] },
+    { "src": "../shared/recipient-suggest.js", "roles": ["compose"] },
+    { "src": "../shared/mailbox-roles.js", "roles": ["reader"] },
+    { "src": "../shared/primary-mailboxes.js" },
+    { "src": "../shared/folder-collapse.js" },
+    { "src": "../shared/translate-lang.js", "roles": ["reader", "compose"] },
+    { "src": "../shared/sync-retry.js" },
+    { "src": "./brain-compose.js", "roles": ["compose"] },
+    { "src": "./features-catalog.js" },
+    { "src": "../shared/sender-history.js", "roles": ["reader"] },
+    { "src": "../shared/display-format.js", "roles": ["reader", "compose"] },
+    { "src": "../shared/changelog.js" },
+    { "src": "./chatgpt-settings.js" },
+    { "src": "./ai-provider-indicator.js" },
+    { "src": "./timeline.js" },
+    { "src": "../shared/mail-columns.js" },
+    { "src": "./agent-safety-review.js" },
+    { "src": "./agent-actions.js" },
+    { "src": "./compose-attachments.js", "roles": ["compose"] },
+    { "src": "../shared/attachment-filename.js", "roles": ["reader", "compose"] },
+    { "src": "./reader-attachment-save-list.js", "roles": ["reader"] },
+    { "src": "./forward-originals.js" },
+    { "src": "./compose-calendar-slots.js", "roles": ["compose"] },
+    { "src": "./calendar-overlaps.js" },
+    { "src": "./reader-table-columns.js", "roles": ["reader"] },
+    { "src": "./reply-selection.js", "roles": ["reader", "compose"] },
+    { "src": "./reader-local-time.js", "roles": ["reader"] },
+    { "src": "./reader-calendar-selection.js" },
+    { "src": "./compose-bcc-roster.js", "roles": ["compose"] },
+    { "src": "./compose-schedule-zone.js", "roles": ["compose"] },
+    { "src": "./compose-draft-tools.js", "roles": ["compose"] },
+    { "src": "./compose-recipient-review.js", "roles": ["compose"] },
+    { "src": "./compose-recipient-move.js", "roles": ["compose"] },
+    { "src": "./compose-attachment-review.js", "roles": ["compose"] },
+    { "src": "./compose-attachment-promises.js", "roles": ["compose"] },
+    { "src": "./sent-followup.js" },
+    { "src": "./compose-find.js", "roles": ["compose"] },
+    { "src": "./reader-checklist.js", "roles": ["reader"] },
+    { "src": "./reader-quote-fold.js", "roles": ["reader"] },
+    { "src": "./reader-presentation.js", "roles": ["reader"] },
+    { "src": "./reader-find.js", "roles": ["reader"] },
+    { "src": "./reader-position.js", "roles": ["reader"] },
+    { "src": "./reader-navigation.js" },
+    { "src": "./reader-links.js", "roles": ["reader"] },
+    { "src": "./image-preview.js", "roles": ["reader", "compose"] },
+    { "src": "../shared/attached-message-preview.js", "roles": ["reader", "compose"] },
+    { "src": "../shared/attachment-data-kind.js", "roles": ["reader", "compose"] },
+    { "src": "./attachment-data-preview.js", "roles": ["reader", "compose"] },
+    { "src": "./compose-translation.js", "roles": ["compose"] },
+    { "src": "./mail-chips.js" },
+    { "src": "./mail-html-sanitizer.js", "roles": ["reader", "compose"] },
+    { "src": "./compose-format.js", "roles": ["compose"] },
+    { "src": "./compose-selection-format.js", "roles": ["compose"] },
+    { "src": "./compose-table-paste.js", "roles": ["compose"] },
+    { "src": "./mail-retrieval.js" },
+    { "src": "./mail-triage.js", "roles": ["reader"] },
+    { "src": "./compact-mail.js", "roles": ["reader"] },
+    { "src": "./mail-templates.js", "roles": ["compose"] },
+    { "src": "./app.js", "roles": ["reader", "compose", "translate"] }
+  ]
+}
+    </script>
+    <script src="./window-scripts.js"></script>
   </body>
 </html>

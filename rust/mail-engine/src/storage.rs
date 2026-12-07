@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const INTENT_JOURNAL_MAGIC: &[u8; 8] = b"MORROWJ1";
 const JOURNAL_FILE: &str = "mail-writes.morrowj1";
@@ -262,6 +262,8 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
+    conn.busy_timeout(Duration::from_millis(2500))
+        .map_err(|_| fail("mail_db", "Mailbox database busy policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
     Ok(conn)
@@ -989,67 +991,114 @@ pub struct SyncedMessage<'a> {
     pub gmail_id: Option<&'a str>,
 }
 
+const UPSERT_SYNCED_EXTENDED_SQL: &str = "INSERT OR REPLACE INTO messages (
+    id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
+    subject, snippet, from_addr, from_address, from_display_name, to_json,
+    date_iso, list_sort_ts, unread, text_body, body_complete, gmail_id
+ ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18)";
+
+const UPSERT_SYNCED_LEGACY_SQL: &str = "INSERT OR REPLACE INTO messages (
+    id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
+    subject, snippet, from_addr, to_json, date_iso, list_sort_ts, unread, text_body
+ ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
+
+fn execute_upsert_synced_stmt(
+    stmt: &mut rusqlite::Statement<'_>,
+    msg: &SyncedMessage<'_>,
+    extended: bool,
+) -> rusqlite::Result<usize> {
+    if extended {
+        stmt.execute(params![
+            msg.id,
+            msg.account_id,
+            msg.folder_path,
+            msg.uid,
+            msg.uid_validity,
+            msg.thread_id,
+            msg.rfc_message_id,
+            msg.subject,
+            msg.snippet,
+            msg.from_addr,
+            msg.from_address,
+            msg.from_display_name,
+            msg.to_json,
+            msg.date_iso,
+            msg.list_sort_ts,
+            i64::from(msg.unread),
+            msg.text_body,
+            msg.gmail_id,
+        ])
+    } else {
+        stmt.execute(params![
+            msg.id,
+            msg.account_id,
+            msg.folder_path,
+            msg.uid,
+            msg.uid_validity,
+            msg.thread_id,
+            msg.rfc_message_id,
+            msg.subject,
+            msg.snippet,
+            msg.from_addr,
+            msg.to_json,
+            msg.date_iso,
+            msg.list_sort_ts,
+            i64::from(msg.unread),
+            msg.text_body,
+        ])
+    }
+}
+
 pub fn upsert_synced_message(db: &Connection, msg: &SyncedMessage<'_>) -> Result<(), Value> {
     if !table_exists(db, "messages") {
         return Ok(());
     }
     let mcols = table_columns(db, "messages");
-    if mcols.contains("gmail_id") && mcols.contains("body_complete") {
-        db.execute(
-            "INSERT OR REPLACE INTO messages (
-                id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
-                subject, snippet, from_addr, from_address, from_display_name, to_json,
-                date_iso, list_sort_ts, unread, text_body, body_complete, gmail_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18)",
-            params![
-                msg.id,
-                msg.account_id,
-                msg.folder_path,
-                msg.uid,
-                msg.uid_validity,
-                msg.thread_id,
-                msg.rfc_message_id,
-                msg.subject,
-                msg.snippet,
-                msg.from_addr,
-                msg.from_address,
-                msg.from_display_name,
-                msg.to_json,
-                msg.date_iso,
-                msg.list_sort_ts,
-                i64::from(msg.unread),
-                msg.text_body,
-                msg.gmail_id,
-            ],
-        )
-        .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
+    let extended = mcols.contains("gmail_id") && mcols.contains("body_complete");
+    let sql = if extended {
+        UPSERT_SYNCED_EXTENDED_SQL
     } else {
-        db.execute(
-            "INSERT OR REPLACE INTO messages (
-                id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
-                subject, snippet, from_addr, to_json, date_iso, list_sort_ts, unread, text_body
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                msg.id,
-                msg.account_id,
-                msg.folder_path,
-                msg.uid,
-                msg.uid_validity,
-                msg.thread_id,
-                msg.rfc_message_id,
-                msg.subject,
-                msg.snippet,
-                msg.from_addr,
-                msg.to_json,
-                msg.date_iso,
-                msg.list_sort_ts,
-                i64::from(msg.unread),
-                msg.text_body,
-            ],
-        )
+        UPSERT_SYNCED_LEGACY_SQL
+    };
+    let mut stmt = db
+        .prepare_cached(sql)
         .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
-    }
+    execute_upsert_synced_stmt(&mut stmt, msg, extended)
+        .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
     Ok(())
+}
+
+/// Persists a batch of synced messages within a single SQLite transaction
+/// so folder sync incurs one fsync and one schema column check per batch.
+pub fn upsert_synced_messages_batch(
+    db: &mut Connection,
+    msgs: &[SyncedMessage<'_>],
+) -> Result<usize, Value> {
+    if msgs.is_empty() || !table_exists(db, "messages") {
+        return Ok(0);
+    }
+    let mcols = table_columns(db, "messages");
+    let extended = mcols.contains("gmail_id") && mcols.contains("body_complete");
+    let sql = if extended {
+        UPSERT_SYNCED_EXTENDED_SQL
+    } else {
+        UPSERT_SYNCED_LEGACY_SQL
+    };
+    let tx = db
+        .transaction()
+        .map_err(|_| fail("mail_db", "Could not start sync transaction."))?;
+    {
+        let mut stmt = tx
+            .prepare_cached(sql)
+            .map_err(|_| fail("mail_db", "Could not prepare synced message upsert."))?;
+        for msg in msgs {
+            execute_upsert_synced_stmt(&mut stmt, msg, extended)
+                .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
+        }
+    }
+    tx.commit()
+        .map_err(|_| fail("mail_db", "Could not commit sync transaction."))?;
+    Ok(msgs.len())
 }
 
 pub fn bare_address(raw: &str) -> String {
@@ -1443,6 +1492,94 @@ mod tests {
             assert!(open_append_regular_file(&dir.join(JOURNAL_FILE)).is_err());
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_mail_db_sets_busy_timeout_and_batch_upsert_commits_single_tx() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-qw3-storage-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let init = Connection::open(&db_path).unwrap();
+            init.execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    folder_path TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    uid_validity INTEGER NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    rfc_message_id TEXT,
+                    subject TEXT NOT NULL DEFAULT '',
+                    snippet TEXT NOT NULL DEFAULT '',
+                    from_addr TEXT NOT NULL DEFAULT '',
+                    from_address TEXT,
+                    from_display_name TEXT,
+                    to_json TEXT NOT NULL DEFAULT '[]',
+                    date_iso TEXT NOT NULL,
+                    list_sort_ts INTEGER NOT NULL,
+                    unread INTEGER NOT NULL DEFAULT 0,
+                    text_body TEXT,
+                    body_complete INTEGER NOT NULL DEFAULT 1,
+                    gmail_id TEXT
+                );",
+            )
+            .unwrap();
+        }
+
+        let mut db = open_mail_db(Some(&dir)).unwrap();
+        let timeout_ms: i64 = db
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 2500);
+
+        assert_eq!(upsert_synced_messages_batch(&mut db, &[]).unwrap(), 0);
+
+        let rows: Vec<(String, String, String, i64)> = (0..25)
+            .map(|i| {
+                (
+                    format!("acct-1:gm-{i}"),
+                    format!("gm-{i}"),
+                    format!("Subject {i}"),
+                    1_700_000_000_000 + i,
+                )
+            })
+            .collect();
+        let batch: Vec<SyncedMessage<'_>> = rows
+            .iter()
+            .map(|(id, gid, subj, ts)| SyncedMessage {
+                id,
+                account_id: "acct-1",
+                folder_path: "INBOX",
+                uid: *ts % 1_000_000_000,
+                uid_validity: 1,
+                thread_id: gid,
+                rfc_message_id: None,
+                subject: subj,
+                snippet: "snippet",
+                from_addr: "Sender <sender@example.test>",
+                from_address: "sender@example.test",
+                from_display_name: "",
+                to_json: "[]",
+                date_iso: "2026-12-07T00:00:00.000Z",
+                list_sort_ts: *ts,
+                unread: true,
+                text_body: Some("snippet"),
+                gmail_id: Some(gid),
+            })
+            .collect();
+        assert_eq!(upsert_synced_messages_batch(&mut db, &batch).unwrap(), 25);
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 25);
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

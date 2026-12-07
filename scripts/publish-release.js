@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { namesFor, digest, validateFeed, validateMacManifest } = require('./prepare-release-assets');
-const { compareVersions } = require('../host/update-manifest');
+const { compareVersions } = require('./lib/update-manifest');
 async function verifyInputs({ artifactDirectory, version, sha, runId, runAttempt, publicKey }) {
   if (!publicKey || crypto.createPublicKey(publicKey).asymmetricKeyType !== 'ed25519') throw Error('Approved release public key required.');
   const assets = [];
@@ -36,7 +36,7 @@ async function verifyInputs({ artifactDirectory, version, sha, runId, runAttempt
 }
 async function maybe(call) { try { return (await call()).data; } catch (error) { if (error.status === 404) return null; throw error; } }
 async function publishRelease({ github, context, artifactDirectory = 'staging',
-  version = require('../package.json').version, publicKey = require('../host/update-trust').publicKey,
+  version = require('../package.json').version, publicKey = require('./lib/update-trust').publicKey,
   runId = process.env.GITHUB_RUN_ID, runAttempt = process.env.GITHUB_RUN_ATTEMPT }) {
   const { owner, repo } = context.repo;
   if (owner !== 'Coke1120' || repo !== 'Morrow-Mail' || !/^[a-f0-9]{40}$/.test(context.sha || '') ||
