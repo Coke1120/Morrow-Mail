@@ -123,38 +123,7 @@ function checkReaderBodies(reader) {
   }
 }
 
-async function currentJsReference(file) {
-  const current = require("../host/mail/db");
-  const events = [];
-  const unsubscribe = current.subscribeStartupProgress(event => events.push(event));
-  try {
-    await current.open(file);
-    assert.equal(current.isReady(), true);
-    checkReaderBodies(current);
-    assert.deepEqual(expected.map(({ id }) => {
-      const { has_body, ...header } = current.messageById(id, { headersOnly: true });
-      assert.equal(Object.hasOwn(header, "html_body") || Object.hasOwn(header, "text_body"), false);
-      return { id: header.id, has_body };
-    }), expected);
-    const progress = events.filter(event => event.phase === "body-backfill" && Number.isSafeInteger(event.completed));
-    assert.deepEqual([...new Set(events.map(event => event.phase))],
-      ["idle", "copy", "journal", "migrate", "body-backfill", "summaries", "search", "admit", "ready"]);
-    assert.equal(progress[0].completed, 0);
-    assert.equal(progress.at(-1).completed, count);
-    assert.ok(progress.every(event => event.total === count));
-    assert.ok(current.searchMessages({ query: "largebodyneedle" }).some(row => row.id === messages[0].id));
-    await current.checkpoint();
-  } finally { unsubscribe(); await current.close(); }
-  return sql(file, raw => {
-    checkContents(raw);
-    const [meta, docs, terms] = searchState(raw);
-    assert.ok(meta.some(row => row.meta_key === "version" && row.meta_value !== "legacy"));
-    assert.ok(!meta.some(row => row.meta_key === "rebuild"));
-    assert.deepEqual(docs.map(row => row.message_id), messages.map(row => row.id));
-    assert.ok(terms.some(row => row.message_id === messages[0].id && row.term === "largebodyneedle"));
-    return bodySchema(raw);
-  });
-}
+const jsSchema = require("./fixtures/rust-parity/startup-upgrade-schema.json");
 
 function markCopy(file, launch) {
   if (launch?.windows) {
@@ -612,14 +581,6 @@ async function main() {
       assert.equal(bodyColumn(raw), undefined);
       return searchState(raw);
     });
-
-    let jsSchema;
-    if (!windows) {
-      const js = path.join(directory, "current-js.sqlite");
-      copy(backup, js);
-      jsSchema = await currentJsReference(js);
-      console.log("startup-upgrade-js-ok: current reader, 300 bodies and flags, startup phases and search repair on a legacy copy");
-    }
 
     const fixture = path.join(directory, "fixture.sqlite");
     const marker = path.join(directory, markerName);

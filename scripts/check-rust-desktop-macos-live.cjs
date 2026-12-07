@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
-const { createLocalMessageLinks } = require("../host/local-message-link");
+const { createLocalMessageLinks } = require("./fixtures/rust-parity/local-message-link");
 
 assert.equal(process.platform, "darwin", "Run in a graphical macOS session");
 assert.equal(process.arch, "arm64", "Run on macOS ARM64 with native Node.js");

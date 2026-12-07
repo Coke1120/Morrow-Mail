@@ -6,8 +6,8 @@ const { once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
-const { CALL_PATH, API_VERSION, MAX_RESPONSE_BYTES } = require("../host/bot/constants");
-const catalog = require("../host/bot/catalog");
+const { CALL_PATH, API_VERSION, MAX_RESPONSE_BYTES } = require("./fixtures/rust-parity/bot/constants");
+const catalog = require("./fixtures/rust-parity/bot/catalog");
 
 const root = path.join(__dirname, "..");
 const manifest = path.join(root, "rust", "bot-call", "Cargo.toml");

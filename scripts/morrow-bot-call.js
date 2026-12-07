@@ -5,8 +5,8 @@ const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const crypto = require("crypto");
-const { API_VERSION, CALL_PATH, HOST, PORT, MAX_RESPONSE_BYTES } = require("../host/bot/constants");
-const catalog = require("../host/bot/catalog");
+const { API_VERSION, CALL_PATH, HOST, PORT, MAX_RESPONSE_BYTES } = require("./fixtures/rust-parity/bot/constants");
+const catalog = require("./fixtures/rust-parity/bot/catalog");
 
 function fail(message, code) {
   process.stderr.write(`${message}\n`);
