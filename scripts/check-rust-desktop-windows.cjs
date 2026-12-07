@@ -1,0 +1,155 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const root = path.join(__dirname, "..");
+const fixture = path.join(root, "rust", "desktop-windows");
+const entry = "https://morrow.localhost/renderer/index.html";
+const receiptEntry = "https://morrow.localhost/renderer/receipt-pdf-preview.html";
+const preload = ["rust/desktop-fixture/events.js", "rust/desktop-windows/src/preload.js"]
+  .map(file => fs.readFileSync(path.join(root, file), "utf8")).join("\n");
+
+function load(href, { subframe = false, smoke = false, reply } = {}) {
+  const events = new Map();
+  const calls = [];
+  const window = {
+    ipc: { postMessage(message) {
+      const [id, body] = JSON.parse(message);
+      const request = JSON.parse(body);
+      calls.push({ id, ...request });
+      if (id && reply) window.__morrowFixtureReply(id, reply(request));
+    } },
+    addEventListener(name, callback) { events.set(name, callback); },
+  };
+  window.top = subframe ? {} : window;
+  const hook = smoke ? 'async function runTemplatesSmoke() { return "ok"; }\n' : "";
+  vm.runInNewContext(hook + preload, {
+    window, location: { href }, TextEncoder, reportError: assert.fail,
+  });
+  return { window, events, calls };
+}
+
+async function checkPreload() {
+  for (const href of [entry, ...["reader", "compose", "translate"].map(role => entry + "?role=" + role)]) {
+    const { window, events } = load(href);
+    assert.ok(Object.isFrozen(window.morrow), href);
+    assert.equal(window.receiptPdf, undefined);
+    assert.equal(events.has("load"), false);
+  }
+  for (const [href, options] of [
+    [receiptEntry, { subframe: true }], [entry, { subframe: true }],
+    [receiptEntry + "#fragment", {}], [entry + "?role=other", {}],
+    [receiptEntry.replace("morrow.localhost", "other.localhost"), {}],
+  ]) {
+    const { window } = load(href, options);
+    assert.equal(window.receiptPdf, undefined);
+    assert.equal(window.morrow, undefined);
+  }
+
+  const { window, events, calls } = load(entry + "?role=compose", { reply: () => ({ value: true }) });
+  assert.equal(window.morrow.allowComposeClose(), undefined);
+  assert.deepEqual(calls.pop(), { id: null, operation: "send", channel: "compose:allowClose" });
+  assert.equal(await window.morrow.setComposeTitle(null), true);
+  assert.deepEqual(calls.pop(), { id: 1, operation: "invoke", channel: "compose:setTitle", payload: "" });
+  await assert.rejects(window.morrow.invoke("mail:getSyncStatus", "🌱".repeat(2500)), /Invalid bridge request/);
+  assert.equal(calls.length, 0);
+  const active = [];
+  const remove = window.morrow.on("compose:requestClose", value => active.push(value));
+  window.__morrowFixtureRequestComposeClose();
+  remove();
+  window.__morrowFixtureRequestComposeClose();
+  window.morrow.on("mail:emailsUpdated", assert.fail);
+  window.morrow.on("mail:syncStatus", value => active.push(value));
+  window.__morrowFixtureSyncStatus(1);
+  window.morrow.on("translate:update", value => active.push(value));
+  window.__morrowFixtureTranslateUpdate(2);
+  events.get("pagehide")();
+  window.__morrowFixtureTranslateUpdate(3);
+  assert.deepEqual(active, [undefined, 1, 2]);
+
+  const electron = {};
+  vm.runInNewContext(fs.readFileSync(path.join(root, "host/receipt-pdf-preview-preload.js"), "utf8"), {
+    require: () => ({
+      contextBridge: { exposeInMainWorld(name, api) { electron[name] = api; } },
+      ipcRenderer: { invoke(channel) { return channel; } },
+    }),
+  });
+  const receipt = load(receiptEntry, { smoke: true, reply: request => {
+    if (request.channel.endsWith(":bytes")) return { value: [37, 80, 68, 70] };
+    if (request.channel.endsWith(":ready")) return { value: true };
+    if (request.channel.endsWith(":save")) return { value: { error: "fixture" } };
+    return { value: null };
+  } });
+  assert.equal(receipt.window.morrow, undefined);
+  assert.equal(receipt.events.has("load"), false);
+  assert.equal(Object.isFrozen(receipt.window.receiptPdf), true);
+  assert.deepEqual(Object.keys(receipt.window.receiptPdf), Object.keys(electron.receiptPdf));
+  for (const [index, name] of Object.keys(electron.receiptPdf).entries()) {
+    const value = await receipt.window.receiptPdf[name]("ignored extra argument");
+    assert.deepEqual(receipt.calls[index], {
+      id: index + 1, operation: "invoke", channel: electron.receiptPdf[name](), payload: null,
+    });
+    if (name === "bytes") {
+      assert.equal(Object.prototype.toString.call(value), "[object Uint8Array]");
+      assert.deepEqual(Array.from(value), [37, 80, 68, 70]);
+    } else {
+      assert.deepEqual(value, { ready: true, save: { error: "fixture" }, cancel: null }[name]);
+    }
+  }
+  const smoke = load(entry, { smoke: true });
+  smoke.events.get("load")();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(smoke.calls, [{ id: 0, Ok: "ok" }]);
+  const smokeFile = name => fs.readFileSync(path.join(fixture, "src", name), "utf8");
+  new vm.Script(`(async () => { ${smokeFile("receipt-smoke.js")} })`);
+  new vm.Script(`(${smokeFile("receipt-smoke-window.js")})`);
+  console.log("Windows fixture preload contract passed");
+}
+
+function hasWebView2() {
+  if (process.env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER) return true;
+  const client = "\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+  return ["HKLM\\SOFTWARE\\WOW6432Node", "HKCU\\SOFTWARE"].some(key => {
+    const result = spawnSync("reg.exe", ["query", key + client, "/v", "pv"], { encoding: "utf8", timeout: 5_000 });
+    assert.ifError(result.error);
+    assert.ok(result.status === 0 || result.status === 1, "WebView2 registry query failed");
+    const version = result.stdout.match(/\bpv\s+REG_SZ\s+(\d+(?:\.\d+){3})/i)?.[1];
+    return result.status === 0 && !!version && version !== "0.0.0.0";
+  });
+}
+
+function checkWindows() {
+  assert.equal(process.platform, "win32", "Native WebView2 validation requires Windows");
+  const target = "x86_64-pc-windows-msvc";
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-rust-windows-"));
+  const env = { ...process.env, CARGO_TARGET_DIR: output };
+  const manifest = ["--locked", "--target", target, "--manifest-path", path.join(fixture, "Cargo.toml")];
+  const run = (command, args, timeout) => {
+    const result = spawnSync(command, args, { cwd: root, env, stdio: "inherit", timeout });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, [command, ...args].join(" "));
+  };
+  try {
+    run("cargo", ["test", ...manifest], 600_000);
+    run("cargo", ["build", ...manifest, "--bins"], 120_000);
+    if (hasWebView2()) {
+      run(path.join(output, target, "debug", "morrow-desktop-windows.exe"), [root, "--smoke"], 75_000);
+    } else {
+      console.log("WebView2 smoke skipped: Evergreen Runtime is unavailable");
+    }
+  } finally {
+    fs.rmSync(output, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+checkPreload().then(() => {
+  if (process.argv.includes("--windows")) checkWindows();
+}).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

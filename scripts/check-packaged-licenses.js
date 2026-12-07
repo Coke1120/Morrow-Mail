@@ -8,8 +8,8 @@ const root = path.join(__dirname, "..");
 
 function run(archive) {
   assert.ok(archive && fs.existsSync(archive), "Pass the packaged resources/app.asar path");
-  const read = name => asar.extractFile(archive, name);
-  const files = asar.listPackage(archive).map(name => name.replace(/^\//, ""));
+  const read = name => asar.extractFile(archive, path.normalize(name));
+  const files = asar.listPackage(archive).map(name => name.split(path.sep).join("/").replace(/^\//, ""));
   const bundled = new Set(["motion", "framer-motion", "motion-dom", "motion-utils"]);
   const packages = new Map();
   for (const file of files.filter(name => name.startsWith("node_modules/") && name.endsWith("/package.json"))) {

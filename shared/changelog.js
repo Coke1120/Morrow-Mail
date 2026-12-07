@@ -7,6 +7,10 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.0.0": [
+      "Switch the default desktop app on macOS ARM64 and Windows x64 to the native Rust runtime using system WebKit and WebView2.",
+      "Store mailbox secrets natively via macOS Keychain and Windows DPAPI, alongside the native local MCP adapter and updated installer packages.",
+    ],
     "1.0.11": [
       "Save reusable email content on the Templates page and insert it when composing a message.",
     ],

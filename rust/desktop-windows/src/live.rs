@@ -1,0 +1,1094 @@
+#![forbid(unsafe_code)]
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Component, Path, PathBuf},
+};
+
+use morrow_desktop_runtime::{
+    live_core::{
+        is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, ExternalUrlOutput,
+        LiveCore, MemorySandboxSecrets, PlatformEffects, RecoveryScan,
+    },
+    paths::{resolve as resolve_runtime_paths, Environment, Platform},
+};
+use morrow_ipc_dispatcher::session::WindowKey;
+#[cfg(windows)]
+use morrow_secrets_store::{DpapiStore, SecretKey, SecretStore, VaultRecord};
+use morrow_secrets_store::{
+    StoreError, StoreErrorKind, MEMORY_SERVICE, SERVICE as SECRETS_SERVICE,
+};
+use serde_json::{json, Value};
+
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub use morrow_desktop_runtime::live_core::{
+    receipt_render_script_blocked, WindowKind, LOCAL_LINK_UNAVAILABLE,
+};
+
+pub trait ClipboardSink {
+    fn write_text(&mut self, text: &str) -> Result<(), String>;
+    fn smoke_text(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryClipboardSink {
+    last_text: Option<String>,
+}
+
+impl ClipboardSink for MemoryClipboardSink {
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        self.last_text = Some(text.to_owned());
+        Ok(())
+    }
+
+    fn smoke_text(&self) -> Option<&str> {
+        self.last_text.as_deref()
+    }
+}
+
+pub trait ExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<(), String>;
+    fn is_native(&self) -> bool {
+        false
+    }
+    fn smoke_urls(&self) -> &[String] {
+        &[]
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryExternalUrlSink {
+    urls: Vec<String>,
+}
+
+impl ExternalUrlSink for MemoryExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        self.urls.push(url.to_owned());
+        Ok(())
+    }
+
+    fn smoke_urls(&self) -> &[String] {
+        &self.urls
+    }
+}
+
+pub trait ProtocolRegistrar {
+    fn ensure_registered(&mut self) -> Result<(), String>;
+}
+
+#[derive(Default)]
+pub struct NoopProtocolRegistrar;
+
+impl ProtocolRegistrar for NoopProtocolRegistrar {
+    fn ensure_registered(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct SandboxSecretStore {
+    memory: MemorySandboxSecrets,
+}
+
+impl SandboxSecretStore {
+    pub fn validate_isolated_dir(dir: &Path) -> Result<(), StoreError> {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let forbidden = PathBuf::from(local_app_data)
+                .join(SECRETS_SERVICE)
+                .join("secrets");
+            if dir == forbidden || dir.starts_with(&forbidden) {
+                return Err(StoreError::new(
+                    StoreErrorKind::UnsafePath,
+                    "Sandboxed launcher cannot access default user secrets directory",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "mode": "memory",
+            "sandboxed": true,
+            "defaultAppDataSecretsForbidden": true,
+            "legacyDpapiReadOnly": true,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProfileMode {
+    SandboxedTemp,
+    DefaultUser,
+}
+
+fn env_secrets_is_memory() -> bool {
+    std::env::var("MORROW_MAIL_SECRETS").is_ok_and(|value| value.trim() == "memory")
+}
+
+enum WindowsSecrets {
+    Memory(SandboxSecretStore),
+    #[cfg(windows)]
+    Dpapi(DpapiStore),
+}
+
+pub struct WindowsEffects {
+    profile_mode: ProfileMode,
+    sandboxed_effects: bool,
+    clipboard: Box<dyn ClipboardSink>,
+    external_urls: Box<dyn ExternalUrlSink>,
+    protocol_registrar: Box<dyn ProtocolRegistrar>,
+    secrets: WindowsSecrets,
+}
+
+impl Default for WindowsEffects {
+    fn default() -> Self {
+        Self {
+            profile_mode: ProfileMode::SandboxedTemp,
+            sandboxed_effects: true,
+            clipboard: Box::new(MemoryClipboardSink::default()),
+            external_urls: Box::new(MemoryExternalUrlSink::default()),
+            protocol_registrar: Box::new(NoopProtocolRegistrar),
+            secrets: WindowsSecrets::Memory(SandboxSecretStore::default()),
+        }
+    }
+}
+
+impl WindowsEffects {
+    fn new_with_options(profile_mode: ProfileMode, smoke: bool) -> io::Result<Self> {
+        Self::new_with_options_and_memory(profile_mode, smoke, env_secrets_is_memory())
+    }
+
+    fn new_with_options_and_memory(
+        profile_mode: ProfileMode,
+        smoke: bool,
+        force_memory: bool,
+    ) -> io::Result<Self> {
+        let use_memory = profile_mode == ProfileMode::SandboxedTemp || smoke || force_memory;
+        let secrets = if use_memory {
+            WindowsSecrets::Memory(SandboxSecretStore::default())
+        } else {
+            #[cfg(windows)]
+            {
+                let dir = DpapiStore::default_dir()
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+                let store = DpapiStore::open_or_create(dir, SECRETS_SERVICE)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+                WindowsSecrets::Dpapi(store)
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Windows DPAPI secrets require Windows",
+                ));
+            }
+        };
+        Ok(Self {
+            profile_mode,
+            sandboxed_effects: use_memory,
+            clipboard: Box::new(MemoryClipboardSink::default()),
+            external_urls: Box::new(MemoryExternalUrlSink::default()),
+            protocol_registrar: Box::new(NoopProtocolRegistrar),
+            secrets,
+        })
+    }
+}
+
+impl PlatformEffects for WindowsEffects {
+    fn platform_tag(&self) -> &'static str {
+        "win32"
+    }
+
+    fn update_nonce_prefix(&self) -> &'static str {
+        "win-upd"
+    }
+
+    fn manual_update_message(&self) -> &'static str {
+        "Sandbox updater cannot open external browsers. Use a verified manual release installation."
+    }
+
+    fn write_clipboard(&mut self, text: &str) -> Result<ClipboardOutput, String> {
+        self.clipboard.write_text(text)?;
+        Ok(ClipboardOutput::InMemory)
+    }
+
+    fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.clipboard.smoke_text()
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
+        self.external_urls.open_url(validated)?;
+        if self.external_urls.is_native() {
+            Ok(ExternalUrlOutput::Launched)
+        } else {
+            Ok(ExternalUrlOutput::Recorded)
+        }
+    }
+
+    fn smoke_external_urls(&self) -> &[String] {
+        self.external_urls.smoke_urls()
+    }
+
+    fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+        let dir = match self.profile_mode {
+            ProfileMode::SandboxedTemp => validate_profile_dir(directory)?,
+            ProfileMode::DefaultUser => validate_and_create_default_profile_dir(directory)?,
+        };
+        if matches!(self.secrets, WindowsSecrets::Memory(_)) {
+            SandboxSecretStore::validate_isolated_dir(&dir)
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+        }
+        Ok(dir)
+    }
+
+    fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+        open_regular_profile_file(directory, filename)
+    }
+
+    fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+        match &self.secrets {
+            WindowsSecrets::Memory(store) => store.memory.get_raw(account),
+            #[cfg(windows)]
+            WindowsSecrets::Dpapi(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store
+                    .get(&key)
+                    .map(|opt| opt.map(|rec| rec.as_storage().to_owned()))
+                    .map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+        match &mut self.secrets {
+            WindowsSecrets::Memory(store) => store.memory.set_raw(account, secret_json),
+            #[cfg(windows)]
+            WindowsSecrets::Dpapi(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store
+                    .set(&key, &VaultRecord::from_storage(secret_json.to_owned()))
+                    .map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+        match &mut self.secrets {
+            WindowsSecrets::Memory(store) => store.memory.delete_raw(account),
+            #[cfg(windows)]
+            WindowsSecrets::Dpapi(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store.delete(&key).map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    fn secrets_service(&self) -> &str {
+        match &self.secrets {
+            WindowsSecrets::Memory(_) => MEMORY_SERVICE,
+            #[cfg(windows)]
+            WindowsSecrets::Dpapi(store) => store.service(),
+        }
+    }
+
+    fn secrets_status(&self) -> Value {
+        match &self.secrets {
+            WindowsSecrets::Memory(store) => store.status(),
+            #[cfg(windows)]
+            WindowsSecrets::Dpapi(_) => json!({
+                "mode": "dpapi",
+                "sandboxed": false,
+                "defaultAppDataSecretsForbidden": false,
+                "legacyDpapiReadOnly": true,
+            }),
+        }
+    }
+
+    fn startup_recovery(&self, directory: &Path) -> RecoveryScan {
+        let clean = strip_windows_verbatim(
+            fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf()),
+        );
+        scan_startup_recovery(&clean, self.platform_tag())
+    }
+
+    fn ensure_protocol_registered(&mut self) -> Result<(), String> {
+        self.protocol_registrar.ensure_registered()
+    }
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if !raw.starts_with("UNC\\") {
+            return PathBuf::from(raw);
+        }
+    }
+    path
+}
+
+fn validate_profile_dir(directory: &Path) -> io::Result<PathBuf> {
+    let temp: PathBuf = std::env::temp_dir().components().collect();
+    let temp_canon = fs::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
+    let temp_canon_plain = strip_windows_verbatim(temp_canon.clone());
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--live-profile requires an existing morrow-dev-profile-* direct child of the OS temporary directory",
+        )
+    };
+    if directory
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    let name = [
+        temp.as_path(),
+        temp_canon.as_path(),
+        temp_canon_plain.as_path(),
+    ]
+    .into_iter()
+    .find_map(|base| {
+        let mut parts = directory.strip_prefix(base).ok()?.components();
+        match (parts.next(), parts.next()) {
+            (Some(Component::Normal(name)), None) if base.is_absolute() => name.to_str(),
+            _ => None,
+        }
+    })
+    .ok_or_else(invalid)?;
+    if !name
+        .strip_prefix("morrow-dev-profile-")
+        .is_some_and(|suffix| !suffix.is_empty())
+        || name.contains(['\0', ':'])
+        || name.ends_with(['.', ' '])
+    {
+        return Err(invalid());
+    }
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid());
+        }
+    }
+    Ok(directory.to_path_buf())
+}
+
+#[cfg(windows)]
+fn open_regular_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
+    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
+    use cap_std::fs::{Dir, MetadataExt as _, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    if !is_allowed_readable_file(filename) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid profile file",
+        ));
+    }
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(directory)?;
+    let dir_meta = dir_file.metadata()?;
+    if !dir_meta.is_dir() || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Live profile requires a regular directory without reparse points",
+        ));
+    }
+    let dir = Dir::from_std_file(dir_file);
+    let file = dir.open_with(
+        filename,
+        CapOpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .follow(FollowSymlinks::No)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+    )?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.nlink() != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Live profile requires a regular file without extra links",
+        ));
+    }
+    Ok(file.into_std())
+}
+
+#[cfg(not(windows))]
+fn open_regular_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
+    if !is_allowed_readable_file(filename) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid profile file",
+        ));
+    }
+    let dir_meta = fs::symlink_metadata(directory)?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Live profile requires a regular directory without links",
+        ));
+    }
+    let path = directory.join(filename);
+    let link_meta = fs::symlink_metadata(&path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Live profile requires a regular file without extra links",
+        ));
+    }
+    let file = OpenOptions::new().read(true).open(&path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    let extra_links = {
+        use std::os::unix::fs::MetadataExt as _;
+        metadata.nlink() != 1
+    };
+    #[cfg(not(unix))]
+    let extra_links = false;
+    if !metadata.is_file() || extra_links {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Live profile requires a regular file without extra links",
+        ));
+    }
+    Ok(file)
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resolve_default_profile_dir() -> io::Result<PathBuf> {
+    let user_data = std::env::var("MORROW_USER_DATA").ok();
+    let mail_dir = std::env::var("MORROW_MAIL_DIR").ok();
+    let ai_config_dir = std::env::var("MORROW_AI_CONFIG_DIR").ok();
+    let portable_dir = std::env::var("PORTABLE_EXECUTABLE_DIR").ok();
+    let appdata = std::env::var("APPDATA").ok();
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok();
+    resolve_default_profile_dir_from(
+        Platform::Win32,
+        home.as_deref(),
+        appdata.as_deref(),
+        portable_dir.as_deref(),
+        user_data.as_deref(),
+        mail_dir.as_deref(),
+        ai_config_dir.as_deref(),
+    )
+}
+
+fn trim_ecmascript(text: &str) -> &str {
+    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}')
+}
+
+fn resolve_default_profile_dir_from(
+    platform: Platform,
+    home: Option<&str>,
+    appdata: Option<&str>,
+    portable_dir: Option<&str>,
+    morrow_user_data: Option<&str>,
+    morrow_mail_dir: Option<&str>,
+    morrow_ai_config_dir: Option<&str>,
+) -> io::Result<PathBuf> {
+    let env = Environment {
+        morrow_user_data,
+        morrow_mail_dir,
+        morrow_ai_config_dir,
+        appdata,
+    };
+    let has_env_override = [morrow_user_data, morrow_mail_dir, morrow_ai_config_dir]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_empty())
+        .is_some_and(|v| !trim_ecmascript(v).is_empty());
+    if has_env_override {
+        let resolved = resolve_runtime_paths(platform, "", &env, None, None);
+        return Ok(PathBuf::from(resolved.user_data));
+    }
+    if let Some(portable_root) = portable_dir.map(trim_ecmascript).filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(portable_root).join("morrow-portable-data");
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Portable data directory must be a regular directory without reparse points",
+                    ));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let appdata_trimmed = appdata.map(trim_ecmascript).unwrap_or("");
+    let home_trimmed = home.map(trim_ecmascript).unwrap_or("");
+    if appdata_trimmed.is_empty() && home_trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Missing APPDATA and USERPROFILE for Morrow Mail profile",
+        ));
+    }
+    let resolved = resolve_runtime_paths(platform, home_trimmed, &env, None, None);
+    Ok(PathBuf::from(resolved.user_data))
+}
+
+fn validate_and_create_default_profile_dir(directory: &Path) -> io::Result<PathBuf> {
+    let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    if directory.as_os_str().is_empty()
+        || !directory.is_absolute()
+        || directory
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(invalid(
+            "Default profile requires an absolute path without relative traversal",
+        ));
+    }
+    let mut prefix = PathBuf::new();
+    for component in directory.components() {
+        prefix.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        #[cfg(unix)]
+        if prefix == Path::new("/var") || prefix == Path::new("/tmp") {
+            continue;
+        }
+        if let Component::Normal(part) = component {
+            if let Some(name) = part.to_str() {
+                if name.contains('\0') || name.ends_with(['.', ' ']) {
+                    return Err(invalid("Invalid profile path component"));
+                }
+            }
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
+                    return Err(invalid(
+                        "Profile path cannot traverse symlinks, reparse points, or non-directory entries",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&prefix) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))?;
+                        }
+                    }
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => return Err(create_err),
+                }
+                let meta = fs::symlink_metadata(&prefix)?;
+                if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
+                    return Err(invalid(
+                        "Profile path cannot traverse symlinks, reparse points, or non-directory entries",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        return Err(invalid(
+            "Profile path must be a regular directory without symlinks or reparse points",
+        ));
+    }
+    Ok(directory.to_path_buf())
+}
+
+pub struct LiveProfile {
+    core: LiveCore<WindowsEffects>,
+}
+
+impl LiveProfile {
+    pub fn new(directory: PathBuf) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new(
+                directory,
+                WindowsEffects::new_with_options(ProfileMode::SandboxedTemp, true)?,
+            )?,
+        })
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn new_default(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new(
+                directory,
+                WindowsEffects::new_with_options(ProfileMode::DefaultUser, smoke)?,
+            )?,
+        })
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn directory(&self) -> &Path {
+        self.core.directory()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_sandboxed_effects(&self) -> bool {
+        self.core.effects.sandboxed_effects
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_clipboard_sink(&mut self, sink: Box<dyn ClipboardSink>) {
+        self.core.effects.clipboard = sink;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_protocol_registrar(&mut self, registrar: Box<dyn ProtocolRegistrar>) {
+        self.core.effects.protocol_registrar = registrar;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.core.smoke_clipboard_text()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_external_url_sink(&mut self, sink: Box<dyn ExternalUrlSink>) {
+        self.core.effects.external_urls = sink;
+    }
+
+    #[cfg(test)]
+    pub fn smoke_external_urls(&self) -> &[String] {
+        self.core.smoke_external_urls()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn last_link_notice(&self) -> Option<&str> {
+        self.core.last_link_notice()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn sandbox_status(&self) -> Value {
+        self.core.sandbox_status()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn seed_smoke_update_ready(&mut self, version: &str) {
+        self.core.seed_smoke_update_ready(version);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn counts(&self) -> usize {
+        self.core.counts()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn close_reader(&mut self) {
+        self.core.close_reader();
+        self.core.session.close_window(WindowKey::Reader(1));
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn place_window(
+        &self,
+        kind: WindowKind,
+        width: f64,
+        height: f64,
+        displays: &Value,
+    ) -> Value {
+        self.core.place_window(kind, width, height, displays)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn save_window_state(&self, kind: WindowKind, patch: &Value) -> Value {
+        self.core.save_window_state(kind, patch)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn prepare_receipt_pdf(
+        &mut self,
+        account_id: &str,
+        email_id: &str,
+        presentation: &str,
+    ) -> Value {
+        self.core
+            .prepare_receipt_pdf(account_id, email_id, presentation)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn start_receipt_preview(&mut self, byte_len: usize) -> Value {
+        self.core.start_receipt_preview(byte_len)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn cancel_receipt_preview(&mut self) {
+        self.core.cancel_receipt_preview();
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn reply_for_key(&mut self, key: WindowKey, body: &Value) -> Value {
+        self.core.reply_for_key(key, body)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn drain_all_events(&mut self) -> Vec<(WindowKey, Vec<Value>)> {
+        self.core.session.drain_all()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn close_window(&mut self, key: WindowKey) -> bool {
+        self.core.session.close_window(key)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn open_local_message_link(&mut self, link: Option<&str>) -> Result<Value, &'static str> {
+        self.core.open_local_message_link(link)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morrow_desktop_runtime::live_core::MAIL_DB;
+    use rusqlite::Connection;
+    use std::io::Write;
+
+    fn temp_profile() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap()
+    }
+
+    #[test]
+    fn windows_protocol_registration_preserves_external_handlers() {
+        use crate::windows_protocol::{
+            register_message_link_protocol, ProtocolRegistry, RegistryHive,
+            PROTOCOL_COMMAND_SUBKEY, PROTOCOL_REGISTER_ERROR, PROTOCOL_SUBKEY,
+        };
+
+        #[derive(Default)]
+        struct MockRegistry {
+            hkcu_cmd: Option<String>,
+            hkcu_url_proto: bool,
+            hklm_cmd: Option<String>,
+            writes: usize,
+        }
+
+        impl ProtocolRegistry for MockRegistry {
+            fn read_default_string(
+                &self,
+                hive: RegistryHive,
+                subkey: &str,
+            ) -> Result<Option<String>, String> {
+                if subkey != PROTOCOL_COMMAND_SUBKEY {
+                    return Ok(None);
+                }
+                Ok(match hive {
+                    RegistryHive::CurrentUser => self.hkcu_cmd.clone(),
+                    RegistryHive::LocalMachine => self.hklm_cmd.clone(),
+                })
+            }
+
+            fn has_url_protocol(&self, hive: RegistryHive, subkey: &str) -> Result<bool, String> {
+                Ok(hive == RegistryHive::CurrentUser
+                    && subkey == PROTOCOL_SUBKEY
+                    && self.hkcu_url_proto)
+            }
+
+            fn write_protocol_handler(
+                &mut self,
+                _protocol_subkey: &str,
+                _command_subkey: &str,
+                _description: &str,
+                command: &str,
+            ) -> Result<(), String> {
+                self.hkcu_cmd = Some(command.to_owned());
+                self.hkcu_url_proto = true;
+                self.writes += 1;
+                Ok(())
+            }
+        }
+
+        let our_exe = Path::new(r"C:\Apps\MorrowMail\morrow-desktop-windows.exe");
+        let mut reg = MockRegistry::default();
+        assert_eq!(
+            register_message_link_protocol(&mut reg, our_exe, None),
+            Ok(())
+        );
+        let mut ext = MockRegistry {
+            hkcu_cmd: Some(r#""C:\OtherApp\other.exe" "%1""#.to_owned()),
+            hkcu_url_proto: true,
+            ..MockRegistry::default()
+        };
+        assert_eq!(
+            register_message_link_protocol(&mut ext, our_exe, None),
+            Err(PROTOCOL_REGISTER_ERROR)
+        );
+    }
+
+    #[test]
+    fn single_instance_lock_and_loopback_bearer_handoff() {
+        use crate::single_instance::{
+            acquire_or_handoff, extract_message_link_args, AcquireOutcome, HANDOFF_FILE,
+        };
+        use std::io::{BufRead, BufReader};
+        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let dir = temp_profile();
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(Mutex::new(tx));
+        let guard = match acquire_or_handoff(dir.path(), &[], move |args| {
+            let _ = tx.lock().unwrap().send(args);
+        })
+        .unwrap()
+        {
+            AcquireOutcome::Primary(guard) => guard,
+            AcquireOutcome::SecondaryForwarded => panic!("expected primary"),
+        };
+
+        let mut bad_stream = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, guard.port())),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        bad_stream
+            .write_all(b"{\"token\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"args\":[\"morrow-message://open/v1/abc\"]}\n")
+            .unwrap();
+        let mut resp = String::new();
+        BufReader::new(bad_stream).read_line(&mut resp).unwrap();
+        assert_eq!(resp.trim(), "ERR");
+        assert!(rx.try_recv().is_err());
+
+        let link = "morrow-message://open/v1/abc";
+        let outcome = acquire_or_handoff(dir.path(), &[link.to_owned()], |_| {
+            panic!("secondary should not start listener")
+        })
+        .unwrap();
+        assert!(matches!(outcome, AcquireOutcome::SecondaryForwarded));
+        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            extract_message_link_args(&received),
+            Some(Some(link.to_owned()))
+        );
+        drop(guard);
+        assert!(!dir.path().join(HANDOFF_FILE).exists());
+    }
+
+    #[test]
+    fn windows_live_adapter_wires_shared_core_and_journal_recovery() {
+        let dir = temp_profile();
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);",
+        )
+        .unwrap();
+        let live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        assert_eq!(live.sandbox_status()["secrets"]["mode"], "memory");
+        assert_eq!(live.sandbox_status()["updater"]["platform"], "win32");
+    }
+
+    #[test]
+    fn windows_external_url_fence_records_valid_urls_in_memory_without_spawning() {
+        let dir = temp_profile();
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);",
+        )
+        .unwrap();
+        let mut live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        let mut effects = WindowsEffects::default();
+        assert_eq!(
+            effects.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(effects.open_external_url("javascript:alert(1)").is_err());
+        assert!(effects.open_external_url("http://example.com/bad").is_err());
+        assert_eq!(
+            effects.smoke_external_urls(),
+            ["https://accounts.google.com/o/oauth2/auth"]
+        );
+        live.set_external_url_sink(Box::new(MemoryExternalUrlSink::default()));
+        assert!(live.smoke_external_urls().is_empty());
+
+        struct NativeMockSink(Vec<String>);
+        impl ExternalUrlSink for NativeMockSink {
+            fn open_url(&mut self, url: &str) -> Result<(), String> {
+                if !url.starts_with("https://") {
+                    return Err("https required".to_owned());
+                }
+                self.0.push(url.to_owned());
+                Ok(())
+            }
+            fn is_native(&self) -> bool {
+                true
+            }
+        }
+        effects.external_urls = Box::new(NativeMockSink(Vec::new()));
+        assert!(effects
+            .open_external_url("http://127.0.0.1:4321/callback?code=1")
+            .is_err());
+        assert_eq!(
+            effects.open_external_url("https://auth.openai.com/oauth/authorize"),
+            Ok(ExternalUrlOutput::Launched)
+        );
+    }
+
+    #[test]
+    fn windows_default_profile_dir_resolution_and_portable_precedence() {
+        let portable_host = temp_profile();
+        let portable_data = portable_host.path().join("morrow-portable-data");
+        let portable_str = portable_host.path().to_str().unwrap();
+
+        // When morrow-portable-data is absent, falls back to APPDATA\Morrow Mail.
+        let fallback = resolve_default_profile_dir_from(
+            Platform::Win32,
+            Some(r"C:\Users\Alice"),
+            Some(r"C:\Users\Alice\AppData\Roaming"),
+            Some(portable_str),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback,
+            PathBuf::from(r"C:\Users\Alice\AppData\Roaming\Morrow Mail")
+        );
+
+        // When morrow-portable-data exists as a real directory, it takes precedence over APPDATA.
+        fs::create_dir(&portable_data).unwrap();
+        let portable = resolve_default_profile_dir_from(
+            Platform::Win32,
+            Some(r"C:\Users\Alice"),
+            Some(r"C:\Users\Alice\AppData\Roaming"),
+            Some(portable_str),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(portable, portable_data);
+
+        // Explicit MORROW_USER_DATA overrides portable and APPDATA.
+        let explicit = resolve_default_profile_dir_from(
+            Platform::Win32,
+            Some(r"C:\Users\Alice"),
+            Some(r"C:\Users\Alice\AppData\Roaming"),
+            Some(portable_str),
+            Some("  D:\\CustomMorrow  "),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit, PathBuf::from(r"D:\CustomMorrow"));
+
+        // Safe default directory creation rejects symlinks and relative paths.
+        let nested = portable_host.path().join("nested").join("Morrow Mail");
+        assert_eq!(
+            validate_and_create_default_profile_dir(&nested).unwrap(),
+            nested
+        );
+        assert!(validate_and_create_default_profile_dir(Path::new("relative\\dir")).is_err());
+
+        #[cfg(unix)]
+        {
+            let linked = portable_host.path().join("linked-dir");
+            std::os::unix::fs::symlink(&nested, &linked).unwrap();
+            assert!(validate_and_create_default_profile_dir(&linked).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_secrets_fence_enforces_memory_sandbox_in_smoke_and_sandboxed_modes() {
+        let sandboxed =
+            WindowsEffects::new_with_options(ProfileMode::SandboxedTemp, false).unwrap();
+        assert_eq!(sandboxed.secrets_status()["mode"], "memory");
+        assert_eq!(sandboxed.secrets_status()["sandboxed"], true);
+        assert_eq!(
+            sandboxed.secrets_status()["defaultAppDataSecretsForbidden"],
+            true
+        );
+
+        let default_smoke =
+            WindowsEffects::new_with_options(ProfileMode::DefaultUser, true).unwrap();
+        assert_eq!(default_smoke.secrets_status()["mode"], "memory");
+        assert_eq!(default_smoke.secrets_status()["sandboxed"], true);
+
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let forbidden = PathBuf::from(local_app_data)
+                .join(SECRETS_SERVICE)
+                .join("secrets");
+            assert!(SandboxSecretStore::validate_isolated_dir(&forbidden).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_sandboxed_and_memory_secrets_fence_blocks_native_effects() {
+        let temp = temp_profile();
+        let live = LiveProfile::new(temp.path().to_path_buf()).unwrap();
+        assert!(live.is_sandboxed_effects());
+
+        let mut sandboxed =
+            WindowsEffects::new_with_options_and_memory(ProfileMode::SandboxedTemp, false, false)
+                .unwrap();
+        assert!(sandboxed.sandboxed_effects);
+        assert_eq!(
+            sandboxed.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(matches!(
+            sandboxed.write_clipboard("sandboxed-win"),
+            Ok(ClipboardOutput::InMemory)
+        ));
+
+        let mut mem_default =
+            WindowsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, true)
+                .unwrap();
+        assert!(mem_default.sandboxed_effects);
+        assert_eq!(
+            mem_default.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(matches!(
+            mem_default.write_clipboard("memory-win"),
+            Ok(ClipboardOutput::InMemory)
+        ));
+    }
+}

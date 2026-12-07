@@ -1,0 +1,1066 @@
+use crate::redacted_diag::{RedactedError, SafeErrorCode, SafeOp};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const EXPIRY_MARGIN_MS: i64 = 60_000;
+pub const MIN_PKCE_VERIFIER_LEN: usize = 43;
+pub const MAX_PKCE_VERIFIER_LEN: usize = 128;
+pub const MIN_STATE_LEN: usize = 22;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Google,
+    Microsoft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Purpose {
+    Imap,
+    Organize,
+    Calendar,
+    Rules,
+    Vacation,
+    Bundle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceTarget {
+    GoogleMail,
+    GoogleCalendar,
+    MicrosoftOutlook,
+    MicrosoftGraph,
+}
+
+pub fn redirect_path(provider: Provider, purpose: Purpose) -> &'static str {
+    match (provider, purpose) {
+        (Provider::Google, Purpose::Calendar) => "/api/calendar-oauth/google/callback",
+        (Provider::Google, _) => "/api/oauth/google/callback",
+        (Provider::Microsoft, Purpose::Calendar) => "/api/calendar-oauth/microsoft/callback",
+        (Provider::Microsoft, _) => "/api/oauth/microsoft/callback",
+    }
+}
+
+pub fn all_redirect_paths() -> [&'static str; 4] {
+    [
+        "/api/oauth/google/callback",
+        "/api/oauth/microsoft/callback",
+        "/api/calendar-oauth/google/callback",
+        "/api/calendar-oauth/microsoft/callback",
+    ]
+}
+
+pub fn is_valid_redirect_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/oauth/google/callback"
+            | "/api/oauth/microsoft/callback"
+            | "/api/calendar-oauth/google/callback"
+            | "/api/calendar-oauth/microsoft/callback"
+    )
+}
+
+pub fn redirect_uri(port: u16, provider: Provider, purpose: Purpose) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    Some(format!(
+        "http://localhost:{port}{}",
+        redirect_path(provider, purpose)
+    ))
+}
+
+pub fn secret_slot_id(account_id: &str, provider: Provider, purpose: Purpose) -> String {
+    match (provider, purpose) {
+        (Provider::Google, Purpose::Calendar) => format!("{account_id}:calendar"),
+        (Provider::Google, _) => account_id.to_owned(),
+        (Provider::Microsoft, Purpose::Imap) => account_id.to_owned(),
+        (Provider::Microsoft, _) => format!("{account_id}:bundle"),
+    }
+}
+
+pub fn target_for_slot(slot_id: &str, provider: Provider) -> ResourceTarget {
+    match provider {
+        Provider::Google => {
+            if slot_id.ends_with(":calendar") {
+                ResourceTarget::GoogleCalendar
+            } else {
+                ResourceTarget::GoogleMail
+            }
+        }
+        Provider::Microsoft => {
+            if slot_id.ends_with(":bundle") {
+                ResourceTarget::MicrosoftGraph
+            } else {
+                ResourceTarget::MicrosoftOutlook
+            }
+        }
+    }
+}
+
+pub fn validate_pkce_verifier(verifier: &str) -> Result<(), RedactedError> {
+    let valid_len = (MIN_PKCE_VERIFIER_LEN..=MAX_PKCE_VERIFIER_LEN).contains(&verifier.len());
+    let valid_chars = verifier
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'));
+    if !valid_len || !valid_chars {
+        return Err(RedactedError::new(
+            SafeErrorCode::Invalid,
+            SafeOp::OAuthAuthorize,
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_state(state: &str) -> Result<(), RedactedError> {
+    let valid_chars = state
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if state.len() < MIN_STATE_LEN || !valid_chars {
+        return Err(RedactedError::new(
+            SafeErrorCode::Invalid,
+            SafeOp::OAuthAuthorize,
+        ));
+    }
+    Ok(())
+}
+
+pub fn pkce_challenge(verifier: &str) -> Result<String, RedactedError> {
+    validate_pkce_verifier(verifier)?;
+    Ok(base64url_encode(&sha256(verifier.as_bytes())))
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn default_scopes(provider: Provider, purpose: Purpose) -> &'static str {
+    match (provider, purpose) {
+        (Provider::Google, Purpose::Calendar) => {
+            "openid email https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events"
+        }
+        (Provider::Google, _) => {
+            "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic"
+        }
+        (Provider::Microsoft, Purpose::Imap) => {
+            "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+        }
+        (Provider::Microsoft, _) => {
+            "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite MailboxSettings.ReadWrite Mail.Read"
+        }
+    }
+}
+
+pub fn assert_microsoft_resource_scopes(scopes: &str) -> Result<(), RedactedError> {
+    let tokens: Vec<&str> = scopes
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_outlook = tokens.iter().any(|s| {
+        s.to_ascii_lowercase()
+            .starts_with("https://outlook.office.com/")
+            || s.eq_ignore_ascii_case("IMAP.AccessAsUser.All")
+            || s.eq_ignore_ascii_case("SMTP.Send")
+    });
+    let has_graph = tokens.iter().any(|s| {
+        !s.to_ascii_lowercase()
+            .starts_with("https://outlook.office.com/")
+            && !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "imap.accessasuser.all"
+                    | "smtp.send"
+                    | "offline_access"
+                    | "openid"
+                    | "profile"
+                    | "email"
+            )
+    });
+    if has_outlook && has_graph {
+        return Err(RedactedError::new(
+            SafeErrorCode::MixedMicrosoftResource,
+            SafeOp::OAuthExchange,
+        ));
+    }
+    Ok(())
+}
+
+/// Inspects an unverified JWT `aud` claim without failing on opaque tokens.
+pub fn jwt_audience(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = base64url_decode(payload_b64)?;
+    let payload: Value = serde_json::from_slice(&decoded).ok()?;
+    payload
+        .get("aud")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+pub fn assert_microsoft_token_usage(
+    slot_id: &str,
+    requested_target: ResourceTarget,
+    access_token: &str,
+) -> Result<(), RedactedError> {
+    let slot_target = target_for_slot(slot_id, Provider::Microsoft);
+    if slot_target != requested_target {
+        return Err(RedactedError::new(
+            SafeErrorCode::ResourceIsolationViolation,
+            SafeOp::OAuthExchange,
+        ));
+    }
+    if let Some(aud) = jwt_audience(access_token) {
+        let lower = aud.to_ascii_lowercase();
+        let is_outlook_aud = lower.starts_with("https://outlook.office.com")
+            || lower.starts_with("https://outlook.office365.com");
+        let is_graph_aud = lower.starts_with("https://graph.microsoft.com")
+            || lower == "00000003-0000-0000-c000-000000000000";
+        match requested_target {
+            ResourceTarget::MicrosoftOutlook if is_graph_aud => {
+                return Err(RedactedError::new(
+                    SafeErrorCode::AudienceMismatch,
+                    SafeOp::OAuthExchange,
+                ));
+            }
+            ResourceTarget::MicrosoftGraph if is_outlook_aud => {
+                return Err(RedactedError::new(
+                    SafeErrorCode::AudienceMismatch,
+                    SafeOp::OAuthExchange,
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_google_client_id(
+    grant_client_id: Option<&str>,
+    configured_client_id: Option<&str>,
+) -> Result<(), RedactedError> {
+    let Some(configured) = configured_client_id.filter(|id| !id.is_empty()) else {
+        return Err(
+            RedactedError::new(SafeErrorCode::OauthNotReady, SafeOp::OAuthRefresh).retryable(true),
+        );
+    };
+    let Some(grant) = grant_client_id.filter(|id| !id.is_empty()) else {
+        return Err(RedactedError::new(
+            SafeErrorCode::GoogleClientChanged,
+            SafeOp::OAuthRefresh,
+        ));
+    };
+    if grant != configured {
+        return Err(RedactedError::new(
+            SafeErrorCode::GoogleClientChanged,
+            SafeOp::OAuthRefresh,
+        ));
+    }
+    Ok(())
+}
+
+/// Main-process single lease protecting Google client import/clear and OAuth authorization.
+#[derive(Debug, Default, Clone)]
+pub struct GoogleClientLease {
+    active: Arc<Mutex<bool>>,
+}
+
+#[derive(Debug)]
+pub struct GoogleClientLeaseGuard {
+    active: Arc<Mutex<bool>>,
+}
+
+impl Drop for GoogleClientLeaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = false;
+        }
+    }
+}
+
+impl GoogleClientLease {
+    pub fn acquire(&self) -> Result<GoogleClientLeaseGuard, RedactedError> {
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| RedactedError::new(SafeErrorCode::Conflict, SafeOp::OAuthAuthorize))?;
+        if *guard {
+            return Err(RedactedError::new(
+                SafeErrorCode::Conflict,
+                SafeOp::OAuthAuthorize,
+            ));
+        }
+        *guard = true;
+        Ok(GoogleClientLeaseGuard {
+            active: Arc::clone(&self.active),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredOAuthGrant {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at_ms: i64,
+    pub granted_scopes: String,
+    #[serde(default)]
+    pub google_client_id: Option<String>,
+}
+
+impl std::fmt::Debug for StoredOAuthGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredOAuthGrant")
+            .field("has_access_token", &(!self.access_token.is_empty()))
+            .field("has_refresh_token", &(!self.refresh_token.is_empty()))
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("granted_scopes", &self.granted_scopes)
+            .field("google_client_id", &self.google_client_id)
+            .finish()
+    }
+}
+
+impl StoredOAuthGrant {
+    pub fn needs_refresh(&self, now_ms: i64) -> bool {
+        now_ms.saturating_add(EXPIRY_MARGIN_MS) >= self.expires_at_ms
+    }
+
+    pub fn apply_refresh(
+        &self,
+        new_access_token: String,
+        new_refresh_token: Option<String>,
+        expires_in_secs: i64,
+        granted_scopes: Option<String>,
+        now_ms: i64,
+    ) -> Result<Self, RedactedError> {
+        if new_access_token.is_empty() {
+            return Err(RedactedError::new(
+                SafeErrorCode::OauthRefreshResponse,
+                SafeOp::OAuthRefresh,
+            )
+            .retryable(true));
+        }
+        let refresh_token = new_refresh_token
+            .filter(|rt| !rt.is_empty())
+            .unwrap_or_else(|| self.refresh_token.clone());
+        let scopes = granted_scopes
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.granted_scopes.clone());
+        Ok(Self {
+            access_token: new_access_token,
+            refresh_token,
+            expires_at_ms: now_ms.saturating_add(expires_in_secs.max(1).saturating_mul(1000)),
+            granted_scopes: scopes,
+            google_client_id: self.google_client_id.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AuthorizeUrlRequest<'a> {
+    pub base_authorize_url: &'a str,
+    pub provider: Provider,
+    pub purpose: Purpose,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub state: &'a str,
+    pub verifier: &'a str,
+    pub login_hint: Option<&'a str>,
+}
+
+pub fn build_authorize_url(req: &AuthorizeUrlRequest<'_>) -> Result<String, RedactedError> {
+    validate_state(req.state)?;
+    let challenge = pkce_challenge(req.verifier)?;
+    let scopes = default_scopes(req.provider, req.purpose);
+    assert_microsoft_resource_scopes(scopes)?;
+    if req.client_id.is_empty() || req.redirect_uri.is_empty() {
+        return Err(RedactedError::new(
+            SafeErrorCode::Invalid,
+            SafeOp::OAuthAuthorize,
+        ));
+    }
+    let mut params = vec![
+        ("client_id", req.client_id.to_owned()),
+        ("redirect_uri", req.redirect_uri.to_owned()),
+        ("response_type", "code".to_owned()),
+        ("scope", scopes.to_owned()),
+        ("state", req.state.to_owned()),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256".to_owned()),
+    ];
+    match req.provider {
+        Provider::Google => {
+            params.push(("access_type", "offline".to_owned()));
+            params.push(("prompt", "consent".to_owned()));
+            params.push(("include_granted_scopes", "false".to_owned()));
+        }
+        Provider::Microsoft => {
+            if let Some(hint) = req.login_hint.filter(|h| !h.is_empty()) {
+                params.push(("login_hint", hint.to_owned()));
+            } else if req.purpose == Purpose::Imap {
+                params.push(("prompt", "select_account".to_owned()));
+            }
+        }
+    }
+    let sep = if req.base_authorize_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    let query = form_urlencoded(&params);
+    Ok(format!("{}{sep}{query}", req.base_authorize_url))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallbackResult {
+    pub code: String,
+    pub ignored_noise_count: usize,
+}
+
+/// Binds exclusively to `127.0.0.1:0` and ignores mismatched-`state` noise requests.
+pub struct LoopbackCallbackServer {
+    listener: TcpListener,
+    pub port: u16,
+    expected_path: &'static str,
+    expected_state: String,
+}
+
+impl LoopbackCallbackServer {
+    pub fn bind(
+        provider: Provider,
+        purpose: Purpose,
+        expected_state: String,
+    ) -> Result<Self, RedactedError> {
+        validate_state(&expected_state)?;
+        let expected_path = redirect_path(provider, purpose);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|_| RedactedError::new(SafeErrorCode::OauthProvider, SafeOp::OAuthCallback))?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| RedactedError::new(SafeErrorCode::OauthProvider, SafeOp::OAuthCallback))?
+            .port();
+        Ok(Self {
+            listener,
+            port,
+            expected_path,
+            expected_state,
+        })
+    }
+
+    pub fn redirect_uri(&self) -> String {
+        format!("http://localhost:{}{}", self.port, self.expected_path)
+    }
+
+    /// Waits for a callback matching both `expected_path` and `expected_state`.
+    /// Mismatched `state` noise requests receive HTTP 400 and never abort the wait.
+    pub fn wait_for_code(&self, timeout: Duration) -> Result<CallbackResult, RedactedError> {
+        self.listener
+            .set_nonblocking(true)
+            .map_err(|_| RedactedError::new(SafeErrorCode::OauthTimeout, SafeOp::OAuthCallback))?;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut ignored_noise_count = 0usize;
+        loop {
+            match self.listener.accept() {
+                Ok((mut stream, _addr)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_line = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    let _ = reader.by_ref().take(8192).read_line(&mut req_line);
+                    let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    if path != self.expected_path {
+                        let _ = write_html(&mut stream, 404, "Not found", "Not found");
+                        continue;
+                    }
+                    let params = parse_query(query);
+                    let state = params.get("state").map(String::as_str).unwrap_or("");
+                    if !constant_time_eq(state.as_bytes(), self.expected_state.as_bytes()) {
+                        ignored_noise_count += 1;
+                        let _ = write_html(
+                            &mut stream,
+                            400,
+                            "Sign-in not finished",
+                            "Invalid OAuth callback.",
+                        );
+                        continue;
+                    }
+                    if params.contains_key("error") {
+                        let _ = write_html(
+                            &mut stream,
+                            400,
+                            "Sign-in not finished",
+                            "Morrow Mail did not save this account.",
+                        );
+                        return Err(RedactedError::new(
+                            SafeErrorCode::OauthProvider,
+                            SafeOp::OAuthCallback,
+                        ));
+                    }
+                    let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
+                        let _ = write_html(
+                            &mut stream,
+                            400,
+                            "Sign-in not finished",
+                            "Invalid OAuth callback.",
+                        );
+                        continue;
+                    };
+                    let _ = write_html(&mut stream, 200, "Connected", "Return to Morrow Mail.");
+                    return Ok(CallbackResult {
+                        code: code.clone(),
+                        ignored_noise_count,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(RedactedError::new(
+                            SafeErrorCode::OauthTimeout,
+                            SafeOp::OAuthCallback,
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    return Err(RedactedError::new(
+                        SafeErrorCode::OauthProvider,
+                        SafeOp::OAuthCallback,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub fn classify_token_error(status: u16, json: &Value) -> RedactedError {
+    let err_code = json.get("error").and_then(Value::as_str).unwrap_or("");
+    if status == 429 {
+        return RedactedError::new(SafeErrorCode::RateLimit, SafeOp::OAuthRefresh)
+            .with_status(429)
+            .retryable(true)
+            .with_provider_code("rateLimitExceeded");
+    }
+    if status == 408
+        || status >= 500
+        || matches!(err_code, "server_error" | "temporarily_unavailable")
+    {
+        return RedactedError::new(SafeErrorCode::OauthRefreshUnavailable, SafeOp::OAuthRefresh)
+            .with_status(status)
+            .retryable(true)
+            .with_provider_code(err_code);
+    }
+    if matches!(
+        err_code,
+        "invalid_grant" | "interaction_required" | "login_required" | "consent_required"
+    ) {
+        return RedactedError::new(SafeErrorCode::NeedsAuth, SafeOp::OAuthRefresh)
+            .with_status(status)
+            .retryable(false)
+            .with_provider_code(err_code);
+    }
+    if matches!(
+        err_code,
+        "invalid_client" | "unauthorized_client" | "invalid_scope"
+    ) {
+        return RedactedError::new(SafeErrorCode::OauthConfiguration, SafeOp::OAuthRefresh)
+            .with_status(status)
+            .retryable(false)
+            .with_provider_code(err_code);
+    }
+    RedactedError::new(SafeErrorCode::OauthRefreshResponse, SafeOp::OAuthRefresh)
+        .with_status(status)
+        .retryable(true)
+}
+
+#[derive(Debug, Default)]
+pub struct ImapLoginRetry {
+    retried: bool,
+}
+
+impl ImapLoginRetry {
+    /// Allows at most 1 silent mail-token renewal + reconnect on explicit IMAP OAuth login rejection.
+    pub fn on_login_rejected(&mut self, can_renew: bool) -> bool {
+        if can_renew && !self.retried {
+            self.retried = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackHttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Executes a single HTTP/1.1 request strictly against `127.0.0.1:<port>`.
+pub fn loopback_http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<LoopbackHttpResponse, RedactedError> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(|_| {
+        RedactedError::new(SafeErrorCode::OauthRefreshUnavailable, SafeOp::OAuthRefresh)
+            .retryable(true)
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let payload = body.unwrap_or("");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(payload);
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|_| {
+            RedactedError::new(SafeErrorCode::OauthRefreshUnavailable, SafeOp::OAuthRefresh)
+                .retryable(true)
+        })?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|_| {
+        RedactedError::new(SafeErrorCode::OauthRefreshUnavailable, SafeOp::OAuthRefresh)
+            .retryable(true)
+    })?;
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status == 0 {
+        return Err(
+            RedactedError::new(SafeErrorCode::OauthRefreshResponse, SafeOp::OAuthRefresh)
+                .retryable(true),
+        );
+    }
+    Ok(LoopbackHttpResponse {
+        status,
+        body: resp_body.to_owned(),
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TokenExchangeRequest<'a> {
+    pub port: u16,
+    pub provider: Provider,
+    pub purpose: Purpose,
+    pub client_id: &'a str,
+    pub client_secret: Option<&'a str>,
+    pub code: &'a str,
+    pub redirect_uri: &'a str,
+    pub verifier: &'a str,
+    pub now_ms: i64,
+}
+
+pub fn exchange_loopback(
+    req: &TokenExchangeRequest<'_>,
+) -> Result<StoredOAuthGrant, RedactedError> {
+    let scopes = default_scopes(req.provider, req.purpose);
+    assert_microsoft_resource_scopes(scopes)?;
+    let mut params = vec![
+        ("grant_type", "authorization_code".to_owned()),
+        ("code", req.code.to_owned()),
+        ("redirect_uri", req.redirect_uri.to_owned()),
+        ("client_id", req.client_id.to_owned()),
+        ("code_verifier", req.verifier.to_owned()),
+    ];
+    if let Some(secret) = req.client_secret.filter(|s| !s.is_empty()) {
+        params.push(("client_secret", secret.to_owned()));
+    }
+    if req.provider == Provider::Microsoft {
+        params.push(("scope", scopes.to_owned()));
+    }
+    let body = form_urlencoded(&params);
+    let resp = loopback_http_request(
+        req.port,
+        "POST",
+        "/token",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        Some(&body),
+    )?;
+    let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+    if !(200..300).contains(&resp.status) {
+        return Err(classify_token_error(resp.status, &parsed));
+    }
+    let Some(access) = parsed
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(RedactedError::new(
+            SafeErrorCode::OauthRefreshResponse,
+            SafeOp::OAuthExchange,
+        ));
+    };
+    let refresh = parsed
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let expires_in = parsed
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(3600);
+    let granted_scopes = parsed
+        .get("scope")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(scopes)
+        .to_owned();
+    Ok(StoredOAuthGrant {
+        access_token: access.to_owned(),
+        refresh_token: refresh,
+        expires_at_ms: req
+            .now_ms
+            .saturating_add(expires_in.max(1).saturating_mul(1000)),
+        granted_scopes,
+        google_client_id: (req.provider == Provider::Google).then(|| req.client_id.to_owned()),
+    })
+}
+
+pub fn refresh_loopback(
+    port: u16,
+    provider: Provider,
+    grant: &StoredOAuthGrant,
+    client_id: &str,
+    client_secret: Option<&str>,
+    now_ms: i64,
+) -> Result<StoredOAuthGrant, RedactedError> {
+    if provider == Provider::Google {
+        validate_google_client_id(grant.google_client_id.as_deref(), Some(client_id))?;
+    } else {
+        assert_microsoft_resource_scopes(&grant.granted_scopes)?;
+    }
+    let mut params = vec![
+        ("grant_type", "refresh_token".to_owned()),
+        ("refresh_token", grant.refresh_token.clone()),
+        ("client_id", client_id.to_owned()),
+    ];
+    if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+        params.push(("client_secret", secret.to_owned()));
+    }
+    if provider == Provider::Microsoft && !grant.granted_scopes.is_empty() {
+        params.push(("scope", grant.granted_scopes.clone()));
+    }
+    let body = form_urlencoded(&params);
+    let resp = loopback_http_request(
+        port,
+        "POST",
+        "/token",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        Some(&body),
+    )?;
+    let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+    if !(200..300).contains(&resp.status) {
+        return Err(classify_token_error(resp.status, &parsed));
+    }
+    let access = parsed
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let new_refresh = parsed
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let expires_in = parsed
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(3600);
+    let granted_scopes = parsed
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    grant.apply_refresh(access, new_refresh, expires_in, granted_scopes, now_ms)
+}
+
+fn write_html(stream: &mut TcpStream, status: u16, title: &str, body: &str) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let html = format!(
+        "<!doctype html><html><body><h1>{title}</h1><p>{body}</p><p>You can close this window.</p></body></html>"
+    );
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn parse_query(query: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn form_urlencoded(pairs: &[(&str, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+pub fn scope_tokens(scopes: &str) -> HashSet<String> {
+    scopes
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut padded = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn base64url_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    for byte in trimmed.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_and_resource_isolation_enforce_sec07_layer1_contracts() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").unwrap(),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        assert!(assert_microsoft_resource_scopes(
+            "https://outlook.office.com/IMAP.AccessAsUser.All Mail.ReadWrite"
+        )
+        .is_err());
+        assert_eq!(
+            secret_slot_id("acct-1", Provider::Microsoft, Purpose::Imap),
+            "acct-1"
+        );
+        assert_eq!(
+            secret_slot_id("acct-1", Provider::Microsoft, Purpose::Bundle),
+            "acct-1:bundle"
+        );
+        assert_eq!(
+            secret_slot_id("acct-1", Provider::Google, Purpose::Calendar),
+            "acct-1:calendar"
+        );
+        let graph_jwt = format!(
+            "eyJhbGciOiJub25lIn0.{}.sig",
+            base64url_encode(br#"{"aud":"https://graph.microsoft.com"}"#)
+        );
+        assert_eq!(
+            assert_microsoft_token_usage("acct-1", ResourceTarget::MicrosoftOutlook, &graph_jwt)
+                .unwrap_err()
+                .code,
+            SafeErrorCode::AudienceMismatch
+        );
+        assert_eq!(
+            assert_microsoft_token_usage("acct-1", ResourceTarget::MicrosoftGraph, "opaque")
+                .unwrap_err()
+                .code,
+            SafeErrorCode::ResourceIsolationViolation
+        );
+        assert_eq!(
+            validate_google_client_id(
+                Some("old.apps.googleusercontent.com"),
+                Some("new.apps.googleusercontent.com")
+            )
+            .unwrap_err()
+            .code,
+            SafeErrorCode::GoogleClientChanged
+        );
+    }
+}

@@ -16,6 +16,7 @@ Library/
 resources/ui.asar
 resources/google-oauth.json
 resources/morrow-mcp.cjs
+/resources/morrow-rust/
 /renderer/features-catalog.js
 github-update.json
 .env

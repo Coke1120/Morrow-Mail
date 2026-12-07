@@ -688,6 +688,36 @@ function hasAccounts() {
   return get("SELECT COUNT(*) AS n FROM accounts").n > 0;
 }
 
+// Capture synchronously between transactions so metadata and projection describe one commit.
+function captureSyntheticInbox(profile, accountId, folderPath) {
+  const { realpathSync } = require("node:fs");
+  const path = require("node:path");
+  if (!isReady() || writes || folderPath !== "INBOX" || typeof accountId !== "string"
+      || !/^[a-z0-9-]{1,64}$/.test(accountId)
+      || realpathSync(filePath) !== path.join(profile, "mail.sqlite")) {
+    throw new Error("A ready synthetic Inbox is required.");
+  }
+  const account = accountById(accountId);
+  const folder = folderByPath(accountId, folderPath);
+  if (account?.email !== accountId + "@example.invalid" || folder?.well_known !== "inbox"
+      || Buffer.byteLength(folder.name) > 256) {
+    throw new Error("A ready synthetic Inbox is required.");
+  }
+  const fields = "id, subject, from_addr, from_display_name, date_iso, list_sort_ts, unread";
+  const text = "CASE WHEN body_complete = 1 THEN text_body END";
+  const scope = "FROM messages WHERE account_id COLLATE BINARY = ? AND folder_path COLLATE BINARY = ? ORDER BY id LIMIT 257";
+  // Do not materialize a large field or silently return a partial Inbox.
+  const bounded = ["id", "subject", "from_addr", "from_display_name", "date_iso", text]
+    .map(field => `COALESCE(length(CAST((${field}) AS BLOB)), 0)`).join(" + ");
+  const sizes = all(`SELECT ${bounded} AS size ${scope}`, [accountId, folderPath]);
+  if (sizes.length > 256 || sizes.reduce((total, row) => total + row.size, 0) > 1024 * 1024) {
+    throw new Error("Synthetic Inbox exceeds the handoff limit.");
+  }
+  const { generation, sequence } = get("SELECT generation, sequence FROM morrow_storage WHERE id = 1");
+  const rows = all(`SELECT ${fields}, ${text} AS text_body ${scope}`, [accountId, folderPath]);
+  return Buffer.from(JSON.stringify({ version: 1, generation, sequence, accountId, folderPath, name: folder.name, rows }));
+}
+
 function isReady() {
   return !!db && admitted;
 }
@@ -2002,11 +2032,23 @@ function messageStats(accountId) {
   return { messages: row ? row.n : 0, bodiesComplete: row ? row.bodies : 0 };
 }
 
-function messagesByThread(accountId, threadId, { headersOnly = false } = {}) {
-  return perf.sync(headersOnly ? "db.thread.headers" : "db.thread.full", () => all(
-    `SELECT ${headersOnly ? metadataColumns("messages") : "*"} FROM messages WHERE account_id = ? AND thread_id = ? ORDER BY list_sort_ts ASC`,
-    [accountId, threadId]
-  ));
+function messagesByThread(accountId, threadId, { headersOnly = false, finishRustThread } = {}) {
+  const sql = `SELECT ${headersOnly ? metadataColumns("messages") : "*"} FROM messages WHERE account_id = ? AND thread_id = ? ORDER BY list_sort_ts ASC`;
+  const bindings = [accountId, threadId];
+  const legacy = () => perf.sync(headersOnly ? "db.thread.headers" : "db.thread.full", () => all(sql, bindings));
+  const rustExecutable = finishRustThread && process.env.MORROW_CACHED_MAIL_THREAD_RUST;
+  if (!rustExecutable || !admitted || writes || internalDepth ||
+      typeof accountId !== "string" || typeof threadId !== "string") return legacy();
+
+  const connection = db;
+  const stamp = changeStamp();
+  // Existing databases can have the same columns in different orders.
+  const columns = connection.raw.prepare(sql).columns().map(column => column.name);
+  const read = require("./cached-page-rust").readCachedPage(connection.file, sql, bindings, columns, 2048, rustExecutable);
+  if (read) {
+    return read.then(rows => finishRustThread(rows && admitted && db === connection && changeStamp() === stamp ? rows : legacy()));
+  }
+  return legacy();
 }
 
 function threadMembership(accountId, threadId) {
@@ -2242,7 +2284,7 @@ function pageKeyOrder({ collation, dir }, table = "") {
   return `${prefix}sort_key${collation} ${dir}, ${prefix}message_key ${dir}`;
 }
 
-function selectMessages(query, { headersOnly = false, now = Date.now() } = {}) {
+function selectMessages(query, { headersOnly = false, now = Date.now(), finishRustPage } = {}) {
   const scope = resolveScope(query);
   // SQLite otherwise prefers is_draft/account indexes without statistics and
   // scans complete history. whereFor(needsBody) implies this partial predicate.
@@ -2286,10 +2328,19 @@ function selectMessages(query, { headersOnly = false, now = Date.now() } = {}) {
       : page;
     return perf.sync(scope.needsBody ? "db.body.pending" : "db.list.merged", () => all(sql, [...bindings, limit, offset]));
   }
-  return perf.sync(scope.needsBody ? "db.body.pending" : headersOnly ? "db.list.headers" : "db.list.full", () => all(
-    `SELECT ${headersOnly ? metadataColumns("m") : "m.*"} FROM ${source} ${join} ${where} ORDER BY ${messageOrder(query)} LIMIT ? OFFSET ?`,
-    [...params, limit, offset]
-  ));
+  const sql = `SELECT ${headersOnly ? metadataColumns("m") : "m.*"} FROM ${source} ${join} ${where} ORDER BY ${messageOrder(query)} LIMIT ? OFFSET ?`;
+  const bindings = [...params, limit, offset];
+  if (finishRustPage && admitted && !writes && !internalDepth) {
+    const connection = db;
+    const stamp = changeStamp();
+    const page = require("./cached-page-rust").readCachedPage(connection.file, sql, bindings,
+      [...METADATA_COLUMNS, "has_body"], limit);
+    if (page) {
+      // Recompute the summary and page together if a write or reopen crossed the read.
+      return page.then(rows => finishRustPage(rows && admitted && db === connection && changeStamp() === stamp ? rows : null));
+    }
+  }
+  return perf.sync(scope.needsBody ? "db.body.pending" : headersOnly ? "db.list.headers" : "db.list.full", () => all(sql, bindings));
 }
 
 function countMessages(query) {
@@ -3405,6 +3456,7 @@ module.exports = {
   hasAccounts,
   isReady,
   listAccountRows,
+  captureSyntheticInbox,
   accountById,
   accountByEmail,
   insertAccount,

@@ -11743,7 +11743,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (!current() || (draftPdf && task?.cancelRequested)) return;
   if (isMessage) {
     if (task?.cancelRequested) return;
-    window.morrowAttachedMessage.render($("attachment-preview-message"), data, date => shownWhen(date, true));
+    window.morrowAttachedMessage.render($("attachment-preview-message"), data, date => shownWhen(new Date(date), true));
     if (status) status.hidden = true;
     return;
   }
@@ -21555,18 +21555,21 @@ function cliNote() {
 function cliCatalog() {
   return [
     { group: "Run", command: "npm install", action: "Install dependencies for this checkout." },
-    { group: "Run", command: "npm start", action: "Boot Morrow Mail with the bundled renderer in renderer/. Leave MORROW_ASAR unset. npm start leaves the updater off." },
-    { group: "Run", command: "MORROW_ASAR=/absolute/path/to/app.asar npm start", action: "Optional. Load that external app.asar instead of renderer/. Leave the variable unset for the first-party shell." },
+    { group: "Run", command: "npm start", action: "Boot Morrow Mail with the native Rust desktop launcher (scripts/start-rust.js) and bundled renderer in renderer/." },
+    { group: "Run", command: "npm run start:electron", action: "Launch the Electron fallback shell (electron .). Leave MORROW_ASAR unset for the first-party shell." },
+    { group: "Run", command: "MORROW_ASAR=/absolute/path/to/app.asar npm start", action: "Optional Electron fallback (use with npm run start:electron). Load that external app.asar instead of renderer/. Leave the variable unset for the first-party shell." },
     { group: "Check", command: "npm run check", action: "Offline host and renderer checks. This runs without a Google Desktop client JSON." },
     { group: "Package", command: "npm ci", action: "Clean install from the lockfile before a local unsigned Windows build." },
-    { group: "Package", command: "npm run pack", action: "Runs electron-builder --dir. Output goes to dist/." },
-    { group: "Package", command: "npm run dist", action: "Runs electron-builder with no extra arguments." },
-    { group: "Package", command: "CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win", action: "Unsigned Windows x64 NSIS setup and portable exe, without uploading. Artifacts land in dist/." },
-    { group: "Package", command: "CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win -- --publish never", action: "Same Windows build, with publish forced off. The release workflow uses this form." },
-    { group: "Package", command: "npm run dist:mac", action: "Runs electron-builder --mac dir zip." },
-    { group: "Package", command: "CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:mac", action: "Local macOS dir and zip without uploading." },
-    { group: "Package", command: "CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:mac -- --arm64 --publish never", action: "Local ARM64 macOS dir and zip, without publishing. Run this on macOS." },
-    { group: "Package", command: "npm run dist:unsigned", action: "Runs CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir zip." },
+    { group: "Package", command: "npm run pack:electron", action: "Runs electron-builder --dir (Electron fallback). Output goes to dist/." },
+    { group: "Package", command: "npm run dist:electron", action: "Runs electron-builder with no extra arguments (Electron fallback)." },
+    { group: "Package", command: "CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win", action: "Native Rust Windows x64 NSIS setup, portable exe, blockmap, and latest.yml, without uploading. Artifacts land in dist/." },
+    { group: "Package", command: "CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win -- --publish never", action: "Same native Windows build, with publish forced off. The release workflow uses this form." },
+    { group: "Package", command: "npm run dist:electron:win", action: "Runs electron-builder --win nsis portable --x64 (Electron fallback)." },
+    { group: "Package", command: "npm run dist:mac", action: "Runs node scripts/pack-native-macos.js (native ARM64 .app, ZIP, blockmap, and latest-mac.yml to dist/)." },
+    { group: "Package", command: "CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:mac", action: "Local native ARM64 macOS dir and zip without uploading." },
+    { group: "Package", command: "CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:mac -- --arm64 --publish never", action: "Local native ARM64 macOS dir and zip, without publishing. Run this on macOS." },
+    { group: "Package", command: "npm run dist:electron:mac", action: "Runs electron-builder --mac dir zip (Electron fallback)." },
+    { group: "Package", command: "npm run dist:unsigned", action: "Runs node scripts/pack-native-macos.js (ad-hoc signed native ARM64 bundle to dist/)." },
     { group: "Package", command: "npm run publish:github", action: "Runs electron-builder --publish always. This uploads a GitHub release for Coke1120/Morrow-Mail. The release workflow is Actions → release." },
     { group: "Verify", command: "node scripts/check-windows-icon.js \"path/to/Morrow Mail.exe\"", action: "On Windows, check the installed executable icon and version strings. This does not clear the system icon cache." },
     { group: "Verify", command: "codesign --verify --deep --strict --verbose=2 \"dist/mac-arm64/Morrow Mail.app\"", action: "After a local ARM64 pack, this has to succeed. Ad hoc signing is not Developer ID or notarization." },

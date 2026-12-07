@@ -1,0 +1,67 @@
+[
+  {
+    "profile": "gmail",
+    "displayName": "Gmail",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "outlook",
+    "displayName": "Outlook",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "icloud",
+    "displayName": "iCloud",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "yahoo",
+    "displayName": "Yahoo",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "yahoo_jp",
+    "displayName": "Yahoo! Japan",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "fastmail",
+    "displayName": "Fastmail",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "qq",
+    "displayName": "QQ Mail",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "naver",
+    "displayName": "Naver",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "daum",
+    "displayName": "Daum",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "hanmail",
+    "displayName": "Hanmail",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "kakao",
+    "displayName": "Kakao",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "aol",
+    "displayName": "AOL",
+    "credentialKind": "password"
+  },
+  {
+    "profile": "zoho",
+    "displayName": "Zoho",
+    "credentialKind": "password"
+  }
+]

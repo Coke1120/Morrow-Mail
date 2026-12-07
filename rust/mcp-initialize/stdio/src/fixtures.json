@@ -1,0 +1,119 @@
+{
+  "describe": {
+    "apiVersion": "1.0",
+    "installationId": "11111111-1111-4111-8111-111111111111",
+    "requestId": "22222222-2222-4222-8222-222222222222",
+    "ok": true,
+    "data": {
+      "apiVersion": "1.0",
+      "appVersion": "1.0.0",
+      "installationId": "11111111-1111-4111-8111-111111111111",
+      "operations": [
+        "bridge.describe",
+        "health.get"
+      ],
+      "capabilities": [
+        "health.read"
+      ],
+      "grantExpiry": "2099-01-01T00:00:00.000Z",
+      "semantics": {
+        "cacheOnlyReads": true,
+        "sending": false,
+        "attachmentBytes": false,
+        "providerCalls": false,
+        "draftProposals": false,
+        "draftProposalsSend": false,
+        "mailChanges": false,
+        "mailChangeMessagesPerRequest": 1,
+        "mailChangeReceiptPolling": "Repeat the identical UUID, operation and params; pending is not provider confirmation.",
+        "permanentDeletion": false
+      },
+      "bounds": {
+        "port": 47831,
+        "bind": "127.0.0.1",
+        "serveCapability": "com.coke1120.morrow-mail/bot-access",
+        "funnel": false,
+        "defaultLimit": 20,
+        "maxLimit": 50,
+        "defaultBodyBytes": 8192,
+        "maxBodyBytes": 32768,
+        "maxAccounts": 5,
+        "callsPerMinute": 60,
+        "staleAfterSeconds": 300,
+        "targetSyncWindowDays": 180,
+        "maxResponseBytes": 131072
+      },
+      "readOnlyMailbox": true
+    },
+    "meta": {
+      "observedAt": "2000-01-01T00:00:00.000Z",
+      "source": "host",
+      "stale": null,
+      "offline": null
+    }
+  },
+  "health": {
+    "apiVersion": "1.0",
+    "installationId": "11111111-1111-4111-8111-111111111111",
+    "requestId": "22222222-2222-4222-8222-222222222222",
+    "ok": true,
+    "data": {
+      "accountId": "synthetic-mailbox",
+      "sync": {
+        "state": "unknown",
+        "lastObservedAt": null,
+        "lastSuccessfulSyncAt": null,
+        "pausedUntil": null,
+        "providerConnection": "unknown"
+      },
+      "auth": {
+        "mailbox": {
+          "state": "not_observed",
+          "checkedAt": null
+        },
+        "organize": {
+          "state": "not_observed",
+          "checkedAt": null
+        },
+        "calendar": {
+          "state": "not_observed",
+          "checkedAt": null
+        },
+        "rules": {
+          "state": "not_observed",
+          "checkedAt": null
+        },
+        "outOfOffice": {
+          "state": "not_observed",
+          "checkedAt": null
+        }
+      },
+      "cache": {
+        "targetWindowDays": 180,
+        "coverage": [],
+        "bodyCoverage": "partial"
+      }
+    },
+    "meta": {
+      "observedAt": "2000-01-01T00:00:00.000Z",
+      "source": "host",
+      "stale": null,
+      "offline": null,
+      "staleAfterSeconds": 300,
+      "lastSuccessfulSyncAt": null,
+      "contentTrust": "untrusted_mail_data"
+    }
+  },
+  "forbidden": {
+    "apiVersion": "1.0",
+    "installationId": "11111111-1111-4111-8111-111111111111",
+    "requestId": "22222222-2222-4222-8222-222222222222",
+    "ok": false,
+    "error": {
+      "code": "FORBIDDEN",
+      "message": "This client cannot access that account or operation.",
+      "retryable": false,
+      "action": "REVIEW_ACCESS_IN_MORROW"
+    }
+  }
+}

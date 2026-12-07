@@ -1,0 +1,885 @@
+#![forbid(unsafe_code)]
+
+use std::{
+    fs::{self, DirBuilder, File, Permissions},
+    io,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use morrow_desktop_runtime::{
+    live_core::{
+        is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
+        MemorySandboxSecrets, PlatformEffects,
+    },
+    paths::{resolve as resolve_runtime_paths, Environment, Platform},
+};
+use morrow_ipc_dispatcher::session::WindowKey;
+#[cfg(test)]
+use morrow_ipc_dispatcher::Window;
+use morrow_secrets_store::{KeychainStore, SecretKey, SecretStore, VaultRecord};
+use serde_json::{json, Value};
+
+pub use morrow_desktop_runtime::live_core::WindowKind;
+
+pub enum ClipboardWrite {
+    NativePasteboard(String),
+    InMemory,
+}
+
+pub trait ClipboardSink {
+    fn write_text(&mut self, text: &str) -> ClipboardWrite;
+    fn read_smoke_text(&self) -> Option<&str>;
+}
+
+#[derive(Default)]
+struct NativeClipboardSink;
+
+impl ClipboardSink for NativeClipboardSink {
+    fn write_text(&mut self, text: &str) -> ClipboardWrite {
+        ClipboardWrite::NativePasteboard(text.to_owned())
+    }
+
+    fn read_smoke_text(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct MemoryClipboardSink {
+    text: Option<String>,
+}
+
+impl ClipboardSink for MemoryClipboardSink {
+    fn write_text(&mut self, text: &str) -> ClipboardWrite {
+        self.text = Some(text.to_owned());
+        ClipboardWrite::InMemory
+    }
+
+    fn read_smoke_text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+}
+
+enum LiveClipboard {
+    Native(NativeClipboardSink),
+    Memory(MemoryClipboardSink),
+}
+
+impl ClipboardSink for LiveClipboard {
+    fn write_text(&mut self, text: &str) -> ClipboardWrite {
+        match self {
+            Self::Native(sink) => sink.write_text(text),
+            Self::Memory(sink) => sink.write_text(text),
+        }
+    }
+
+    fn read_smoke_text(&self) -> Option<&str> {
+        match self {
+            Self::Native(sink) => sink.read_smoke_text(),
+            Self::Memory(sink) => sink.read_smoke_text(),
+        }
+    }
+}
+
+pub trait ExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String>;
+    fn read_smoke_urls(&self) -> &[String];
+}
+
+#[derive(Default)]
+struct PipeExternalUrlSink {
+    pipe: Option<Arc<Mutex<Box<dyn io::Write + Send>>>>,
+}
+
+impl PipeExternalUrlSink {
+    fn attach_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.pipe = Some(pipe);
+    }
+}
+
+impl ExternalUrlSink for PipeExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        if !url.starts_with("https://") {
+            return Err("Native macOS browser only opens https:// URLs".to_owned());
+        }
+        let pipe = self
+            .pipe
+            .as_ref()
+            .ok_or_else(|| "Could not open external browser".to_owned())?;
+        let frame = json!({
+            "hostAction": "openExternalUrl",
+            "url": url,
+        })
+        .to_string();
+        let mut guard = pipe
+            .lock()
+            .map_err(|_| "Could not open external browser".to_owned())?;
+        writeln!(guard, "{frame}").map_err(|_| "Could not open external browser".to_owned())?;
+        guard
+            .flush()
+            .map_err(|_| "Could not open external browser".to_owned())?;
+        Ok(ExternalUrlOutput::Launched)
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        &[]
+    }
+}
+
+#[derive(Default)]
+struct MemoryExternalUrlSink {
+    urls: Vec<String>,
+}
+
+impl ExternalUrlSink for MemoryExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.urls.push(url.to_owned());
+        Ok(ExternalUrlOutput::Recorded)
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        &self.urls
+    }
+}
+
+enum LiveExternalUrl {
+    Pipe(PipeExternalUrlSink),
+    Memory(MemoryExternalUrlSink),
+}
+
+impl ExternalUrlSink for LiveExternalUrl {
+    fn open_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        match self {
+            Self::Pipe(sink) => sink.open_url(url),
+            Self::Memory(sink) => sink.open_url(url),
+        }
+    }
+
+    fn read_smoke_urls(&self) -> &[String] {
+        match self {
+            Self::Pipe(sink) => sink.read_smoke_urls(),
+            Self::Memory(sink) => sink.read_smoke_urls(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProfileMode {
+    SandboxedTemp,
+    DefaultUser,
+}
+
+fn env_secrets_is_memory() -> bool {
+    std::env::var("MORROW_MAIL_SECRETS").is_ok_and(|value| value.trim() == "memory")
+}
+
+enum MacOsSecrets {
+    Memory(MemorySandboxSecrets),
+    Keychain(KeychainStore),
+}
+
+pub struct MacOsEffects {
+    profile_mode: ProfileMode,
+    clipboard: LiveClipboard,
+    external_urls: LiveExternalUrl,
+    secrets: MacOsSecrets,
+}
+
+impl MacOsEffects {
+    #[cfg(test)]
+    fn new(smoke: bool) -> Self {
+        Self::new_with_options(ProfileMode::SandboxedTemp, smoke)
+    }
+
+    fn new_with_options_and_memory(
+        profile_mode: ProfileMode,
+        smoke: bool,
+        force_memory: bool,
+    ) -> Self {
+        let use_memory = profile_mode == ProfileMode::SandboxedTemp || smoke || force_memory;
+        Self {
+            profile_mode,
+            clipboard: if use_memory {
+                LiveClipboard::Memory(MemoryClipboardSink::default())
+            } else {
+                LiveClipboard::Native(NativeClipboardSink)
+            },
+            external_urls: if use_memory {
+                LiveExternalUrl::Memory(MemoryExternalUrlSink::default())
+            } else {
+                LiveExternalUrl::Pipe(PipeExternalUrlSink::default())
+            },
+            secrets: if use_memory {
+                MacOsSecrets::Memory(MemorySandboxSecrets::default())
+            } else {
+                MacOsSecrets::Keychain(KeychainStore::default_store())
+            },
+        }
+    }
+
+    fn new_with_options(profile_mode: ProfileMode, smoke: bool) -> Self {
+        Self::new_with_options_and_memory(profile_mode, smoke, env_secrets_is_memory())
+    }
+
+    fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        if let LiveExternalUrl::Pipe(sink) = &mut self.external_urls {
+            sink.attach_pipe(pipe);
+        }
+    }
+}
+
+impl PlatformEffects for MacOsEffects {
+    fn platform_tag(&self) -> &'static str {
+        "darwin"
+    }
+
+    fn update_nonce_prefix(&self) -> &'static str {
+        "mac-upd"
+    }
+
+    fn manual_update_message(&self) -> &'static str {
+        "Sandbox updater cannot open Finder or external browsers. Use a verified manual release installation."
+    }
+
+    fn write_clipboard(&mut self, text: &str) -> Result<ClipboardOutput, String> {
+        Ok(match self.clipboard.write_text(text) {
+            ClipboardWrite::NativePasteboard(val) => ClipboardOutput::NativePasteboard(val),
+            ClipboardWrite::InMemory => ClipboardOutput::InMemory,
+        })
+    }
+
+    fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.clipboard.read_smoke_text()
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
+        self.external_urls.open_url(validated)
+    }
+
+    fn smoke_external_urls(&self) -> &[String] {
+        self.external_urls.read_smoke_urls()
+    }
+
+    fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+        match self.profile_mode {
+            ProfileMode::SandboxedTemp => {
+                let temp: PathBuf = std::env::temp_dir().components().collect();
+                validate_profile_dir_under(directory, &temp)
+            }
+            ProfileMode::DefaultUser => validate_and_create_default_profile_dir(directory),
+        }
+    }
+
+    fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+        use rustix::fs::{open, openat, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+
+        if !is_allowed_readable_file(filename) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid profile file",
+            ));
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir_fd = open(directory, flags | OFlags::DIRECTORY, Mode::empty())?;
+        let file = File::from(openat(
+            &dir_fd,
+            filename,
+            flags | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Live profile requires a regular file without extra links",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+        match &self.secrets {
+            MacOsSecrets::Memory(store) => store.get_raw(account),
+            MacOsSecrets::Keychain(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store
+                    .get(&key)
+                    .map(|opt| opt.map(|rec| rec.as_storage().to_owned()))
+                    .map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+        match &mut self.secrets {
+            MacOsSecrets::Memory(store) => store.set_raw(account, secret_json),
+            MacOsSecrets::Keychain(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store
+                    .set(&key, &VaultRecord::from_storage(secret_json.to_owned()))
+                    .map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+        match &mut self.secrets {
+            MacOsSecrets::Memory(store) => store.delete_raw(account),
+            MacOsSecrets::Keychain(store) => {
+                let key = SecretKey::new(account.to_owned())
+                    .map_err(|_| "Invalid secret key".to_owned())?;
+                store.delete(&key).map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    fn secrets_service(&self) -> &str {
+        match &self.secrets {
+            MacOsSecrets::Memory(store) => store.service(),
+            MacOsSecrets::Keychain(store) => store.service(),
+        }
+    }
+
+    fn secrets_status(&self) -> Value {
+        match &self.secrets {
+            MacOsSecrets::Memory(store) => json!({
+                "mode": "memory",
+                "sandboxed": true,
+                "service": store.service(),
+            }),
+            MacOsSecrets::Keychain(store) => json!({
+                "mode": "keychain",
+                "sandboxed": false,
+                "service": store.service(),
+            }),
+        }
+    }
+}
+
+fn validate_profile_dir_under(directory: &Path, temp: &Path) -> io::Result<PathBuf> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--live-profile requires an existing morrow-dev-profile-* directory inside OS temp",
+        )
+    };
+    if directory.as_os_str().is_empty()
+        || !directory.is_absolute()
+        || directory
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    let temp_canon = fs::canonicalize(temp)?;
+    let name = [temp, temp_canon.as_path()]
+        .into_iter()
+        .find_map(|base| {
+            let mut parts = directory.strip_prefix(base).ok()?.components();
+            match (parts.next(), parts.next()) {
+                (Some(Component::Normal(name)), None) => name.to_str(),
+                _ => None,
+            }
+        })
+        .ok_or_else(invalid)?;
+    if !name
+        .strip_prefix("morrow-dev-profile-")
+        .is_some_and(|suffix| !suffix.is_empty())
+    {
+        return Err(invalid());
+    }
+    let mut prefix = PathBuf::new();
+    for component in directory.components() {
+        prefix.push(component);
+        if matches!(component, Component::RootDir) {
+            continue;
+        }
+        if prefix == Path::new("/var") || prefix == Path::new("/tmp") {
+            continue;
+        }
+        if fs::symlink_metadata(&prefix)?.file_type().is_symlink() {
+            return Err(invalid());
+        }
+    }
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    if fs::canonicalize(directory)? != temp_canon.join(name) {
+        return Err(invalid());
+    }
+    Ok(directory.to_path_buf())
+}
+
+pub fn resolve_default_profile_dir() -> io::Result<PathBuf> {
+    let home = std::env::var("HOME").ok();
+    let user_data = std::env::var("MORROW_USER_DATA").ok();
+    let mail_dir = std::env::var("MORROW_MAIL_DIR").ok();
+    let ai_config_dir = std::env::var("MORROW_AI_CONFIG_DIR").ok();
+    resolve_default_profile_dir_from(
+        home.as_deref(),
+        user_data.as_deref(),
+        mail_dir.as_deref(),
+        ai_config_dir.as_deref(),
+    )
+}
+
+fn trim_ecmascript(text: &str) -> &str {
+    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}')
+}
+
+fn resolve_default_profile_dir_from(
+    home: Option<&str>,
+    morrow_user_data: Option<&str>,
+    morrow_mail_dir: Option<&str>,
+    morrow_ai_config_dir: Option<&str>,
+) -> io::Result<PathBuf> {
+    let env = Environment {
+        morrow_user_data,
+        morrow_mail_dir,
+        morrow_ai_config_dir,
+        appdata: None,
+    };
+    let has_env_override = [morrow_user_data, morrow_mail_dir, morrow_ai_config_dir]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_empty())
+        .is_some_and(|v| !trim_ecmascript(v).is_empty());
+    let home_trimmed = home.map(trim_ecmascript).unwrap_or("");
+    if !has_env_override && home_trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Missing HOME directory for Morrow Mail profile",
+        ));
+    }
+    let resolved = resolve_runtime_paths(Platform::Darwin, home_trimmed, &env, None, None);
+    Ok(PathBuf::from(resolved.user_data))
+}
+
+fn validate_and_create_default_profile_dir(directory: &Path) -> io::Result<PathBuf> {
+    let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    if directory.as_os_str().is_empty()
+        || !directory.is_absolute()
+        || directory
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(invalid(
+            "Default profile requires an absolute path without relative traversal",
+        ));
+    }
+    let mut prefix = PathBuf::new();
+    for component in directory.components() {
+        prefix.push(component);
+        if matches!(component, Component::RootDir) {
+            continue;
+        }
+        if prefix == Path::new("/var") || prefix == Path::new("/tmp") {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(invalid(
+                        "Profile path cannot traverse symlinks or non-directory entries",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match DirBuilder::new().mode(0o700).create(&prefix) {
+                    Ok(()) => {
+                        fs::set_permissions(&prefix, Permissions::from_mode(0o700))?;
+                    }
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => return Err(create_err),
+                }
+                let meta = fs::symlink_metadata(&prefix)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(invalid(
+                        "Profile path cannot traverse symlinks or non-directory entries",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(invalid(
+            "Profile path must be a regular directory without symlinks",
+        ));
+    }
+    Ok(directory.to_path_buf())
+}
+
+pub struct LiveProfile {
+    core: LiveCore<MacOsEffects>,
+}
+
+impl LiveProfile {
+    pub fn new_with_mode(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new(
+                directory,
+                MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, smoke),
+            )?,
+        })
+    }
+
+    pub fn new_default(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new(
+                directory,
+                MacOsEffects::new_with_options(ProfileMode::DefaultUser, smoke),
+            )?,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_native_pipe_for_test(directory: PathBuf) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new(
+                directory,
+                MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false),
+            )?,
+        })
+    }
+
+    pub fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.core.effects.attach_host_pipe(pipe);
+    }
+
+    pub fn counts(&self) -> usize {
+        self.core.counts()
+    }
+
+    pub fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.core.smoke_clipboard_text()
+    }
+
+    pub fn smoke_external_urls(&self) -> &[String] {
+        self.core.smoke_external_urls()
+    }
+
+    pub fn secrets_service(&self) -> &str {
+        self.core.secrets_service()
+    }
+
+    #[cfg(test)]
+    pub fn updater_startup_ready(&self) -> bool {
+        self.core.updater_startup_ready()
+    }
+
+    pub fn close_reader(&mut self) {
+        self.core.close_reader();
+        self.core.session.close_window(WindowKey::Reader(1));
+    }
+
+    pub fn place_window(
+        &self,
+        kind: WindowKind,
+        width: f64,
+        height: f64,
+        displays: &Value,
+    ) -> Value {
+        self.core.place_window(kind, width, height, displays)
+    }
+
+    pub fn save_window_state(&self, kind: WindowKind, patch: &Value) -> Value {
+        self.core.save_window_state(kind, patch)
+    }
+
+    pub fn prepare_receipt_pdf(
+        &mut self,
+        account_id: &str,
+        email_id: &str,
+        presentation: &str,
+    ) -> Value {
+        self.core
+            .prepare_receipt_pdf(account_id, email_id, presentation)
+    }
+
+    pub fn start_receipt_preview(&mut self, byte_len: usize) -> Value {
+        self.core.start_receipt_preview(byte_len)
+    }
+
+    pub fn cancel_receipt_preview(&mut self) {
+        self.core.cancel_receipt_preview();
+    }
+
+    pub fn reply_receipt_pdf(&mut self, channel: &str) -> Value {
+        self.core.reply_receipt_pdf(channel)
+    }
+
+    #[cfg(test)]
+    pub fn reply(&mut self, window: Window, body: &Value) -> Value {
+        self.core.reply(window, body)
+    }
+
+    #[cfg(test)]
+    pub fn open_external_url_for_test(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.core.effects.open_external_url(url)
+    }
+
+    pub fn reply_for_key(&mut self, key: WindowKey, body: &Value) -> Value {
+        self.core.reply_for_key(key, body)
+    }
+
+    pub fn close_window(&mut self, key: WindowKey) -> bool {
+        self.core.session.close_window(key)
+    }
+
+    pub fn open_local_link_url(&mut self, url: Option<&str>) -> Value {
+        match self.core.open_local_message_link(url) {
+            Ok(seed) => json!({
+                "value": { "ok": true },
+                "openReader": true,
+                "readerTarget": seed,
+            }),
+            Err(msg) => json!({ "error": msg }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morrow_desktop_runtime::live_core::MAIL_DB;
+    use morrow_secrets_store::MEMORY_SERVICE;
+    use rusqlite::Connection;
+
+    fn temp_profile() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap()
+    }
+
+    fn seed_db(dir: &Path) {
+        let db = Connection::open(dir.join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+               from_addr TEXT, from_address TEXT, from_display_name TEXT,
+               date_iso TEXT, date_source TEXT, list_sort_ts INTEGER, unread INTEGER,
+               has_body INTEGER, body_complete INTEGER, body_warning TEXT,
+               thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
+               to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
+               is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+             );
+             CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
+             INSERT INTO messages VALUES (
+               'm-1', 'syn-1', 'INBOX', 'Hello', 's@example.invalid', 's@example.invalid', 'Sender',
+               '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
+               'thr-1', 'Hello', 'Plain', '<p>Plain</p>', '[]', '[]', '[]', '[]', 0, 0, '<m@e>', NULL
+             );",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn macos_live_adapter_wires_shared_core_quiescence_and_sandbox_secrets() {
+        let dir = temp_profile();
+        seed_db(dir.path());
+        let mut live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
+        assert_eq!(live.secrets_service(), MEMORY_SERVICE);
+
+        let install = live.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+        let nonce = install["updatePrepareForInstall"]["nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(nonce.starts_with("mac-upd-"));
+        let blocked = live.reply(
+            Window::Main,
+            &json!({ "channel": "config:setTheme", "payload": "dark" }),
+        );
+        assert!(blocked["error"].is_string());
+
+        let rejected = live.reply(
+            Window::Main,
+            &json!({ "channel": "host:updatePrepared", "payload": { "nonce": nonce, "ok": false } }),
+        );
+        assert_eq!(rejected["updateState"]["installing"], false);
+        live.reply(
+            Window::Main,
+            &json!({ "channel": "host:updateStartupReady" }),
+        );
+        assert!(live.updater_startup_ready());
+
+        let copy = live.reply(
+            Window::Main,
+            &json!({
+                "channel": "reader:copyLocalMessageLink",
+                "payload": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 }
+            }),
+        );
+        assert_eq!(copy["value"]["ok"], true);
+        let link = live.smoke_clipboard_text().unwrap().to_owned();
+        let opened = live.open_local_link_url(Some(&link));
+        assert_eq!(opened["openReader"], true);
+    }
+
+    #[test]
+    fn macos_external_url_fence_records_in_smoke_and_streams_over_pipe_in_native_mode() {
+        let mut smoke = MacOsEffects::new(true);
+        assert_eq!(
+            smoke.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert_eq!(
+            smoke.open_external_url("http://127.0.0.1:4321/callback?code=1"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(smoke.open_external_url("http://example.com/bad").is_err());
+        assert_eq!(
+            smoke.smoke_external_urls(),
+            [
+                "https://accounts.google.com/o/oauth2/auth",
+                "http://127.0.0.1:4321/callback?code=1"
+            ]
+        );
+
+        let mut native_unattached =
+            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false);
+        assert!(native_unattached
+            .open_external_url("https://auth.openai.com/oauth/authorize")
+            .is_err());
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let pipe: Arc<Mutex<Box<dyn io::Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(buf.clone())));
+        let mut native =
+            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false);
+        native.attach_host_pipe(pipe);
+        assert!(native
+            .open_external_url("http://127.0.0.1:4321/callback?code=1")
+            .is_err());
+        assert_eq!(
+            native.open_external_url("https://auth.openai.com/oauth/authorize"),
+            Ok(ExternalUrlOutput::Launched)
+        );
+        assert!(native.smoke_external_urls().is_empty());
+        let written = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let frame: Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(
+            frame,
+            json!({
+                "hostAction": "openExternalUrl",
+                "url": "https://auth.openai.com/oauth/authorize"
+            })
+        );
+    }
+
+    #[test]
+    fn macos_default_profile_dir_resolution_and_safe_creation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let resolved_home =
+            resolve_default_profile_dir_from(Some("/Users/alice"), None, None, None).unwrap();
+        assert_eq!(
+            resolved_home,
+            PathBuf::from("/Users/alice/Library/Application Support/Morrow Mail")
+        );
+        let resolved_override = resolve_default_profile_dir_from(
+            Some("/Users/alice"),
+            Some("  /tmp/custom-user-data  "),
+            Some("/tmp/ignored-mail-dir"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_override, PathBuf::from("/tmp/custom-user-data"));
+        assert!(resolve_default_profile_dir_from(None, Some(" \u{FEFF} "), None, None).is_err());
+
+        let base = temp_profile();
+        let nested = base.path().join("sub").join("Morrow Mail");
+        let validated = validate_and_create_default_profile_dir(&nested).unwrap();
+        assert_eq!(validated, nested);
+        let mode = fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let link = base.path().join("linked-profile");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+        assert!(validate_and_create_default_profile_dir(&link).is_err());
+        assert!(validate_and_create_default_profile_dir(&link.join("child")).is_err());
+        assert!(validate_and_create_default_profile_dir(Path::new("relative/dir")).is_err());
+    }
+
+    #[test]
+    fn macos_secrets_fence_isolates_sandbox_and_smoke_from_keychain() {
+        let sandboxed = MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, false);
+        assert_eq!(
+            sandboxed.secrets_service(),
+            morrow_secrets_store::MEMORY_SERVICE
+        );
+        assert_eq!(sandboxed.secrets_status()["mode"], "memory");
+        assert_eq!(sandboxed.secrets_status()["sandboxed"], true);
+
+        let default_smoke = MacOsEffects::new_with_options(ProfileMode::DefaultUser, true);
+        assert_eq!(
+            default_smoke.secrets_service(),
+            morrow_secrets_store::MEMORY_SERVICE
+        );
+        assert_eq!(default_smoke.secrets_status()["mode"], "memory");
+        assert_eq!(default_smoke.secrets_status()["sandboxed"], true);
+
+        if !env_secrets_is_memory() {
+            let default_live = MacOsEffects::new_with_options(ProfileMode::DefaultUser, false);
+            assert_eq!(
+                default_live.secrets_service(),
+                morrow_secrets_store::SERVICE
+            );
+            assert_eq!(default_live.secrets_status()["mode"], "keychain");
+            assert_eq!(default_live.secrets_status()["sandboxed"], false);
+        }
+    }
+
+    #[test]
+    fn macos_sandboxed_and_memory_secrets_fence_external_urls_and_clipboard() {
+        let mut sandboxed =
+            MacOsEffects::new_with_options_and_memory(ProfileMode::SandboxedTemp, false, false);
+        assert_eq!(
+            sandboxed.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(matches!(
+            sandboxed.write_clipboard("sandboxed-clip"),
+            Ok(ClipboardOutput::InMemory)
+        ));
+        assert_eq!(sandboxed.smoke_clipboard_text(), Some("sandboxed-clip"));
+
+        let mut mem_default =
+            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, true);
+        assert_eq!(
+            mem_default.open_external_url("https://accounts.google.com/o/oauth2/auth"),
+            Ok(ExternalUrlOutput::Recorded)
+        );
+        assert!(matches!(
+            mem_default.write_clipboard("memory-clip"),
+            Ok(ClipboardOutput::InMemory)
+        ));
+        assert_eq!(mem_default.smoke_clipboard_text(), Some("memory-clip"));
+    }
+}
