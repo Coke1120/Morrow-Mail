@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use crate::{mail_list_table, private_checklist, settings};
 
 use super::{
-    db, ClipboardOutput, LiveCore, PlatformEffects, SummaryPlan, CHECKLISTS_FILE,
-    LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    db, resolve_local_link_for_dir, ClipboardOutput, LiveCore, PlatformEffects, SummaryPlan,
+    CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
 };
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
@@ -278,7 +278,9 @@ fn reply_compose<E: PlatformEffects>(
     }
     match channel {
         "mail:suggestRecipients" => {
-            let res = db::handle_suggest_recipients(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_suggest_recipients_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "compose:translateSelection" => handle_compose_translate_selection(core, payload),
@@ -327,23 +329,24 @@ fn reply_reader<E: PlatformEffects>(
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            let res = db::handle_open_email(&core.effects, &core.directory, payload, false);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_open_email_with_db(&cached.conn, payload, false)
+            });
             core.wrap_result(res)
         }
         "mail:readCachedBody" => {
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            let res = db::handle_read_cached_body(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_read_cached_body_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:previewAttachmentData" => {
-            let res = db::handle_preview_attachment_data(
-                &core.effects,
-                &core.directory,
-                Some(&seed),
-                payload,
-            );
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_preview_attachment_data_with_db(&cached.conn, Some(&seed), payload)
+            });
             core.wrap_result(res)
         }
         "mail:prepareSummary" => {
@@ -422,48 +425,71 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
             }
         }
         "mail:listAccounts" => {
-            let res = db::handle_list_accounts(&core.effects, &core.directory);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_list_accounts_with_db(&cached.conn)
+            });
             core.wrap_result(res)
         }
         "mail:listTemplates" => {
-            let res = db::handle_list_templates(&core.effects, &core.directory, payload);
+            let res = core
+                .db_cache
+                .with_templates_db(&core.effects, &core.directory, |cached| {
+                    db::handle_list_templates_with_db(&cached.conn, payload)
+                });
             core.wrap_result(res)
         }
         "mail:listFromCache" => {
-            let res = db::handle_list_from_cache(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_list_from_cache_with_db(cached, payload)
+            });
             core.wrap_result(res)
         }
         "mail:searchLocal" | "mail:search" => {
-            let res = db::handle_search(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_search_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:openEmail" => {
-            let res = db::handle_open_email(&core.effects, &core.directory, payload, true);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_open_email_with_db(&cached.conn, payload, true)
+            });
             core.wrap_result(res)
         }
         "mail:readCachedBody" => {
-            let res = db::handle_read_cached_body(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_read_cached_body_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:previewAttachmentData" => {
-            let res =
-                db::handle_preview_attachment_data(&core.effects, &core.directory, None, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_preview_attachment_data_with_db(&cached.conn, None, payload)
+            });
             core.wrap_result(res)
         }
         "mail:listThreadMessages" => {
-            let res = db::handle_list_thread_messages(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_list_thread_messages_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:searchSender" => {
-            let res = db::handle_search_sender(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_search_sender_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:suggestRecipients" => {
-            let res = db::handle_suggest_recipients(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_suggest_recipients_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }
         "mail:listSnoozed" => spoke_or(core, Window::Main, channel, payload, |core| {
-            let res = db::handle_list_snoozed(&core.effects, &core.directory, payload);
+            let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+                db::handle_list_snoozed_with_db(&cached.conn, payload)
+            });
             core.wrap_result(res)
         }),
         "mail-list:copyAsTable" => handle_mail_list_copy_as_table(core, payload),
@@ -487,7 +513,10 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
         }
         "bot:getAccess" => spoke_or(core, Window::Main, channel, payload, |core| {
             core.live_reads += 1;
-            db::handle_bot_get_access(&core.effects, &core.directory)
+            core.db_cache
+                .with_optional_mail_db(&core.effects, &core.directory, |cached_opt| {
+                    db::handle_bot_get_access_with_db(cached_opt.map(|c| &c.conn))
+                })
         }),
         "mail:prepareSummary" => handle_prepare_summary(core, payload, false),
         "mail:summarizeEmail" => handle_summarize_email(core, payload, false),
@@ -511,6 +540,7 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
         }
         "host:updateInstall" => {
             core.live_reads += 1;
+            core.close_cached_db();
             core.updater.install()
         }
         "host:updateManual" => {
@@ -519,6 +549,7 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
         }
         "host:updatePrepared" => {
             core.live_reads += 1;
+            core.close_cached_db();
             core.updater.prepared(payload)
         }
         "host:updateStartupReady" => {
@@ -549,6 +580,7 @@ fn dispatch_spoke<E: PlatformEffects>(
     channel: &str,
     payload: &Value,
 ) -> Option<Value> {
+    core.close_cached_db();
     let mut host = CoreSpokeHost { core, window };
     let dispatches: [SpokeDispatch; 13] = [
         morrow_mbox_archive::ipc::dispatch,
@@ -614,18 +646,24 @@ fn handle_reader_open<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Valu
         };
         (false, account_id.to_owned(), message_id.to_owned())
     };
-    let Ok(db) = db::open_mail_db(&core.effects, &core.directory) else {
+    let exists = core
+        .db_cache
+        .with_mail_db(&core.effects, &core.directory, |cached| {
+            let exists: bool = cached
+                .conn
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
+                )
+                .map_err(|_| Value::Null)?
+                .query_row(params![account_id, message_id], |row| row.get(0))
+                .unwrap_or(false);
+            Ok(exists)
+        });
+    let Ok(exists) = exists else {
         return json!({
             "error": if from_link { LOCAL_LINK_UNAVAILABLE } else { "Mailbox unavailable" }
         });
     };
-    let exists: bool = db
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
-            params![account_id, message_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
     if !exists {
         return json!({
             "error": if from_link { LOCAL_LINK_UNAVAILABLE } else { "Unknown message" }
@@ -652,7 +690,9 @@ fn handle_reader_open<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &Valu
 
 fn reply_setting_or_boot<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str) -> Value {
     if channel == "mail:listAccounts" {
-        let res = db::handle_list_accounts(&core.effects, &core.directory);
+        let res = core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+            db::handle_list_accounts_with_db(&cached.conn)
+        });
         return core.wrap_result(res);
     }
     reply_setting_get(core, channel)
@@ -742,25 +782,33 @@ fn handle_mail_list_copy_as_table<E: PlatformEffects>(
     if quiescence::admit(core.updater.gate_closed(), false).is_err() {
         return json!({ "value": { "ok": false, "message": "Close any active update confirmation and try again." } });
     }
-    let db = db::open_mail_db(&core.effects, &core.directory).ok();
     let dir = core.directory.clone();
-    let (result, tsv) = mail_list_table::copy_mail_list_table(payload, |target| {
-        let Some(ref db) = db else {
-            return String::new();
-        };
-        let Some(account_id) = target["accountId"].as_str().filter(|s| !s.is_empty()) else {
-            return String::new();
-        };
-        let Some(message_id) = target["messageId"].as_str().filter(|s| !s.is_empty()) else {
-            return String::new();
-        };
-        let body_epoch = target.get("bodyEpoch").and_then(Value::as_i64);
-        let Some(proof) = db::derive_db_local_link_proof(db, account_id, message_id, body_epoch)
-        else {
-            return String::new();
-        };
-        local_link::seal(&dir, account_id, message_id, &proof, false).unwrap_or_default()
-    });
+    let (result, tsv) =
+        core.db_cache
+            .with_optional_mail_db(&core.effects, &core.directory, |cached_opt| {
+                mail_list_table::copy_mail_list_table(payload, |target| {
+                    let Some(ref cached) = cached_opt else {
+                        return String::new();
+                    };
+                    let Some(account_id) = target["accountId"].as_str().filter(|s| !s.is_empty()) else {
+                        return String::new();
+                    };
+                    let Some(message_id) = target["messageId"].as_str().filter(|s| !s.is_empty()) else {
+                        return String::new();
+                    };
+                    let body_epoch = target.get("bodyEpoch").and_then(Value::as_i64);
+                    let Some(proof) = db::derive_db_local_link_proof(
+                        &cached.conn,
+                        account_id,
+                        message_id,
+                        body_epoch,
+                    ) else {
+                        return String::new();
+                    };
+                    local_link::seal(&dir, account_id, message_id, &proof, false)
+                        .unwrap_or_default()
+                })
+            });
     if let Some(tsv_text) = tsv {
         match core.effects.write_clipboard(&tsv_text) {
             Ok(ClipboardOutput::NativePasteboard(text)) => {
@@ -804,27 +852,33 @@ fn handle_private_checklist<E: PlatformEffects>(
             return unavailable();
         }
     }
-    let Ok(db) = db::open_mail_db(&core.effects, &core.directory) else {
+    let Ok(row) = core
+        .db_cache
+        .with_mail_db(&core.effects, &core.directory, |cached| {
+            let mut stmt = cached
+                .conn
+                .prepare_cached(
+                    "SELECT account_id, is_draft, draft_pending, body_complete,
+                            EXISTS(SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = m.account_id)
+                     FROM main.messages m
+                     WHERE m.account_id COLLATE BINARY = ?1 AND m.id COLLATE BINARY = ?2",
+                )
+                .map_err(|_| Value::Null)?;
+            Ok(stmt
+                .query_row(params![account_id, message_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, i64>(3)? != 0,
+                        row.get::<_, bool>(4)?,
+                    ))
+                })
+                .ok())
+        })
+    else {
         return unavailable();
     };
-    let row = db
-        .query_row(
-            "SELECT account_id, is_draft, draft_pending, body_complete,
-                    EXISTS(SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = m.account_id)
-             FROM main.messages m
-             WHERE m.account_id COLLATE BINARY = ?1 AND m.id COLLATE BINARY = ?2",
-            params![account_id, message_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get::<_, i64>(2)? != 0,
-                    row.get::<_, i64>(3)? != 0,
-                    row.get::<_, bool>(4)?,
-                ))
-            },
-        )
-        .ok();
     let Some((row_acct, is_draft, draft_pending, body_complete, account_exists)) = row else {
         return unavailable();
     };
@@ -1066,15 +1120,12 @@ fn handle_prepare_summary<E: PlatformEffects>(
     else {
         return json!({ "value": super::error_envelope("summary-invalid", "Reopen the message before choosing Summary.") });
     };
-    let db = match db::open_mail_db(&core.effects, &core.directory) {
-        Ok(db) => db,
-        Err(envelope) => return json!({ "value": envelope }),
-    };
-    let email = match db::read_full_email(&db, Some(account_id), email_id) {
-        Ok(Some(email)) => email,
-        Ok(None) => {
-            return json!({ "value": super::error_envelope("email-gone", "That message is no longer in this mailbox.") });
-        }
+    let email = match core.db_cache.with_mail_db(&core.effects, &core.directory, |cached| {
+        db::read_full_email(&cached.conn, Some(account_id), email_id)?.ok_or_else(|| {
+            super::error_envelope("email-gone", "That message is no longer in this mailbox.")
+        })
+    }) {
+        Ok(email) => email,
         Err(envelope) => return json!({ "value": envelope }),
     };
     let mail = Mail {
@@ -1227,28 +1278,34 @@ fn handle_copy_local_link<E: PlatformEffects>(core: &mut LiveCore<E>, payload: &
             None => return unavailable(),
         },
     };
-    let Ok(db) = db::open_mail_db(&core.effects, &core.directory) else {
-        return unavailable();
-    };
-    let Some(host_proof) = db::derive_db_local_link_proof(&db, account_id, message_id, body_epoch)
-    else {
-        return unavailable();
-    };
-    let link = match local_link::seal(&core.directory, account_id, message_id, &host_proof, false) {
-        Ok(link) => link,
-        Err(local_link::LinkError::Storage) => {
-            return json!({
-                "value": {
-                    "ok": false,
-                    "message": local_link::LinkError::Storage.to_string(),
-                }
-            });
+    let directory = &core.directory;
+    let link_res = core.db_cache.with_mail_db(&core.effects, directory, |cached| {
+        let Some(host_proof) =
+            db::derive_db_local_link_proof(&cached.conn, account_id, message_id, body_epoch)
+        else {
+            return Err(unavailable());
+        };
+        let link = match local_link::seal(directory, account_id, message_id, &host_proof, false) {
+            Ok(link) => link,
+            Err(local_link::LinkError::Storage) => {
+                return Err(json!({
+                    "value": {
+                        "ok": false,
+                        "message": local_link::LinkError::Storage.to_string(),
+                    }
+                }));
+            }
+            Err(_) => return Err(unavailable()),
+        };
+        if resolve_local_link_for_dir(directory, &cached.conn, &link).is_err() {
+            return Err(unavailable());
         }
-        Err(_) => return unavailable(),
+        Ok(link)
+    });
+    let link = match link_res {
+        Ok(link) => link,
+        Err(reply) => return reply,
     };
-    if core.resolve_local_link_with_db(&db, &link).is_err() {
-        return unavailable();
-    }
     if let Err(message) = core.effects.ensure_protocol_registered() {
         return json!({ "value": { "ok": false, "message": message } });
     }

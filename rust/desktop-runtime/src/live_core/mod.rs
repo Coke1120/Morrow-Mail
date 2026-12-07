@@ -264,6 +264,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub updater: LiveUpdater,
     pub debug_lines: Vec<Value>,
     pub last_link_notice: Option<String>,
+    pub(crate) db_cache: db::DbCache,
 }
 
 impl<E: PlatformEffects> LiveCore<E> {
@@ -295,6 +296,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater,
             debug_lines: Vec::new(),
             last_link_notice: None,
+            db_cache: db::DbCache::default(),
         })
     }
 
@@ -322,6 +324,10 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub fn counts(&self) -> usize {
         self.live_reads
+    }
+
+    pub fn close_cached_db(&mut self) {
+        self.db_cache.close_all();
     }
 
     pub fn directory(&self) -> &Path {
@@ -430,12 +436,13 @@ impl<E: PlatformEffects> LiveCore<E> {
         presentation: &str,
     ) -> Value {
         self.live_reads += 1;
-        let result = (|| -> Result<String, Value> {
-            let db = db::open_mail_db(&self.effects, &self.directory)?;
-            let row = db::read_receipt_email(&db, account_id, email_id)?;
-            document::receipt_html(&row, presentation, html::tokenize_simple_html)
-                .map_err(|err| error_envelope("receipt-pdf", &err.to_string()))
-        })();
+        let result = self
+            .db_cache
+            .with_mail_db(&self.effects, &self.directory, |cached| {
+                let row = db::read_receipt_email(&cached.conn, account_id, email_id)?;
+                document::receipt_html(&row, presentation, html::tokenize_simple_html)
+                    .map_err(|err| error_envelope("receipt-pdf", &err.to_string()))
+            });
         match result {
             Ok(html) => json!({ "value": { "html": html } }),
             Err(envelope) => json!({ "value": envelope }),
@@ -486,9 +493,16 @@ impl<E: PlatformEffects> LiveCore<E> {
         link: &str,
     ) -> Result<local_link::Target, local_link::LinkError> {
         self.live_reads += 1;
-        let db = db::open_mail_db(&self.effects, &self.directory)
-            .map_err(|_| local_link::LinkError::ProofMismatch)?;
-        self.resolve_local_link_with_db(&db, link)
+        let directory = &self.directory;
+        let mut resolved = None;
+        let open_res = self.db_cache.with_mail_db(&self.effects, directory, |cached| {
+            resolved = Some(resolve_local_link_for_dir(directory, &cached.conn, link));
+            Ok(())
+        });
+        if open_res.is_err() {
+            return Err(local_link::LinkError::ProofMismatch);
+        }
+        resolved.unwrap_or(Err(local_link::LinkError::ProofMismatch))
     }
 
     pub fn resolve_local_link_with_db(
@@ -496,12 +510,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         db: &Connection,
         link: &str,
     ) -> Result<local_link::Target, local_link::LinkError> {
-        local_link::resolve_link(&self.directory, link, |acct, msg, metadata| {
-            if metadata {
-                return None;
-            }
-            db::derive_db_local_link_proof(db, acct, msg, None)
-        })
+        resolve_local_link_for_dir(&self.directory, db, link)
     }
 
     pub fn open_local_message_link(&mut self, link: Option<&str>) -> Result<Value, &'static str> {
@@ -513,28 +522,36 @@ impl<E: PlatformEffects> LiveCore<E> {
             self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
             return Err(LOCAL_LINK_UNAVAILABLE);
         };
-        let target = match self.resolve_local_link(url) {
-            Ok(target) => target,
-            Err(_) => {
-                self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
-                return Err(LOCAL_LINK_UNAVAILABLE);
-            }
-        };
-        let Ok(db) = db::open_mail_db(&self.effects, &self.directory) else {
+        self.live_reads += 1;
+        let directory = &self.directory;
+        let mut resolved_target: Option<local_link::Target> = None;
+        let ok = self
+            .db_cache
+            .with_mail_db(&self.effects, directory, |cached| {
+                let target = resolve_local_link_for_dir(directory, &cached.conn, url)
+                    .map_err(|_| Value::Null)?;
+                let exists: bool = cached
+                    .conn
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
+                    )
+                    .map_err(|_| Value::Null)?
+                    .query_row(
+                        rusqlite::params![target.account_id, target.message_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if !exists {
+                    return Err(Value::Null);
+                }
+                resolved_target = Some(target);
+                Ok(())
+            })
+            .is_ok();
+        let Some(target) = resolved_target.filter(|_| ok) else {
             self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
             return Err(LOCAL_LINK_UNAVAILABLE);
         };
-        let exists: bool = db
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
-                rusqlite::params![target.account_id, target.message_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !exists {
-            self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
-            return Err(LOCAL_LINK_UNAVAILABLE);
-        }
         let seed = json!({
             "accountId": target.account_id,
             "messageId": target.message_id,
@@ -617,6 +634,19 @@ impl<E: PlatformEffects> LiveCore<E> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn resolve_local_link_for_dir(
+    directory: &Path,
+    db: &Connection,
+    link: &str,
+) -> Result<local_link::Target, local_link::LinkError> {
+    local_link::resolve_link(directory, link, |acct, msg, metadata| {
+        if metadata {
+            return None;
+        }
+        db::derive_db_local_link_proof(db, acct, msg, None)
+    })
 }
 
 pub fn error_envelope(code: &str, message: &str) -> Value {
