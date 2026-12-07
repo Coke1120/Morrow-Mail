@@ -8,6 +8,7 @@ use std::{
 
 use morrow_desktop_runtime::{
     live_core::{
+        async_ipc::{is_slow_spoke_channel, SpokePool},
         is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, ExternalUrlOutput,
         LiveCore, MemorySandboxSecrets, PlatformEffects, RecoveryScan,
     },
@@ -138,9 +139,9 @@ enum WindowsSecrets {
 pub struct WindowsEffects {
     profile_mode: ProfileMode,
     sandboxed_effects: bool,
-    clipboard: Box<dyn ClipboardSink>,
-    external_urls: Box<dyn ExternalUrlSink>,
-    protocol_registrar: Box<dyn ProtocolRegistrar>,
+    clipboard: Box<dyn ClipboardSink + Send>,
+    external_urls: Box<dyn ExternalUrlSink + Send>,
+    protocol_registrar: Box<dyn ProtocolRegistrar + Send>,
     secrets: WindowsSecrets,
 }
 
@@ -637,6 +638,7 @@ fn validate_and_create_default_profile_dir(directory: &Path) -> io::Result<PathB
     Ok(directory.to_path_buf())
 }
 
+#[derive(Clone)]
 pub struct LiveProfile {
     core: LiveCore<WindowsEffects>,
 }
@@ -668,36 +670,38 @@ impl LiveProfile {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn is_sandboxed_effects(&self) -> bool {
-        self.core.effects.sandboxed_effects
+        self.core.with_effects(|effects| effects.sandboxed_effects)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn set_clipboard_sink(&mut self, sink: Box<dyn ClipboardSink>) {
-        self.core.effects.clipboard = sink;
+    pub fn set_clipboard_sink(&self, sink: Box<dyn ClipboardSink + Send>) {
+        self.core.with_effects(|effects| effects.clipboard = sink);
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn set_protocol_registrar(&mut self, registrar: Box<dyn ProtocolRegistrar>) {
-        self.core.effects.protocol_registrar = registrar;
+    pub fn set_protocol_registrar(&self, registrar: Box<dyn ProtocolRegistrar + Send>) {
+        self.core
+            .with_effects(|effects| effects.protocol_registrar = registrar);
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn smoke_clipboard_text(&self) -> Option<&str> {
+    pub fn smoke_clipboard_text(&self) -> Option<String> {
         self.core.smoke_clipboard_text()
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn set_external_url_sink(&mut self, sink: Box<dyn ExternalUrlSink>) {
-        self.core.effects.external_urls = sink;
+    pub fn set_external_url_sink(&self, sink: Box<dyn ExternalUrlSink + Send>) {
+        self.core
+            .with_effects(|effects| effects.external_urls = sink);
     }
 
     #[cfg(test)]
-    pub fn smoke_external_urls(&self) -> &[String] {
+    pub fn smoke_external_urls(&self) -> Vec<String> {
         self.core.smoke_external_urls()
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn last_link_notice(&self) -> Option<&str> {
+    pub fn last_link_notice(&self) -> Option<String> {
         self.core.last_link_notice()
     }
 
@@ -707,7 +711,7 @@ impl LiveProfile {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn seed_smoke_update_ready(&mut self, version: &str) {
+    pub fn seed_smoke_update_ready(&self, version: &str) {
         self.core.seed_smoke_update_ready(version);
     }
 
@@ -717,9 +721,9 @@ impl LiveProfile {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn close_reader(&mut self) {
+    pub fn close_reader(&self) {
         self.core.close_reader();
-        self.core.session.close_window(WindowKey::Reader(1));
+        self.core.close_window(WindowKey::Reader(1));
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -740,7 +744,7 @@ impl LiveProfile {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn prepare_receipt_pdf(
-        &mut self,
+        &self,
         account_id: &str,
         email_id: &str,
         presentation: &str,
@@ -750,32 +754,57 @@ impl LiveProfile {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn start_receipt_preview(&mut self, byte_len: usize) -> Value {
+    pub fn start_receipt_preview(&self, byte_len: usize) -> Value {
         self.core.start_receipt_preview(byte_len)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn cancel_receipt_preview(&mut self) {
+    pub fn cancel_receipt_preview(&self) {
         self.core.cancel_receipt_preview();
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn reply_for_key(&mut self, key: WindowKey, body: &Value) -> Value {
+    pub fn set_event_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.core.set_event_wake(wake);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_slow_request(window: morrow_ipc_dispatcher::Window, body: &Value) -> bool {
+        is_slow_spoke_channel(window, body)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn spawn_slow_reply(
+        &self,
+        pool: &SpokePool,
+        key: WindowKey,
+        body: Value,
+        on_complete: impl FnOnce(Value) + Send + 'static,
+    ) -> Result<(), &'static str> {
+        let live_bg = self.clone();
+        pool.spawn(move || {
+            let reply = live_bg.reply_for_key(key, &body);
+            on_complete(reply);
+        })
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn reply_for_key(&self, key: WindowKey, body: &Value) -> Value {
         self.core.reply_for_key(key, body)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn drain_all_events(&mut self) -> Vec<(WindowKey, Vec<Value>)> {
-        self.core.session.drain_all()
+    pub fn drain_all_events(&self) -> Vec<(WindowKey, Vec<Value>)> {
+        self.core.drain_all_events()
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn close_window(&mut self, key: WindowKey) -> bool {
-        self.core.session.close_window(key)
+    pub fn close_window(&self, key: WindowKey) -> bool {
+        self.core.close_window(key)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn open_local_message_link(&mut self, link: Option<&str>) -> Result<Value, &'static str> {
+    pub fn open_local_message_link(&self, link: Option<&str>) -> Result<Value, &'static str> {
         self.core.open_local_message_link(link)
     }
 }
@@ -932,7 +961,7 @@ mod tests {
             "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);",
         )
         .unwrap();
-        let mut live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        let live = LiveProfile::new(dir.path().to_owned()).unwrap();
         let mut effects = WindowsEffects::default();
         assert_eq!(
             effects.open_external_url("https://accounts.google.com/o/oauth2/auth"),
@@ -1086,9 +1115,74 @@ mod tests {
             mem_default.open_external_url("https://accounts.google.com/o/oauth2/auth"),
             Ok(ExternalUrlOutput::Recorded)
         );
-        assert!(matches!(
+        assert_eq!(
             mem_default.write_clipboard("memory-win"),
             Ok(ClipboardOutput::InMemory)
+        );
+    }
+
+    #[test]
+    fn windows_async_ipc_pool_offloads_slow_spoke_while_fast_reads_complete_and_joins_cleanly() {
+        use morrow_desktop_runtime::live_core::async_ipc::MAX_SPOKE_WORKERS;
+        use morrow_ipc_dispatcher::Window;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc,
+        };
+        use std::time::Duration;
+
+        let dir = temp_profile();
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');",
+        )
+        .unwrap();
+        drop(db);
+
+        let live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let wake_hits_cb = Arc::clone(&wake_hits);
+        live.set_event_wake(move || {
+            wake_hits_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert!(LiveProfile::is_slow_request(
+            Window::Main,
+            &json!({ "channel": "mail:listFromNetwork", "payload": {} })
         ));
+        assert!(!LiveProfile::is_slow_request(
+            Window::Main,
+            &json!({ "channel": "mail:listAccounts" })
+        ));
+
+        let mut pool = SpokePool::new(MAX_SPOKE_WORKERS);
+        let (tx, rx) = mpsc::channel();
+        live.spawn_slow_reply(
+            &pool,
+            WindowKey::Main,
+            json!({
+                "operation": "invoke",
+                "channel": "mail:listFromNetwork",
+                "payload": { "accountId": "syn-1", "folderId": "INBOX" }
+            }),
+            move |reply| {
+                let _ = tx.send(reply);
+            },
+        )
+        .unwrap();
+
+        let fast = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
+        );
+        assert_eq!(fast["value"]["success"], true);
+        assert_eq!(fast["value"]["data"][0]["id"], "syn-1");
+
+        let slow = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(slow["value"]["success"], false);
+        pool.shutdown();
     }
 }

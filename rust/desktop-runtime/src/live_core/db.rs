@@ -3,6 +3,7 @@ use std::{
     fmt::Write as _,
     fs, io,
     path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -138,22 +139,27 @@ impl DbCache {
         self.mail.is_some()
     }
 
-    fn ensure_slot<'a>(
+    fn ensure_slot_once<'a>(
         slot: &'a mut Option<CachedDb>,
-        effects: &dyn PlatformEffects,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
         directory: &Path,
         filename: &str,
         register_functions: bool,
-    ) -> Result<&'a mut CachedDb, Value> {
-        if let Err(err) = check_db_sidecars(effects, directory, filename) {
+    ) -> Result<&'a mut CachedDb, (Value, bool)> {
+        if let Err((err, transient)) = check_db_sidecars_with_opener(open_file, directory, filename)
+        {
             *slot = None;
-            return Err(err);
+            return Err((err, transient));
         }
         let Ok(fp) = file_fingerprint(&directory.join(filename)) else {
             *slot = None;
-            let db = open_readonly_db_after_sidecar_check(effects, directory, filename)?;
+            let db =
+                open_readonly_db_after_sidecar_check_with_opener(open_file, directory, filename)?;
             drop(db);
-            return Err(error_envelope("mail_db", "Synthetic database is unavailable."));
+            return Err((
+                error_envelope("mail_db", "Synthetic database is unavailable."),
+                false,
+            ));
         };
         let hit = match slot.as_mut() {
             Some(cached) if cached.fingerprint == fp => cached.refresh_data_version().is_ok(),
@@ -161,10 +167,15 @@ impl DbCache {
         };
         if !hit {
             *slot = None;
-            let db = open_readonly_db_after_sidecar_check(effects, directory, filename)?;
+            let db =
+                open_readonly_db_after_sidecar_check_with_opener(open_file, directory, filename)?;
             if register_functions {
-                register_sqlite_functions(&db)
-                    .map_err(|_| error_envelope("mail_db", "Synthetic mailbox functions failed."))?;
+                register_sqlite_functions(&db).map_err(|_| {
+                    (
+                        error_envelope("mail_db", "Synthetic mailbox functions failed."),
+                        false,
+                    )
+                })?;
             }
             let dv = db
                 .pragma_query_value(None, "data_version", |row| row.get(0))
@@ -179,43 +190,157 @@ impl DbCache {
         Ok(slot.as_mut().expect("cached database slot populated"))
     }
 
+    fn ensure_slot_with_opener<'a>(
+        slot: &'a mut Option<CachedDb>,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: Option<&AtomicUsize>,
+        directory: &Path,
+        filename: &str,
+        register_functions: bool,
+    ) -> Result<&'a mut CachedDb, Value> {
+        let max_attempts = if active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0) {
+            25
+        } else {
+            1
+        };
+        for attempt in 0..max_attempts {
+            match Self::ensure_slot_once(slot, open_file, directory, filename, register_functions) {
+                Ok(_) => return Ok(slot.as_mut().expect("cached database slot populated")),
+                Err((_, transient))
+                    if transient
+                        && attempt + 1 < max_attempts
+                        && active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err((err, _)) => return Err(err),
+            }
+        }
+        Err(error_envelope(
+            "mail_sidecar",
+            "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+        ))
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn with_mail_db<T>(
         &mut self,
         effects: &dyn PlatformEffects,
         directory: &Path,
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
-        let cached = Self::ensure_slot(&mut self.mail, effects, directory, MAIL_DB, true)?;
+        let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.mail,
+            &open_file,
+            None,
+            directory,
+            MAIL_DB,
+            true,
+        )?;
         f(cached)
     }
 
+    pub(crate) fn with_mail_db_shared<T>(
+        &mut self,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: &AtomicUsize,
+        directory: &Path,
+        f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.mail,
+            open_file,
+            Some(active_spokes),
+            directory,
+            MAIL_DB,
+            true,
+        )?;
+        f(cached)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn with_optional_mail_db<T>(
         &mut self,
         effects: &dyn PlatformEffects,
         directory: &Path,
         f: impl FnOnce(Option<&mut CachedDb>) -> T,
     ) -> T {
-        let cached = Self::ensure_slot(&mut self.mail, effects, directory, MAIL_DB, true).ok();
+        let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.mail,
+            &open_file,
+            None,
+            directory,
+            MAIL_DB,
+            true,
+        )
+        .ok();
         f(cached)
     }
 
+    pub(crate) fn with_optional_mail_db_shared<T>(
+        &mut self,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: &AtomicUsize,
+        directory: &Path,
+        f: impl FnOnce(Option<&mut CachedDb>) -> T,
+    ) -> T {
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.mail,
+            open_file,
+            Some(active_spokes),
+            directory,
+            MAIL_DB,
+            true,
+        )
+        .ok();
+        f(cached)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn with_templates_db<T>(
         &mut self,
         effects: &dyn PlatformEffects,
         directory: &Path,
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
-        let cached =
-            Self::ensure_slot(&mut self.templates, effects, directory, TEMPLATES_DB, false)?;
+        let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.templates,
+            &open_file,
+            None,
+            directory,
+            TEMPLATES_DB,
+            false,
+        )?;
+        f(cached)
+    }
+
+    pub(crate) fn with_templates_db_shared<T>(
+        &mut self,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: &AtomicUsize,
+        directory: &Path,
+        f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.templates,
+            open_file,
+            Some(active_spokes),
+            directory,
+            TEMPLATES_DB,
+            false,
+        )?;
         f(cached)
     }
 }
 
-pub fn check_db_sidecars(
-    effects: &dyn PlatformEffects,
+fn check_db_sidecars_with_opener(
+    open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
     directory: &Path,
     db_name: &str,
-) -> Result<(), Value> {
+) -> Result<(), (Value, bool)> {
     for (suffix, journal) in [
         (".journal", true),
         (".journal.pending", true),
@@ -225,19 +350,43 @@ pub fn check_db_sidecars(
         ("-wal", false),
         ("-shm", false),
     ] {
-        match effects.open_regular_profile_file(directory, &format!("{db_name}{suffix}")) {
+        match open_file(directory, &format!("{db_name}{suffix}")) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Ok(file) if journal && file.metadata().is_ok_and(|m| m.len() == 0) => {}
             Ok(_) if journal => {
-                return Err(error_envelope(
-                    "mail_journal",
-                    "The mail journal needs replay before the mailbox can be read.",
+                return Err((
+                    error_envelope(
+                        "mail_journal",
+                        "The mail journal needs replay before the mailbox can be read.",
+                    ),
+                    false,
+                ));
+            }
+            Ok(_) if suffix == "-journal" => {
+                return Err((
+                    error_envelope(
+                        "mail_sidecar",
+                        "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                    ),
+                    true,
+                ));
+            }
+            Err(err) if suffix == "-journal" && err.raw_os_error() == Some(32) => {
+                return Err((
+                    error_envelope(
+                        "mail_sidecar",
+                        "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                    ),
+                    true,
                 ));
             }
             _ => {
-                return Err(error_envelope(
-                    "mail_sidecar",
-                    "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                return Err((
+                    error_envelope(
+                        "mail_sidecar",
+                        "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                    ),
+                    false,
                 ));
             }
         }
@@ -245,33 +394,44 @@ pub fn check_db_sidecars(
     Ok(())
 }
 
-fn open_readonly_db_after_sidecar_check(
+pub fn check_db_sidecars(
     effects: &dyn PlatformEffects,
     directory: &Path,
+    db_name: &str,
+) -> Result<(), Value> {
+    let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+    check_db_sidecars_with_opener(&open_file, directory, db_name).map_err(|(err, _)| err)
+}
+
+fn open_readonly_db_after_sidecar_check_with_opener(
+    open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+    directory: &Path,
     filename: &str,
-) -> Result<Connection, Value> {
+) -> Result<Connection, (Value, bool)> {
     let db_path = directory.join(filename);
-    let file = effects
-        .open_regular_profile_file(directory, filename)
-        .map_err(|err| {
-            let code = if filename == TEMPLATES_DB && err.kind() == io::ErrorKind::NotFound {
-                "mail_not_ready"
-            } else {
-                "mail_db"
-            };
-            let message = if code == "mail_not_ready" {
-                "Local mail is still opening. Try again when the mailbox is ready."
-            } else {
-                "Synthetic database is unavailable."
-            };
-            error_envelope(code, message)
-        })?;
+    let file = open_file(directory, filename).map_err(|err| {
+        let transient = err.raw_os_error() == Some(32);
+        let code = if filename == TEMPLATES_DB && err.kind() == io::ErrorKind::NotFound {
+            "mail_not_ready"
+        } else {
+            "mail_db"
+        };
+        let message = if code == "mail_not_ready" {
+            "Local mail is still opening. Try again when the mailbox is ready."
+        } else {
+            "Synthetic database is unavailable."
+        };
+        (error_envelope(code, message), transient)
+    })?;
     drop(file);
     let _ = &db_path;
-    let canon_dir = super::updater::strip_windows_verbatim(
-        fs::canonicalize(directory)
-            .map_err(|_| error_envelope("mail_db", "Synthetic database is unavailable."))?,
-    );
+    let canon_dir =
+        super::updater::strip_windows_verbatim(fs::canonicalize(directory).map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database is unavailable."),
+                false,
+            )
+        })?);
     let canon_db_path = canon_dir.join(filename);
     let db = Connection::open_with_flags(
         &canon_db_path,
@@ -279,17 +439,52 @@ fn open_readonly_db_after_sidecar_check(
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .map_err(|_| error_envelope("mail_db", "Synthetic database could not be opened."))?;
+    .map_err(|_| {
+        (
+            error_envelope("mail_db", "Synthetic database could not be opened."),
+            false,
+        )
+    })?;
     db.busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
-        .map_err(|_| error_envelope("mail_db", "Synthetic database configuration failed."))?;
+        .map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database configuration failed."),
+                false,
+            )
+        })?;
     db.pragma_update(None, "temp_store", "MEMORY")
-        .map_err(|_| error_envelope("mail_db", "Synthetic database configuration failed."))?;
+        .map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database configuration failed."),
+                false,
+            )
+        })?;
     db.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| error_envelope("mail_db", "Synthetic database configuration failed."))?;
+        .map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database configuration failed."),
+                false,
+            )
+        })?;
     db.pragma_update(None, "cache_size", READONLY_CACHE_SIZE_KIB)
-        .map_err(|_| error_envelope("mail_db", "Synthetic database configuration failed."))?;
+        .map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database configuration failed."),
+                false,
+            )
+        })?;
     db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     Ok(db)
+}
+
+fn open_readonly_db_after_sidecar_check(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    filename: &str,
+) -> Result<Connection, Value> {
+    let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+    open_readonly_db_after_sidecar_check_with_opener(&open_file, directory, filename)
+        .map_err(|(err, _)| err)
 }
 
 pub fn open_readonly_db(
@@ -659,20 +854,19 @@ pub fn derive_db_local_link_proof(
         .ok()?;
     let row = stmt
         .query_row(params![account_id, message_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                ))
-            },
-        )
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })
         .ok()?;
     let (
         folder_path,
@@ -1053,11 +1247,7 @@ pub(crate) fn handle_list_from_cache_with_db(
         ));
     }
     let filter_unread = query.filter_unread == Some(true);
-    let unread_clause = if filter_unread {
-        " AND unread = 1"
-    } else {
-        ""
-    };
+    let unread_clause = if filter_unread { " AND unread = 1" } else { "" };
     let order_col = match query.sort_by.as_deref() {
         Some("sender") => "COALESCE(NULLIF(from_display_name, ''), from_addr, '') COLLATE NOCASE",
         Some("subject") => "COALESCE(subject, '') COLLATE NOCASE",
@@ -1078,7 +1268,9 @@ pub(crate) fn handle_list_from_cache_with_db(
                 .collect(),
             None => cached
                 .conn
-                .prepare_cached("SELECT account_id, path FROM main.folders WHERE well_known = 'inbox'")
+                .prepare_cached(
+                    "SELECT account_id, path FROM main.folders WHERE well_known = 'inbox'",
+                )
                 .map_err(|_| error_envelope("mail_db", "Folders query failed."))?
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1286,7 +1478,9 @@ pub(crate) fn handle_search_with_db(db: &Connection, payload: &Value) -> Result<
         .map_err(|_| error_envelope("search_invalid", "Invalid search request."))?;
     if let Some(account_id) = req.account_id.as_deref().filter(|s| !s.is_empty()) {
         let exists: bool = db
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM main.accounts WHERE id COLLATE BINARY = ?1)")
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM main.accounts WHERE id COLLATE BINARY = ?1)",
+            )
             .map_err(|_| error_envelope("mail_db", "Search scope query failed."))?
             .query_row([account_id], |row| row.get(0))
             .unwrap_or(false);

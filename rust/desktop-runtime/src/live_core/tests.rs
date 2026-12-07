@@ -208,7 +208,7 @@ fn seed_synthetic_db(dir: &Path) {
 fn live_core_parity_and_six_system_channels_and_event_bus_work() {
     let dir = temp_profile();
     seed_synthetic_db(dir.path());
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
     assert_eq!(core.secrets_service(), MEMORY_SERVICE);
 
     // 3 drifted parity channels: templates, zip preview, bot:getAccess
@@ -291,7 +291,10 @@ fn live_core_parity_and_six_system_channels_and_event_bus_work() {
     assert_eq!(upd["events"][0]["subscriptionId"], sub_id);
 
     core.reply_for_key(WindowKey::Main, &json!({ "operation": "navigate" }));
-    assert_eq!(core.session.subscription_count(WindowKey::Main), 0);
+    assert_eq!(
+        core.with_session(|s| s.subscription_count(WindowKey::Main)),
+        0
+    );
 }
 
 #[test]
@@ -336,12 +339,9 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
     .unwrap();
     drop(db);
 
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
     {
-        let host = CoreSpokeHost {
-            core: &mut core,
-            window: Window::Main,
-        };
+        let host = CoreSpokeHost::new(&core, Window::Main);
         let rows = host.list_accounts().unwrap();
         let arr = rows.as_array().unwrap();
         assert_eq!(arr.len(), 2);
@@ -357,10 +357,7 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
     // Active WAL sidecar triggers fail-closed coded error.
     std::fs::write(dir.path().join("mail.sqlite-wal"), b"wal").unwrap();
     {
-        let host = CoreSpokeHost {
-            core: &mut core,
-            window: Window::Main,
-        };
+        let host = CoreSpokeHost::new(&core, Window::Main);
         let err = host.list_accounts().unwrap_err();
         assert!(err.starts_with("mail_sidecar:"), "unexpected error: {err}");
     }
@@ -404,11 +401,8 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
         .unwrap();
     drop(full_db);
 
-    let mut full_core = LiveCore::new(full_dir.path().to_owned(), TestEffects::default()).unwrap();
-    let host = CoreSpokeHost {
-        core: &mut full_core,
-        window: Window::Main,
-    };
+    let full_core = LiveCore::new(full_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let host = CoreSpokeHost::new(&full_core, Window::Main);
     let rows = host.list_accounts().unwrap();
     let arr = rows.as_array().unwrap();
     assert_eq!(arr.len(), 2);
@@ -451,12 +445,9 @@ fn spoke_host_open_external_url_records_in_sandbox_and_launches_immediately_in_n
     seed_synthetic_db(dir.path());
     let dispatches: [SpokeDispatch; 1] = [open_handler];
 
-    let mut sandbox_core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let sandbox_core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
     {
-        let mut host = CoreSpokeHost {
-            core: &mut sandbox_core,
-            window: Window::Main,
-        };
+        let mut host = CoreSpokeHost::new(&sandbox_core, Window::Main);
         let reply = dispatch_spoke_with(
             &mut host,
             &dispatches,
@@ -485,18 +476,16 @@ fn spoke_host_open_external_url_records_in_sandbox_and_launches_immediately_in_n
         native_browser_urls: true,
         ..TestEffects::default()
     };
-    let mut native_core = LiveCore::new(dir.path().to_owned(), native_effects).unwrap();
+    let native_core = LiveCore::new(dir.path().to_owned(), native_effects).unwrap();
     {
-        let mut host = CoreSpokeHost {
-            core: &mut native_core,
-            window: Window::AiSetup,
-        };
+        let mut host = CoreSpokeHost::new(&native_core, Window::AiSetup);
         // Verify host.open_external_url launches immediately BEFORE dispatch returns.
         assert!(host
             .open_external_url("https://auth.openai.com/oauth/authorize")
             .is_ok());
-        assert_eq!(host.core.effects.launched_urls.len(), 1);
-        seen_before_return.store(host.core.effects.launched_urls.len(), Ordering::SeqCst);
+        let launched_len = host.core.with_effects(|e| e.launched_urls.len());
+        assert_eq!(launched_len, 1);
+        seen_before_return.store(launched_len, Ordering::SeqCst);
 
         let reply = dispatch_spoke_with(
             &mut host,
@@ -510,7 +499,7 @@ fn spoke_host_open_external_url_records_in_sandbox_and_launches_immediately_in_n
     }
     assert_eq!(launched_during_dispatch.load(Ordering::SeqCst), 1);
     assert_eq!(
-        native_core.effects.launched_urls,
+        native_core.with_effects(|e| e.launched_urls.clone()),
         [
             "https://auth.openai.com/oauth/authorize",
             "https://auth.openai.com/oauth/authorize?next=2"
@@ -529,11 +518,8 @@ fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
 
     let dir = temp_profile();
     seed_synthetic_db(dir.path());
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
-    let mut host = CoreSpokeHost {
-        core: &mut core,
-        window: Window::Main,
-    };
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let mut host = CoreSpokeHost::new(&core, Window::Main);
 
     for invalid in [
         "http://127.0.0.1:4321/api/bot/v1/call",
@@ -609,7 +595,7 @@ fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
 fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
     let dir = temp_profile();
     seed_synthetic_db(dir.path());
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
 
     // bot:getAccess is now owned by morrow-bot-server::ipc::dispatch rather than the baseline stub.
     let bot_via_spoke = core.reply(Window::Main, &json!({ "channel": "bot:getAccess" }));
@@ -628,7 +614,7 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
         "mail:takeNotificationTarget",
     ] {
         let reply = spoke_or(
-            &mut core,
+            &core,
             Window::Main,
             channel,
             &Value::Null,
@@ -637,10 +623,7 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
         assert_eq!(reply["value"]["fallback"], channel);
     }
 
-    let mut host = CoreSpokeHost {
-        core: &mut core,
-        window: Window::Main,
-    };
+    let mut host = CoreSpokeHost::new(&core, Window::Main);
     fn override_handler(
         _host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
         channel: &str,
@@ -658,10 +641,9 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
 fn app_get_version_matches_package_json() {
     let dir = temp_profile();
     seed_synthetic_db(dir.path());
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
     let expected_version: Value =
-        serde_json::from_str::<Value>(include_str!("../../../../package.json")).unwrap()
-            ["version"]
+        serde_json::from_str::<Value>(include_str!("../../../../package.json")).unwrap()["version"]
             .clone();
     assert!(expected_version.as_str().is_some_and(|v| !v.is_empty()));
     let reply = core.reply(
@@ -703,8 +685,8 @@ fn cached_readonly_connection_releases_lock_and_close_hook_allows_replace() {
         }
     }
 
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
-    assert!(!core.db_cache.has_cached_mail());
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    assert!(!core.has_cached_mail());
 
     let list = core.reply(
         Window::Main,
@@ -714,7 +696,7 @@ fn cached_readonly_connection_releases_lock_and_close_hook_allows_replace() {
         }),
     );
     assert_eq!(list["value"]["success"], true);
-    assert!(core.db_cache.has_cached_mail());
+    assert!(core.has_cached_mail());
 
     let opened = core.reply(
         Window::Main,
@@ -723,7 +705,10 @@ fn cached_readonly_connection_releases_lock_and_close_hook_allows_replace() {
             "payload": { "accountId": "syn-1", "emailId": "m-1" }
         }),
     );
-    assert_eq!(opened["value"]["data"]["email"]["subject"], "Quarterly Invoice");
+    assert_eq!(
+        opened["value"]["data"]["email"]["subject"],
+        "Quarterly Invoice"
+    );
 
     let searched = core.reply(
         Window::Main,
@@ -770,11 +755,14 @@ fn cached_readonly_connection_releases_lock_and_close_hook_allows_replace() {
             "payload": { "accountId": "syn-1", "emailId": "m-1" }
         }),
     );
-    assert_eq!(reopened["value"]["data"]["email"]["subject"], "Updated Subject");
+    assert_eq!(
+        reopened["value"]["data"]["email"]["subject"],
+        "Updated Subject"
+    );
 
     // Spoke dispatch & updater hooks proactively release cached handles.
     let _ = core.reply(Window::Main, &json!({ "channel": "mail:listScheduled" }));
-    assert!(!core.db_cache.has_cached_mail());
+    assert!(!core.has_cached_mail());
 
     // Re-open cache, then test explicit close_cached_db() + atomic file replacement.
     let _ = core.reply(
@@ -784,9 +772,9 @@ fn cached_readonly_connection_releases_lock_and_close_hook_allows_replace() {
             "payload": { "accountId": "syn-1", "emailId": "m-1" }
         }),
     );
-    assert!(core.db_cache.has_cached_mail());
+    assert!(core.has_cached_mail());
     core.close_cached_db();
-    assert!(!core.db_cache.has_cached_mail());
+    assert!(!core.has_cached_mail());
 
     let replacement = dir.path().join("replacement.sqlite");
     {
@@ -830,14 +818,14 @@ fn cached_readonly_connection_releases_lock_and_close_hook_allows_replace() {
     );
 
     let _ = core.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
-    assert!(!core.db_cache.has_cached_mail());
+    assert!(!core.has_cached_mail());
 }
 
 #[test]
 fn cached_readonly_connection_drops_on_sidecar_and_rejects_links() {
     let dir = temp_profile();
     seed_synthetic_db(dir.path());
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
 
     let ok_list = core.reply(
         Window::Main,
@@ -847,7 +835,7 @@ fn cached_readonly_connection_drops_on_sidecar_and_rejects_links() {
         }),
     );
     assert_eq!(ok_list["value"]["success"], true);
-    assert!(core.db_cache.has_cached_mail());
+    assert!(core.has_cached_mail());
 
     std::fs::write(dir.path().join("mail.sqlite-wal"), b"wal").unwrap();
     let blocked = core.reply(
@@ -859,7 +847,7 @@ fn cached_readonly_connection_drops_on_sidecar_and_rejects_links() {
     );
     assert_eq!(blocked["value"]["success"], false);
     assert_eq!(blocked["value"]["error"]["code"], "mail_sidecar");
-    assert!(!core.db_cache.has_cached_mail());
+    assert!(!core.has_cached_mail());
 
     std::fs::remove_file(dir.path().join("mail.sqlite-wal")).unwrap();
     let recovered = core.reply(
@@ -870,7 +858,7 @@ fn cached_readonly_connection_drops_on_sidecar_and_rejects_links() {
         }),
     );
     assert_eq!(recovered["value"]["success"], true);
-    assert!(core.db_cache.has_cached_mail());
+    assert!(core.has_cached_mail());
 
     #[cfg(unix)]
     {
@@ -885,7 +873,7 @@ fn cached_readonly_connection_drops_on_sidecar_and_rejects_links() {
         );
         assert_eq!(hardlinked["value"]["success"], false);
         assert_eq!(hardlinked["value"]["error"]["code"], "mail_db");
-        assert!(!core.db_cache.has_cached_mail());
+        assert!(!core.has_cached_mail());
         std::fs::remove_file(&alias).unwrap();
     }
 }
@@ -916,7 +904,7 @@ fn list_from_cache_paging_reuses_count_and_invalidates_on_external_write() {
             .unwrap();
         }
     }
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
 
     let p0 = core.reply(
         Window::Main,
@@ -1032,7 +1020,7 @@ fn suggest_recipients_finds_matches_past_200_senders_and_escapes_wildcards() {
             .unwrap();
         }
     }
-    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
 
     let vip = core.reply(
         Window::Main,
@@ -1067,4 +1055,181 @@ fn suggest_recipients_finds_matches_past_200_senders_and_escapes_wildcards() {
     assert_eq!(recent_rows.len(), 20);
     assert_eq!(recent_rows[0]["address"], "sender@example.invalid");
     assert_eq!(recent_rows[1]["address"], "sender-249@example.invalid");
+}
+
+#[test]
+fn async_ipc_classifier_and_nonblocking_fast_reads_during_slow_spoke() {
+    use std::{
+        sync::{mpsc, Arc, Barrier},
+        time::{Duration, Instant},
+    };
+
+    use super::async_ipc::{is_slow_spoke_channel, ActiveSpokeGuard, SpokePool};
+
+    // Fast read-only / settings / subscription channels stay synchronous.
+    for (win, body) in [
+        (
+            Window::Main,
+            json!({ "operation": "subscribe", "channel": "mail:syncStatus" }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "mail:listFromCache", "payload": {} }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "mail:openEmail", "payload": {} }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "mail:searchLocal", "payload": {} }),
+        ),
+        (Window::Main, json!({ "channel": "config:getTheme" })),
+        (
+            Window::Reader,
+            json!({ "channel": "mail:openEmail", "payload": {} }),
+        ),
+        (
+            Window::Compose,
+            json!({ "channel": "mail:suggestRecipients", "payload": {} }),
+        ),
+        (Window::Translate, json!({ "channel": "config:getTheme" })),
+        (
+            Window::ReceiptPdf,
+            json!({ "channel": "receipt-pdf:bytes" }),
+        ),
+    ] {
+        assert!(
+            !is_slow_spoke_channel(win, &body),
+            "expected fast channel for {win:?}: {body}"
+        );
+    }
+
+    // Slow network / AI / spoke channels route to worker pool.
+    for (win, body) in [
+        (
+            Window::Main,
+            json!({ "channel": "mail:listFromNetwork", "payload": {} }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "mail:send", "payload": {} }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "nativeAgent:chat", "payload": {} }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "emailBrain:refresh", "payload": {} }),
+        ),
+        (
+            Window::AiSetup,
+            json!({ "channel": "host:aiTest", "payload": {} }),
+        ),
+        (
+            Window::Compose,
+            json!({ "channel": "mail:send", "payload": {} }),
+        ),
+    ] {
+        assert!(
+            is_slow_spoke_channel(win, &body),
+            "expected slow channel for {win:?}: {body}"
+        );
+    }
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let mut pool = SpokePool::new(4);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+
+    let core_bg = core.clone();
+    let entered_bg = Arc::clone(&entered);
+    let release_bg = Arc::clone(&release);
+    pool.spawn(move || {
+        let _guard = ActiveSpokeGuard::enter(&core_bg.active_spokes);
+        core_bg.close_cached_db();
+        entered_bg.wait();
+        // Hold spoke active until main thread completes fast reads.
+        release_bg.wait();
+        let _ = tx.send(json!({ "value": { "slowDone": true } }));
+    })
+    .unwrap();
+
+    entered.wait();
+    let start = Instant::now();
+    let fast_list = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }
+        }),
+    );
+    let fast_open = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1" }
+        }),
+    );
+    let fast_elapsed = start.elapsed();
+    assert_eq!(fast_list["value"]["success"], true);
+    assert_eq!(fast_open["value"]["success"], true);
+    assert!(
+        fast_elapsed < Duration::from_millis(200),
+        "fast read blocked during slow spoke: {fast_elapsed:?}"
+    );
+    // Slow spoke has not returned yet while fast reads already succeeded.
+    assert!(rx.try_recv().is_err());
+
+    release.wait();
+    let slow_reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(slow_reply["value"]["slowDone"], true);
+    pool.shutdown();
+}
+
+#[test]
+fn transient_rollback_journal_retries_only_when_spoke_active() {
+    use std::{sync::Arc, time::Duration};
+
+    use super::async_ipc::ActiveSpokeGuard;
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let journal = dir.path().join("mail.sqlite-journal");
+
+    // With no active spoke, -journal must fail closed immediately.
+    std::fs::write(&journal, b"stale-rollback-journal").unwrap();
+    let blocked = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1" }
+        }),
+    );
+    assert_eq!(blocked["value"]["error"]["code"], "mail_sidecar");
+
+    // With an active spoke committing and clearing -journal shortly, fast read succeeds.
+    let guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    let journal_remover = Arc::new(journal.clone());
+    let remover_handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(35));
+        let _ = std::fs::remove_file(&*journal_remover);
+    });
+    let recovered = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1" }
+        }),
+    );
+    remover_handle.join().unwrap();
+    drop(guard);
+    assert_eq!(recovered["value"]["success"], true);
+    assert_eq!(recovered["value"]["data"]["email"]["id"], "m-1");
 }

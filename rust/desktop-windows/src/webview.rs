@@ -18,6 +18,7 @@ use crate::{
     windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
 };
 use morrow_desktop_runtime::{
+    live_core::async_ipc::{SpokePool, MAX_SPOKE_WORKERS},
     paths::Platform,
     windows::{place, shell_minimum_size, Size},
 };
@@ -213,7 +214,7 @@ fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'stati
         .expect("fixed asset headers")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Main,
     Reader(u64),
@@ -246,6 +247,12 @@ impl Source {
 
 enum HostEvent {
     Bridge(Source, Option<u64>, String),
+    BridgeAsyncReply {
+        source: Source,
+        id: Option<u64>,
+        channel: String,
+        reply: Value,
+    },
     FlushEvents,
     ReaderTitle(u64, String),
     ComposeLoad(u64, PageLoadEvent),
@@ -618,6 +625,315 @@ fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Resu
     Ok(())
 }
 
+fn open_reader_window(
+    context: &mut WebContext,
+    target: &EventLoopWindowTarget<HostEvent>,
+    generation: &mut u64,
+    backend: &mut Backend,
+    owner_window: &Window,
+    root: &PathBuf,
+    preload: &str,
+    proxy: &EventLoopProxy<HostEvent>,
+) -> Result<Reader, Box<dyn std::error::Error>> {
+    *generation += 1;
+    let current_gen = *generation;
+    let reader_displays = monitor_displays(target);
+    let (reader_builder, _, _) = apply_placement(
+        WindowBuilder::new()
+            .with_owner_window(owner_window.hwnd())
+            .with_title("Message — Morrow Mail"),
+        backend,
+        WindowKind::Reader,
+        900.0,
+        680.0,
+        &reader_displays,
+    );
+    let child_window = reader_builder.build(target)?;
+    let child_webview = build_webview(
+        context,
+        &child_window,
+        root.clone(),
+        preload,
+        proxy.clone(),
+        Source::Reader(current_gen),
+    )?;
+    child_window.set_focus();
+    Ok(Reader {
+        generation: current_gen,
+        webview: child_webview,
+        window: child_window,
+    })
+}
+
+fn close_receipt(
+    receipt: &mut Option<ReceiptWindow>,
+    receipts: &mut ReceiptWindows,
+    backend: &mut Backend,
+) {
+    if let Some(child) = receipt.take() {
+        receipts.cancel(child.generation);
+        if let Backend::Live(live) = backend {
+            live.cancel_receipt_preview();
+        }
+        drop(child);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_bridge_reply(
+    source: Source,
+    id: Option<u64>,
+    channel: &str,
+    mut reply: Value,
+    close_translate: Option<u64>,
+    cancel_receipt: bool,
+    backend: &mut Backend,
+    use_persistent_udf: bool,
+    webview: &WebView,
+    window: &Window,
+    reader: &mut Option<Reader>,
+    receipt: &mut Option<ReceiptWindow>,
+    receipts: &mut ReceiptWindows,
+    compose: &mut ComposeWindows,
+    compose_windows: &mut HashMap<u64, ComposeWindow>,
+    translate: &mut TranslateWindows,
+    translate_windows: &mut HashMap<u64, TranslateWindow>,
+    context: &mut WebContext,
+    target: &EventLoopWindowTarget<HostEvent>,
+    root: &PathBuf,
+    preload: &str,
+    proxy: &EventLoopProxy<HostEvent>,
+    generation: &mut u64,
+    shell_closed: bool,
+    result: &mut Result<String, String>,
+    control: &mut ControlFlow,
+) {
+    if matches!(&*backend, Backend::Live(_))
+        && webview_profile::is_account_cache_clear_channel(channel, &reply)
+    {
+        if let Err(err) = webview.clear_all_browsing_data() {
+            eprintln!("Failed to clear WebView2 browsing data: {err}");
+        }
+        if use_persistent_udf {
+            if let Backend::Live(live) = &*backend {
+                if let Err(err) = webview_profile::mark_udf_clear_pending(live.directory()) {
+                    eprintln!("Failed to mark persistent WebView2 profile for clear: {err}");
+                }
+            }
+        }
+    }
+    let response = reply.as_object_mut().expect("object reply");
+    if let Some(info) = response.remove("openTranslate") {
+        if let Some(previous) = info["previous"].as_u64() {
+            drop(translate_windows.remove(&previous));
+        }
+        let translate_id = info["id"].as_u64().expect("Translate ID");
+        let title = info["title"].as_str().expect("Translate title");
+        let opened = (|| -> Result<TranslateWindow, Box<dyn std::error::Error>> {
+            let child_window = WindowBuilder::new()
+                .with_title(title)
+                .with_inner_size(LogicalSize::new(1100, 760))
+                .with_min_inner_size(LogicalSize::new(760, 480))
+                .build(target)?;
+            let child_webview = build_webview(
+                context,
+                &child_window,
+                root.clone(),
+                preload,
+                proxy.clone(),
+                Source::Translate(translate_id),
+            )?;
+            child_window.set_focus();
+            Ok(TranslateWindow {
+                webview: child_webview,
+                window: child_window,
+                smoke_status: "loading",
+            })
+        })();
+        match opened {
+            Ok(child) => {
+                translate_windows.insert(translate_id, child);
+            }
+            Err(error) => {
+                eprintln!("Unable to open fixture Translate: {error}");
+                translate.remove(translate_id);
+                reply = serde_json::json!({ "error": OPEN_FAILED });
+            }
+        }
+    } else if let Some(info) = response.remove("openCompose") {
+        let compose_id = info["id"].as_u64().expect("Compose ID");
+        let title = info["title"].as_str().expect("Compose title").to_owned();
+        let opened = (|| -> Result<ComposeWindow, Box<dyn std::error::Error>> {
+            let child_window = WindowBuilder::new()
+                .with_title(&title)
+                .with_inner_size(LogicalSize::new(1200, 900))
+                .with_min_inner_size(LogicalSize::new(720, 560))
+                .build(target)?;
+            let child_webview = build_webview(
+                context,
+                &child_window,
+                root.clone(),
+                preload,
+                proxy.clone(),
+                Source::Compose(compose_id),
+            )?;
+            child_window.set_focus();
+            Ok(ComposeWindow {
+                webview: child_webview,
+                window: child_window,
+                ready: false,
+                close_requested: false,
+            })
+        })();
+        match opened {
+            Ok(child) => {
+                compose_windows.insert(compose_id, child);
+            }
+            Err(error) => {
+                compose.remove(compose_id);
+                reply = serde_json::json!({ "error": format!("Unable to open fixture Compose: {error}") });
+            }
+        }
+    } else if response.remove("openReader").is_some() {
+        match open_reader_window(
+            context, target, generation, backend, window, root, preload, proxy,
+        ) {
+            Ok(child) => *reader = Some(child),
+            Err(error) => {
+                match &mut *backend {
+                    Backend::Fixture(desktop) => desktop.close_reader(),
+                    Backend::Live(live) => live.close_reader(),
+                }
+                reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
+            }
+        }
+    }
+    let response = reply.as_object_mut().expect("object reply");
+    let title = response.remove("composeTitle");
+    let close_id = response.remove("closeCompose").and_then(|id| id.as_u64());
+    if let Some(update) = response.remove("translateUpdate") {
+        let child_target = update["id"]
+            .as_u64()
+            .and_then(|id| translate_windows.get(&id));
+        if let Some(child) = child_target {
+            if let Ok(arg) = js_json_arg(&update["snapshot"]) {
+                let _ = child
+                    .webview
+                    .evaluate_script(&format!("window.__morrowFixtureTranslateUpdate({arg});"));
+            }
+        }
+    }
+    let is_fixture = matches!(&*backend, Backend::Fixture(_));
+    let translate_event = response.remove("mailTranslateEvent").filter(|_| is_fixture);
+    let draft_event = response.remove("aiDraftWriteEvent").filter(|_| is_fixture);
+    let update_prepare = response
+        .remove("updatePrepareForInstall")
+        .filter(|_| is_fixture);
+    let update_resume = response.remove("updateResume").filter(|_| is_fixture);
+    let update_state = response.remove("updateState").filter(|_| is_fixture);
+    let sync_status = response.remove("syncStatus").filter(|_| is_fixture);
+    let delivered_events = response.remove("events");
+    let reply_view = match source {
+        Source::Main => webview,
+        Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
+        Source::ReceiptPdf(_) => &receipt.as_ref().expect("current receipt").webview,
+        Source::Translate(id) => &translate_windows[&id].webview,
+        Source::Compose(id) => {
+            let child = compose_windows.get_mut(&id).expect("current Compose");
+            if let Some(title) = title.as_ref().and_then(serde_json::Value::as_str) {
+                child.window.set_title(title);
+            }
+            &child.webview
+        }
+    };
+    if id.is_some()
+        || sync_status.is_some()
+        || translate_event.is_some()
+        || draft_event.is_some()
+        || update_prepare.is_some()
+        || update_resume.is_some()
+        || update_state.is_some()
+        || delivered_events.is_some()
+    {
+        let eval_result = build_reply_script(
+            id,
+            &reply,
+            &[
+                ("__morrowFixtureSyncStatus", sync_status.as_ref()),
+                ("__morrowLiveTranslateEvent", translate_event.as_ref()),
+                ("__morrowLiveDraftWriteEvent", draft_event.as_ref()),
+                (
+                    "__morrowLiveUpdatePrepareForInstall",
+                    update_prepare.as_ref(),
+                ),
+                ("__morrowLiveUpdateResume", update_resume.as_ref()),
+                ("__morrowLiveUpdateState", update_state.as_ref()),
+                ("__morrowDeliverEvents", delivered_events.as_ref()),
+            ],
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|script| {
+            reply_view
+                .evaluate_script(&script)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(error) = eval_result {
+            *result = Err(error);
+            *control = ControlFlow::Exit;
+        }
+    }
+    if matches!(&*backend, Backend::Live(_)) {
+        let _ = proxy.send_event(HostEvent::FlushEvents);
+    }
+    if cancel_receipt {
+        close_receipt(receipt, receipts, backend);
+        window.set_focus();
+        let _ = webview.focus();
+    }
+    if let Some(id) = close_translate {
+        drop(translate_windows.remove(&id));
+        translate.remove(id);
+    }
+    if let Some(id) = close_id {
+        drop(compose_windows.remove(&id));
+        compose.remove(id);
+        if let Backend::Live(live) = backend {
+            live.close_window(WindowKey::Compose(id));
+        }
+        if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
+            *control = ControlFlow::Exit;
+        }
+    }
+}
+
+fn spawn_live_slow_bridge(
+    live: &LiveProfile,
+    pool: &SpokePool,
+    proxy: &EventLoopProxy<HostEvent>,
+    source: Source,
+    id: Option<u64>,
+    channel: &str,
+    request: &Value,
+) -> Option<Value> {
+    if !LiveProfile::is_slow_request(source.window(), request) {
+        return None;
+    }
+    let reply_proxy = proxy.clone();
+    let channel_owned = channel.to_owned();
+    if let Err(err) = live.spawn_slow_reply(pool, source.key(), request.clone(), move |reply| {
+        let _ = reply_proxy.send_event(HostEvent::BridgeAsyncReply {
+            source,
+            id,
+            channel: channel_owned,
+            reply,
+        });
+    }) {
+        Some(json!({ "error": err }))
+    } else {
+        Some(Value::Null)
+    }
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --receipt-pdf-fixture | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --default-live-smoke | --live-smoke | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
     let executable = env::current_exe()?;
@@ -868,40 +1184,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok::<_, Box<dyn std::error::Error>>((window, context, webview))
         })?;
     let mut render_context = LazyReceiptRenderContext::default();
-    let open_reader_window = |context: &mut WebContext,
-                              target: &EventLoopWindowTarget<HostEvent>,
-                              generation: &mut u64,
-                              backend: &mut Backend|
-     -> Result<Reader, Box<dyn std::error::Error>> {
-        *generation += 1;
-        let current_gen = *generation;
-        let reader_displays = monitor_displays(target);
-        let (reader_builder, _, _) = apply_placement(
-            WindowBuilder::new()
-                .with_owner_window(window.hwnd())
-                .with_title("Message — Morrow Mail"),
-            backend,
-            WindowKind::Reader,
-            900.0,
-            680.0,
-            &reader_displays,
-        );
-        let child_window = reader_builder.build(target)?;
-        let child_webview = build_webview(
-            context,
-            &child_window,
-            root.clone(),
-            &preload,
-            proxy.clone(),
-            Source::Reader(current_gen),
-        )?;
-        child_window.set_focus();
-        Ok(Reader {
-            generation: current_gen,
-            webview: child_webview,
-            window: child_window,
-        })
-    };
+    if let Backend::Live(live) = &backend {
+        let flush_proxy = proxy.clone();
+        live.set_event_wake(move || {
+            let _ = flush_proxy.send_event(HostEvent::FlushEvents);
+        });
+    }
+    let mut spoke_pool = SpokePool::new(MAX_SPOKE_WORKERS);
     let mut reader: Option<Reader> = None;
     let mut link_notice: Option<LinkNoticeWindow> = None;
     let mut compose = ComposeWindows::default();
@@ -996,17 +1285,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             &mut backend,
         )?);
     }
-    let close_receipt = |receipt: &mut Option<ReceiptWindow>,
-                         receipts: &mut ReceiptWindows,
-                         backend: &mut Backend| {
-        if let Some(child) = receipt.take() {
-            receipts.cancel(child.generation);
-            if let Backend::Live(live) = backend {
-                live.cancel_receipt_preview();
-            }
-            drop(child);
-        }
-    };
     let mut shell_closed = false;
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
@@ -1104,6 +1382,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             target,
                             &mut generation,
                             &mut backend,
+                            &window,
+                            &root,
+                            &preload,
+                            &proxy,
                         ) {
                             Ok(child) => reader = Some(child),
                             Err(_) => {
@@ -1186,7 +1468,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Backend::Live(live) = &mut backend {
                     for (key, batch) in live.drain_all_events() {
                         let target_view = match key {
-                            WindowKey::Main => Some(&webview),
+                            WindowKey::Main => (!shell_closed).then_some(&webview),
                             WindowKey::Reader(_) => reader.as_ref().map(|r| &r.webview),
                             WindowKey::Compose(id) => compose_windows.get(&id).map(|c| &c.webview),
                             WindowKey::Translate(id) => {
@@ -1203,6 +1485,53 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+            }
+            Event::UserEvent(HostEvent::BridgeAsyncReply {
+                source,
+                id,
+                channel,
+                reply,
+            }) => {
+                let still_open = match source {
+                    Source::Main => !shell_closed,
+                    Source::Reader(gen_id) => {
+                        reader.as_ref().is_some_and(|child| child.generation == gen_id)
+                    }
+                    Source::Compose(cid) => compose_windows.contains_key(&cid),
+                    Source::Translate(tid) => translate_windows.contains_key(&tid),
+                    Source::ReceiptPdf(rid) => receipts.status(rid).is_some(),
+                };
+                if !still_open {
+                    return;
+                }
+                finalize_bridge_reply(
+                    source,
+                    id,
+                    &channel,
+                    reply,
+                    None,
+                    false,
+                    &mut backend,
+                    use_persistent_udf,
+                    &webview,
+                    &window,
+                    &mut reader,
+                    &mut receipt,
+                    &mut receipts,
+                    &mut compose,
+                    &mut compose_windows,
+                    &mut translate,
+                    &mut translate_windows,
+                    &mut context,
+                    target,
+                    &root,
+                    &preload,
+                    &proxy,
+                    &mut generation,
+                    shell_closed,
+                    &mut result,
+                    control,
+                );
             }
             Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
                 let origin = match source {
@@ -1257,7 +1586,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut close_translate = None;
                 let mut cancel_receipt = false;
                 let op_name = request["operation"].as_str().unwrap_or_default();
-                let mut reply = if matches!(op_name, "subscribe" | "unsubscribe" | "navigate")
+                let mut deferred = false;
+                let reply = if matches!(op_name, "subscribe" | "unsubscribe" | "navigate")
                     && admission == Ok(Some(Owner::Bus))
                 {
                     match &mut backend {
@@ -1274,7 +1604,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .and_then(|origin| compose.reply(origin, &request))
                             .unwrap_or_else(|| match &mut backend {
                                 Backend::Fixture(_) => unsupported(),
-                                Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                                Backend::Live(live) => {
+                                    if let Some(status) = spawn_live_slow_bridge(
+                                        live,
+                                        &spoke_pool,
+                                        &proxy,
+                                        source,
+                                        id,
+                                        channel,
+                                        &request,
+                                    ) {
+                                        if status.is_null() {
+                                            deferred = true;
+                                        }
+                                        status
+                                    } else {
+                                        live.reply_for_key(source.key(), &request)
+                                    }
+                                }
                             }),
                         Ok(Some(Owner::Translate)) => {
                             let origin = match source {
@@ -1284,7 +1631,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             translate.reply(origin, &request).unwrap_or_else(|| match &mut backend {
                                 Backend::Fixture(_) => unsupported(),
-                                Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                                Backend::Live(live) => {
+                                    if let Some(status) = spawn_live_slow_bridge(
+                                        live,
+                                        &spoke_pool,
+                                        &proxy,
+                                        source,
+                                        id,
+                                        channel,
+                                        &request,
+                                    ) {
+                                        if status.is_null() {
+                                            deferred = true;
+                                        }
+                                        status
+                                    } else {
+                                        live.reply_for_key(source.key(), &request)
+                                    }
+                                }
                             })
                         }
                         Ok(Some(Owner::ReceiptPdf)) => {
@@ -1309,7 +1673,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         Some(Origin::Compose(_)) => desktop.reply_compose(&body),
                                         None => reply_translate_boot(desktop, &request),
                                     },
-                                    Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                                    Backend::Live(live) => {
+                                        if let Some(status) = spawn_live_slow_bridge(
+                                            live,
+                                            &spoke_pool,
+                                            &proxy,
+                                            source,
+                                            id,
+                                            channel,
+                                            &request,
+                                        ) {
+                                            if status.is_null() {
+                                                deferred = true;
+                                            }
+                                            status
+                                        } else {
+                                            live.reply_for_key(source.key(), &request)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1449,6 +1830,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             target,
                                             &mut generation,
                                             &mut backend,
+                                            &window,
+                                            &root,
+                                            &preload,
+                                            &proxy,
                                         ) {
                                             Ok(child) => {
                                                 reader = Some(child);
@@ -1524,183 +1909,42 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     _ => unsupported(),
                 }
                 };
-                if matches!(&backend, Backend::Live(_))
-                    && webview_profile::is_account_cache_clear_channel(channel, &reply)
-                {
-                    if let Err(err) = webview.clear_all_browsing_data() {
-                        eprintln!("Failed to clear WebView2 browsing data: {err}");
-                    }
-                    if use_persistent_udf {
-                        if let Backend::Live(live) = &backend {
-                            if let Err(err) =
-                                webview_profile::mark_udf_clear_pending(live.directory())
-                            {
-                                eprintln!(
-                                    "Failed to mark persistent WebView2 profile for clear: {err}"
-                                );
-                            }
-                        }
-                    }
+                if deferred {
+                    return;
                 }
-                let response = reply.as_object_mut().expect("object reply");
-                if let Some(info) = response.remove("openTranslate") {
-                    if let Some(previous) = info["previous"].as_u64() {
-                        drop(translate_windows.remove(&previous));
-                    }
-                    let translate_id = info["id"].as_u64().expect("Translate ID");
-                    let title = info["title"].as_str().expect("Translate title");
-                    let opened = (|| -> Result<TranslateWindow, Box<dyn std::error::Error>> {
-                        let window = WindowBuilder::new()
-                            .with_title(title)
-                            .with_inner_size(LogicalSize::new(1100, 760))
-                            .with_min_inner_size(LogicalSize::new(760, 480))
-                            .build(target)?;
-                        let webview = build_webview(
-                            &mut context, &window, root.clone(), &preload, proxy.clone(),
-                            Source::Translate(translate_id),
-                        )?;
-                        window.set_focus();
-                        Ok(TranslateWindow { webview, window, smoke_status: "loading" })
-                    })();
-                    match opened {
-                        Ok(child) => { translate_windows.insert(translate_id, child); }
-                        Err(error) => {
-                            eprintln!("Unable to open fixture Translate: {error}");
-                            translate.remove(translate_id);
-                            reply = serde_json::json!({ "error": OPEN_FAILED });
-                        }
-                    }
-                } else if let Some(info) = response.remove("openCompose") {
-                    let compose_id = info["id"].as_u64().expect("Compose ID");
-                    let title = info["title"].as_str().expect("Compose title").to_owned();
-                    let opened = (|| -> Result<ComposeWindow, Box<dyn std::error::Error>> {
-                        let window = WindowBuilder::new()
-                            .with_title(&title)
-                            .with_inner_size(LogicalSize::new(1200, 900))
-                            .with_min_inner_size(LogicalSize::new(720, 560))
-                            .build(target)?;
-                        let webview = build_webview(
-                            &mut context, &window, root.clone(), &preload, proxy.clone(),
-                            Source::Compose(compose_id),
-                        )?;
-                        window.set_focus();
-                        Ok(ComposeWindow { webview, window, ready: false, close_requested: false })
-                    })();
-                    match opened {
-                        Ok(child) => { compose_windows.insert(compose_id, child); }
-                        Err(error) => {
-                            compose.remove(compose_id);
-                            reply = serde_json::json!({ "error": format!("Unable to open fixture Compose: {error}") });
-                        }
-                    }
-                } else if response.remove("openReader").is_some() {
-                    match open_reader_window(
-                        &mut context,
-                        target,
-                        &mut generation,
-                        &mut backend,
-                    ) {
-                        Ok(child) => reader = Some(child),
-                        Err(error) => {
-                            match &mut backend {
-                                Backend::Fixture(desktop) => desktop.close_reader(),
-                                Backend::Live(live) => live.close_reader(),
-                            }
-                            reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
-                        }
-                    }
-                }
-                let response = reply.as_object_mut().expect("object reply");
-                let title = response.remove("composeTitle");
-                let close_id = response.remove("closeCompose").and_then(|id| id.as_u64());
-                if let Some(update) = response.remove("translateUpdate") {
-                    let target = update["id"].as_u64().and_then(|id| translate_windows.get(&id));
-                    if let Some(child) = target {
-                        if let Ok(arg) = js_json_arg(&update["snapshot"]) {
-                            let _ = child.webview.evaluate_script(&format!(
-                                "window.__morrowFixtureTranslateUpdate({arg});"
-                            ));
-                        }
-                    }
-                }
-                let is_fixture = matches!(&backend, Backend::Fixture(_));
-                let translate_event = response.remove("mailTranslateEvent").filter(|_| is_fixture);
-                let draft_event = response.remove("aiDraftWriteEvent").filter(|_| is_fixture);
-                let update_prepare = response
-                    .remove("updatePrepareForInstall")
-                    .filter(|_| is_fixture);
-                let update_resume = response.remove("updateResume").filter(|_| is_fixture);
-                let update_state = response.remove("updateState").filter(|_| is_fixture);
-                let sync_status = response.remove("syncStatus").filter(|_| is_fixture);
-                let delivered_events = response.remove("events");
-                let reply_view = match source {
-                    Source::Main => &webview,
-                    Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
-                    Source::ReceiptPdf(_) => &receipt.as_ref().expect("current receipt").webview,
-                    Source::Translate(id) => &translate_windows[&id].webview,
-                    Source::Compose(id) => {
-                        let child = compose_windows.get_mut(&id).expect("current Compose");
-                        if let Some(title) = title.as_ref().and_then(serde_json::Value::as_str) {
-                            child.window.set_title(title);
-                        }
-                        &child.webview
-                    }
-                };
-                if id.is_some()
-                    || sync_status.is_some()
-                    || translate_event.is_some()
-                    || draft_event.is_some()
-                    || update_prepare.is_some()
-                    || update_resume.is_some()
-                    || update_state.is_some()
-                    || delivered_events.is_some()
-                {
-                    let eval_result = build_reply_script(
-                        id,
-                        &reply,
-                        &[
-                            ("__morrowFixtureSyncStatus", sync_status.as_ref()),
-                            ("__morrowLiveTranslateEvent", translate_event.as_ref()),
-                            ("__morrowLiveDraftWriteEvent", draft_event.as_ref()),
-                            ("__morrowLiveUpdatePrepareForInstall", update_prepare.as_ref()),
-                            ("__morrowLiveUpdateResume", update_resume.as_ref()),
-                            ("__morrowLiveUpdateState", update_state.as_ref()),
-                            ("__morrowDeliverEvents", delivered_events.as_ref()),
-                        ],
-                    )
-                    .map_err(|error| error.to_string())
-                    .and_then(|script| reply_view.evaluate_script(&script).map_err(|e| e.to_string()));
-                    if let Err(error) = eval_result {
-                        result = Err(error);
-                        *control = ControlFlow::Exit;
-                    }
-                }
-                if matches!(&backend, Backend::Live(_)) {
-                    let _ = proxy.send_event(HostEvent::FlushEvents);
-                }
-                if cancel_receipt {
-                    close_receipt(&mut receipt, &mut receipts, &mut backend);
-                    window.set_focus();
-                    let _ = webview.focus();
-                }
-                if let Some(id) = close_translate {
-                    drop(translate_windows.remove(&id));
-                    translate.remove(id);
-                }
-                if let Some(id) = close_id {
-                    drop(compose_windows.remove(&id));
-                    compose.remove(id);
-                    if let Backend::Live(live) = &mut backend {
-                        live.close_window(WindowKey::Compose(id));
-                    }
-                    if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
-                        *control = ControlFlow::Exit;
-                    }
-                }
+                finalize_bridge_reply(
+                    source,
+                    id,
+                    channel,
+                    reply,
+                    close_translate,
+                    cancel_receipt,
+                    &mut backend,
+                    use_persistent_udf,
+                    &webview,
+                    &window,
+                    &mut reader,
+                    &mut receipt,
+                    &mut receipts,
+                    &mut compose,
+                    &mut compose_windows,
+                    &mut translate,
+                    &mut translate_windows,
+                    &mut context,
+                    target,
+                    &root,
+                    &preload,
+                    &proxy,
+                    &mut generation,
+                    shell_closed,
+                    &mut result,
+                    control,
+                );
             }
             _ => {}
         }
     });
+    spoke_pool.shutdown();
     drop(receipt_render);
     drop(link_notice);
     drop(receipt);
