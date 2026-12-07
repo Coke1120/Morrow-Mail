@@ -134,7 +134,7 @@
     self.translateWindows = [NSMutableDictionary new];
     self.translateSmoke = [NSMutableDictionary new];
     self.pdfEntry = [NSURL URLWithString:@"morrow://local/renderer/receipt-pdf-preview.html"];
-    self.aiSetupEntry = [NSURL URLWithString:@"morrow://local/host/ai-setup.html"];
+    self.aiSetupEntry = [NSURL URLWithString:@"morrow://local/renderer/ai-setup.html"];
     NSMenu *menuBar = [NSMenu new];
     NSMenuItem *file = [NSMenuItem new];
     file.submenu = [[NSMenu alloc] initWithTitle:@"File"];
@@ -564,9 +564,7 @@
         : @"";
     BOOL asset = [file hasPrefix:[self.root stringByAppendingString:@"/renderer/"]]
         || [file hasPrefix:[self.root stringByAppendingString:@"/shared/"]]
-        || [file hasPrefix:[self.root stringByAppendingString:@"/resources/"]]
-        || [file isEqualToString:[self.root stringByAppendingString:@"/host/ai-setup.html"]]
-        || [file isEqualToString:[self.root stringByAppendingString:@"/host/ai-setup.js"]];
+        || [file hasPrefix:[self.root stringByAppendingString:@"/resources/"]];
     NSArray *pdfPaths = @[@"/renderer/receipt-pdf-preview.html", @"/renderer/receipt-pdf-preview.css",
                           @"/renderer/receipt-pdf-preview.js", @"/renderer/pdf-preview.bundle.js"];
     NSString *mime = mimeTypes[file.pathExtension];

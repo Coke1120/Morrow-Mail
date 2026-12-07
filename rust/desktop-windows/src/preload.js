@@ -2,7 +2,7 @@ const mainEntry = "https://morrow.localhost/renderer/index.html";
 const readerEntry = mainEntry + "?role=reader";
 const translateEntry = mainEntry + "?role=translate";
 const composeEntry = mainEntry + "?role=compose";
-const aiSetupEntry = "https://morrow.localhost/host/ai-setup.html";
+const aiSetupEntry = "https://morrow.localhost/renderer/ai-setup.html";
 const receiptEntry = "https://morrow.localhost/renderer/receipt-pdf-preview.html";
 const isReceipt = location.href === receiptEntry;
 const isAiSetup = location.href === aiSetupEntry;

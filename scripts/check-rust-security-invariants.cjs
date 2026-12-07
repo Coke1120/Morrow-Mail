@@ -2,6 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -11,7 +12,7 @@ const ADR_PATH = "docs/adr/ADR-rust-security-review.md";
 const readText = (relPath) => fs.readFileSync(path.join(root, relPath), "utf8").replace(/\r\n/g, "\n");
 const isRegularFile = (relPath) => Boolean(fs.statSync(path.join(root, relPath), { throwIfNoEntry: false })?.isFile());
 
-// Production Ed25519 SPKI digest pinned in host/update-trust.js and rust/updater-policy/src/manifest.rs.
+// Production Ed25519 SPKI digest pinned in scripts/lib/update-trust.js (legacy host/update-trust.js) and rust/updater-policy/src/manifest.rs.
 const EXPECTED_UPDATE_SPKI_BYTES = [
   "0x30", "0x2a", "0x30", "0x05", "0x06", "0x03", "0x2b", "0x65", "0x70", "0x03", "0x21", "0x00",
   "0x9d", "0x09", "0x60", "0xcd", "0x5d", "0xba", "0x2e", "0x47", "0x36", "0x45", "0xec", "0x87",
@@ -165,6 +166,17 @@ function checkWebViewAndUpdaterInvariants(rustFiles, load = readText) {
     );
   }
 
+  const updateTrustSrc = load("scripts/lib/update-trust.js");
+  const pemMatch = updateTrustSrc.match(/-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/);
+  assert.ok(pemMatch, "scripts/lib/update-trust.js missing Ed25519 SPKI PEM block");
+  const updateTrustSpki = [...crypto.createPublicKey(pemMatch[0]).export({ type: "spki", format: "der" })]
+    .map((byte) => `0x${byte.toString(16).padStart(2, "0")}`);
+  assert.deepEqual(
+    updateTrustSpki,
+    EXPECTED_UPDATE_SPKI_BYTES,
+    "scripts/lib/update-trust.js SPKI bytes mismatch",
+  );
+
   const manifest = load("rust/updater-policy/src/manifest.rs");
   const productionKeyMatch = manifest.match(
     /pub const PRODUCTION_KEY:\s*TrustedKey\s*=\s*TrustedKey\(\s*\[([\s\S]*?)\]\s*,?\s*\);/,
@@ -308,6 +320,14 @@ function runSelfTests(rustFiles) {
         : readText(rel)
     )),
     /PRODUCTION_KEY SPKI bytes mismatch/,
+  );
+  assert.throws(
+    () => checkWebViewAndUpdaterInvariants(rustFiles, (rel) => (
+      rel === "scripts/lib/update-trust.js"
+        ? readText(rel).replace("nQlgzV26", "AAAAAAAA")
+        : readText(rel)
+    )),
+    /scripts\/lib\/update-trust\.js SPKI bytes mismatch/,
   );
   assert.throws(
     () => checkSecurityAdrCompleteness((rel) => (

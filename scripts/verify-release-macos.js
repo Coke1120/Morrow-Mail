@@ -3,8 +3,8 @@
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { extractZip, verifyBundle, assessBundleTrust } = require('../host/update-installer');
-const { macZipName } = require('../host/update-manifest');
+const { extractZip, verifyBundle, assessBundleTrust } = require('./lib/update-installer');
+const { macZipName } = require('./lib/update-manifest');
 
 async function verifyReleaseMacos({ artifact, version, extract = extractZip, verify = verifyBundle, assess = assessBundleTrust, tempRoot = os.tmpdir() }) {
   // macOS TMPDIR may use /var while realpath resolves /private/var. Anchor

@@ -145,7 +145,7 @@ async function settingsLifecycle(t, options = {}) {
 }
 
 function setupLifecycle(t, f) {
-  const dom = new (require("jsdom").JSDOM)(source("host/ai-setup.html"));
+  const dom = new (require("jsdom").JSDOM)(source("renderer/ai-setup.html"));
   const document = dom.window.document, events = {};
   const context = vm.createContext({ document,
     window: { aiSetup: f.preload("host/setup-preload.js").aiSetup, addEventListener: (name, work) => { events[name] = work; } },
@@ -153,7 +153,7 @@ function setupLifecycle(t, f) {
   });
   const run = code => vm.runInContext(code, context);
   run(source("renderer/chatgpt-settings.js"));
-  run(source("host/ai-setup.js"));
+  run(source("renderer/ai-setup.js"));
   t.after(() => { events.pagehide(); dom.window.close(); f.dispose(); });
   return { run, get: id => document.getElementById(id), close: () => events.pagehide(),
     edit(id, value) { document.getElementById(id).value = value; document.getElementById(id).dispatchEvent(new dom.window.Event("input")); } };

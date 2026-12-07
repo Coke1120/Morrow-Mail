@@ -19,7 +19,7 @@ const initialStatus = () => ({ available: true, connected: false, planEnabled: f
 
 async function fixture(kind) {
   const native = kind === "setup";
-  const html = fs.readFileSync(require.resolve(native ? "../host/ai-setup.html" : "../renderer/index.html"), "utf8");
+  const html = fs.readFileSync(require.resolve(native ? "../renderer/ai-setup.html" : "../renderer/index.html"), "utf8");
   const document = documentFor(html), $ = id => document.getElementById(id);
   const calls = [], queues = new Map(), events = {};
   let config = initialConfig(), status = initialStatus();
@@ -57,7 +57,7 @@ async function fixture(kind) {
     context = vm.createContext({ document, window: { aiSetup: bridge, addEventListener: (name, handler) => { events[name] = handler; } }, setTimeout: () => 1, clearTimeout() {} });
     run = code => vm.runInContext(code, context);
     run(component);
-    run(fs.readFileSync(require.resolve("../host/ai-setup.js"), "utf8"));
+    run(fs.readFileSync(require.resolve("../renderer/ai-setup.js"), "utf8"));
     await tick();
   } else {
     const ui = renderer({ document, window: { morrow: { invoke } }, setTimeout: () => 1, clearTimeout() {} });

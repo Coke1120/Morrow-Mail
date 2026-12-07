@@ -5,7 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { prepare, namesFor } = require('./prepare-release-assets');
-const { artifactURL, macZipName } = require('../host/update-manifest');
+const { artifactURL, macZipName } = require('./lib/update-manifest');
 const { createManifest } = require('./create-update-manifest');
 const publish = require('./publish-release');
 const version = require('../package.json').version, sha = 'a'.repeat(40), runId = '123', runAttempt = '1';

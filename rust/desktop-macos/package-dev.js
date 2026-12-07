@@ -58,7 +58,7 @@ try {
   const resources = path.join(contents, "Resources");
   const licenses = path.join(resources, "licenses");
   const assetPaths = [
-    "renderer", "shared", "resources", "host/ai-setup.html", "host/ai-setup.js",
+    "renderer", "shared", "resources",
     "rust/desktop-fixture/events.js",
     "rust/desktop-fixture/smoke.js", "rust/desktop-fixture/profile/settings.json",
     "rust/desktop-macos/src/preload.js",

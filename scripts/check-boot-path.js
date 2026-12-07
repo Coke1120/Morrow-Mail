@@ -35,7 +35,7 @@ const syntax = [
   "scripts/check-message-summary.js",
   "host/ai-consent.js",
   "scripts/check-ai-consent.js",
-  "host/ai-setup.js",
+  "renderer/ai-setup.js",
   "host/setup-preload.js",
   "renderer/chatgpt-settings.js",
   "renderer/ai-provider-indicator.js",

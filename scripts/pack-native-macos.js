@@ -14,7 +14,7 @@ const {
   copyCrateLicenses,
   copyRustStandardLibraryNotices,
 } = require("./rust-crate-licenses");
-const { macZipName, verifyManifest, validateArtifact } = require("../host/update-manifest");
+const { macZipName, verifyManifest, validateArtifact } = require("./lib/update-manifest");
 
 const ROOT = path.resolve(__dirname, "..");
 const DEFAULT_OUT_DIR = path.join(ROOT, "dist");

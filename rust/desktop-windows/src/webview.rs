@@ -167,10 +167,7 @@ fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, V
         return None;
     };
     let allowed_dir = matches!(directory.to_str()?, "renderer" | "resources" | "shared");
-    let allowed_ai_setup = matches!(uri.path(), "/host/ai-setup.html" | "/host/ai-setup.js");
-    if (!allowed_dir && !allowed_ai_setup)
-        || !parts.all(|part| matches!(part, Component::Normal(_)))
-    {
+    if !allowed_dir || !parts.all(|part| matches!(part, Component::Normal(_))) {
         return None;
     }
     let file = root.join(path).canonicalize().ok()?;

@@ -97,7 +97,7 @@ async function run() {
         chatgptStatus: async () => ({ accounts: [], available: true, connected: false }),
       }, { get(target, key) { return target[key] || (() => { throw Error('Unexpected Setup action: ' + key); }); } });
     }, { permission });
-    await setup.goto(`http://127.0.0.1:${server.address().port}/host/ai-setup.html`);
+    await setup.goto(`http://127.0.0.1:${server.address().port}/renderer/ai-setup.html`);
     assert.equal(await setup.locator('input[type=checkbox], #ai-consent-details').count(), 0);
     assert.equal(await setup.locator('#ai-automatic-processing').inputValue(), 'manual');
     await setup.screenshot({ path: path.join(output, 'setup-ai-settings-narrow.png') });

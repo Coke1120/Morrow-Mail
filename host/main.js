@@ -392,7 +392,7 @@ function openAiSetup() {
     } catch { /* ignore malformed links */ }
     return { action: "deny" };
   });
-  setupWindow.loadFile(path.join(__dirname, "ai-setup.html")).then(() => {
+  setupWindow.loadFile(path.join(__dirname, "../renderer/ai-setup.html")).then(() => {
     if (setupWindow && !setupWindow.isDestroyed()) setupWindow.setTitle("AI Setup — Morrow Mail");
   }).catch(() => {});
 }

@@ -41,7 +41,7 @@ function desktopClient(raw) {
   }
   let parsed;
   try {
-    parsed = require("../host/mail/oauth-config").parseGoogleDesktopJson(normalized);
+    parsed = require("./lib/google-oauth-config").parseGoogleDesktopJson(normalized);
   } catch {
     fail("GOOGLE_DESKTOP_OAUTH_JSON was rejected by the app Desktop client parser.");
   }
@@ -58,7 +58,7 @@ function main() {
   fs.chmodSync(dest, 0o600);
   let written;
   try {
-    written = require("../host/mail/oauth-config").parseGoogleDesktopJson(fs.readFileSync(dest, "utf8"));
+    written = require("./lib/google-oauth-config").parseGoogleDesktopJson(fs.readFileSync(dest, "utf8"));
   } catch {
     fail("resources/google-oauth.json was written but the app cannot parse it.");
   }

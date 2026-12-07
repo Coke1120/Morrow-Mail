@@ -366,7 +366,7 @@ app.whenReady().then(async () => {
     backgroundColor: "#e7f0e4",
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
-  await setup.loadFile(path.join(root, "host/ai-setup.html"));
+  await setup.loadFile(path.join(root, "renderer/ai-setup.html"));
   setup.setTitle("AI Setup — Morrow Mail");
   await sleep(250);
   const setupPath = path.join(outDir, "ai-setup.png");

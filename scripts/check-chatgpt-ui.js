@@ -54,7 +54,7 @@ function documentFor(html) {
 }
 async function run() {
   const html = fs.readFileSync(require.resolve("../renderer/index.html"), "utf8");
-  const setup = fs.readFileSync(require.resolve("../host/ai-setup.html"), "utf8");
+  const setup = fs.readFileSync(require.resolve("../renderer/ai-setup.html"), "utf8");
   const component = fs.readFileSync(require.resolve("../renderer/chatgpt-settings.js"), "utf8");
   const document = documentFor(html);
   const $ = id => document.getElementById(id);
@@ -184,7 +184,7 @@ async function run() {
   for (const name of ["Status", "Start", "Callback", "Cancel", "SignOut", "Select", "Preferences", "ResumeUsage"]) bridge[`chatgpt${name}`] = input => invoke(`host:chatgpt${name}`, input);
   const setupContext = vm.createContext({ document: setupDoc, window: { aiSetup: bridge, addEventListener() {} }, setTimeout: () => 1, clearTimeout() {} });
   vm.runInContext(component, setupContext);
-  vm.runInContext(fs.readFileSync(require.resolve("../host/ai-setup.js"), "utf8"), setupContext);
+  vm.runInContext(fs.readFileSync(require.resolve("../renderer/ai-setup.js"), "utf8"), setupContext);
   await new Promise(done => setImmediate(done));
   assert.equal(setupDoc.getElementById("ai-auth-mode").value, "api_key");
   assert.equal(setupDoc.getElementById("ai-auth-mode").options.find(row => row.value === "chatgpt").textContent, "Sign in with ChatGPT");
