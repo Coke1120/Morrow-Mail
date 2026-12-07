@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const yaml = require('js-yaml');
-const { verifyManifest, validateArtifact, macZipName } = require('../host/update-manifest');
+const { verifyManifest, validateArtifact, macZipName } = require('./lib/update-manifest');
 async function digest(file, algorithm = 'sha256', encoding = 'hex') {
   const handle = await fs.open(file, require('node:fs').constants.O_RDONLY | require('node:fs').constants.O_NOFOLLOW);
   try {
@@ -71,7 +71,7 @@ async function main() {
   await fs.mkdir(path.dirname(args[3]), { recursive: true });
   await prepare({ platform: args[1], output: args[3], version: require('../package.json').version,
     commit: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
-    publicKey: require('../host/update-trust').publicKey });
+    publicKey: require('./lib/update-trust').publicKey });
   console.log('Validated and staged ' + args[1] + ' release artifacts.');
 }
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });

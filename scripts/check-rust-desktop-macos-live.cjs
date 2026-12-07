@@ -173,7 +173,7 @@ async function checkMacOsPreload() {
   offB();
   assert.deepEqual(refDoc.calls.filter(c => c.operation === "unsubscribe"), [{ operation: "unsubscribe", subscriptionId: 7 }]);
 
-  const setupDoc = loadMacOsPreload("morrow://local/host/ai-setup.html");
+  const setupDoc = loadMacOsPreload("morrow://local/renderer/ai-setup.html");
   assert.equal(setupDoc.window.morrow, undefined);
   assert.equal(setupDoc.window.receiptPdf, undefined);
   assert.ok(Object.isFrozen(setupDoc.window.aiSetup));
@@ -184,6 +184,10 @@ async function checkMacOsPreload() {
   ]) {
     assert.equal(typeof setupDoc.window.aiSetup[method], "function", `Missing window.aiSetup.${method}`);
   }
+  const legacySetupDoc = loadMacOsPreload("morrow://local/host/ai-setup.html");
+  assert.equal(legacySetupDoc.window.aiSetup, undefined);
+  assert.equal(legacySetupDoc.window.morrow, undefined);
+  assert.equal(legacySetupDoc.window.receiptPdf, undefined);
 }
 
 async function main() {
