@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
-const { ARCHIVE_LIMIT, verifyManifest, validateArtifact } = require('../host/update-manifest');
+const { ARCHIVE_LIMIT, verifyManifest, validateArtifact } = require('./lib/update-manifest');
 const { createManifest, MANIFEST_NAME, SIGNATURE_NAME } = require('./create-update-manifest');
 
 (async () => {

@@ -4,7 +4,7 @@
 // The approved trust root is committed source, never an environment override.
 const { createManifest } = require('./create-update-manifest');
 const { preflight } = require('./release-preflight');
-const { macZipName } = require('../host/update-manifest');
+const { macZipName } = require('./lib/update-manifest');
 const path = require('node:path');
 
 async function signRelease({ artifact, outputDir, privateKey, publicKey, version, ref, sha }) {
@@ -17,7 +17,7 @@ if (require.main === module) {
   const version = require('../package.json').version;
   const artifact = path.join('dist', macZipName('arm64'));
   signRelease({ artifact, outputDir: path.join('dist', 'signed-update-manifest'), privateKey,
-    publicKey: require('../host/update-trust').publicKey, version,
+    publicKey: require('./lib/update-trust').publicKey, version,
     ref: process.env.GITHUB_REF, sha: process.env.GITHUB_SHA
   }).then(() => console.log('Release manifest signed and verified against committed public key.'))
     .catch(() => { console.error('Release signing failed; no manifest may be published. Check approved key pairing, artifact and release version.'); process.exitCode = 1; })

@@ -125,7 +125,7 @@ function run() {
     assert.equal(written.installed.client_id, clientId);
     assert.equal(written.installed.client_secret, secret);
     if (process.platform !== "win32") assert.equal(fs.statSync(dest).mode & 0o777, 0o600);
-    const parsed = require("../host/mail/oauth-config").parseGoogleDesktopJson(text);
+    const parsed = require("./lib/google-oauth-config").parseGoogleDesktopJson(text);
     assert.equal(parsed.clientId, clientId);
     assert.equal(parsed.clientSecret, secret);
 

@@ -141,7 +141,7 @@ async function checkLivePreload() {
   assert.deepEqual(refDoc.sent.filter(s => s.operation === "unsubscribe"), [{ operation: "unsubscribe", subscriptionId: 9 }]);
 
   // Verify ai-setup.html exposes isolated window.aiSetup (15 methods) without window.morrow
-  const setupDoc = loadLivePreload("https://morrow.localhost/host/ai-setup.html", { reply: () => ({ value: true }) });
+  const setupDoc = loadLivePreload("https://morrow.localhost/renderer/ai-setup.html", { reply: () => ({ value: true }) });
   assert.equal(setupDoc.window.morrow, undefined);
   assert.equal(setupDoc.window.receiptPdf, undefined);
   assert.ok(Object.isFrozen(setupDoc.window.aiSetup));
@@ -152,6 +152,10 @@ async function checkLivePreload() {
   ]) {
     assert.equal(typeof setupDoc.window.aiSetup[method], "function", `Missing window.aiSetup.${method}`);
   }
+  const legacySetupDoc = loadLivePreload("https://morrow.localhost/host/ai-setup.html", { reply: () => ({ value: true }) });
+  assert.equal(legacySetupDoc.window.aiSetup, undefined);
+  assert.equal(legacySetupDoc.window.morrow, undefined);
+  assert.equal(legacySetupDoc.window.receiptPdf, undefined);
 
   // >4KB large-request admission + 32MB transport ceiling
   for (const [channel, payload] of [

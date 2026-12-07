@@ -687,7 +687,7 @@ test("cheap P3: Compose mailbox, provider consent, image defaults and AI Setup s
   assert.equal([...html.matchAll(/id="brain-compose-account"/g)].length, 1);
   assert.match(html, /This is on for new profiles\. Turn it off to block remote images/);
   assert.match(fs.readFileSync(path.join(__dirname, "../host/settings.js"), "utf8"), /remoteImages: true/);
-  const setup = fs.readFileSync(path.join(__dirname, "../host/ai-setup.html"), "utf8");
+  const setup = fs.readFileSync(path.join(__dirname, "../renderer/ai-setup.html"), "utf8");
   assert.match(setup, /id="status" role="status" aria-live="polite"/);
   const ui = uiFixture();
   assert.match(ui.run("vacationConfirm('grant','me@example.test',{provider:'google'}).body"), /Calendar permission is separate/);

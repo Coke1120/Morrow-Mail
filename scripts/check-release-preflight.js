@@ -8,14 +8,14 @@ const yaml = require('js-yaml');
 const { preflight } = require('./release-preflight');
 const { signRelease } = require('./sign-release-manifest');
 const { verifyReleaseMacos } = require('./verify-release-macos');
-const { assessBundleTrust } = require('../host/update-installer');
-const { verifyManifest } = require('../host/update-manifest');
+const { assessBundleTrust } = require('./lib/update-installer');
+const { verifyManifest } = require('./lib/update-manifest');
 
 (async () => {
   const pair = crypto.generateKeyPairSync('ed25519');
   const publicKey = pair.publicKey.export({ type: 'spki', format: 'pem' });
   const privateKey = pair.privateKey.export({ type: 'pkcs8', format: 'pem' });
-  const legacyPublicKey = require('../host/update-trust').publicKey;
+  const legacyPublicKey = require('./lib/update-trust').publicKey;
   const legacyKey = crypto.createPublicKey(legacyPublicKey);
   assert.equal(legacyKey.asymmetricKeyType, 'ed25519');
   assert.equal(legacyKey.export({ type: 'spki', format: 'pem' }), legacyPublicKey);

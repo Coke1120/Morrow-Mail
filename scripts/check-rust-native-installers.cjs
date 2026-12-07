@@ -31,8 +31,8 @@ const {
   packNativeWindows,
   parseCliArgs: parseWindowsCliArgs,
 } = require("./pack-native-windows");
-const { extractZip, verifyBundle } = require("../host/update-installer");
-const { macZipName, verifyManifest, validateArtifact } = require("../host/update-manifest");
+const { extractZip, verifyBundle } = require("./lib/update-installer");
+const { macZipName, verifyManifest, validateArtifact } = require("./lib/update-manifest");
 
 const ROOT = path.resolve(__dirname, "..");
 const ROOT_NOTICES = ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];

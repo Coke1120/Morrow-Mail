@@ -23,7 +23,7 @@ function preflight({ publicKey, signingKeyPresent, version, ref, sha }) {
 if (require.main === module) {
   try {
     const result = preflight({
-      publicKey: require('../host/update-trust').publicKey,
+      publicKey: require('./lib/update-trust').publicKey,
       signingKeyPresent: process.env.SIGNING_KEY_AVAILABLE === 'true',
       version: require('../package.json').version,
       ref: process.env.GITHUB_REF,
