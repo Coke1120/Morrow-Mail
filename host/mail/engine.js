@@ -28,6 +28,7 @@ const attachmentFilename = require("../../shared/attachment-filename");
 const attachedMessage = require("./attached-message-preview");
 const attachmentData = require("./attachment-data-preview");
 const localFolders = require("./local-folders");
+const { readLocalFolderRows } = require("./local-folders-rust");
 const forwardOriginals = require("./forward-originals");
 const mboxExport = require("./mbox-export");
 const contextOwner = require("../../shared/mail-context-owner");
@@ -452,6 +453,10 @@ async function mboxExportAnswer(params, event) {
   }
 }
 
+function localArchiveFailure(error) {
+  return fail(error.code || "local_archive", error.code === "SQLITE_CONSTRAINT_UNIQUE" ? "A local folder with that name already exists here." : error.message);
+}
+
 function localAnswer(channel, params, event) {
   try {
     if (channel === "mail:reviewForwardOriginals" || channel === "mail:stageForwardOriginals") {
@@ -473,7 +478,17 @@ function localAnswer(channel, params, event) {
     }
     const store = localArchive();
     if (params?.accountId && params.accountId !== localFolders.ACCOUNT_ID) return fail("email-gone", "That local message does not belong to this mailbox.");
-    if (channel === "mail:localFolders") return ok(store.account());
+    if (channel === "mail:localFolders") {
+      if (!process.env.MORROW_LOCAL_FOLDER_LIST_RUST) return ok(store.account());
+      const version = store.folderListVersion();
+      const nativeRows = readLocalFolderRows(store.file);
+      if (nativeRows) return nativeRows.then(rows => {
+        const current = localArchive();
+        if (rows === null || current !== store || current.folderListVersion() !== version) return ok(current.account());
+        return ok(store.account(rows));
+      }).catch(localArchiveFailure);
+      return ok(store.account());
+    }
     if (channel === "mail:manageLocalFolder") {
       const result = store.manageFolder(params); emitLocalFolders(); return ok(result);
     }
@@ -517,7 +532,7 @@ function localAnswer(channel, params, event) {
     }
     if (channel === "mail:listSnoozed") return ok({ records: [] });
     return fail("unsupported", "This operation needs a connected server mailbox. Local Folders supports offline reading, attachments, read/star flags, local copy/move and EML export.");
-  } catch (error) { return fail(error.code || "local_archive", error.code === "SQLITE_CONSTRAINT_UNIQUE" ? "A local folder with that name already exists here." : error.message); }
+  } catch (error) { return localArchiveFailure(error); }
 }
 
 async function init() {
@@ -1265,7 +1280,7 @@ function synced(query, days) {
   return folders.every((folder) => windowOpen(folder, days));
 }
 
-function listPayload(params) {
+function listPayload(params, allowRust) {
   const now = Date.now();
   const query = queryFrom(params);
   const offset = Number.isFinite(Number(query.offset)) ? Math.max(Math.floor(Number(query.offset)), 0) : 0;
@@ -1285,49 +1300,62 @@ function listPayload(params) {
   const cursorValid = cursorEligible && cursor && cursor.version === summary.version && cursor.offset === offset
     && Number.isSafeInteger(cursor.ts) && typeof cursor.id === "string" && cursor.id.length > 0 && cursor.id.length <= 200;
   const pageQuery = cursorValid ? { ...query, offset: 0, beforeMessage: { ts: cursor.ts, id: cursor.id } } : query;
-  let stored = firstFilterPage ?? db.selectMessages(pageQuery, { headersOnly: true, now });
-  const pageSize = stored.length;
-  const retainId = query.retainIds && query.retainIds[0];
-  // A read row can fall outside this page and still belong in the Unread list.
-  if (!completePage && retainId && query.filterUnread === true && !stored.some((row) => row.id === retainId)) {
-    const extra = db.selectMessages({
-      ...query,
-      offset: 0,
-      limit: 1,
-      filterUnread: false,
-      retainIds: null,
-      retainOnly: retainId,
-    }, { headersOnly: true, now });
-    if (extra.length) stored = stored.concat(extra);
+  function finish(stored) {
+    const pageSize = stored.length;
+    const retainId = query.retainIds && query.retainIds[0];
+    // A read row can fall outside this page and still belong in the Unread list.
+    if (!completePage && retainId && query.filterUnread === true && !stored.some((row) => row.id === retainId)) {
+      const extra = db.selectMessages({
+        ...query,
+        offset: 0,
+        limit: 1,
+        filterUnread: false,
+        retainIds: null,
+        retainOnly: retainId,
+      }, { headersOnly: true, now });
+      if (extra.length) stored = stored.concat(extra);
+    }
+    const rows = listRows(stored, false, query.includeDraftTo);
+    const total = summary.total;
+    const days = syncHorizonDays();
+    const oldest = summary.oldest;
+    const moreInCache = offset + pageSize < total;
+    const more = moreInCache || serverHasMore(query, days);
+    return {
+      emails: rows,
+      threads: threadMeta(rows),
+      hasMore: more,
+      hasMoreBelow: more,
+      hasMoreInCache: moreInCache,
+      truncated: false,
+      total,
+      nextCursor: cursorEligible && moreInCache && stored.length ? { version: summary.version, offset: offset + stored.length,
+        ts: stored.at(-1).list_sort_ts, id: stored.at(-1).id } : null,
+      cursorReset: !!cursor && !cursorValid,
+      syncedOldestDateTs: oldest,
+      initialSyncDone: synced(query, days),
+      pageToken: more ? String(oldest || offset) : null,
+      geometry: { total, aboveTop: offset, pageSize },
+    };
   }
-  const rows = listRows(stored, false, query.includeDraftTo);
-  const total = summary.total;
-  const days = syncHorizonDays();
-  const oldest = summary.oldest;
-  const moreInCache = offset + pageSize < total;
-  const more = moreInCache || serverHasMore(query, days);
-  return {
-    emails: rows,
-    threads: threadMeta(rows),
-    hasMore: more,
-    hasMoreBelow: more,
-    hasMoreInCache: moreInCache,
-    truncated: false,
-    total,
-    nextCursor: cursorEligible && moreInCache && stored.length ? { version: summary.version, offset: offset + stored.length,
-      ts: stored.at(-1).list_sort_ts, id: stored.at(-1).id } : null,
-    cursorReset: !!cursor && !cursorValid,
-    syncedOldestDateTs: oldest,
-    initialSyncDone: synced(query, days),
-    pageToken: more ? String(oldest || offset) : null,
-    geometry: { total, aboveTop: offset, pageSize },
-  };
+  const useRust = allowRust && typeof query.accountId === "string" && typeof query.folderId === "string"
+    && query.accountId && query.folderId && !query.folderKey && !query.mailboxes?.length && !query.aggregateView
+    && !query.listFilter && !query.exactRecipient && !query.filterUnread && !query.filterFlagged && !query.filterToMe
+    && typeof query.filterAttachments !== "boolean" && (!query.sortBy || query.sortBy === "date");
+  const stored = firstFilterPage ?? db.selectMessages(pageQuery, {
+    headersOnly: true, now,
+    finishRustPage: useRust ? rows => rows ? finish(rows) : listPayload(params) : undefined,
+  });
+  return stored instanceof Promise ? stored : finish(stored);
 }
 
-function cachedList(params) {
-  const payload = listPayload(params);
-  if (!params?.exactRecipient && !params?.cacheOnly && !params?.filterAttachments) scheduleVisibleBodyPrefetch(payload.emails);
-  return { ...payload, sync: publicSync(params) };
+function cachedList(params, allowRust) {
+  const payload = listPayload(params, allowRust);
+  function finish(result) {
+    if (!params?.exactRecipient && !params?.cacheOnly && !params?.filterAttachments) scheduleVisibleBodyPrefetch(result.emails);
+    return { ...result, sync: publicSync(params) };
+  }
+  return payload instanceof Promise ? payload.then(finish) : finish(payload);
 }
 
 async function secretFor(account, { forceRefresh = false, snapshot = false } = {}) {
@@ -5481,7 +5509,7 @@ async function importGoogleOauthClientAdmitted(event) {
   return ok(oauthConfig.googleOauthStatus());
 }
 
-const templateChannels = new Set(["mail:listTemplates", "mail:saveTemplate", "mail:deleteTemplate"]);
+const templateWriteChannels = new Set(["mail:saveTemplate", "mail:deleteTemplate"]);
 
 const templateBodyTags = new Set("p div span br hr b strong i em u s small sub sup blockquote pre code ul ol li table tbody thead tfoot tr td th col colgroup caption center font h1 h2 h3 h4 h5 h6 a".split(" "));
 const templateBodyAttributes = new Set("width height align valign border cellpadding cellspacing bgcolor nowrap color face size colspan rowspan span type class id style href target rel title".split(" "));
@@ -5504,13 +5532,27 @@ function hasCleanTemplateMarkup(html) {
   return clean;
 }
 
+function listMailTemplates(params) {
+  const storageReady = ready && db.isReady();
+  const accountId = params?.accountId;
+  const rows = storageReady && typeof accountId === "string" && accountId.length <= 256 && db.accountById(accountId)
+    ? db.mailTemplates(accountId) : null;
+  const jsReply = () => {
+    if (!storageReady) return fail("mail_not_ready", "Local mail is still opening. Try again when the mailbox is ready.");
+    if (!rows) return fail("template_mailbox", "Choose a connected mailbox for templates.");
+    return ok(rows);
+  };
+  const executable = process.env.MORROW_TEMPLATE_LIST_RUST;
+  if (!executable) return jsReply();
+  return require("./templates-rust").listWithRust(executable, { ready: storageReady, rows }, jsReply);
+}
+
 function mailTemplateAnswer(channel, params) {
   if (!ready || !db.isReady()) return fail("mail_not_ready", "Local mail is still opening. Try again when the mailbox is ready.");
   const { accountId, id = "", name, subject, htmlBody } = params || {};
   if (typeof accountId !== "string" || accountId.length > 256 || !db.accountById(accountId)) {
     return fail("template_mailbox", "Choose a connected mailbox for templates.");
   }
-  if (channel === "mail:listTemplates") return ok(db.mailTemplates(accountId));
   if (typeof id !== "string" || (id && !/^[0-9a-f-]{36}$/.test(id))) {
     return fail("template_id", "Invalid template ID.");
   }
@@ -5534,7 +5576,8 @@ function mailTemplateAnswer(channel, params) {
 
 function answer(channel, args, event) {
   const params = args && args.length ? args[0] : undefined;
-  if (templateChannels.has(channel)) return mailTemplateAnswer(channel, params);
+  if (channel === "mail:listTemplates") return listMailTemplates(params);
+  if (templateWriteChannels.has(channel)) return mailTemplateAnswer(channel, params);
   if (params && (Object.hasOwn(params, "strictLocal") || Object.hasOwn(params, "inboxAttachmentReview"))) {
     if (!ready || !db.isReady()) return fail("mail_not_ready", "Local mail is still opening. Try again when the mailbox is ready.");
     return draftInboxAttachmentAnswer(channel, params, event?.sender);
@@ -5566,7 +5609,10 @@ function answer(channel, args, event) {
   }
   if (sidecar.handles(channel)) return sidecar.answer(channel, args, { assertContextCurrent });
   if (channel === "mail:cancelAttachmentRequest") return ok(attachmentRequests.cancel(params?.requestId, event?.sender));
-  if (channel === "mail:listImapSmtpPresets") return ok(presets.CARDS);
+  if (channel === "mail:listImapSmtpPresets") {
+    const reply = ok(presets.CARDS);
+    return event ? require("./imap-smtp-presets-rust").listWithRust(reply) : reply;
+  }
   if (channel === "mail:discoverMail") return discoverMail(params || {});
   if (channel === "mail:connectImapSmtp") return connectAccount(params || {});
   if (channel === "mail:uploadAttachment" || channel === "mail:uploadInlineImage" || channel === "mail:uploadAgentFile") {
@@ -5661,7 +5707,7 @@ function answer(channel, args, event) {
     case "mail:listFromCacheAggregate":
     case "mail:listFromCache":
     case "mail:listWindowRead":
-    case "mail:loadMoreAggregate":
+    case "mail:loadMoreAggregate": {
       if (params?.revealId) {
         const row = db.messageById(params.revealId, { headersOnly: true });
         if (!row || row.account_id !== params.accountId || row.folder_path !== params.folderId
@@ -5672,7 +5718,10 @@ function answer(channel, args, event) {
       if (params && !params.cacheOnly && !params.filterAttachments && params.accountId && params.folderId && !virtuals.get(params.folderId)) {
         noteActive(params.accountId, params.folderId);
       }
-      return ok(cachedList(params));
+      const payload = cachedList(params, channel === "mail:listFromCache" && !params?.revealId
+        && !!process.env.MORROW_CACHED_MAIL_PAGE_RUST);
+      return payload instanceof Promise ? payload.then(ok) : ok(payload);
+    }
     case "mail:getSyncStatus":
       return ok(publicSync(params));
     case "mail:sentFollowups":
@@ -5870,10 +5919,11 @@ function answer(channel, args, event) {
       const accountId = params && params.accountId;
       if (!threadId) return ok([]);
       const headersOnly = params && params.headersOnly === true;
+      const reply = items => ok(listRows(conversationRows(items, params?.emailId), !headersOnly));
       const rows = accountId
-        ? db.messagesByThread(accountId, threadId, { headersOnly })
+        ? db.messagesByThread(accountId, threadId, { headersOnly, finishRustThread: reply })
         : db.selectMessages({ tokens: [], limit: 50 }, { headersOnly }).filter((row) => row.thread_id === threadId);
-      return ok(listRows(conversationRows(rows, params?.emailId), !headersOnly));
+      return Array.isArray(rows) ? reply(rows) : rows;
     }
     case "mail:markRead":
     case "mail:markReadBatch":

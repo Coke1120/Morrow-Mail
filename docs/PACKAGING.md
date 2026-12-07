@@ -2,7 +2,7 @@
 
 ## UI
 
-The packaged app boots the first-party renderer shipped in `renderer/` (see [INDEPENDENT_UI.md](INDEPENDENT_UI.md)). `electron-builder` includes that directory via `build.files`. An external `app.asar` is not required.
+The packaged app boots the first-party renderer shipped in `renderer/` (see [INDEPENDENT_UI.md](INDEPENDENT_UI.md)). On the `rust` branch, the default desktop packagers (`npm run dist:mac` → `scripts/pack-native-macos.js` and `npm run dist:win` → `scripts/pack-native-windows.js`) output native Rust bundles directly to `dist/` with zero Node.js or Electron runtime dependencies and bundle `morrow-mcp-native`. The Electron packaging scripts (`pack:electron`, `dist:electron`, `dist:electron:mac`, `predist:electron:win`, `dist:electron:win`) and `build` configuration remain preserved in `package.json` as an explicit fallback (where `electron-builder` includes `renderer/` via `build.files`). An external `app.asar` is not required.
 
 `build.files` includes the Apache 2.0 `LICENSE`, the unchanged earlier
 `LICENSE-MIT`, `NOTICE`, and `THIRD_PARTY_NOTICES.md` inside `app.asar` on all
@@ -33,7 +33,7 @@ Workflow: `.github/workflows/release.yml` (Actions tab → **release**). It runs
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win -- --publish never
 ```
 
-`dist:win` is `electron-builder --win nsis portable --x64`. `build.win.signAndEditExecutable` is `false`. Authenticode is not configured. SignPath Foundation signing is pending approval and is not in this workflow. See [Code signing policy](../CODE_SIGNING_POLICY.md) and [SIGNPATH.md](SIGNPATH.md).
+`dist:win` is `node scripts/pack-native-windows.js` (outputting `Morrow-Mail-Setup.exe`, `Morrow-Mail-Setup.exe.blockmap`, `Morrow-Mail.exe`, and `latest.yml` to `dist/` by default; use `npm run dist:electron:win` for the Electron fallback `electron-builder --win nsis portable --x64`). `build.win.signAndEditExecutable` is `false`. Authenticode is not configured. SignPath Foundation signing is pending approval and is not in this workflow. See [Code signing policy](../CODE_SIGNING_POLICY.md) and [SIGNPATH.md](SIGNPATH.md).
 
 That flag also skips electron-builder's own resource edit, which would leave the installed `Morrow Mail.exe` as Electron's icon and product name. `build.afterPack` (`scripts/windows-icon.js`) writes `build/icon.ico` and the Morrow Mail version strings into that exe after the pack, and does not sign it. The hook reopens the edited executable and verifies every icon image and product version, plus preservation of unrelated resources (including Electron's ASAR integrity record). The NSIS installer and uninstaller icons are the same `build/icon.ico`. The taskbar, desktop shortcut, and installed exe use the icon inside `Morrow Mail.exe`.
 
@@ -59,9 +59,17 @@ A version tag must match the stable package version and exact source commit. Exi
 
 Same unsigned build on a dev machine, without uploading:
 
-```bash
+On Windows, install the official Rust toolchain (including the `x86_64-pc-windows-msvc` target), the MSVC build tools, and NSIS. `npm run dist:win` (`scripts/pack-native-windows.js`) compiles the native Windows Rust desktop launcher (`morrow-desktop-windows.exe` packaged as `Morrow Mail.exe`), helper binaries, and `morrow-mcp-native.exe`, embedding Crate and Rust standard library notices under `licenses/`. For the Electron fallback (`npm run dist:electron:win`), `predist:electron:win` (`scripts/stage-rust-helpers-windows.js`) builds the EML header, MBOX line scanner, mboxrd export framing, Outlook Calendar date and MIME decode helpers with their Cargo lockfiles and stages them with Rust standard library notices under `resources/morrow-rust/`.
+The original license and notice files for each compiled third-party crate, together with its `package-license.txt`, are under `resources/morrow-rust/crate-licenses/<name>-<version>/`.
+
+In packaged Windows Electron, Local Folders uses the bundled scanner for MBOX import and export verification, and the framing helper for export. Set `MORROW_MBOX_SCAN` or `MORROW_RUST_MBOXRD_FRAME` to an absolute path to select an explicit helper. An empty or relative value, an absent helper or a helper failure uses the JavaScript path.
+
+Outlook Calendar uses JavaScript by default. To try the bundled date helper, set `MORROW_RUST_CALENDAR_DATES` to the absolute path of `resources/morrow-rust/morrow-calendar-dates.exe` inside the installation before starting Morrow Mail. A missing or failed helper falls back to JavaScript.
+
+```powershell
 npm ci
-CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win
+$env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
+npm run dist:win -- --publish never
 ```
 
 Artifacts land in `dist/` (`latest.yml`, `Morrow-Mail-Setup.exe`, `Morrow-Mail-Setup.exe.blockmap`, `Morrow-Mail.exe`).
@@ -82,7 +90,11 @@ Previously `mac.identity: null` made electron-builder 25.1.8 return before signi
 
 Ad hoc signing provides local integrity only. It is **not Developer ID signing or notarization**, and does not establish Gatekeeper trust. Do not remove quarantine or disable protections to validate this change.
 
-Local ARM64 build without publishing (on macOS, with dependencies already available):
+The macOS pack hook builds `morrow-mime-decode` for the bundle architecture with Cargo and includes it and the Rust standard library notices under `Contents/Resources/morrow-rust/` before signing. Install Cargo and the Rust target for the architecture you package. If the Rustup toolchain omits the standard library documentation, packaging installs its `rust-docs` component to collect the notices.
+
+Packaged Windows and macOS Electron prefer the bundled MIME helper for supported MIME bodies and encoded headers. Set `MORROW_RUST_MIME_DECODE` to an absolute executable path to override it, or to an empty value to use JavaScript. Missing helpers, unsuccessful or invalid responses, and unsupported inputs use the existing JavaScript decoder. Source runs use JavaScript unless an absolute helper path is set.
+
+Both `npm run dist:mac` and `npm run dist:unsigned` invoke `node scripts/pack-native-macos.js`, building the native ARM64 `Morrow Mail.app` (with `morrow-webview` and `morrow-mcp-native`, zero Node/Electron runtime), ad-hoc `codesign --verify --deep --strict`, `Morrow-Mail-arm64-mac.zip`, `.blockmap`, and `latest-mac.yml` into `dist/`. Use `npm run dist:electron:mac` for the Electron fallback (`electron-builder --mac dir zip`). Local ARM64 build without publishing (on macOS, with dependencies already available):
 
 ```bash
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:mac -- --arm64 --publish never
@@ -91,6 +103,14 @@ codesign -dv --verbose=4 "dist/mac-arm64/Morrow Mail.app"
 ```
 
 Before approving the fix, also extract the generated ZIP into a fresh temporary directory using `ditto -x -k`, and run both commands on that extracted `.app`. Require successful strict verification for both copies and `Signature=adhoc` with no Developer ID/TeamIdentifier. Compare the extracted app's files and symlinks with the packaged app. `spctl --assess --type execute --verbose=4` may still reject an ad hoc app; this is not the integrity test. Linux hook tests mock signing and cannot establish native signature validity. Do not launch the app as part of this check.
+
+To check MIME parity, fallback and synchronous helper overhead in the packaged ARM64 app, extract the ZIP and run with Node 22 or newer:
+
+```bash
+node scripts/check-mime-decode-rust.js "/path/to/extracted/Morrow Mail.app"
+```
+
+The check uses synthetic headers and bodies and reports median elapsed times over three runs for 20, 100 and 250 messages. It measures decoding in the main process.
 
 To smoke-test startup separately on a graphical macOS session, launch the locally
 built application against a temporary profile. The check restarts with synthetic
@@ -103,6 +123,34 @@ node --experimental-websocket scripts/check-electron-startup.cjs "dist/mac-arm64
 
 This uses Node 20+. With Node 22+ the flag is optional.
 
+### Local Rust calendar helper package
+
+From the checkout root on macOS, use native arm64 Node on Apple Silicon or
+native x64 Node on Intel, with Cargo and the matching Rust target installed.
+The developer pack takes no arguments and produces an unsigned app directory
+under `dist/calendar-rust` without publishing.
+
+```bash
+npm ci
+npm run pack:calendar-rust
+```
+
+To opt in on Apple Silicon, run this from the checkout root before launching
+the packaged app from the same shell.
+
+```bash
+export MORROW_RUST_CALENDAR_DATES="$PWD/dist/calendar-rust/mac-arm64/Morrow Mail.app/Contents/Resources/morrow-rust/morrow-calendar-dates"
+```
+
+On Intel, set the helper path from the checkout root as follows.
+
+```bash
+export MORROW_RUST_CALENDAR_DATES="$PWD/dist/calendar-rust/mac/Morrow Mail.app/Contents/Resources/morrow-rust/morrow-calendar-dates"
+```
+
+The developer pack retains the exact bundled Electron distribution's notices
+in the app's `Contents/Resources/licenses`.
+
 ## Updater reads
 
 The current macOS source uses the authenticated manifest/installer described in
@@ -114,7 +162,7 @@ applicable to Windows and describes the historical macOS Squirrel path.
 
 `build.publish` is GitHub `Coke1120/Morrow-Mail`, `private: false`, `releaseType: release`. The packaged app writes that into `resources/app-update.yml`. With `allowPrerelease` on, electron-updater reads the public prerelease feed (`https://github.com/Coke1120/Morrow-Mail/releases.atom`, then `alpha.yml` or `alpha-mac.yml` for an alpha tag, and `latest.yml` or `latest-mac.yml` when that channel file is absent).
 
-A packaged install checks and downloads that feed with no GitHub token. `npm start` leaves the updater off.
+A packaged install checks and downloads that feed with no GitHub token. `npm start` runs the native Rust desktop launcher (`node scripts/start-rust.js`) and `npm run start:electron` runs the Electron fallback (`electron .`); both leave the updater off.
 
 The updater ignores `GH_TOKEN`, `GITHUB_TOKEN`, and legacy `github-update.json`. It always uses the public provider without a token. HTTP 401/403 indicates a blocked request; rate limiting asks you to retry later. Neither implies that this public repository needs credentials. CI publishing still uses its build token.
 

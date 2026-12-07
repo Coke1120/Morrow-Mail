@@ -101,8 +101,8 @@ async function bootControls(source = fs.readFileSync(path.join(__dirname, "../ho
       if (outcome === "success") f.load.resolve(); else f.load.reject(new Error("Synthetic canceled initialization"));
       await f.task;
       assert.equal(f.ctx.startupContinued, false); assert.equal(f.calls.errors, 0);
-      f.close.resolve(); await flush();
-      assert.ok(f.calls.quit >= 2); assert.equal(f.window.close(), false); assert.equal(f.window.destroyed, true);
+      f.close.resolve(); await flush(); await new Promise(resolve => setTimeout(resolve, 0));
+      assert.equal(f.calls.quit, 2); assert.equal(f.window.close(), false); assert.equal(f.window.destroyed, true);
     }
   }
 
@@ -130,7 +130,8 @@ async function bootControls(source = fs.readFileSync(path.join(__dirname, "../ho
   progress.request("window-close"); await flush();
   assert.equal(progress.ctx.bootCancelled, true); assert.equal(progress.calls.close, 1);
   progress.load.resolve(); await progress.task; assert.equal(progress.ctx.startupContinued, false);
-  progress.close.resolve(); await flush(); progress.window.close();
+  progress.close.resolve(); await flush(); await new Promise(resolve => setTimeout(resolve, 0));
+  progress.window.close();
   progress.paint({ phase: "search", searchPhase: "building", completed: 30, total: 100 }); assert.equal(progress.calls.paints, 3);
 
   const failed = await fixture();

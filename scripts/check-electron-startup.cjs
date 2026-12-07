@@ -4,6 +4,7 @@
 // .app. The loopback inspector observes only the process started by this test.
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { realpathSync } = require("node:fs");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
@@ -11,8 +12,11 @@ const { setTimeout: delay } = require("node:timers/promises");
 
 const bundle = process.argv[2];
 const root = path.join(__dirname, "..");
-const executable = bundle ? path.resolve(bundle, "Contents/MacOS/Morrow Mail") : require("electron");
+const baseline = process.env.MORROW_BASELINE === "1";
+const isElectron = Boolean(process.versions.electron);
+const executable = bundle ? path.resolve(bundle, "Contents/MacOS/Morrow Mail") : !isElectron && require("electron");
 const args = bundle ? [] : [root];
+const profilePrefix = "morrow-electron-startup-";
 const folder = "Synthetic startup folder";
 const channel = "mail-list:copyAsTable";
 const expectedText = "From\tSubject\tReceived\tMorrow link\r\nFixture sender\t'=Synthetic\t2026-01-02T00:00:00.000Z\t";
@@ -29,6 +33,38 @@ async function launch(profile, existing) {
     XDG_CONFIG_HOME: profile, XDG_DATA_HOME: profile, XDG_CACHE_HOME: profile,
     MORROW_USER_DATA: profile, MORROW_MAIL_DIR: profile, MORROW_MAIL_SECRETS: "memory",
   });
+  if (baseline) {
+    assert.equal(bundle, undefined, "The baseline runs from source");
+    const startedAt = Date.now();
+    Object.assign(env, {
+      MORROW_BASELINE: "1",
+      MORROW_BASELINE_PROFILE: profile,
+      MORROW_BASELINE_RESTART: String(existing),
+    });
+    const child = spawn(executable, [`--user-data-dir=${profile}`, __filename], {
+      env, stdio: ["ignore", "pipe", "inherit"],
+    });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk; });
+    const closed = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    try {
+      assert.deepEqual(await closed, { code: 0, signal: null });
+      const row = output.split("\n").find(line => line.startsWith("MORROW_BASELINE "));
+      assert.ok(row, "The first-party shell did not publish a baseline");
+      const { loadedAt, ...metrics } = JSON.parse(row.slice("MORROW_BASELINE ".length));
+      const loadMs = loadedAt - startedAt;
+      assert.ok(Number.isFinite(loadMs) && loadMs > 0 && metrics.mainRssBytes > 0);
+      await fs.access(path.join(profile, "mail.sqlite"));
+      console.log(JSON.stringify({ profile: existing ? "restart" : "fresh", loadMs, ...metrics }));
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   const child = spawn(executable, ["--inspect=127.0.0.1:0", `--user-data-dir=${profile}`, ...args], {
     env, stdio: ["ignore", "ignore", "pipe"],
   });
@@ -128,12 +164,57 @@ async function launch(profile, existing) {
   }
 }
 
-(async () => {
-  const profile = await fs.mkdtemp(path.join(os.tmpdir(), "morrow-electron-startup-"));
+async function observeSource() {
+  assert.ok(baseline);
+  const { app } = require("electron");
+  app.setAppPath(root);
+  app.setName(require("../package.json").name);
+  const profile = process.env.MORROW_BASELINE_PROFILE;
+  assert.ok(profile && path.dirname(profile) === realpathSync(os.tmpdir()) &&
+    path.basename(profile).startsWith(profilePrefix) && realpathSync(profile) === profile &&
+    app.getPath("userData") === profile && os.homedir() === profile &&
+    process.env.MORROW_USER_DATA === profile && process.env.MORROW_MAIL_DIR === profile &&
+    process.env.MORROW_MAIL_SECRETS === "memory", "Baseline requires the launcher temporary profile");
+  app.on("web-contents-created", (_event, contents) => {
+    contents.once("did-finish-load", async () => {
+      if (!contents.getURL().endsWith("/renderer/index.html")) return;
+      try {
+        const result = {
+          loadedAt: Date.now(),
+          mainRssBytes: process.memoryUsage.rss(),
+          processes: app.getAppMetrics().map(({ type, memory }) => ({ type, workingSetKiB: memory?.workingSetSize })),
+          versions: { electron: process.versions.electron, node: process.versions.node, chrome: process.versions.chrome },
+        };
+        const invoke = (channel, params) => contents.executeJavaScript(
+          `window.morrow.invoke(${JSON.stringify(channel)}, ${JSON.stringify(params)})`
+        );
+        const existing = process.env.MORROW_BASELINE_RESTART === "true";
+        const folders = await invoke("mail:localFolders", {});
+        assert.equal(folders.success, true);
+        assert.equal(folders.data.folders.primary.some(item => item.name === folder), existing);
+        if (!existing) assert.equal((await invoke("mail:manageLocalFolder", { action: "create", name: folder })).success, true);
+        process.stdout.write(`MORROW_BASELINE ${JSON.stringify(result)}\n`, () => app.quit());
+      } catch (error) {
+        console.error(error);
+        app.exit(1);
+      }
+    });
+  });
+  require("../host/main.js");
+}
+
+async function check() {
+  const profile = await fs.mkdtemp(path.join(realpathSync(os.tmpdir()), profilePrefix));
   try {
     await launch(profile, false);
     await launch(profile, true);
   } finally {
     await fs.rm(profile, { recursive: true, force: true, maxRetries: 3 });
   }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+}
+
+(isElectron ? observeSource() : check()).catch(error => {
+  console.error(error);
+  if (isElectron) require("electron").app.exit(1);
+  else process.exitCode = 1;
+});

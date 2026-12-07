@@ -1,0 +1,672 @@
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
+
+use morrow_ipc_dispatcher::{
+    session::WindowKey,
+    spoke::{HttpsProbeTransport, SpokeHost as _},
+    Window,
+};
+use morrow_receipt_pdf::document;
+use morrow_secrets_store::{SecretKey, SecretStore, VaultRecord, MEMORY_SERVICE};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use super::{
+    handlers::{dispatch_spoke_with, spoke_or, CoreSpokeHost, SpokeDispatch},
+    html, is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
+    MemorySandboxSecrets, PlatformEffects, MAIL_DB, TEMPLATES_DB,
+};
+
+#[derive(Default)]
+struct TestEffects {
+    clipboard: Option<String>,
+    external_urls: Vec<String>,
+    launched_urls: Vec<String>,
+    native_browser_urls: bool,
+    secrets: MemorySandboxSecrets,
+}
+
+impl PlatformEffects for TestEffects {
+    fn platform_tag(&self) -> &'static str {
+        "darwin"
+    }
+
+    fn update_nonce_prefix(&self) -> &'static str {
+        "test-upd"
+    }
+
+    fn manual_update_message(&self) -> &'static str {
+        "Manual update in sandbox test."
+    }
+
+    fn write_clipboard(&mut self, text: &str) -> Result<ClipboardOutput, String> {
+        self.clipboard = Some(text.to_owned());
+        Ok(ClipboardOutput::InMemory)
+    }
+
+    fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.clipboard.as_deref()
+    }
+
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
+        if self.native_browser_urls {
+            self.launched_urls.push(validated.to_owned());
+            Ok(ExternalUrlOutput::Launched)
+        } else {
+            self.external_urls.push(validated.to_owned());
+            Ok(ExternalUrlOutput::Recorded)
+        }
+    }
+
+    fn smoke_external_urls(&self) -> &[String] {
+        &self.external_urls
+    }
+
+    fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+        Ok(directory.to_path_buf())
+    }
+
+    fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+        if !is_allowed_readable_file(filename) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid profile file",
+            ));
+        }
+        OpenOptions::new().read(true).open(directory.join(filename))
+    }
+
+    fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+        self.secrets.get_raw(account)
+    }
+
+    fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+        self.secrets.set_raw(account, secret_json)
+    }
+
+    fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+        self.secrets.delete_raw(account)
+    }
+
+    fn secrets_service(&self) -> &str {
+        self.secrets.service()
+    }
+
+    fn secrets_status(&self) -> Value {
+        json!({ "mode": "memory", "sandboxed": true })
+    }
+}
+
+fn temp_profile() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("morrow-dev-profile-")
+        .tempdir()
+        .unwrap()
+}
+
+fn minimal_zip_bytes() -> Vec<u8> {
+    let name = b"hello.txt";
+    let body = b"hello";
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(body);
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name);
+    let cd_size = (out.len() as u32) - cd_offset;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn seed_synthetic_db(dir: &Path) {
+    let db = Connection::open(dir.join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+         INSERT INTO morrow_storage VALUES (1, '01234567-89ab-cdef-0123-456789abcdef', 1);
+         CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+         INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom');
+         CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+         INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+         INSERT INTO folders VALUES ('syn-1', 'Archive', 'Archive', 'archive');
+         CREATE TABLE messages (
+           id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+           from_addr TEXT, from_address TEXT, from_display_name TEXT,
+           date_iso TEXT, date_source TEXT, list_sort_ts INTEGER, unread INTEGER,
+           has_body INTEGER, body_complete INTEGER, body_warning TEXT,
+           thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
+           to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
+           is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+         );
+         CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
+         CREATE TABLE zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
+         INSERT INTO messages VALUES (
+           'm-1', 'syn-1', 'INBOX', 'Quarterly Invoice', 'sender@example.invalid', 'sender@example.invalid', 'Alice',
+           '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
+           'thr-1', 'Invoice attached', 'Please review invoice #42.', '<p>Please review invoice #42.</p>',
+           '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<m1@example.invalid>', NULL
+         );
+         INSERT INTO message_fts VALUES ('quarterly', 'm-1', 'subject');
+         INSERT INTO message_fts VALUES ('invoice', 'm-1', 'subject');",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO zip_attachments VALUES ('syn-1', 'm-1', 'att-zip', 'bundle.zip', ?1)",
+        [minimal_zip_bytes()],
+    )
+    .unwrap();
+
+    let templates = Connection::open(dir.join(TEMPLATES_DB)).unwrap();
+    templates
+        .execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             INSERT INTO accounts VALUES ('syn-1');
+             CREATE TABLE mail_templates (id TEXT PRIMARY KEY, account_id TEXT, name TEXT, subject TEXT, html_body TEXT);
+             INSERT INTO mail_templates VALUES ('tpl-1', 'syn-1', 'Welcome', 'Hello', '<p>Hi</p>');",
+        )
+        .unwrap();
+}
+
+#[test]
+fn live_core_parity_and_six_system_channels_and_event_bus_work() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    assert_eq!(core.secrets_service(), MEMORY_SERVICE);
+
+    // 3 drifted parity channels: templates, zip preview, bot:getAccess
+    let tpls = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listTemplates", "payload": { "accountId": "syn-1" } }),
+    );
+    assert_eq!(tpls["value"]["data"][0]["id"], "tpl-1");
+
+    let zip = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:previewAttachmentData",
+            "payload": { "accountId": "syn-1", "emailId": "m-1", "attachmentId": "att-zip", "filename": "bundle.zip" }
+        }),
+    );
+    assert_eq!(zip["value"]["success"], true);
+    assert_eq!(zip["value"]["data"]["entries"][0]["name"], "hello.txt");
+
+    let bot = core.reply(Window::Main, &json!({ "channel": "bot:getAccess" }));
+    assert_eq!(bot["value"]["success"], true);
+    assert_eq!(bot["value"]["data"]["accounts"][0]["accountId"], "syn-1");
+
+    // 6 system channels + arrangePair
+    let log = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:getDebugLog", "payload": { "limit": 10 } }),
+    );
+    assert_eq!(log["value"]["success"], true);
+
+    let copied = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail-list:copyAsTable",
+            "payload": [{
+                "from": "Alice <sender@example.invalid>",
+                "subject": "=SUM(1,2)",
+                "received": "2026-07-10T10:00:00Z",
+                "link": { "accountId": "syn-1", "messageId": "m-1", "bodyEpoch": 0 }
+            }]
+        }),
+    );
+    assert_eq!(copied["value"]["ok"], true);
+    assert_eq!(copied["value"]["count"], 1);
+    let tsv = core
+        .smoke_clipboard_text()
+        .expect("clipboard table written");
+    assert!(tsv.contains("'=SUM(1,2)"));
+    assert!(tsv.contains("morrow-message://"));
+
+    let add_check = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "reader:privateChecklist",
+            "payload": { "accountId": "syn-1", "messageId": "m-1", "action": "add", "text": "Verify invoice" }
+        }),
+    );
+    assert_eq!(add_check["value"]["ok"], true);
+    assert_eq!(add_check["value"]["items"][0]["text"], "Verify invoice");
+    let listed = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "reader:privateChecklist",
+            "payload": { "accountId": "syn-1", "messageId": "m-1", "action": "list" }
+        }),
+    );
+    assert_eq!(listed["value"]["items"].as_array().unwrap().len(), 1);
+
+    let arranged = core.reply(Window::Main, &json!({ "channel": "reader:arrangePair" }));
+    assert_eq!(arranged["value"]["ok"], false);
+
+    // EventBus subscribe -> emit -> drain -> navigate clears subscriptions
+    let sub = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "operation": "subscribe", "channel": "host:updateState" }),
+    );
+    let sub_id = sub["value"]["subscriptionId"].as_u64().unwrap();
+    let upd = core.reply_for_key(WindowKey::Main, &json!({ "channel": "host:updateCheck" }));
+    assert_eq!(upd["events"][0]["channel"], "host:updateState");
+    assert_eq!(upd["events"][0]["subscriptionId"], sub_id);
+
+    core.reply_for_key(WindowKey::Main, &json!({ "operation": "navigate" }));
+    assert_eq!(core.session.subscription_count(WindowKey::Main), 0);
+}
+
+#[test]
+fn html_tokenizer_and_secrets_preserve_sec06_invariants() {
+    let store = MemorySandboxSecrets::default();
+    let key = SecretKey::new("syn-1".to_owned()).unwrap();
+    store
+        .set(&key, &VaultRecord::from_storage("tok".to_owned()))
+        .unwrap();
+    assert_eq!(store.get(&key).unwrap().unwrap().as_storage(), "tok");
+    assert!(store.delete(&key).unwrap());
+
+    let tokens = html::tokenize_simple_html(
+        "<p data-x=\"a>b\">Hello &amp; <b>world</b><script>alert(1)</script></p>",
+    );
+    assert!(tokens
+        .iter()
+        .any(|t| matches!(t, document::HtmlEvent::Text { text } if text.contains("Hello & "))));
+    assert!(html::receipt_render_script_blocked(
+        true,
+        false,
+        Some("\"clean\""),
+        None
+    ));
+    assert!(!html::receipt_render_script_blocked(
+        true,
+        true,
+        Some("\"ran\""),
+        None
+    ));
+}
+
+#[test]
+fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    db.execute(
+        "INSERT INTO accounts VALUES ('syn-0', 'early@example.invalid', 'Early', 'custom')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    {
+        let host = CoreSpokeHost {
+            core: &mut core,
+            window: Window::Main,
+        };
+        let rows = host.list_accounts().unwrap();
+        let arr = rows.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "syn-0");
+        assert_eq!(arr[1]["id"], "syn-1");
+        assert_eq!(arr[0]["auth_kind"], "password");
+        assert_eq!(arr[0]["mail_transport"], "imap");
+        assert_eq!(arr[0]["delimiter"], "/");
+        assert_eq!(arr[0]["created_at"], 0);
+        assert!(arr[0]["imap_host"].is_null());
+    }
+
+    // Active WAL sidecar triggers fail-closed coded error.
+    std::fs::write(dir.path().join("mail.sqlite-wal"), b"wal").unwrap();
+    {
+        let host = CoreSpokeHost {
+            core: &mut core,
+            window: Window::Main,
+        };
+        let err = host.list_accounts().unwrap_err();
+        assert!(err.starts_with("mail_sidecar:"), "unexpected error: {err}");
+    }
+
+    // Full 18-column production schema orders by (created_at ASC, id ASC).
+    let full_dir = temp_profile();
+    let full_db = Connection::open(full_dir.path().join(MAIL_DB)).unwrap();
+    full_db
+        .execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                username TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                imap_host TEXT NOT NULL,
+                imap_port INTEGER NOT NULL,
+                imap_tls INTEGER NOT NULL,
+                smtp_host TEXT NOT NULL,
+                smtp_port INTEGER NOT NULL,
+                smtp_tls INTEGER NOT NULL,
+                delimiter TEXT NOT NULL DEFAULT '/',
+                auth_error TEXT,
+                created_at INTEGER NOT NULL,
+                display_name TEXT,
+                label TEXT,
+                auth_kind TEXT NOT NULL DEFAULT 'password',
+                mail_transport TEXT NOT NULL DEFAULT 'imap',
+                gmail_generation INTEGER
+            );
+            INSERT INTO accounts VALUES (
+                'acc-b', 'b@example.invalid', 'b@example.invalid', 'google',
+                'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 200,
+                'Beta', 'Work', 'oauth', 'gmail_api', 7
+            );
+            INSERT INTO accounts VALUES (
+                'acc-a', 'a@example.invalid', 'a@example.invalid', 'custom',
+                'imap.example.invalid', 993, 1, 'smtp.example.invalid', 587, 0, '.', 'expired', 100,
+                'Alpha', NULL, 'password', 'imap', NULL
+            );",
+        )
+        .unwrap();
+    drop(full_db);
+
+    let mut full_core = LiveCore::new(full_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let host = CoreSpokeHost {
+        core: &mut full_core,
+        window: Window::Main,
+    };
+    let rows = host.list_accounts().unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], "acc-a");
+    assert_eq!(arr[0]["delimiter"], ".");
+    assert_eq!(arr[0]["auth_error"], "expired");
+    assert_eq!(arr[0]["created_at"], 100);
+    assert_eq!(arr[1]["id"], "acc-b");
+    assert_eq!(arr[1]["auth_kind"], "oauth");
+    assert_eq!(arr[1]["mail_transport"], "gmail_api");
+    assert_eq!(arr[1]["gmail_generation"], 7);
+}
+
+#[test]
+fn spoke_host_open_external_url_records_in_sandbox_and_launches_immediately_in_native_mode() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let launched_during_dispatch = Arc::new(AtomicUsize::new(0));
+    let seen_before_return = Arc::clone(&launched_during_dispatch);
+
+    fn open_handler(
+        host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
+        channel: &str,
+        payload: &Value,
+    ) -> Option<Value> {
+        if channel != "test:openUrl" {
+            return None;
+        }
+        let url = payload.as_str().unwrap_or_default();
+        match host.open_external_url(url) {
+            Ok(()) => Some(json!({ "value": { "success": true } })),
+            Err(msg) => Some(json!({ "value": { "success": false, "error": msg } })),
+        }
+    }
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let dispatches: [SpokeDispatch; 1] = [open_handler];
+
+    let mut sandbox_core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    {
+        let mut host = CoreSpokeHost {
+            core: &mut sandbox_core,
+            window: Window::Main,
+        };
+        let reply = dispatch_spoke_with(
+            &mut host,
+            &dispatches,
+            "test:openUrl",
+            &json!("https://accounts.google.com/o/oauth2/v2/auth"),
+        )
+        .unwrap();
+        assert_eq!(reply["value"]["success"], true);
+        assert!(reply.get("externalUrl").is_none());
+
+        let bad = dispatch_spoke_with(
+            &mut host,
+            &dispatches,
+            "test:openUrl",
+            &json!("javascript:alert(1)"),
+        )
+        .unwrap();
+        assert_eq!(bad["value"]["success"], false);
+    }
+    assert_eq!(
+        sandbox_core.smoke_external_urls(),
+        ["https://accounts.google.com/o/oauth2/v2/auth"]
+    );
+
+    let native_effects = TestEffects {
+        native_browser_urls: true,
+        ..TestEffects::default()
+    };
+    let mut native_core = LiveCore::new(dir.path().to_owned(), native_effects).unwrap();
+    {
+        let mut host = CoreSpokeHost {
+            core: &mut native_core,
+            window: Window::AiSetup,
+        };
+        // Verify host.open_external_url launches immediately BEFORE dispatch returns.
+        assert!(host
+            .open_external_url("https://auth.openai.com/oauth/authorize")
+            .is_ok());
+        assert_eq!(host.core.effects.launched_urls.len(), 1);
+        seen_before_return.store(host.core.effects.launched_urls.len(), Ordering::SeqCst);
+
+        let reply = dispatch_spoke_with(
+            &mut host,
+            &dispatches,
+            "test:openUrl",
+            &json!("https://auth.openai.com/oauth/authorize?next=2"),
+        )
+        .unwrap();
+        assert_eq!(reply["value"]["success"], true);
+        assert!(reply.get("externalUrl").is_none());
+    }
+    assert_eq!(launched_during_dispatch.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        native_core.effects.launched_urls,
+        [
+            "https://auth.openai.com/oauth/authorize",
+            "https://auth.openai.com/oauth/authorize?next=2"
+        ]
+    );
+    assert!(native_core.smoke_external_urls().is_empty());
+}
+
+#[test]
+fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let mut host = CoreSpokeHost {
+        core: &mut core,
+        window: Window::Main,
+    };
+
+    for invalid in [
+        "http://127.0.0.1:4321/api/bot/v1/call",
+        "file:///etc/passwd",
+        "https://user:pass@127.0.0.1/api/bot/v1/call",
+        "https://127.0.0.1/api/bot/v1/call\n",
+    ] {
+        assert_eq!(
+            host.probe_https_get(invalid, 500, 8192),
+            HttpsProbeTransport::Failed {
+                reason: "unreachable"
+            },
+            "expected unreachable for {invalid}"
+        );
+    }
+
+    // Closed port -> unreachable
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{closed_port}/api/bot/v1/call"),
+            500,
+            8192
+        ),
+        HttpsProbeTransport::Failed {
+            reason: "unreachable"
+        }
+    );
+
+    // Non-TLS plaintext server response during TLS handshake -> tls
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let tls_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = tls_listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{tls_port}/api/bot/v1/call"),
+            500,
+            8192
+        ),
+        HttpsProbeTransport::Failed { reason: "tls" }
+    );
+    let _ = tls_thread.join();
+
+    // Slow silent socket -> timeout
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_port = slow_listener.local_addr().unwrap().port();
+    let slow_thread = std::thread::spawn(move || {
+        if let Ok((stream, _)) = slow_listener.accept() {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(stream);
+        }
+    });
+    assert_eq!(
+        host.probe_https_get(
+            &format!("https://127.0.0.1:{slow_port}/api/bot/v1/call"),
+            50,
+            8192
+        ),
+        HttpsProbeTransport::Failed { reason: "timeout" }
+    );
+    let _ = slow_thread.join();
+}
+
+#[test]
+fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // bot:getAccess is now owned by morrow-bot-server::ipc::dispatch rather than the baseline stub.
+    let bot_via_spoke = core.reply(Window::Main, &json!({ "channel": "bot:getAccess" }));
+    assert_eq!(bot_via_spoke["value"]["success"], true);
+    assert_eq!(
+        bot_via_spoke["value"]["data"]["serveCapability"],
+        "com.coke1120.morrow-mail/bot-access"
+    );
+
+    for channel in [
+        "mail:listScheduled",
+        "mail:localFolders",
+        "mail:listSnoozed",
+        "mail:getSyncStatus",
+        "mail:getBodySyncStatus",
+        "mail:takeNotificationTarget",
+    ] {
+        let reply = spoke_or(
+            &mut core,
+            Window::Main,
+            channel,
+            &Value::Null,
+            |_| json!({ "value": { "fallback": channel } }),
+        );
+        assert_eq!(reply["value"]["fallback"], channel);
+    }
+
+    let mut host = CoreSpokeHost {
+        core: &mut core,
+        window: Window::Main,
+    };
+    fn override_handler(
+        _host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
+        channel: &str,
+        _payload: &Value,
+    ) -> Option<Value> {
+        Some(json!({ "value": { "spokeHandled": channel } }))
+    }
+    let dispatches: [SpokeDispatch; 1] = [override_handler];
+    let spoke_reply =
+        dispatch_spoke_with(&mut host, &dispatches, "bot:getAccess", &Value::Null).unwrap();
+    assert_eq!(spoke_reply["value"]["spokeHandled"], "bot:getAccess");
+}
+
+#[test]
+fn app_get_version_matches_package_json() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let expected_version: Value =
+        serde_json::from_str::<Value>(include_str!("../../../../package.json")).unwrap()
+            ["version"]
+            .clone();
+    assert!(expected_version.as_str().is_some_and(|v| !v.is_empty()));
+    let reply = core.reply(
+        Window::Main,
+        &json!({ "channel": "app:getVersion", "payload": null }),
+    );
+    assert_eq!(reply["value"], expected_version);
+}

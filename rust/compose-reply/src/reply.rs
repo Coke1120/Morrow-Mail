@@ -1,0 +1,217 @@
+use crate::{angled, rows, string, trim, truthy, SPACE};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+fn address_rows(value: &Value) -> impl Iterator<Item = (String, String)> + '_ {
+    rows(value).iter().filter_map(|item| {
+        let structured = string(&item["address"]);
+        let (address, text) = if structured.is_empty() {
+            let text = trim(string(item));
+            (angled(text).unwrap_or(text), text.to_owned())
+        } else {
+            let text = if truthy(&item["name"]) {
+                format!("{} <{structured}>", item["name"])
+            } else {
+                structured.to_owned()
+            };
+            (structured, text)
+        };
+        // Renderer reply recipients use the original label and a looser key
+        // than the sender authorization policy.
+        let key = trim(address).to_lowercase();
+        key.contains('@').then_some((key, text))
+    })
+}
+
+fn parties(message: &Value, reply_to: &Value, own: &Value, all: bool) -> (String, String) {
+    let mine: HashSet<_> = address_rows(own).map(|(key, _)| key).collect();
+    let mut seen = HashSet::new();
+    let mut take = |rows: Vec<(String, String)>| {
+        rows.into_iter()
+            .filter_map(|(key, text)| (!mine.contains(&key) && seen.insert(key)).then_some(text))
+            .collect::<Vec<_>>()
+    };
+    let mut authors: Vec<_> = address_rows(reply_to).collect();
+    if authors.is_empty() {
+        authors.extend(address_rows(&message["from"]).take(1));
+    }
+    let authors = take(authors);
+    let mut to = take(address_rows(&message["to"]).collect());
+    let mut cc = take(address_rows(&message["cc"]).collect());
+    if !authors.is_empty() {
+        to.append(&mut cc);
+        return (
+            authors.join(", "),
+            if all { to.join(", ") } else { String::new() },
+        );
+    }
+    if !all {
+        to.append(&mut cc);
+    }
+    (to.join(", "), cc.join(", "))
+}
+
+fn prefix_pattern(words: &str, counter: bool) -> Regex {
+    let optional = if counter {
+        format!(
+            r"(?:{SPACE}*(?:\[{SPACE}*[0-9]{{1,6}}{SPACE}*\]|\({SPACE}*[0-9]{{1,6}}{SPACE}*\)))?"
+        )
+    } else {
+        String::new()
+    };
+    let colon = if counter { "[:：]" } else { ":" };
+    Regex::new(&format!(
+        r"(?i)^(?:{words}){optional}{SPACE}*{colon}{SPACE}*"
+    ))
+    .unwrap()
+}
+
+static REPLY_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| prefix_pattern("re|aw|回覆|回复|回復|答覆|答复|返信", true));
+static FORWARD_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| prefix_pattern("fwd|fw|wg|轉寄|转寄|轉發|转发|転送", true));
+static STANDARD_REPLY: LazyLock<Regex> = LazyLock::new(|| prefix_pattern("re", false));
+static STANDARD_FORWARD: LazyLock<Regex> = LazyLock::new(|| prefix_pattern("fwd|fw", false));
+
+pub fn subject(input: &str, forward: bool) -> String {
+    let text = trim(input);
+    let (prefix, pattern, standard) = if forward {
+        ("Fwd:", &*FORWARD_PREFIX, &*STANDARD_FORWARD)
+    } else {
+        ("Re:", &*REPLY_PREFIX, &*STANDARD_REPLY)
+    };
+    let mut rest = text;
+    let mut count = 0;
+    while let Some(found) = pattern.find(rest) {
+        rest = &rest[found.end()..];
+        count += 1;
+    }
+    if count == 1 && standard.is_match(text) {
+        text.to_owned()
+    } else if rest.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix} {rest}")
+    }
+}
+
+/// Compose seed fields that set the recipients, subject and reply linkage.
+pub fn seed(message: &Value, kind: &str, own: &Value) -> Value {
+    let forward = kind == "forward";
+    let (to, cc) = if forward {
+        (String::new(), String::new())
+    } else {
+        parties(message, &message["replyTo"], own, kind == "all")
+    };
+    let mut seed = json!({
+        "kind": match kind { "forward" | "all" => kind, _ => "reply" },
+        "sourceMessageId": string(&message["id"]),
+        "accountId": string(&message["accountId"]),
+        "to": to, "cc": cc, "subject": subject(string(&message["subject"]), forward),
+    });
+    if !forward {
+        for (source, target) in [("messageId", "inReplyTo"), ("threadId", "threadId")] {
+            if truthy(&message[source]) {
+                seed[target] = message[source].clone();
+            }
+        }
+    }
+    seed
+}
+
+/// Renderer applies the verified host context only when reopening a fresh seed.
+pub fn contextual_parties(message: &Value, context: &Value, all: bool) -> (String, String) {
+    let reply_to = if context["replyTo"].is_array() {
+        &context["replyTo"]
+    } else {
+        &message["replyTo"]
+    };
+    parties(message, reply_to, &context["selfAddresses"], all)
+}
+
+/// Recipient and threading options at the host MIME boundary. A Compose seed supplies only
+/// In-Reply-To; host callers can independently provide an array of References.
+pub fn mime_fields(params: &Value) -> Value {
+    let mut result = json!({});
+    for key in ["to", "cc", "bcc"] {
+        let recipients: Vec<_> = rows(&params[key])
+            .iter()
+            .filter_map(|item| {
+                if let Some(text) = item.as_str() {
+                    let text = trim(text);
+                    return (!text.is_empty()).then(|| text.to_owned());
+                }
+                let email = string(crate::or(&item["address"], &item["email"]));
+                (!email.is_empty()).then(|| crate::sender_preview(email, string(&item["name"])))
+            })
+            .collect();
+        result[key] = json!(recipients);
+    }
+    if truthy(&params["inReplyTo"]) {
+        result["inReplyTo"] = params["inReplyTo"].clone();
+    }
+    if params["references"].is_array() {
+        result["references"] = params["references"].clone();
+    }
+    result
+}
+
+pub fn from_flags(flags: Option<&[Value]>) -> Value {
+    let Some(flags) = flags else {
+        return json!({ "replied": null, "forwarded": null });
+    };
+    let has = |key| {
+        flags
+            .iter()
+            .any(|flag| string(flag).eq_ignore_ascii_case(key))
+    };
+    json!({ "replied": has("\\answered"), "forwarded": has("$forwarded") })
+}
+
+pub fn disposition_patch(value: &Value) -> Value {
+    let mut patch = json!({});
+    for key in ["replied", "forwarded"] {
+        match value.get(key) {
+            Some(Value::Bool(flag)) => patch[key] = json!(u8::from(*flag)),
+            Some(Value::Null) => patch[key] = Value::Null,
+            _ => {}
+        }
+    }
+    patch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_linkage_and_cross_field_order() {
+        let message = json!({
+            "id": "original", "threadId": "thread", "references": ["<older@x.test>"],
+            "from": "fallback@x.test", "replyTo": [{ "address": "sender@x.test", "name": "A, B" }],
+            "to": ["alias@x.test", "other@x.test", "SENDER@x.test"],
+            "cc": ["OTHER@X.TEST", "last@x.test"], "subject": "AW[2]：Re: 標題",
+        });
+        let own = json!(["primary@x.test", "alias@x.test"]);
+        let all = seed(&message, "all", &own);
+        assert_eq!(all["to"], "\"A, B\" <sender@x.test>");
+        assert_eq!(all["cc"], "other@x.test, last@x.test");
+        assert_eq!(all["subject"], "Re: 標題");
+        assert_eq!(all["threadId"], "thread");
+        assert!(all.get("inReplyTo").is_none());
+        assert!(all.get("references").is_none());
+
+        let mut message = message;
+        message["messageId"] = json!("<original@x.test>");
+        assert_eq!(
+            seed(&message, "reply", &own)["inReplyTo"],
+            "<original@x.test>"
+        );
+        let forward = seed(&message, "forward", &own);
+        assert_eq!(forward["to"], "");
+        assert!(forward.get("inReplyTo").is_none());
+        assert!(forward.get("threadId").is_none());
+    }
+}

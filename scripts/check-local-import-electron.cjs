@@ -138,7 +138,14 @@ app.whenReady().then(async () => {
     await pick([...emlFiles, malformed, oversized]);
     assert.match(await run('$("mbox-files").textContent'), /確認郵件\.eml.*bounce\.EML/);
     assert.equal(store.list({ folderId: intake }).total, 0);
+    const jobId = await run("mboxReview.job.id");
+    const emlStarted = performance.now();
     await start(intake);
+    await until(async () => {
+      const { data } = await run(`morrow.invoke("mail:mboxStatus", ${JSON.stringify({ jobId })})`);
+      return data?.status === "completed_with_errors" && !data.running;
+    });
+    console.log(`eml-import-first-batch-ms: ${(performance.now() - emlStarted).toFixed(1)}`);
     await done();
     assert.match(await run('$("mbox-status").textContent'), /2 imported · 0 duplicates skipped · 2 failed/);
     assert.match(await run('$("mbox-errors").textContent'), /invalid\.eml: Invalid.*oversized\.eml: EML exceeds/);
@@ -164,7 +171,7 @@ app.whenReady().then(async () => {
     await start(intake);
     await done();
     assert.match(await run('$("mbox-status").textContent'), /0 imported · 2 duplicates skipped/);
-    const empty = Buffer.from("From: sender@fixture.invalid\r\nTo: archive@fixture.invalid\r\nSubject: Empty body original\r\n");
+    const empty = Buffer.from("From: sender@fixture.invalid\r\nTo: archive@fixture.invalid\r\nSubject: Empty body original\r\nX-Fixture: folded\r\n\tvalue\r\n");
     const emptyPath = file("header-only.eml", empty);
     const damaged = file("damaged-header-only.eml", "From: sender@fixture.invalid\r\nBroken header\r\n");
     const truncated = file("truncated-multipart.eml", mime("Truncated").subarray(0, -Buffer.byteLength("--fixture--\r\n")));
@@ -207,7 +214,7 @@ app.whenReady().then(async () => {
     assert.match(await run('$("mbox-status").textContent'), /^cancelled\. 1 imported/);
     assert.equal(store.list({ folderId: interrupted }).total, 1);
     await close();
-    await wait('document.activeElement?.classList.contains("local-eml-open")');
+    await wait('!mboxReview && document.activeElement?.classList.contains("local-eml-open")');
     assert.equal(fs.existsSync(path.join(root, "mbox-imports")), false);
 
     await open("mbox");

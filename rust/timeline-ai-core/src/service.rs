@@ -1,0 +1,2151 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, SecondsFormat};
+use morrow_ipc_dispatcher::spoke::SpokeHost;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use crate::crypto::{is_valid_uuid, new_uuid_v4, write_atomic_nofollow};
+use crate::db_store::{
+    account_by_id, delete_timeline, finish_job, get_timeline, inspect_search_tokens,
+    list_timelines, load_ai_status, message_by_id, namespace, open_timeline_db, public_identity,
+    save_timeline, search_messages, source_records, start_job, thread_messages, AiEndpointConfig,
+    MailRow,
+};
+use crate::export::{export_html, export_json, export_markdown, export_pdf_bytes};
+use crate::extract::{
+    build_case_request, build_request, hash_json, is_valid_iana_timezone, language_name,
+    limits_json, parse_model_json, plan_chunks, prepare_plan, reduce_repeated_quotes,
+    validate_candidates, validate_case_report, PreparedPlan, SourceItem, TimelineError,
+    CALLS_LIMIT, CAPTURE_BYTES, INPUT_BYTES, INPUT_TOKENS, JOB_MS, MESSAGES_LIMIT, OUTPUT_PER_CALL,
+    OUTPUT_TOKENS, PROMPT_VERSION, REQUEST_BYTES, REQUEST_MS, SOURCE_BYTES, THREADS_LIMIT,
+};
+use crate::timeline::{case_evidence, date_evidence, merge_parts, sort_events, Candidate, Event};
+
+const MAX_MANIFESTS: usize = 8;
+const MANIFEST_TTL: Duration = Duration::from_secs(300);
+
+static RUNTIME: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<ProfileTimelineState>>>>> =
+    OnceLock::new();
+
+#[derive(Debug, Clone)]
+struct RecordedRow {
+    id: String,
+    account_id: String,
+    thread_id: String,
+    fingerprint: String,
+    phase: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ManifestEntry {
+    options_digest: String,
+    expires_at: Instant,
+    consent_token: String,
+    context_only: bool,
+    consumed: bool,
+    root_account_id: Option<String>,
+    root_account_stamp: Option<String>,
+    search_count: usize,
+    limited_search_count: usize,
+    account_stamps: Vec<(String, String, String)>, // (id, stamp, email)
+    records: Vec<RecordedRow>,
+    sources: Vec<SourceItem>,
+    omitted: Vec<(String, String)>, // (accountId, messageId)
+    coverage: Value,
+    source_threads: Vec<Value>,
+    case_scope: Option<Value>,
+    options: Value,
+    blocked: Option<crate::extract::BudgetDetail>,
+    snapshot_digest: String,
+}
+
+struct ActiveJob {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+fn now_epoch_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn now_iso_utc() -> String {
+    DateTime::from_timestamp_millis(now_epoch_millis())
+        .map(|d| d.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into())
+}
+
+struct ProfileTimelineState {
+    session_nonce: String,
+    manifests: HashMap<String, ManifestEntry>,
+    jobs: HashMap<String, ActiveJob>,
+    pending_events: Arc<Mutex<Vec<Value>>>,
+}
+
+impl ProfileTimelineState {
+    fn new() -> Self {
+        Self {
+            session_nonce: new_uuid_v4(),
+            manifests: HashMap::new(),
+            jobs: HashMap::new(),
+            pending_events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+fn state_for_profile(profile_dir: Option<&Path>) -> Arc<Mutex<ProfileTimelineState>> {
+    let key = match profile_dir {
+        Some(p) => std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+        None => PathBuf::from("__memory__"),
+    };
+    let map = RUNTIME.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(ProfileTimelineState::new())))
+        .clone()
+}
+
+pub fn drain_progress_events(host: &mut dyn SpokeHost) {
+    let st = state_for_profile(host.profile_dir());
+    let queue = {
+        let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&lock.pending_events)
+    };
+    let events: Vec<Value> = {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    for ev in events {
+        host.emit_event("timeline:progress", ev);
+    }
+}
+
+fn validate_token_str(v: Option<&Value>) -> Result<String, TimelineError> {
+    let s = v
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(|c| c.is_control()))
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid timeline token."))?;
+    Ok(s.to_string())
+}
+
+fn check_allowed_keys(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    required: &[&str],
+) -> Result<(), TimelineError> {
+    if obj.keys().any(|k| !allowed.contains(&k.as_str()))
+        || required.iter().any(|k| !obj.contains_key(*k))
+    {
+        return Err(TimelineError::new(
+            "timeline-input",
+            "Invalid timeline request.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_selection_input(sel: &Value) -> Result<(), TimelineError> {
+    let obj = sel
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Selection must be an object."))?;
+    check_allowed_keys(
+        obj,
+        &["messages", "search", "expandThreads"],
+        &["expandThreads"],
+    )?;
+    let Some(_) = obj["expandThreads"].as_bool() else {
+        return Err(TimelineError::new(
+            "timeline-input",
+            "expandThreads must be boolean.",
+        ));
+    };
+    let has_msgs = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_search = obj.get("search").is_some_and(|v| !v.is_null());
+    if !has_msgs && !has_search {
+        return Err(TimelineError::new(
+            "timeline-input",
+            "Select messages or search first.",
+        ));
+    }
+    if let Some(msgs_val) = obj.get("messages") {
+        let msgs = msgs_val
+            .as_array()
+            .filter(|a| a.len() <= MESSAGES_LIMIT)
+            .ok_or_else(|| TimelineError::new("timeline-input", "Invalid messages list."))?;
+        for m in msgs {
+            let m_obj = m.as_object().ok_or_else(|| {
+                TimelineError::new("timeline-input", "Invalid message reference.")
+            })?;
+            check_allowed_keys(
+                m_obj,
+                &["accountId", "messageId", "phase"],
+                &["accountId", "messageId"],
+            )?;
+            let _ = validate_token_str(m_obj.get("accountId"))?;
+            let _ = validate_token_str(m_obj.get("messageId"))?;
+            if let Some(p) = m_obj.get("phase") {
+                if !matches!(p.as_str(), Some("main" | "background")) {
+                    return Err(TimelineError::new("timeline-input", "Invalid phase value."));
+                }
+            }
+        }
+    }
+    if let Some(search_val) = obj.get("search").filter(|v| !v.is_null()) {
+        let s_obj = search_val
+            .as_object()
+            .ok_or_else(|| TimelineError::new("timeline-input", "Invalid search object."))?;
+        check_allowed_keys(s_obj, &["query", "accountId"], &["query"])?;
+        let q = s_obj
+            .get("query")
+            .and_then(Value::as_str)
+            .filter(|q| !q.trim().is_empty() && q.len() <= 1000)
+            .ok_or_else(|| TimelineError::new("timeline-query", "Enter a valid search query."))?;
+        let _ = q;
+        if let Some(acct) = s_obj.get("accountId") {
+            let a_str = acct
+                .as_str()
+                .ok_or_else(|| TimelineError::new("timeline-input", "Invalid search accountId."))?;
+            if !a_str.is_empty() {
+                let _ = validate_token_str(Some(acct))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_options_input(opts: &Value) -> Result<(), TimelineError> {
+    let obj = opts
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Options must be an object."))?;
+    check_allowed_keys(
+        obj,
+        &[
+            "title",
+            "language",
+            "displayTimezone",
+            "keywords",
+            "contactEmails",
+            "mode",
+        ],
+        &["title", "language", "displayTimezone"],
+    )?;
+    if let Some(mode) = obj.get("mode") {
+        if !matches!(mode.as_str(), Some("thread" | "case")) {
+            return Err(TimelineError::new(
+                "timeline-input",
+                "Invalid timeline mode.",
+            ));
+        }
+    }
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|t| {
+            !t.trim().is_empty()
+                && t.chars().count() <= 500
+                && !t
+                    .chars()
+                    .any(|c| c <= '\u{1f}' || c == '\u{7f}' || c == '\u{2028}' || c == '\u{2029}')
+        })
+        .ok_or_else(|| TimelineError::new("timeline-input", "Enter a valid timeline title."))?;
+    let _ = title;
+    let lang = obj
+        .get("language")
+        .and_then(Value::as_str)
+        .ok_or_else(|| TimelineError::new("timeline-language", "Choose a supported language."))?;
+    if language_name(lang).is_none() {
+        return Err(TimelineError::new(
+            "timeline-language",
+            "Choose a supported language.",
+        ));
+    }
+    let tz = obj
+        .get("displayTimezone")
+        .and_then(Value::as_str)
+        .ok_or_else(|| TimelineError::new("timeline-timezone", "Invalid timezone."))?;
+    if !is_valid_iana_timezone(tz) {
+        return Err(TimelineError::new("timeline-timezone", "Invalid timezone."));
+    }
+    if let Some(kw) = obj.get("keywords") {
+        let s = kw
+            .as_str()
+            .filter(|s| s.chars().count() <= 1000 && !s.chars().any(|c| c.is_control()))
+            .ok_or_else(|| TimelineError::new("timeline-input", "Invalid keywords."))?;
+        let _ = s;
+    }
+    if let Some(emails) = obj.get("contactEmails") {
+        let arr = emails
+            .as_array()
+            .filter(|a| a.len() <= 100)
+            .ok_or_else(|| TimelineError::new("timeline-input", "Invalid contact emails."))?;
+        for e in arr {
+            let addr = e
+                .as_str()
+                .filter(|s| {
+                    s.len() <= 254 && !s.chars().any(char::is_whitespace) && s.contains('@')
+                })
+                .ok_or_else(|| TimelineError::new("timeline-input", "Invalid contact email."))?;
+            let _ = addr;
+        }
+    }
+    Ok(())
+}
+
+fn dedupe_rows(rows: Vec<MailRow>) -> Vec<MailRow> {
+    let mut best: HashMap<String, MailRow> = HashMap::new();
+    for row in rows {
+        let is_provider = row.draft_pending == 0
+            && row.gmail_id.as_deref().is_some_and(|g| {
+                !g.is_empty()
+                    && g.len() <= 512
+                    && !g.chars().any(|c| c.is_whitespace() || c.is_control())
+            });
+        let key = if is_provider {
+            format!(
+                "{}|provider|{}",
+                row.account_id,
+                row.gmail_id.as_deref().unwrap_or("")
+            )
+        } else {
+            format!("{}|local|{}", row.account_id, row.id)
+        };
+        let replace = match best.get(&key) {
+            None => true,
+            Some(old) => old.body_complete != 1 && row.body_complete == 1,
+        };
+        if replace {
+            best.insert(key, row);
+        }
+    }
+    let mut out: Vec<MailRow> = best.into_values().collect();
+    out.sort_by(|a, b| a.date_iso.cmp(&b.date_iso).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+fn parse_mailboxes(raw_json: &str) -> Result<Vec<Value>, TimelineError> {
+    let arr: Vec<Value> = serde_json::from_str(raw_json)
+        .map_err(|_| TimelineError::new("timeline-metadata", "Invalid recipient JSON."))?;
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if let (Some(open), Some(close)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+                if open < close {
+                    let name = trimmed[..open].trim().trim_matches('"');
+                    let addr = trimmed[open + 1..close].trim();
+                    if addr.contains('@') {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("address".into(), Value::String(addr.to_string()));
+                        if !name.is_empty() {
+                            obj.insert("name".into(), Value::String(name.to_string()));
+                        }
+                        out.push(Value::Object(obj));
+                    }
+                }
+            } else if trimmed.contains('@') {
+                out.push(json!({ "address": trimmed }));
+            }
+        } else if let Some(obj) = item.as_object() {
+            if let Some(addr) = obj.get("address").and_then(Value::as_str) {
+                let mut m = serde_json::Map::new();
+                m.insert("address".into(), Value::String(addr.to_string()));
+                if let Some(name) = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                {
+                    m.insert("name".into(), Value::String(name.to_string()));
+                }
+                out.push(Value::Object(m));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_from_header(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let (Some(open), Some(close)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if open < close {
+            let name = trimmed[..open].trim().trim_matches('"').trim();
+            let addr = trimmed[open + 1..close].trim();
+            return (
+                addr.to_string(),
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                },
+            );
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+fn account_stamp(account: &crate::db_store::AccountRow) -> String {
+    hash_json(&json!([account.id, account.email, account.created_at]))
+}
+
+fn assert_manifest_live(conn: &Connection, entry: &ManifestEntry) -> Result<(), TimelineError> {
+    if Instant::now() > entry.expires_at {
+        return Err(TimelineError::new(
+            "timeline-manifest",
+            "Timeline preparation expired. Review the selection again.",
+        ));
+    }
+    for (acct_id, stamp, _) in &entry.account_stamps {
+        let acct = account_by_id(conn, acct_id)?
+            .ok_or_else(|| TimelineError::new("timeline-source-changed", "Mailbox changed."))?;
+        if &account_stamp(&acct) != stamp {
+            return Err(TimelineError::new(
+                "timeline-source-changed",
+                "Mailbox changed.",
+            ));
+        }
+    }
+    for rec in &entry.records {
+        let row = message_by_id(conn, &rec.id)?.ok_or_else(|| {
+            TimelineError::new("timeline-source-changed", "Selected message changed.")
+        })?;
+        if row.account_id != rec.account_id || row.fingerprint() != rec.fingerprint {
+            return Err(TimelineError::new(
+                "timeline-source-changed",
+                "Selected message changed.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn get_live_manifest<'a>(
+    conn: &Connection,
+    manifests: &'a HashMap<String, ManifestEntry>,
+    token: &str,
+) -> Result<&'a ManifestEntry, TimelineError> {
+    let entry = manifests
+        .get(token)
+        .ok_or_else(|| TimelineError::new("timeline-manifest", "Prepare the timeline again."))?;
+    assert_manifest_live(conn, entry)?;
+    Ok(entry)
+}
+
+pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid timeline request."))?;
+    check_allowed_keys(
+        obj,
+        &["selection", "options", "manifestToken", "contextOnly"],
+        &["selection", "options"],
+    )?;
+    validate_selection_input(&obj["selection"])?;
+    validate_options_input(&obj["options"])?;
+
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?
+        .to_path_buf();
+    let conn = open_timeline_db(&profile_dir)?;
+
+    let st = state_for_profile(Some(&profile_dir));
+    let secret_reader = |acct: &str| host.read_secret(acct);
+    let session_nonce = {
+        let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        lock.session_nonce.clone()
+    };
+    let ai_status = load_ai_status(Some(&profile_dir), &secret_reader, &session_nonce)?;
+
+    let prev_entry = if let Some(tok_val) = obj.get("manifestToken") {
+        let tok = validate_token_str(Some(tok_val))?;
+        let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        Some(get_live_manifest(&conn, &lock.manifests, &tok)?.clone())
+    } else {
+        None
+    };
+
+    if let Some(prev) = &prev_entry {
+        if prev.consent_token != ai_status.token {
+            return Err(TimelineError::new(
+                "ai-consent-required",
+                "AI settings or consent changed. Prepare the selection again.",
+            ));
+        }
+    }
+
+    let context_only = obj.get("contextOnly").and_then(Value::as_bool) == Some(true);
+    if obj.contains_key("contextOnly")
+        && (!context_only
+            || prev_entry.is_some()
+            || obj["options"].get("mode").and_then(Value::as_str) == Some("case")
+            || obj["selection"].get("search").is_some_and(|v| !v.is_null())
+            || obj["selection"]["expandThreads"].as_bool() == Some(true)
+            || obj["selection"]
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.len() != 1))
+    {
+        return Err(TimelineError::new(
+            "timeline-input",
+            "Invalid Case search context.",
+        ));
+    }
+
+    let mode = if context_only {
+        "context"
+    } else {
+        obj["options"]
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("thread")
+    };
+    if mode == "case" {
+        let Some(prev) = &prev_entry else {
+            return Err(TimelineError::new(
+                "timeline-input",
+                "Open a Case search context first.",
+            ));
+        };
+        let Some(root_acct) = &prev.root_account_id else {
+            return Err(TimelineError::new(
+                "timeline-input",
+                "Case mode requires one mailbox.",
+            ));
+        };
+        let sel = &obj["selection"];
+        if sel.get("search").is_some_and(|v| !v.is_null())
+            || sel["expandThreads"].as_bool() == Some(true)
+        {
+            return Err(TimelineError::new(
+                "timeline-input",
+                "Case mode freezes explicit selection.",
+            ));
+        }
+        let msgs = sel["messages"].as_array().ok_or_else(|| {
+            TimelineError::new("timeline-input", "Select messages for Case mode.")
+        })?;
+        let mut seen_ids = HashSet::new();
+        for m in msgs {
+            if m["accountId"].as_str() != Some(root_acct.as_str())
+                || m.get("phase").and_then(Value::as_str).is_none()
+            {
+                return Err(TimelineError::new(
+                    "timeline-input",
+                    "Case selection must belong to the active mailbox with phases.",
+                ));
+            }
+            let mid = m["messageId"].as_str().unwrap_or("");
+            if !seen_ids.insert(mid) {
+                return Err(TimelineError::new(
+                    "timeline-input",
+                    "Duplicate message selection.",
+                ));
+            }
+        }
+    }
+
+    // Freeze sources from DB
+    let sel = &obj["selection"];
+    let mut seeds = Vec::new();
+    if let Some(ref_msgs) = sel.get("messages").and_then(Value::as_array) {
+        for r in ref_msgs {
+            let mid = r["messageId"].as_str().unwrap_or("");
+            let acct = r["accountId"].as_str().unwrap_or("");
+            let row = message_by_id(&conn, mid)?.ok_or_else(|| {
+                TimelineError::new("timeline-source-changed", "Selected message not found.")
+            })?;
+            if row.account_id != acct {
+                return Err(TimelineError::new(
+                    "timeline-source-changed",
+                    "Message account mismatch.",
+                ));
+            }
+            seeds.push(row);
+        }
+    }
+
+    let mut matched = 0usize;
+    let expand = sel["expandThreads"].as_bool().unwrap_or(false);
+    if let Some(search_val) = sel.get("search").filter(|v| !v.is_null()) {
+        let q = search_val["query"].as_str().unwrap_or("");
+        let acct = search_val.get("accountId").and_then(Value::as_str);
+        let toks = inspect_search_tokens(q)?;
+        let found = search_messages(&conn, acct, &toks)?;
+        if found.len() > MESSAGES_LIMIT {
+            return Err(TimelineError::new(
+                "timeline-selection-limit",
+                "Too many search results matched.",
+            ));
+        }
+        matched = found.len();
+        seeds.extend(found);
+    }
+    if seeds.is_empty() {
+        return Err(TimelineError::new(
+            "timeline-empty",
+            "No matching messages were found.",
+        ));
+    }
+
+    let mut thread_keys = HashSet::new();
+    let mut collected: HashMap<String, MailRow> = HashMap::new();
+    for seed in seeds {
+        let tid = if seed.thread_id.is_empty() {
+            seed.id.clone()
+        } else {
+            seed.thread_id.clone()
+        };
+        let key = format!("{}\0{tid}", seed.account_id);
+        if !thread_keys.insert(key) && expand {
+            continue;
+        }
+        if thread_keys.len() > THREADS_LIMIT {
+            return Err(TimelineError::new(
+                "timeline-selection-limit",
+                "Too many threads selected.",
+            ));
+        }
+        let thread_rows = if expand && !seed.thread_id.is_empty() {
+            thread_messages(&conn, &seed.account_id, &seed.thread_id)?
+        } else {
+            vec![seed]
+        };
+        for r in thread_rows {
+            collected.insert(r.id.clone(), r);
+        }
+        if collected.len() > MESSAGES_LIMIT {
+            return Err(TimelineError::new(
+                "timeline-selection-limit",
+                "Too many messages selected.",
+            ));
+        }
+    }
+
+    let rows = dedupe_rows(collected.into_values().collect());
+    let mut account_map: HashMap<String, crate::db_store::AccountRow> = HashMap::new();
+    let mut account_order: Vec<String> = Vec::new();
+    let mut source_thread_counts: HashMap<String, usize> = HashMap::new();
+    let mut source_thread_order: Vec<String> = Vec::new();
+    let mut records = Vec::with_capacity(rows.len());
+    let mut sources = Vec::new();
+    let mut omitted = Vec::new();
+    let mut missing_bodies = 0usize;
+    let mut invalid_metadata = 0usize;
+    let mut body_bytes = 0usize;
+
+    let phase_map: HashMap<String, String> = sel
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    Some((
+                        m.get("messageId")?.as_str()?.to_string(),
+                        m.get("phase")
+                            .and_then(Value::as_str)
+                            .unwrap_or("main")
+                            .to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for selected in &rows {
+        let row = message_by_id(&conn, &selected.id)?.ok_or_else(|| {
+            TimelineError::new("timeline-source-changed", "Message changed during capture.")
+        })?;
+        if !account_map.contains_key(&row.account_id) {
+            let acct = account_by_id(&conn, &row.account_id)?
+                .ok_or_else(|| TimelineError::new("timeline-source-changed", "Account changed."))?;
+            account_order.push(acct.id.clone());
+            account_map.insert(acct.id.clone(), acct);
+        }
+        let acct = &account_map[&row.account_id];
+        let raw_tid = if row.thread_id.is_empty() {
+            row.id.as_str()
+        } else {
+            row.thread_id.as_str()
+        };
+        let thread_pub_id = public_identity(&conn, acct, "thread", raw_tid)?;
+        if !source_thread_counts.contains_key(&thread_pub_id) {
+            source_thread_order.push(thread_pub_id.clone());
+        }
+        *source_thread_counts
+            .entry(thread_pub_id.clone())
+            .or_insert(0) += 1;
+
+        let phase = if mode == "case" {
+            Some(
+                phase_map
+                    .get(&row.id)
+                    .cloned()
+                    .unwrap_or_else(|| "main".into()),
+            )
+        } else {
+            None
+        };
+        records.push(RecordedRow {
+            id: row.id.clone(),
+            account_id: row.account_id.clone(),
+            thread_id: raw_tid.to_string(),
+            fingerprint: row.fingerprint(),
+            phase: phase.clone(),
+        });
+        if context_only {
+            continue;
+        }
+
+        let text = row.plain_text();
+        let complete = row.body_complete == 1
+            && !text.trim().is_empty()
+            && row.body_warning.as_deref().unwrap_or("").is_empty();
+        if !complete {
+            missing_bodies += 1;
+            omitted.push((row.account_id.clone(), row.id.clone()));
+            continue;
+        }
+
+        let to_list = match parse_mailboxes(&row.to_json) {
+            Ok(v) => v,
+            Err(_) => {
+                invalid_metadata += 1;
+                continue;
+            }
+        };
+        let cc_list = match parse_mailboxes(&row.cc_json) {
+            Ok(v) => v,
+            Err(_) => {
+                invalid_metadata += 1;
+                continue;
+            }
+        };
+        if row.subject.chars().count() > 500 {
+            invalid_metadata += 1;
+            continue;
+        }
+
+        let (from_addr_fallback, parsed_name) = parse_from_header(&row.from_addr);
+        let addr = if !row.from_address.trim().is_empty() {
+            row.from_address.trim().to_string()
+        } else {
+            from_addr_fallback
+        };
+        let display_name = row.from_display_name.clone().or(parsed_name);
+        let from_val = if addr.contains('@') {
+            let mut m = serde_json::Map::new();
+            m.insert("address".into(), Value::String(addr));
+            if let Some(n) = display_name.filter(|s| !s.is_empty()) {
+                m.insert("name".into(), Value::String(n));
+            }
+            Value::Object(m)
+        } else {
+            Value::Null
+        };
+
+        let is_provider = row.draft_pending == 0
+            && row.gmail_id.as_deref().is_some_and(|g| {
+                !g.is_empty()
+                    && g.len() <= 512
+                    && !g.chars().any(|c| c.is_whitespace() || c.is_control())
+            });
+        let msg_pub_id = public_identity(
+            &conn,
+            acct,
+            if is_provider {
+                "provider-message"
+            } else {
+                "local-message"
+            },
+            if is_provider {
+                row.gmail_id.as_deref().unwrap_or("")
+            } else {
+                row.id.as_str()
+            },
+        )?;
+        let ev_date = date_evidence(Some(row.date_iso.as_str()), row.date_source.as_deref());
+        let date_source_str = match ev_date.date_source {
+            crate::timeline::SourceDate::Header => "header",
+            crate::timeline::SourceDate::Received => "received",
+            crate::timeline::SourceDate::CachedUnknown => "cached_unknown",
+            crate::timeline::SourceDate::Unknown => "unknown",
+        }
+        .to_string();
+
+        let attachments: Vec<String> = serde_json::from_str::<Vec<Value>>(&row.attachments_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|a| {
+                a.get("filename")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        body_bytes += text.len();
+        if body_bytes > CAPTURE_BYTES {
+            return Err(TimelineError::budget(
+                "capture-bytes",
+                body_bytes,
+                CAPTURE_BYTES,
+            ));
+        }
+
+        sources.push(SourceItem {
+            event_id: new_uuid_v4(),
+            source_thread_id: thread_pub_id,
+            source_message_id: msg_pub_id,
+            occurred_at: ev_date.date,
+            date_source: date_source_str,
+            from: from_val,
+            to: to_list,
+            cc: cc_list,
+            via_alias: None,
+            attachments,
+            phase,
+            subject: row.subject.clone(),
+            text,
+            extraction_text: None,
+            repeated_quote_blocks: 0,
+        });
+    }
+
+    if body_bytes > SOURCE_BYTES {
+        sources = reduce_repeated_quotes(&sources);
+        let lit: usize = sources
+            .iter()
+            .map(|s| s.extraction_text.as_ref().map_or(s.text.len(), String::len))
+            .sum();
+        if lit > SOURCE_BYTES {
+            return Err(TimelineError::budget("source-bytes", lit, SOURCE_BYTES));
+        }
+    }
+
+    let coverage = json!({
+        "selected_message_count": rows.len(),
+        "included_message_count": sources.len(),
+        "omitted_message_count": rows.len().saturating_sub(sources.len()),
+        "selection_truncated": false,
+    });
+    let source_threads: Vec<Value> = source_thread_order
+        .into_iter()
+        .map(|tid| {
+            json!({
+                "thread_id": tid,
+                "selected_message_count": source_thread_counts[&tid],
+            })
+        })
+        .collect();
+
+    let case_scope = if mode == "case" {
+        let prev = prev_entry.as_ref().expect("checked");
+        Some(json!({
+            "local_only": true,
+            "account_count": 1,
+            "search_count": prev.search_count,
+            "limited_search_count": prev.limited_search_count,
+            "mailbox_complete": false,
+            "search_is_exhaustive": false,
+        }))
+    } else {
+        None
+    };
+
+    let options_val = obj["options"].clone();
+    let language = options_val["language"].as_str().unwrap_or("en");
+    let focus = json!({
+        "keywords": options_val.get("keywords").and_then(Value::as_str).unwrap_or(""),
+        "contact_emails": options_val.get("contactEmails").cloned().unwrap_or_else(|| json!([])),
+    });
+
+    let mut plan: Option<PreparedPlan> = None;
+    let mut blocked: Option<crate::extract::BudgetDetail> = None;
+    if !context_only && !sources.is_empty() {
+        match prepare_plan(&sources, language, Some(&focus), mode == "case") {
+            Ok(p) => plan = Some(p),
+            Err(e) if e.budget.is_some() => blocked = e.budget,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let account_stamps: Vec<(String, String, String)> = account_order
+        .iter()
+        .map(|id| {
+            let acct = &account_map[id];
+            (acct.id.clone(), account_stamp(acct), acct.email.clone())
+        })
+        .collect();
+    let acct_emails: Vec<String> = account_stamps.iter().map(|(_, _, e)| e.clone()).collect();
+    let rec_json: Vec<Value> = records
+        .iter()
+        .map(|r| json!([r.id, r.account_id, r.thread_id, r.fingerprint, r.phase]))
+        .collect();
+    let acct_json: Vec<Value> = account_stamps
+        .iter()
+        .map(|(id, st, email)| json!({ "id": id, "stamp": st, "email": email }))
+        .collect();
+    let snapshot_digest = hash_json(&json!([acct_json, rec_json, coverage]));
+    let options_digest = hash_json(&json!([
+        snapshot_digest,
+        case_scope,
+        options_val,
+        ai_status.token
+    ]));
+
+    let root_account_id = prev_entry
+        .as_ref()
+        .and_then(|p| p.root_account_id.clone())
+        .or_else(|| {
+            if account_stamps.len() == 1 {
+                Some(account_stamps[0].0.clone())
+            } else {
+                None
+            }
+        });
+    let root_account_stamp = prev_entry
+        .as_ref()
+        .and_then(|p| p.root_account_stamp.clone())
+        .or_else(|| {
+            root_account_id
+                .as_ref()
+                .and_then(|id| account_stamps.iter().find(|(aid, _, _)| aid == id))
+                .map(|(_, st, _)| st.clone())
+        });
+
+    let manifest_token = new_uuid_v4();
+    let expires_instant = Instant::now() + MANIFEST_TTL;
+    let expires_epoch = now_epoch_millis() + 300_000;
+
+    let entry = ManifestEntry {
+        options_digest: options_digest.clone(),
+        expires_at: expires_instant,
+        consent_token: ai_status.token.clone(),
+        context_only,
+        consumed: false,
+        root_account_id,
+        root_account_stamp,
+        search_count: prev_entry.as_ref().map_or(0, |p| p.search_count),
+        limited_search_count: prev_entry.as_ref().map_or(0, |p| p.limited_search_count),
+        account_stamps,
+        records,
+        sources: sources.clone(),
+        omitted: omitted.clone(),
+        coverage: coverage.clone(),
+        source_threads,
+        case_scope: case_scope.clone(),
+        options: options_val,
+        blocked: blocked.clone(),
+        snapshot_digest,
+    };
+
+    {
+        let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        let now_inst = Instant::now();
+        lock.manifests.retain(|_, v| v.expires_at > now_inst);
+        if lock.manifests.len() >= MAX_MANIFESTS {
+            return Err(TimelineError::new(
+                "timeline-busy",
+                "Too many prepared timelines open.",
+            ));
+        }
+        lock.manifests.insert(manifest_token.clone(), entry);
+    }
+
+    let messages_out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut p = r.message_preview();
+            p["phase"] = Value::String(
+                phase_map
+                    .get(&r.id)
+                    .cloned()
+                    .unwrap_or_else(|| "main".into()),
+            );
+            p
+        })
+        .collect();
+
+    let search_meta = sel.get("search").filter(|v| !v.is_null()).map(|_| {
+        json!({
+            "matched": matched,
+            "expanded": expand,
+            "localOnly": true,
+            "ordinaryDisplayCap": 100,
+        })
+    });
+
+    let processing = plan.as_ref().map(|p| p.processing.clone()).unwrap_or_else(|| {
+        json!({
+            "planned": false,
+            "sourceBytes": body_bytes,
+            "omittedRepeatBlocks": sources.iter().map(|s| s.repeated_quote_blocks).sum::<usize>(),
+            "messages": sources.iter().map(|s| json!({
+                "subject": s.subject,
+                "from": s.from,
+                "occurredAt": s.occurred_at,
+                "bodyBytes": s.text.len(),
+            })).collect::<Vec<_>>(),
+        })
+    });
+
+    let mut reply = json!({
+        "manifestToken": manifest_token,
+        "optionsDigest": options_digest,
+        "expiresAt": expires_epoch,
+        "accounts": acct_emails,
+        "threads": thread_keys.len(),
+        "coverage": coverage,
+        "missingBodies": missing_bodies,
+        "invalidMetadata": invalid_metadata,
+        "search": search_meta,
+        "messages": messages_out,
+        "caseScope": case_scope,
+        "chunks": plan.as_ref().map_or(0, |p| p.chunks.len()),
+        "estimatedInputBytes": plan.as_ref().map_or(0, |p| p.estimated_input_bytes),
+        "processing": processing,
+        "limits": limits_json(),
+        "destination": ai_status.destination,
+        "provider": ai_status.label,
+        "model": ai_status.model,
+        "allowed": ai_status.ready,
+        "locality": ai_status.locality,
+        "providerTerms": ai_status.provider_terms,
+    });
+    if let Some(b) = blocked {
+        reply["budget"] = json!({ "kind": b.kind, "actual": b.actual, "limit": b.limit });
+    }
+    Ok(reply)
+}
+
+pub fn handle_check(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(obj, &["manifestToken"], &["manifestToken"])?;
+    let tok = validate_token_str(obj.get("manifestToken"))?;
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
+    let conn = open_timeline_db(profile_dir)?;
+    let st = state_for_profile(Some(profile_dir));
+    let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = get_live_manifest(&conn, &lock.manifests, &tok)?;
+    Ok(json!({ "valid": true }))
+}
+
+pub fn handle_search(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(
+        obj,
+        &["manifestToken", "query"],
+        &["manifestToken", "query"],
+    )?;
+    let tok = validate_token_str(obj.get("manifestToken"))?;
+    let q = obj["query"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 1000)
+        .ok_or_else(|| TimelineError::new("timeline-query", "Enter a valid search query."))?;
+    let toks = inspect_search_tokens(q)?;
+
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
+    let conn = open_timeline_db(profile_dir)?;
+    let st = state_for_profile(Some(profile_dir));
+    let root_account_id = {
+        let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
+        entry.root_account_id.clone().ok_or_else(|| {
+            TimelineError::new("timeline-query", "Case search requires one mailbox.")
+        })?
+    };
+
+    let found = search_messages(&conn, Some(&root_account_id), &toks)?;
+    let limited = found.len() > 100;
+    let query_capped = found.len() > MESSAGES_LIMIT;
+    let matched = found.len();
+    let deduped = dedupe_rows(found);
+    {
+        let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = lock.manifests.get_mut(&tok) {
+            entry.search_count += 1;
+            if limited {
+                entry.limited_search_count += 1;
+            }
+        }
+    }
+    let messages: Vec<Value> = deduped
+        .into_iter()
+        .take(100)
+        .map(|r| r.message_preview())
+        .collect();
+    Ok(json!({
+        "messages": messages,
+        "matched": matched,
+        "limited": limited,
+        "queryCapped": query_capped,
+        "localOnly": true,
+        "exhaustive": false,
+    }))
+}
+
+pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(
+        obj,
+        &["id", "sourceMessageId", "manifestToken", "messageId"],
+        &[],
+    )?;
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
+    let conn = open_timeline_db(profile_dir)?;
+    let st = state_for_profile(Some(profile_dir));
+
+    let row = if let Some(tok_val) = obj.get("manifestToken") {
+        if obj.contains_key("id") || obj.contains_key("sourceMessageId") {
+            return Err(TimelineError::new(
+                "timeline-input",
+                "Conflicting source parameters.",
+            ));
+        }
+        let tok = validate_token_str(Some(tok_val))?;
+        let mid = validate_token_str(obj.get("messageId"))?;
+        let root_acct = {
+            let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
+            entry.root_account_id.clone()
+        };
+        let row = message_by_id(&conn, &mid)?.ok_or_else(|| {
+            TimelineError::new("timeline-source-changed", "Source message unavailable.")
+        })?;
+        if Some(row.account_id.as_str()) != root_acct.as_deref() {
+            return Err(TimelineError::new(
+                "timeline-source-changed",
+                "Message does not belong to context account.",
+            ));
+        }
+        row
+    } else {
+        if obj.contains_key("messageId") {
+            return Err(TimelineError::new(
+                "timeline-input",
+                "Unexpected messageId.",
+            ));
+        }
+        let id = validate_token_str(obj.get("id"))?;
+        let src_id = validate_token_str(obj.get("sourceMessageId"))?;
+        let (doc, _) = get_timeline(&conn, &id)?;
+        let cited = doc["events"].as_array().is_some_and(|evs| {
+            evs.iter()
+                .any(|e| e["source_message_id"].as_str() == Some(&src_id))
+        });
+        if !cited {
+            return Err(TimelineError::new(
+                "timeline-not-found",
+                "Source message is not in this timeline.",
+            ));
+        }
+        let mut found: Option<MailRow> = None;
+        for (rec_msg_id, rec_acct_id, _, rec_fp) in source_records(&conn, &id)? {
+            let Some(candidate) = message_by_id(&conn, &rec_msg_id)? else {
+                continue;
+            };
+            let Some(acct) = account_by_id(&conn, &rec_acct_id)? else {
+                continue;
+            };
+            if candidate.account_id != rec_acct_id || candidate.fingerprint() != rec_fp {
+                continue;
+            }
+            let is_provider = candidate.draft_pending == 0
+                && candidate.gmail_id.as_deref().is_some_and(|g| !g.is_empty());
+            let pub_id = public_identity(
+                &conn,
+                &acct,
+                if is_provider {
+                    "provider-message"
+                } else {
+                    "local-message"
+                },
+                if is_provider {
+                    candidate.gmail_id.as_deref().unwrap_or("")
+                } else {
+                    candidate.id.as_str()
+                },
+            )?;
+            if pub_id == src_id {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            TimelineError::new("timeline-source-changed", "Original source changed.")
+        })?
+    };
+
+    let to = parse_mailboxes(&row.to_json).unwrap_or_default();
+    let cc = parse_mailboxes(&row.cc_json).unwrap_or_default();
+    let mut preview = row.message_preview();
+    preview["to"] = Value::Array(to);
+    preview["cc"] = Value::Array(cc);
+    preview["text"] = Value::String(row.plain_text());
+    Ok(preview)
+}
+
+pub fn handle_download(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(obj, &["manifestToken"], &["manifestToken"])?;
+    let tok = validate_token_str(obj.get("manifestToken"))?;
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
+    let conn = open_timeline_db(profile_dir)?;
+    let st = state_for_profile(Some(profile_dir));
+
+    let entry = {
+        let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        let found = lock.manifests.get(&tok).ok_or_else(|| {
+            TimelineError::new("timeline-manifest", "Prepare the timeline again.")
+        })?;
+        if Instant::now() > found.expires_at {
+            return Err(TimelineError::new(
+                "timeline-manifest",
+                "Timeline preparation expired. Review the selection again.",
+            ));
+        }
+        found.clone()
+    };
+    if entry.context_only {
+        return Err(TimelineError::new(
+            "timeline-input",
+            "Context-only manifest cannot download.",
+        ));
+    }
+
+    for (acct_id, stamp, _) in &entry.account_stamps {
+        let acct = account_by_id(&conn, acct_id)?
+            .ok_or_else(|| TimelineError::new("timeline-source-changed", "Mailbox changed."))?;
+        if &account_stamp(&acct) != stamp {
+            return Err(TimelineError::new(
+                "timeline-source-changed",
+                "Mailbox changed.",
+            ));
+        }
+    }
+
+    let omitted_ids: HashSet<&str> = entry.omitted.iter().map(|(_, mid)| mid.as_str()).collect();
+    for rec in &entry.records {
+        if omitted_ids.contains(rec.id.as_str()) {
+            continue;
+        }
+        let row = message_by_id(&conn, &rec.id)?.ok_or_else(|| {
+            TimelineError::new("timeline-source-changed", "Selected message changed.")
+        })?;
+        if row.account_id != rec.account_id || row.fingerprint() != rec.fingerprint {
+            return Err(TimelineError::new(
+                "timeline-source-changed",
+                "Selected message changed.",
+            ));
+        }
+    }
+
+    let mut refreshed_records = entry.records.clone();
+    for (acct_id, msg_id) in &entry.omitted {
+        let row = message_by_id(&conn, msg_id)?.ok_or_else(|| {
+            TimelineError::new(
+                "timeline-source-changed",
+                "Message vanished during download.",
+            )
+        })?;
+        if &row.account_id != acct_id {
+            return Err(TimelineError::new(
+                "timeline-source-changed",
+                "Message account changed.",
+            ));
+        }
+        if let Some(rec) = refreshed_records.iter_mut().find(|r| r.id == row.id) {
+            rec.fingerprint = row.fingerprint();
+        }
+    }
+
+    {
+        let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = lock.manifests.get_mut(&tok) {
+            m.records = refreshed_records.clone();
+        }
+    }
+
+    let frozen_selection = json!({
+        "messages": refreshed_records.iter().map(|r| {
+            let mut m = serde_json::Map::new();
+            m.insert("accountId".into(), Value::String(r.account_id.clone()));
+            m.insert("messageId".into(), Value::String(r.id.clone()));
+            if let Some(p) = &r.phase {
+                m.insert("phase".into(), Value::String(p.clone()));
+            }
+            Value::Object(m)
+        }).collect::<Vec<_>>(),
+        "expandThreads": false,
+    });
+
+    let mut prepared = handle_prepare(
+        host,
+        &json!({
+            "selection": frozen_selection.clone(),
+            "options": entry.options,
+            "manifestToken": tok,
+        }),
+    )?;
+    prepared["frozenSelection"] = frozen_selection;
+    Ok(prepared)
+}
+
+pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(
+        obj,
+        &[
+            "manifestToken",
+            "optionsDigest",
+            "acceptPartial",
+            "reviewed",
+        ],
+        &["manifestToken", "optionsDigest", "acceptPartial"],
+    )?;
+    let tok = validate_token_str(obj.get("manifestToken"))?;
+    let opts_digest = validate_token_str(obj.get("optionsDigest"))?;
+    let accept_partial = obj["acceptPartial"]
+        .as_bool()
+        .ok_or_else(|| TimelineError::new("timeline-input", "acceptPartial must be boolean."))?;
+    let reviewed = obj.get("reviewed").and_then(Value::as_bool) == Some(true);
+
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?
+        .to_path_buf();
+    let conn = open_timeline_db(&profile_dir)?;
+    let secret_reader = |acct: &str| host.read_secret(acct);
+    let st = state_for_profile(Some(&profile_dir));
+    let session_nonce = {
+        let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        lock.session_nonce.clone()
+    };
+    let ai_status = load_ai_status(Some(&profile_dir), &secret_reader, &session_nonce)?;
+    if !ai_status.ready {
+        return Err(TimelineError::new(
+            "ai-consent-required",
+            "Configure AI settings and consent first.",
+        ));
+    }
+
+    let (entry, job_id, cancelled, notify, events_buf) = {
+        let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        let active_entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
+        if active_entry.context_only
+            || active_entry.consumed
+            || active_entry.options_digest != opts_digest
+        {
+            return Err(TimelineError::new(
+                "timeline-manifest",
+                "Prepare the timeline again.",
+            ));
+        }
+        if active_entry.options.get("mode").and_then(Value::as_str) == Some("case") && !reviewed {
+            return Err(TimelineError::new(
+                "timeline-input",
+                "Review Case sources before generating.",
+            ));
+        }
+        if let Some(b) = &active_entry.blocked {
+            return Err(TimelineError::budget(b.kind, b.actual, b.limit));
+        }
+        let omitted_count = active_entry.coverage["omitted_message_count"]
+            .as_u64()
+            .unwrap_or(0);
+        if active_entry.sources.is_empty() || (omitted_count > 0 && !accept_partial) {
+            return Err(TimelineError::new(
+                "timeline-partial",
+                "Review omitted messages before generating.",
+            ));
+        }
+        if !lock.jobs.is_empty() {
+            return Err(TimelineError::new(
+                "timeline-busy",
+                "Another timeline generation is running.",
+            ));
+        }
+        if active_entry.consent_token != ai_status.token {
+            return Err(TimelineError::new(
+                "ai-consent-required",
+                "AI consent changed.",
+            ));
+        }
+
+        let job_id = new_uuid_v4();
+        start_job(&conn, &job_id, 1, &now_iso_utc())?;
+
+        let cloned = {
+            let m = lock.manifests.get_mut(&tok).expect("checked");
+            m.consumed = true;
+            m.expires_at = Instant::now() + Duration::from_millis(JOB_MS + 300_000);
+            m.clone()
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        lock.jobs.insert(
+            job_id.clone(),
+            ActiveJob {
+                cancelled: Arc::clone(&cancelled),
+                notify: Arc::clone(&notify),
+            },
+        );
+        let events_buf = Arc::clone(&lock.pending_events);
+        (cloned, job_id, cancelled, notify, events_buf)
+    };
+
+    let ns = namespace(&conn)?;
+    let lang = entry.options["language"]
+        .as_str()
+        .unwrap_or("en")
+        .to_string();
+    let focus = json!({
+        "keywords": entry.options.get("keywords").and_then(Value::as_str).unwrap_or(""),
+        "contact_emails": entry.options.get("contactEmails").cloned().unwrap_or_else(|| json!([])),
+    });
+    let case_mode = entry.case_scope.is_some();
+    let plan = plan_chunks(&entry.sources, &lang, Some(&focus), case_mode)?;
+    host.emit_event(
+        "timeline:progress",
+        json!({
+            "jobId": job_id,
+            "phase": "extracting",
+            "completed": 0,
+            "total": plan.len(),
+            "calls": 0,
+        }),
+    );
+
+    let st_bg = Arc::clone(&st);
+    let tok_bg = tok.clone();
+    let job_id_bg = job_id.clone();
+    std::thread::spawn(move || {
+        run_generation_worker(
+            profile_dir,
+            st_bg,
+            tok_bg,
+            job_id_bg,
+            entry,
+            ns,
+            ai_status,
+            focus,
+            cancelled,
+            notify,
+            events_buf,
+        );
+    });
+
+    Ok(json!({ "jobId": job_id }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_generation_worker(
+    profile_dir: PathBuf,
+    st: Arc<Mutex<ProfileTimelineState>>,
+    manifest_token: String,
+    job_id: String,
+    entry: ManifestEntry,
+    ns: String,
+    ai_cfg: AiEndpointConfig,
+    focus: Value,
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    events_buf: Arc<Mutex<Vec<Value>>>,
+) {
+    let push_event = |val: Value| {
+        let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(val);
+    };
+
+    let mut calls = 0usize;
+    let outcome: Result<String, TimelineError> = (|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| TimelineError::new("timeline-failed", "Async runtime error."))?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| TimelineError::new("timeline-failed", "HTTP client error."))?;
+
+        let language = entry.options["language"].as_str().unwrap_or("en");
+        let case_mode = entry.case_scope.is_some();
+        let chunks = plan_chunks(&entry.sources, language, Some(&focus), case_mode)?;
+        let mut usage = ExtractionUsage::default();
+        let started = Instant::now();
+
+        let source_texts: HashMap<String, String> = entry
+            .sources
+            .iter()
+            .map(|s| (s.source_message_id.clone(), s.text.clone()))
+            .collect();
+
+        let mut all_candidates: Vec<Candidate> = Vec::new();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
+            }
+            push_event(json!({
+                "jobId": job_id,
+                "phase": "extracting",
+                "completed": idx,
+                "total": chunks.len(),
+                "calls": usage.calls,
+            }));
+            let comp = crate::extract::compact_quotes(chunk);
+            let expected_tokens: Vec<String> = comp
+                .rows
+                .iter()
+                .filter_map(|r| {
+                    r.get("source_token")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
+            let parsed = rt.block_on(call_model_with_retry(
+                &client,
+                &ai_cfg,
+                &profile_dir,
+                &entry,
+                &cancelled,
+                &notify,
+                &mut usage,
+                started,
+                "extraction",
+                |retry, cat| build_request(&comp.rows, language, Some(&focus), false, retry, cat),
+                |parsed| validate_candidates(&parsed, &expected_tokens),
+            ))?;
+            all_candidates.extend(parsed);
+        }
+
+        let mut events: Vec<Event> = Vec::with_capacity(entry.sources.len());
+
+        for (m_idx, src) in entry.sources.iter().enumerate() {
+            let item = merge_parts(&src.source_message_id, &all_candidates)
+                .map_err(|code| TimelineError::new(code, "Missing extraction result."))?;
+            let mut summary = item.summary;
+            let mut open_actions: Vec<String> =
+                item.open_actions.into_iter().map(str::to_owned).collect();
+            let mut unclear: Vec<String> = item.unclear.into_iter().map(str::to_owned).collect();
+
+            if summary.chars().count() > 500 || open_actions.len() > 25 || unclear.len() > 25 {
+                push_event(json!({
+                    "jobId": job_id,
+                    "phase": "merging",
+                    "completed": m_idx,
+                    "total": entry.sources.len(),
+                    "calls": usage.calls,
+                }));
+                let part_objs: Vec<Value> = item
+                    .parts
+                    .iter()
+                    .map(|p| json!({ "summary": p.summary, "open_actions": p.open_actions, "unclear": p.unclear }))
+                    .collect();
+                let cons_rows = vec![json!({
+                    "source_token": src.source_message_id,
+                    "text": serde_json::to_string(&part_objs).unwrap_or_else(|_| "[]".into()),
+                })];
+                let expected = vec![src.source_message_id.clone()];
+                let consolidated = rt.block_on(call_model_with_retry(
+                    &client,
+                    &ai_cfg,
+                    &profile_dir,
+                    &entry,
+                    &cancelled,
+                    &notify,
+                    &mut usage,
+                    started,
+                    "consolidation",
+                    |retry, cat| {
+                        build_request(&cons_rows, language, Some(&focus), true, retry, cat)
+                    },
+                    |parsed| validate_candidates(&parsed, &expected),
+                ))?;
+                let first = consolidated
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| TimelineError::validation("consolidation", "reference", 2))?;
+                summary = first.summary;
+                open_actions = first.open_actions;
+                unclear = first.unclear;
+            }
+
+            let ds = match src.date_source.as_str() {
+                "header" => crate::timeline::SourceDate::Header,
+                "received" => crate::timeline::SourceDate::Received,
+                "cached_unknown" => crate::timeline::SourceDate::CachedUnknown,
+                _ => crate::timeline::SourceDate::Unknown,
+            };
+            events.push(Event {
+                source_message_id: src.source_message_id.clone(),
+                occurred_at: src.occurred_at.clone(),
+                date_source: ds,
+                phase: src.phase.clone().unwrap_or_else(|| "main".into()),
+                from: src.from.clone(),
+                summary,
+                open_actions,
+                unclear,
+            });
+        }
+
+        sort_events(&mut events);
+
+        let schema_version = if case_mode { "1.1.0" } else { "1.0.0" };
+        let timeline_id = new_uuid_v4();
+        let events_json: Vec<Value> = entry
+            .sources
+            .iter()
+            .filter_map(|src| {
+                events
+                    .iter()
+                    .find(|e| e.source_message_id == src.source_message_id)
+                    .map(|e| (src, e))
+            })
+            .map(|(src, ev)| {
+                let mut m = json!({
+                    "event_id": src.event_id,
+                    "source_thread_id": src.source_thread_id,
+                    "source_message_id": src.source_message_id,
+                    "occurred_at": ev.occurred_at,
+                    "date_source": src.date_source,
+                    "from": src.from,
+                    "to": src.to,
+                    "cc": src.cc,
+                    "via_alias": src.via_alias,
+                    "summary": ev.summary,
+                    "attachments": src.attachments,
+                    "open_actions": ev.open_actions,
+                    "unclear": ev.unclear,
+                });
+                if case_mode {
+                    m["phase"] = Value::String(ev.phase.clone());
+                }
+                m
+            })
+            .collect();
+
+        // Sort final JSON events chronologically matching `sort_events`.
+        let mut sorted_events_json = events_json;
+        sorted_events_json.sort_by(|a, b| {
+            let a_ts = a["occurred_at"].as_str();
+            let b_ts = b["occurred_at"].as_str();
+            a_ts.is_none()
+                .cmp(&b_ts.is_none())
+                .then_with(|| a_ts.unwrap_or("").cmp(b_ts.unwrap_or("")))
+                .then_with(|| {
+                    a["source_message_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b["source_message_id"].as_str().unwrap_or(""))
+                })
+        });
+
+        let case_report = if case_mode {
+            let ev_rows = case_evidence(&events);
+            let serialized_rows: Vec<Value> = ev_rows
+                .into_iter()
+                .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                .collect();
+            let lang_full = language_name(language).unwrap_or("English");
+            let allowed_ids: HashSet<String> =
+                events.iter().map(|e| e.source_message_id.clone()).collect();
+            let report = rt.block_on(call_model_with_retry(
+                &client,
+                &ai_cfg,
+                &profile_dir,
+                &entry,
+                &cancelled,
+                &notify,
+                &mut usage,
+                started,
+                "case",
+                |retry, cat| Ok(build_case_request(&serialized_rows, lang_full, retry, cat)),
+                |parsed| validate_case_report(&parsed, &allowed_ids, Some(&source_texts)),
+            ))?;
+            Some(report)
+        } else {
+            None
+        };
+
+        let mut doc = json!({
+            "$schema": format!("urn:morrow-mail:timeline:{schema_version}"),
+            "schema_version": schema_version,
+            "timeline_id": timeline_id,
+            "source_namespace": ns,
+            "generator": { "name": "Morrow Mail", "version": "1.0.0" },
+            "generated_at": now_iso_utc(),
+            "title": entry.options["title"],
+            "display_timezone": entry.options["displayTimezone"],
+            "time_basis": "mail_timestamp",
+            "coverage": entry.coverage,
+            "source_threads": entry.source_threads,
+            "events": sorted_events_json,
+        });
+        if let Some(scope) = &entry.case_scope {
+            doc["case_scope"] = scope.clone();
+        }
+        if let Some(report) = case_report {
+            doc["case_report"] = report;
+        }
+
+        let conn = open_timeline_db(&profile_dir)?;
+        assert_manifest_live(&conn, &entry)?;
+        let rec_tuples: Vec<(String, String, String, String)> = entry
+            .records
+            .iter()
+            .map(|r| {
+                (
+                    r.account_id.clone(),
+                    r.id.clone(),
+                    r.thread_id.clone(),
+                    r.fingerprint.clone(),
+                )
+            })
+            .collect();
+        let usage_val = json!({
+            "calls": usage.calls,
+            "inputBytes": usage.input_bytes,
+            "outputTokens": usage.output_tokens,
+            "reportedInputTokens": usage.reported_input_tokens,
+            "reportedOutputTokens": usage.reported_output_tokens,
+        });
+        save_timeline(
+            &conn,
+            &doc,
+            &rec_tuples,
+            &entry.snapshot_digest,
+            PROMPT_VERSION,
+            &usage_val,
+        )?;
+        calls = usage.calls;
+        Ok(timeline_id)
+    })();
+
+    let state_str = match &outcome {
+        Ok(_) => "completed",
+        Err(e) if e.code == "timeline-cancelled" => "cancelled",
+        Err(_) => "failed",
+    };
+
+    if let Ok(conn) = open_timeline_db(&profile_dir) {
+        finish_job(&conn, &job_id, state_str, calls);
+    }
+
+    {
+        let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        lock.jobs.remove(&job_id);
+        if let Some(m) = lock.manifests.get_mut(&manifest_token) {
+            m.expires_at = Instant::now() + MANIFEST_TTL;
+        }
+    }
+
+    match outcome {
+        Ok(timeline_id) => {
+            push_event(json!({
+                "jobId": job_id,
+                "phase": "completed",
+                "timelineId": timeline_id,
+                "revision": 1,
+                "calls": calls,
+            }));
+        }
+        Err(err) => {
+            let mut ev = json!({
+                "jobId": job_id,
+                "phase": state_str,
+                "code": err.code,
+                "calls": calls,
+            });
+            if let Some(b) = err.budget {
+                ev["budget"] = json!({ "kind": b.kind, "actual": b.actual, "limit": b.limit });
+            }
+            if let Some(v) = err.validation {
+                ev["validation"] =
+                    json!({ "stage": v.stage, "category": v.category, "attempts": v.attempts });
+            }
+            push_event(ev);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExtractionUsage {
+    calls: usize,
+    input_bytes: usize,
+    output_tokens: usize,
+    reported_input_tokens: usize,
+    reported_output_tokens: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_model_with_retry<T>(
+    client: &reqwest::Client,
+    ai_cfg: &AiEndpointConfig,
+    profile_dir: &Path,
+    entry: &ManifestEntry,
+    cancelled: &Arc<AtomicBool>,
+    notify: &Arc<tokio::sync::Notify>,
+    usage: &mut ExtractionUsage,
+    started: Instant,
+    stage: &'static str,
+    build_msgs: impl Fn(bool, Option<&str>) -> Result<Vec<Value>, TimelineError>,
+    validate_fn: impl Fn(Value) -> Result<T, &'static str>,
+) -> Result<T, TimelineError> {
+    let mut retry_cat: Option<&'static str> = None;
+    for attempt in 0..2 {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
+        }
+        {
+            let conn = open_timeline_db(profile_dir)?;
+            assert_manifest_live(&conn, entry)?;
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if elapsed_ms >= JOB_MS {
+            return Err(TimelineError::budget(
+                "duration-ms",
+                elapsed_ms as usize,
+                JOB_MS as usize,
+            ));
+        }
+        if usage.calls >= CALLS_LIMIT {
+            return Err(TimelineError::budget(
+                "call-count",
+                usage.calls + 1,
+                CALLS_LIMIT,
+            ));
+        }
+
+        let messages = build_msgs(attempt > 0, retry_cat)?;
+        let input_bytes = serde_json::to_vec(&messages).map_or(0, |b| b.len());
+        let output_limit = OUTPUT_PER_CALL.min(OUTPUT_TOKENS.saturating_sub(usage.output_tokens));
+        if input_bytes > REQUEST_BYTES {
+            let kind = if stage == "extraction" {
+                "request-bytes"
+            } else {
+                "consolidation-bytes"
+            };
+            return Err(TimelineError::budget(kind, input_bytes, REQUEST_BYTES));
+        }
+        if usage.input_bytes + input_bytes > INPUT_BYTES {
+            return Err(TimelineError::budget(
+                "input-bytes",
+                usage.input_bytes + input_bytes,
+                INPUT_BYTES,
+            ));
+        }
+        if output_limit < 512 {
+            return Err(TimelineError::budget(
+                "output-tokens",
+                usage.output_tokens + 512,
+                OUTPUT_TOKENS,
+            ));
+        }
+        usage.calls += 1;
+        usage.input_bytes += input_bytes;
+
+        let req_body = serde_json::to_vec(&json!({
+            "model": ai_cfg.model,
+            "messages": messages,
+            "temperature": 0.4,
+            "stream": false,
+            "max_tokens": output_limit,
+        }))
+        .unwrap_or_default();
+        let req_timeout = Duration::from_millis(REQUEST_MS.min(JOB_MS.saturating_sub(elapsed_ms)));
+        let req_fut = client
+            .post(&ai_cfg.base_url)
+            .bearer_auth(&ai_cfg.api_key)
+            .header("content-type", "application/json")
+            .timeout(req_timeout)
+            .body(req_body)
+            .send();
+
+        let resp = tokio::select! {
+            _ = notify.notified() => {
+                return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
+            }
+            res = req_fut => {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
+                }
+                res.map_err(|_| TimelineError::new("timeline-failed", "AI request failed."))?
+            }
+        };
+
+        if !resp.status().is_success() {
+            return Err(TimelineError::new("timeline-failed", "AI request failed."));
+        }
+
+        let body_bytes = tokio::select! {
+            _ = notify.notified() => {
+                return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
+            }
+            res = resp.bytes() => res.map_err(|_| TimelineError::new("timeline-failed", "AI response read failed."))?,
+        };
+        if body_bytes.len() > 160 * 1024 {
+            return Err(TimelineError::new(
+                "timeline-failed",
+                "AI response exceeds output limit.",
+            ));
+        }
+        let payload: Value = serde_json::from_slice(&body_bytes)
+            .map_err(|_| TimelineError::new("timeline-validation", "Invalid provider JSON."))?;
+        let prompt_toks = payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
+        let comp_toks = payload["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
+        if comp_toks > output_limit {
+            return Err(TimelineError::budget(
+                "output-tokens",
+                comp_toks,
+                output_limit,
+            ));
+        }
+        usage.output_tokens += if comp_toks > 0 {
+            comp_toks
+        } else {
+            output_limit
+        };
+        usage.reported_input_tokens += prompt_toks;
+        usage.reported_output_tokens += comp_toks;
+        if usage.output_tokens > OUTPUT_TOKENS {
+            return Err(TimelineError::budget(
+                "output-tokens",
+                usage.output_tokens,
+                OUTPUT_TOKENS,
+            ));
+        }
+        if usage.reported_input_tokens > INPUT_TOKENS {
+            return Err(TimelineError::budget(
+                "input-tokens",
+                usage.reported_input_tokens,
+                INPUT_TOKENS,
+            ));
+        }
+
+        let choice = &payload["choices"][0];
+        let finish_reason = choice["finish_reason"].as_str().unwrap_or("unknown");
+        let text = choice["message"]["content"].as_str().unwrap_or("");
+
+        let err_cat = if !matches!(finish_reason, "stop" | "completed") {
+            Some("incomplete")
+        } else {
+            match parse_model_json(text) {
+                Ok(parsed) => match validate_fn(parsed) {
+                    Ok(valid) => return Ok(valid),
+                    Err(c) => Some(c),
+                },
+                Err(_) => Some("parse"),
+            }
+        };
+
+        if let Some(c) = err_cat {
+            retry_cat = Some(c);
+            if attempt == 1 {
+                return Err(TimelineError::validation(stage, c, 2));
+            }
+        }
+    }
+    unreachable!("loop always returns within 2 attempts")
+}
+
+pub fn handle_cancel(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(obj, &["jobId"], &["jobId"])?;
+    let job_id = validate_token_str(obj.get("jobId"))?;
+    let st = state_for_profile(host.profile_dir());
+    let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(job) = lock.jobs.get(&job_id) else {
+        return Err(TimelineError::new(
+            "timeline-not-found",
+            "Timeline job was not found.",
+        ));
+    };
+    job.cancelled.store(true, Ordering::SeqCst);
+    job.notify.notify_waiters();
+    Ok(json!({ "cancelled": true }))
+}
+
+pub fn handle_list(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(obj, &[], &[])?;
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
+    let conn = open_timeline_db(profile_dir)?;
+    list_timelines(&conn)
+}
+
+pub fn handle_get(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(obj, &["id"], &["id"])?;
+    let id = validate_token_str(obj.get("id"))?;
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
+    let conn = open_timeline_db(profile_dir)?;
+    let (doc, rev) = get_timeline(&conn, &id)?;
+    Ok(json!({ "document": doc, "revision": rev }))
+}
+
+pub fn handle_delete(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(obj, &["id"], &["id"])?;
+    let id = validate_token_str(obj.get("id"))?;
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
+    let conn = open_timeline_db(profile_dir)?;
+    delete_timeline(&conn, &id)?;
+    Ok(json!({ "deleted": true }))
+}
+
+pub fn handle_export(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
+    drain_progress_events(host);
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
+    check_allowed_keys(
+        obj,
+        &[
+            "id",
+            "revision",
+            "format",
+            "confirmed",
+            "targetPath",
+            "path",
+        ],
+        &["id", "revision", "format", "confirmed"],
+    )?;
+    let id = validate_token_str(obj.get("id"))?;
+    let rev = obj["revision"]
+        .as_i64()
+        .ok_or_else(|| TimelineError::new("timeline-input", "Invalid revision."))?;
+    let format = obj["format"]
+        .as_str()
+        .filter(|f| matches!(*f, "json" | "markdown" | "html" | "pdf"))
+        .ok_or_else(|| TimelineError::new("timeline-input", "Unsupported export format."))?;
+    if obj["confirmed"].as_bool() != Some(true) {
+        return Err(TimelineError::new(
+            "timeline-input",
+            "Export confirmation is required.",
+        ));
+    }
+
+    let profile_dir = host
+        .profile_dir()
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
+    let conn = open_timeline_db(profile_dir)?;
+    let (doc, current_rev) = get_timeline(&conn, &id)?;
+    if current_rev != rev {
+        return Err(TimelineError::new(
+            "timeline-revision",
+            "Timeline revision changed.",
+        ));
+    }
+
+    let (ext, bytes): (&str, Vec<u8>) = match format {
+        "json" => (
+            "json",
+            export_json(&doc)
+                .map_err(|c| TimelineError::new(c, "Timeline JSON export failed."))?
+                .into_bytes(),
+        ),
+        "markdown" => (
+            "md",
+            export_markdown(&doc)
+                .map_err(|c| TimelineError::new(c, "Timeline Markdown export failed."))?
+                .into_bytes(),
+        ),
+        "html" => (
+            "html",
+            export_html(&doc)
+                .map_err(|c| TimelineError::new(c, "Timeline HTML export failed."))?
+                .into_bytes(),
+        ),
+        "pdf" => (
+            "pdf",
+            export_pdf_bytes(&doc)
+                .map_err(|c| TimelineError::new(c, "Timeline PDF export failed."))?,
+        ),
+        _ => unreachable!(),
+    };
+
+    if let Some(target_str) = obj
+        .get("targetPath")
+        .or_else(|| obj.get("path"))
+        .and_then(Value::as_str)
+    {
+        let dest = PathBuf::from(target_str);
+        let written = write_atomic_nofollow(&dest, &bytes)
+            .map_err(|_| TimelineError::new("timeline-failed", "Failed to write exported file."))?;
+        let (_, latest_rev) = get_timeline(&conn, &id)?;
+        if latest_rev != rev {
+            return Err(TimelineError::new(
+                "timeline-revision",
+                "Timeline revision changed.",
+            ));
+        }
+        return Ok(json!({ "saved": true, "path": written }));
+    }
+
+    let filename = format!(
+        "timeline-{}.{ext}",
+        doc["timeline_id"].as_str().unwrap_or(&id)
+    );
+    let mut out = json!({
+        "saved": false,
+        "filename": filename,
+    });
+    if format != "pdf" {
+        out["content"] = Value::String(String::from_utf8_lossy(&bytes).into_owned());
+    } else {
+        out["byteLength"] = json!(bytes.len());
+    }
+    let _ = is_valid_uuid;
+    Ok(out)
+}
