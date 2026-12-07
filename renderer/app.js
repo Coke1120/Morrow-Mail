@@ -8338,7 +8338,7 @@ function rowIcon(label) {
   return svg;
 }
 
-function rowAction(action, label, run, iconNode) {
+function rowAction(action, label, run, iconNode, delegated = false) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "row-action";
@@ -8350,18 +8350,17 @@ function rowAction(action, label, run, iconNode) {
     button.classList.toggle("is-starred", on);
     button.setAttribute("aria-pressed", on ? "true" : "false");
   }
-  button.appendChild(iconNode || rowIcon(label));
-  button.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    if (action === "forward") { if (!state.busy) attachmentAction(run); }
-    else guard(run);
-  });
+  if (iconNode !== false) button.appendChild(iconNode || rowIcon(label));
+  if (!delegated && typeof run === "function") {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (action === "forward") { if (!state.busy) attachmentAction(run); }
+      else guard(run);
+    });
+  }
   return button;
 }
-
-const CHECK_BOX = "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z";
-const CHECK_MARK = "M8 12.5l2.5 2.5L16 9";
 
 function rowCheck(email, selected) {
   const box = document.createElement("button");
@@ -8370,16 +8369,147 @@ function rowCheck(email, selected) {
   box.setAttribute("role", "checkbox");
   box.setAttribute("aria-checked", selected ? "true" : "false");
   box.setAttribute("aria-label", "Select " + (email.subject || "message"));
-  box.appendChild(strokeIcon(selected ? [CHECK_BOX, CHECK_MARK] : [CHECK_BOX], 16));
-  box.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    commitSelection(event.shiftKey
-      ? listClickSelection(state.selectedIds, state.selectionAnchor, shownEmails().map(item => item && item.id), email.id,
-        { shift: true, meta: event.metaKey, ctrl: event.ctrlKey })
-      : toggleSelectionId(state.selectedIds, email.id));
-  });
   return box;
+}
+
+function syncRowActionIcons(row, active) {
+  const actions = row?.querySelector?.(".row-actions");
+  if (!actions) return;
+  for (const button of actions.children) {
+    if (!button.classList?.contains("row-action")) continue;
+    const action = button.dataset.action;
+    if (action === "show-in-folder") continue;
+    if (!active) {
+      if (button.firstChild) button.replaceChildren();
+      continue;
+    }
+    if (button.firstElementChild) continue;
+    const label = button.getAttribute("aria-label") || button.title || "";
+    button.appendChild(action === "star" ? starIcon(!!row.mailMessage?.isStarred, 16) : rowIcon(label));
+  }
+}
+
+const mailListDelegationState = new WeakMap();
+
+function ensureMailListDelegation(list) {
+  if (!list) return null;
+  let delegation = mailListDelegationState.get(list);
+  if (delegation) return delegation;
+  delegation = { hoveredRow: null, focusedRow: null };
+  mailListDelegationState.set(list, delegation);
+  const keepIcons = (row) => !!row && (row === delegation.hoveredRow || row === delegation.focusedRow || row.contains(document.activeElement));
+
+  list.addEventListener("mouseover", (event) => {
+    const row = event.target?.closest?.(".message-row") || null;
+    if (row === delegation.hoveredRow) return;
+    const previous = delegation.hoveredRow;
+    delegation.hoveredRow = row && list.contains(row) ? row : null;
+    if (previous && !keepIcons(previous)) syncRowActionIcons(previous, false);
+    if (delegation.hoveredRow) syncRowActionIcons(delegation.hoveredRow, true);
+  });
+
+  list.addEventListener("mouseleave", () => {
+    const previous = delegation.hoveredRow;
+    delegation.hoveredRow = null;
+    if (previous && !keepIcons(previous)) syncRowActionIcons(previous, false);
+  });
+
+  list.addEventListener("focusin", (event) => {
+    if ($("next-unread") && event.target.matches?.("button.message")) {
+      const email = event.target.closest(".message-row")?.mailMessage;
+      if (email) lastFocusedMailRow = { id: email.id, accountId: email.accountId, scope: state.listScope, offset: state.listOffset };
+    }
+    const row = event.target?.closest?.(".message-row") || null;
+    const next = row && list.contains(row) ? row : null;
+    if (delegation.focusedRow && delegation.focusedRow !== next) {
+      const previous = delegation.focusedRow;
+      delegation.focusedRow = next;
+      if (!keepIcons(previous)) syncRowActionIcons(previous, false);
+    } else {
+      delegation.focusedRow = next;
+    }
+    if (delegation.focusedRow) syncRowActionIcons(delegation.focusedRow, true);
+  });
+
+  list.addEventListener("focusout", (event) => {
+    const row = event.relatedTarget?.closest?.(".message-row") || null;
+    const next = row && list.contains(row) ? row : null;
+    if (delegation.focusedRow && delegation.focusedRow !== next) {
+      const previous = delegation.focusedRow;
+      delegation.focusedRow = next;
+      if (!keepIcons(previous)) syncRowActionIcons(previous, false);
+      if (delegation.focusedRow) syncRowActionIcons(delegation.focusedRow, true);
+    }
+  });
+
+  list.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== "function") return;
+    const row = target.closest(".message-row");
+    if (!row || !list.contains(row)) return;
+    const email = row.mailMessage;
+    if (!email) return;
+
+    if (target.closest(".row-check")) {
+      event.preventDefault();
+      event.stopPropagation();
+      commitSelection(event.shiftKey
+        ? listClickSelection(state.selectedIds, state.selectionAnchor, shownEmails().map(item => item && item.id), email.id,
+          { shift: true, meta: event.metaKey, ctrl: event.ctrlKey })
+        : toggleSelectionId(state.selectedIds, email.id));
+      return;
+    }
+
+    const actionButton = target.closest(".row-action");
+    if (actionButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (actionButton.disabled) return;
+      const action = actionButton.dataset.action;
+      if (action === "forward") { if (!state.busy) attachmentAction(() => replyFromList(row.mailMessage, "forward")); }
+      else if (action === "star") guard(() => toggleStar(row.mailMessage, false));
+      else if (action === "read") guard(() => setRead(row.mailMessage, !!row.mailMessage.unread));
+      else if (action === "reply") guard(() => replyFromList(row.mailMessage, "reply"));
+      else if (action === "reply-all") guard(() => replyFromList(row.mailMessage, "all"));
+      else if (action === "delete") guard(() => deleteFromList(row.mailMessage));
+      else if (action === "undo-outbox") guard(() => undoOutboxItem(row.mailMessage));
+      else if (action === "show-in-folder") guard(() => showSearchResultInFolder(row.mailMessage));
+      return;
+    }
+
+    const messageButton = target.closest("button.message");
+    if (!messageButton) return;
+    if (email.outbox) {
+      openMessage(email.id).catch((error) => showStatus(error.message, true));
+      return;
+    }
+    const mods = { shift: event.shiftKey, meta: event.metaKey, ctrl: event.ctrlKey };
+    const visible = shownEmails().map((item) => item && item.id);
+    const selecting = effectiveMailViewLayout() === "window" && !mods.shift && !mods.meta && !mods.ctrl;
+    if (!mods.shift && !mods.meta && !mods.ctrl) checkpointReaderHistory(true);
+    commitSelection(selecting ? { ids: [String(email.id)], anchor: String(email.id) }
+      : listClickSelection(state.selectedIds, state.selectionAnchor, visible, email.id, mods));
+    if (mods.shift || mods.meta || mods.ctrl) {
+      event.preventDefault();
+      return;
+    }
+    const keepUnread = keepUnreadFromMailList(row.mailMessage);
+    if (effectiveMailViewLayout() === "window") {
+      if (event.detail === 0) openSenderReader(row.mailMessage, keepUnread);
+      return;
+    }
+    openMessage(email.id, undefined, false, keepUnread).catch((error) => showStatus(error.message, true));
+  });
+
+  list.addEventListener("dblclick", (event) => {
+    const messageButton = event.target?.closest?.("button.message");
+    if (!messageButton) return;
+    const row = messageButton.closest(".message-row");
+    const email = row?.mailMessage;
+    if (!email || email.outbox || effectiveMailViewLayout() !== "window" || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
+    event.preventDefault();
+    openSenderReader(row.mailMessage, keepUnreadFromMailList(row.mailMessage));
+  });
 }
 
 function mailReplyForwardCell(email) {
@@ -8391,7 +8521,10 @@ function mailReplyForwardCell(email) {
       const svg = rowIcon(icon); svg.dataset.state = key; cell.append(svg);
     }
   }
-  cell.hidden = !labels.length;
+  if (!labels.length) {
+    cell.hidden = true;
+    return cell;
+  }
   const text = document.createElement("span"); text.className = "sr"; text.textContent = labels.join(". ") + "."; cell.append(text);
   cell.title = text.textContent;
   return cell;
@@ -8459,6 +8592,7 @@ function searchPreviewLine(email) {
 }
 
 function messageRow(email, mailbox = null, columns = visibleMailColumns(), location = "") {
+  ensureMailListDelegation($("message-list"));
   const row = document.createElement("div");
   row.className = "message-row" + (email.outbox ? " outbox-row" : "");
   row.mailMessage = email;
@@ -8551,38 +8685,11 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   }
   main.append(snippet);
   button.append(gutter, avatar, main);
-  button.addEventListener("click", (event) => {
-    if (email.outbox) {
-      openMessage(email.id).catch((error) => showStatus(error.message, true));
-      return;
-    }
-    const mods = { shift: event.shiftKey, meta: event.metaKey, ctrl: event.ctrlKey };
-    const visible = shownEmails().map((item) => item && item.id);
-    const selecting = effectiveMailViewLayout() === "window" && !mods.shift && !mods.meta && !mods.ctrl;
-    if (!mods.shift && !mods.meta && !mods.ctrl) checkpointReaderHistory(true);
-    commitSelection(selecting ? { ids: [String(email.id)], anchor: String(email.id) }
-      : listClickSelection(state.selectedIds, state.selectionAnchor, visible, email.id, mods));
-    if (mods.shift || mods.meta || mods.ctrl) {
-      event.preventDefault();
-      return;
-    }
-    const keepUnread = keepUnreadFromMailList(row.mailMessage);
-    if (effectiveMailViewLayout() === "window") {
-      if (event.detail === 0) openSenderReader(row.mailMessage, keepUnread);
-      return;
-    }
-    openMessage(email.id, undefined, false, keepUnread).catch((error) => showStatus(error.message, true));
-  });
-  button.addEventListener("dblclick", (event) => {
-    if (email.outbox || effectiveMailViewLayout() !== "window" || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
-    event.preventDefault();
-    openSenderReader(row.mailMessage, keepUnreadFromMailList(row.mailMessage));
-  });
   const actions = document.createElement("div");
   actions.className = "row-actions";
   actions.setAttribute("data-testid", "mail-row-actions");
   const unread = !!email.unread;
-  const starAction = rowAction("star", "Star", () => toggleStar(row.mailMessage, false), starIcon(false, 16));
+  const starAction = rowAction("star", "Star", () => toggleStar(row.mailMessage, false), hasStarColumn && !email.outbox ? starIcon(false, 16) : false, true);
   if (hasStarColumn && !email.outbox) {
     const overlay = document.createElement("span");
     overlay.className = "row-star-overlay";
@@ -8593,22 +8700,22 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     row.append(rowCheck(email, selected), button, actions);
   }
   actions.append(
-    rowAction("read", unread ? "Mark read" : "Mark unread", () => setRead(row.mailMessage, !!row.mailMessage.unread)),
-    rowAction("reply", "Reply", () => replyFromList(row.mailMessage, "reply")),
-    rowAction("reply-all", "Reply All", () => replyFromList(row.mailMessage, "all")),
-    rowAction("forward", "Forward", () => replyFromList(row.mailMessage, "forward")),
-    rowAction("delete", "Delete", () => deleteFromList(row.mailMessage)),
+    rowAction("read", unread ? "Mark read" : "Mark unread", null, false, true),
+    rowAction("reply", "Reply", null, false, true),
+    rowAction("reply-all", "Reply All", null, false, true),
+    rowAction("forward", "Forward", () => replyFromList(row.mailMessage, "forward"), false, true),
+    rowAction("delete", "Delete", null, false, true),
   );
   if (isLocalMail(email)) for (const action of actions.querySelectorAll('[data-action="reply"], [data-action="reply-all"], [data-action="forward"]')) action.remove();
   if (email.outbox) {
-    const undo = rowAction("undo-outbox", "Undo send", () => undoOutboxItem(row.mailMessage));
+    const undo = rowAction("undo-outbox", "Undo send", null, false, true);
     if (email.outboxStatus === "sending") undo.disabled = true;
     actions.replaceChildren(undo);
     row.append(button, actions);
     return row;
   }
   if (state.query) {
-    const reveal = rowAction("show-in-folder", "Show in folder", () => showSearchResultInFolder(row.mailMessage));
+    const reveal = rowAction("show-in-folder", "Show in folder", null, false, true);
     reveal.classList.add("show-in-folder");
     reveal.textContent = "Show in folder";
     actions.prepend(reveal);
@@ -8619,11 +8726,15 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
 
 function paintRowStar(row, starred) {
   const control = row.querySelector('button[data-action="star"]');
-  if (!control) return;
-  control.setAttribute("aria-pressed", String(starred));
-  control.title = starred ? "Unstar" : "Star";
-  control.classList.toggle("is-starred", starred);
-  control.replaceChildren(starIcon(starred, 16));
+  if (control) {
+    control.setAttribute("aria-pressed", String(starred));
+    control.setAttribute("aria-label", starred ? "Unstar" : "Star");
+    control.title = starred ? "Unstar" : "Star";
+    control.classList.toggle("is-starred", starred);
+    if (control.closest(".row-star-overlay") || control.firstElementChild) {
+      control.replaceChildren(starIcon(starred, 16));
+    }
+  }
   if (starred) row.dataset.starred = "true";
   else delete row.dataset.starred;
   // Keep the sender indicator only when the separate column is hidden.
@@ -8701,10 +8812,7 @@ function paintMessageRowSelection(cached, selected) {
   cached.selected = selected;
   cached.row.classList.toggle("selected", selected);
   const check = cached.row.querySelector(".row-check");
-  if (check) {
-    check.setAttribute("aria-checked", String(selected));
-    check.replaceChildren(strokeIcon(selected ? [CHECK_BOX, CHECK_MARK] : [CHECK_BOX], 16));
-  }
+  if (check) check.setAttribute("aria-checked", String(selected));
 }
 
 function commitSelection(next) {
@@ -9166,6 +9274,7 @@ function renderList() {
   paintListPaging();
   rememberLoadedSelection();
   const list = $("message-list");
+  const delegation = ensureMailListDelegation(list);
   const columnHeader = paintMailListColumns(list);
   $("messages").classList.toggle("compact-list", state.prefs.compactList === true);
   const account = selectedAccount();
@@ -9261,7 +9370,16 @@ function renderList() {
       let cached = messageRows.get(key);
       if (!cached || cached.stamp !== stamp) {
         const row = messageRow(email, mailbox, columns, location);
-        if (cached) cached.row.replaceWith(row);
+        if (cached) {
+          const previousRow = cached.row;
+          previousRow.replaceWith(row);
+          if (delegation) {
+            let active = false;
+            if (delegation.hoveredRow === previousRow) { delegation.hoveredRow = row; active = true; }
+            if (delegation.focusedRow === previousRow) { delegation.focusedRow = row; active = true; }
+            if (active || row.contains(document.activeElement)) syncRowActionIcons(row, true);
+          }
+        }
         cached = { row, stamp, starred: !!email.isStarred, replied: email.replied, forwarded: email.forwarded, hasAttachments: email.hasAttachments === true,
           selected: selected.has(email.id), current: readerCurrentId() === email.id };
         messageRows.set(key, cached);
@@ -9319,6 +9437,10 @@ function renderList() {
   // Revealing the open mail row scrolls the document. Skip it off the Mail page.
   if (current && !filtering && openKey !== listOpenKey && state.view === "mail") current.scrollIntoView({ block: "nearest" });
   listOpenKey = openKey;
+  if (delegation) {
+    if (delegation.hoveredRow && !list.contains(delegation.hoveredRow)) delegation.hoveredRow = null;
+    if (delegation.focusedRow && !list.contains(delegation.focusedRow)) delegation.focusedRow = null;
+  }
 }
 
 function snoozedUntilOf(email) {
@@ -32298,11 +32420,7 @@ function wire() {
   }
   $("refresh").addEventListener("click", () => guard(refresh));
   $("next-unread")?.addEventListener("click", jumpToNextUnread);
-  $("message-list").addEventListener("focusin", event => {
-    if (!$("next-unread") || !event.target.matches("button.message")) return;
-    const email = event.target.closest(".message-row")?.mailMessage;
-    if (email) lastFocusedMailRow = { id: email.id, accountId: email.accountId, scope: state.listScope, offset: state.listOffset };
-  });
+  ensureMailListDelegation($("message-list"));
   $("list-prev").addEventListener("click", () => guard(() => changeListPage(-1)));
   $("list-next").addEventListener("click", () => guard(() => changeListPage(1)));
   $("list-sync-more").addEventListener("click", () => guard(() => loadList(true)));
