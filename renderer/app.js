@@ -19913,8 +19913,7 @@ async function bootComposeWindow() {
     showStatus(error instanceof Error ? error.message : String(error), true);
   }
   publishComposeTitle((seed && seed.title) || "New message");
-  await loadLook();
-  await loadShellPrefs();
+  await Promise.allSettled([loadLook(), loadShellPrefs()]);
   try { await loadComposeAccounts(); }
   catch (error) { showStatus(error instanceof Error ? error.message : String(error), true); }
   if (seed && seed.accountId) state.accountId = seed.accountId;
@@ -20002,8 +20001,7 @@ async function bootReaderWindow() {
     if (Array.isArray(payload?.accounts)) acceptBodyAccounts(payload.accounts);
   });
   if (typeof api.on === "function") api.on("mail:localFoldersUpdated", payload => { if (payload?.account) state.localAccount = payload.account; });
-  await loadLook();
-  await loadShellPrefs();
+  await Promise.allSettled([loadLook(), loadShellPrefs()]);
   try {
     const data = await call("mail:listAccounts");
     await loadLocalFolders();
@@ -22487,43 +22485,95 @@ async function loadLook() {
 async function loadShellPrefs() {
   const expansionRevision = accountExpansionRevision;
   const next = { ...state.prefs };
-  try {
-    for (const [channel, key] of Object.entries(SHELL_PREFS)) {
-      next[key] = (await api.invoke(channel)) === true;
+  const shellEntries = Object.entries(SHELL_PREFS);
+  const readerEntries = Object.entries(READER_PREFS);
+  const channels = [
+    ...shellEntries.map(([channel]) => channel),
+    "config:getTheme",
+    "morrow:configGetAccent",
+    "morrow:configGetTranslateTargetLanguage",
+    ...readerEntries.map(([channel]) => channel),
+    "morrow:configGetSidebarCollapsedFolders",
+    "morrow:configGetSidebarAccountFoldersExpanded",
+    "morrow:configGetUndoSendDelaySeconds",
+    "morrow:configGetComposeQuoteWidth",
+    "morrow:configGetSyncHorizonDays",
+    "morrow:configGetMailNotificationPreview",
+    "morrow:configGetDefaultScheduleDelayMinutes",
+    "morrow:configGetLayoutPanes",
+    "morrow:configGetTimeFormat",
+    "morrow:configGetDateFormat",
+  ];
+  const settled = await Promise.allSettled(channels.map((channel) => api.invoke(channel)));
+  const byChannel = new Map();
+  let firstError = null;
+  channels.forEach((channel, idx) => {
+    const res = settled[idx];
+    if (res.status === "fulfilled") byChannel.set(channel, res.value);
+    else if (!firstError) firstError = res.reason;
+  });
+  if (firstError) {
+    showStatus(firstError instanceof Error ? firstError.message : String(firstError), true);
+    if (byChannel.size === 0) return;
+  }
+  const has = (channel) => byChannel.has(channel);
+  const get = (channel) => byChannel.get(channel);
+
+  for (const [channel, key] of shellEntries) {
+    if (has(channel)) next[key] = get(channel) === true;
+  }
+  const look = shellLook({
+    theme: has("config:getTheme") ? get("config:getTheme") : state.prefs.theme,
+    accent: has("morrow:configGetAccent") ? get("morrow:configGetAccent") : state.prefs.accent,
+  });
+  next.theme = look.theme;
+  next.accent = look.accent;
+  if (has("morrow:configGetTranslateTargetLanguage")) {
+    next.translateLang = translateLangPref(get("morrow:configGetTranslateTargetLanguage"));
+  }
+  for (const [channel, key] of readerEntries) {
+    if (has(channel)) next[key] = get(channel) === true;
+  }
+  const collapse = folderCollapse();
+  if (collapse && has("morrow:configGetSidebarCollapsedFolders")) {
+    next.collapsedFolders = collapse.normalize(get("morrow:configGetSidebarCollapsedFolders"));
+  } else if (!collapse) {
+    next.collapsedFolders = state.prefs.collapsedFolders || {};
+  }
+  if (collapse && has("morrow:configGetSidebarAccountFoldersExpanded")) {
+    next.accountExpanded = collapse.normalizeAccountExpanded(get("morrow:configGetSidebarAccountFoldersExpanded"));
+  } else if (!collapse) {
+    next.accountExpanded = state.prefs.accountExpanded || {};
+  }
+  if (has("morrow:configGetUndoSendDelaySeconds")) {
+    next.undoSend = sendDelayMs(get("morrow:configGetUndoSendDelaySeconds")) / 1000;
+  }
+  if (has("morrow:configGetComposeQuoteWidth")) {
+    next.quoteWidth = quoteWidthPref(get("morrow:configGetComposeQuoteWidth"));
+  }
+  if (has("morrow:configGetSyncHorizonDays")) {
+    next.syncHorizon = get("morrow:configGetSyncHorizonDays");
+  }
+  if (has("morrow:configGetMailNotificationPreview")) {
+    next.mailNotificationPreview = get("morrow:configGetMailNotificationPreview") || "hidden";
+  }
+  if (has("morrow:configGetDefaultScheduleDelayMinutes")) {
+    next.scheduleDelay = scheduleDelayMinutes(get("morrow:configGetDefaultScheduleDelayMinutes"));
+  }
+  if (has("morrow:configGetLayoutPanes")) {
+    next.layout = layoutPanesPref(get("morrow:configGetLayoutPanes"));
+  }
+  const formats = typeof morrowDisplayFormat === "object" && morrowDisplayFormat ? morrowDisplayFormat : null;
+  if (!formats) {
+    next.timeFormat = "system";
+    next.dateFormat = "system";
+  } else {
+    if (has("morrow:configGetTimeFormat")) {
+      next.timeFormat = formats.castTimeFormat(get("morrow:configGetTimeFormat"), true);
     }
-    const look = shellLook({
-      theme: await api.invoke("config:getTheme"),
-      accent: await api.invoke("morrow:configGetAccent"),
-    });
-    next.theme = look.theme;
-    next.accent = look.accent;
-    next.translateLang = translateLangPref(await api.invoke("morrow:configGetTranslateTargetLanguage"));
-    for (const [channel, key] of Object.entries(READER_PREFS)) {
-      next[key] = (await api.invoke(channel)) === true;
+    if (has("morrow:configGetDateFormat")) {
+      next.dateFormat = formats.castDateFormat(get("morrow:configGetDateFormat"), true);
     }
-    const collapse = folderCollapse();
-    next.collapsedFolders = collapse
-      ? collapse.normalize(await api.invoke("morrow:configGetSidebarCollapsedFolders"))
-      : (state.prefs.collapsedFolders || {});
-    next.accountExpanded = collapse
-      ? collapse.normalizeAccountExpanded(await api.invoke("morrow:configGetSidebarAccountFoldersExpanded"))
-      : (state.prefs.accountExpanded || {});
-    next.undoSend = sendDelayMs(await api.invoke("morrow:configGetUndoSendDelaySeconds")) / 1000;
-    next.quoteWidth = quoteWidthPref(await api.invoke("morrow:configGetComposeQuoteWidth"));
-    next.syncHorizon = await api.invoke("morrow:configGetSyncHorizonDays");
-    next.mailNotificationPreview = await api.invoke("morrow:configGetMailNotificationPreview") || "hidden";
-    next.scheduleDelay = scheduleDelayMinutes(await api.invoke("morrow:configGetDefaultScheduleDelayMinutes"));
-    next.layout = layoutPanesPref(await api.invoke("morrow:configGetLayoutPanes"));
-    const formats = typeof morrowDisplayFormat === "object" && morrowDisplayFormat ? morrowDisplayFormat : null;
-    next.timeFormat = formats
-      ? formats.castTimeFormat(await api.invoke("morrow:configGetTimeFormat"), true)
-      : "system";
-    next.dateFormat = formats
-      ? formats.castDateFormat(await api.invoke("morrow:configGetDateFormat"), true)
-      : "system";
-  } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), true);
-    return;
   }
   if (expansionRevision !== accountExpansionRevision || accountExpansionPending.size) {
     next.accountExpanded = state.prefs.accountExpanded;
@@ -32957,17 +33007,24 @@ async function boot() {
   api.on("emailBrain:refreshState", onBrainRefreshState);
   api.on("emailBrain:rebuildState", onBrainRebuildState);
   api.on("emailBrain:scheduleFired", onScheduleFired);
-  await Promise.all([loadBootUpdateState(), loadLook(), refreshBodySyncStatus(), loadBootSyncStatus()]);
   window.addEventListener("focus", () => { refreshBodySyncStatus().catch(() => {}); });
-  await Promise.all([loadPresets(), loadOauthStatus()]);
-  await loadShellPrefs();
-  await Promise.all([loadMailView(), loadMailColumnOrder()]);
+  await Promise.allSettled([
+    loadBootUpdateState(),
+    loadLook(),
+    refreshBodySyncStatus(),
+    loadBootSyncStatus(),
+    loadPresets(),
+    loadOauthStatus(),
+    loadShellPrefs(),
+    loadMailView(),
+    loadMailColumnOrder(),
+  ]);
   // The first cached list and reader render use the saved mail preferences.
   await loadAccounts();
   notificationShellReady = true;
-  await onMailNotificationClick();
+  await onMailNotificationClick().catch(() => {});
   applyFeaturesHash();
-  await startSetupGuide();
+  await startSetupGuide().catch(() => {});
   loadScheduled().catch(() => {});
   if (typeof api.reportUpdateReady === "function") api.reportUpdateReady();
 }

@@ -12,7 +12,7 @@ use crate::storage::{
     cleanup_submitted_draft, fail, fail_redacted, fail_send, fail_with, file_sent_message_locally,
     folders_for, gmail_migration_blockers, list_from_cache, now_iso_utc, now_ms, ok, open_mail_db,
     random_hex, record_unknown_delivery_recovery, set_auth_error, upsert_account_and_folders,
-    upsert_synced_message, validate_outgoing_from, AccountRecord, FolderSpec, OutboxJournal,
+    upsert_synced_messages_batch, validate_outgoing_from, AccountRecord, FolderSpec, OutboxJournal,
     OutboxState, SentMessageLocal, SyncedMessage, UpsertAccountInput,
 };
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
@@ -121,6 +121,12 @@ fn effective_now_ms(overrides: &TestLoopbackEndpoints) -> i64 {
     overrides.now_ms.unwrap_or_else(now_ms)
 }
 
+const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 4;
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+static TLS_CONNECTOR: LazyLock<Result<tokio_rustls::TlsConnector, String>> =
+    LazyLock::new(build_tls_connector);
+
 fn tokio_rt() -> Result<tokio::runtime::Runtime, Value> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -128,7 +134,58 @@ fn tokio_rt() -> Result<tokio::runtime::Runtime, Value> {
         .map_err(|_| fail("runtime", "Could not start network runtime."))
 }
 
-fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+/// Scoped runtime + pooled `reqwest::Client` bound to an operation lifecycle.
+/// Drops client handles and calls `shutdown_background()` on drop so Windows
+/// process exit never hangs in `atexit` destructors on idle keep-alive sockets.
+struct HttpSession {
+    client: Option<reqwest::Client>,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl HttpSession {
+    fn new(timeout: Duration, redirect_policy: Policy, allow_pool: bool) -> Result<Self, Value> {
+        let rt = tokio_rt()?;
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(redirect_policy)
+            .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+            .pool_max_idle_per_host(if allow_pool {
+                HTTP_POOL_MAX_IDLE_PER_HOST
+            } else {
+                0
+            })
+            .build()
+            .map_err(|_| fail("network", "HTTP client setup failed."))?;
+        Ok(Self {
+            client: Some(client),
+            rt: Some(rt),
+        })
+    }
+
+    fn client(&self) -> &reqwest::Client {
+        self.client
+            .as_ref()
+            .expect("HttpSession client available before drop")
+    }
+
+    fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
+        self.rt
+            .as_ref()
+            .expect("HttpSession runtime available before drop")
+            .block_on(fut)
+    }
+}
+
+impl Drop for HttpSession {
+    fn drop(&mut self) {
+        drop(self.client.take());
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -140,6 +197,10 @@ fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+    TLS_CONNECTOR.clone()
 }
 
 trait AsyncMailStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -208,14 +269,15 @@ impl Lookup for LiveLookup {
         } else {
             raw_url.to_owned()
         };
-        let rt = tokio_rt().ok()?;
-        rt.block_on(async {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_millis(timeout_ms))
-                .redirect(Policy::limited(4))
-                .build()
-                .ok()?;
-            let resp = client
+        let session = HttpSession::new(
+            Duration::from_millis(timeout_ms),
+            Policy::limited(4),
+            self.overrides.autoconfig_port.is_none(),
+        )
+        .ok()?;
+        session.block_on(async {
+            let resp = session
+                .client()
                 .get(&target_url)
                 .header("accept", "application/xml, text/xml")
                 .send()
@@ -881,7 +943,10 @@ struct SignedOAuthResult {
     requested_scopes: String,
 }
 
-fn http_exchange_production(req: &TokenExchangeRequest<'_>) -> Result<StoredOAuthGrant, Value> {
+fn http_exchange_production(
+    req: &TokenExchangeRequest<'_>,
+    shared_session: Option<&HttpSession>,
+) -> Result<StoredOAuthGrant, Value> {
     let token_url = match req.provider {
         Provider::Google => "https://oauth2.googleapis.com/token",
         Provider::Microsoft => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
@@ -904,14 +969,17 @@ fn http_exchange_production(req: &TokenExchangeRequest<'_>) -> Result<StoredOAut
     if req.provider == Provider::Microsoft {
         form.push(("scope", scopes.to_owned()));
     }
-    let rt = tokio_rt()?;
-    let (status, body) = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| fail("oauth", "HTTP client setup failed."))?;
-        let resp = client
+    let owned_session;
+    let session = match shared_session {
+        Some(s) => s,
+        None => {
+            owned_session = HttpSession::new(Duration::from_secs(15), Policy::none(), true)?;
+            &owned_session
+        }
+    };
+    let (status, body) = session.block_on(async {
+        let resp = session
+            .client()
             .post(token_url)
             .form(&form)
             .send()
@@ -953,6 +1021,7 @@ fn fetch_profile_email(
     purpose: Purpose,
     access_token: &str,
     overrides: &TestLoopbackEndpoints,
+    shared_session: Option<&HttpSession>,
 ) -> Result<(String, Option<String>), Value> {
     let url = if provider == Provider::Google {
         if let Some(port) = overrides.api_port.or(overrides.gmail_port) {
@@ -978,14 +1047,23 @@ fn fetch_profile_email(
         "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName".to_owned()
     };
 
-    let rt = tokio_rt()?;
-    let (status, body) = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| fail("oauth", "Profile HTTP client setup failed."))?;
-        let resp = client
+    let is_loopback = overrides
+        .api_port
+        .or(overrides.gmail_port)
+        .or(overrides.graph_port)
+        .is_some();
+    let owned_session;
+    let session = match shared_session {
+        Some(s) => s,
+        None => {
+            owned_session =
+                HttpSession::new(Duration::from_secs(15), Policy::none(), !is_loopback)?;
+            &owned_session
+        }
+    };
+    let (status, body) = session.block_on(async {
+        let resp = session
+            .client()
             .get(&url)
             .bearer_auth(access_token)
             .header("accept", "application/json")
@@ -1111,6 +1189,13 @@ fn perform_oauth_signin(
         Provider::Google => overrides.token_port,
         Provider::Microsoft => overrides.microsoft_token_port.or(overrides.token_port),
     };
+    let is_loopback_http = token_port.is_some()
+        || overrides
+            .api_port
+            .or(overrides.gmail_port)
+            .or(overrides.graph_port)
+            .is_some();
+    let http_session = HttpSession::new(Duration::from_secs(15), Policy::none(), !is_loopback_http)?;
     let now = effective_now_ms(&overrides);
     let grant = if let Some(port) = token_port {
         let mut g = exchange_loopback(&TokenExchangeRequest {
@@ -1131,21 +1216,29 @@ fn perform_oauth_signin(
         }
         g
     } else {
-        http_exchange_production(&TokenExchangeRequest {
-            port: 0,
-            provider,
-            purpose,
-            client_id: &client_id,
-            client_secret: client_secret.as_deref(),
-            code: &cb.code,
-            redirect_uri: &redirect_uri,
-            verifier: &verifier,
-            now_ms: now,
-        })?
+        http_exchange_production(
+            &TokenExchangeRequest {
+                port: 0,
+                provider,
+                purpose,
+                client_id: &client_id,
+                client_secret: client_secret.as_deref(),
+                code: &cb.code,
+                redirect_uri: &redirect_uri,
+                verifier: &verifier,
+                now_ms: now,
+            },
+            Some(&http_session),
+        )?
     };
 
-    let (email, display_name) =
-        fetch_profile_email(provider, purpose, &grant.access_token, &overrides)?;
+    let (email, display_name) = fetch_profile_email(
+        provider,
+        purpose,
+        &grant.access_token,
+        &overrides,
+        Some(&http_session),
+    )?;
     if provider == Provider::Microsoft {
         let expected_target = if purpose == Purpose::Imap {
             ResourceTarget::MicrosoftOutlook
@@ -1904,6 +1997,18 @@ fn ensure_fresh_oauth_token(
     blob: &StoredGrantBlob,
     overrides: &TestLoopbackEndpoints,
 ) -> Result<StoredGrantBlob, Value> {
+    ensure_fresh_oauth_token_with_session(host, db, account, key, blob, overrides, None)
+}
+
+fn ensure_fresh_oauth_token_with_session(
+    host: &mut dyn SpokeHost,
+    db: &rusqlite::Connection,
+    account: &AccountRecord,
+    key: &str,
+    blob: &StoredGrantBlob,
+    overrides: &TestLoopbackEndpoints,
+    shared_session: Option<&HttpSession>,
+) -> Result<StoredGrantBlob, Value> {
     let provider = match account.provider() {
         "google" => Provider::Google,
         "microsoft" => Provider::Microsoft,
@@ -1971,14 +2076,17 @@ fn ensure_fresh_oauth_token(
         if provider == Provider::Microsoft && !oauth_grant.granted_scopes.is_empty() {
             form.push(("scope", oauth_grant.granted_scopes.clone()));
         }
-        let rt = tokio_rt()?;
-        let (st, txt) = rt.block_on(async {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .redirect(Policy::none())
-                .build()
-                .map_err(|_| fail("oauth", "Token refresh HTTP client failed."))?;
-            let resp = client
+        let owned_session;
+        let session = match shared_session {
+            Some(s) => s,
+            None => {
+                owned_session = HttpSession::new(Duration::from_secs(15), Policy::none(), true)?;
+                &owned_session
+            }
+        };
+        let (st, txt) = session.block_on(async {
+            let resp = session
+                .client()
                 .post(token_url)
                 .form(&form)
                 .send()
@@ -2039,7 +2147,7 @@ impl StoredGrantBlob {
 }
 
 pub fn list_from_network(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let db = match open_mail_db(host.profile_dir()) {
+    let mut db = match open_mail_db(host.profile_dir()) {
         Ok(c) => c,
         Err(err) => return err,
     };
@@ -2077,7 +2185,7 @@ pub fn list_from_network(host: &mut dyn SpokeHost, payload: &Value) -> Value {
 
     if is_online() {
         let sync_res = if account.mail_transport == "gmail_api" {
-            sync_gmail_folder(host, &db, &account, folder_id)
+            sync_gmail_folder(host, &mut db, &account, folder_id)
         } else {
             sync_imap_folder(host, &db, &account, folder_id)
         };
@@ -2097,9 +2205,26 @@ pub fn list_from_network(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     ok(list_from_cache(&db, account_id, folder_id, limit, offset))
 }
 
+struct OwnedSyncedRow {
+    id: String,
+    gid: String,
+    uid: i64,
+    uid_validity: i64,
+    thread_id: String,
+    rfc_id: Option<String>,
+    subject: String,
+    snippet: String,
+    from_addr: String,
+    bare_from: String,
+    to_json: String,
+    date_iso: String,
+    list_sort_ts: i64,
+    unread: bool,
+}
+
 fn sync_gmail_folder(
     host: &mut dyn SpokeHost,
-    db: &rusqlite::Connection,
+    db: &mut rusqlite::Connection,
     account: &AccountRecord,
     folder_id: &str,
 ) -> Result<(), String> {
@@ -2108,8 +2233,23 @@ fn sync_gmail_folder(
     let cid = cfg.as_ref().map(|c| c.client_id.as_str());
     let (key, blob_opt) = select_secret_key(host, account, "imap", cid);
     let mut blob = blob_opt.ok_or_else(|| "Gmail credentials are unavailable.".to_owned())?;
-    blob = ensure_fresh_oauth_token(host, db, account, &key, &blob, &overrides)
-        .map_err(|_| "Gmail token refresh failed.".to_owned())?;
+    let is_loopback = overrides
+        .gmail_port
+        .or(overrides.api_port)
+        .or(overrides.token_port)
+        .is_some();
+    let session = HttpSession::new(Duration::from_secs(15), Policy::none(), !is_loopback)
+        .map_err(|_| "HTTP client error.".to_owned())?;
+    blob = ensure_fresh_oauth_token_with_session(
+        host,
+        db,
+        account,
+        &key,
+        &blob,
+        &overrides,
+        Some(&session),
+    )
+    .map_err(|_| "Gmail token refresh failed.".to_owned())?;
 
     let base = if let Some(port) = overrides.gmail_port.or(overrides.api_port) {
         format!("http://127.0.0.1:{port}/gmail/v1/users/me")
@@ -2122,14 +2262,9 @@ fn sync_gmail_folder(
         .and_then(|f| f.provider_id)
         .unwrap_or_else(|| folder_id.to_owned());
 
-    let rt = tokio_rt().map_err(|_| "Runtime error.".to_owned())?;
     let list_url = format!("{base}/messages?labelIds={label_id}&maxResults=25");
-    let list_json: Value = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| "HTTP client error.".to_owned())?;
+    let details: Vec<(String, Value)> = session.block_on(async {
+        let client = session.client();
         let resp = client
             .get(&list_url)
             .bearer_auth(&blob.access_token)
@@ -2145,104 +2280,124 @@ fn sync_gmail_folder(
         let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
             .await
             .map_err(|_| "Gmail message list response exceeded size limit.".to_owned())?;
-        serde_json::from_str::<Value>(&txt)
-            .map_err(|_| "Gmail returned invalid message list JSON.".to_owned())
-    })?;
-
-    let msgs = list_json["messages"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for item in msgs {
-        let Some(gid) = item["id"].as_str().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let detail_url = format!("{base}/messages/{gid}?format=metadata");
-        let detail: Value = match rt.block_on(async {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .redirect(Policy::none())
-                .build()
-                .ok()?;
-            let resp = client
+        let list_json = serde_json::from_str::<Value>(&txt)
+            .map_err(|_| "Gmail returned invalid message list JSON.".to_owned())?;
+        let msgs = list_json["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut fetched = Vec::with_capacity(msgs.len());
+        for item in msgs {
+            let Some(gid) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let detail_url = format!("{base}/messages/{gid}?format=metadata");
+            let Ok(resp) = client
                 .get(&detail_url)
                 .bearer_auth(&blob.access_token)
                 .send()
                 .await
-                .ok()?;
+            else {
+                continue;
+            };
             if !resp.status().is_success() {
-                return None;
+                continue;
             }
-            let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES).await.ok()?;
-            serde_json::from_str::<Value>(&txt).ok()
-        }) {
-            Some(d) => d,
-            None => continue,
-        };
-        let headers = detail["payload"]["headers"].as_array();
-        let header = |name: &str| -> String {
-            headers
-                .and_then(|arr| {
-                    arr.iter().find(|h| {
-                        h["name"]
-                            .as_str()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            let Ok(txt) = read_bounded_text(resp, MAX_HTTP_BODY_BYTES).await else {
+                continue;
+            };
+            if let Ok(detail) = serde_json::from_str::<Value>(&txt) {
+                fetched.push((gid.to_owned(), detail));
+            }
+        }
+        Ok(fetched)
+    })?;
+
+    let uid_validity = account.gmail_generation.unwrap_or(1);
+    let rows: Vec<OwnedSyncedRow> = details
+        .into_iter()
+        .map(|(gid, detail)| {
+            let headers = detail["payload"]["headers"].as_array();
+            let header = |name: &str| -> String {
+                headers
+                    .and_then(|arr| {
+                        arr.iter().find(|h| {
+                            h["name"]
+                                .as_str()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        })
                     })
-                })
-                .and_then(|h| h["value"].as_str())
-                .unwrap_or("")
-                .to_owned()
-        };
-        let subject = header("Subject");
-        let from_addr = header("From");
-        let to_addr = header("To");
-        let rfc_id = header("Message-ID");
-        let snippet = detail["snippet"].as_str().unwrap_or("").to_owned();
-        let thread_id = detail["threadId"].as_str().unwrap_or(gid).to_owned();
-        let ts = detail["internalDate"]
-            .as_str()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or_else(|| effective_now_ms(&overrides));
-        let unread = detail["labelIds"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|l| l.as_str() == Some("UNREAD")));
-        let bare_from = bare_address(&from_addr);
-        let to_json = serde_json::to_string(&if to_addr.is_empty() {
-            Vec::<String>::new()
-        } else {
-            vec![to_addr]
-        })
-        .unwrap_or_else(|_| "[]".into());
-        let date_iso = now_iso_utc(ts);
-        let row_id = format!("{}:{gid}", account.id);
-        let _ = upsert_synced_message(
-            db,
-            &SyncedMessage {
-                id: &row_id,
-                account_id: &account.id,
-                folder_path: folder_id,
+                    .and_then(|h| h["value"].as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let subject = header("Subject");
+            let from_addr = header("From");
+            let to_addr = header("To");
+            let rfc_id = header("Message-ID");
+            let snippet = detail["snippet"].as_str().unwrap_or("").to_owned();
+            let thread_id = detail["threadId"].as_str().unwrap_or(&gid).to_owned();
+            let ts = detail["internalDate"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or_else(|| effective_now_ms(&overrides));
+            let unread = detail["labelIds"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|l| l.as_str() == Some("UNREAD")));
+            let bare_from = bare_address(&from_addr);
+            let to_json = serde_json::to_string(&if to_addr.is_empty() {
+                Vec::<String>::new()
+            } else {
+                vec![to_addr]
+            })
+            .unwrap_or_else(|_| "[]".into());
+            let date_iso = now_iso_utc(ts);
+            let row_id = format!("{}:{gid}", account.id);
+            OwnedSyncedRow {
+                id: row_id,
+                gid,
                 uid: ts.abs() % 1_000_000_000,
-                uid_validity: account.gmail_generation.unwrap_or(1),
-                thread_id: &thread_id,
-                rfc_message_id: if rfc_id.is_empty() {
-                    None
-                } else {
-                    Some(&rfc_id)
-                },
-                subject: &subject,
-                snippet: &snippet,
-                from_addr: &from_addr,
-                from_address: &bare_from,
-                from_display_name: "",
-                to_json: &to_json,
-                date_iso: &date_iso,
+                uid_validity,
+                thread_id,
+                rfc_id: (!rfc_id.is_empty()).then_some(rfc_id),
+                subject,
+                snippet,
+                from_addr,
+                bare_from,
+                to_json,
+                date_iso,
                 list_sort_ts: ts,
                 unread,
-                text_body: Some(&snippet),
-                gmail_id: Some(gid),
-            },
-        );
-    }
+            }
+        })
+        .collect();
+
+    let batch: Vec<SyncedMessage<'_>> = rows
+        .iter()
+        .map(|row| SyncedMessage {
+            id: &row.id,
+            account_id: &account.id,
+            folder_path: folder_id,
+            uid: row.uid,
+            uid_validity: row.uid_validity,
+            thread_id: &row.thread_id,
+            rfc_message_id: row.rfc_id.as_deref(),
+            subject: &row.subject,
+            snippet: &row.snippet,
+            from_addr: &row.from_addr,
+            from_address: &row.bare_from,
+            from_display_name: "",
+            to_json: &row.to_json,
+            date_iso: &row.date_iso,
+            list_sort_ts: row.list_sort_ts,
+            unread: row.unread,
+            text_body: Some(&row.snippet),
+            gmail_id: Some(&row.gid),
+        })
+        .collect();
+
+    upsert_synced_messages_batch(db, &batch)
+        .map_err(|_| "Could not persist synced messages.".to_owned())?;
     Ok(())
 }
 
@@ -2655,7 +2810,25 @@ fn send_via_gmail(
             message: "Gmail credentials are unavailable.".to_owned(),
         };
     };
-    blob = match ensure_fresh_oauth_token(host, db, account, &key, &blob, overrides) {
+    let is_loopback = overrides
+        .gmail_port
+        .or(overrides.api_port)
+        .or(overrides.token_port)
+        .is_some();
+    let Ok(session) = HttpSession::new(Duration::from_secs(20), Policy::none(), !is_loopback) else {
+        return SendOutcome::FailedPreSend {
+            message: "Runtime unavailable.".to_owned(),
+        };
+    };
+    blob = match ensure_fresh_oauth_token_with_session(
+        host,
+        db,
+        account,
+        &key,
+        &blob,
+        overrides,
+        Some(&session),
+    ) {
         Ok(b) => b,
         Err(_) => {
             return SendOutcome::FailedPreSend {
@@ -2673,22 +2846,10 @@ fn send_via_gmail(
     } else {
         "https://gmail.googleapis.com/gmail/v1/users/me/messages/send".to_owned()
     };
-    let rt = match tokio_rt() {
-        Ok(r) => r,
-        Err(_) => {
-            return SendOutcome::FailedPreSend {
-                message: "Runtime unavailable.".to_owned(),
-            }
-        }
-    };
     let body_str = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_owned());
-    let resp = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| false)?;
-        client
+    let resp = session.block_on(async {
+        session
+            .client()
             .post(&url)
             .bearer_auth(&blob.access_token)
             .header("content-type", "application/json")
@@ -2706,7 +2867,7 @@ fn send_via_gmail(
         },
         Ok(r) => {
             let status = r.status().as_u16();
-            let text = rt
+            let text = session
                 .block_on(read_bounded_text(r, MAX_HTTP_BODY_BYTES))
                 .unwrap_or_default();
             if !(200..300).contains(&status) {

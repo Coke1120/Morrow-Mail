@@ -534,16 +534,44 @@ test('main-shell startup overlaps independent reads and presents the first list 
     loadScheduled = async () => {};
   `);
   const booted = f.ui.run('boot()');
-  assert.deepEqual(events, [version, theme, accent, body, sync]);
+  assert.deepEqual(events, [version, theme, accent, body, sync, 'preferences', 'reading-layout', 'columns']);
   pending.get(version)('1.0.0');
   await settle();
   assert.equal(events.at(-1), updater);
   assert.equal(f.ui.run('appVersion'), '1.0.0');
-  assert.equal(events.includes('preferences'), false);
+  assert.equal(events.includes('configured-list'), false);
   f.ui.run("rememberSyncStatus({state:'syncing', accountId:'current'})");
   for (const channel of [theme, accent, body, updater]) pending.get(channel)(null);
   pending.get(sync)({ state: 'done', accountId: 'older' });
   await booted;
-  assert.deepEqual(events.slice(-4), ['preferences', 'reading-layout', 'columns', 'configured-list']);
+  assert.equal(events.at(-1), 'configured-list');
   assert.equal(f.ui.run('state.sync.accountId'), 'current');
+});
+
+test('boot isolates non-critical loader failures with Promise.allSettled so the mailbox list still opens', async t => {
+  const f = uiFixture(t);
+  const events = [];
+  f.window.morrow.invoke = async (channel) => {
+    if (channel === 'morrow:configGetCompactMessageList') return true;
+    if (channel === 'morrow:configGetAccent') throw new Error('Synthetic accent failure');
+    return null;
+  };
+  f.ui.context.bootEvents = events;
+  f.ui.run(`
+    wire = () => {};
+    watchMailListDates = () => {};
+    setNavCollapsed = () => {};
+    watchNetwork = () => {};
+    call = async () => null;
+    loadPresets = async () => { throw new Error('Synthetic preset failure'); };
+    loadOauthStatus = async () => {};
+    loadMailView = async () => { bootEvents.push('reading-layout'); };
+    loadMailColumnOrder = async () => { bootEvents.push('columns'); };
+    loadAccounts = async () => { bootEvents.push(state.prefs.compactList ? 'configured-list' : 'default-list'); };
+    onMailNotificationClick = applyFeaturesHash = startSetupGuide = async () => {};
+    loadScheduled = async () => {};
+  `);
+  await f.ui.run('boot()');
+  assert.equal(f.ui.run('state.prefs.compactList'), true);
+  assert.equal(events.at(-1), 'configured-list');
 });
