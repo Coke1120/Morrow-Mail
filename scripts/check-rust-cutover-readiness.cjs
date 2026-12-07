@@ -243,7 +243,7 @@ function checkFrontendAssetsAndNotices(load = readText, fileExists = isRegularFi
 
   // Verify macOS and Windows dev packaging carry notices and bundle zero-Node morrow-mcp-native.
   const macPack = load("rust/desktop-macos/package-dev.js");
-  for (const required of ["THIRD_PARTY_NOTICES.md", "copyCrateLicenses", "COPYRIGHT-library.html", "morrow-mcp-native"]) {
+  for (const required of ["THIRD_PARTY_NOTICES.md", "copyCrateLicenses", "copyRustStandardLibraryNotices", "morrow-mcp-native"]) {
     assert.ok(macPack.includes(required), `rust/desktop-macos/package-dev.js omits notice or native MCP step: ${required}`);
   }
   assert.doesNotMatch(macPack, /\b(?:morrow-mcp\.cjs|morrow-mcp-initialize)\b/,

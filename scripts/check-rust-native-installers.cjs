@@ -9,6 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
 const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
+const { copyRustStandardLibraryNotices } = require("./rust-crate-licenses");
 const {
   APP_BUNDLE_NAME,
   APP_ID,
@@ -263,6 +264,68 @@ function runNegativeSelfTests() {
     fs.unlinkSync(regularOauth);
     fs.symlinkSync(outsideSecret, regularOauth);
     assert.throws(() => stageOptionalGoogleOauth(fakeRepo, fakeRes), /regular non-symlink file/);
+
+    // Rust stdlib notice fallback & candidate-path regression checks (simulating macos-15 without rust-docs).
+    const rustupSysroot = path.join(scratch, "sysroot-rustup");
+    const rustupDocs = path.join(rustupSysroot, "share", "doc", "rust");
+    fs.mkdirSync(path.join(rustupDocs, "licenses"), { recursive: true });
+    fs.writeFileSync(path.join(rustupDocs, "COPYRIGHT-library.html"), "<html>Rust Standard Library Apache 2.0 MIT</html>", "utf8");
+    fs.writeFileSync(path.join(rustupDocs, "licenses", "MIT.txt"), "MIT License", "utf8");
+    const rustupDest = path.join(scratch, "out-rustup");
+    let rustupCalls = 0;
+    const rustupRes = copyRustStandardLibraryNotices(ROOT, rustupDest, {
+      run: (cmd, args) => {
+        if (cmd === "rustc" && args[0] === "--print" && args[1] === "sysroot") return `${rustupSysroot}\n`;
+        rustupCalls += 1;
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    });
+    assert.equal(rustupRes.mode, "toolchain");
+    assert.equal(rustupCalls, 0);
+    assert.ok(fs.readFileSync(path.join(rustupDest, "COPYRIGHT-library.html"), "utf8").includes("Rust Standard Library"));
+    assert.equal(fs.readFileSync(path.join(rustupDest, "licenses", "MIT.txt"), "utf8"), "MIT License");
+
+    const minimalSysroot = path.join(scratch, "sysroot-minimal");
+    fs.mkdirSync(minimalSysroot, { recursive: true });
+    const minimalDest = path.join(scratch, "out-minimal");
+    let addDocsAttempted = 0;
+    const minimalRes = copyRustStandardLibraryNotices(ROOT, minimalDest, {
+      run: (cmd, args) => {
+        if (cmd === "rustc" && args[0] === "--print" && args[1] === "sysroot") return `${minimalSysroot}\n`;
+        if (cmd === "rustup" && args[0] === "component" && args[1] === "add" && args[2] === "rust-docs") {
+          addDocsAttempted += 1;
+          throw new Error("rustup offline in test");
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    });
+    assert.equal(minimalRes.mode, "fallback");
+    assert.equal(addDocsAttempted, 1);
+    const fallbackHtml = fs.readFileSync(path.join(minimalDest, "COPYRIGHT-library.html"), "utf8");
+    assert.match(fallbackHtml, /Rust Standard Library/);
+    assert.match(fallbackHtml, /Apache License, Version 2\.0/);
+    assert.match(fallbackHtml, /\bMIT\b/);
+    assert.equal(fallbackHtml.includes("Leo Ho"), false, "Rust stdlib fallback notice must not misattribute Leo Ho copyright");
+    const fallbackApache = fs.readFileSync(path.join(minimalDest, "licenses", "Apache-2.0.txt"), "utf8");
+    const fallbackMit = fs.readFileSync(path.join(minimalDest, "licenses", "MIT.txt"), "utf8");
+    assert.match(fallbackApache, /Apache License/);
+    assert.match(fallbackMit, /The Rust Project Developers/);
+
+    const partialSysroot = path.join(scratch, "sysroot-partial");
+    const partialDocs = path.join(partialSysroot, "share", "doc", "rust");
+    fs.mkdirSync(partialDocs, { recursive: true });
+    fs.writeFileSync(path.join(partialDocs, "COPYRIGHT"), "Copyright The Rust Project Developers", "utf8");
+    fs.writeFileSync(path.join(partialDocs, "LICENSE-MIT"), "MIT License (Rust)", "utf8");
+    const partialDest = path.join(scratch, "out-partial");
+    const partialRes = copyRustStandardLibraryNotices(ROOT, partialDest, {
+      tryInstallRustDocs: false,
+      run: () => `${partialSysroot}\n`,
+    });
+    assert.equal(partialRes.mode, "fallback");
+    assert.deepEqual(partialRes.copiedToolchainFiles.sort(), ["COPYRIGHT", "LICENSE-MIT"]);
+    assert.equal(fs.readFileSync(path.join(partialDest, "licenses", "COPYRIGHT"), "utf8"), "Copyright The Rust Project Developers");
+    assert.equal(fs.readFileSync(path.join(partialDest, "licenses", "LICENSE-MIT"), "utf8"), "MIT License (Rust)");
+    assert.ok(fs.readFileSync(path.join(partialDest, "COPYRIGHT-library.html"), "utf8").includes("COPYRIGHT"));
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }

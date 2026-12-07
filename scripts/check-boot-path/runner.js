@@ -32,12 +32,22 @@ const shards = {
   },
 };
 
-function runShard(name) {
+const compositeShards = {
+  "boot-startup": ["startup", "boot"],
+};
+
+function isRustCheck(file) {
+  return path.basename(file).toLowerCase().includes("rust");
+}
+
+function runShard(name, { rustOnly = false } = {}) {
   const started = Date.now();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-" + name + "-"));
   const env = { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp };
+  const filterByRust = rustOnly && name !== "boot";
   try {
     shards[name]((file, timeout = 30_000, args = []) => {
+      if (filterByRust && !isRustCheck(file)) return;
       const start = Date.now();
       const result = spawnSync(process.execPath, [path.join(scripts, file), ...args], {
         env, timeout, stdio: "inherit",
@@ -54,19 +64,42 @@ function runShard(name) {
   console.log(`boot-shard-ok ${name} (${Date.now() - started} ms)`);
 }
 
-function runShards(args) {
-  const names = Object.keys(shards);
-  if (args.length) {
-    if (args.length !== 2 || args[0] !== "--shard" || !names.includes(args[1])) {
-      throw new Error(`Usage: node scripts/check-boot-path.js [--shard ${names.join("|")}]`);
+function parseArgs(args) {
+  const shardNames = [...Object.keys(shards), ...Object.keys(compositeShards)];
+  const usage = `Usage: node scripts/check-boot-path.js [--shard ${shardNames.join("|")}] [--rust-only]`;
+  let shard = null;
+  let rustOnly = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--rust-only") {
+      rustOnly = true;
+    } else if (arg === "--shard") {
+      if (shard !== null || i + 1 >= args.length) throw new Error(usage);
+      shard = args[++i];
+      if (!shardNames.includes(shard)) throw new Error(usage);
+    } else {
+      throw new Error(usage);
     }
-    runShard(args[1]);
+  }
+  return { shard, rustOnly };
+}
+
+function runShards(args) {
+  const { shard, rustOnly } = parseArgs(args);
+  if (shard) {
+    if (Object.hasOwn(compositeShards, shard)) {
+      const started = Date.now();
+      for (const part of compositeShards[shard]) runShard(part, { rustOnly });
+      console.log(`boot-shard-ok ${shard} (${Date.now() - started} ms)`);
+      return;
+    }
+    runShard(shard, { rustOnly });
     return;
   }
   // On a single checkout, fixtures using port 47831 or the repository OAuth
   // resource must not overlap. CI gives each shard its own checkout and VM.
-  for (const name of names) runShard(name);
+  for (const name of Object.keys(shards)) runShard(name, { rustOnly });
   console.log("ui-path-ok");
 }
 
-module.exports = { runShards };
+module.exports = { runShards, parseArgs, isRustCheck };

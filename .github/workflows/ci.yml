@@ -13,23 +13,140 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: Ubuntu / ${{ matrix.shard }}
+  changes:
+    name: Classify changes
     runs-on: ubuntu-latest
-    strategy: &shards
-      fail-fast: false
-      matrix:
-        shard: [mailbox, startup, integration, boot]
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      windows_full: ${{ steps.classify.outputs.windows_full }}
+      windows_boot: ${{ steps.classify.outputs.windows_boot }}
+      windows_shards: ${{ steps.classify.outputs.windows_shards }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        shell: bash
+        run: |
+          set -euo pipefail
+          write_outputs() {
+            {
+              echo "docs_only=$1"
+              echo "windows_full=$2"
+              echo "windows_boot=$3"
+              echo "windows_shards=$4"
+            } >> "$GITHUB_OUTPUT"
+            echo "Classification: docs_only=$1 windows_full=$2 windows_boot=$3 windows_shards=$4" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ github.base_ref }}" = "main" ]; then
+            write_outputs false true true '["mailbox","startup","integration","boot"]'
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$BASE_SHA" ]; then
+            write_outputs false true true '["mailbox","startup","integration","boot"]'
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${{ github.base_ref }}" || git fetch --no-tags origin "$BASE_SHA" || true
+          fi
+
+          if ! CHANGED=$(git diff --name-only "${BASE_SHA}...HEAD"); then
+            write_outputs false true true '["mailbox","startup","integration","boot"]'
+            exit 0
+          fi
+
+          docs_only=true
+          windows_full=false
+          windows_boot=false
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              docs/*|*.md|.agents/*|.cursor/*|skills-lock.json|.env.example)
+                ;;
+              renderer/*|shared/*)
+                docs_only=false
+                windows_boot=true
+                ;;
+              *)
+                docs_only=false
+                windows_full=true
+                windows_boot=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          if [ "$windows_full" = true ]; then
+            write_outputs false true true '["mailbox","startup","integration","boot"]'
+          elif [ "$docs_only" = true ]; then
+            write_outputs true false false '["boot"]'
+          else
+            write_outputs false false true '["boot"]'
+          fi
+
+  docs-check:
+    name: Ubuntu / docs-check
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
       - run: npm ci
-      - if: matrix.shard == 'boot'
+      - run: |
+          node scripts/check-boot-path.js --inline-checks
+          node scripts/check-bake-google-oauth.js
+          node scripts/check-changelog.js
+          node scripts/check-project-license.js
+          node scripts/check-release-publication.js
+          node scripts/check-unread-hold.js
+          node scripts/check-agent-safety-review.js
+          node scripts/check-google-oauth-default-ui.js
+          node scripts/check-rust-security-invariants.cjs
+          node scripts/check-rust-cutover-readiness.cjs
+          node scripts/check-rust-packaging-audit.cjs
+
+  check:
+    name: Ubuntu / ${{ matrix.shard }}
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [mailbox, integration, boot-startup]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-reg-${{ hashFiles('rust/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-reg-
+      - if: matrix.shard == 'boot-startup'
         run: |
           shopt -s nullglob globstar
           files=(shared/**/*.js scripts/*.js scripts/check-boot-path/*.js)
@@ -39,38 +156,70 @@ jobs:
 
   windows-check:
     name: Windows / ${{ matrix.shard }}
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.windows_full == 'true' || needs.changes.outputs.windows_boot == 'true')
     runs-on: windows-2022
-    strategy: *shards
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.changes.outputs.windows_shards || '["boot"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
       - run: npm ci
-      - run: npm run check -- --shard ${{ matrix.shard }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-reg-${{ hashFiles('rust/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-reg-
+      - if: matrix.shard == 'boot'
+        run: npm run check -- --shard boot
+      - if: matrix.shard != 'boot'
+        run: npm run check -- --shard ${{ matrix.shard }} --rust-only
 
   # Keep the existing required check names. Each depends only on its own OS.
   ubuntu-result:
     name: check
-    needs: check
+    needs: [changes, docs-check, check]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require every Ubuntu shard to pass
+      - name: Require applicable Ubuntu checks to pass
         run: |
+          echo "Changes: ${{ needs.changes.result }} (docs_only=${{ needs.changes.outputs.docs_only }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "Docs check: ${{ needs.docs-check.result }}" >> "$GITHUB_STEP_SUMMARY"
           echo "Ubuntu shards: ${{ needs.check.result }}" >> "$GITHUB_STEP_SUMMARY"
-          test "${{ needs.check.result }}" = success
+          test "${{ needs.changes.result }}" = success
+          if [ "${{ needs.changes.outputs.docs_only }}" = true ]; then
+            test "${{ needs.docs-check.result }}" = success
+          else
+            test "${{ needs.check.result }}" = success
+          fi
 
   windows-result:
     name: windows-check
-    needs: windows-check
+    needs: [changes, docs-check, windows-check]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require every Windows shard to pass
+      - name: Require applicable Windows checks to pass
         run: |
+          echo "Changes: ${{ needs.changes.result }} (docs_only=${{ needs.changes.outputs.docs_only }}, windows_full=${{ needs.changes.outputs.windows_full }}, windows_boot=${{ needs.changes.outputs.windows_boot }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "Docs check: ${{ needs.docs-check.result }}" >> "$GITHUB_STEP_SUMMARY"
           echo "Windows shards: ${{ needs.windows-check.result }}" >> "$GITHUB_STEP_SUMMARY"
-          test "${{ needs.windows-check.result }}" = success
+          test "${{ needs.changes.result }}" = success
+          if [ "${{ needs.changes.outputs.docs_only }}" = true ]; then
+            test "${{ needs.docs-check.result }}" = success
+          else
+            test "${{ needs.windows-check.result }}" = success
+          fi
