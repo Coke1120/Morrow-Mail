@@ -536,14 +536,15 @@ fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
         );
     }
 
-    // Closed port -> unreachable
+    // Closed port -> unreachable (Windows loopback TCP retries SYN over ~1-2s before WSAECONNREFUSED)
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let closed_port = listener.local_addr().unwrap().port();
     drop(listener);
+    let closed_port_timeout_ms = if cfg!(windows) { 5_000 } else { 500 };
     assert_eq!(
         host.probe_https_get(
             &format!("https://127.0.0.1:{closed_port}/api/bot/v1/call"),
-            500,
+            closed_port_timeout_ms,
             8192
         ),
         HttpsProbeTransport::Failed {
@@ -559,6 +560,9 @@ fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
             let mut buf = [0u8; 256];
             let _ = stream.read(&mut buf);
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = stream.flush();
+            // Let the TLS client read the plaintext rejection before Winsock sends RST on drop.
+            std::thread::sleep(Duration::from_millis(100));
         }
     });
     assert_eq!(

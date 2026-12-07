@@ -5,7 +5,8 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Database = require("better-sqlite3");
+const Database = require("./fixtures/rust-parity/sqlite-db");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { Persistence } = require("./fixtures/rust-parity/morrowj1");
 const {
   SEARCH_DOCS,
@@ -30,9 +31,9 @@ function success(result) {
 }
 function binary() {
   const manifest = path.resolve(__dirname, "../rust/sqlite-fts/Cargo.toml");
-  const output = success(run("cargo", [
+  const output = success(spawnCargo([
     "build", "--release", "--locked", "--manifest-path", manifest, "--example", "parity", "--message-format=json",
-  ]));
+  ], { encoding: "utf8", timeout: 120_000 }));
   const artifact = output.trim().split("\n").map(JSON.parse)
     .find(event => event.reason === "compiler-artifact" && event.target.name === "parity" && event.executable);
   assert.ok(artifact, "Cargo did not report the parity executable");

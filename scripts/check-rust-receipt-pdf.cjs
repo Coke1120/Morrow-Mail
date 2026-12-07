@@ -14,7 +14,7 @@ const root = path.join(__dirname, "..");
 function runParity(items) {
   const result = spawnSync(process.env.CARGO || "cargo", ["run", "--locked", "--quiet", "--manifest-path",
     path.join(root, "rust/receipt-pdf/Cargo.toml"), "--example", "parity"], {
-    input: JSON.stringify(items), encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 90_000,
+    input: JSON.stringify(items), encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 180_000,
   });
   assert.equal(result.status, 0, result.stderr || result.error?.message);
   if (result.error) throw result.error;

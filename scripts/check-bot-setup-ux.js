@@ -36,25 +36,24 @@ function run() {
   assert.equal($('bot-add-client').open, false, 'existing clients start with setup collapsed');
   assert.equal($('bot-enabled').disabled, false, 'existing local grant can still enable listener');
   const html = fs.readFileSync(require.resolve('../renderer/index.html'), 'utf8');
-  const { parseDocument, DomUtils } = require('htmlparser2');
-  const doc = parseDocument(html);
+  const { JSDOM } = require('jsdom');
+  const doc = new JSDOM(html).window.document;
   for (const id of ['bot-grants','bot-enabled','bot-serve-host','bot-mint','bot-caps','bot-expiry','bot-install']) {
-    assert.equal(DomUtils.findAll(n => n.attribs?.id === id, doc.children).length, 1, id + ' preserved exactly once');
+    assert.equal(doc.querySelectorAll(`#${id}`).length, 1, id + ' preserved exactly once');
   }
-  const advanced = DomUtils.findOne(n => n.attribs?.id === 'bot-advanced', doc.children);
-  assert.equal(DomUtils.findAll(n => ['bot-grants','bot-serve-host'].includes(n.attribs?.id), advanced.children).length, 0);
-  assert.match(DomUtils.textContent(advanced), /Same-computer bots/);
-  const botSection = DomUtils.findOne(n => n.attribs?.id === 'settings-bot', doc.children);
-  const steps = DomUtils.findAll(n => n.attribs?.['data-bot-section'], botSection.children)
-    .map(n => n.attribs['data-bot-section']);
+  const advanced = doc.getElementById('bot-advanced');
+  assert.equal(advanced.querySelectorAll('#bot-grants,#bot-serve-host').length, 0);
+  assert.match(advanced.textContent, /Same-computer bots/);
+  const botSection = doc.getElementById('settings-bot');
+  const steps = [...botSection.querySelectorAll('[data-bot-section]')].map(n => n.getAttribute('data-bot-section'));
   assert.deepEqual(steps, ['grants','local','agent','tailscale','activity'], 'MCP follows local access; compatibility and activity remain available');
-  const activity = DomUtils.findOne(n => n.attribs?.id === 'bot-panel-activity', doc.children);
-  const create = DomUtils.findOne(n => n.attribs?.id === 'bot-panel-grants', doc.children);
+  const activity = doc.getElementById('bot-panel-activity');
+  const create = doc.getElementById('bot-panel-grants');
   for (const id of ['bot-drafts','bot-sends','bot-audit']) {
-    assert.equal(DomUtils.findAll(n => n.attribs?.id === id, activity.children).length, 1, id + ' lives in Activity');
-    assert.equal(DomUtils.findAll(n => n.attribs?.id === id, create.children).length, 0, id + ' stays out of setup');
+    assert.equal(activity.querySelectorAll(`#${id}`).length, 1, id + ' lives in Activity');
+    assert.equal(create.querySelectorAll(`#${id}`).length, 0, id + ' stays out of setup');
   }
-  const botText = DomUtils.textContent(botSection);
+  const botText = botSection.textContent;
   for (const old of ['Create access grant','Agent setup','Client name','Recent bridge activity','Bot grants']) {
     assert.equal(botText.includes(old), false, old + ' removed');
   }

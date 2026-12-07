@@ -70,10 +70,32 @@ function checkManifestInventoryAndScripts(rustFiles, adrText, fileExists = isReg
     "Discovered rust/**/Cargo.toml manifests and ADR-rust-cutover-readiness.md ledger disagree",
   );
 
+  const RETIRED_LEGACY_SCRIPTS = new Set([
+    "check-attached-message-preview-electron.cjs",
+    "check-calendar-dates-rust.js",
+    "check-desktop-bridge-census.js",
+    "check-imap-smtp-presets-electron.cjs",
+    "check-inbox-rules-rust.js",
+    "check-local-folder-list-rust.cjs",
+    "check-local-import-electron.cjs",
+    "check-mbox-export-electron.cjs",
+    "check-mbox-import-host.js",
+    "check-mbox-rust.js",
+    "check-mcp.js",
+    "check-signed-update-manifest.js",
+    "check-startup-upgrade-rust.js",
+    "check-template-list-rust.cjs",
+    "check-zip-rust.js",
+  ]);
+
   const verifiedScripts = new Set();
   for (const [crateDir, scripts] of adrEntries) {
     for (const scriptName of scripts) {
       const rel = `scripts/${scriptName}`;
+      if (RETIRED_LEGACY_SCRIPTS.has(scriptName)) {
+        assert.ok(!fileExists(rel), `Retired legacy script must stay deleted: ${rel}`);
+        continue;
+      }
       assert.ok(fileExists(rel), `Missing paired check script ${rel} for ${crateDir}`);
       verifiedScripts.add(rel);
     }
@@ -93,9 +115,6 @@ function checkManifestInventoryAndScripts(rustFiles, adrText, fileExists = isReg
     "scripts/bundle-notices.js",
     "scripts/bundle-mcp.js",
     "scripts/rust-crate-licenses.js",
-    "scripts/after-pack.js",
-    "scripts/stage-rust-helpers-windows.js",
-    "scripts/sign-macos.js",
     "scripts/verify-release-macos.js",
   ];
   for (const rel of requiredInfraScripts) {
@@ -140,35 +159,39 @@ function checkCargoMetadata(manifests, rustFiles) {
 function checkFrontendAssetsAndNotices(load = readText, fileExists = isRegularFile) {
   const pkg = JSON.parse(load("package.json"));
   assert.equal(pkg.scripts.start, "node scripts/start-rust.js", "package.json start must default to native Rust");
-  assert.equal(pkg.scripts["start:electron"], "electron .", "package.json must retain start:electron fallback");
   assert.equal(pkg.scripts["dist:mac"], "node scripts/pack-native-macos.js", "package.json dist:mac must default to native Rust");
   assert.equal(pkg.scripts["dist:win"], "node scripts/pack-native-windows.js", "package.json dist:win must default to native Rust");
   assert.equal(pkg.scripts["dist:unsigned"], "node scripts/pack-native-macos.js", "package.json dist:unsigned must default to native Rust");
-  for (const [key, expected] of [
-    ["pack:electron", "electron-builder --dir"],
-    ["dist:electron", "electron-builder"],
-    ["dist:electron:mac", "electron-builder --mac dir zip"],
-    ["predist:electron:win", "node scripts/stage-rust-helpers-windows.js"],
-    ["dist:electron:win", "electron-builder --win nsis portable --x64"],
+  assert.equal(fs.existsSync(path.join(root, "host")), false, "Legacy host/ directory must stay retired");
+  assert.equal(Object.hasOwn(pkg, "main"), false, "package.json must not define legacy main entrypoint");
+  assert.equal(Object.hasOwn(pkg, "build"), false, "package.json must not retain electron-builder build config");
+  for (const retiredScript of [
+    "start:electron", "pack:electron", "pack:calendar-rust",
+    "dist:electron", "dist:electron:mac", "predist:electron:win", "dist:electron:win", "publish:github",
   ]) {
-    assert.equal(pkg.scripts[key], expected, `package.json must retain Electron fallback ${key}`);
+    assert.equal(Object.hasOwn(pkg.scripts, retiredScript), false, `package.json must not retain retired script ${retiredScript}`);
   }
   const lock = JSON.parse(load("package-lock.json"));
+  for (const retiredPkg of [
+    "electron", "electron-builder", "electron-updater", "better-sqlite3",
+    "imapflow", "nodemailer", "mailparser", "mailauth", "libmime",
+    "@zone-eu/mailsplit", "htmlparser2", "jose", "sql.js",
+    "@ui-sdk/core", "@ui-sdk/web", "ajv-formats",
+  ]) {
+    assert.equal(Boolean(pkg.dependencies?.[retiredPkg] || pkg.devDependencies?.[retiredPkg]), false,
+      `package.json must not depend on retired package ${retiredPkg}`);
+    assert.equal(Object.hasOwn(lock.packages, `node_modules/${retiredPkg}`), false,
+      `package-lock.json must not retain retired package ${retiredPkg}`);
+  }
   assert.equal(pkg.license, "Apache-2.0", "package.json license must remain Apache-2.0");
   assert.equal(lock.packages[""].license, "Apache-2.0", "package-lock root license must remain Apache-2.0");
 
   for (const noticeFile of ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
     assert.ok(fileExists(noticeFile) && load(noticeFile).trim().length > 0, `Missing/empty root notice: ${noticeFile}`);
-    assert.ok(pkg.build.files.includes(noticeFile), `package.json build.files omits ${noticeFile}`);
-  }
-  for (const [src, dst] of [["LICENSE", "LICENSE.electron.txt"], ["LICENSES.chromium.html", "LICENSES.chromium.html"]]) {
-    assert.ok(
-      pkg.build.extraResources.some((item) => item.from === `node_modules/electron/dist/${src}` && item.to === `licenses/${dst}`),
-      `package.json extraResources must retain ${dst}`,
-    );
   }
 
   const notices = load("THIRD_PARTY_NOTICES.md");
+  assert.ok(!notices.includes("LICENSE.electron.txt"), "THIRD_PARTY_NOTICES.md must not claim Electron notices are bundled");
   const indexHtml = load("renderer/index.html");
   const receiptHtml = load("renderer/receipt-pdf-preview.html");
   assert.ok(indexHtml.includes("./motion.bundle.js"), "renderer/index.html must load ./motion.bundle.js");
@@ -306,8 +329,20 @@ function runSelfTests(rustFiles, adrText) {
     /Orphan Rust source/,
   );
   assert.throws(
-    () => checkManifestInventoryAndScripts(rustFiles, adrText, (rel) => rel !== "scripts/check-rust-desktop-macos.cjs"),
+    () => checkManifestInventoryAndScripts(
+      rustFiles,
+      adrText,
+      (rel) => rel !== "scripts/check-rust-desktop-macos.cjs" && isRegularFile(rel),
+    ),
     /Missing paired check script/,
+  );
+  assert.throws(
+    () => checkManifestInventoryAndScripts(
+      rustFiles,
+      adrText,
+      (rel) => rel === "scripts/check-attached-message-preview-electron.cjs" || isRegularFile(rel),
+    ),
+    /Retired legacy script must stay deleted/,
   );
   assert.throws(
     () => checkFrontendAssetsAndNotices((rel) => (
@@ -373,7 +408,7 @@ function main() {
     + `${bundledNoticeCount} frontend/vendor notice targets, and zero undeclared Node/Electron runtime edges in dev launchers.`,
   );
   console.log(
-    "Rust default cutover active on rust branch (native Rust start/dist:mac/dist:win with :electron fallbacks retained; "
+    "Rust default cutover active on dev (native Rust start/dist:mac/dist:win; legacy host/ and Electron runtime retired; "
     + "dual-OS Gate A-F 10k+100k verified; real-account live OAuth and external Developer ID/SignPath signing remain tracked limits).",
   );
 }

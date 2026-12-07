@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { fixture, expected } = require("./fixtures/rust-parity/ai-assistant.json");
 
 async function run() {
@@ -27,8 +28,8 @@ async function run() {
   delete cleanEnv.MORROW_AI_MODEL;
   delete cleanEnv.MORROW_AI_API_KEY;
   delete cleanEnv.XAI_API_KEY;
-  const ipcResult = spawnSync("cargo", [
-    "test", "--offline", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests::",
+  const ipcResult = spawnCargo([
+    "test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests::",
   ], { encoding: "utf8", env: cleanEnv, timeout: 120_000 });
   assert.ifError(ipcResult.error);
   assert.equal(ipcResult.status, 0, ipcResult.stderr || ipcResult.stdout);

@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const fs = require("node:fs");
 const path = require("node:path");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
@@ -13,10 +13,7 @@ async function main() {
   const manifest = path.join(root, "rust/agent-policy/Cargo.toml");
   const args = ["run", "--locked", "--quiet", "--manifest-path", manifest, "--example", "parity"];
   const options = { input: JSON.stringify(requests), encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 120_000 };
-  let rust = spawnSync(process.env.CARGO || "cargo", [...args, "--offline"], options);
-  if (/using offline mode|attempting to make an HTTP request, but --offline/.test(rust.stderr ?? "")) {
-    rust = spawnSync(process.env.CARGO || "cargo", args, options);
-  }
+  const rust = spawnCargo(args, options);
   if (rust.error) throw rust.error;
   assert.equal(rust.status, 0, rust.stderr);
   const actual = JSON.parse(rust.stdout);
@@ -57,13 +54,12 @@ function verifyAiSetupPreloadContracts() {
 }
 
 function verifyRustIpcSpoke(manifest) {
-  const cargo = process.env.CARGO || "cargo";
   const targetDir = path.join(root, "rust/agent-policy/target");
-  const testRes = spawnSync(cargo, ["test", "--offline", "--locked", "--manifest-path", manifest, "--target-dir", targetDir], { encoding: "utf8", timeout: 120_000 });
+  const testRes = spawnCargo(["test", "--locked", "--manifest-path", manifest, "--target-dir", targetDir], { encoding: "utf8", timeout: 120_000 });
   assert.equal(testRes.status, 0, testRes.stdout + testRes.stderr);
-  const clippyRes = spawnSync(cargo, ["clippy", "--offline", "--locked", "--manifest-path", manifest, "--target-dir", targetDir, "--all-targets", "--", "-D", "warnings"], { encoding: "utf8", timeout: 120_000 });
+  const clippyRes = spawnCargo(["clippy", "--locked", "--manifest-path", manifest, "--target-dir", targetDir, "--all-targets", "--", "-D", "warnings"], { encoding: "utf8", timeout: 120_000 });
   assert.equal(clippyRes.status, 0, clippyRes.stdout + clippyRes.stderr);
-  const runtimeCheck = spawnSync(cargo, ["check", "--offline", "--locked", "--manifest-path", path.join(root, "rust/desktop-runtime/Cargo.toml"), "--target-dir", targetDir], { encoding: "utf8", timeout: 120_000 });
+  const runtimeCheck = spawnCargo(["check", "--locked", "--manifest-path", path.join(root, "rust/desktop-runtime/Cargo.toml"), "--target-dir", targetDir], { encoding: "utf8", timeout: 120_000 });
   assert.equal(runtimeCheck.status, 0, runtimeCheck.stdout + runtimeCheck.stderr);
 }
 

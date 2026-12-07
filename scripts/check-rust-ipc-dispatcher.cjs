@@ -2,6 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { once } = require("node:events");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
@@ -294,10 +295,11 @@ async function main() {
     child.stdin.end();
     assert.deepEqual(await exited, [0, null], "Rust dispatcher exit");
   }
-  const { execFileSync } = require("node:child_process");
-  execFileSync("cargo", [
-    "test", "--locked", "--offline", "--manifest-path", "rust/ipc-dispatcher/Cargo.toml",
+  const testRes = spawnCargo([
+    "test", "--locked", "--manifest-path", "rust/ipc-dispatcher/Cargo.toml",
   ], { cwd: root, stdio: "inherit" });
+  assert.ifError(testRes.error);
+  assert.equal(testRes.status, 0);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

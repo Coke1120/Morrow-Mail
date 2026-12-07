@@ -2,6 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { spawn, spawnSync } = require("node:child_process");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { readFileSync } = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -99,8 +100,8 @@ async function main() {
     assert.deepEqual(results[i], exp, `${requests[i].op} fixture ${i + 1}`);
   }
   await sec07LoopbackCase(manifest);
-  const ipcTests = spawnSync("cargo", [
-    "test", "--offline", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests",
+  const ipcTests = spawnCargo([
+    "test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests",
   ], { encoding: "utf8" });
   if (ipcTests.error) throw ipcTests.error;
   assert.equal(ipcTests.status, 0, ipcTests.stderr || ipcTests.stdout);

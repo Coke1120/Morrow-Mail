@@ -12,6 +12,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { performance } = require("node:perf_hooks");
 
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
+const Database = require("./fixtures/rust-parity/sqlite-db");
 const { Persistence } = require("./fixtures/rust-parity/morrowj1");
 const {
   SEARCH_ACCOUNT,
@@ -656,29 +658,6 @@ function createSampler(dir) {
   return createWindowsRunner(dir);
 }
 
-const nativeSqlitePath = path.join(root, "node_modules/better-sqlite3/build/Release/better_sqlite3.node");
-
-function testBetterSqlite(exe, env) {
-  return spawnSync(exe, ["-e", 'new (require("better-sqlite3"))(":memory:").close()'], {
-    cwd: root, env, timeout: 30_000, encoding: "utf8",
-  }).status === 0;
-}
-
-function copyNativeAddon(src, dest) {
-  // Unlink before copying so APFS creates a fresh inode instead of reusing stale code-signature state.
-  fs.rmSync(dest, { force: true });
-  fs.copyFileSync(src, dest);
-}
-
-function ensureNodeBetterSqlite(dir, env) {
-  if (testBetterSqlite(process.execPath, env)) return null;
-  const savedElectron = path.join(dir, "better_sqlite3.electron.node");
-  if (fs.existsSync(nativeSqlitePath)) copyNativeAddon(nativeSqlitePath, savedElectron);
-  run("Node better-sqlite3 rebuild", "npm", ["rebuild", "better-sqlite3"], { shell: isWindows, env: process.env });
-  assert.ok(testBetterSqlite(process.execPath, env), "Failed to restore Node better-sqlite3 ABI");
-  return savedElectron;
-}
-
 function hasWebView2() {
   if (!isWindows) return false;
   if (process.env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER) return true;
@@ -691,93 +670,61 @@ function hasWebView2() {
   });
 }
 
-async function desktop(dir, env, sampler, savedElectron) {
-  const electronPath = require("electron");
-  const savedHost = path.join(dir, "better_sqlite3.host.node");
-  if (fs.existsSync(nativeSqlitePath)) copyNativeAddon(nativeSqlitePath, savedHost);
-  try {
-    if (savedElectron && fs.existsSync(savedElectron)) copyNativeAddon(savedElectron, nativeSqlitePath);
-    if (!testBetterSqlite(electronPath, { ...env, ELECTRON_RUN_AS_NODE: "1" })) {
-      run("electron-builder install-app-deps", "npx", ["--no-install", "electron-builder", "install-app-deps"], {
-        shell: isWindows, env: process.env,
-      });
-    }
-    if (!testBetterSqlite(electronPath, { ...env, ELECTRON_RUN_AS_NODE: "1" })) {
-      run("@electron/rebuild better-sqlite3", "npx", ["--no-install", "@electron/rebuild", "-f", "-w", "better-sqlite3"], {
-        shell: isWindows, env: process.env,
-      });
-    }
-    run("Electron SQLite ABI (run electron-builder install-app-deps if this fails)", electronPath,
-      ["-e", 'new (require("better-sqlite3"))(":memory:").close()'], { env: { ...env, ELECTRON_RUN_AS_NODE: "1" } });
-
-    const electronRun = await sampler.sample("Electron startup", process.execPath, ["scripts/check-electron-startup.cjs"], {
-      env: { ...env, MORROW_BASELINE: "1" },
-    });
-    const electron = electronRun.stdout.toString().trim().split("\n")
-      .filter(line => line.startsWith("{")).map(line => {
-        const row = JSON.parse(line);
-        const processTreeRssBytes = (row.processes || []).reduce((sum, proc) => sum + (proc.workingSetKiB || 0) * 1024, 0);
-        return { ...row, processTreeRssBytes };
-      });
-    assert.deepEqual(electron.map(row => row.profile), ["fresh", "restart"]);
-
-    if (isWindows && !hasWebView2()) {
-      return { electron, native: { skipped: "WebView2 Evergreen Runtime unavailable" } };
-    }
-
-    const desktopCrate = isWindows ? "desktop-windows" : "desktop-macos";
-    build(desktopCrate);
-    const staged = path.join(dir, "native");
-    for (const file of ["renderer", "rust/desktop-fixture", `rust/${desktopCrate}/src/preload.js`]) {
-      const destination = path.join(staged, file);
-      fs.mkdirSync(path.dirname(destination), { recursive: true });
-      fs.cpSync(path.join(root, file), destination, { recursive: true });
-    }
-    const script = path.join(staged, "rust/desktop-fixture/smoke.js");
-    const source = fs.readFileSync(script, "utf8");
-    assert.ok(source.includes("rail.click();") && source.includes("assert(rows.map") &&
-      source.includes('return "Saved theme applied'), "Native smoke markers changed");
-    fs.writeFileSync(script, source.replace("rail.click();", "const templatesStarted = performance.now();\nrail.click();")
-      .replace("assert(rows.map", "const templatesMs = performance.now() - templatesStarted;\nassert(rows.map")
-      .replace('return "Saved theme applied', 'return `BENCH ${JSON.stringify({ didFinishEpochMs, templatesMs })}` + "; Saved theme applied')
-      .replace(/^/, "const didFinishEpochMs = performance.timeOrigin + performance.now();\n"));
-
-    const launchEpochMs = Date.now();
-    let nativeResult;
-    try {
-      const { elapsedMs, rssBytes, processTreeRssBytes, peakJobCommitBytes, diagnostics, stdout } =
-        await sampler.sample("Native WebView smoke", binary(desktopCrate), [staged, "--smoke"], { env });
-      const combined = diagnostics + "\n" + stdout.toString();
-      const metrics = JSON.parse(combined.match(/^(?:WKWebView|WebView2) BENCH (\{[^\n]+?\}); Saved theme applied/m)?.[1] || "null");
-      assert.match(combined, /Rust Templates replies=4/);
-      if (metrics) {
-        assert.ok(metrics.didFinishEpochMs > launchEpochMs && metrics.templatesMs > 0, "Missing native renderer timings");
-        nativeResult = {
-          loadMs: Math.round(metrics.didFinishEpochMs - launchEpochMs),
-          templatesMs: Math.round(metrics.templatesMs * 10) / 10,
-          elapsedMs,
-          rssBytes,
-          processTreeRssBytes,
-          ...(peakJobCommitBytes !== undefined ? { peakJobCommitBytes } : {}),
-        };
-      } else {
-        // desktop-windows embeds smoke.js via include_str! at compile time, so staged instrumentation is not injected.
-        assert.ok(isWindows && /^(?:WebView2 )?Saved theme applied/m.test(combined), "Missing native renderer timings");
-        nativeResult = {
-          elapsedMs,
-          rssBytes,
-          processTreeRssBytes,
-          ...(peakJobCommitBytes !== undefined ? { peakJobCommitBytes } : {}),
-        };
-      }
-    } catch (error) {
-      console.log(JSON.stringify({ desktop: { electron, native: { error: error.message } } }));
-      throw error;
-    }
-    return { electron, native: nativeResult };
-  } finally {
-    if (fs.existsSync(savedHost)) copyNativeAddon(savedHost, nativeSqlitePath);
+async function desktop(dir, env, sampler) {
+  if (isWindows && !hasWebView2()) {
+    return { native: { skipped: "WebView2 Evergreen Runtime unavailable" } };
   }
+
+  const desktopCrate = isWindows ? "desktop-windows" : "desktop-macos";
+  build(desktopCrate);
+  const staged = path.join(dir, "native");
+  for (const file of ["renderer", "rust/desktop-fixture", `rust/${desktopCrate}/src/preload.js`]) {
+    const destination = path.join(staged, file);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.cpSync(path.join(root, file), destination, { recursive: true });
+  }
+  const script = path.join(staged, "rust/desktop-fixture/smoke.js");
+  const source = fs.readFileSync(script, "utf8");
+  assert.ok(source.includes("rail.click();") && source.includes("assert(rows.map") &&
+    source.includes('return "Saved theme applied'), "Native smoke markers changed");
+  fs.writeFileSync(script, source.replace("rail.click();", "const templatesStarted = performance.now();\nrail.click();")
+    .replace("assert(rows.map", "const templatesMs = performance.now() - templatesStarted;\nassert(rows.map")
+    .replace('return "Saved theme applied', 'return `BENCH ${JSON.stringify({ didFinishEpochMs, templatesMs })}` + "; Saved theme applied')
+    .replace(/^/, "const didFinishEpochMs = performance.timeOrigin + performance.now();\n"));
+
+  const launchEpochMs = Date.now();
+  let nativeResult;
+  try {
+    const { elapsedMs, rssBytes, processTreeRssBytes, peakJobCommitBytes, diagnostics, stdout } =
+      await sampler.sample("Native WebView smoke", binary(desktopCrate), [staged, "--smoke"], { env });
+    const combined = diagnostics + "\n" + stdout.toString();
+    const metrics = JSON.parse(combined.match(/^(?:WKWebView|WebView2) BENCH (\{[^\n]+?\}); Saved theme applied/m)?.[1] || "null");
+    assert.match(combined, /Rust Templates replies=4/);
+    if (metrics) {
+      assert.ok(metrics.didFinishEpochMs > launchEpochMs && metrics.templatesMs > 0, "Missing native renderer timings");
+      nativeResult = {
+        loadMs: Math.round(metrics.didFinishEpochMs - launchEpochMs),
+        templatesMs: Math.round(metrics.templatesMs * 10) / 10,
+        elapsedMs,
+        rssBytes,
+        processTreeRssBytes,
+        ...(peakJobCommitBytes !== undefined ? { peakJobCommitBytes } : {}),
+      };
+    } else {
+      // desktop-windows embeds smoke.js via include_str! at compile time, so staged instrumentation is not injected.
+      assert.ok(isWindows && /^(?:WebView2 )?Saved theme applied/m.test(combined), "Missing native renderer timings");
+      nativeResult = {
+        elapsedMs,
+        rssBytes,
+        processTreeRssBytes,
+        ...(peakJobCommitBytes !== undefined ? { peakJobCommitBytes } : {}),
+      };
+    }
+  } catch (error) {
+    console.log(JSON.stringify({ desktop: { native: { error: error.message } } }));
+    throw error;
+  }
+  return { native: nativeResult };
 }
 
 async function seedMailSearchFixture(searchDbFile, count) {
@@ -785,7 +732,6 @@ async function seedMailSearchFixture(searchDbFile, count) {
 }
 
 async function seedMorrowJ1Fixture(dir, frames, rowsPerFrame) {
-  const Database = require("better-sqlite3");
   const nodeDir = path.join(dir, "replay-node");
   const rustDir = path.join(dir, "replay-rust");
   fs.mkdirSync(nodeDir, { recursive: true });
@@ -850,10 +796,8 @@ async function bench(mode) {
   const platformKey = `${process.platform}/${process.arch}`;
   assert.ok(platformKey === "darwin/arm64" || platformKey === "win32/x64",
     "Requires macOS arm64 or Windows x64 for comparable RSS");
-  const { DatabaseSync } = require("node:sqlite");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-rust-bench-"));
   const env = buildBenchEnv(dir);
-  const savedElectron = ensureNodeBetterSqlite(dir, env);
   const sampler = createSampler(dir);
   try {
     const scale = {
@@ -894,7 +838,7 @@ async function bench(mode) {
       ({ op: "split", text: "字 🌱 synthetic \\ \"\n".repeat(mode === "smoke" ? 4 : 512), limit: 512 })));
     const fts = json({ sql: "SELECT rowid FROM fixture WHERE fixture MATCH ? ORDER BY rowid LIMIT ?", bindings: ["keyword", 512] });
     const dbFile = path.join(dir, "mail.sqlite");
-    const db = new DatabaseSync(dbFile);
+    const db = new Database(dbFile);
     try {
       db.exec("CREATE VIRTUAL TABLE fixture USING fts5(subject, tokenize='unicode61'); BEGIN");
       const insert = db.prepare("INSERT INTO fixture VALUES (?)");
@@ -1004,10 +948,9 @@ async function bench(mode) {
       }
       console.log(JSON.stringify({ name, sha256: hash, rust, rustTreeRss }));
     }
-    if (mode === "full") console.log(JSON.stringify({ desktop: await desktop(dir, env, sampler, savedElectron) }));
+    if (mode === "full") console.log(JSON.stringify({ desktop: await desktop(dir, env, sampler) }));
   } finally {
     sampler.close();
-    if (savedElectron && fs.existsSync(savedElectron)) copyNativeAddon(savedElectron, nativeSqlitePath);
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 }

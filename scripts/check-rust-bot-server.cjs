@@ -9,6 +9,7 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, execFile, execFileSync } = require("node:child_process");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 
 const run = require("node:util").promisify(execFile);
 
@@ -248,14 +249,16 @@ async function main() {
     }
   }
 
-  execFileSync("cargo", ["test", "--offline", "--locked", "--manifest-path",
-    path.join(rust, "Cargo.toml"), "--target-dir", target], { stdio: "inherit" });
-  execFileSync("cargo", ["clippy", "--offline", "--locked", "--manifest-path",
-    path.join(rust, "Cargo.toml"), "--target-dir", target, "--all-targets", "--", "-D", "warnings"], { stdio: "inherit" });
-  execFileSync("cargo", ["build", "--offline", "--locked", "--manifest-path",
-    path.join(root, "rust/morrow-mcp-native/Cargo.toml"), "--target-dir", target], { stdio: "inherit" });
-  execFileSync("cargo", ["check", "--offline", "--locked", "--manifest-path",
-    path.join(root, "rust/desktop-runtime/Cargo.toml"), "--target-dir", target], { stdio: "inherit" });
+  for (const args of [
+    ["test", "--locked", "--manifest-path", path.join(rust, "Cargo.toml"), "--target-dir", target],
+    ["clippy", "--locked", "--manifest-path", path.join(rust, "Cargo.toml"), "--target-dir", target, "--all-targets", "--", "-D", "warnings"],
+    ["build", "--locked", "--manifest-path", path.join(root, "rust/morrow-mcp-native/Cargo.toml"), "--target-dir", target],
+    ["check", "--locked", "--manifest-path", path.join(root, "rust/desktop-runtime/Cargo.toml"), "--target-dir", target],
+  ]) {
+    const res = spawnCargo(args, { stdio: "inherit" });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0);
+  }
   console.log("Rust bot-server IPC spoke (12 channels), clippy, morrow-mcp-native build, and desktop-runtime check passed.");
 }
 

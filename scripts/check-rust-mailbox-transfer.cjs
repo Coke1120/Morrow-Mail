@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { requests, expected } = loadParityFixture("mailbox-transfer.json.gz");
 
@@ -25,7 +26,9 @@ async function main() {
   for (const [index, exp] of expected.entries()) {
     assert.deepEqual(results[index], exp, `Case ${index}: ${JSON.stringify(requests[index]).slice(0, 120)}`);
   }
-  run("cargo", ["test", "--locked", "--offline", "--manifest-path", manifest, "--lib", "ipc::tests"]);
+  const unit = spawnCargo(["test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests"], { encoding: "utf8", timeout: 90_000 });
+  assert.ifError(unit.error);
+  assert.equal(unit.status, 0, unit.stderr || unit.stdout);
   console.log(`Mailbox transfer parity passed (${requests.length} cases)`);
 }
 

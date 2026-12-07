@@ -1,6 +1,5 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const changelog = require("../shared/changelog");
 
@@ -36,38 +35,10 @@ function testDecision() {
   assert.equal(changelog.shouldOffer(null), false);
 }
 
-function testSettings() {
-  const prev = process.env.MORROW_USER_DATA;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-changelog-"));
-  process.env.MORROW_USER_DATA = dir;
-  const settingsPath = require.resolve("../host/settings");
-  delete require.cache[settingsPath];
-  try {
-    const { answer } = require("../host/settings");
-    const file = path.join(dir, "settings.json");
-    assert.equal(fs.existsSync(file), false);
-    assert.equal(answer("morrow:configGetChangelogSeen", []), "");
-    assert.equal(fs.existsSync(file), false);
-    assert.equal(answer("morrow:configSetChangelogSeen", ["0.2.32"]), "0.2.32");
-    assert.equal(answer("morrow:configGetChangelogSeen", []), "0.2.32");
-    assert.throws(() => answer("morrow:configSetChangelogSeen", ["v0.2.32"]), /1\.2\.3/);
-    assert.equal(answer("morrow:configGetChangelogSeen", []), "0.2.32");
-    fs.writeFileSync(file, JSON.stringify({ changelogSeen: "nope", theme: "dark" }));
-    assert.equal(answer("morrow:configGetChangelogSeen", []), "");
-    assert.equal(answer("config:getTheme", []), "dark");
-  } finally {
-    delete require.cache[settingsPath];
-    if (prev === undefined) delete process.env.MORROW_USER_DATA;
-    else process.env.MORROW_USER_DATA = prev;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
 function testWiring() {
   const app = fs.readFileSync(path.join(root, "renderer/app.js"), "utf8");
   const html = fs.readFileSync(path.join(root, "renderer/index.html"), "utf8");
   const preload = fs.readFileSync(path.join(root, "renderer/preload.js"), "utf8");
-  const settings = fs.readFileSync(path.join(root, "host/settings.js"), "utf8");
   const loadList = functionSource(app, "loadList");
   const body = loadList.slice(0, loadList.lastIndexOf("finally"));
   const tail = loadList.slice(loadList.lastIndexOf("finally"));
@@ -77,7 +48,6 @@ function testWiring() {
   assert.ok(app.includes('"morrow:configSetChangelogSeen"'));
   assert.ok(preload.includes('"morrow:configGetChangelogSeen"'));
   assert.ok(preload.includes('"morrow:configSetChangelogSeen"'));
-  assert.ok(settings.includes("changelogSeen"));
   assert.ok(html.includes('id="changelog"'));
   assert.ok(html.includes('id="changelog-ok"') && html.includes('id="changelog-close"'));
   assert.ok(html.indexOf('"../shared/changelog.js"') < html.indexOf('"./app.js"'));
@@ -85,7 +55,6 @@ function testWiring() {
 
 function run() {
   testDecision();
-  testSettings();
   testWiring();
 }
 

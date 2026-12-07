@@ -3,9 +3,16 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
-const libmime = require("libmime");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { bodies } = loadParityFixture("mime-decode.json.gz");
+
+const normalizeCharset = (charset) => {
+  const lower = String(charset || "").trim().toLowerCase();
+  if (lower === "utf8" || lower === "utf-8") return "UTF-8";
+  if (lower === "iso-8859-1" || lower === "latin1") return "ISO-8859-1";
+  if (lower === "windows-1252" || lower === "cp1252") return "WINDOWS-1252";
+  return String(charset || "").trim().toUpperCase();
+};
 
 const root = path.resolve(__dirname, "..");
 const executable = process.env.MORROW_RUST_MIME_DECODE || path.resolve(
@@ -40,21 +47,21 @@ async function main() {
 
   for (const { b64, charset, expected } of bodies) {
     const bytes = Buffer.from(b64, "base64");
-    const normalized = libmime.normalizeCharset(charset);
+    const normalized = normalizeCharset(charset);
     native(["body", normalized], bytes, Number(expected.lossy) + expected.text);
   }
 
   const headers = [
-    "Invoice =?iso-8859-1?q?Caf=E9_=80?= due",
-    "=?UTF-8?B?5Lk=?=\r\n =?utf8?b?iw==?=",
-    "=?utf-8?q?=C?= =?UTF-8?Q?3=A9?=",
-    "=?utf-8?B?4piD?= \t=?windows-1252?Q?_=80?=",
-    "=?utf-8?B?8J-YgA?= literal =?cp1252?Q?=81_and_=XZ?=",
-    "=?utf-8?B?77u/77+9?= =?utf-8?B?8J8=?=",
-    "=?utf-8?B?YQ===Yg==?= =?utf-8?B??=",
+    ["Invoice =?iso-8859-1?q?Caf=E9_=80?= due", "Invoice Caf\u00e9 \u20ac due"],
+    ["=?UTF-8?B?5Lk=?=\r\n =?utf8?b?iw==?=", "\u4e4b"],
+    ["=?utf-8?q?=C?= =?UTF-8?Q?3=A9?=", "\u00e9"],
+    ["=?utf-8?B?4piD?= \t=?windows-1252?Q?_=80?=", "\u2603 \u20ac"],
+    ["=?utf-8?B?8J-YgA?= literal =?cp1252?Q?=81_and_=XZ?=", "\ud83d\ude00 literal \ufffd and =XZ"],
+    ["=?utf-8?B?77u/77+9?= =?utf-8?B?8J8=?=", "\ufeff\ufffd\ufffd"],
+    ["=?utf-8?B?YQ===Yg==?= =?utf-8?B??=", "ab"],
   ];
-  for (const value of headers) {
-    native(["header"], value, "0" + libmime.decodeWords(value));
+  for (const [value, expected] of headers) {
+    native(["header"], value, "0" + expected);
   }
 
   const fallbackHeaders = [
@@ -81,7 +88,7 @@ async function main() {
     [Buffer.from([0xa4, 0xa4]), "big5"],
     [Buffer.from([0xef, 0xbb, 0xbf, 0xff]), "x-unknown"],
   ]) {
-    const res = invoke(["body", libmime.normalizeCharset(charset)], bytes);
+    const res = invoke(["body", normalizeCharset(charset)], bytes);
     assert.ifError(res.error);
     assert.equal(res.status, 1);
   }

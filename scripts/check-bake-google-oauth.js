@@ -147,9 +147,11 @@ function run() {
       assert.match(step, /node scripts\/bake-google-desktop-oauth\.js/);
     }
 
-    const copy = require("../package.json").build.extraResources.find((item) => item && item.from === "resources/" && item.to === ".");
-    assert.ok(copy, "extraResources ships resources/ to process.resourcesPath");
-    assert.deepEqual(copy.filter, ["**/*", "!**/.gitkeep"]);
+    assert.equal(Object.hasOwn(require("../package.json"), "build"), false, "Electron build config is retired");
+    for (const packager of ["scripts/pack-native-macos.js", "scripts/pack-native-windows.js"]) {
+      const packSource = fs.readFileSync(path.join(root, packager), "utf8");
+      assert.ok(packSource.includes("stageOptionalGoogleOauth"), `${packager} stages optional resources/google-oauth.json`);
+    }
 
     const doc = fs.readFileSync(path.join(root, "docs/OAUTH.md"), "utf8");
     assert.match(doc, /Release Actions bake the GitHub secret `GOOGLE_DESKTOP_OAUTH_JSON`/);

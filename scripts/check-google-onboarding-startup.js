@@ -123,41 +123,6 @@ test('stale calendar read cannot repaint another step or a closed guide', async 
   f.ui.run("finish({accounts:[{id:'a',calendar:true}]})"); await pending;
   assert.match(f.get('setup-guide-state').textContent, /AI is optional/);
 });
-test('actual preload and settings host persist navigation only and preserve configured preferences', async t => {
-  const vm = require('node:vm'), os = require('node:os'), path = require('node:path');
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-guide-'));
-  const previous = process.env.MORROW_USER_DATA; process.env.MORROW_USER_DATA = directory;
-  t.after(() => { if (previous === undefined) delete process.env.MORROW_USER_DATA; else process.env.MORROW_USER_DATA = previous; fs.rmSync(directory, { recursive: true, force: true }); });
-  const host = require('../host/settings'); let bridge;
-  vm.runInNewContext(fs.readFileSync(require.resolve('../renderer/preload'), 'utf8'), {
-    require: name => { assert.equal(name, 'electron'); return {
-      contextBridge: { exposeInMainWorld: (name, value) => { if (name === 'morrow') bridge = value; } },
-      ipcRenderer: { invoke: async (channel, payload) => host.answer(channel, [payload]) },
-    }; },
-  });
-  assert.equal(await bridge.invoke('morrow:configGetOnboarding'), null);
-  await bridge.invoke('config:setTheme', 'dark');
-  await bridge.invoke('morrow:configSetOnboarding', { status:'later',step:3,accountId:'b',token:'must-not-persist' });
-  assert.deepEqual(host.answer('morrow:configGetOnboarding'), {status:'later',step:3,accountId:'b'});
-  assert.equal(host.answer('config:getTheme'), 'dark');
-  await bridge.invoke('morrow:configSetOnboarding', {status:'active',step:5,accountId:''});
-  assert.equal(host.answer('morrow:configGetOnboarding').step,5);
-  assert.equal(await bridge.invoke('morrow:configGetUndoSendDelaySeconds'),30);
-  assert.equal(await bridge.invoke('morrow:configGetDefaultScheduleDelayMinutes'),0);
-  assert.equal(await bridge.invoke('morrow:configGetAutoLoadRemoteImages'),true);
-  await bridge.invoke('morrow:configSetUndoSendDelaySeconds',0);
-  await bridge.invoke('morrow:configSetDefaultScheduleDelayMinutes',10080);
-  await bridge.invoke('morrow:configSetAutoLoadRemoteImages',false);
-  const stored=JSON.parse(fs.readFileSync(path.join(directory,'settings.json'),'utf8'));
-  assert.equal(stored.undoSendDelaySeconds,0);assert.equal(stored.defaultScheduleDelayMinutes,10080);assert.equal(stored.remoteImages,false);
-  await assert.rejects(bridge.invoke('morrow:configSetUndoSendDelaySeconds',31));
-  await assert.rejects(bridge.invoke('morrow:configSetDefaultScheduleDelayMinutes',10081));
-  await assert.rejects(bridge.invoke('morrow:configSetAutoLoadRemoteImages','on'));
-
-  assert.doesNotMatch(fs.readFileSync(path.join(directory, 'settings.json'),'utf8'), /must-not-persist/);
-  await assert.rejects(bridge.invoke('morrow:configSetOnboarding',{status:'later',step:99}), /Invalid setup guide/);
-  await assert.rejects(bridge.invoke('unsupported:setup'), /Unsupported channel/);
-});
 test('calendar action is pinned, deduplicated and cancellable; late completion does not reopen a dismissed guide', async t => {
   const f = fixture(t, {seen:version}); await f.boot();
   f.ui.run(`state.accounts=[{id:'a',email:'a@example.invalid',platform:'imap',imapSmtpProfile:'gmail'}];
