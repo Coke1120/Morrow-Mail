@@ -1,0 +1,8 @@
+# Generated frontend bundles
+renderer/*.bundle.js linguist-generated=true
+
+# Vendored assets, test/packaging harnesses, and installed agent skills
+renderer/vendor/** linguist-vendored=true
+scripts/** linguist-vendored=true
+.agents/** linguist-vendored=true
+.cursor/** linguist-vendored=true
