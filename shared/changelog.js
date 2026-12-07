@@ -7,6 +7,59 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.0.0": [
+      "Switch the default desktop app on macOS ARM64 and Windows x64 to the native Rust runtime using system WebKit and WebView2.",
+      "Store mailbox secrets natively via macOS Keychain and Windows DPAPI, alongside the native local MCP adapter and updated installer packages.",
+    ],
+    "1.0.11": [
+      "Save reusable email content on the Templates page and insert it when composing a message.",
+    ],
+    "1.0.10": [
+      "Reply to everyone in one click with Reply All beside Reply in the Reader.",
+      "Open Reader View to find files from the downloaded conversation.",
+    ],
+    "1.0.9": [
+      "Fixed a startup error in 1.0.8. The Inbox opens again and Copy as Table remains available.",
+    ],
+    "1.0.8": [
+      "Set private reminders on incoming mail and review locally downloaded replies to a sent message.",
+      "Jump to an earlier message in a downloaded conversation and browse attachments across that conversation from the Reader.",
+      "Use compact Inbox filters and a shorter Reader toolbar to leave more space for mail.",
+      "Copy selected mail rows as a table and review spreadsheet cells before inserting them as a table in Compose.",
+      "See which subject, address or message passage matched a local search.",
+      "Preview downloaded CSV and TSV files as tables and browse a ZIP attachment’s directory in the Reader.",
+    ],
+    "1.0.7": [
+      "Search downloaded mail by date or folder, filter by an exact To or Cc address or by files, save a search, and jump to a result in its folder.",
+      "Move mail to a recent confirmed folder, jump to the next unread message, or keep Inbox and Unread messages unread when you open them from the list.",
+      "Find text in the Reader, fold quoted history, inspect links and reply routes, adjust reading width and contrast, and keep your place while a message refreshes.",
+      "Browse images with zoom, navigate PDFs, preview attached emails, and retry failed attachment saves after reviewing the destination.",
+      "Move recipients between To, Cc and Bcc, reuse or compare saved drafts, clean up pasted text, and verify recipients and named files in Preview Send. Schedule a send in a named time zone.",
+      "Go straight to a calendar date and check for overlapping appointments. Import EML files or export selected local messages to an MBOX archive.",
+    ],
+    "1.0.6": [
+      "Email bodies keep the same layout across Reader, Peek, Preview Send, Outbox, and other read-only views. Formatted messages and delivery reports use a white page with dark text in both themes.",
+      "Reopening a Compose draft preserves its formatting, editable quotes, and signatures, even when a mail provider rearranges the saved HTML.",
+    ],
+    "1.0.5": [
+      "Preview Send and outgoing HTML preserve the line breaks, spaces, fonts, and list spacing you see in Compose.",
+      "Rich reply quotes keep their white background and visible border in Preview Send and outgoing HTML.",
+    ],
+    "1.0.4": [
+      "The Date column shows the time for today's mail and the date for older mail. Hover to see the full timestamp.",
+      "Click the Star column to star a message without opening it. Use the Starred filter in one account or All Account Mail, which also includes Sent and Drafts across accounts.",
+      "Morrow initializes faster and spends less time recovering local mail changes at startup. Later mail pages and local search results load more efficiently, and selecting messages or resizing columns is smoother.",
+    ],
+    "1.0.2": [
+      "Timeline shows which account it uses and avoids sending exact repeated reply history again when that saves input or requests.",
+      "In Compose, find and replace draft text, or right-click selected text you wrote to review and edit a translation before applying it.",
+      "From the reader, create a private checklist or open an editable calendar event draft. Nothing is sent or saved to the calendar automatically.",
+      "Save a received attachment under a name you choose. Preview Send points out named attachments that are missing, and PDF previews use a roomier A4-style window.",
+      "In the reader, use right-click to quote selected text, copy a local message link, or check a selected time in your local timezone.",
+    ],
+    "1.0.1": [
+      "On Windows, the main window can no longer be resized down to just its title bar through normal window controls.",
+    ],
     "1.0.0": [
       "Copy a local link from the message reader to reopen the original email later in the same Morrow profile.",
       "Add two available times from your checked calendars to a reply. Quote a selected passage or check a selected timestamp in your local time.",
