@@ -30,7 +30,46 @@ jobs:
       - name: Verify native ARM64 toolchain
         run: node -e "const assert = require('node:assert/strict'); assert.equal(process.platform, 'darwin'); assert.equal(process.arch, 'arm64');"
       - run: npm ci
-      - run: npm run check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-reg-${{ hashFiles('rust/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-reg-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            rust/desktop-macos/target/aarch64-apple-darwin/release/deps
+            rust/desktop-macos/target/aarch64-apple-darwin/release/build
+            rust/desktop-macos/target/aarch64-apple-darwin/release/.fingerprint
+            rust/desktop-macos/target/release/deps
+            rust/desktop-macos/target/release/build
+            rust/desktop-macos/target/release/.fingerprint
+            rust/local-folder-list/target/aarch64-apple-darwin/release/deps
+            rust/local-folder-list/target/aarch64-apple-darwin/release/build
+            rust/local-folder-list/target/aarch64-apple-darwin/release/.fingerprint
+            rust/local-folder-list/target/release/deps
+            rust/local-folder-list/target/release/build
+            rust/local-folder-list/target/release/.fingerprint
+            rust/startup-upgrade-fixture/target/aarch64-apple-darwin/release/deps
+            rust/startup-upgrade-fixture/target/aarch64-apple-darwin/release/build
+            rust/startup-upgrade-fixture/target/aarch64-apple-darwin/release/.fingerprint
+            rust/startup-upgrade-fixture/target/release/deps
+            rust/startup-upgrade-fixture/target/release/build
+            rust/startup-upgrade-fixture/target/release/.fingerprint
+            rust/morrow-mcp-native/target/aarch64-apple-darwin/release/deps
+            rust/morrow-mcp-native/target/aarch64-apple-darwin/release/build
+            rust/morrow-mcp-native/target/aarch64-apple-darwin/release/.fingerprint
+            rust/morrow-mcp-native/target/release/deps
+            rust/morrow-mcp-native/target/release/build
+            rust/morrow-mcp-native/target/release/.fingerprint
+          key: ${{ runner.os }}-cargo-mac-rel-${{ hashFiles('rust/desktop-macos/Cargo.lock', 'rust/local-folder-list/Cargo.lock', 'rust/startup-upgrade-fixture/Cargo.lock', 'rust/morrow-mcp-native/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-mac-rel-
+      - run: node scripts/check-release-gate.js
       - name: Ad hoc sign and verify macOS ARM64 bundle without publishing
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"

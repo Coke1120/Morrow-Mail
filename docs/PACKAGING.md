@@ -14,7 +14,7 @@ Workflow: `.github/workflows/release.yml` (Actions tab → **release**). It runs
 
 1. For an authorized release, use a new stable `major.minor.patch` package version and reviewed source on `main`. The GitHub tag is `v` plus that version.
 2. Actions → **release** → **Run workflow**, branch `main`.
-3. The job runs `npm run check`, then unsigned Windows x64:
+3. The job runs `node scripts/check-release-gate.js`, then unsigned Windows x64:
 
 ```bash
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:win -- --publish never
