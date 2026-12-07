@@ -1233,3 +1233,70 @@ fn transient_rollback_journal_retries_only_when_spoke_active() {
     assert_eq!(recovered["value"]["success"], true);
     assert_eq!(recovered["value"]["data"]["email"]["id"], "m-1");
 }
+
+#[test]
+fn active_spokes_one_to_zero_transition_rechecks_once_without_sleep() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::db::DbCache;
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let journal = dir.path().join("mail.sqlite-journal");
+
+    // 1 -> 0 transition while spoke removes -journal: succeeds on immediate final recheck.
+    std::fs::write(&journal, b"transient-rollback").unwrap();
+    let active_spokes = AtomicUsize::new(1);
+    let journal_checks = AtomicUsize::new(0);
+    let mut cache = DbCache::default();
+    let open_recover = |directory: &Path, filename: &str| {
+        let file = OpenOptions::new().read(true).open(directory.join(filename));
+        if filename == "mail.sqlite-journal" && journal_checks.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = std::fs::remove_file(&journal);
+            active_spokes.store(0, Ordering::SeqCst);
+        }
+        file
+    };
+    let ok = cache.with_mail_db_shared(&open_recover, &active_spokes, dir.path(), |cached| {
+        let count: i64 = cached
+            .conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+            .unwrap();
+        Ok(count)
+    });
+    assert_eq!(ok.unwrap(), 1);
+    assert_eq!(journal_checks.load(Ordering::SeqCst), 2);
+
+    // 1 -> 0 transition while stale -journal remains: exactly 1 recheck, then fail-closed.
+    std::fs::write(&journal, b"stale-rollback").unwrap();
+    let active_spokes = AtomicUsize::new(1);
+    let journal_checks = AtomicUsize::new(0);
+    let mut cache = DbCache::default();
+    let open_stale = |directory: &Path, filename: &str| {
+        if filename == "mail.sqlite-journal" && journal_checks.fetch_add(1, Ordering::SeqCst) == 0 {
+            active_spokes.store(0, Ordering::SeqCst);
+        }
+        OpenOptions::new().read(true).open(directory.join(filename))
+    };
+    let err = cache
+        .with_mail_db_shared(&open_stale, &active_spokes, dir.path(), |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(err["error"]["code"], "mail_sidecar");
+    assert_eq!(journal_checks.load(Ordering::SeqCst), 2);
+
+    // 0 -> 0 with -journal: fail-closed immediately on the first check.
+    let active_spokes = AtomicUsize::new(0);
+    let journal_checks = AtomicUsize::new(0);
+    let mut cache = DbCache::default();
+    let open_zero = |directory: &Path, filename: &str| {
+        if filename == "mail.sqlite-journal" {
+            journal_checks.fetch_add(1, Ordering::SeqCst);
+        }
+        OpenOptions::new().read(true).open(directory.join(filename))
+    };
+    let err = cache
+        .with_mail_db_shared(&open_zero, &active_spokes, dir.path(), |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(err["error"]["code"], "mail_sidecar");
+    assert_eq!(journal_checks.load(Ordering::SeqCst), 1);
+}

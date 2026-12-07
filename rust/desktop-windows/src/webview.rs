@@ -906,10 +906,12 @@ fn finalize_bridge_reply(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_live_slow_bridge(
     live: &LiveProfile,
     pool: &SpokePool,
     proxy: &EventLoopProxy<HostEvent>,
+    use_persistent_udf: bool,
     source: Source,
     id: Option<u64>,
     channel: &str,
@@ -920,7 +922,15 @@ fn spawn_live_slow_bridge(
     }
     let reply_proxy = proxy.clone();
     let channel_owned = channel.to_owned();
+    let profile_dir = live.directory().to_path_buf();
     if let Err(err) = live.spawn_slow_reply(pool, source.key(), request.clone(), move |reply| {
+        if use_persistent_udf
+            && webview_profile::is_account_cache_clear_channel(&channel_owned, &reply)
+        {
+            if let Err(err) = webview_profile::mark_udf_clear_pending(&profile_dir) {
+                eprintln!("Failed to mark persistent WebView2 profile for clear: {err}");
+            }
+        }
         let _ = reply_proxy.send_event(HostEvent::BridgeAsyncReply {
             source,
             id,
@@ -1609,6 +1619,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         live,
                                         &spoke_pool,
                                         &proxy,
+                                        use_persistent_udf,
                                         source,
                                         id,
                                         channel,
@@ -1636,6 +1647,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         live,
                                         &spoke_pool,
                                         &proxy,
+                                        use_persistent_udf,
                                         source,
                                         id,
                                         channel,
@@ -1678,6 +1690,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             live,
                                             &spoke_pool,
                                             &proxy,
+                                            use_persistent_udf,
                                             source,
                                             id,
                                             channel,

@@ -198,28 +198,28 @@ impl DbCache {
         filename: &str,
         register_functions: bool,
     ) -> Result<&'a mut CachedDb, Value> {
-        let max_attempts = if active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0) {
-            25
-        } else {
-            1
-        };
-        for attempt in 0..max_attempts {
+        const MAX_SPOKE_RETRY_ATTEMPTS: usize = 25;
+        let is_active = || active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0);
+        let mut saw_active = is_active();
+        let mut attempt = 0usize;
+        loop {
             match Self::ensure_slot_once(slot, open_file, directory, filename, register_functions) {
                 Ok(_) => return Ok(slot.as_mut().expect("cached database slot populated")),
-                Err((_, transient))
-                    if transient
-                        && attempt + 1 < max_attempts
-                        && active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0) =>
-                {
-                    std::thread::sleep(Duration::from_millis(10));
+                Err((err, true)) => {
+                    let active_now = is_active();
+                    if active_now && attempt + 1 < MAX_SPOKE_RETRY_ATTEMPTS {
+                        saw_active = true;
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    } else if saw_active && !active_now {
+                        saw_active = false;
+                    } else {
+                        return Err(err);
+                    }
                 }
-                Err((err, _)) => return Err(err),
+                Err((err, false)) => return Err(err),
             }
         }
-        Err(error_envelope(
-            "mail_sidecar",
-            "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
-        ))
     }
 
     #[allow(dead_code)]
@@ -336,6 +336,18 @@ impl DbCache {
     }
 }
 
+fn is_sharing_violation(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(32)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 fn check_db_sidecars_with_opener(
     open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
     directory: &Path,
@@ -371,7 +383,7 @@ fn check_db_sidecars_with_opener(
                     true,
                 ));
             }
-            Err(err) if suffix == "-journal" && err.raw_os_error() == Some(32) => {
+            Err(err) if suffix == "-journal" && is_sharing_violation(&err) => {
                 return Err((
                     error_envelope(
                         "mail_sidecar",
@@ -410,7 +422,7 @@ fn open_readonly_db_after_sidecar_check_with_opener(
 ) -> Result<Connection, (Value, bool)> {
     let db_path = directory.join(filename);
     let file = open_file(directory, filename).map_err(|err| {
-        let transient = err.raw_os_error() == Some(32);
+        let transient = is_sharing_violation(&err);
         let code = if filename == TEMPLATES_DB && err.kind() == io::ErrorKind::NotFound {
             "mail_not_ready"
         } else {

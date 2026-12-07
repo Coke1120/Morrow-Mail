@@ -421,7 +421,7 @@ fn open_regular_profile_file(directory: &Path, filename: &str) -> io::Result<Fil
         filename,
         CapOpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .follow(FollowSymlinks::No)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
     )?;
@@ -1184,5 +1184,40 @@ mod tests {
         let slow = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(slow["value"]["success"], false);
         pool.shutdown();
+    }
+
+    #[test]
+    fn windows_open_regular_profile_file_allows_concurrent_fast_read_during_rw_open() {
+        use morrow_ipc_dispatcher::session::WindowKey;
+        use rusqlite::OpenFlags;
+
+        let dir = temp_profile();
+        let db_path = dir.path().join(MAIL_DB);
+        let setup = Connection::open(&db_path).unwrap();
+        setup
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+                 INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom');
+                 CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+                 INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');",
+            )
+            .unwrap();
+        drop(setup);
+
+        let rw_conn =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let live = LiveProfile::new(dir.path().to_owned()).unwrap();
+
+        let opened = open_regular_profile_file(dir.path(), MAIL_DB).unwrap();
+        drop(opened);
+
+        let fast = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
+        );
+        assert_eq!(fast["value"]["success"], true);
+        assert_eq!(fast["value"]["data"][0]["id"], "syn-1");
+
+        drop(rw_conn);
     }
 }
