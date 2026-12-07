@@ -14,6 +14,7 @@ use crate::{
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
     translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
+    webview_profile,
     windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
 };
 use morrow_desktop_runtime::{
@@ -412,6 +413,25 @@ struct ReceiptRenderWindow {
     saw_executed_title: bool,
 }
 
+#[derive(Default)]
+struct LazyReceiptRenderContext {
+    // Drop WebContext before its TempDir.
+    context: Option<WebContext>,
+    profile: webview_profile::LazyTempProfile,
+}
+
+impl LazyReceiptRenderContext {
+    fn get_or_init(&mut self) -> io::Result<&mut WebContext> {
+        if self.context.is_none() {
+            let path = self
+                .profile
+                .get_or_create(webview_profile::RECEIPT_UDF_PREFIX)?;
+            self.context = Some(WebContext::new(Some(path.to_owned())));
+        }
+        Ok(self.context.as_mut().expect("initialized render context"))
+    }
+}
+
 struct Reader {
     generation: u64,
     webview: WebView,
@@ -774,38 +794,33 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "Morrow Mail — native fixture"
     };
-    let (main_builder, bounds_w, bounds_h) = apply_placement(
-        WindowBuilder::new().with_title(main_title),
-        &backend,
-        WindowKind::Main,
-        1160.0,
-        760.0,
-        &displays,
-    );
-    let minimum = shell_minimum_size(
-        &morrow_desktop_runtime::windows::Frame {
-            x: None,
-            y: None,
-            width: bounds_w,
-            height: bounds_h,
-        },
-        Platform::Win32,
-    );
-    let window = main_builder
-        .with_min_inner_size(LogicalSize::new(
-            minimum["minWidth"].as_f64().expect("minimum width"),
-            minimum["minHeight"].as_f64().expect("minimum height"),
-        ))
-        .build(&event_loop)?;
-    let profile = tempfile::Builder::new()
-        .prefix("morrow-webview2-")
-        .tempdir()?;
-    println!("WebView2 fixture profile: {}", profile.path().display());
-    let mut context = WebContext::new(Some(profile.path().to_owned()));
-    let render_profile = tempfile::Builder::new()
-        .prefix("morrow-webview2-receipt-")
-        .tempdir()?;
-    let mut render_context = WebContext::new(Some(render_profile.path().to_owned()));
+    let build_main_window = |target: &EventLoopWindowTarget<HostEvent>,
+                             backend: &Backend|
+     -> Result<Window, Box<dyn std::error::Error>> {
+        let (main_builder, bounds_w, bounds_h) = apply_placement(
+            WindowBuilder::new().with_title(main_title),
+            backend,
+            WindowKind::Main,
+            1160.0,
+            760.0,
+            &displays,
+        );
+        let minimum = shell_minimum_size(
+            &morrow_desktop_runtime::windows::Frame {
+                x: None,
+                y: None,
+                width: bounds_w,
+                height: bounds_h,
+            },
+            Platform::Win32,
+        );
+        Ok(main_builder
+            .with_min_inner_size(LogicalSize::new(
+                minimum["minWidth"].as_f64().expect("minimum width"),
+                minimum["minHeight"].as_f64().expect("minimum height"),
+            ))
+            .build(target)?)
+    };
     let writer_script;
     let smoke_script = if live_smoke {
         format!("async function runTemplatesSmoke() {{\n{LIVE_SMOKE}\n}}")
@@ -820,14 +835,39 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         String::new()
     };
     let preload = format!("(() => {{\n{EVENTS}\n{smoke_script}\n{PRELOAD}\n}})();");
-    let webview = build_webview(
-        &mut context,
-        &window,
-        root.clone(),
-        &preload,
-        proxy.clone(),
-        Source::Main,
+    let sandboxed_effects = matches!(&backend, Backend::Live(live) if live.is_sandboxed_effects());
+    let use_persistent_udf =
+        webview_profile::should_use_persistent_udf(live_mode, live_smoke, sandboxed_effects);
+    let initial_profile = webview_profile::select_main_profile(
+        match &backend {
+            Backend::Live(live) => Some(live.directory()),
+            Backend::Fixture(_) => None,
+        },
+        live_mode,
+        live_smoke,
+        sandboxed_effects,
     )?;
+    if !use_persistent_udf {
+        println!(
+            "WebView2 fixture profile: {}",
+            initial_profile.path().display()
+        );
+    }
+    let (profile_storage, (window, mut context, webview)) =
+        webview_profile::open_main_with_fallback(initial_profile, |udf_path, _persistent| {
+            let window = build_main_window(&event_loop, &backend)?;
+            let mut context = WebContext::new(Some(udf_path.to_path_buf()));
+            let webview = build_webview(
+                &mut context,
+                &window,
+                root.clone(),
+                &preload,
+                proxy.clone(),
+                Source::Main,
+            )?;
+            Ok::<_, Box<dyn std::error::Error>>((window, context, webview))
+        })?;
+    let mut render_context = LazyReceiptRenderContext::default();
     let open_reader_window = |context: &mut WebContext,
                               target: &EventLoopWindowTarget<HostEvent>,
                               generation: &mut u64,
@@ -872,7 +912,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut receipt = None;
     let mut receipt_render: Option<ReceiptRenderWindow> = None;
     let mut render_generation = 0u64;
-    let open_receipt_render = |render_context: &mut WebContext,
+    let open_receipt_render = |render_context: &mut LazyReceiptRenderContext,
                                target: &EventLoopWindowTarget<HostEvent>,
                                render_generation: &mut u64,
                                html: &str|
@@ -881,14 +921,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .checked_add(1)
             .ok_or("Receipt render overflow")?;
         let gen = *render_generation;
+        let render_web_context = render_context.get_or_init()?;
         let render_window = WindowBuilder::new()
             .with_owner_window(window.hwnd())
             .with_visible(false)
             .with_title("Receipt render")
             .with_inner_size(LogicalSize::new(794, 1123))
             .build(target)?;
-        let render_webview =
-            build_receipt_render_webview(render_context, &render_window, html, proxy.clone(), gen)?;
+        let render_webview = build_receipt_render_webview(
+            render_web_context,
+            &render_window,
+            html,
+            proxy.clone(),
+            gen,
+        )?;
         Ok(ReceiptRenderWindow {
             generation: gen,
             webview: render_webview,
@@ -1478,6 +1524,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     _ => unsupported(),
                 }
                 };
+                if matches!(&backend, Backend::Live(_))
+                    && webview_profile::is_account_cache_clear_channel(channel, &reply)
+                {
+                    if let Err(err) = webview.clear_all_browsing_data() {
+                        eprintln!("Failed to clear WebView2 browsing data: {err}");
+                    }
+                    if use_persistent_udf {
+                        if let Backend::Live(live) = &backend {
+                            if let Err(err) =
+                                webview_profile::mark_udf_clear_pending(live.directory())
+                            {
+                                eprintln!(
+                                    "Failed to mark persistent WebView2 profile for clear: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
                 let response = reply.as_object_mut().expect("object reply");
                 if let Some(info) = response.remove("openTranslate") {
                     if let Some(previous) = info["previous"].as_u64() {
@@ -1646,8 +1710,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(webview);
     drop(window);
     drop(render_context);
-    drop(render_profile);
     drop(context);
+    drop(profile_storage);
+    if use_persistent_udf {
+        if let Backend::Live(live) = &backend {
+            if let Err(err) = webview_profile::consume_pending_udf_clear(live.directory()) {
+                eprintln!("Deferred WebView2 cache clear will retry on next launch: {err}");
+            }
+        }
+    }
 
     if exit_code != 0 {
         return Err(format!("Native window exited with status {exit_code}").into());
