@@ -38,7 +38,8 @@ async function main() {
   assert.deepEqual(rust.filenames, golden.filenames, "DPAPI ASCII mapping and non-ASCII host delegation");
   if (process.platform === "win32") {
     const ids = ["", "fixture:calendar", "a/b'", "a/b'😀", "İ"];
-    const expressions = ids.map(id => `('morrow-mail:${String(id).replace(/'/g, "''")}' -replace '[^A-Za-z0-9._-]','_')`);
+    const targetOf = id => `morrow-mail:${String(id).replace(/'/g, "''")}`.replace(/'/g, "''");
+    const expressions = ids.map(id => `('${targetOf(id)}' -replace '[^A-Za-z0-9._-]','_')`);
     const script = [
       "$ErrorActionPreference = 'Stop'",
       "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('en-US')",
