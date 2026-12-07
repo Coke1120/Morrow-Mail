@@ -1,6 +1,7 @@
 // MIME decoding diagnostics contain fixed flags only, never mail text or bytes.
 const iconv = require("iconv-lite");
 const libmime = require("libmime");
+const { decodeBytes, decodeHeader } = require("./mime-decode-rust");
 const { Splitter, Streamer } = require("@zone-eu/mailsplit");
 const { pipeline } = require("node:stream/promises");
 const { Readable } = require("node:stream");
@@ -23,6 +24,8 @@ function replacementCount(text) {
 
 function decode(bytes, charset = "utf-8") {
   const name = libmime.normalizeCharset(charset);
+  const native = decodeBytes(bytes, name);
+  if (native) return native;
   let text, lossy = false, unsupported = false, uncertain = false;
   if (iconv.encodingExists(name)) {
     text = iconv.decode(bytes, name);
@@ -174,4 +177,4 @@ function snippet(text, limit = 180) {
   return cut;
 }
 
-module.exports = { quality, charsetOf, decode, note, proveAlternatives, noteHeaders, inspectSource, serialize, parse, presentation, snippet };
+module.exports = { quality, charsetOf, decode, decodeHeader, note, proveAlternatives, noteHeaders, inspectSource, serialize, parse, presentation, snippet };

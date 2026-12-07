@@ -1,0 +1,1796 @@
+use crate::{
+    compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES},
+    dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
+    fixture_ipc::{admit, max_payload_bytes},
+    live::{
+        ClipboardSink, ExternalUrlSink, LiveProfile, ProtocolRegistrar, WindowKind,
+        LOCAL_LINK_UNAVAILABLE,
+    },
+    receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
+    run_directory::{open_regular, PinnedDirectory, RunDirectory},
+    single_instance::{
+        acquire_or_handoff, extract_message_link_args, AcquireOutcome, SingleInstanceGuard,
+    },
+    startup_upgrade::acknowledge_batches,
+    templates::Desktop,
+    translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
+    windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
+};
+use morrow_desktop_runtime::{
+    paths::Platform,
+    windows::{place, shell_minimum_size, Size},
+};
+use morrow_ipc_bridge::InvokeChannel;
+use morrow_ipc_dispatcher::{session::WindowKey, Owner, Window as IpcWindow};
+use serde_json::{json, Value};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::HashMap,
+    env, fs,
+    io::{self, BufReader},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+use tao::{
+    dpi::{LogicalPosition, LogicalSize},
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
+    platform::{
+        run_return::EventLoopExtRunReturn,
+        windows::{WindowBuilderExtWindows, WindowExtWindows},
+    },
+    window::{Window, WindowBuilder},
+};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use wry::{
+    http::{Method, Request, Response},
+    NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows,
+};
+
+const ENTRY: &str = "https://morrow.localhost/renderer/index.html";
+const READER_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=reader";
+const COMPOSE_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=compose";
+const TRANSLATE_ENTRY: &str = "https://morrow.localhost/renderer/index.html?role=translate";
+const RECEIPT_ENTRY: &str = "https://morrow.localhost/renderer/receipt-pdf-preview.html";
+const RECEIPT_FIXTURE: &str = "--receipt-pdf-fixture";
+const EVENTS: &str = include_str!("../../desktop-fixture/events.js");
+const PRELOAD: &str = include_str!("preload.js");
+const SMOKE: &str = include_str!("../../desktop-fixture/smoke.js");
+const LIVE_SMOKE: &str = include_str!("live-smoke.js");
+const RECEIPT_SMOKE: &str = include_str!("receipt-smoke.js");
+const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
+const LIVE_PROFILE: &str = "--live-profile";
+const DEFAULT_LIVE_SMOKE: &str = "--default-live-smoke";
+const LIVE_SMOKE_FLAG: &str = "--live-smoke";
+const WRITER: &str = "morrow-startup-upgrade-fixture.exe";
+const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
+
+#[allow(clippy::large_enum_variant)]
+enum Backend {
+    Fixture(Desktop),
+    Live(Box<LiveProfile>),
+}
+
+fn monitor_displays(target: &EventLoopWindowTarget<HostEvent>) -> Value {
+    let monitors: Vec<Value> = target
+        .available_monitors()
+        .map(|monitor| {
+            let scale = monitor.scale_factor();
+            let pos = monitor.position().to_logical::<f64>(scale);
+            let size = monitor.size().to_logical::<f64>(scale);
+            json!({
+                "workArea": {
+                    "x": pos.x,
+                    "y": pos.y,
+                    "width": size.width,
+                    "height": size.height,
+                }
+            })
+        })
+        .collect();
+    Value::Array(monitors)
+}
+
+fn save_window_state(window: &Window, kind: WindowKind, backend: &Backend) {
+    if let Backend::Live(live) = backend {
+        let scale = window.scale_factor();
+        let size = window.inner_size().to_logical::<f64>(scale);
+        let mut patch = json!({ "width": size.width, "height": size.height });
+        if let Ok(pos) = window.outer_position() {
+            let pos = pos.to_logical::<f64>(scale);
+            patch["x"] = json!(pos.x);
+            patch["y"] = json!(pos.y);
+        }
+        let _ = live.save_window_state(kind, &patch);
+    }
+}
+
+fn apply_placement(
+    builder: WindowBuilder,
+    backend: &Backend,
+    kind: WindowKind,
+    default_w: f64,
+    default_h: f64,
+    displays: &Value,
+) -> (WindowBuilder, f64, f64) {
+    let bounds = match backend {
+        Backend::Fixture(_) => {
+            place(
+                &Value::Null,
+                &Value::Null,
+                Some(Size {
+                    width: default_w,
+                    height: default_h,
+                }),
+            )
+            .bounds
+        }
+        Backend::Live(live) => {
+            let placed = live.place_window(kind, default_w, default_h, displays);
+            let b = &placed["value"]["bounds"];
+            let width = b["width"].as_f64().unwrap_or(default_w);
+            let height = b["height"].as_f64().unwrap_or(default_h);
+            let mut builder = builder.with_inner_size(LogicalSize::new(width, height));
+            if let (Some(x), Some(y)) = (b["x"].as_f64(), b["y"].as_f64()) {
+                builder = builder.with_position(LogicalPosition::new(x, y));
+            }
+            return (builder, width, height);
+        }
+    };
+    (
+        builder.with_inner_size(LogicalSize::new(bounds.width, bounds.height)),
+        bounds.width,
+        bounds.height,
+    )
+}
+
+fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, Vec<u8>)> {
+    let uri = request.uri();
+    if request.method() != Method::GET
+        || uri.scheme_str() != Some("morrow")
+        || uri.authority()?.as_str() != "localhost"
+        || (uri.query().is_some()
+            && (uri.path() != "/renderer/index.html"
+                || !matches!(
+                    uri.query(),
+                    Some("role=reader" | "role=compose" | "role=translate")
+                )))
+    {
+        return None;
+    }
+    let path = Path::new(uri.path().strip_prefix('/')?);
+    let mut parts = path.components();
+    let Component::Normal(directory) = parts.next()? else {
+        return None;
+    };
+    let allowed_dir = matches!(directory.to_str()?, "renderer" | "resources" | "shared");
+    let allowed_ai_setup = matches!(uri.path(), "/host/ai-setup.html" | "/host/ai-setup.js");
+    if (!allowed_dir && !allowed_ai_setup)
+        || !parts.all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let file = root.join(path).canonicalize().ok()?;
+    if !file.starts_with(root.join(directory)) {
+        return None;
+    }
+    let mime = match file.extension()?.to_str()? {
+        "html" => "text/html; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "woff2" => "font/woff2",
+        "ttf"
+            if uri.path() == "/renderer/vendor/pdfjs/standard_fonts/LiberationSans-Regular.ttf" =>
+        {
+            "font/ttf"
+        }
+        _ => return None,
+    };
+    Some((mime, fs::read(file).ok()?))
+}
+
+fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let mut response = Response::builder();
+    let body = if let Some((mime, bytes)) = read_asset(root, request) {
+        response = response
+            .header("Content-Type", mime)
+            .header("X-Content-Type-Options", "nosniff")
+            .header(
+                "Content-Security-Policy",
+                "frame-src 'none'; img-src 'self' data: blob:; form-action 'none'",
+            );
+        bytes
+    } else {
+        response = response.status(404);
+        Vec::new()
+    };
+    response
+        .body(Cow::Owned(body))
+        .expect("fixed asset headers")
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Main,
+    Reader(u64),
+    Compose(u64),
+    Translate(u64),
+    ReceiptPdf(u64),
+}
+
+impl Source {
+    fn window(self) -> IpcWindow {
+        match self {
+            Self::Main => IpcWindow::Main,
+            Self::Reader(_) => IpcWindow::Reader,
+            Self::Compose(_) => IpcWindow::Compose,
+            Self::Translate(_) => IpcWindow::Translate,
+            Self::ReceiptPdf(_) => IpcWindow::ReceiptPdf,
+        }
+    }
+
+    fn key(self) -> WindowKey {
+        match self {
+            Self::Main => WindowKey::Main,
+            Self::Reader(_) => WindowKey::Reader(1),
+            Self::Compose(id) => WindowKey::Compose(id),
+            Self::Translate(id) => WindowKey::Translate(id),
+            Self::ReceiptPdf(gen) => WindowKey::ReceiptPdf(gen),
+        }
+    }
+}
+
+enum HostEvent {
+    Bridge(Source, Option<u64>, String),
+    FlushEvents,
+    ReaderTitle(u64, String),
+    ComposeLoad(u64, PageLoadEvent),
+    ReceiptRenderLoaded(u64),
+    ReceiptRenderTitle(u64, String),
+    ReceiptRenderProbe(u64, String),
+    ReceiptRenderProbeError(u64, String),
+    SecondInstance(Vec<String>),
+}
+
+struct WindowsClipboardSink;
+
+impl ClipboardSink for WindowsClipboardSink {
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        use windows::core::HSTRING;
+        use windows::ApplicationModel::DataTransfer::{Clipboard, DataPackage};
+
+        let package = DataPackage::new().map_err(|err| err.to_string())?;
+        package
+            .SetText(&HSTRING::from(text))
+            .map_err(|err| err.to_string())?;
+        for attempt in 0..3 {
+            match Clipboard::SetContent(&package) {
+                Ok(()) => {
+                    let _ = Clipboard::Flush();
+                    return Ok(());
+                }
+                Err(err) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    let _ = err;
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Err("Failed to write clipboard".to_owned())
+    }
+}
+
+struct WindowsExternalUrlSink;
+
+impl ExternalUrlSink for WindowsExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        use windows::core::HSTRING;
+        use windows::Foundation::Uri;
+        use windows::System::Launcher;
+
+        if !url.starts_with("https://") {
+            return Err("Native Windows browser only opens https:// URLs".to_owned());
+        }
+        let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|err| err.to_string())?;
+        // Fire-and-forget on the Win32 STA UI thread; never call .get() and block the COM pump.
+        let _op = Launcher::LaunchUriAsync(&uri).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    fn is_native(&self) -> bool {
+        true
+    }
+}
+
+struct WindowsProtocolRegistrar {
+    executable: PathBuf,
+}
+
+impl WindowsProtocolRegistrar {
+    fn new(executable: PathBuf) -> Self {
+        Self { executable }
+    }
+}
+
+impl ProtocolRegistrar for WindowsProtocolRegistrar {
+    fn ensure_registered(&mut self) -> Result<(), String> {
+        let portable = env::var_os("PORTABLE_EXECUTABLE_FILE").map(PathBuf::from);
+        let mut registry = Win32ProtocolRegistry;
+        register_message_link_protocol(&mut registry, &self.executable, portable.as_deref())
+            .map_err(str::to_owned)
+    }
+}
+
+struct LinkNoticeWindow {
+    _webview: WebView,
+    window: Window,
+}
+
+fn open_link_notice_window(
+    context: &mut WebContext,
+    target: &EventLoopWindowTarget<HostEvent>,
+    message: &str,
+) -> Option<LinkNoticeWindow> {
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Morrow Mail</title><style>body{{font-family:Segoe UI,sans-serif;margin:20px;color:#1f2328;background:#fff}}p{{margin:0;font-size:14px;line-height:1.5}}</style></head><body><p>{}</p></body></html>",
+        message
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    );
+    let window = WindowBuilder::new()
+        .with_title("Morrow Mail")
+        .with_inner_size(LogicalSize::new(420, 140))
+        .with_resizable(false)
+        .build(target)
+        .ok()?;
+    let webview = locked_webview(context)
+        .with_javascript_disabled()
+        .with_incognito(true)
+        .with_download_started_handler(|_, _| false)
+        .with_html(&html)
+        .build(&window)
+        .ok()?;
+    window.set_focus();
+    Some(LinkNoticeWindow {
+        _webview: webview,
+        window,
+    })
+}
+
+struct ReceiptProbeGuard {
+    proxy: EventLoopProxy<HostEvent>,
+    generation: u64,
+    completed: std::sync::atomic::AtomicBool,
+}
+
+impl ReceiptProbeGuard {
+    fn new(proxy: EventLoopProxy<HostEvent>, generation: u64) -> Self {
+        Self {
+            proxy,
+            generation,
+            completed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn complete(&self, raw: String) {
+        self.completed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self
+            .proxy
+            .send_event(HostEvent::ReceiptRenderProbe(self.generation, raw));
+    }
+}
+
+impl Drop for ReceiptProbeGuard {
+    fn drop(&mut self) {
+        if !self.completed.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = self.proxy.send_event(HostEvent::ReceiptRenderProbeError(
+                self.generation,
+                "WebView2 script probe dropped without result".to_owned(),
+            ));
+        }
+    }
+}
+
+struct ReceiptWindow {
+    generation: u64,
+    webview: WebView,
+    window: Window,
+}
+
+struct ReceiptRenderWindow {
+    generation: u64,
+    webview: WebView,
+    _window: Window,
+    loaded: bool,
+    raw_probe: Option<String>,
+    probe_error: Option<String>,
+    saw_executed_title: bool,
+}
+
+struct Reader {
+    generation: u64,
+    webview: WebView,
+    window: Window,
+}
+
+struct TranslateWindow {
+    webview: WebView,
+    window: Window,
+    smoke_status: &'static str,
+}
+
+struct ComposeWindow {
+    webview: WebView,
+    window: Window,
+    ready: bool,
+    close_requested: bool,
+}
+
+impl ComposeWindow {
+    fn request_close(&mut self) -> wry::Result<()> {
+        self.close_requested = !self.ready;
+        if self.ready {
+            self.window.set_focus();
+            self.webview.focus()?;
+            self.webview
+                .evaluate_script("window.__morrowFixtureRequestComposeClose();")?;
+        }
+        Ok(())
+    }
+}
+
+fn locked_webview<'a>(context: &'a mut WebContext) -> WebViewBuilder<'a> {
+    WebViewBuilder::new_with_web_context(context)
+        .with_browser_accelerator_keys(false)
+        .with_devtools(false)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+}
+
+fn build_webview(
+    context: &mut WebContext,
+    window: &Window,
+    root: PathBuf,
+    preload: &str,
+    proxy: EventLoopProxy<HostEvent>,
+    source: Source,
+) -> wry::Result<WebView> {
+    let entry = match source {
+        Source::Main => ENTRY,
+        Source::Reader(_) => READER_ENTRY,
+        Source::Compose(_) => COMPOSE_ENTRY,
+        Source::Translate(_) => TRANSLATE_ENTRY,
+        Source::ReceiptPdf(_) => RECEIPT_ENTRY,
+    };
+    let receipt = matches!(source, Source::ReceiptPdf(_));
+    let navigated = Cell::new(false);
+    let title_proxy = proxy.clone();
+    let load_proxy = proxy.clone();
+    let builder = locked_webview(context)
+        .with_https_scheme(true)
+        .with_custom_protocol("morrow".into(), move |_, request| {
+            asset_response(&root, request)
+        })
+        .with_initialization_script(preload)
+        .with_navigation_handler(move |url| url == entry && (!receipt || !navigated.replace(true)))
+        .with_document_title_changed_handler(move |title| {
+            if let Source::Reader(generation) = source {
+                let _ = title_proxy.send_event(HostEvent::ReaderTitle(generation, title));
+            }
+        })
+        .with_on_page_load_handler(move |event, url| {
+            if let Source::Compose(id) = source {
+                if url == entry {
+                    let _ = load_proxy.send_event(HostEvent::ComposeLoad(id, event));
+                }
+            }
+        })
+        .with_ipc_handler(move |request| {
+            // Wry subscribes to CoreWebView2.WebMessageReceived on this view's top document.
+            if request.uri() == entry && request.body().len() <= MAX_COMPOSE_BYTES {
+                if let Ok((id, body)) =
+                    serde_json::from_str::<(Option<u64>, String)>(request.body())
+                {
+                    let _ = proxy.send_event(HostEvent::Bridge(source, id, body));
+                }
+            }
+        })
+        .with_url(entry.replacen("https://morrow.", "morrow://", 1));
+    if receipt {
+        builder
+            .with_download_started_handler(|_, _| false)
+            .build(window)
+    } else {
+        builder.build(window)
+    }
+}
+
+/// Build an isolated receipt-HTML rendering WebView2 with JavaScript disabled (`SetIsScriptEnabled(false)`).
+fn build_receipt_render_webview(
+    context: &mut WebContext,
+    window: &Window,
+    html: &str,
+    proxy: EventLoopProxy<HostEvent>,
+    generation: u64,
+) -> wry::Result<WebView> {
+    let loaded = Cell::new(false);
+    let title_proxy = proxy.clone();
+    locked_webview(context)
+        .with_javascript_disabled()
+        .with_incognito(true)
+        .with_focused(false)
+        .with_visible(false)
+        .with_navigation_handler(move |url| {
+            let first = !loaded.replace(true);
+            url == "about:blank" || (first && url.starts_with("data:text/html"))
+        })
+        .with_download_started_handler(|_, _| false)
+        .with_document_title_changed_handler(move |title| {
+            let _ = title_proxy.send_event(HostEvent::ReceiptRenderTitle(generation, title));
+        })
+        .with_on_page_load_handler(move |event, _| {
+            if matches!(event, PageLoadEvent::Finished) {
+                let _ = proxy.send_event(HostEvent::ReceiptRenderLoaded(generation));
+            }
+        })
+        .with_html(html)
+        .build(window)
+}
+
+fn upgrade_fixture(executable: &Path, directory: &Path, smoke: bool) -> io::Result<()> {
+    let RunDirectory {
+        path: run,
+        pinned: _run_pin,
+    } = RunDirectory::open(directory)?;
+    let package = executable
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing launcher directory"))?;
+    let package_pin = PinnedDirectory::open(package)?;
+    let (_writer, _) = open_regular(&package_pin.dir, WRITER, false, false, FILE_SHARE_READ)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Expected the canonical startup-upgrade fixture writer: {error}"),
+            )
+        })?;
+    let temp = run
+        .parent()
+        .expect("validated per-user temporary directory");
+    let system_root =
+        env::var_os("SystemRoot").ok_or_else(|| io::Error::other("Missing SystemRoot"))?;
+    let user = dirs::home_dir().ok_or_else(|| io::Error::other("Missing Windows profile path"))?;
+    let handshake = smoke && env::var_os(PRECOMMIT).is_some_and(|value| value == "1");
+    let mut command = Command::new(package.join(WRITER));
+    command
+        .current_dir(&run)
+        .env_clear()
+        .env("SystemRoot", system_root)
+        .env("USERPROFILE", user)
+        .env("TEMP", temp)
+        .env("TMP", temp);
+    if handshake {
+        command.env(PRECOMMIT, "1");
+    } else {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    }
+    let mut child = command.spawn()?;
+    let complete = if handshake {
+        Ok(true)
+    } else {
+        acknowledge_batches(
+            BufReader::new(child.stdout.take().expect("piped writer stdout")),
+            child.stdin.take().expect("piped writer stdin"),
+        )
+    };
+    if complete.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    if !complete? || !status.success() {
+        return Err(io::Error::other(format!(
+            "Startup-upgrade fixture writer did not complete ({status})"
+        )));
+    }
+    Ok(())
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: morrow-desktop-windows [RESOURCE_ROOT] [--smoke | --receipt-pdf-fixture | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --default-live-smoke | --live-smoke | --writer-snapshot [--smoke]], or morrow-desktop-windows --startup-upgrade-fixture DIRECTORY [--smoke]";
+    let executable = env::current_exe()?;
+    let mut message_link_args = Vec::new();
+    let mut filtered_args = Vec::new();
+    for arg in env::args_os().skip(1) {
+        let lossy = arg.to_string_lossy();
+        if lossy.to_ascii_lowercase().starts_with("morrow-message:") {
+            message_link_args.push(lossy.into_owned());
+        } else {
+            filtered_args.push(arg);
+        }
+    }
+    let mut args = filtered_args.into_iter().peekable();
+    let explicit_root = if args.peek().is_some_and(|arg| {
+        arg != "--smoke"
+            && arg != "--dev-profile"
+            && arg != ISOLATED_MAIL_FLAG
+            && arg != LIVE_PROFILE
+            && arg != DEFAULT_LIVE_SMOKE
+            && arg != LIVE_SMOKE_FLAG
+            && arg != WRITER_SNAPSHOT_FLAG
+            && arg != STARTUP_UPGRADE
+            && arg != RECEIPT_FIXTURE
+    }) {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    };
+    let packaged = explicit_root.is_none();
+    let receipt_fixture = args.next_if(|arg| arg == RECEIPT_FIXTURE).is_some();
+    let live_arg = args.next_if(|arg| arg == LIVE_PROFILE).is_some();
+    let default_live_smoke = !live_arg
+        && !receipt_fixture
+        && args
+            .next_if(|arg| arg == DEFAULT_LIVE_SMOKE || arg == LIVE_SMOKE_FLAG)
+            .is_some();
+    if default_live_smoke && args.next().is_some() {
+        return Err(USAGE.into());
+    }
+    let default_live =
+        !live_arg && !default_live_smoke && !receipt_fixture && args.peek().is_none();
+    let (live_dir, live_smoke_flag) = if live_arg {
+        let dir = PathBuf::from(args.next().ok_or(USAGE)?);
+        let smoke = match args.next().as_deref() {
+            None => false,
+            Some(flag) if flag == "--smoke" && args.next().is_none() => true,
+            _ => return Err(USAGE.into()),
+        };
+        (Some(dir), smoke)
+    } else {
+        (None, false)
+    };
+    let upgrade = if !live_arg
+        && !default_live_smoke
+        && !default_live
+        && args.next_if(|arg| arg == STARTUP_UPGRADE).is_some()
+    {
+        Some(PathBuf::from(args.next().ok_or(USAGE)?))
+    } else {
+        None
+    };
+    let (mode, smoke, writer) = if let Some(dir) = live_dir.as_ref() {
+        if receipt_fixture || upgrade.is_some() || !dir.is_absolute() {
+            return Err(USAGE.into());
+        }
+        (LaunchMode::Default, live_smoke_flag, false)
+    } else if default_live || default_live_smoke {
+        (LaunchMode::Default, default_live_smoke, false)
+    } else {
+        let mode = LaunchMode::parse(args).ok_or(USAGE)?;
+        if receipt_fixture && (upgrade.is_some() || !matches!(mode, LaunchMode::Default)) {
+            return Err(USAGE.into());
+        }
+        if upgrade.is_some()
+            && (!packaged
+                || matches!(
+                    mode,
+                    LaunchMode::DevProfile(_)
+                        | LaunchMode::IsolatedMail(_)
+                        | LaunchMode::WriterSnapshot { .. }
+                ))
+        {
+            return Err(USAGE.into());
+        }
+        let writer = matches!(mode, LaunchMode::WriterSnapshot { .. });
+        if writer && packaged {
+            return Err(USAGE.into());
+        }
+        let smoke = matches!(
+            mode,
+            LaunchMode::Smoke | LaunchMode::WriterSnapshot { smoke: true }
+        );
+        (mode, smoke, writer)
+    };
+    let receipt_smoke = smoke && !writer && upgrade.is_none();
+    let root = explicit_root.unwrap_or_else(|| executable.with_file_name("app"));
+    let root = root.canonicalize().map_err(|error| {
+        format!("Cannot open resource root {}: {error}. Stage the development package or supply RESOURCE_ROOT.", root.display())
+    })?;
+    for asset in ["renderer/index.html", "renderer/features-catalog.js"] {
+        let path = root.join(asset);
+        if !path.is_file() {
+            return Err(format!("Missing renderer asset {}. Generate the features catalog before staging the development package.", path.display()).into());
+        }
+    }
+    if packaged {
+        for directory in ["shared", "resources"] {
+            let path = root.join(directory);
+            if !path.is_dir() {
+                return Err(
+                    format!("Missing development package directory {}", path.display()).into(),
+                );
+            }
+        }
+    }
+    let templates = executable.with_file_name("morrow-template-list.exe");
+    let local_folders = executable.with_file_name("morrow-local-folder-list.exe");
+    let mut backend = if let Some(dir) = live_dir {
+        Backend::Live(Box::new(LiveProfile::new(dir)?))
+    } else if default_live || default_live_smoke {
+        let dir = crate::live::resolve_default_profile_dir()?;
+        Backend::Live(Box::new(LiveProfile::new_default(dir, default_live_smoke)?))
+    } else {
+        for (helper, required) in [(&templates, true), (&local_folders, packaged)] {
+            if required && !helper.is_file() {
+                return Err(format!(
+                    "Missing helper {}. Place it beside the launcher.",
+                    helper.display()
+                )
+                .into());
+            }
+        }
+        let desktop = Desktop::new(templates, &root, mode)?;
+        if writer {
+            println!("Synthetic writer snapshot ready");
+        }
+        if let Some(directory) = upgrade {
+            upgrade_fixture(&executable, &directory, smoke)?;
+        }
+        Backend::Fixture(desktop)
+    };
+    let live_mode = matches!(backend, Backend::Live(_));
+    let live_smoke = smoke && live_mode;
+    let mut event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let mut instance_guard: Option<SingleInstanceGuard> = None;
+    if let Backend::Live(live) = &mut backend {
+        if !live_smoke && !live.is_sandboxed_effects() {
+            live.set_clipboard_sink(Box::new(WindowsClipboardSink));
+            live.set_external_url_sink(Box::new(WindowsExternalUrlSink));
+            if packaged {
+                live.set_protocol_registrar(Box::new(WindowsProtocolRegistrar::new(
+                    executable.clone(),
+                )));
+            }
+        }
+        let si_proxy = proxy.clone();
+        match acquire_or_handoff(live.directory(), &message_link_args, move |args| {
+            let _ = si_proxy.send_event(HostEvent::SecondInstance(args));
+        })? {
+            AcquireOutcome::Primary(guard) => {
+                instance_guard = Some(guard);
+            }
+            AcquireOutcome::SecondaryForwarded => {
+                return Ok(());
+            }
+        }
+    }
+    let instance_port = instance_guard.as_ref().map(SingleInstanceGuard::port);
+    let displays = monitor_displays(&event_loop);
+    let main_title = if live_mode {
+        "Morrow Mail"
+    } else {
+        "Morrow Mail — native fixture"
+    };
+    let (main_builder, bounds_w, bounds_h) = apply_placement(
+        WindowBuilder::new().with_title(main_title),
+        &backend,
+        WindowKind::Main,
+        1160.0,
+        760.0,
+        &displays,
+    );
+    let minimum = shell_minimum_size(
+        &morrow_desktop_runtime::windows::Frame {
+            x: None,
+            y: None,
+            width: bounds_w,
+            height: bounds_h,
+        },
+        Platform::Win32,
+    );
+    let window = main_builder
+        .with_min_inner_size(LogicalSize::new(
+            minimum["minWidth"].as_f64().expect("minimum width"),
+            minimum["minHeight"].as_f64().expect("minimum height"),
+        ))
+        .build(&event_loop)?;
+    let profile = tempfile::Builder::new()
+        .prefix("morrow-webview2-")
+        .tempdir()?;
+    println!("WebView2 fixture profile: {}", profile.path().display());
+    let mut context = WebContext::new(Some(profile.path().to_owned()));
+    let render_profile = tempfile::Builder::new()
+        .prefix("morrow-webview2-receipt-")
+        .tempdir()?;
+    let mut render_context = WebContext::new(Some(render_profile.path().to_owned()));
+    let writer_script;
+    let smoke_script = if live_smoke {
+        format!("async function runTemplatesSmoke() {{\n{LIVE_SMOKE}\n}}")
+    } else if smoke && writer {
+        writer_script = std::fs::read_to_string(root.join("rust/desktop-fixture/writer-smoke.js"))?;
+        format!("async function runTemplatesSmoke() {{\n{writer_script}\n}}")
+    } else if receipt_smoke {
+        format!("async function runTemplatesSmoke() {{\nif (location.href === mainEntry) {{\n{RECEIPT_SMOKE}\n}}\n{SMOKE}\n}}")
+    } else if smoke {
+        format!("async function runTemplatesSmoke() {{\n{SMOKE}\n}}")
+    } else {
+        String::new()
+    };
+    let preload = format!("(() => {{\n{EVENTS}\n{smoke_script}\n{PRELOAD}\n}})();");
+    let webview = build_webview(
+        &mut context,
+        &window,
+        root.clone(),
+        &preload,
+        proxy.clone(),
+        Source::Main,
+    )?;
+    let open_reader_window = |context: &mut WebContext,
+                              target: &EventLoopWindowTarget<HostEvent>,
+                              generation: &mut u64,
+                              backend: &mut Backend|
+     -> Result<Reader, Box<dyn std::error::Error>> {
+        *generation += 1;
+        let current_gen = *generation;
+        let reader_displays = monitor_displays(target);
+        let (reader_builder, _, _) = apply_placement(
+            WindowBuilder::new()
+                .with_owner_window(window.hwnd())
+                .with_title("Message — Morrow Mail"),
+            backend,
+            WindowKind::Reader,
+            900.0,
+            680.0,
+            &reader_displays,
+        );
+        let child_window = reader_builder.build(target)?;
+        let child_webview = build_webview(
+            context,
+            &child_window,
+            root.clone(),
+            &preload,
+            proxy.clone(),
+            Source::Reader(current_gen),
+        )?;
+        child_window.set_focus();
+        Ok(Reader {
+            generation: current_gen,
+            webview: child_webview,
+            window: child_window,
+        })
+    };
+    let mut reader: Option<Reader> = None;
+    let mut link_notice: Option<LinkNoticeWindow> = None;
+    let mut compose = ComposeWindows::default();
+    let mut compose_windows = HashMap::<u64, ComposeWindow>::new();
+    let mut translate = TranslateWindows::default();
+    let mut translate_windows = HashMap::<u64, TranslateWindow>::new();
+    let mut receipts = ReceiptWindows::default();
+    let mut receipt = None;
+    let mut receipt_render: Option<ReceiptRenderWindow> = None;
+    let mut render_generation = 0u64;
+    let open_receipt_render = |render_context: &mut WebContext,
+                               target: &EventLoopWindowTarget<HostEvent>,
+                               render_generation: &mut u64,
+                               html: &str|
+     -> Result<ReceiptRenderWindow, Box<dyn std::error::Error>> {
+        *render_generation = render_generation
+            .checked_add(1)
+            .ok_or("Receipt render overflow")?;
+        let gen = *render_generation;
+        let render_window = WindowBuilder::new()
+            .with_owner_window(window.hwnd())
+            .with_visible(false)
+            .with_title("Receipt render")
+            .with_inner_size(LogicalSize::new(794, 1123))
+            .build(target)?;
+        let render_webview =
+            build_receipt_render_webview(render_context, &render_window, html, proxy.clone(), gen)?;
+        Ok(ReceiptRenderWindow {
+            generation: gen,
+            webview: render_webview,
+            _window: render_window,
+            loaded: false,
+            raw_probe: None,
+            probe_error: None,
+            saw_executed_title: false,
+        })
+    };
+    let open_receipt = |context: &mut WebContext,
+                        target: &EventLoopWindowTarget<HostEvent>,
+                        receipts: &mut ReceiptWindows,
+                        backend: &mut Backend|
+     -> Result<ReceiptWindow, Box<dyn std::error::Error>> {
+        if let Backend::Live(live) = backend {
+            let started = live.start_receipt_preview(sample_pdf_len());
+            if let Some(err) = started["error"].as_str() {
+                return Err(err.into());
+            }
+        }
+        let generation = receipts
+            .start()
+            .ok_or("A fixture receipt is already open")?;
+        let opened = (|| {
+            let child_window = WindowBuilder::new()
+                .with_owner_window(window.hwnd())
+                .with_title("Message PDF preview — synthetic fixture")
+                .with_inner_size(LogicalSize::new(840, 680))
+                .build(target)?;
+            let child_webview = build_webview(
+                context,
+                &child_window,
+                root.clone(),
+                &preload,
+                proxy.clone(),
+                Source::ReceiptPdf(generation),
+            )?;
+            child_window.set_focus();
+            Ok(ReceiptWindow {
+                generation,
+                webview: child_webview,
+                window: child_window,
+            })
+        })();
+        if opened.is_err() {
+            receipts.cancel(generation);
+            if let Backend::Live(live) = backend {
+                live.cancel_receipt_preview();
+            }
+        }
+        opened
+    };
+    if receipt_fixture {
+        receipt = Some(open_receipt(
+            &mut context,
+            &event_loop,
+            &mut receipts,
+            &mut backend,
+        )?);
+    }
+    let close_receipt = |receipt: &mut Option<ReceiptWindow>,
+                         receipts: &mut ReceiptWindows,
+                         backend: &mut Backend| {
+        if let Some(child) = receipt.take() {
+            receipts.cancel(child.generation);
+            if let Backend::Live(live) = backend {
+                live.cancel_receipt_preview();
+            }
+            drop(child);
+        }
+    };
+    let mut shell_closed = false;
+    let mut generation = 0;
+    let mut smoke_readers_closed = 0;
+    let close_reader = |reader: &mut Option<Reader>, backend: &mut Backend| {
+        if let Some(child) = reader.take() {
+            save_window_state(&child.window, WindowKind::Reader, backend);
+            drop(child);
+        }
+        match backend {
+            Backend::Fixture(desktop) => desktop.close_reader(),
+            Backend::Live(live) => live.close_reader(),
+        }
+        window.set_focus();
+        let _ = webview.focus();
+    };
+    println!("WebView2 Runtime: {}", wry::webview_version()?);
+    if live_mode && !live_smoke && extract_message_link_args(&message_link_args).is_some() {
+        let _ = proxy.send_event(HostEvent::SecondInstance(message_link_args.clone()));
+    }
+    let deadline =
+        smoke.then(|| Instant::now() + Duration::from_secs(if receipt_smoke { 45 } else { 30 }));
+    let mut result: Result<String, String> =
+        Err("WebView2 window closed before smoke completed".to_owned());
+    let exit_code = event_loop.run_return(|event, target, control| {
+        *control = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        if deadline.is_some_and(|time| Instant::now() >= time) {
+            result = Err("WebView2 smoke timed out".into());
+            *control = ControlFlow::Exit;
+            return;
+        }
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                window_id,
+                ..
+            } if window_id == window.id() => {
+                save_window_state(&window, WindowKind::Main, &backend);
+                drop(receipt_render.take());
+                close_reader(&mut reader, &mut backend);
+                close_receipt(&mut receipt, &mut receipts, &mut backend);
+                shell_closed = true;
+                window.set_visible(false);
+                if compose_windows.is_empty() && translate_windows.is_empty() {
+                    *control = ControlFlow::Exit;
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                window_id,
+                ..
+            } if reader.as_ref().is_some_and(|child| child.window.id() == window_id) => {
+                close_reader(&mut reader, &mut backend);
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                if link_notice.as_ref().is_some_and(|n| n.window.id() == window_id) {
+                    drop(link_notice.take());
+                    return;
+                }
+                if receipt.as_ref().is_some_and(|child| child.window.id() == window_id) {
+                    close_receipt(&mut receipt, &mut receipts, &mut backend);
+                    window.set_focus();
+                    let _ = webview.focus();
+                    return;
+                }
+                let translate_id = translate_windows.iter()
+                    .find(|(_, child)| child.window.id() == window_id)
+                    .map(|(&id, _)| id);
+                if let Some(id) = translate_id {
+                    drop(translate_windows.remove(&id));
+                    translate.remove(id);
+                    if let Backend::Live(live) = &mut backend {
+                        live.close_window(WindowKey::Translate(id));
+                    }
+                    if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
+                        *control = ControlFlow::Exit;
+                    }
+                    return;
+                }
+                if let Some(child) = compose_windows.values_mut().find(|child| child.window.id() == window_id) {
+                    if let Err(error) = child.request_close() {
+                        eprintln!("Unable to request fixture Compose close: {error}");
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::SecondInstance(args)) => {
+                if let Some(link_opt) = extract_message_link_args(&args) {
+                    close_reader(&mut reader, &mut backend);
+                    let open_res = match &mut backend {
+                        Backend::Live(live) => Some(live.open_local_message_link(link_opt.as_deref())),
+                        Backend::Fixture(_) => None,
+                    };
+                    match open_res {
+                        Some(Ok(_)) => match open_reader_window(
+                            &mut context,
+                            target,
+                            &mut generation,
+                            &mut backend,
+                        ) {
+                            Ok(child) => reader = Some(child),
+                            Err(_) => {
+                                if let Backend::Live(live) = &mut backend {
+                                    live.close_reader();
+                                }
+                                if !live_smoke {
+                                    link_notice = open_link_notice_window(
+                                        &mut context,
+                                        target,
+                                        LOCAL_LINK_UNAVAILABLE,
+                                    );
+                                }
+                            }
+                        },
+                        Some(Err(notice)) => {
+                            if !live_smoke {
+                                link_notice =
+                                    open_link_notice_window(&mut context, target, notice);
+                            }
+                        }
+                        None => {}
+                    }
+                } else {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                    let _ = webview.focus();
+                }
+            }
+            Event::UserEvent(HostEvent::ComposeLoad(id, event)) => {
+                if let Some(child) = compose_windows.get_mut(&id) {
+                    child.ready = matches!(event, PageLoadEvent::Finished);
+                    if child.ready && child.close_requested {
+                        if let Err(error) = child.request_close() {
+                            eprintln!("Unable to request fixture Compose close: {error}");
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::ReaderTitle(generation, title)) => {
+                if let Some(child) = reader.as_ref().filter(|child| child.generation == generation) {
+                    child.window.set_title(&title);
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptRenderLoaded(gen)) => {
+                if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
+                    let probe_guard = ReceiptProbeGuard::new(proxy.clone(), gen);
+                    if let Err(error) = render
+                        .webview
+                        .evaluate_script_with_callback("document.title", move |raw| {
+                            probe_guard.complete(raw);
+                        })
+                    {
+                        render.probe_error = Some(error.to_string());
+                        render.loaded = true;
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptRenderTitle(gen, title)) => {
+                if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
+                    if title == "executed" {
+                        render.saw_executed_title = true;
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptRenderProbe(gen, raw)) => {
+                if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
+                    render.raw_probe = Some(raw);
+                    render.loaded = true;
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptRenderProbeError(gen, error)) => {
+                if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
+                    render.probe_error.get_or_insert(error);
+                    render.loaded = true;
+                }
+            }
+            Event::UserEvent(HostEvent::FlushEvents) => {
+                if let Backend::Live(live) = &mut backend {
+                    for (key, batch) in live.drain_all_events() {
+                        let target_view = match key {
+                            WindowKey::Main => Some(&webview),
+                            WindowKey::Reader(_) => reader.as_ref().map(|r| &r.webview),
+                            WindowKey::Compose(id) => compose_windows.get(&id).map(|c| &c.webview),
+                            WindowKey::Translate(id) => {
+                                translate_windows.get(&id).map(|t| &t.webview)
+                            }
+                            WindowKey::AiSetup | WindowKey::ReceiptPdf(_) => None,
+                        };
+                        if let Some(view) = target_view {
+                            if let Ok(arg) = js_json_arg(&json!(batch)) {
+                                let _ = view.evaluate_script(&format!(
+                                    "window.__morrowDeliverEvents({arg});"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
+                let origin = match source {
+                    Source::Main if !shell_closed => Some(Origin::Main),
+                    Source::Reader(generation)
+                        if reader.as_ref().is_some_and(|child| child.generation == generation) => Some(Origin::Reader),
+                    Source::Compose(id) if compose_windows.contains_key(&id) => Some(Origin::Compose(id)),
+                    Source::Translate(id) if translate_windows.contains_key(&id) => None,
+                    Source::ReceiptPdf(id) if receipts.status(id).is_some() => None,
+                    _ => return,
+                };
+                if id == Some(0) {
+                    if smoke && !matches!(source, Source::ReceiptPdf(_)) {
+                        let outcome: Result<String, String> = serde_json::from_str(&body)
+                            .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
+                        if matches!(source, Source::Reader(_)) && outcome.is_ok() {
+                            close_reader(&mut reader, &mut backend);
+                            smoke_readers_closed += 1;
+                        } else if let Source::Translate(id) = source {
+                            if outcome.is_err() {
+                                result = outcome;
+                                *control = ControlFlow::Exit;
+                            } else if let Some(child) = translate_windows.get_mut(&id) {
+                                child.smoke_status = "passed";
+                            }
+                        } else if !matches!(source, Source::Compose(_)) || outcome.is_err() {
+                            result = outcome;
+                            *control = ControlFlow::Exit;
+                        }
+                    }
+                    return;
+                }
+                let request: Value = serde_json::from_str(&body).unwrap_or_default();
+                let channel = request["channel"].as_str().unwrap_or_default();
+                let smoke_hook = smoke && id.is_some() && request["operation"] == "invoke"
+                    && matches!((source, channel),
+                        (Source::Main, "reader:smokeStatus")
+                        | (Source::Main | Source::Compose(_), "compose:smokeWindow")
+                        | (Source::Main | Source::Translate(_), "translate:smokeWindow"))
+                    || receipt_smoke && id.is_some() && request["operation"] == "invoke"
+                        && matches!((source, channel), (Source::Main, "receipt-pdf:smokeWindow"))
+                    || live_smoke && id.is_some() && request["operation"] == "invoke"
+                        && matches!((source, channel), (Source::Main, "live:smokeWindowAction"));
+                let admission = if body.len() > max_payload_bytes(channel) {
+                    Err("Invalid bridge request")
+                } else if smoke_hook {
+                    Ok(None)
+                } else {
+                    admit(source.window(), id, &request).map(Some)
+                };
+                let unsupported = || json!({ "error": "Unsupported channel" });
+                let mut close_translate = None;
+                let mut cancel_receipt = false;
+                let op_name = request["operation"].as_str().unwrap_or_default();
+                let mut reply = if matches!(op_name, "subscribe" | "unsubscribe" | "navigate")
+                    && admission == Ok(Some(Owner::Bus))
+                {
+                    match &mut backend {
+                        Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                        Backend::Fixture(_) => match op_name {
+                            "subscribe" => json!({ "value": { "subscriptionId": 1 } }),
+                            _ => json!({ "value": true }),
+                        },
+                    }
+                } else {
+                    match admission {
+                        Err(error) => json!({ "error": error }),
+                        Ok(Some(Owner::Compose)) => origin
+                            .and_then(|origin| compose.reply(origin, &request))
+                            .unwrap_or_else(|| match &mut backend {
+                                Backend::Fixture(_) => unsupported(),
+                                Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                            }),
+                        Ok(Some(Owner::Translate)) => {
+                            let origin = match source {
+                                Source::Main | Source::Reader(_) => TranslateOrigin::Producer,
+                                Source::Translate(id) => TranslateOrigin::Translate(id),
+                                _ => TranslateOrigin::Other,
+                            };
+                            translate.reply(origin, &request).unwrap_or_else(|| match &mut backend {
+                                Backend::Fixture(_) => unsupported(),
+                                Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                            })
+                        }
+                        Ok(Some(Owner::ReceiptPdf)) => {
+                            let Source::ReceiptPdf(generation) = source else { return };
+                            let command = InvokeChannel::try_from(channel).expect("routed receipt channel");
+                            cancel_receipt = command == InvokeChannel::ReceiptPdfCancel;
+                            json!({ "value": receipts.reply(generation, command).expect("current receipt") })
+                        }
+                        Ok(Some(Owner::Bus | Owner::Main | Owner::Reader | Owner::AiSetup)) => {
+                            if matches!(source, Source::Reader(_))
+                                && channel == "reader:copyLocalMessageLink"
+                                && !reader
+                                    .as_ref()
+                                    .is_some_and(|r| r.window.is_visible() && !r.window.is_minimized())
+                            {
+                                json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } })
+                            } else {
+                                match &mut backend {
+                                    Backend::Fixture(desktop) => match origin {
+                                        Some(Origin::Main) => desktop.reply(&body),
+                                        Some(Origin::Reader) => desktop.reply_reader(&body),
+                                        Some(Origin::Compose(_)) => desktop.reply_compose(&body),
+                                        None => reply_translate_boot(desktop, &request),
+                                    },
+                                    Backend::Live(live) => live.reply_for_key(source.key(), &request),
+                                }
+                            }
+                        }
+                    Ok(None) if channel == "translate:smokeWindow" => {
+                    if let Source::Translate(id) = source {
+                        translate_windows.get_mut(&id).expect("current Translate").smoke_status = "ready";
+                        serde_json::json!({ "value": true })
+                    } else {
+                        let target_id = request["payload"]["id"].as_u64();
+                        let child = target_id.and_then(|id| translate_windows.get(&id));
+                        if request["payload"]["close"] == true {
+                            close_translate = target_id;
+                            serde_json::json!({ "value": null })
+                        } else {
+                            serde_json::json!({ "value": child.map(|child| child.smoke_status) })
+                        }
+                    }
+                    }
+                    Ok(None) if channel == "reader:smokeStatus" => json!({ "value": smoke_readers_closed }),
+                    Ok(None) if channel == "compose:smokeWindow" => {
+                            let payload = &request["payload"];
+                            let target_id = match origin {
+                                Some(Origin::Compose(id)) => Some(id),
+                                _ => payload["id"].as_u64(),
+                            };
+                            let child = target_id.and_then(|id| compose_windows.get_mut(&id));
+                            if let Some(child) = child {
+                                if matches!(source, Source::Main) && payload["close"] == true {
+                                    if let Err(error) = child.request_close() {
+                                        result = Err(error.to_string());
+                                        *control = ControlFlow::Exit;
+                                        return;
+                                    }
+                                }
+                                serde_json::json!({ "value": child.window.title() })
+                            } else {
+                                serde_json::json!({ "value": null })
+                            }
+                    }
+                    Ok(None) if channel == "live:smokeWindowAction" => {
+                        let payload = &request["payload"];
+                        let action = payload["action"].as_str().unwrap_or_default();
+                        match (action, &mut backend) {
+                            ("saveMainBounds", Backend::Live(_)) => {
+                                if let (Some(w), Some(h)) = (payload["width"].as_f64(), payload["height"].as_f64()) {
+                                    window.set_inner_size(LogicalSize::new(w, h));
+                                }
+                                save_window_state(&window, WindowKind::Main, &backend);
+                                match &backend {
+                                    Backend::Live(live) => live.place_window(WindowKind::Main, 1160.0, 760.0, &Value::Null),
+                                    Backend::Fixture(_) => unreachable!(),
+                                }
+                            }
+                            ("saveReaderBounds", Backend::Live(_)) => {
+                                if let Some(child) = reader.as_ref() {
+                                    if let (Some(w), Some(h)) = (payload["width"].as_f64(), payload["height"].as_f64()) {
+                                        child.window.set_inner_size(LogicalSize::new(w, h));
+                                    }
+                                    save_window_state(&child.window, WindowKind::Reader, &backend);
+                                    json!({ "value": true })
+                                } else {
+                                    json!({ "value": false })
+                                }
+                            }
+                            ("prepareReceiptHtml", Backend::Live(live)) => {
+                                let acct = payload["accountId"].as_str().unwrap_or_default();
+                                let email = payload["emailId"].as_str().unwrap_or_default();
+                                let pres = payload["presentation"].as_str().unwrap_or("plain");
+                                let prepared = live.prepare_receipt_pdf(acct, email, pres);
+                                if let Some(html) = prepared["value"]["html"].as_str() {
+                                    drop(receipt_render.take());
+                                    match open_receipt_render(
+                                        &mut render_context,
+                                        target,
+                                        &mut render_generation,
+                                        html,
+                                    ) {
+                                        Ok(render) => {
+                                            receipt_render = Some(render);
+                                            prepared
+                                        }
+                                        Err(error) => json!({ "error": error.to_string() }),
+                                    }
+                                } else {
+                                    prepared
+                                }
+                            }
+                            ("checkReceiptRenderScriptDisabled", Backend::Live(_)) => {
+                                drop(receipt_render.take());
+                                let hostile = "<!doctype html><html><head><title>clean</title></head><body><script>document.title='executed';</script><img src=\"x\" onerror=\"document.title='executed'\"><p>inert</p></body></html>";
+                                match open_receipt_render(
+                                    &mut render_context,
+                                    target,
+                                    &mut render_generation,
+                                    hostile,
+                                ) {
+                                    Ok(render) => {
+                                        receipt_render = Some(render);
+                                        json!({ "value": true })
+                                    }
+                                    Err(error) => json!({ "error": error.to_string() }),
+                                }
+                            }
+                            ("receiptState", Backend::Live(_)) => json!({
+                                "value": {
+                                    "readerOpen": reader.is_some(),
+                                    "pdfOpen": receipt.is_some(),
+                                    "readersClosed": smoke_readers_closed,
+                                    "renderLoaded": receipt_render.as_ref().is_some_and(|r| r.loaded),
+                                    "renderScriptBlocked": receipt_render.as_ref().is_some_and(|r| {
+                                        crate::live::receipt_render_script_blocked(
+                                            r.loaded,
+                                            r.saw_executed_title,
+                                            r.raw_probe.as_deref(),
+                                            r.probe_error.as_deref(),
+                                        )
+                                    }),
+                                    "renderRawProbe": receipt_render.as_ref().and_then(|r| r.raw_probe.as_deref()),
+                                    "renderProbeError": receipt_render.as_ref().and_then(|r| r.probe_error.as_deref()),
+                                    "renderSawExecutedTitle": receipt_render.as_ref().is_some_and(|r| r.saw_executed_title),
+                                }
+                            }),
+                            ("readSmokeClipboard", Backend::Live(live)) => {
+                                json!({ "value": live.smoke_clipboard_text() })
+                            }
+                            ("openMessageLink", Backend::Live(_)) => {
+                                close_reader(&mut reader, &mut backend);
+                                let link = payload["link"].as_str();
+                                let open_res = match &mut backend {
+                                    Backend::Live(live) => live.open_local_message_link(link),
+                                    Backend::Fixture(_) => unreachable!(),
+                                };
+                                match open_res {
+                                    Ok(seed) => {
+                                        match open_reader_window(
+                                            &mut context,
+                                            target,
+                                            &mut generation,
+                                            &mut backend,
+                                        ) {
+                                            Ok(child) => {
+                                                reader = Some(child);
+                                                json!({ "value": { "ok": true, "keepUnread": seed["keepUnread"] } })
+                                            }
+                                            Err(error) => {
+                                                if let Backend::Live(live) = &mut backend {
+                                                    live.close_reader();
+                                                }
+                                                json!({ "error": error.to_string() })
+                                            }
+                                        }
+                                    }
+                                    Err(notice) => {
+                                        let last_notice = match &backend {
+                                            Backend::Live(live) => live.last_link_notice(),
+                                            Backend::Fixture(_) => None,
+                                        };
+                                        json!({ "value": { "ok": false, "message": notice, "lastNotice": last_notice } })
+                                    }
+                                }
+                            }
+                            ("instanceState", Backend::Live(_)) => json!({
+                                "value": {
+                                    "bound": instance_port.is_some(),
+                                    "port": instance_port,
+                                    "hasBearerToken": instance_port.is_some(),
+                                }
+                            }),
+                            ("sandboxStatus", Backend::Live(live)) => {
+                                json!({ "value": live.sandbox_status() })
+                            }
+                            ("seedUpdateQuiescence", Backend::Live(live)) => {
+                                live.seed_smoke_update_ready("9.9.9");
+                                json!({ "value": live.sandbox_status()["updater"] })
+                            }
+                            _ => unsupported(),
+                        }
+                    }
+                    Ok(None) if channel == "receipt-pdf:smokeWindow" => {
+                        let payload = &request["payload"];
+                        if payload["open"] == true {
+                            match open_receipt(&mut context, target, &mut receipts, &mut backend) {
+                                Ok(child) => {
+                                    let generation = child.generation;
+                                    receipt = Some(child);
+                                    json!({ "value": generation })
+                                }
+                                Err(error) => json!({ "error": error.to_string() }),
+                            }
+                        } else {
+                            let child = receipt.as_ref().filter(|child| payload["id"] == child.generation);
+                            if let Some(child) = child.filter(|_| payload["exercise"] == true) {
+                                let exercise = include_str!("receipt-smoke-window.js");
+                                match js_json_arg(&json!(SAVE_UNAVAILABLE)) {
+                                    Ok(expected) => {
+                                        if let Err(error) = child.webview.evaluate_script(&format!("({exercise})({expected});")) {
+                                            result = Err(error.to_string());
+                                            *control = ControlFlow::Exit;
+                                            return;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        result = Err(error.to_string());
+                                        *control = ControlFlow::Exit;
+                                        return;
+                                    }
+                                }
+                            }
+                            json!({ "value": child.and_then(|child| receipts.status(child.generation)) })
+                        }
+                    }
+                    _ => unsupported(),
+                }
+                };
+                let response = reply.as_object_mut().expect("object reply");
+                if let Some(info) = response.remove("openTranslate") {
+                    if let Some(previous) = info["previous"].as_u64() {
+                        drop(translate_windows.remove(&previous));
+                    }
+                    let translate_id = info["id"].as_u64().expect("Translate ID");
+                    let title = info["title"].as_str().expect("Translate title");
+                    let opened = (|| -> Result<TranslateWindow, Box<dyn std::error::Error>> {
+                        let window = WindowBuilder::new()
+                            .with_title(title)
+                            .with_inner_size(LogicalSize::new(1100, 760))
+                            .with_min_inner_size(LogicalSize::new(760, 480))
+                            .build(target)?;
+                        let webview = build_webview(
+                            &mut context, &window, root.clone(), &preload, proxy.clone(),
+                            Source::Translate(translate_id),
+                        )?;
+                        window.set_focus();
+                        Ok(TranslateWindow { webview, window, smoke_status: "loading" })
+                    })();
+                    match opened {
+                        Ok(child) => { translate_windows.insert(translate_id, child); }
+                        Err(error) => {
+                            eprintln!("Unable to open fixture Translate: {error}");
+                            translate.remove(translate_id);
+                            reply = serde_json::json!({ "error": OPEN_FAILED });
+                        }
+                    }
+                } else if let Some(info) = response.remove("openCompose") {
+                    let compose_id = info["id"].as_u64().expect("Compose ID");
+                    let title = info["title"].as_str().expect("Compose title").to_owned();
+                    let opened = (|| -> Result<ComposeWindow, Box<dyn std::error::Error>> {
+                        let window = WindowBuilder::new()
+                            .with_title(&title)
+                            .with_inner_size(LogicalSize::new(1200, 900))
+                            .with_min_inner_size(LogicalSize::new(720, 560))
+                            .build(target)?;
+                        let webview = build_webview(
+                            &mut context, &window, root.clone(), &preload, proxy.clone(),
+                            Source::Compose(compose_id),
+                        )?;
+                        window.set_focus();
+                        Ok(ComposeWindow { webview, window, ready: false, close_requested: false })
+                    })();
+                    match opened {
+                        Ok(child) => { compose_windows.insert(compose_id, child); }
+                        Err(error) => {
+                            compose.remove(compose_id);
+                            reply = serde_json::json!({ "error": format!("Unable to open fixture Compose: {error}") });
+                        }
+                    }
+                } else if response.remove("openReader").is_some() {
+                    match open_reader_window(
+                        &mut context,
+                        target,
+                        &mut generation,
+                        &mut backend,
+                    ) {
+                        Ok(child) => reader = Some(child),
+                        Err(error) => {
+                            match &mut backend {
+                                Backend::Fixture(desktop) => desktop.close_reader(),
+                                Backend::Live(live) => live.close_reader(),
+                            }
+                            reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
+                        }
+                    }
+                }
+                let response = reply.as_object_mut().expect("object reply");
+                let title = response.remove("composeTitle");
+                let close_id = response.remove("closeCompose").and_then(|id| id.as_u64());
+                if let Some(update) = response.remove("translateUpdate") {
+                    let target = update["id"].as_u64().and_then(|id| translate_windows.get(&id));
+                    if let Some(child) = target {
+                        if let Ok(arg) = js_json_arg(&update["snapshot"]) {
+                            let _ = child.webview.evaluate_script(&format!(
+                                "window.__morrowFixtureTranslateUpdate({arg});"
+                            ));
+                        }
+                    }
+                }
+                let is_fixture = matches!(&backend, Backend::Fixture(_));
+                let translate_event = response.remove("mailTranslateEvent").filter(|_| is_fixture);
+                let draft_event = response.remove("aiDraftWriteEvent").filter(|_| is_fixture);
+                let update_prepare = response
+                    .remove("updatePrepareForInstall")
+                    .filter(|_| is_fixture);
+                let update_resume = response.remove("updateResume").filter(|_| is_fixture);
+                let update_state = response.remove("updateState").filter(|_| is_fixture);
+                let sync_status = response.remove("syncStatus").filter(|_| is_fixture);
+                let delivered_events = response.remove("events");
+                let reply_view = match source {
+                    Source::Main => &webview,
+                    Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
+                    Source::ReceiptPdf(_) => &receipt.as_ref().expect("current receipt").webview,
+                    Source::Translate(id) => &translate_windows[&id].webview,
+                    Source::Compose(id) => {
+                        let child = compose_windows.get_mut(&id).expect("current Compose");
+                        if let Some(title) = title.as_ref().and_then(serde_json::Value::as_str) {
+                            child.window.set_title(title);
+                        }
+                        &child.webview
+                    }
+                };
+                if id.is_some()
+                    || sync_status.is_some()
+                    || translate_event.is_some()
+                    || draft_event.is_some()
+                    || update_prepare.is_some()
+                    || update_resume.is_some()
+                    || update_state.is_some()
+                    || delivered_events.is_some()
+                {
+                    let eval_result = build_reply_script(
+                        id,
+                        &reply,
+                        &[
+                            ("__morrowFixtureSyncStatus", sync_status.as_ref()),
+                            ("__morrowLiveTranslateEvent", translate_event.as_ref()),
+                            ("__morrowLiveDraftWriteEvent", draft_event.as_ref()),
+                            ("__morrowLiveUpdatePrepareForInstall", update_prepare.as_ref()),
+                            ("__morrowLiveUpdateResume", update_resume.as_ref()),
+                            ("__morrowLiveUpdateState", update_state.as_ref()),
+                            ("__morrowDeliverEvents", delivered_events.as_ref()),
+                        ],
+                    )
+                    .map_err(|error| error.to_string())
+                    .and_then(|script| reply_view.evaluate_script(&script).map_err(|e| e.to_string()));
+                    if let Err(error) = eval_result {
+                        result = Err(error);
+                        *control = ControlFlow::Exit;
+                    }
+                }
+                if matches!(&backend, Backend::Live(_)) {
+                    let _ = proxy.send_event(HostEvent::FlushEvents);
+                }
+                if cancel_receipt {
+                    close_receipt(&mut receipt, &mut receipts, &mut backend);
+                    window.set_focus();
+                    let _ = webview.focus();
+                }
+                if let Some(id) = close_translate {
+                    drop(translate_windows.remove(&id));
+                    translate.remove(id);
+                }
+                if let Some(id) = close_id {
+                    drop(compose_windows.remove(&id));
+                    compose.remove(id);
+                    if let Backend::Live(live) = &mut backend {
+                        live.close_window(WindowKey::Compose(id));
+                    }
+                    if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
+                        *control = ControlFlow::Exit;
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+    drop(receipt_render);
+    drop(link_notice);
+    drop(receipt);
+    drop(translate_windows);
+    drop(compose_windows);
+    drop(reader);
+    drop(webview);
+    drop(window);
+    drop(render_context);
+    drop(render_profile);
+    drop(context);
+
+    if exit_code != 0 {
+        return Err(format!("Native window exited with status {exit_code}").into());
+    }
+    match &backend {
+        Backend::Fixture(desktop) => {
+            let (fixture_reads, rust_reads) = desktop.counts();
+            if smoke {
+                println!("WebView2 {}", result?);
+                if receipt_smoke {
+                    println!("WebView2 synthetic Receipt PDF passed (render, Save refusal, cancel, reopen)");
+                }
+                if !writer && (rust_reads != 4 || fixture_reads == 0) {
+                    return Err(format!(
+                        "Native reply counts differ (fixture={fixture_reads}, Rust={rust_reads})"
+                    )
+                    .into());
+                }
+            }
+            println!(
+                "WebView2 closed; fixture replies={fixture_reads}, Rust Templates replies={rust_reads}"
+            );
+        }
+        Backend::Live(live) => {
+            let live_reads = live.counts();
+            if smoke {
+                println!("WebView2 {}", result?);
+                if receipt_smoke {
+                    println!("WebView2 synthetic Receipt PDF passed (render, Save refusal, cancel, reopen)");
+                }
+                if live_reads == 0 {
+                    return Err("Native live check failed (live=0)".into());
+                }
+            }
+            println!("WebView2 closed; live Rust replies={live_reads}");
+        }
+    }
+    Ok(())
+}
+
+/// Serialize a JSON value into a `JSON.parse("...")` argument for `evaluate_script`,
+/// escaping `<`, `>`, `&`, U+2028, and U+2029 so host values cannot break out of
+/// JS string/script contexts or trigger JS object-literal `__proto__` mutation.
+fn js_json_arg(value: &Value) -> Result<String, serde_json::Error> {
+    let raw = serde_json::to_string(value)?;
+    let quoted = serde_json::to_string(&raw)?;
+    let mut escaped = String::with_capacity(quoted.len());
+    for ch in quoted.chars() {
+        match ch {
+            '<' => escaped.push_str("\\u003c"),
+            '>' => escaped.push_str("\\u003e"),
+            '&' => escaped.push_str("\\u0026"),
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
+            _ => escaped.push(ch),
+        }
+    }
+    Ok(format!("JSON.parse({escaped})"))
+}
+
+fn build_reply_script(
+    id: Option<u64>,
+    reply: &Value,
+    events: &[(&str, Option<&Value>)],
+) -> Result<String, serde_json::Error> {
+    let mut script = if let Some(id) = id {
+        let reply_arg = js_json_arg(reply)?;
+        format!("window.__morrowFixtureReply({id}, {reply_arg});")
+    } else {
+        String::new()
+    };
+    for (handler, payload) in events {
+        if let Some(data) = payload {
+            let arg = js_json_arg(data)?;
+            script.push_str(&format!("window.{handler}({arg});"));
+        }
+    }
+    Ok(script)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_js_json_arg(arg: &str) -> Value {
+        let inner = arg
+            .strip_prefix("JSON.parse(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .expect("JSON.parse(...) wrapper");
+        let raw_json: String = serde_json::from_str(inner).expect("escaped JS string literal");
+        serde_json::from_str(&raw_json).expect("inner JSON payload")
+    }
+
+    #[test]
+    fn js_json_arg_escapes_script_breaks_and_line_separators_losslessly() {
+        let evil = json!({
+            "subject": "Hi </script><img onerror=alert(1)>&\u{2028}\u{2029}",
+            "__proto__": { "polluted": true },
+            "lines": "a\nb\r\nc\"d\\e"
+        });
+        let encoded = js_json_arg(&evil).expect("encode evil payload");
+        assert!(!encoded.contains('<'));
+        assert!(!encoded.contains('>'));
+        assert!(!encoded.contains('&'));
+        assert!(!encoded.contains('\u{2028}'));
+        assert!(!encoded.contains('\u{2029}'));
+        assert!(!encoded.contains("</script>"));
+        assert!(encoded.contains("\\u003c/script\\u003e"));
+        assert!(encoded.contains("\\u0026"));
+        assert!(encoded.contains("\\u2028"));
+        assert!(encoded.contains("\\u2029"));
+        assert_eq!(decode_js_json_arg(&encoded), evil);
+    }
+
+    #[test]
+    fn build_reply_script_safely_encodes_reply_and_all_live_events() {
+        let trap = "x\u{2028}y\u{2029}z</script>&<>";
+        let reply = json!({ "value": { "accountId": trap } });
+        let sync = json!({ "message": trap });
+        let tr = json!({ "reqId": trap, "type": "error" });
+        let draft = json!({ "reqId": trap, "type": "error" });
+
+        let script = build_reply_script(
+            Some(42),
+            &reply,
+            &[
+                ("__morrowFixtureSyncStatus", Some(&sync)),
+                ("__morrowLiveTranslateEvent", Some(&tr)),
+                ("__morrowLiveDraftWriteEvent", Some(&draft)),
+            ],
+        )
+        .expect("script");
+        assert!(script.starts_with("window.__morrowFixtureReply(42, JSON.parse("));
+        assert!(script.contains("window.__morrowFixtureSyncStatus(JSON.parse("));
+        assert!(script.contains("window.__morrowLiveTranslateEvent(JSON.parse("));
+        assert!(script.contains("window.__morrowLiveDraftWriteEvent(JSON.parse("));
+        assert!(!script.contains('<'));
+        assert!(!script.contains('>'));
+        assert!(!script.contains('&'));
+        assert!(!script.contains('\u{2028}'));
+        assert!(!script.contains('\u{2029}'));
+    }
+}

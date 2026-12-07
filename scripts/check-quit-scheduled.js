@@ -12,6 +12,7 @@ function settle() {
 
 async function flush() {
   for (let i = 0; i < 6; i += 1) await settle();
+  await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 function event() {
@@ -224,21 +225,31 @@ async function checkMacClose() {
   assert.equal(quitCalls, 0);
 
   let darwinQuits = 0;
+  let darwinCleanups = 0;
   const darwinQuit = quitScheduled.createQuitController({
     platform: "darwin",
     listRows: () => [],
     requestChoice: async () => { throw new Error("empty queue must not ask"); },
     quitApp() {
       darwinQuits += 1;
-      darwinQuit.onBeforeQuit({ preventDefault() {} });
+      const retry = event();
+      assert.equal(darwinQuit.onBeforeQuit(retry), "allow");
+      assert.equal(retry.prevented, false);
     },
-    cleanup: async () => {},
+    cleanup: async () => { darwinCleanups += 1; },
   });
   const darwinQuitEvent = event();
   assert.equal(darwinQuit.onBeforeQuit(darwinQuitEvent), "cleanup");
   assert.equal(darwinQuitEvent.prevented, true);
+  await settle();
+  assert.equal(darwinCleanups, 1);
+  assert.equal(darwinQuits, 0, "ordinary quit waits beyond the cleanup microtasks");
+  const duplicateQuit = event();
+  assert.equal(darwinQuit.onBeforeQuit(duplicateQuit), "blocked");
+  assert.equal(duplicateQuit.prevented, true);
   await flush();
-  assert.equal(darwinQuits, 1);
+  assert.equal(darwinCleanups, 1);
+  assert.equal(darwinQuits, 1, "cleanup schedules exactly one quit retry");
   const duringDarwinQuit = event();
   assert.equal(darwinQuit.onClose(duringDarwinQuit), "allow");
   assert.equal(duringDarwinQuit.prevented, false);

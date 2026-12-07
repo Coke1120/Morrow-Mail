@@ -1,7 +1,10 @@
 "use strict";
 
 const fs = require("node:fs/promises");
+const { statSync } = require("node:fs");
 const path = require("node:path");
+const { execFile } = require("node:child_process");
+const { pipeline } = require("node:stream/promises");
 const { digest } = require("./local-folders");
 const { reviewOriginals } = require("./forward-originals");
 const { entries, LIMITS, metadata } = require("./mbox-reader");
@@ -9,6 +12,7 @@ const { entries, LIMITS, metadata } = require("./mbox-reader");
 const MAX_MESSAGES = 50;
 const MAX_BYTES = 64 * 1024 * 1024;
 const ENVELOPE = Buffer.from("From - Thu Jan  1 00:00:00 1970\n");
+const FRAME_MAGIC = Buffer.from("MFR1");
 const unsupported = index => new Error(`Message ${index + 1} cannot round-trip through mboxrd. Save its original EML separately or select other messages.`);
 
 function review(archive, sources) {
@@ -22,14 +26,52 @@ function review(archive, sources) {
   return result;
 }
 
-function frame(raw, index) {
+function mboxFrameExecutable() {
+  const configured = process.env.MORROW_RUST_MBOXRD_FRAME;
+  if (configured !== undefined) return path.isAbsolute(configured) ? configured : undefined;
+  if (!process.versions.electron || !path.isAbsolute(process.resourcesPath || "") || !require("electron").app.isPackaged) return;
+
+  const name = process.platform === "win32" ? "morrow-mboxrd-frame.exe" : "morrow-mboxrd-frame";
+  const bundled = path.join(process.resourcesPath, "morrow-rust", name);
+  try {
+    if (statSync(bundled, { throwIfNoEntry: false })?.isFile()) return bundled;
+  } catch {
+    // An inaccessible bundled helper leaves the JavaScript fallback in charge.
+  }
+}
+
+async function frameWithRust(executable, body, original) {
+  let child;
+  const response = new Promise((resolve, reject) => {
+    child = execFile(executable, [], {
+      encoding: "buffer", env: {}, timeout: 2000, killSignal: "SIGKILL", windowsHide: true,
+      // Each added quote takes five bytes of input and, except at EOF, an LF.
+      maxBuffer: FRAME_MAGIC.length + body.length + Math.ceil(body.length / 6),
+    }, (error, stdout) => error ? reject(error) : resolve(stdout));
+  });
+  const [written, read] = await Promise.allSettled([child ? pipeline([body], child.stdin) : null, response]);
+  if (written.status !== "fulfilled" || read.status !== "fulfilled" ||
+      !read.value.subarray(0, FRAME_MAGIC.length).equals(FRAME_MAGIC)) return;
+  const candidate = read.value.subarray(FRAME_MAGIC.length);
+  const bytes = candidate.toString("latin1");
+  // Reversibility plus no bare From line proves the quoting is canonical.
+  if (!/(^|\n)From /.test(bytes) && bytes.replace(/(^|\n)>(>*From )/g, "$1$2") === original) return candidate;
+}
+
+async function frame(raw, index, helper) {
   // latin1 maps each octet to one code unit, including binary MIME. Match
   // physical LF-delimited lines and leave every original line ending intact.
   const bytes = raw.toString("latin1");
   const divider = /\r?\n\r?\n/.exec(bytes);
   if (!divider || !bytes.endsWith("\n")) throw unsupported(index);
   const bodyStart = divider.index + divider[0].length;
-  const escaped = bytes.slice(bodyStart).replace(/(^|\n)(>*From )/g, "$1>$2");
+  const body = bytes.slice(bodyStart);
+  if (helper.executable && body.length <= LIMITS.message) {
+    const candidate = await frameWithRust(helper.executable, raw.subarray(bodyStart), body);
+    if (candidate) return [ENVELOPE, raw.subarray(0, bodyStart), candidate];
+    helper.executable = undefined;
+  }
+  const escaped = body.replace(/(^|\n)(>*From )/g, "$1>$2");
   return [ENVELOPE, raw.subarray(0, bodyStart), Buffer.from(escaped, "latin1")];
 }
 
@@ -41,6 +83,7 @@ async function save(archive, sources, proof, pick) {
   if (review(archive, sources).proof !== proof) throw new Error("The selected originals changed. Review your selection again.");
 
   const hashes = reviewed.items.map(item => archive.originalMetadata(item.id).rawSha);
+  const helper = { executable: mboxFrameExecutable() };
   const staged = await fs.mkdtemp(path.join(path.dirname(destination), ".morrow-mbox-"));
   const temporary = path.join(staged, "archive");
   try {
@@ -53,7 +96,7 @@ async function save(archive, sources, proof, pick) {
         }
         const raw = archive.raw(item.id);
         if (digest(raw) !== hashes[index]) throw new Error("A selected original changed. Review your selection again.");
-        for (const bytes of frame(raw, index)) await file.writeFile(bytes);
+        for (const bytes of await frame(raw, index, helper)) await file.writeFile(bytes);
       }
       let index = 0;
       try {

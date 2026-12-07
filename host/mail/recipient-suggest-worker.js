@@ -1,5 +1,6 @@
-const { parentPort } = require("node:worker_threads");
+const { parentPort, workerData } = require("node:worker_threads");
 const suggest = require("../../shared/recipient-suggest");
+const { compare } = new Intl.Collator(workerData?.locale);
 
 const copies = new Map();
 const messages = new Map();
@@ -60,7 +61,7 @@ function query(text) {
     }
     const score = slot => slot.lastSeen + (slot.count - 1) * suggest.EXTRA_SIGHTING_MS;
     ranked = [...addresses.values()].sort((left, right) => score(right) - score(left)
-      || right.lastSeen - left.lastSeen || left.email.localeCompare(right.email));
+      || right.lastSeen - left.lastSeen || compare(left.email, right.email));
   }
   return suggest.filter(ranked, text);
 }

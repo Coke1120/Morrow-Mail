@@ -1,8 +1,20 @@
 "use strict";
 
 const fs = require("node:fs");
+const { recognizeHeaders } = require("./eml-rust");
 
-async function readEml(source, limits, stamp, check) {
+function recognizeHeadersJs(bytes, complete) {
+  const preview = bytes.toString("latin1");
+  const separator = /\r?\n\r?\n/.exec(preview);
+  // A header-only original may omit the separator if its last line is complete.
+  if (!separator && (!complete || !preview.endsWith("\r\n"))) return false;
+  const headerEnd = separator ? separator.index : preview.length - 2;
+  const headers = preview.slice(0, headerEnd).replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/);
+  return headers.every(line => /^[!-9;-~]+:/.test(line) && !/[\0\r]/.test(line))
+    && headers.some(line => /^(?:from|date|subject|message-id|to):/i.test(line));
+}
+
+async function readEml(source, limits, stamp, check, signal) {
   const invalid = { failure: "Invalid or incomplete EML headers. The source file was unchanged." };
   if (!source.size) return invalid;
   if (source.size > limits.message) return { failure: "EML exceeds the 32 MiB message limit." };
@@ -23,15 +35,18 @@ async function readEml(source, limits, stamp, check) {
         position += bytesRead;
       }
       if (!matches(await handle.stat()) || !matches(await fs.promises.lstat(source.source))) return changed;
-      const preview = raw.subarray(0, limits.headers).toString("latin1");
-      const separator = /\r?\n\r?\n/.exec(preview);
-      // An empty body may omit the separator. Only use EOF when the entire
-      // file fits in the header limit and its last header line is complete.
-      if (!separator && (raw.length > limits.headers || !preview.endsWith("\r\n"))) return invalid;
-      const headerEnd = separator ? separator.index : preview.length - 2;
-      const headers = preview.slice(0, headerEnd).replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/);
-      if (!headers.every(line => /^[!-9;-~]+:/.test(line) && !/[\0\r]/.test(line))
-        || !headers.some(line => /^(?:from|date|subject|message-id|to):/i.test(line))) return invalid;
+      const preview = raw.subarray(0, limits.headers);
+      const complete = preview.length === raw.length;
+      const native = recognizeHeaders(preview, complete, signal);
+      let recognized;
+      if (native) {
+        recognized = await native;
+        check();
+        // The selector must still refer to the same file after waiting on Rust.
+        if (!matches(await handle.stat()) || !matches(await fs.promises.lstat(source.source))) return changed;
+        check();
+      }
+      if (!(recognized ?? recognizeHeadersJs(preview, complete))) return invalid;
       return { raw };
     } finally { await handle.close(); }
   } catch (failure) {

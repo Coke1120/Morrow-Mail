@@ -2,16 +2,59 @@
 
 // Real sandboxed renderer, preload, attachment handler, local SQLite and parser worker.
 const assert = require("node:assert/strict");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const runElectron = require("./run-electron-mail-smoke.cjs");
+const prefix = "morrow-attachment-data-";
+if (!process.versions.electron) {
+  runElectron(__filename, prefix);
+  return;
+}
 const { setTimeout: delay } = require("node:timers/promises");
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 const { createReaderHost, CHANNELS } = require("../host/reader-window");
-const { zipFiles } = require("../host/mail/zip-bytes");
+const { crc32, zipFiles } = require("../host/mail/zip-bytes");
 const fixture = require("./mail-performance-fixture");
+const testHelper = process.env.MORROW_ZIP_PREVIEW_TEST_HELPER;
+const directoryHelper = process.env.MORROW_ZIP_DIRECTORY_TEST_HELPER;
+const checksumRuns = [];
+const directoryRuns = [];
+let overrideChecksumReply;
+let overrideDirectoryReply, holdDirectoryInput;
+if (testHelper || directoryHelper) {
+  const childProcess = require("node:child_process");
+  const execFile = childProcess.execFile;
+  childProcess.execFile = (...parameters) => {
+    const [file, args, options, callback] = parameters;
+    if (options?.encoding !== "buffer" || typeof callback !== "function") return execFile(...parameters);
+    const directory = directoryHelper && file === process.env.MORROW_RUST_ZIP_DIRECTORY && options.env;
+    if (!directory && !(testHelper && [testHelper, process.env.MORROW_RUST_ZIP_CRC32].includes(file))) {
+      return execFile(...parameters);
+    }
+    const run = { file };
+    (directory ? directoryRuns : checksumRuns).push(run);
+    const child = execFile(file, args, options, (error, stdout, stderr) => {
+      Object.assign(run, { error: error?.code ?? null, bytes: stdout.length, pid: child.pid });
+      if (directory) run.stdout = stdout;
+      callback(error, (directory ? overrideDirectoryReply : overrideChecksumReply) ?? stdout, stderr);
+    });
+    if (directory) {
+      child.once("exit", (code, signal) => Object.assign(run, { code, signal }));
+      run.pid = child.pid;
+      if (holdDirectoryInput) {
+        // Keep the real helper waiting for stdin while the renderer cancels.
+        const { Writable } = require("node:stream");
+        const stdin = child.stdin;
+        child.once("exit", () => stdin.destroy());
+        child.stdin = new Writable({ write(_chunk, _encoding, next) { next(); } });
+      }
+    }
+    return child;
+  };
+}
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-attachment-data-"));
+const root = runElectron.fixturePath(prefix);
 Object.assign(process.env, { MORROW_MAIL_DIR: root, MORROW_USER_DATA: root, MORROW_AI_CONFIG_DIR: root, MORROW_MAIL_SECRETS: "memory" });
 app.setPath("userData", root);
 app.disableHardwareAcceleration();
@@ -88,6 +131,11 @@ const unicodeArchive = archive([
 const expectedPaths = ["contacts/聯絡表.csv", "contacts/咖啡.csv", "contacts/crc.csv", "contacts/version.csv",
   "contacts/utf8.csv", "contacts/truncated.csv"];
 const contacts = ["unicode", "contacts.zip", "application/zip", unicodeArchive];
+const nearLimit = (testHelper || directoryHelper) && archive(Array.from({ length: 250 }, (_, i) => {
+  const name = `photos/${i}-${"x".repeat(4096)}.jpg`;
+  return [name, "x", unicodePath(`photos/相片-${i}.jpg`, crc32(Buffer.from(name)))];
+}));
+const legacyZipName = Buffer.from(Array.from({ length: 255 }, (_, i) => i + 1));
 
 const photo = [["finals/a.jpg", "one"], ["finals/b.jpg", "two!"], ["finals/c.jpg", "three"],
   ["review/a.jpg", "draft"], ["聯絡表.jpg", "contact sheet"]];
@@ -109,6 +157,11 @@ const files = [
   ["byte-cap", "over.csv", "text/csv", Buffer.alloc(1024 * 1024 + 1, 97)],
   ["ordinary", "ordinary.txt", "text/plain", Buffer.from("plain text")],
   contacts,
+  ...(nearLimit ? [["zip-near-limit", "near-limit.zip", "application/zip", nearLimit]] : []),
+  ...(directoryHelper ? [
+    ["legacy-zip", "legacy.zip", "application/zip", archive([[legacyZipName, "x", Buffer.alloc(4)]])],
+    ["nul-zip", "nul.zip", "application/zip", archive([[Buffer.from([0]), "x", Buffer.alloc(4)]])],
+  ] : []),
 ];
 const part = ([id, filename, mimeType, bytes]) => ({ id, filename, mimeType, size: bytes.length, storageUrl: "local:" + id });
 const messages = [
@@ -136,6 +189,176 @@ async function view(win, name) {
 async function close(win) {
   await run(win, '$("attachment-preview-close").click()');
   await wait(win, `!${dialog}.open && !${panel}.childNodes.length`);
+}
+
+async function checkZipDirectoryHelper(win) {
+  const setting = "MORROW_RUST_ZIP_DIRECTORY";
+  const previous = process.env[setting];
+  const invoke = (channel, params) => run(win, `window.morrow.invoke(${JSON.stringify(channel)}, ${JSON.stringify(params)})`);
+  const request = (attachmentId, requestId = randomUUID()) =>
+    invoke(previewChannel, { emailId: messages[0].id, accountId, attachmentId, requestId });
+  try {
+    delete process.env[setting];
+    const ids = ["unicode", "zip-near-limit", "photos", "legacy-zip", "nul-zip", "malformed-zip", "encrypted", "entry-cap"];
+    const expected = [];
+    for (const id of ids) expected.push(await request(id));
+    assert.deepEqual(expected[3], ok({ type: "zip", entries: [
+      { name: require("iconv-lite").decode(legacyZipName, "cp437"), bytes: 1 },
+    ] }));
+    assert.deepEqual(expected.slice(4).map(reply => reply.error.code), Array(4).fill("invalid-data-preview"));
+
+    process.env[setting] = directoryHelper;
+    for (const [i, id] of ids.entries()) {
+      const before = directoryRuns.length;
+      assert.deepEqual(await request(id), expected[i], id);
+      assert.equal(directoryRuns.length - before, 1, id);
+      const child = directoryRuns.at(-1);
+      assert.deepEqual([child.error, child.code, child.signal], [null, 0, null], id);
+      assert.deepEqual(JSON.parse(child.stdout), expected[i].data ?? { error: expected[i].error.message }, id);
+    }
+    const before = directoryRuns.length;
+    assert.deepEqual(await view(win, "contacts.zip"), expectedPaths.map(name => [name, "4"]));
+    await close(win);
+    assert.equal(directoryRuns.length - before, 1);
+
+    // A known error reply must reach IPC even when the JavaScript fallback would succeed.
+    overrideDirectoryReply = Buffer.from(JSON.stringify({ error: expected[5].error.message }));
+    assert.deepEqual(await request("unicode"), expected[5]);
+    overrideDirectoryReply = undefined;
+    process.env[setting] = path.join(root, "missing-zip-directory");
+    assert.deepEqual(await request("unicode"), expected[0]);
+    assert.equal(directoryRuns.at(-1).error, "ENOENT");
+    process.env[setting] = directoryHelper;
+    const sample = { type: "zip", entries: [{ name: "helper-result.txt", bytes: 4 }] };
+    overrideDirectoryReply = Buffer.from(JSON.stringify(sample));
+    assert.deepEqual(await request("unicode"), ok(sample));
+    overrideDirectoryReply = Buffer.from('{"error":"unexpected error"}');
+    assert.deepEqual(await request("unicode"), expected[0]);
+    overrideDirectoryReply = Buffer.from('{"type":"zip","entries":[{"name":"x","bytes":-1}]}');
+    assert.deepEqual(await request("unicode"), expected[0]);
+    overrideDirectoryReply = undefined;
+
+    holdDirectoryInput = true;
+    assert.deepEqual(await request("unicode"), expected[0]);
+    assert.equal(directoryRuns.at(-1).signal, "SIGKILL");
+    const requestId = randomUUID();
+    const start = directoryRuns.length;
+    const pending = request("unicode", requestId);
+    for (let i = 0; i < 200 && directoryRuns.length === start; i++) await delay(1);
+    assert.equal(directoryRuns.length, start + 1);
+    const child = directoryRuns.at(-1);
+    await invoke("mail:cancelAttachmentRequest", { requestId });
+    assert.deepEqual(await pending, { success: false, error: {
+      code: "cancelled", message: "cancelled", status: 0, retryable: false,
+    } });
+    assert.equal(child.signal, "SIGKILL");
+    assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
+    assert.deepEqual(Buffer.from(db.readBlob("unicode").data), unicodeArchive);
+    console.log("zip-directory-helper-ok: real exits, exact replies, CP437 parity, fallback and cancelled child reaped");
+  } finally {
+    overrideDirectoryReply = undefined;
+    holdDirectoryInput = false;
+    if (previous) process.env[setting] = previous;
+    else delete process.env[setting];
+  }
+}
+
+async function checkZipHelper(win) {
+  const setting = "MORROW_RUST_ZIP_CRC32";
+  const previous = process.env[setting];
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  const helper = (name, commands) => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, "#!/bin/sh\n" + commands + "\n", { mode: 0o700 });
+    return file;
+  };
+  const invoke = (channel, params) => run(win, `window.morrow.invoke(${JSON.stringify(channel)}, ${JSON.stringify(params)})`);
+  const request = (attachmentId, requestId = randomUUID()) =>
+    invoke(previewChannel, { emailId: messages[0].id, accountId, attachmentId, requestId });
+  const select = executable => {
+    if (executable) process.env[setting] = executable;
+    else delete process.env[setting];
+  };
+  const ids = ["unicode", "zip-near-limit", "photos", "malformed-zip", "encrypted", "entry-cap", "byte-cap"];
+  const pidFile = path.join(root, "zip-preview-child.pid");
+  const readPid = () => Number(fs.readFileSync(pidFile, "utf8"));
+  const reaped = pid => assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  const late = helper("late-crc", `printf '%s' "$$" > ${quote(pidFile)}\nexec /bin/sleep 10`);
+  try {
+    select();
+    const expected = [];
+    for (const id of ids) expected.push(await request(id));
+    assert.deepEqual(expected[0], ok({ type: "zip", entries: expectedPaths.map(name => ({ name, bytes: 4 })) }));
+    assert.deepEqual(expected[1], ok({ type: "zip", entries: Array.from({ length: 250 }, (_, i) =>
+      ({ name: `photos/相片-${i}.jpg`, bytes: 1 })) }));
+    assert.deepEqual(expected.slice(3).map(reply => reply.error.code),
+      ["invalid-data-preview", "invalid-data-preview", "invalid-data-preview", "too-large"]);
+    for (const [index, executable] of [testHelper, path.join(root, "missing-crc"), testHelper, late].entries()) {
+      select(executable);
+      overrideChecksumReply = index === 2 ? Buffer.alloc(1) : undefined;
+      for (const [i, id] of ids.entries()) {
+        const before = checksumRuns.length;
+        const reply = await request(id);
+        assert.deepEqual(reply, expected[i], `mode ${index}, ${id}: ${JSON.stringify(checksumRuns.slice(before))}`);
+        assert.equal(checksumRuns.length - before, i < 2 ? 1 : 0, id);
+        if (i < 2) {
+          const child = checksumRuns.at(-1);
+          if (index === 0) assert.deepEqual([child.error, child.bytes], [null, i === 0 ? 16 : 1000], id);
+          if (index === 1) assert.equal(child.error, "ENOENT");
+          if (executable === late) reaped(child.pid);
+        }
+      }
+    }
+    select(testHelper);
+    overrideChecksumReply = Buffer.alloc(16);
+    const changed = await request("unicode");
+    assert.deepEqual(changed.data.entries.map(entry => entry.name),
+      ["contacts/contacts.csv", "contacts/café.csv", ...expectedPaths.slice(2)]);
+
+    overrideChecksumReply = undefined;
+    const requestId = randomUUID();
+    fs.unlinkSync(pidFile);
+    select(late);
+    const pending = request("unicode", requestId);
+    for (let i = 0; i < 200 && !fs.existsSync(pidFile); i++) await delay(1);
+    const pid = readPid();
+    await invoke("mail:cancelAttachmentRequest", { requestId });
+    assert.deepEqual(await pending, { success: false, error: {
+      code: "cancelled", message: "cancelled", status: 0, retryable: false,
+    } });
+    reaped(pid);
+    select(testHelper);
+    assert.deepEqual(await request("unicode"), expected[0]);
+
+    const measured = Number(process.env.MORROW_ZIP_PREVIEW_BENCH_RUNS || 0);
+    if (measured) {
+      const timings = { js: {}, rust: {} };
+      for (const [i, id] of ids.slice(0, 2).entries()) {
+        const samples = { js: [], rust: [] };
+        for (let run = -3; run < measured; run++) {
+          for (const mode of (run % 2 ? ["rust", "js"] : ["js", "rust"])) {
+            select(mode === "rust" ? testHelper : undefined);
+            const before = checksumRuns.length;
+            const start = performance.now();
+            const reply = await request(id);
+            if (run >= 0) samples[mode].push(performance.now() - start);
+            assert.deepEqual(reply, expected[i]);
+            assert.equal(checksumRuns.length - before, mode === "rust" ? 1 : 0, id);
+            if (mode === "rust") assert.equal(checksumRuns.at(-1).error, null, id);
+          }
+        }
+        for (const mode of Object.keys(samples)) timings[mode][id] = samples[mode];
+      }
+      console.log(JSON.stringify({ zipPreviewMs: timings }));
+    }
+    for (const [id, bytes] of [[contacts[0], unicodeArchive], ["zip-near-limit", nearLimit]]) {
+      assert.deepEqual(Buffer.from(db.readBlob(id).data), bytes);
+    }
+    console.log("zip-preview-helper-ok: real CRC output, exact replies, absent/short/late fallback and cancelled child reaped");
+  } finally {
+    overrideChecksumReply = undefined;
+    select(previous);
+  }
 }
 
 app.whenReady().then(async () => {
@@ -257,6 +480,11 @@ app.whenReady().then(async () => {
   assert.match(await run(main, `${panel}.textContent`), /聯絡表/);
   assert.doesNotMatch(await run(main, `${panel}.textContent`), /Chan, Kei/);
   assert.deepEqual(current, photoRows);
+  if (testHelper) await checkZipHelper(main);
+  if (directoryHelper) {
+    await close(main);
+    await checkZipDirectoryHelper(main);
+  }
   assert.deepEqual(Buffer.from(db.readBlob("registration").data), files[0][3]);
   assert.deepEqual(Buffer.from(db.readBlob("tender").data), files[3][3]);
   assert.deepEqual([outbound, writes], [[], []]);
@@ -269,6 +497,5 @@ app.whenReady().then(async () => {
 }).catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {
   for (const win of BrowserWindow.getAllWindows()) win.destroy();
   await db.close();
-  fs.rmSync(root, { recursive: true, force: true });
   app.exit(process.exitCode || 0);
 });

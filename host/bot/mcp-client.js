@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const http = require("node:http");
 const crypto = require("node:crypto");
+const { spawnSync } = require("node:child_process");
 const catalog = require("./catalog");
 const mcp = require("./mcp-catalog");
 const { parseStrict } = require("./json");
@@ -20,6 +21,34 @@ function failure(code, message) { return Object.assign(new Error(message), { cod
 function object(value) { return !!value && typeof value === "object" && !Array.isArray(value); }
 function keys(value, allowed) { return object(value) && Object.keys(value).every(key => allowed.includes(key)); }
 function requestId(value) { return typeof value === "string" && value.length <= 128 || Number.isSafeInteger(value); }
+
+function runProtocolHelper(args, input) {
+  const override = process.env.MORROW_RUST_MCP_INITIALIZE;
+  const bundled = typeof MORROW_BUNDLED_MCP_HELPER !== "undefined" && MORROW_BUNDLED_MCP_HELPER;
+  const executable = override ?? (bundled
+    ? path.join(__dirname, process.platform === "win32" ? "morrow-mcp-initialize.exe" : "morrow-mcp-initialize")
+    : undefined);
+  if (!executable || !path.isAbsolute(executable)) return;
+  // A freshly extracted native helper can take longer to launch on its first invocation.
+  const timeout = bundled && override === undefined ? 1000 : 250;
+  const { status, stdout, error } = spawnSync(executable, args, {
+    input, encoding: "utf8", env: {}, timeout, maxBuffer: 1024,
+    killSignal: "SIGKILL", windowsHide: true,
+  });
+  if (!error && status === 0) return stdout;
+}
+
+function negotiateProtocol(requested) {
+  const stdout = runProtocolHelper(PROTOCOLS, requested);
+  if (stdout === requested ? PROTOCOLS.includes(stdout)
+    : stdout === PROTOCOLS[0] && !PROTOCOLS.includes(requested)) return stdout;
+  return PROTOCOLS.includes(requested) ? requested : PROTOCOLS[0];
+}
+
+function pingResult() {
+  const stdout = runProtocolHelper(["--ping"], "");
+  return stdout === "{}" ? JSON.parse(stdout) : {};
+}
 
 function configuration(argv) {
   const values = {};
@@ -225,12 +254,12 @@ function start({ input, output, config, invoke = callBridge, onClose = () => {} 
         || typeof params.clientInfo.name !== "string" || typeof params.clientInfo.version !== "string") {
         error(id, -32602, "Invalid or repeated initialization."); return;
       }
-      protocol = PROTOCOLS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOLS[0];
+      protocol = negotiateProtocol(params.protocolVersion);
       phase = "initializing";
       result(id, { protocolVersion: protocol, capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "morrow-mail", version: VERSION }, instructions: INSTRUCTIONS }); return;
     }
-    if (message.method === "ping" && keys(params, ["_meta"])) { result(id, {}); return; }
+    if (message.method === "ping" && keys(params, ["_meta"])) { result(id, pingResult()); return; }
     if (!["tools/list", "tools/call"].includes(message.method)) { error(id, -32601, "MCP method not available."); return; }
     if (phase !== "ready") { error(id, -32002, "Initialize MCP and send notifications/initialized first."); return; }
     if (active.size >= MAX_ACTIVE) { error(id, -32000, "MCP is busy; at most two requests can be active."); return; }

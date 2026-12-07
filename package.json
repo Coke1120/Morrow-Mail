@@ -1,6 +1,6 @@
 {
   "name": "morrow-mail",
-  "version": "1.0.11",
+  "version": "2.0.0",
   "description": "Morrow Mail. Open-source Electron mail client for Windows and macOS. Connect your own accounts, read and send mail, and install from GitHub Releases.",
   "main": "host/main.js",
   "private": true,
@@ -8,7 +8,8 @@
   "license": "Apache-2.0",
   "scripts": {
     "prestart": "node scripts/check-boot-path/feature-catalog.js",
-    "start": "electron .",
+    "start": "node scripts/start-rust.js",
+    "start:electron": "electron .",
     "check": "node scripts/check-boot-path.js",
     "pretest:timeline": "node scripts/check-boot-path/feature-catalog.js",
     "test:timeline": "node scripts/timeline.test.js",
@@ -19,11 +20,15 @@
     "postinstall": "node scripts/check-boot-path/feature-catalog.js && node scripts/bundle-motion.js && node scripts/bundle-pdf.js && node scripts/bundle-notices.js && node scripts/bundle-mcp.js",
     "motion:bundle": "node scripts/bundle-motion.js",
     "pdf:bundle": "node scripts/bundle-pdf.js",
-    "pack": "electron-builder --dir",
-    "dist": "electron-builder",
-    "dist:mac": "electron-builder --mac dir zip",
-    "dist:win": "electron-builder --win nsis portable --x64",
-    "dist:unsigned": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir zip",
+    "pack:electron": "electron-builder --dir",
+    "pack:calendar-rust": "node scripts/pack-calendar-rust.js",
+    "dist:electron": "electron-builder",
+    "dist:mac": "node scripts/pack-native-macos.js",
+    "dist:electron:mac": "electron-builder --mac dir zip",
+    "predist:electron:win": "node scripts/stage-rust-helpers-windows.js",
+    "dist:win": "node scripts/pack-native-windows.js",
+    "dist:electron:win": "electron-builder --win nsis portable --x64",
+    "dist:unsigned": "node scripts/pack-native-macos.js",
     "publish:github": "electron-builder --publish always"
   },
   "dependencies": {
@@ -110,7 +115,7 @@
       }
     ],
     "beforePack": "./scripts/check-boot-path/feature-catalog.js",
-    "afterPack": "./scripts/windows-icon.js",
+    "afterPack": "./scripts/after-pack.js",
     "asar": true,
     "asarUnpack": [
       "**/node_modules/better-sqlite3/**"

@@ -158,9 +158,9 @@ async function batchChecks() {
   } finally { abortHeld?.(); wire.stop(); input.destroy(); output.destroy(); }
 }
 
-function childClient(script, tokenFile, installationId, cwd) {
-  const child = spawn(process.execPath, [script, "--token-file", tokenFile, "--installation", installationId],
-    { cwd, stdio: ["pipe", "pipe", "pipe"] });
+function childClient(script, tokenFile, installationId, cwd, nodeArgs = [], env = process.env) {
+  const child = spawn(process.execPath, [...nodeArgs, script, "--token-file", tokenFile, "--installation", installationId],
+    { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   const waiters = new Map(); let next = 0, text = "", stderr = "";
   child.stderr.on("data", chunk => { stderr += chunk; });
   child.on("exit", (code, signal) => {
@@ -263,7 +263,52 @@ async function transportChecks() {
   }
 }
 
-async function integrationChecks() {
+async function installedProtocolChecks(script, tokenFile, installationId, dir, expectedTools) {
+  const helperName = process.platform === "win32" ? "morrow-mcp-initialize.exe" : "morrow-mcp-initialize";
+  const bundledHelper = path.join(path.dirname(script), helperName);
+  assert.ok(fs.statSync(bundledHelper).isFile());
+  const fallback = path.join(dir, "without helper");
+  fs.mkdirSync(fallback);
+  const fallbackScript = path.join(fallback, path.basename(script));
+  fs.copyFileSync(script, fallbackScript);
+  const trace = path.join(dir, "helper-trace.json");
+  const observer = path.join(dir, "observe.cjs");
+  fs.writeFileSync(observer, `
+    const cp = require("node:child_process");
+    const spawn = cp.spawnSync;
+    const calls = [];
+    cp.spawnSync = (file, args, options) => {
+      const result = spawn(file, args, options);
+      calls.push({ file, args, input: options.input, env: options.env,
+        status: result.status, stdout: result.stdout ?? null, error: result.error?.code ?? null });
+      return result;
+    };
+    process.on("exit", () => require("node:fs").writeFileSync(${JSON.stringify(trace)}, JSON.stringify(calls)));
+  `);
+  const env = { ...process.env };
+  delete env.MORROW_RUST_MCP_INITIALIZE;
+  for (const entry of [script, fallbackScript]) {
+    const client = childClient(entry, tokenFile, installationId, dir, ["--require", observer], env);
+    try {
+      await client.initialize("2025-03-26");
+      assert.deepEqual(await client.request("ping", {}), { jsonrpc: "2.0", id: 2, result: {} });
+      const tools = await client.request("tools/list", {});
+      assert.deepEqual(tools.result.tools.map(row => row.name), expectedTools);
+      const forbidden = await client.call("mail.list_cached", { accountId: "beta", folder: "inbox" });
+      assert.equal(forbidden.error.code, "FORBIDDEN");
+    } finally { await client.close(); }
+    const missing = entry === fallbackScript;
+    const attempt = { file: path.join(fs.realpathSync(path.dirname(entry)), helperName), env: {},
+      status: missing ? null : 0, error: missing ? "ENOENT" : null };
+    assert.deepEqual(JSON.parse(fs.readFileSync(trace, "utf8")), [
+      { ...attempt, args: adapter.PROTOCOLS, input: "2025-03-26", stdout: missing ? null : "2025-03-26" },
+      { ...attempt, args: ["--ping"], input: "", stdout: missing ? null : "{}" },
+    ]);
+  }
+  console.log("native-mcp-ok (installed initialize/ping, missing sibling fallback, unchanged synthetic grant)");
+}
+
+async function integrationChecks(installedAdapter) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-mcp-"));
   const envKeys = ["MORROW_USER_DATA", "MORROW_MAIL_DIR", "MORROW_AI_CONFIG_DIR", "MORROW_MAIL_SECRETS"];
   const env = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
@@ -315,6 +360,10 @@ async function integrationChecks() {
     const tools = await client.request("tools/list", {});
     const allowed = catalog.operations().filter(name => catalog.operation(name).caps.every(cap => base.capabilities.includes(cap)));
     assert.deepEqual(tools.result.tools.map(row => row.name), mcp.toolsFor(allowed).map(row => row.name));
+    if (installedAdapter) {
+      await installedProtocolChecks(installedAdapter, tokenFile, installationId, dir, tools.result.tools.map(row => row.name));
+      budget.resetLimitsForTest();
+    }
     const accounts = await client.call("accounts.list"); assert.deepEqual(accounts.data.accounts.map(row => row.accountId), ["alpha"]);
     const listed = await client.call("mail.list_cached", { accountId: "alpha", folder: "inbox" });
     assert.equal(listed.ok, true); assert.equal(listed.meta.contentTrust, "untrusted_mail_data");
@@ -390,4 +439,11 @@ async function integrationChecks() {
 
 async function run() { await protocolChecks(); await batchChecks(); await transportChecks(); await integrationChecks(); console.log("mcp-ok (stdio, bounded/failed transport, standalone package, actual bridge permissions, receipts, CLI compatibility; synthetic mail only)"); }
 module.exports = { run };
-if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) {
+  const [flag, installedAdapter, ...extra] = process.argv.slice(2);
+  const result = !flag ? run()
+    : flag === "--native-adapter" && installedAdapter && !extra.length
+      ? integrationChecks(path.resolve(installedAdapter))
+      : Promise.reject(new Error("Usage: node scripts/check-mcp.js [--native-adapter PATH_TO_MORROW_MCP_CJS]"));
+  result.catch(error => { console.error(error); process.exitCode = 1; });
+}

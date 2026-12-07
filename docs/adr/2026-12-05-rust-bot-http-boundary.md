@@ -1,0 +1,9 @@
+# Rust Bot bridge HTTP boundary
+
+The Bot bridge accepts only IPv4 loopback HTTP/1.1 POSTs to `/api/bot/v1/call`. The new Rust library verifies the existing pairing-token digest, live grant, capability marker, installation, operation and account scope. It caps connection count, headers, body, operation duration and encoded response size. It returns the existing JSON envelope and forwards the owning service's reviewed write receipt, including its request ID and replay state. The fixture uses the shared Bot operation catalog and compares its wire contract with `host/bot/server.js`.
+
+The Rust listener takes a backend supplied by its desktop host. That backend owns the validated grant store and enabled/revoked state, daily and per-client budgets, audit, mail-cache ownership, write admission and durable receipt storage. A write backend must claim its receipt before any side effect and preserve an unknown outcome if its operation is interrupted. The transport never retries a write. It rechecks the current grant before dispatch and before releasing a reply. The synthetic example uses in-memory proposals and a disposable grant store and is intended for the parity test.
+
+The existing Node listener remains the desktop entry point. Native desktop wiring, provider writes, persistent Rust receipts, proxy host support and packaged rollout are separate from this HTTP slice. The existing Rust `bot-call` client targets the same local contract. The Rust `mcp-initialize` helper at this baseline owns stdio initialization, with bridge data calls still handled by the existing MCP adapter.
+
+Run the synthetic comparison with `node scripts/check-rust-bot-server.cjs` after `npm ci`. It starts both listeners on ephemeral loopback ports, mints a grant in a temporary profile and compares accepted and rejected calls, receipt replay, limits and shutdown.

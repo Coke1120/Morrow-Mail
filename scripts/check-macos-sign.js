@@ -8,7 +8,7 @@ async function run() {
   assert.equal(config.mac.sign, "./scripts/sign-macos.js");
   assert.notEqual(config.mac.identity, null, "null bypasses the custom signer in electron-builder 25");
   assert.equal(config.mac.notarize, false);
-  assert.equal(config.afterPack, "./scripts/windows-icon.js");
+  assert.equal(config.afterPack, "./scripts/after-pack.js");
   const optionsForFile = () => ({ hardenedRuntime: false });
   const options = { app: "/tmp/fixture with spaces.app", platform: "darwin",
     identity: "must-not-use", keychain: "must-not-use", provisioningProfile: "must-not-use",

@@ -193,7 +193,7 @@ limits](adr/2026-10-27-keychain-read-deadlines.md) and [performance diagnostics
 and synthetic measurements](PERFORMANCE.md); native Mac freezes remain unverified and
 Windows frame times have not been measured.
 
-`npm start` loads `renderer/` through the host IPC that already exists. It does not read `resources/ui.asar`, unless you set `MORROW_ASAR` to an `app.asar` path.
+`npm start` launches the native Rust desktop binary (`scripts/start-rust.js`) serving `renderer/` through the Rust IPC dispatcher. `npm run start:electron` launches the Electron fallback shell (`electron .`) serving `renderer/` through the Electron host IPC; it does not read `resources/ui.asar`, unless you set `MORROW_ASAR` to an `app.asar` path.
 
 ## Mailbox folders and recovery
 

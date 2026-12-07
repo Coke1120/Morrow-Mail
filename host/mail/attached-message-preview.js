@@ -1,6 +1,7 @@
 "use strict";
 
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
+const { unfoldAttachedMessageDate } = require("./attached-message-date-rust");
 const { LIMITS } = require("./mbox-reader");
 const { matches } = require("../../shared/attached-message-preview");
 
@@ -28,18 +29,18 @@ async function project(raw) {
   const plain = message.text || "";
   // MailParser substitutes the current time for an invalid Date header.
   const rawDate = message.headerLines.find(field => field.key === "date")?.line;
-  const sentAt = rawDate ? Date.parse(rawDate.slice(rawDate.indexOf(":") + 1).replace(/\r?\n[ \t]+/g, " ")) : NaN;
   // Prefer readable text when the HTML exceeds the rendering budget.
-  return {
+  const preview = {
     from: (message.from?.text || "").slice(0, 1024),
     subject: (message.subject || "").slice(0, 1024),
-    date: Number.isFinite(sentAt) ? new Date(sentAt).toISOString() : null,
+    date: null,
     htmlBody: html.length <= BODY_CHARS ? html : "",
     textBody: plain.slice(0, BODY_CHARS),
     files: message.attachments.filter(file => file.contentDisposition !== "inline" || !file.related)
       .slice(0, LIMITS.attachments).map(file => (file.filename || "Unnamed attachment").slice(0, 512)),
     truncated: html.length > BODY_CHARS || plain.length > BODY_CHARS || message.attachments.length > LIMITS.attachments,
   };
+  return { preview, rawDate };
 }
 
 let active = 0;
@@ -48,14 +49,15 @@ async function parse(raw, signal) {
   if (raw.byteLength > MAX_BYTES) throw tooLarge();
   if (active >= 2) throw Object.assign(new Error("Two attached messages are already being previewed. Try again shortly."), { code: "preview-busy" });
   const input = Uint8Array.from(raw);
+  const deadline = performance.now() + PREVIEW_MS;
   const worker = new Worker(__filename, {
     workerData: input, transferList: [input.buffer],
     resourceLimits: { maxOldGenerationSizeMb: 64, stackSizeMb: 4 },
   });
   active += 1;
   try {
-    return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(invalid()), PREVIEW_MS);
+    const { preview, rawDate } = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(invalid()), Math.max(0, deadline - performance.now()));
       const abort = () => reject(signal.reason);
       worker.once("message", result => result ? resolve(result) : reject(invalid()));
       worker.once("error", () => reject(invalid()));
@@ -66,9 +68,19 @@ async function parse(raw, signal) {
         signal.removeEventListener("abort", abort);
       });
     });
+    signal.throwIfAborted();
+    if (rawDate) {
+      const value = rawDate.slice(rawDate.indexOf(":") + 1);
+      const native = await unfoldAttachedMessageDate(value, deadline, signal);
+      signal.throwIfAborted();
+      const sentAt = Date.parse(native ?? value.replace(/\r?\n[ \t]+/g, " "));
+      if (Number.isFinite(sentAt)) preview.date = new Date(sentAt).toISOString();
+    }
+    return preview;
   } finally {
     await worker.terminate().catch(() => {});
     active -= 1;
+    signal.throwIfAborted();
   }
 }
 

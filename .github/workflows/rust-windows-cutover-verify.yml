@@ -1,0 +1,149 @@
+name: rust-windows-cutover-verify
+
+on:
+  pull_request:
+    branches:
+      - rust
+    paths:
+      - '.github/workflows/rust-windows-cutover-verify.yml'
+      - 'rust/**'
+      - 'scripts/**'
+      - 'host/**'
+      - 'shared/**'
+      - 'renderer/**'
+      - 'build/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'LICENSE*'
+      - 'NOTICE'
+      - 'THIRD_PARTY_NOTICES.md'
+  push:
+    branches:
+      - rust
+    paths:
+      - '.github/workflows/rust-windows-cutover-verify.yml'
+      - 'rust/**'
+      - 'scripts/**'
+      - 'host/**'
+      - 'shared/**'
+      - 'renderer/**'
+      - 'build/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'LICENSE*'
+      - 'NOTICE'
+      - 'THIRD_PARTY_NOTICES.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-windows-cutover-verify-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows-cutover-verify:
+    name: Windows / rust-gates-a-f
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      # Match ci.yml/release.yml if node-gyp needs distutils under Python 3.12.
+      - name: Install native module build prerequisite
+        run: python3 -m pip install --upgrade setuptools
+
+      - run: npm ci
+
+      - name: Verify Node SQLite, Rust toolchain, NSIS, and prefetch Cargo crates
+        shell: bash
+        run: |
+          node -e "const assert = require('node:assert/strict'); assert.equal(process.platform, 'win32'); require('node:sqlite');"
+          node -p "process.version"
+          rustc --version
+          cargo --version
+          rustup target add x86_64-pc-windows-msvc
+          rustup component add rust-docs
+          node -e "
+            const { execFileSync } = require('node:child_process');
+            const fs = require('node:fs');
+            const standard = 'C:\\\\Program Files (x86)\\\\NSIS\\\\makensis.exe';
+            const bin = process.env.MAKENSIS || (fs.existsSync(standard) ? standard : 'makensis');
+            execFileSync(bin, ['/VERSION'], { stdio: 'inherit' });
+          "
+          for manifest in rust/*/Cargo.toml; do
+            cargo fetch --locked --manifest-path "$manifest"
+          done
+
+      - name: Run Windows installed-default Gates A-F (10k)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          MORROW_MAIL_SECRETS: memory
+        run: node scripts/check-rust-installed-default.cjs --platform windows --scale 10k --json-out artifacts/win-gates-10k.json
+
+      - name: Run Windows Gate C benchmark & RSS measurement (100k)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          MORROW_MAIL_SECRETS: memory
+        run: node scripts/check-rust-installed-default.cjs --platform windows --gates C --scale 100k --json-out artifacts/win-gate-c-100k.json
+
+      - name: Verify JSON evidence receipts
+        shell: bash
+        run: |
+          node -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const g10k = JSON.parse(fs.readFileSync("artifacts/win-gates-10k.json", "utf8"));
+            const g100k = JSON.parse(fs.readFileSync("artifacts/win-gate-c-100k.json", "utf8"));
+            assert.equal(g10k.ok, true, "10k Gates A-F ok must be true");
+            for (const g of ["A", "B", "C", "D", "E", "F"]) {
+              assert.equal(g10k.results?.[g]?.status, "pass", `10k Gate ${g} must pass`);
+            }
+            assert.equal(g10k.results?.C?.kernelChecksumCount, 12, "10k Gate C must verify 12 kernels");
+            assert.equal(g100k.ok, true, "100k Gate C ok must be true");
+            assert.equal(g100k.results?.C?.status, "pass", "100k Gate C must pass");
+            assert.equal(g100k.results?.C?.kernelChecksumCount, 12, "100k Gate C must verify 12 kernels");
+            for (const [label, m] of [
+              ["10k", g10k.results.C.packagedLaunchMetrics],
+              ["100k", g100k.results.C.packagedLaunchMetrics],
+            ]) {
+              assert.ok(m, `${label} packagedLaunchMetrics missing`);
+              assert.ok(m.coldPeakJobCommitMiB > 0 && m.coldPeakJobCommitMiB <= 423.22, `${label} cold JobCommit out of range`);
+              assert.ok(m.warmPeakJobCommitMiB > 0 && m.warmPeakJobCommitMiB <= 423.22, `${label} warm JobCommit out of range`);
+              assert.ok(m.coldMainPeakRssMiB > 0 && m.coldMainPeakRssMiB <= 128.76, `${label} cold MainRSS out of range`);
+              assert.ok(m.warmMainPeakRssMiB > 0 && m.warmMainPeakRssMiB <= 128.76, `${label} warm MainRSS out of range`);
+              assert.ok(m.coldSummedWorkingSetBytes > 0 && m.coldSummedWorkingSetMiB <= 768.0, `${label} cold SummedWS out of range`);
+              assert.ok(m.warmSummedWorkingSetBytes > 0 && m.warmSummedWorkingSetMiB <= 768.0, `${label} warm SummedWS out of range`);
+            }
+            const fmt = (m) =>
+              `Cold ${m.coldElapsedMs} ms (JobCommit=${m.coldPeakJobCommitMiB} MiB <= 423.22, MainRSS=${m.coldMainPeakRssMiB} MiB <= 128.76, SummedWS=${m.coldSummedWorkingSetMiB} MiB <= 768.0); `
+              + `Warm ${m.warmElapsedMs} ms (JobCommit=${m.warmPeakJobCommitMiB} MiB, MainRSS=${m.warmMainPeakRssMiB} MiB, SummedWS=${m.warmSummedWorkingSetMiB} MiB)`;
+            const summary = [
+              "### Windows Rust Cutover Verify",
+              `- Revision: \`${g10k.revision}\``,
+              `- 10k Gates A-F: \`ok=${g10k.ok}\` — ${fmt(g10k.results.C.packagedLaunchMetrics)}`,
+              `- 100k Gate C: \`ok=${g100k.ok}\` — ${fmt(g100k.results.C.packagedLaunchMetrics)}`,
+            ].join("\n") + "\n";
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary, "utf8");
+            }
+            console.log(summary);
+          '
+
+      - name: Upload Windows cutover verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-rust-cutover-verify
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14

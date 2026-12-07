@@ -1,0 +1,132 @@
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use crate::js;
+
+#[derive(Clone, Copy)]
+pub enum PathStyle {
+    Posix,
+    Windows,
+}
+
+impl PathStyle {
+    pub const fn native() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Posix
+        }
+    }
+
+    fn separator(self, c: char) -> bool {
+        c == '/' || (matches!(self, Self::Windows) && c == '\\')
+    }
+
+    pub fn is_absolute(self, path: &str) -> bool {
+        let separator = |c| self.separator(c);
+        path.starts_with(separator)
+            || (matches!(self, Self::Windows) && drive(path) && path[2..].starts_with(separator))
+    }
+
+    pub fn basename(self, path: &str) -> &str {
+        let path = if matches!(self, Self::Windows) && drive(path) {
+            &path[2..]
+        } else {
+            path
+        };
+        path.trim_end_matches(|c| self.separator(c))
+            .rsplit(|c| self.separator(c))
+            .next()
+            .unwrap_or_default()
+    }
+}
+
+fn drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..])
+}
+
+pub(crate) fn device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let lower = stem.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) || lower
+        .strip_prefix("com")
+        .or_else(|| lower.strip_prefix("lpt"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+pub(crate) fn controls() -> &'static Regex {
+    static CONTROLS: OnceLock<Regex> = OnceLock::new();
+    CONTROLS.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}]").expect("control and format categories"))
+}
+
+pub(crate) fn portable_leaf(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        && !controls().is_match(name)
+        && !device_name(name)
+        && !name.ends_with(['.', ' '])
+}
+
+pub fn parts(original: &str) -> (&str, &str) {
+    static SUFFIX: OnceLock<Regex> = OnceLock::new();
+    let suffix = SUFFIX.get_or_init(|| {
+        Regex::new(r"(?i)(?:\.tar\.(?:gz|bz2|xz|zst)|\.[\p{L}\p{N}][\p{L}\p{M}\p{N}+-]{0,15})\z")
+            .expect("attachment suffix pattern")
+    });
+    let name = if original.is_empty() {
+        "attachment"
+    } else {
+        original
+    };
+    suffix
+        .find(name)
+        .filter(|m| m.start() > 0)
+        .map_or((name, ""), |m| name.split_at(m.start()))
+}
+
+fn basename_okay(name: &str) -> bool {
+    name.len() <= 240 && name == js::trim(name) && portable_leaf(name)
+}
+
+pub fn proposed(stem: &str, original: &str) -> Option<String> {
+    let (_, suffix) = parts(original);
+    if !basename_okay(stem)
+        || (!suffix.is_empty() && stem.to_lowercase().ends_with(&suffix.to_lowercase()))
+    {
+        return None;
+    }
+    let name = format!("{stem}{suffix}");
+    (basename_okay(&name) && (!suffix.is_empty() || parts(&name).1.is_empty())).then_some(name)
+}
+
+pub fn native_selection(basename: &str, original: &str) -> bool {
+    if !basename_okay(basename) {
+        return false;
+    }
+    let (_, suffix) = parts(original);
+    if suffix.is_empty() {
+        return parts(basename).1.is_empty();
+    }
+    basename
+        .strip_suffix(suffix)
+        .and_then(|stem| proposed(stem, original))
+        .as_deref()
+        == Some(basename)
+}
+
+pub fn native_target(target: &str, original: &str, style: PathStyle) -> bool {
+    style.is_absolute(target) && native_selection(style.basename(target), original)
+}

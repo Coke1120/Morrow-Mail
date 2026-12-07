@@ -1,0 +1,1448 @@
+#![forbid(unsafe_code)]
+
+use crate::credential_commit::{AccountIdentity, LoginType};
+use morrow_mail_client::redacted_diag::RedactedError;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const INTENT_JOURNAL_MAGIC: &[u8; 8] = b"MORROWJ1";
+const JOURNAL_FILE: &str = "mail-writes.morrowj1";
+const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn ok(data: Value) -> Value {
+    json!({ "value": { "success": true, "data": data } })
+}
+
+pub fn fail(code: &str, message: &str) -> Value {
+    fail_with(code, message, 0, false)
+}
+
+pub fn fail_with(code: &str, message: &str, status: u16, retryable: bool) -> Value {
+    json!({
+        "value": {
+            "success": false,
+            "error": {
+                "code": code,
+                "message": message,
+                "status": status,
+                "retryable": retryable
+            }
+        }
+    })
+}
+
+pub fn fail_redacted(err: &RedactedError, message: &str) -> Value {
+    fail_with(err.code.as_str(), message, err.status, err.retryable)
+}
+
+pub fn fail_send(message: &str, delivery: &str) -> Value {
+    json!({
+        "value": {
+            "success": false,
+            "error": {
+                "code": "send",
+                "message": message,
+                "status": 0,
+                "retryable": false,
+                "delivery": delivery
+            }
+        }
+    })
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+pub fn try_random_hex(bytes: usize) -> Result<String, Value> {
+    if bytes == 0 {
+        return Ok(String::new());
+    }
+    let mut buf = vec![0u8; bytes];
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut buf)
+        .map_err(|_| fail("crypto", "OS random generator is unavailable."))?;
+    let mut out = String::with_capacity(bytes.saturating_mul(2));
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    try_random_hex(bytes).expect("OS CSPRNG unavailable")
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn now_iso_utc(ms: i64) -> String {
+    let clamped = ms.max(0) as u64;
+    let secs = clamped / 1000;
+    let millis = clamped % 1000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = (days as i64) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn check_single_link(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    let _ = meta;
+    true
+}
+
+fn apply_nofollow_flags(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0o100000);
+    }
+    let _ = opts;
+}
+
+pub fn check_regular_file_metadata(
+    path: &Path,
+    allow_missing: bool,
+    max_bytes: Option<u64>,
+) -> Result<Option<fs::Metadata>, &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_file() || !check_single_link(&meta) {
+                return Err("Refusing symlink, non-regular, or multi-link file.");
+            }
+            if max_bytes.is_some_and(|cap| meta.len() > cap) {
+                return Err("File exceeds size limit.");
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Failed to inspect file metadata."),
+    }
+}
+
+pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let lmeta = check_regular_file_metadata(path, false, Some(max_bytes as u64))?
+        .ok_or("Missing regular file.")?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_nofollow_flags(&mut opts);
+    let file = opts.open(path).map_err(|_| "Could not open file.")?;
+    let fmeta = file.metadata().map_err(|_| "Could not stat open file.")?;
+    if !fmeta.is_file() || !check_single_link(&fmeta) {
+        return Err("Refusing non-regular or multi-link open file.");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err("File changed during open.");
+        }
+    }
+    let _ = lmeta;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| "Could not read file.")?;
+    if buf.len() > max_bytes {
+        return Err("File exceeds size limit.");
+    }
+    Ok(buf)
+}
+
+fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
+    check_regular_file_metadata(path, true, None)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    apply_nofollow_flags(&mut opts);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| "Could not open journal file.")?;
+    let fmeta = file
+        .metadata()
+        .map_err(|_| "Could not stat journal file.")?;
+    if !fmeta.is_file() || !check_single_link(&fmeta) {
+        return Err("Refusing unsafe journal file.");
+    }
+    Ok(file)
+}
+
+pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
+    let dir = profile_dir.ok_or_else(|| {
+        fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        )
+    })?;
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|_| fail("mail_not_ready", "Local mail directory is unavailable."))?;
+    if is_reparse_or_symlink(&dir_meta) || !dir_meta.is_dir() {
+        return Err(fail("mail_db", "Local mail directory path is unsafe."));
+    }
+    let db_path = dir.join("mail.sqlite");
+    if check_regular_file_metadata(&db_path, true, None)
+        .map_err(|_| fail("mail_db", "Mailbox database path is unsafe."))?
+        .is_none()
+    {
+        return Err(fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ));
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = dir.join(format!("mail.sqlite{suffix}"));
+        check_regular_file_metadata(&sidecar, true, None)
+            .map_err(|_| fail("mail_db", "Mailbox database sidecar path is unsafe."))?;
+    }
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|_| fail("mail_db", "Local mail directory could not be resolved."))?;
+    let canon_db_path = canon_dir.join("mail.sqlite");
+    let conn = Connection::open_with_flags(
+        &canon_db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
+    Ok(conn)
+}
+
+pub fn table_exists(db: &Connection, name: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        != 0
+}
+
+pub fn table_columns(db: &Connection, table: &str) -> HashSet<String> {
+    let Ok(mut stmt) = db.prepare(&format!("PRAGMA table_info({table})")) else {
+        return HashSet::new();
+    };
+    stmt.query_map([], |row| row.get::<_, String>(1))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRecord {
+    pub id: String,
+    pub email: String,
+    pub username: String,
+    pub profile: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: bool,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: bool,
+    pub delimiter: String,
+    pub auth_error: Option<String>,
+    pub created_at: i64,
+    pub display_name: Option<String>,
+    pub label: Option<String>,
+    pub auth_kind: String,
+    pub mail_transport: String,
+    pub gmail_generation: Option<i64>,
+    pub send_as_json: Option<String>,
+}
+
+impl AccountRecord {
+    pub fn provider(&self) -> &'static str {
+        let p = self.profile.to_ascii_lowercase();
+        if p == "gmail" || p == "google" {
+            "google"
+        } else if p == "outlook" || p == "microsoft" || p == "office365" {
+            "microsoft"
+        } else {
+            ""
+        }
+    }
+
+    pub fn login_type(&self) -> LoginType {
+        if self.auth_kind == "oauth2" {
+            match self.provider() {
+                "google" => LoginType::OAuthGoogle,
+                "microsoft" => LoginType::OAuthMicrosoft,
+                _ => LoginType::Password,
+            }
+        } else {
+            LoginType::Password
+        }
+    }
+
+    pub fn identity(&self, google_client_id: Option<String>) -> AccountIdentity {
+        AccountIdentity {
+            account_id: self.id.clone(),
+            incarnation: u64::try_from(self.created_at.max(0)).unwrap_or(0),
+            login_type: self.login_type(),
+            credential_revision: u64::try_from(self.gmail_generation.unwrap_or(0).max(0))
+                .unwrap_or(0),
+            google_client_id,
+            email: self.email.clone(),
+        }
+    }
+}
+
+fn select_accounts_sql(cols: &HashSet<String>, where_clause: &str) -> String {
+    let col = |name: &str, def: &str| -> String {
+        if cols.contains(name) {
+            name.to_owned()
+        } else {
+            format!("{def} AS {name}")
+        }
+    };
+    format!(
+        "SELECT id, email, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM accounts {where_clause}",
+        col("username", "email"),
+        col("profile", "'custom'"),
+        col("imap_host", "''"),
+        col("imap_port", "993"),
+        col("imap_tls", "1"),
+        col("smtp_host", "''"),
+        col("smtp_port", "465"),
+        col("smtp_tls", "1"),
+        col("delimiter", "'/'"),
+        col("auth_error", "NULL"),
+        col("created_at", "0"),
+        col("display_name", "NULL"),
+        col("label", "NULL"),
+        col("auth_kind", "'password'"),
+        col("mail_transport", "'imap'"),
+        col("gmail_generation", "NULL"),
+        col("send_as_json", "NULL"),
+    )
+}
+
+fn map_account_row(row: &Row<'_>) -> rusqlite::Result<AccountRecord> {
+    Ok(AccountRecord {
+        id: row.get(0)?,
+        email: row.get(1)?,
+        username: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        profile: row
+            .get::<_, Option<String>>(3)?
+            .unwrap_or_else(|| "custom".into()),
+        imap_host: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        imap_port: u16::try_from(row.get::<_, i64>(5).unwrap_or(993).clamp(0, 65535))
+            .unwrap_or(993),
+        imap_tls: row.get::<_, i64>(6).unwrap_or(1) != 0,
+        smtp_host: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+        smtp_port: u16::try_from(row.get::<_, i64>(8).unwrap_or(465).clamp(0, 65535))
+            .unwrap_or(465),
+        smtp_tls: row.get::<_, i64>(9).unwrap_or(1) != 0,
+        delimiter: row
+            .get::<_, Option<String>>(10)?
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/".into()),
+        auth_error: row.get(11)?,
+        created_at: row.get::<_, i64>(12).unwrap_or(0),
+        display_name: row.get(13)?,
+        label: row.get(14)?,
+        auth_kind: row
+            .get::<_, Option<String>>(15)?
+            .unwrap_or_else(|| "password".into()),
+        mail_transport: row
+            .get::<_, Option<String>>(16)?
+            .unwrap_or_else(|| "imap".into()),
+        gmail_generation: row.get(17)?,
+        send_as_json: row.get(18)?,
+    })
+}
+
+pub fn list_accounts(db: &Connection) -> Vec<AccountRecord> {
+    let cols = table_columns(db, "accounts");
+    if cols.is_empty() {
+        return Vec::new();
+    }
+    let order = if cols.contains("created_at") {
+        "ORDER BY created_at ASC, id ASC"
+    } else {
+        "ORDER BY id ASC"
+    };
+    let sql = select_accounts_sql(&cols, order);
+    let Ok(mut stmt) = db.prepare(&sql) else {
+        return Vec::new();
+    };
+    stmt.query_map([], map_account_row)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect()
+}
+
+pub fn account_by_id(db: &Connection, id: &str) -> Option<AccountRecord> {
+    if id.is_empty() {
+        return None;
+    }
+    let cols = table_columns(db, "accounts");
+    if cols.is_empty() {
+        return None;
+    }
+    let sql = select_accounts_sql(&cols, "WHERE id = ?1 LIMIT 1");
+    db.query_row(&sql, [id], map_account_row)
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn account_by_email(db: &Connection, email: &str) -> Option<AccountRecord> {
+    let needle = email.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    list_accounts(db)
+        .into_iter()
+        .find(|row| row.email.trim().to_ascii_lowercase() == needle)
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderRecord {
+    pub path: String,
+    pub name: String,
+    pub well_known: Option<String>,
+    pub provider_id: Option<String>,
+    pub unread: i64,
+    pub total: i64,
+    pub uid_validity: i64,
+}
+
+pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRecord> {
+    let cols = table_columns(db, "folders");
+    if cols.is_empty() {
+        return Vec::new();
+    }
+    let col = |name: &str, def: &str| -> String {
+        if cols.contains(name) {
+            name.to_owned()
+        } else {
+            format!("{def} AS {name}")
+        }
+    };
+    let sql = format!(
+        "SELECT path, {}, {}, {}, {}, {}, {} FROM folders WHERE account_id = ?1 ORDER BY path ASC",
+        col("name", "path"),
+        col("well_known", "NULL"),
+        col("provider_id", "NULL"),
+        col("unread", "0"),
+        col("total", "0"),
+        col("uid_validity", "0"),
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
+        return Vec::new();
+    };
+    stmt.query_map([account_id], |row| {
+        Ok(FolderRecord {
+            path: row.get(0)?,
+            name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            well_known: row.get(2)?,
+            provider_id: row.get(3)?,
+            unread: row.get::<_, i64>(4).unwrap_or(0),
+            total: row.get::<_, i64>(5).unwrap_or(0),
+            uid_validity: row.get::<_, i64>(6).unwrap_or(0),
+        })
+    })
+    .ok()
+    .into_iter()
+    .flatten()
+    .filter_map(Result::ok)
+    .collect()
+}
+
+pub fn account_view(db: &Connection, row: &AccountRecord, index: usize) -> Value {
+    const PRIMARY_ORDER: [&str; 6] = [
+        "inbox",
+        "sentitems",
+        "drafts",
+        "archive",
+        "junkemail",
+        "deleteditems",
+    ];
+    let folders = folders_for(db, &row.id);
+    let mut primary = Vec::new();
+    let mut more = Vec::new();
+    let mut inbox_unread = 0i64;
+    for f in folders {
+        if f.well_known.as_deref() == Some("inbox") {
+            inbox_unread = f.unread;
+        }
+        let well = f.well_known.clone();
+        let is_primary = well.as_deref().is_some_and(|w| PRIMARY_ORDER.contains(&w));
+        let view = json!({
+            "id": f.path,
+            "providerId": f.provider_id,
+            "name": if f.name.is_empty() { &f.path } else { &f.name },
+            "wellKnownName": well,
+            "unreadCount": f.unread,
+            "totalCount": f.total,
+            "type": if well.is_some() { "system" } else { "user" },
+            "children": [],
+        });
+        if is_primary {
+            primary.push(view);
+        } else {
+            more.push(view);
+        }
+    }
+    primary.sort_by_key(|v| {
+        let w = v["wellKnownName"].as_str().unwrap_or("");
+        PRIMARY_ORDER
+            .iter()
+            .position(|&p| p == w)
+            .unwrap_or(usize::MAX)
+    });
+
+    let mut view = json!({
+        "id": row.id,
+        "email": row.email,
+        "displayEmail": row.email,
+        "senderName": row.display_name,
+        "defaultSenderName": row.display_name,
+        "name": row.display_name,
+        "label": row.label,
+        "platform": "imap",
+        "needsReauth": row.auth_error.as_deref().is_some_and(|s| !s.is_empty()),
+        "reauthReason": row.auth_error,
+        "reauthDetectedAt": row.auth_error.as_ref().map(|_| row.created_at),
+        "suspended": false,
+        "isConnected": row.auth_error.as_deref().is_none_or(str::is_empty),
+        "isDefault": index == 0,
+        "unreadCount": inbox_unread,
+        "cachedPrimaryUnreadCount": inbox_unread,
+        "promoSignatureEnabled": false,
+        "folders": { "primary": primary, "more": more },
+        "groups": [],
+        "imapSmtpProfile": row.profile,
+        "delimiter": row.delimiter,
+        "imapUsername": row.username,
+        "authKind": row.auth_kind,
+        "bodyEpoch": 0,
+        "bodyVersion": 0,
+        "mailTransport": row.mail_transport,
+        "gmailMigrationAvailable": row.profile == "gmail" && row.auth_kind == "oauth2" && row.mail_transport != "gmail_api",
+    });
+    if row.profile == "custom" {
+        view["imapSmtpCustom"] = json!({
+            "imap": { "host": row.imap_host, "port": row.imap_port, "tls": row.imap_tls },
+            "smtp": { "host": row.smtp_host, "port": row.smtp_port, "tls": row.smtp_tls },
+        });
+    }
+    view
+}
+
+pub fn account_views(db: &Connection) -> Vec<Value> {
+    list_accounts(db)
+        .iter()
+        .enumerate()
+        .map(|(i, row)| account_view(db, row, i))
+        .collect()
+}
+
+pub fn set_account_label(
+    db: &Connection,
+    account_id: &str,
+    label: Option<&str>,
+) -> Result<(), Value> {
+    let cols = table_columns(db, "accounts");
+    if !cols.contains("label") {
+        let _ = db.execute("ALTER TABLE accounts ADD COLUMN label TEXT", []);
+    }
+    db.execute(
+        "UPDATE accounts SET label = ?1 WHERE id = ?2",
+        params![label, account_id],
+    )
+    .map_err(|_| fail("mail_db", "Could not update account label."))?;
+    Ok(())
+}
+
+pub fn set_auth_error(db: &Connection, account_id: &str, msg: Option<&str>) {
+    let _ = db.execute(
+        "UPDATE accounts SET auth_error = ?1 WHERE id = ?2",
+        params![msg, account_id],
+    );
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertAccountInput<'a> {
+    pub id: &'a str,
+    pub email: &'a str,
+    pub username: &'a str,
+    pub profile: &'a str,
+    pub imap_host: &'a str,
+    pub imap_port: u16,
+    pub imap_tls: bool,
+    pub smtp_host: &'a str,
+    pub smtp_port: u16,
+    pub smtp_tls: bool,
+    pub delimiter: &'a str,
+    pub auth_kind: &'a str,
+    pub mail_transport: &'a str,
+    pub display_name: Option<&'a str>,
+    pub created_at: i64,
+}
+
+pub type FolderSpec = (String, String, Option<String>, Option<String>);
+
+pub fn upsert_account_and_folders(
+    db: &mut Connection,
+    existing: bool,
+    input: &UpsertAccountInput<'_>,
+    folders: Option<&[FolderSpec]>,
+    enable_gmail_api: bool,
+) -> Result<usize, Value> {
+    let cols = table_columns(db, "accounts");
+    let tx = db
+        .transaction()
+        .map_err(|_| fail("storage", "Could not start account transaction."))?;
+    if existing {
+        if cols.contains("auth_kind") && cols.contains("mail_transport") {
+            tx.execute(
+                "UPDATE accounts
+                 SET username = ?1, profile = ?2, imap_host = ?3, imap_port = ?4, imap_tls = ?5,
+                     smtp_host = ?6, smtp_port = ?7, smtp_tls = ?8, delimiter = ?9,
+                     auth_kind = ?10, mail_transport = ?11, auth_error = NULL,
+                     display_name = COALESCE(?12, display_name)
+                 WHERE id = ?13",
+                params![
+                    input.username,
+                    input.profile,
+                    input.imap_host,
+                    i64::from(input.imap_port),
+                    i64::from(input.imap_tls),
+                    input.smtp_host,
+                    i64::from(input.smtp_port),
+                    i64::from(input.smtp_tls),
+                    input.delimiter,
+                    input.auth_kind,
+                    input.mail_transport,
+                    input.display_name,
+                    input.id,
+                ],
+            )
+            .map_err(|_| fail("storage", "Could not update account."))?;
+        } else {
+            tx.execute(
+                "UPDATE accounts
+                 SET username = ?1, profile = ?2, imap_host = ?3, imap_port = ?4, imap_tls = ?5,
+                     smtp_host = ?6, smtp_port = ?7, smtp_tls = ?8, delimiter = ?9, auth_error = NULL
+                 WHERE id = ?10",
+                params![
+                    input.username,
+                    input.profile,
+                    input.imap_host,
+                    i64::from(input.imap_port),
+                    i64::from(input.imap_tls),
+                    input.smtp_host,
+                    i64::from(input.smtp_port),
+                    i64::from(input.smtp_tls),
+                    input.delimiter,
+                    input.id,
+                ],
+            )
+            .map_err(|_| fail("storage", "Could not update account."))?;
+        }
+    } else if cols.contains("auth_kind") && cols.contains("mail_transport") {
+        tx.execute(
+            "INSERT INTO accounts (
+                id, email, username, profile, imap_host, imap_port, imap_tls,
+                smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at,
+                display_name, auth_kind, mail_transport
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14, ?15)",
+            params![
+                input.id,
+                input.email,
+                input.username,
+                input.profile,
+                input.imap_host,
+                i64::from(input.imap_port),
+                i64::from(input.imap_tls),
+                input.smtp_host,
+                i64::from(input.smtp_port),
+                i64::from(input.smtp_tls),
+                input.delimiter,
+                input.created_at,
+                input.display_name,
+                input.auth_kind,
+                input.mail_transport,
+            ],
+        )
+        .map_err(|_| fail("storage", "Could not save account."))?;
+    } else {
+        tx.execute(
+            "INSERT INTO accounts (
+                id, email, username, profile, imap_host, imap_port, imap_tls,
+                smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13)",
+            params![
+                input.id,
+                input.email,
+                input.username,
+                input.profile,
+                input.imap_host,
+                i64::from(input.imap_port),
+                i64::from(input.imap_tls),
+                input.smtp_host,
+                i64::from(input.smtp_port),
+                i64::from(input.smtp_tls),
+                input.delimiter,
+                input.created_at,
+                input.display_name,
+            ],
+        )
+        .map_err(|_| fail("storage", "Could not save account."))?;
+    }
+
+    if let Some(folder_rows) = folders {
+        if table_exists(&tx, "folders") {
+            let fcols = table_columns(&tx, "folders");
+            tx.execute("DELETE FROM folders WHERE account_id = ?1", [input.id])
+                .map_err(|_| fail("storage", "Could not replace folders."))?;
+            for (path, name, well_known, provider_id) in folder_rows {
+                if fcols.contains("provider_id") {
+                    tx.execute(
+                        "INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![input.id, path, name, well_known, provider_id],
+                    )
+                    .map_err(|_| fail("storage", "Could not save folder."))?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO folders (account_id, path, name, well_known)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![input.id, path, name, well_known],
+                    )
+                    .map_err(|_| fail("storage", "Could not save folder."))?;
+                }
+            }
+        }
+    }
+
+    let mut detached_drafts = 0usize;
+    if enable_gmail_api {
+        let gen = (now_ms().abs() % 2_000_000_000).max(1);
+        if cols.contains("mail_transport") {
+            if cols.contains("gmail_generation") {
+                tx.execute(
+                    "UPDATE accounts SET mail_transport = 'gmail_api', gmail_generation = ?1 WHERE id = ?2",
+                    params![gen, input.id],
+                )
+                .map_err(|_| fail("storage", "Could not enable Gmail API."))?;
+            } else {
+                tx.execute(
+                    "UPDATE accounts SET mail_transport = 'gmail_api' WHERE id = ?1",
+                    [input.id],
+                )
+                .map_err(|_| fail("storage", "Could not enable Gmail API."))?;
+            }
+        }
+        if table_exists(&tx, "imap_dispositions") {
+            let _ = tx.execute(
+                "DELETE FROM imap_dispositions WHERE account_id = ?1",
+                [input.id],
+            );
+        }
+        if table_exists(&tx, "messages") {
+            let mcols = table_columns(&tx, "messages");
+            if mcols.contains("draft_pending") {
+                detached_drafts = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND draft_pending = 1 AND uid > 0",
+                        [input.id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let _ = tx.execute(
+                    "UPDATE messages SET uid = 0, uid_validity = 0, gmail_id = NULL WHERE account_id = ?1 AND draft_pending = 1",
+                    [input.id],
+                );
+            }
+        }
+    }
+
+    tx.commit()
+        .map_err(|_| fail("storage", "Could not commit account storage."))?;
+    Ok(detached_drafts)
+}
+
+pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
+    let mut blockers = 0i64;
+    if table_exists(db, "mail_actions") {
+        blockers += db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions
+                 WHERE account_id = ?1 AND (phase IN ('accepted', 'publishing') OR receipt IN ('unknown', 'superseded'))",
+                [account_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+    }
+    if table_exists(db, "scheduled_sends") {
+        blockers += db
+            .query_row(
+                "SELECT COUNT(*) FROM scheduled_sends WHERE account_id = ?1 AND status = 'sending'",
+                [account_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+    }
+    blockers
+}
+
+pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value> {
+    let tx = db
+        .transaction()
+        .map_err(|_| fail("mail_db", "Could not start account removal transaction."))?;
+    for table in [
+        "folders",
+        "messages",
+        "inbox_rules",
+        "scheduled_sends",
+        "signatures",
+        "signature_domains",
+        "mail_templates",
+        "snooze",
+        "sent_followups",
+        "personal_followups",
+        "sent_followup_history",
+        "gmail_messages",
+        "gmail_aliases",
+        "gmail_sync",
+        "gmail_dispositions",
+        "imap_dispositions",
+        "mail_actions",
+        "mail_folder_counts",
+        "mail_summary_revision",
+        "mail_changes",
+    ] {
+        if table_exists(&tx, table) {
+            let _ = tx.execute(
+                &format!("DELETE FROM {table} WHERE account_id = ?1"),
+                [account_id],
+            );
+        }
+    }
+    tx.execute("DELETE FROM accounts WHERE id = ?1", [account_id])
+        .map_err(|_| fail("mail_db", "Could not remove account."))?;
+    tx.commit()
+        .map_err(|_| fail("mail_db", "Could not commit account removal."))?;
+    Ok(())
+}
+
+pub fn list_from_cache(
+    db: &Connection,
+    account_id: &str,
+    folder_id: &str,
+    limit: i64,
+    offset: i64,
+) -> Value {
+    if !table_exists(db, "messages") {
+        return json!({
+            "emails": [],
+            "total": 0,
+            "initialSyncDone": true,
+            "hasMoreInCache": false,
+        });
+    }
+    let mcols = table_columns(db, "messages");
+    let has_body_expr = if mcols.contains("has_body") {
+        "has_body"
+    } else {
+        "COALESCE(body_complete, 1)"
+    };
+    let total: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2",
+            params![account_id, folder_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let sql = format!(
+        "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                date_iso, unread, {has_body_expr}, thread_id, snippet, list_sort_ts
+         FROM messages
+         WHERE account_id = ?1 AND folder_path = ?2
+         ORDER BY list_sort_ts DESC, id DESC
+         LIMIT ?3 OFFSET ?4"
+    );
+    let mut emails = Vec::new();
+    if let Ok(mut stmt) = db.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map(params![account_id, folder_id, limit, offset], |row| {
+            let from_raw: String = row.get::<_, Option<String>>(4)?.unwrap_or_default();
+            let from_addr: Option<String> = row.get(5)?;
+            let from_name: Option<String> = row.get(6)?;
+            let from = match (from_name, from_addr) {
+                (Some(n), Some(a)) if !n.is_empty() && !a.is_empty() => format!("{n} <{a}>"),
+                (_, Some(a)) if !a.is_empty() => a,
+                _ => from_raw,
+            };
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "accountId": row.get::<_, String>(1)?,
+                "folderId": row.get::<_, String>(2)?,
+                "subject": row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                "from": from,
+                "date": row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                "unread": row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+                "hasBody": row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
+                "threadId": row.get::<_, Option<String>>(10)?,
+                "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                "listSortTs": row.get::<_, Option<i64>>(12)?.unwrap_or(0),
+            }))
+        }) {
+            emails = rows.filter_map(Result::ok).collect();
+        }
+    }
+    let has_more = offset + (emails.len() as i64) < total;
+    json!({
+        "emails": emails,
+        "total": total,
+        "initialSyncDone": true,
+        "hasMoreInCache": has_more,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncedMessage<'a> {
+    pub id: &'a str,
+    pub account_id: &'a str,
+    pub folder_path: &'a str,
+    pub uid: i64,
+    pub uid_validity: i64,
+    pub thread_id: &'a str,
+    pub rfc_message_id: Option<&'a str>,
+    pub subject: &'a str,
+    pub snippet: &'a str,
+    pub from_addr: &'a str,
+    pub from_address: &'a str,
+    pub from_display_name: &'a str,
+    pub to_json: &'a str,
+    pub date_iso: &'a str,
+    pub list_sort_ts: i64,
+    pub unread: bool,
+    pub text_body: Option<&'a str>,
+    pub gmail_id: Option<&'a str>,
+}
+
+pub fn upsert_synced_message(db: &Connection, msg: &SyncedMessage<'_>) -> Result<(), Value> {
+    if !table_exists(db, "messages") {
+        return Ok(());
+    }
+    let mcols = table_columns(db, "messages");
+    if mcols.contains("gmail_id") && mcols.contains("body_complete") {
+        db.execute(
+            "INSERT OR REPLACE INTO messages (
+                id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
+                subject, snippet, from_addr, from_address, from_display_name, to_json,
+                date_iso, list_sort_ts, unread, text_body, body_complete, gmail_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18)",
+            params![
+                msg.id,
+                msg.account_id,
+                msg.folder_path,
+                msg.uid,
+                msg.uid_validity,
+                msg.thread_id,
+                msg.rfc_message_id,
+                msg.subject,
+                msg.snippet,
+                msg.from_addr,
+                msg.from_address,
+                msg.from_display_name,
+                msg.to_json,
+                msg.date_iso,
+                msg.list_sort_ts,
+                i64::from(msg.unread),
+                msg.text_body,
+                msg.gmail_id,
+            ],
+        )
+        .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
+    } else {
+        db.execute(
+            "INSERT OR REPLACE INTO messages (
+                id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
+                subject, snippet, from_addr, to_json, date_iso, list_sort_ts, unread, text_body
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                msg.id,
+                msg.account_id,
+                msg.folder_path,
+                msg.uid,
+                msg.uid_validity,
+                msg.thread_id,
+                msg.rfc_message_id,
+                msg.subject,
+                msg.snippet,
+                msg.from_addr,
+                msg.to_json,
+                msg.date_iso,
+                msg.list_sort_ts,
+                i64::from(msg.unread),
+                msg.text_body,
+            ],
+        )
+        .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
+    }
+    Ok(())
+}
+
+pub fn bare_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .strip_suffix('>')
+        .and_then(|head| head.rsplit_once('<'))
+        .map_or(trimmed, |(_, addr)| addr.trim());
+    if let Some((local, domain)) = candidate.split_once('@') {
+        if !local.is_empty() && domain.contains('.') && !candidate.contains(char::is_whitespace) {
+            return candidate.to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+/// Validates `fromAddress` against the account's primary email and verified `send_as_json`
+/// identities, preventing display-name address spoofing (`AGENTS.md:26-27`).
+pub fn validate_outgoing_from(
+    account: &AccountRecord,
+    requested_from: Option<&str>,
+    requested_name: Option<&str>,
+) -> Result<(String, String), Value> {
+    let default_addr = account.email.trim().to_ascii_lowercase();
+    let mut allowed: HashSet<String> = HashSet::new();
+    if !default_addr.is_empty() {
+        allowed.insert(default_addr.clone());
+    }
+    if let Some(raw_json) = account.send_as_json.as_deref() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
+            if let Some(arr) = parsed["identities"].as_array() {
+                for item in arr {
+                    if item["verified"].as_bool() != Some(false) {
+                        if let Some(addr) = item["email"].as_str() {
+                            let bare = bare_address(addr);
+                            if !bare.is_empty() {
+                                allowed.insert(bare);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let chosen_addr = match requested_from.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if raw.contains(['\r', '\n']) {
+                return Err(fail("invalid_from", "Invalid sender email address."));
+            }
+            let bare = bare_address(raw);
+            if bare.is_empty() || !allowed.contains(&bare) {
+                return Err(fail(
+                    "invalid_from",
+                    "The selected From address is not verified for this mailbox.",
+                ));
+            }
+            bare
+        }
+        None => default_addr,
+    };
+    let name = requested_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', '\0']))
+        .map(ToOwned::to_owned)
+        .or_else(|| account.display_name.clone())
+        .unwrap_or_default();
+    Ok((chosen_addr, name))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxState {
+    IntentLogged,
+    Confirmed,
+    FailedPreSend,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxIntent {
+    pub request_id: String,
+    pub account_id: String,
+    pub op: String,
+    pub payload_sha256: String,
+    pub state: OutboxState,
+    pub receipt_id: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct OutboxJournal {
+    records: BTreeMap<String, OutboxIntent>,
+    quarantined_ids: BTreeSet<String>,
+    quarantined_tuples: BTreeSet<(String, String, String)>,
+}
+
+impl OutboxJournal {
+    pub fn load(profile_dir: Option<&Path>) -> Self {
+        let mut journal = Self::default();
+        let Some(dir) = profile_dir else {
+            return journal;
+        };
+        let path = dir.join(JOURNAL_FILE);
+        let Ok(bytes) = read_bounded_regular_file(&path, MAX_JOURNAL_BYTES) else {
+            return journal;
+        };
+        let mut cursor = bytes.as_slice();
+        while cursor.len() >= 12 && &cursor[..8] == INTENT_JOURNAL_MAGIC {
+            let len = u32::from_be_bytes([cursor[8], cursor[9], cursor[10], cursor[11]]) as usize;
+            if cursor.len() < 12 + len {
+                break;
+            }
+            if let Ok(rec) = serde_json::from_slice::<OutboxIntent>(&cursor[12..12 + len]) {
+                if rec.state == OutboxState::Unknown {
+                    journal.quarantined_ids.insert(rec.request_id.clone());
+                    journal.quarantined_tuples.insert((
+                        rec.account_id.clone(),
+                        rec.op.clone(),
+                        rec.payload_sha256.clone(),
+                    ));
+                }
+                journal.records.insert(rec.request_id.clone(), rec);
+            }
+            cursor = &cursor[12 + len..];
+        }
+        journal
+    }
+
+    fn append_frame(profile_dir: Option<&Path>, rec: &OutboxIntent) -> Result<(), Value> {
+        let Some(dir) = profile_dir else {
+            return Ok(());
+        };
+        let json = serde_json::to_vec(rec)
+            .map_err(|_| fail("storage", "Could not encode outbox intent."))?;
+        let len = u32::try_from(json.len())
+            .map_err(|_| fail("storage", "Outbox intent frame too large."))?;
+        let mut file = open_append_regular_file(&dir.join(JOURNAL_FILE))
+            .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
+        file.write_all(INTENT_JOURNAL_MAGIC)
+            .and_then(|()| file.write_all(&len.to_be_bytes()))
+            .and_then(|()| file.write_all(&json))
+            .and_then(|()| file.sync_data())
+            .map_err(|_| fail("storage", "Could not persist outbox intent journal."))?;
+        Ok(())
+    }
+
+    pub fn prepare(
+        &mut self,
+        profile_dir: Option<&Path>,
+        request_id: &str,
+        account_id: &str,
+        op: &str,
+        payload_bytes: &[u8],
+    ) -> Result<OutboxIntent, Value> {
+        let payload_sha256 = sha256_hex(payload_bytes);
+        if self.quarantined_ids.contains(request_id)
+            || self.quarantined_tuples.contains(&(
+                account_id.to_owned(),
+                op.to_owned(),
+                payload_sha256.clone(),
+            ))
+        {
+            return Err(fail(
+                "unknown_mutation_quarantined",
+                "Previous write outcome is unknown; automatic retry and requestId reissue are blocked.",
+            ));
+        }
+        if let Some(existing) = self.records.get(request_id) {
+            if existing.state == OutboxState::Unknown {
+                return Err(fail(
+                    "unknown_mutation_quarantined",
+                    "Previous write outcome is unknown; automatic retry and requestId reissue are blocked.",
+                ));
+            }
+            if existing.account_id != account_id
+                || existing.op != op
+                || existing.payload_sha256 != payload_sha256
+            {
+                return Err(fail(
+                    "request_id_conflict",
+                    "requestId cannot be reused for a different account, operation, or payload.",
+                ));
+            }
+            if existing.state == OutboxState::Confirmed {
+                return Ok(existing.clone());
+            }
+        }
+        let rec = OutboxIntent {
+            request_id: request_id.to_owned(),
+            account_id: account_id.to_owned(),
+            op: op.to_owned(),
+            payload_sha256,
+            state: OutboxState::IntentLogged,
+            receipt_id: None,
+        };
+        Self::append_frame(profile_dir, &rec)?;
+        self.records.insert(request_id.to_owned(), rec.clone());
+        Ok(rec)
+    }
+
+    pub fn record_outcome(
+        &mut self,
+        profile_dir: Option<&Path>,
+        request_id: &str,
+        state: OutboxState,
+        receipt_id: Option<String>,
+    ) -> Result<(), Value> {
+        let Some(rec) = self.records.get_mut(request_id) else {
+            return Ok(());
+        };
+        if state == OutboxState::Unknown {
+            self.quarantined_ids.insert(rec.request_id.clone());
+            self.quarantined_tuples.insert((
+                rec.account_id.clone(),
+                rec.op.clone(),
+                rec.payload_sha256.clone(),
+            ));
+        }
+        rec.state = state;
+        rec.receipt_id = receipt_id;
+        Self::append_frame(profile_dir, rec)
+    }
+}
+
+pub fn record_unknown_delivery_recovery(
+    db: &Connection,
+    account_id: &str,
+    message_id: &str,
+    payload: &Value,
+    error_msg: &str,
+) {
+    if !table_exists(db, "scheduled_sends") {
+        return;
+    }
+    let id = format!("unknown-{}", random_hex(8));
+    let payload_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
+    let now = now_ms();
+    let _ = db.execute(
+        "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, error, message_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'unknown', ?5, ?6, ?7)",
+        params![id, account_id, payload_json, now, error_msg, message_id, now],
+    );
+}
+
+pub fn cleanup_submitted_draft(
+    db: &Connection,
+    account_id: &str,
+    draft_id: Option<&str>,
+    draft_revision: Option<&str>,
+) -> bool {
+    let Some(did) = draft_id.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(rev) =
+        draft_revision.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    if !table_exists(db, "messages") {
+        return false;
+    }
+    let row = db
+        .query_row(
+            "SELECT subject, COALESCE(html_body, ''), COALESCE(to_json, '[]'), COALESCE(cc_json, '[]'), COALESCE(bcc_json, '[]')
+             FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
+            params![did, account_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((subj, html, to_j, cc_j, bcc_j)) = row else {
+        return true;
+    };
+    let candidate = sha256_hex(format!("{subj}\n{html}\n{to_j}\n{cc_j}\n{bcc_j}").as_bytes());
+    if candidate != rev && rev != sha256_hex(did.as_bytes()) {
+        return false;
+    }
+    let _ = db.execute(
+        "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
+        params![did, account_id],
+    );
+    true
+}
+
+pub struct SentMessageLocal<'a> {
+    pub account_id: &'a str,
+    pub rfc_message_id: &'a str,
+    pub from_addr: &'a str,
+    pub to_list: &'a [String],
+    pub subject: &'a str,
+    pub html_body: &'a str,
+    pub text_body: &'a str,
+    pub gmail_id: Option<&'a str>,
+}
+
+pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -> Option<String> {
+    if !table_exists(db, "messages") || !table_exists(db, "folders") {
+        return None;
+    }
+    let sent_folder: Option<String> = db
+        .query_row(
+            "SELECT path FROM folders WHERE account_id = ?1 AND well_known = 'sentitems' LIMIT 1",
+            [info.account_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let sent_path = sent_folder?;
+    let email_id = format!("sent-{}", random_hex(8));
+    let now = now_ms();
+    let date_iso = now_iso_utc(now);
+    let to_json = serde_json::to_string(info.to_list).unwrap_or_else(|_| "[]".into());
+    let snippet: String = info.text_body.chars().take(160).collect();
+    let msg = SyncedMessage {
+        id: &email_id,
+        account_id: info.account_id,
+        folder_path: &sent_path,
+        uid: 0,
+        uid_validity: 0,
+        thread_id: &email_id,
+        rfc_message_id: Some(info.rfc_message_id),
+        subject: info.subject,
+        snippet: &snippet,
+        from_addr: info.from_addr,
+        from_address: info.from_addr,
+        from_display_name: "",
+        to_json: &to_json,
+        date_iso: &date_iso,
+        list_sort_ts: now,
+        unread: false,
+        text_body: Some(if info.text_body.is_empty() {
+            info.html_body
+        } else {
+            info.text_body
+        }),
+        gmail_id: info.gmail_id,
+    };
+    if upsert_synced_message(db, &msg).is_ok() {
+        Some(email_id)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csprng_and_bounded_regular_file_guards() {
+        let a = try_random_hex(32).unwrap();
+        let b = try_random_hex(32).unwrap();
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert_ne!(a, b);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-b42-storage-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let big = dir.join("big.bin");
+        fs::write(&big, vec![b'a'; 128]).unwrap();
+        assert!(read_bounded_regular_file(&big, 64).is_err());
+        assert_eq!(read_bounded_regular_file(&big, 128).unwrap().len(), 128);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_db = dir.join("real.sqlite");
+            Connection::open(&real_db).unwrap();
+            symlink(&real_db, dir.join("mail.sqlite")).unwrap();
+            assert!(open_mail_db(Some(&dir)).is_err());
+            fs::remove_file(dir.join("mail.sqlite")).unwrap();
+            fs::hard_link(&real_db, dir.join("mail.sqlite")).unwrap();
+            assert!(open_mail_db(Some(&dir)).is_err());
+
+            symlink(&big, dir.join(JOURNAL_FILE)).unwrap();
+            assert!(open_append_regular_file(&dir.join(JOURNAL_FILE)).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

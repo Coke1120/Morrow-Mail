@@ -1,0 +1,40 @@
+[package]
+name = "morrow-desktop-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+icu_collator = "=2.3.1"
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+morrow-agent-policy = { path = "../agent-policy" }
+morrow-ai-assistant = { path = "../ai-assistant" }
+morrow-attachment-store = { path = "../attachment-store" }
+morrow-bot-server = { path = "../bot-server" }
+morrow-calendar-dates = { path = "../calendar-dates" }
+morrow-compose-assist = { path = "../compose-assist" }
+morrow-compose-reply = { path = "../compose-reply" }
+morrow-ipc-bridge = { path = "../ipc-bridge" }
+morrow-ipc-dispatcher = { path = "../ipc-dispatcher" }
+morrow-mail-engine = { path = "../mail-engine" }
+morrow-mail-protocol-parse = { path = "../mail-protocol-parse" }
+morrow-mail-rules = { path = "../mail-rules" }
+morrow-mailbox-state = { path = "../mailbox-state" }
+morrow-mailbox-transfer = { path = "../mailbox-transfer" }
+morrow-mbox-archive = { path = "../mbox-archive" }
+morrow-receipt-pdf = { path = "../receipt-pdf" }
+morrow-secrets-store = { path = "../secrets-store" }
+morrow-sqlite-fts = { path = "../sqlite-fts" }
+morrow-timeline-ai-core = { path = "../timeline-ai-core" }
+morrow-updater-policy = { path = "../updater-policy" }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.38", features = ["bundled", "serialize", "functions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip", "preserve_order"] }
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt", "time"] }
+unicode-normalization = "=0.1.23"
+
+[dev-dependencies]
+tempfile = "3"

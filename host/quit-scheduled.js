@@ -140,7 +140,13 @@ function createQuitController({ listRows, requestChoice, quitApp, cleanup, platf
     Promise.resolve()
       .then(() => cleanup())
       .catch(() => {})
-      .finally(() => { cleaned = "ordinary"; quitApp(); });
+      .finally(() => {
+        // A timer lets Electron's original native Quit finish before retrying.
+        setTimeout(() => {
+          cleaned = "ordinary";
+          quitApp();
+        }, 0);
+      });
   }
 
   async function requestUpdateQuit({ beforeExit, signal }) {

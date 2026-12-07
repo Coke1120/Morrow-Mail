@@ -1,0 +1,544 @@
+#![forbid(unsafe_code)]
+
+use crate::drafts_scheduled;
+use crate::forward_dsn_followups;
+use crate::templates_signatures;
+use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::Window;
+use serde_json::Value;
+
+/// Handles all 18 Wave 2 B2-3 IPC channels owned by `morrow-compose-reply`:
+/// forward originals, compose context, sent followups, draft & forward prep,
+/// DSN redraft, draft save & wording, scheduled sends, templates, and signatures.
+pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    let window = host.window();
+    if !matches!(window, Window::Main | Window::Compose) {
+        return None;
+    }
+    if matches!(channel, "mail:saveTemplate" | "mail:deleteTemplate") && window != Window::Main {
+        return None;
+    }
+    let reply = match channel {
+        "mail:reviewForwardOriginals" => {
+            forward_dsn_followups::handle_review_forward_originals(host, payload)
+        }
+        "mail:stageForwardOriginals" => {
+            forward_dsn_followups::handle_stage_forward_originals(host, payload)
+        }
+        "mail:getComposeContext" => drafts_scheduled::handle_get_compose_context(host, payload),
+        "mail:sentFollowups" => forward_dsn_followups::handle_sent_followups(host, payload),
+        "mail:prepareDraft" => drafts_scheduled::handle_prepare_draft(host, payload),
+        "mail:prepareForward" => forward_dsn_followups::handle_prepare_forward(host, payload),
+        "mail:dsnRedraft" => forward_dsn_followups::handle_dsn_redraft(host, payload),
+        "mail:upsertDraft" => drafts_scheduled::handle_upsert_draft(host, payload),
+        "mail:readDraftWording" => drafts_scheduled::handle_read_draft_wording(host, payload),
+        "mail:scheduleSend" => drafts_scheduled::handle_schedule_send(host, payload),
+        "mail:cancelScheduled" => drafts_scheduled::handle_cancel_scheduled(host, payload),
+        "mail:restoreScheduled" => drafts_scheduled::handle_restore_scheduled(host, payload),
+        "mail:editScheduled" => drafts_scheduled::handle_edit_scheduled(host, payload),
+        "mail:saveTemplate" => templates_signatures::handle_save_template(host, payload),
+        "mail:deleteTemplate" => templates_signatures::handle_delete_template(host, payload),
+        "mail:listSignatures" => templates_signatures::handle_list_signatures(host, payload),
+        "mail:upsertSignature" => templates_signatures::handle_upsert_signature(host, payload),
+        "mail:deleteSignature" => templates_signatures::handle_delete_signature(host, payload),
+        _ => return None,
+    };
+    Some(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::sha256_hex;
+    use morrow_ipc_dispatcher::Window;
+    use morrow_mail_rules::confirmed_writes::INTENT_JOURNAL_MAGIC;
+    use rusqlite::{params, Connection};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestHost {
+        dir: PathBuf,
+        events: Vec<(String, Value)>,
+        window: Window,
+    }
+
+    impl Drop for TestHost {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl SpokeHost for TestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> Window {
+            self.window
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            self.events.push((channel.to_owned(), payload));
+        }
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    fn setup_fixture_profile(name: &str) -> TestHost {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-b23-{name}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        mail.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT, disposition_json TEXT, gmail_id TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+             CREATE TABLE mail_templates (account_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, subject TEXT NOT NULL, html_body TEXT NOT NULL, PRIMARY KEY (account_id, id));
+             CREATE TABLE signatures (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, body_text TEXT, body_html TEXT, is_default INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE signature_domains (account_id TEXT NOT NULL, domain TEXT NOT NULL, signature_id TEXT NOT NULL, PRIMARY KEY (account_id, domain));
+             CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload_json TEXT NOT NULL, send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT, message_id TEXT, receipt_json TEXT, summary_json TEXT, created_at INTEGER NOT NULL);
+             CREATE TABLE sent_followups (account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, due_at INTEGER NOT NULL, source_json TEXT NOT NULL, PRIMARY KEY (account_id, rfc_id));
+             CREATE TABLE personal_followups (account_id TEXT NOT NULL, message_id TEXT NOT NULL, due_at INTEGER NOT NULL, label TEXT NOT NULL, source_json TEXT NOT NULL, PRIMARY KEY (account_id, message_id));
+             CREATE TABLE sent_followup_history (account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, cleared_at INTEGER NOT NULL, subject TEXT NOT NULL, reply_json TEXT NOT NULL, PRIMARY KEY (account_id, rfc_id));",
+        )
+        .unwrap();
+        mail.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name, send_as_json)
+             VALUES ('acct-1', 'owner@example.test', 'owner@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 587, 1, 1000, 'Owner Name', '{\"email\":\"owner@example.test\",\"identities\":[{\"email\":\"owner@example.test\",\"name\":\"Owner Name\",\"verified\":true}]}')",
+            [],
+        )
+        .unwrap();
+        mail.execute(
+            "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox'), ('acct-1', 'Drafts', 'Drafts', 'drafts'), ('acct-1', 'Sent', 'Sent', 'sentitems')",
+            [],
+        )
+        .unwrap();
+        TestHost {
+            dir,
+            events: Vec::new(),
+            window: Window::Main,
+        }
+    }
+
+    #[test]
+    fn drafts_and_scheduled_enforce_sender_identity_and_morrowj1_recovery() {
+        let mut host = setup_fixture_profile("drafts");
+        assert!(dispatch(&mut host, "unknown:channel", &json!({})).is_none());
+
+        let spoofed = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "spoof@evil.invalid",
+                "fromDisplayName": "Boss",
+                "to": ["alice@example.test"],
+                "subject": "Test",
+                "body": "<p>Hello</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(spoofed["value"]["error"]["code"], "invalid_from");
+
+        let crlf_name = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "fromDisplayName": "Bad\r\nName",
+                "subject": "Hi",
+                "body": "<p>Body</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(crlf_name["value"]["error"]["code"], "invalid_from");
+
+        let saved = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Quarterly",
+                "body": "<p>First wording</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true);
+        let draft_id = saved["value"]["data"]["draftId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rev1 = saved["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let reused = dispatch(
+            &mut host,
+            "mail:readDraftWording",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "bodyEpoch": 0,
+                "purpose": "reuse"
+            }),
+        )
+        .unwrap();
+        assert_eq!(reused["value"]["success"], true);
+        assert_eq!(reused["value"]["data"]["revision"], rev1);
+
+        let prepared = dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "emailId": draft_id, "draftRevision": rev1 }),
+        )
+        .unwrap();
+        assert_eq!(prepared["value"]["success"], true);
+
+        let future_ms = crate::storage::now_ms() + 120_000;
+        let scheduled = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["bob@example.test"],
+                "subject": "Scheduled",
+                "body": "<p>Later</p>",
+                "sendAt": future_ms
+            }),
+        )
+        .unwrap();
+        assert_eq!(scheduled["value"]["success"], true);
+        let sched_id = scheduled["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let canceled = dispatch(
+            &mut host,
+            "mail:cancelScheduled",
+            &json!({ "id": sched_id }),
+        )
+        .unwrap();
+        assert_eq!(canceled["value"]["success"], true);
+        let restored = dispatch(
+            &mut host,
+            "mail:restoreScheduled",
+            &json!({ "snapshot": canceled["value"]["data"]["snapshot"] }),
+        )
+        .unwrap();
+        assert_eq!(restored["value"]["success"], true);
+
+        // Unknown scheduled rows must require delivery acknowledgement before edit/recovery.
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE scheduled_sends SET status = 'unknown' WHERE id = ?1",
+            [&sched_id],
+        )
+        .unwrap();
+        let blocked_edit =
+            dispatch(&mut host, "mail:editScheduled", &json!({ "id": sched_id })).unwrap();
+        assert_eq!(blocked_edit["value"]["error"]["code"], "delivery_review");
+        let recovered = dispatch(
+            &mut host,
+            "mail:editScheduled",
+            &json!({ "id": sched_id, "acknowledgeDelivery": true }),
+        )
+        .unwrap();
+        assert_eq!(recovered["value"]["success"], true);
+        assert!(!recovered["value"]["data"]["warning"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+
+        let journal_bytes = std::fs::read(host.dir.join("mail-writes.morrowj1")).unwrap();
+        assert!(journal_bytes.starts_with(INTENT_JOURNAL_MAGIC));
+    }
+
+    #[test]
+    fn templates_signatures_forward_dsn_and_followups_work_end_to_end() {
+        let mut host = setup_fixture_profile("full");
+        let xss = dispatch(
+            &mut host,
+            "mail:saveTemplate",
+            &json!({
+                "accountId": "acct-1",
+                "name": "Bad",
+                "subject": "Subj",
+                "htmlBody": "<p>Hi</p><script>alert(1)</script>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(xss["value"]["error"]["code"], "template_markup");
+
+        let tpl = dispatch(
+            &mut host,
+            "mail:saveTemplate",
+            &json!({
+                "accountId": "acct-1",
+                "name": "Welcome",
+                "subject": "Hello",
+                "htmlBody": "<p><a href=\"https://example.test\">Link</a></p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(tpl["value"]["success"], true);
+        let tpl_id = tpl["value"]["data"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            dispatch(
+                &mut host,
+                "mail:deleteTemplate",
+                &json!({ "accountId": "acct-1", "id": tpl_id }),
+            )
+            .unwrap()["value"]["data"],
+            true
+        );
+
+        let sig1 = dispatch(
+            &mut host,
+            "mail:upsertSignature",
+            &json!({
+                "accountId": "acct-1",
+                "name": "Work",
+                "text": "-- Owner",
+                "isDefault": true,
+                "domains": ["Work.Example"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(sig1["value"]["success"], true);
+        let sig_clash = dispatch(
+            &mut host,
+            "mail:upsertSignature",
+            &json!({
+                "accountId": "acct-1",
+                "name": "Second",
+                "text": "-- Two",
+                "domains": ["work.example"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(sig_clash["value"]["success"], false);
+        assert_eq!(
+            dispatch(
+                &mut host,
+                "mail:listSignatures",
+                &json!({ "accountId": "acct-1" }),
+            )
+            .unwrap()["value"]["data"]["defaultSignatureId"],
+            sig1["value"]["data"]["id"]
+        );
+
+        // Seed local-folders.sqlite + Sent/Report/Incoming messages for forward, DSN & followups.
+        let local = Connection::open(host.dir.join("local-folders.sqlite")).unwrap();
+        local
+            .execute_batch(
+                "CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, info_sha TEXT NOT NULL, body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL, raw_size INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE attachments (message_id TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(message_id, id));
+                 CREATE TABLE transfers (source_key TEXT NOT NULL, destination TEXT NOT NULL, message_id TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', PRIMARY KEY(source_key, destination));",
+            )
+            .unwrap();
+        let raw_a = b"From: a@example.test\r\nSubject: A\r\n\r\nAlpha";
+        let raw_b = b"From: b@example.test\r\nSubject: B\r\n\r\nBeta";
+        for (id, subj, raw) in [
+            ("local-message:1", "A", &raw_a[..]),
+            ("local-message:2", "B", &raw_b[..]),
+        ] {
+            local
+                .execute(
+                    "INSERT INTO messages (id, folder_id, info, info_sha, body, body_sha, raw, raw_sha, raw_size, unread, starred, sort_ts, created_at)
+                     VALUES (?1, 'local-folder:archive', ?2, '0', '{}', '0', ?3, ?4, ?5, 0, 0, 1, 1)",
+                    params![
+                        id,
+                        serde_json::to_string(&json!({ "from": "a@example.test", "subject": subj, "date": "2026-01-01T00:00:00Z" })).unwrap(),
+                        raw,
+                        sha256_hex(raw),
+                        raw.len() as i64
+                    ],
+                )
+                .unwrap();
+        }
+        let sources = json!([
+            { "id": "local-message:1", "folderId": "local-folder:archive" },
+            { "id": "local-message:2", "folderId": "local-folder:archive" }
+        ]);
+        let reviewed = dispatch(
+            &mut host,
+            "mail:reviewForwardOriginals",
+            &json!({ "accountId": "__morrow_local__", "sources": sources }),
+        )
+        .unwrap();
+        assert_eq!(reviewed["value"]["success"], true);
+        let proof = reviewed["value"]["data"]["proof"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let staged = dispatch(
+            &mut host,
+            "mail:stageForwardOriginals",
+            &json!({ "accountId": "__morrow_local__", "sources": sources, "proof": proof }),
+        )
+        .unwrap();
+        assert_eq!(staged["value"]["success"], true);
+        let blob_att = staged["value"]["data"]["attachments"][0].clone();
+
+        let mail = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        mail.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, from_address, from_display_name, to_json, date_iso, date_source, list_sort_ts, attachments_json, body_complete, dsn_redraft_json)
+             VALUES ('sent-1', 'acct-1', 'Sent', 10, 1, 'sent-1', '<orig-1@example.test>', 'Contract', 'owner@example.test', 'owner@example.test', 'Owner Name', '[\"typo@bad.invalid\"]', '2026-01-01T00:00:00Z', 'header', 1000, '[]', 1, '{\"kind\":\"original\",\"body\":\"text\",\"recipients\":[\"typo@bad.invalid\"]}'),
+                    ('report-1', 'acct-1', 'INBOX', 11, 1, 'report-1', '<dsn-1@mailer.invalid>', 'Undelivered', 'postmaster@mailer.invalid', 'postmaster@mailer.invalid', '', '[\"owner@example.test\"]', '2026-01-02T00:00:00Z', 'received', 2000, '[]', 1, '{\"kind\":\"report\",\"id\":\"<orig-1@example.test>\",\"failed\":\"typo@bad.invalid\",\"notified\":\"owner@example.test\"}'),
+                    ('fwd-src', 'acct-1', 'INBOX', 12, 1, 'fwd-src', '<fwd@example.test>', 'FwdSrc', 'alice@example.test', 'alice@example.test', '', '[\"owner@example.test\"]', '2026-01-02T00:00:00Z', 'header', 2500, ?1, 1, NULL)",
+            [serde_json::to_string(&json!([blob_att])).unwrap()],
+        )
+        .unwrap();
+        mail.execute(
+            "UPDATE messages SET text_body = 'Please see contract.' WHERE id = 'sent-1'",
+            [],
+        )
+        .unwrap();
+
+        let prep_fwd = dispatch(
+            &mut host,
+            "mail:prepareForward",
+            &json!({ "emailId": "fwd-src", "attachmentIds": [blob_att["id"]] }),
+        )
+        .unwrap();
+        assert_eq!(prep_fwd["value"]["success"], true);
+
+        let dsn_rev = dispatch(
+            &mut host,
+            "mail:dsnRedraft",
+            &json!({ "action": "review", "accountId": "acct-1", "emailId": "report-1", "bodyEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(dsn_rev["value"]["success"], true);
+        let dsn_saved = dispatch(
+            &mut host,
+            "mail:dsnRedraft",
+            &json!({
+                "action": "save",
+                "accountId": "acct-1",
+                "emailId": "report-1",
+                "bodyEpoch": 0,
+                "review": dsn_rev["value"]["data"]["review"],
+                "to": "fixed@good.invalid",
+                "confirmed": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(dsn_saved["value"]["success"], true);
+
+        let future = crate::storage::now_ms() + 60_000;
+        let save_fu = dispatch(
+            &mut host,
+            "mail:sentFollowups",
+            &json!({
+                "action": "save",
+                "accountId": "acct-1",
+                "emailId": "sent-1",
+                "messageId": "<orig-1@example.test>",
+                "dueAt": future,
+                "expectedDueAt": null
+            }),
+        )
+        .unwrap();
+        assert_eq!(save_fu["value"]["success"], true);
+        let overview = dispatch(
+            &mut host,
+            "mail:sentFollowups",
+            &json!({ "action": "overview" }),
+        )
+        .unwrap();
+        assert_eq!(
+            overview["value"]["data"]["sent"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn non_compose_windows_and_compose_template_writes_are_rejected() {
+        const CHANNELS: [&str; 18] = [
+            "mail:reviewForwardOriginals",
+            "mail:stageForwardOriginals",
+            "mail:getComposeContext",
+            "mail:sentFollowups",
+            "mail:prepareDraft",
+            "mail:prepareForward",
+            "mail:dsnRedraft",
+            "mail:upsertDraft",
+            "mail:readDraftWording",
+            "mail:scheduleSend",
+            "mail:cancelScheduled",
+            "mail:restoreScheduled",
+            "mail:editScheduled",
+            "mail:saveTemplate",
+            "mail:deleteTemplate",
+            "mail:listSignatures",
+            "mail:upsertSignature",
+            "mail:deleteSignature",
+        ];
+
+        let mut host = setup_fixture_profile("window-guard");
+        for blocked in [
+            Window::Reader,
+            Window::AiSetup,
+            Window::Translate,
+            Window::ReceiptPdf,
+        ] {
+            host.window = blocked;
+            for ch in CHANNELS {
+                assert!(
+                    dispatch(&mut host, ch, &json!({})).is_none(),
+                    "{blocked:?} should reject {ch}"
+                );
+            }
+        }
+
+        host.window = Window::Compose;
+        for ch in ["mail:saveTemplate", "mail:deleteTemplate"] {
+            assert!(
+                dispatch(&mut host, ch, &json!({})).is_none(),
+                "Compose must reject {ch}"
+            );
+        }
+        assert!(dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1" })
+        )
+        .is_some());
+
+        host.window = Window::Main;
+        assert!(dispatch(
+            &mut host,
+            "mail:saveTemplate",
+            &json!({ "accountId": "acct-1", "name": "Welcome", "subject": "Hi", "htmlBody": "<p>Hi</p>" })
+        )
+        .is_some());
+        assert!(dispatch(
+            &mut host,
+            "mail:deleteTemplate",
+            &json!({ "accountId": "acct-1", "id": "missing" })
+        )
+        .is_some());
+    }
+}

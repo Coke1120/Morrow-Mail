@@ -226,7 +226,7 @@ function createImporter({ store, limits: overrides = {}, parse = parseMessage, h
     for (const [index, source] of job.files.entries()) {
       check(token);
       if (source.processed) continue;
-      const entry = await readEml(source, limits, stamp, () => check(token));
+      const entry = await readEml(source, limits, stamp, () => check(token), token.controller.signal);
       await commitEntry(job, index, { ...entry, start: 0, end: source.size }, token);
       check(token);
       await yieldTurn();

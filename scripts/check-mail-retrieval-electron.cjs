@@ -4,27 +4,50 @@
 // mailbox data only; no live provider clients, accounts or credentials.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const { performance } = require("node:perf_hooks");
+// Optional two-process smoke: run "seed" then "verify" with the same fresh fixture directory.
+const phase = process.env.MORROW_RETRIEVAL_PHASE;
+const baseline = process.env.MORROW_BASELINE === "1";
+const prefix = "morrow-mail-retrieval-";
+if (phase && !["seed", "verify"].includes(phase)) throw new Error("Use the seed or verify phase.");
+const runElectron = require("./run-electron-mail-smoke.cjs");
+if (!process.versions.electron) {
+  runElectron(__filename, prefix, phase && "MORROW_RETRIEVAL_FIXTURE_DIR");
+  return;
+}
+const temp = runElectron.fixturePath(prefix, phase ? "MORROW_RETRIEVAL_FIXTURE_DIR" : undefined);
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 app.on("window-all-closed", () => {});
 const fixture = require("./mail-performance-fixture");
-
-// Optional two-process smoke: run "seed" then "verify" with the same fresh fixture directory.
-const phase = process.env.MORROW_RETRIEVAL_PHASE;
-const prefix = path.join(os.tmpdir(), "morrow-mail-retrieval-");
-const temp = phase ? process.env.MORROW_RETRIEVAL_FIXTURE_DIR : fs.mkdtempSync(prefix);
-if (phase && (!["seed", "verify"].includes(phase) || !temp || !path.resolve(temp).startsWith(prefix)
-    || !fs.existsSync(temp) || fs.realpathSync(temp) !== path.join(fs.realpathSync(os.tmpdir()), path.basename(temp)))) {
-  throw new Error("Use a fresh morrow-mail-retrieval-* fixture directory under the system temp directory.");
-}
 Object.assign(process.env, { TZ: "UTC", MORROW_MAIL_DIR: temp, MORROW_USER_DATA: temp,
   MORROW_AI_CONFIG_DIR: temp, MORROW_MAIL_SECRETS: "memory" });
 app.setPath("userData", temp);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-background-networking");
 
+const rustOptIn = "MORROW_CACHED_MAIL_PAGE_RUST";
+const rustBinary = process.env[rustOptIn];
+delete process.env[rustOptIn];
+const rustReads = [];
+let afterRustRead;
+if (rustBinary) {
+  assert.ok(path.isAbsolute(rustBinary) && fs.existsSync(rustBinary));
+  const childProcess = require("node:child_process");
+  const execFile = childProcess.execFile;
+  childProcess.execFile = (file, args, options, callback) => {
+    if (file !== rustBinary && file !== rustBinary + ".missing") return execFile(file, args, options, callback);
+    return execFile(file, args, options, (error, stdout, stderr) => {
+      assert.equal(path.dirname(fs.realpathSync(args[0])), fs.realpathSync(temp));
+      assert.ok(args[0].endsWith(".sqlite.live"), "Read the live working database");
+      rustReads.push(error ? error.code : JSON.parse(stdout).length);
+      afterRustRead?.();
+      callback(error, stdout, stderr);
+    });
+  };
+}
 const engine = require("../host/mail/engine");
+const ipc = require("../host/ipc").createIpc(path.join(temp, "retrieval-ipc.log"));
 const db = require("../host/mail/db");
 const local = require("../host/mail/local-folders");
 const remote = require("../host/mail/remote");
@@ -61,7 +84,8 @@ function seed() {
     make("incomplete", 2, "Cached header with file", { hasAttachments: true, bodyComplete: false, textBody: null }),
     make("inline", 3, "Inline logo only", inlineLogo),
     make("legacy-inline", 4, "Legacy inline only", { hasAttachments: true, attachments: [{ id: "logo", contentId: "logo", storageUrl: "local:logo" }] }),
-    ...Array.from({ length: 202 }, (_, i) => make("fill-" + i, 5 + i, "Filler " + i)),
+    ...Array.from({ length: 202 }, (_, i) => make("fill-" + i, 5 + i, "Filler " + i,
+      i === 2 ? { listSortTs: 6 } : {})),
   ]));
   db.applyFolderSync("office", "Vanishing", fixture.report([make("gone", 1, "Retrieval needle disappeared")]));
   db.applyFolderSync("club", "INBOX", fixture.report([make("club-inbox", 300, "Club inbox")]));
@@ -109,7 +133,7 @@ async function run() {
   let delayedReveal;
   const settings = new Map();
   const names = new Set([...fs.readFileSync(preload, "utf8").matchAll(/"([a-zA-Z][\w-]*:[^"\n]{1,180})"/g)].map(match => match[1]));
-  for (const channel of names) ipcMain.handle(channel, (_event, params) => {
+  for (const channel of names) ipcMain.handle(channel, (event, params) => {
     switch (channel) {
       case "app:getVersion": return "1.0.0";
       case "config:getTheme": return "light";
@@ -122,8 +146,9 @@ async function run() {
       case "mail:listFromCache":
       case "mail:searchLocal": {
         calls.push({ channel, params });
-        if (params?.revealId && delayedReveal) return delayedReveal.then(() => ask(channel, params));
-        return ask(channel, params);
+        const handle = () => ipc.handle(event, channel, params);
+        if (params?.revealId && delayedReveal) return delayedReveal.then(handle);
+        return handle();
       }
       case "mail:listFromNetwork":
         if (params?.filterAttachments || params?.cacheOnly || params?.revealId) outbound.push(channel);
@@ -150,6 +175,13 @@ async function run() {
     throw new Error(`Timed out: ${expr}. View ${await js('JSON.stringify([state.accountId,state.folderId,state.query,state.listOffset,state.listTotal,$("status").textContent,$("retrieval-status").textContent])')}`);
   }
   const ready = n => until(`!state.listLoading && state.emails.length === ${n}`);
+  const timings = {};
+  async function measure(name, action, settled) {
+    const start = performance.now();
+    await action();
+    await settled();
+    if (baseline) timings[name] = Math.round((performance.now() - start) * 100) / 100;
+  }
   const ids = () => js("state.emails.map(row => row.id)");
   const location = id => js(`document.querySelector('[data-email-id="${id}"] [data-mail-column="location"]')?.textContent`);
   async function open() {
@@ -159,18 +191,108 @@ async function run() {
     await until("notificationShellReady && state.accounts.length === 2");
   }
 
+  async function verifyRustCachedPages() {
+    const inbox = { accountId: "office", folderId: "INBOX", limit: 200, cacheOnly: true };
+    const invoke = query => js(`window.morrow.invoke("mail:listFromCache", ${JSON.stringify(query)})`);
+    async function read(query, executable) {
+      const before = rustReads.length;
+      if (executable) process.env[rustOptIn] = executable;
+      try {
+        const start = performance.now();
+        const reply = await invoke(query);
+        return { reply, ms: performance.now() - start, reads: rustReads.slice(before) };
+      } finally {
+        delete process.env[rustOptIn];
+      }
+    }
+    async function parity(query, expectedReads, executable = rustBinary) {
+      const legacy = await read(query);
+      assert.deepEqual(legacy.reads, []);
+      const native = await read(query, executable);
+      assert.deepEqual(native.reads, expectedReads);
+      assert.deepEqual(native.reply, legacy.reply);
+      return native.reply;
+    }
+
+    const first = await parity(inbox, [200]);
+    assert.equal(first.success, true);
+    assert.equal(first.data.total, 206);
+    assert.ok(first.data.nextCursor);
+    const pageTwo = { ...inbox, offset: 200 };
+    const offsetPage = await parity(pageTwo, [6]);
+    const cursorPage = await parity({ ...pageTwo, pageCursor: first.data.nextCursor }, [6]);
+    assert.deepEqual(cursorPage, offsetPage);
+    assert.equal(first.data.emails.at(-1).id, "fill-2");
+    assert.equal(cursorPage.data.emails[0].id, "fill-1");
+    assert.equal(new Set([...first.data.emails, ...cursorPage.data.emails].map(email => email.id)).size, 206);
+    assert.equal((await parity({ ...pageTwo, pageCursor: { ...first.data.nextCursor, offset: 0 } }, [6])).data.cursorReset, true);
+    const ascending = await parity({ ...inbox, sortDirection: "asc" }, [200]);
+    const descending = [...first.data.emails, ...cursorPage.data.emails].map(email => email.id);
+    assert.deepEqual(ascending.data.emails.map(email => email.id), descending.reverse().slice(0, 200));
+    const empty = await parity({ ...inbox, folderId: "Sent" }, [0]);
+    assert.deepEqual(empty.data.emails, []);
+    const invalid = await parity({ ...inbox, revealId: "missing" }, []);
+    assert.equal(invalid.error.code, "email-gone");
+    await parity({ ...inbox, filterAttachments: true }, []);
+    await parity(inbox, ["ENOENT"], rustBinary + ".missing");
+    db.setSnooze("office", "fill-201", "2099-01-01T00:00:00.000Z");
+    try {
+      const snoozed = await parity(inbox, [200]);
+      assert.equal(snoozed.data.total, 205);
+      assert.ok(!snoozed.data.emails.some(email => email.id === "fill-201"));
+    } finally {
+      db.clearSnooze("office", "fill-201");
+    }
+
+    const race = { ...inbox, folderId: "Sent" };
+    afterRustRead = () => db.applyFolderSync("office", "Sent", fixture.report([make("new-sent", 1, "Fresh fixture")]));
+    try {
+      const native = await read(race, rustBinary);
+      assert.deepEqual(native.reads, [0]);
+      assert.equal(native.reply.data.total, 1);
+      assert.equal(native.reply.data.emails[0].id, "new-sent");
+      assert.deepEqual(native.reply, (await read(race)).reply);
+    } finally {
+      afterRustRead = undefined;
+    }
+
+    const expected = (await read(inbox)).reply;
+    const samples = { js: [], rust: [] };
+    for (let i = 0; i < 20; i++) {
+      const order = i % 2 ? ["rust", "js"] : ["js", "rust"];
+      for (const name of order) {
+        const sample = await read(inbox, name === "rust" ? rustBinary : undefined);
+        assert.deepEqual(sample.reads, name === "rust" ? [200] : []);
+        assert.deepEqual(sample.reply, expected);
+        samples[name].push(sample.ms);
+      }
+    }
+    const latency = values => {
+      values.sort((a, b) => a - b);
+      return { p50Ms: Number(values[9].toFixed(2)), p95Ms: Number(values[18].toFixed(2)) };
+    };
+    console.log(JSON.stringify({ cachedPageParity: "passed", rounds: 20, rows: 200,
+      js: latency(samples.js), rust: latency(samples.rust) }));
+  }
+
   await open();
   if (phase === "verify") {
     await verifySavedSearches();
     return;
   }
+  if (rustBinary) await verifyRustCachedPages();
   await verifySearchPreviews();
-  await js('showMail(); selectFolder("office", "INBOX")');
-  await ready(200);
-  assert.equal(await js("state.listTotal"), 206);
+  const beforeInbox = rustReads.length;
+  if (rustBinary) process.env[rustOptIn] = rustBinary;
+  try {
+    await measure("inboxListMs", () => js('showMail(); selectFolder("office", "INBOX")'), () => ready(200));
+    if (rustBinary) assert.ok(rustReads.slice(beforeInbox).includes(200), "Inbox renderer used the Rust page");
+    assert.equal(await js("state.listTotal"), 206);
+  } finally {
+    delete process.env[rustOptIn];
+  }
   assert.ok(!(await ids()).includes("file"));
-  await click("list-has-files");
-  await ready(2);
+  await measure("attachmentFilterMs", () => click("list-has-files"), () => ready(2));
   assert.deepEqual(await ids(), ["incomplete", "file"]);
   assert.equal(await js("state.listTotal"), 2);
   assert.equal(await js('document.querySelectorAll(".mail-attachment-prefix").length'), 2);
@@ -188,13 +310,11 @@ async function run() {
   await js('document.querySelector("[data-visibility=location]").click()');
   assert.equal(await location("club-inbox"), undefined);
   await js('document.querySelector("[data-visibility=location]").click(); $("mail-columns").close()');
-  await click("list-next");
-  await until('!state.listLoading && state.listOffset === 200');
+  await measure("pageTwoMs", () => click("list-next"), () => until('!state.listLoading && state.listOffset === 200'));
   assert.match(await location("file"), /office@fixture.invalid.*Inbox/);
   await js('loadList()');
   assert.match(await location("file"), /office@fixture.invalid.*Inbox/);
-  await search("retrieval needle");
-  await ready(4);
+  await measure("localSearchMs", () => search("retrieval needle"), () => ready(4));
   assert.match(await location("office-receipt"), /office@fixture.invalid.*Client projects › Receipts/);
   assert.match(await location("club-receipt"), /club@fixture.invalid.*Client projects › Receipts/);
   win.setSize(650, 850);
@@ -294,8 +414,8 @@ async function run() {
   assert.match(await js('$("retrieval-status").textContent'), /Stopped looking/);
   assert.equal(calls.slice(revealStart).filter(({ params }) => params?.revealId === "deep-target").length, 1);
 
-  await reveal("deep-target");
-  await until('!state.query && state.listOffset === 6400 && document.activeElement.closest(".message-row")?.dataset.emailId === "deep-target"');
+  await measure("page33RevealMs", () => reveal("deep-target"), () =>
+    until('!state.query && state.listOffset === 6400 && document.activeElement.closest(".message-row")?.dataset.emailId === "deep-target"'));
   assert.equal(await js("state.listTotal"), 6401);
   assert.equal(db.messageById("deep-target").unread, 1);
   assert.equal(await js("state.email"), null);
@@ -319,6 +439,11 @@ async function run() {
   win.destroy();
   await open();
   await verifySavedSearches();
+  if (baseline) {
+    assert.equal(Object.keys(timings).length, 5);
+    assert.ok(Object.values(timings).every(ms => Number.isFinite(ms) && ms > 0));
+    console.log(JSON.stringify(timings));
+  }
 
   async function verifySearchPreviews() {
     const compactList = await js("state.prefs.compactList");
@@ -419,6 +544,5 @@ app.whenReady().then(run).catch(error => {
 }).finally(async () => {
   for (const win of BrowserWindow.getAllWindows()) win.destroy();
   await db.close();
-  if (!phase) fs.rmSync(temp, { recursive: true, force: true });
   app.exit(process.exitCode || 0);
 });

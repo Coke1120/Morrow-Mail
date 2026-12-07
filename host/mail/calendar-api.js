@@ -1,4 +1,5 @@
 const { apiJson, safeId, cleanName, safeNext } = require("./provider-http");
+const { projectDates } = require("./calendar-dates-rust");
 
 const GOOGLE_ROOT = "https://www.googleapis.com/calendar/v3";
 const GRAPH_ROOT = "https://graph.microsoft.com/v1.0/me";
@@ -98,7 +99,7 @@ function zonedDateTime(value, timeZone, allDay) {
   return raw;
 }
 
-function normalizeGraphEvent(item, calendarId) {
+function normalizeGraphEvent(item, calendarId, dates) {
   if (!item || !safeId(item.id)) return null;
   const rawStart = item.start && item.start.dateTime || "";
   const rawEnd = item.end && item.end.dateTime || "";
@@ -112,8 +113,8 @@ function normalizeGraphEvent(item, calendarId) {
     id: safeId(item.id),
     calendarId: safeId(calendarId) || "",
     ...eventTitle(item.subject),
-    start: zonedDateTime(rawStart, startZone, allDay),
-    end: rawEnd ? zonedDateTime(rawEnd, endZone, allDay) : "",
+    start: dates?.[0] ?? zonedDateTime(rawStart, startZone, allDay),
+    end: dates?.[1] ?? (rawEnd ? zonedDateTime(rawEnd, endZone, allDay) : ""),
     allDay,
     ...(item.showAs === "free" ? { blocksAvailability: false } : {}),
     location: cleanName(item.location && item.location.displayName) || "",
@@ -290,8 +291,11 @@ async function listGraphEvents(accessToken, calendarId, range, fetchImpl) {
       error.code = "provider";
       throw error;
     }
-    for (const item of items) {
-      const event = normalizeGraphEvent(item, calendarId);
+    const projected = projectDates(items);
+    const dates = projected && await projected;
+    if (projected) accessToken?.check?.();
+    for (const [index, item] of items.entries()) {
+      const event = normalizeGraphEvent(item, calendarId, dates?.[index]);
       if (event) events.push(event);
       else if (item && safeId(item.id)) result.availabilityIncomplete = true;
       if (events.length >= MAX_EVENTS) return result;
