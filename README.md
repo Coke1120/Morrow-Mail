@@ -25,7 +25,7 @@ Starting with **[v2.0.0](https://github.com/Coke1120/Morrow-Mail/releases/tag/v2
 
 ## Features
 
-The features below are shipped in **[v2.0.0](https://github.com/Coke1120/Morrow-Mail/releases/tag/v2.0.0)**, incorporating the full feature set through the `v1.0.x` releases alongside the native Rust runtime cutover. Development happens on `dev` and `rust`, so unreleased branch proposals should not be assumed available in an installed release. The app's **Features** page includes the capability catalog, **Shortcuts**, and **CLI** tabs.
+The features below are shipped in **[v2.0.0](https://github.com/Coke1120/Morrow-Mail/releases/tag/v2.0.0)**, incorporating the full feature set through the `v1.0.x` releases alongside the native Rust runtime cutover. Development happens on `dev`, so unreleased branch proposals should not be assumed available in an installed release. The app's **Features** page includes the capability catalog, **Shortcuts**, and **CLI** tabs.
 
 ### Mail, accounts, and calendar
 
@@ -151,7 +151,7 @@ npm install
 npm start
 ```
 
-`npm start` (`scripts/start-rust.js`) builds and launches the native Rust desktop shell (`morrow-desktop-macos` on macOS or `morrow-desktop-windows` on Windows) serving the bundled first-party frontend in `renderer/`. The Electron fallback shell remains available via `npm run start:electron` (leave `MORROW_ASAR` unset for normal use; `MORROW_ASAR=/absolute/path/to/app.asar` is an optional Electron fallback override). See [independent UI](docs/INDEPENDENT_UI.md).
+`npm start` (`scripts/start-rust.js`) builds and launches the native Rust desktop shell (`morrow-desktop-macos` on macOS or `morrow-desktop-windows` on Windows) serving the bundled first-party frontend in `renderer/`. See [independent UI](docs/INDEPENDENT_UI.md).
 
 Run the repository checks and Rust cutover readiness audit with:
 
@@ -170,9 +170,9 @@ npm run dist:mac
 npm run dist:win
 ```
 
-Electron packaging fallbacks (`pack:electron`, `dist:electron`, `dist:electron:mac`, `dist:electron:win`) remain in `package.json`. See [packaging and updater notes](docs/PACKAGING.md).
+See [packaging and updater notes](docs/PACKAGING.md).
 
-The package name is `morrow-mail`. Active native desktop and core modules live under `rust/` (44 Cargo manifests across desktop shells, storage/FTS, MIME/MBOX/ZIP, updater, credentials, and `morrow-mcp-native`), the first-party UI lives in `renderer/`, shared specifications live in `shared/`, and the Electron fallback runtime lives in `host/`. Project guidance is in [AGENTS.md](AGENTS.md) and `.agents/skills/`. The old pre-Electron snapshot in [`legacy.zip`](legacy.zip) is archival only; see [LEGACY.md](LEGACY.md).
+The package name is `morrow-mail`. Active native desktop and core modules live under `rust/` (44 Cargo manifests across desktop shells, storage/FTS, MIME/MBOX/ZIP, updater, credentials, and `morrow-mcp-native`), the first-party UI lives in `renderer/`, and shared specifications live in `shared/` (the former Electron `host/` runtime was retired after `v2.0.0`). Project guidance is in [AGENTS.md](AGENTS.md) and `.agents/skills/`. The old pre-Electron snapshot in [`legacy.zip`](legacy.zip) is archival only; see [LEGACY.md](LEGACY.md).
 
 Source: [Coke1120/Morrow-Mail](https://github.com/Coke1120/Morrow-Mail). Downloads: [Releases](https://github.com/Coke1120/Morrow-Mail/releases). License: [Apache License 2.0](LICENSE). Copyright (c) 2026 Leo Ho / HWL-HK. [Code of Conduct](CODE_OF_CONDUCT.md).
 

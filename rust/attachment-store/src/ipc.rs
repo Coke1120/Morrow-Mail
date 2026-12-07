@@ -272,7 +272,7 @@ mod tests {
             .unwrap()
             .to_string();
         fs::remove_file(&target2).unwrap();
-        fs::write(&target2, b"tampered!!!").unwrap();
+        fs::write(&target2, b"tampered-replacement!").unwrap();
         let tampered_reveal = dispatch(
             &mut host,
             "mail:revealSavedAttachment",

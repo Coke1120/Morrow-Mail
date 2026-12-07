@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { requests, expected } = loadParityFixture("mailbox-state.json.gz");
 
@@ -18,7 +19,7 @@ async function main() {
   for (const [i, exp] of expected.entries()) {
     assert.deepEqual(results[i], exp, `mailbox-state case ${i + 1} (${requests[i].op})`);
   }
-  const unit = spawnSync("cargo", ["test", "--locked", "--offline", "--manifest-path", manifest, "--lib", "ipc::tests"], {
+  const unit = spawnCargo(["test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests"], {
     encoding: "utf8",
   });
   if (unit.error) throw new Error(unit.stderr || unit.error.message, { cause: unit.error });

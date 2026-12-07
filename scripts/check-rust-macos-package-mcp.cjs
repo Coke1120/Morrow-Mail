@@ -11,6 +11,7 @@ const { createInterface } = require("node:readline");
 const { API_VERSION, CALL_PATH, HOST, PORT } = require("./fixtures/rust-parity/bot/constants");
 const catalog = require("./fixtures/rust-parity/bot/catalog");
 const { toolsFor, uuid } = require("./fixtures/rust-parity/bot/mcp-catalog");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 
 assert.equal(process.platform, "darwin", "Run on macOS");
 assert.equal(process.arch, "arm64", "Run on macOS ARM64 with native Node.js");
@@ -48,10 +49,13 @@ function checkCrateNotices(licensesDir) {
   assert.ok(readme.includes("morrow-mcp-native"), "licenses/README.txt must reference morrow-mcp-native");
   assert.doesNotMatch(readme, /\bnpm license notices\b/i, "licenses/README.txt should not claim npm MCP notices");
 
-  const metadata = JSON.parse(execFileSync("cargo", [
-    "metadata", "--locked", "--offline", "--manifest-path", path.join(root, "rust/morrow-mcp-native/Cargo.toml"),
+  const metaRes = spawnCargo([
+    "metadata", "--locked", "--manifest-path", path.join(root, "rust/morrow-mcp-native/Cargo.toml"),
     "--format-version", "1", "--filter-platform", "aarch64-apple-darwin",
-  ], { cwd: root, encoding: "utf8" }));
+  ], { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  assert.ifError(metaRes.error);
+  assert.equal(metaRes.status, 0, metaRes.stderr);
+  const metadata = JSON.parse(metaRes.stdout);
 
   const noticeDirs = fs.readdirSync(licensesDir);
   for (const pkgName of ["tokio", "hyper", "hyper-util", "http-body-util", "bytes", "serde_json", "uuid", "rustix"]) {

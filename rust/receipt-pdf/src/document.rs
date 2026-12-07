@@ -317,7 +317,7 @@ pub fn receipt_html<I: IntoIterator<Item = HtmlEvent>>(
         return Err(ReceiptError::TooLarge);
     }
 
-    let mut output = String::from(include_str!("print-header.html"));
+    let mut output = include_str!("print-header.html").replace("\r\n", "\n");
     escape(&mut output, subject);
     output.push_str("</h1>\n<p><strong>From:</strong> <bdi>");
     escape(&mut output, sender);

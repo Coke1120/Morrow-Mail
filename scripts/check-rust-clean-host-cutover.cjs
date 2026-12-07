@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -62,10 +63,12 @@ function buildArtifacts() {
     ["rust/updater-policy/Cargo.toml", ["--example", "execution_e2e"]],
   ];
   for (const [manifestRel, extra] of specs) {
-    execFileSync(cargo, ["build", "--locked", "--offline", "--manifest-path", path.join(root, manifestRel), ...extra], {
+    const res = spawnCargo(["build", "--locked", "--manifest-path", path.join(root, manifestRel), ...extra], {
       cwd: root,
       stdio: "inherit",
     });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0);
   }
   const suffix = exeSuffix();
   return {

@@ -3,12 +3,13 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { requests, expected } = loadParityFixture("timeline-ai.json.gz");
 
 async function main() {
   const manifest = path.join(__dirname, "../rust/timeline-ai-core/Cargo.toml");
-  const run = spawnSync(process.env.CARGO || "cargo", ["run", "--quiet", "--locked", "--offline",
+  const run = spawnCargo(["run", "--quiet", "--locked",
     "--manifest-path", manifest, "--example", "parity"], {
     input: JSON.stringify(requests), encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 120_000,
   });
@@ -19,7 +20,7 @@ async function main() {
   for (let index = 0; index < outputs.length; index++) {
     assert.deepEqual(outputs[index], expected[index], `${requests[index].op} fixture ${index + 1}`);
   }
-  const unit = spawnSync(process.env.CARGO || "cargo", ["test", "--locked", "--offline",
+  const unit = spawnCargo(["test", "--locked",
     "--manifest-path", manifest, "ipc::tests"], {
     encoding: "utf8", timeout: 120_000,
   });

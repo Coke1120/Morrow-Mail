@@ -4,11 +4,37 @@ const { test } = require("node:test");
 const { JSDOM } = require("jsdom");
 const { renderer } = require("./check-ux-workflows");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-notification-ui-"));
-process.env.MORROW_USER_DATA = dir;
-const settings = require("../host/settings"), notifications = require("../host/mail/notifications");
 const root = path.join(__dirname, "..");
 const { after } = require("node:test");
-after(() => { notifications.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+const state = { mailNotificationsEnabled: true, mailNotificationPreview: "hidden" };
+const settings = {
+  notificationPreferences: () => ({ enabled: state.mailNotificationsEnabled, preview: state.mailNotificationPreview }),
+  answer(channel, args = []) {
+    if (channel === "morrow:configGetMailNotificationsEnabled") return state.mailNotificationsEnabled;
+    if (channel === "morrow:configGetMailNotificationPreview") return state.mailNotificationPreview;
+    if (channel === "morrow:configSetMailNotificationsEnabled") {
+      if (typeof args[0] !== "boolean") throw new Error("Choose on or off for notifications");
+      state.mailNotificationsEnabled = args[0];
+      fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify(state));
+      return state.mailNotificationsEnabled;
+    }
+    if (channel === "morrow:configSetMailNotificationPreview") {
+      if (!["hidden", "sender"].includes(args[0])) throw new Error("Choose a valid notification preview");
+      state.mailNotificationPreview = args[0];
+      fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify(state));
+      return state.mailNotificationPreview;
+    }
+    return null;
+  },
+};
+const notifications = {
+  status: () => ({
+    state: state.mailNotificationsEnabled ? "unsupported" : "disabled",
+    enabled: state.mailNotificationsEnabled,
+    preview: state.mailNotificationPreview,
+  }),
+};
 function fixture() {
   const dom = new JSDOM(fs.readFileSync(path.join(root, "renderer/index.html"), "utf8")), document = dom.window.document;
   let bridge, notificationTarget = null;
@@ -84,15 +110,6 @@ test("click routing waits for shell/account readiness and opens the validated ac
   f.bridge.on("mail:notificationClicked", () => {}); assert.ok(f.events.has("mail:notificationClicked"));
   f.dom.window.close();
 });
-
-test("main-process notification wiring keeps Windows identity aligned and exposes no renderer show channel", () => {
-  const main = fs.readFileSync(path.join(root, "host/main.js"), "utf8"), pkg = require("../package.json");
-  assert.ok(main.includes(`app.setAppUserModelId(${JSON.stringify(pkg.build.appId)})`));
-  assert.notEqual(pkg.build.nsis.createStartMenuShortcut, false);
-  assert.ok(main.includes("mailNotifications.configure({ Notification, platform: process.platform"));
-  assert.ok(main.includes('win.webContents.send("mail:notificationClicked")'));
-});
-
 
 for (const layout of ['right','bottom','window']) test(`notification uses a visible ${layout} destination without opening a hidden preview`, async () => {
   const f=fixture();
