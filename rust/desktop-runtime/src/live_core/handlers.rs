@@ -397,7 +397,18 @@ fn reply_main<E: PlatformEffects>(core: &mut LiveCore<E>, channel: &str, payload
     match channel {
         "app:getVersion" => {
             core.live_reads += 1;
-            json!({ "value": "1.0.0" })
+            match serde_json::from_str::<Value>(include_str!("../../../../package.json"))
+                .ok()
+                .and_then(|pkg| {
+                    pkg.get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                }) {
+                Some(version) => json!({ "value": version }),
+                None => json!({ "error": "Invalid package version" }),
+            }
         }
         "host:getDebugLog" => handle_get_debug_log(core, payload),
         "mail:getNotificationSettings" => handle_notification_settings(core),

@@ -653,3 +653,20 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
         dispatch_spoke_with(&mut host, &dispatches, "bot:getAccess", &Value::Null).unwrap();
     assert_eq!(spoke_reply["value"]["spokeHandled"], "bot:getAccess");
 }
+
+#[test]
+fn app_get_version_matches_package_json() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let expected_version: Value =
+        serde_json::from_str::<Value>(include_str!("../../../../package.json")).unwrap()
+            ["version"]
+            .clone();
+    assert!(expected_version.as_str().is_some_and(|v| !v.is_empty()));
+    let reply = core.reply(
+        Window::Main,
+        &json!({ "channel": "app:getVersion", "payload": null }),
+    );
+    assert_eq!(reply["value"], expected_version);
+}
