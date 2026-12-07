@@ -8389,27 +8389,28 @@ function syncRowActionIcons(row, active) {
   }
 }
 
-const delegatedMailLists = new WeakSet();
+const mailListDelegationState = new WeakMap();
 
 function ensureMailListDelegation(list) {
-  if (!list || delegatedMailLists.has(list)) return;
-  delegatedMailLists.add(list);
-  let hoveredRow = null;
-  let focusedRow = null;
-  const keepIcons = (row) => !!row && (row === hoveredRow || row === focusedRow || row.contains(document.activeElement));
+  if (!list) return null;
+  let delegation = mailListDelegationState.get(list);
+  if (delegation) return delegation;
+  delegation = { hoveredRow: null, focusedRow: null };
+  mailListDelegationState.set(list, delegation);
+  const keepIcons = (row) => !!row && (row === delegation.hoveredRow || row === delegation.focusedRow || row.contains(document.activeElement));
 
   list.addEventListener("mouseover", (event) => {
     const row = event.target?.closest?.(".message-row") || null;
-    if (row === hoveredRow) return;
-    const previous = hoveredRow;
-    hoveredRow = row && list.contains(row) ? row : null;
+    if (row === delegation.hoveredRow) return;
+    const previous = delegation.hoveredRow;
+    delegation.hoveredRow = row && list.contains(row) ? row : null;
     if (previous && !keepIcons(previous)) syncRowActionIcons(previous, false);
-    if (hoveredRow) syncRowActionIcons(hoveredRow, true);
+    if (delegation.hoveredRow) syncRowActionIcons(delegation.hoveredRow, true);
   });
 
   list.addEventListener("mouseleave", () => {
-    const previous = hoveredRow;
-    hoveredRow = null;
+    const previous = delegation.hoveredRow;
+    delegation.hoveredRow = null;
     if (previous && !keepIcons(previous)) syncRowActionIcons(previous, false);
   });
 
@@ -8420,24 +8421,24 @@ function ensureMailListDelegation(list) {
     }
     const row = event.target?.closest?.(".message-row") || null;
     const next = row && list.contains(row) ? row : null;
-    if (focusedRow && focusedRow !== next) {
-      const previous = focusedRow;
-      focusedRow = next;
+    if (delegation.focusedRow && delegation.focusedRow !== next) {
+      const previous = delegation.focusedRow;
+      delegation.focusedRow = next;
       if (!keepIcons(previous)) syncRowActionIcons(previous, false);
     } else {
-      focusedRow = next;
+      delegation.focusedRow = next;
     }
-    if (focusedRow) syncRowActionIcons(focusedRow, true);
+    if (delegation.focusedRow) syncRowActionIcons(delegation.focusedRow, true);
   });
 
   list.addEventListener("focusout", (event) => {
     const row = event.relatedTarget?.closest?.(".message-row") || null;
     const next = row && list.contains(row) ? row : null;
-    if (focusedRow && focusedRow !== next) {
-      const previous = focusedRow;
-      focusedRow = next;
+    if (delegation.focusedRow && delegation.focusedRow !== next) {
+      const previous = delegation.focusedRow;
+      delegation.focusedRow = next;
       if (!keepIcons(previous)) syncRowActionIcons(previous, false);
-      if (focusedRow) syncRowActionIcons(focusedRow, true);
+      if (delegation.focusedRow) syncRowActionIcons(delegation.focusedRow, true);
     }
   });
 
@@ -9273,7 +9274,7 @@ function renderList() {
   paintListPaging();
   rememberLoadedSelection();
   const list = $("message-list");
-  ensureMailListDelegation(list);
+  const delegation = ensureMailListDelegation(list);
   const columnHeader = paintMailListColumns(list);
   $("messages").classList.toggle("compact-list", state.prefs.compactList === true);
   const account = selectedAccount();
@@ -9369,7 +9370,16 @@ function renderList() {
       let cached = messageRows.get(key);
       if (!cached || cached.stamp !== stamp) {
         const row = messageRow(email, mailbox, columns, location);
-        if (cached) cached.row.replaceWith(row);
+        if (cached) {
+          const previousRow = cached.row;
+          previousRow.replaceWith(row);
+          if (delegation) {
+            let active = false;
+            if (delegation.hoveredRow === previousRow) { delegation.hoveredRow = row; active = true; }
+            if (delegation.focusedRow === previousRow) { delegation.focusedRow = row; active = true; }
+            if (active || row.contains(document.activeElement)) syncRowActionIcons(row, true);
+          }
+        }
         cached = { row, stamp, starred: !!email.isStarred, replied: email.replied, forwarded: email.forwarded, hasAttachments: email.hasAttachments === true,
           selected: selected.has(email.id), current: readerCurrentId() === email.id };
         messageRows.set(key, cached);
@@ -9427,6 +9437,10 @@ function renderList() {
   // Revealing the open mail row scrolls the document. Skip it off the Mail page.
   if (current && !filtering && openKey !== listOpenKey && state.view === "mail") current.scrollIntoView({ block: "nearest" });
   listOpenKey = openKey;
+  if (delegation) {
+    if (delegation.hoveredRow && !list.contains(delegation.hoveredRow)) delegation.hoveredRow = null;
+    if (delegation.focusedRow && !list.contains(delegation.focusedRow)) delegation.focusedRow = null;
+  }
 }
 
 function snoozedUntilOf(email) {

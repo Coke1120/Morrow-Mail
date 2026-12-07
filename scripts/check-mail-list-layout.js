@@ -626,6 +626,33 @@ test('delegated row actions hydrate SVGs only on hover/focus and route actions c
   ]);
 });
 
+test('replacing a hovered or focused row during renderList keeps row action SVGs hydrated without a fresh mouseover', t => {
+  const f = uiFixture(t);
+  f.ui.run(`
+    renderList = productionRenderList;
+    state.accounts = [{ id: 'a', email: 'a@fixture.invalid', folders: { primary: [{ id: 'INBOX', name: 'Inbox' }], more: [] } }];
+    state.accountId = 'a'; state.folderId = 'INBOX'; state.view = 'mail';
+    state.emails = [{
+      id: 'm1', accountId: 'a', folderId: 'INBOX', from: 'sender@fixture.invalid', to: ['a@fixture.invalid'],
+      subject: 'Sub m1', snippet: 'Body m1', date: '2026-12-07T08:00:00Z', unread: true, isStarred: false,
+    }];
+    renderList();
+  `);
+  const list = f.get('message-list');
+  const oldRow = list.querySelector('.message-row[data-email-id="m1"]');
+  oldRow.dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  assert.equal(oldRow.querySelectorAll('.row-actions svg').length, 5);
+
+  f.ui.run('state.emails[0].unread = false; renderList();');
+  const newRow = list.querySelector('.message-row[data-email-id="m1"]');
+  assert.notEqual(newRow, oldRow);
+  assert.equal(newRow.querySelectorAll('.row-actions svg').length, 5);
+  assert.equal(newRow.querySelector('[data-action="read"]').getAttribute('aria-label'), 'Mark unread');
+
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(newRow.querySelectorAll('.row-actions svg').length, 0);
+});
+
 test('collapsed thread and quote blocks declare content-visibility: auto with intrinsic sizes', () => {
   const css = fs.readFileSync(require.resolve('../renderer/app.css'), 'utf8');
   assert.match(css, /button\.thread-item\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+30px;/s);
