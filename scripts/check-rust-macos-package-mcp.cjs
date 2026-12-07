@@ -49,6 +49,19 @@ function checkCrateNotices(licensesDir) {
   assert.ok(readme.includes("morrow-mcp-native"), "licenses/README.txt must reference morrow-mcp-native");
   assert.doesNotMatch(readme, /\bnpm license notices\b/i, "licenses/README.txt should not claim npm MCP notices");
 
+  const stdlibHtmlPath = path.join(licensesDir, "rust-standard-library", "COPYRIGHT-library.html");
+  assert.ok(fs.statSync(stdlibHtmlPath, { throwIfNoEntry: false })?.isFile(), `Missing ${stdlibHtmlPath}`);
+  const stdlibHtml = fs.readFileSync(stdlibHtmlPath, "utf8");
+  assert.ok(stdlibHtml.length > 0, `Empty Rust stdlib notice: ${stdlibHtmlPath}`);
+  assert.match(stdlibHtml, /Rust Standard Library/i, "COPYRIGHT-library.html must identify The Rust Standard Library");
+  assert.match(stdlibHtml, /Apache(?: License, Version)?\s*2\.0/i, "COPYRIGHT-library.html must mention Apache 2.0");
+  assert.match(stdlibHtml, /\bMIT\b/, "COPYRIGHT-library.html must mention MIT");
+  const stdlibLicensesDir = path.join(licensesDir, "rust-standard-library", "licenses");
+  assert.ok(
+    fs.statSync(stdlibLicensesDir, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(stdlibLicensesDir).length > 0,
+    `Missing Rust stdlib licenses directory: ${stdlibLicensesDir}`,
+  );
+
   const metaRes = spawnCargo([
     "metadata", "--locked", "--manifest-path", path.join(root, "rust/morrow-mcp-native/Cargo.toml"),
     "--format-version", "1", "--filter-platform", "aarch64-apple-darwin",

@@ -227,7 +227,7 @@ const { verifyManifest } = require('./lib/update-manifest');
   assert.ok(!/setuptools|CSC_FOR_PULL_REQUEST|electron-builder/.test(JSON.stringify(nativeCheck)), 'PR packaging does not retain retired Electron or setuptools steps');
   assert.deepEqual(nativeBuild.env, { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }, 'PR packaging disables certificate discovery without release credentials');
   for (const command of nativeCommands) assert.ok(releaseCommands.includes(command), `PR build matches the release command: ${command}`);
-  for (const command of ['npm ci', 'npm run check', 'npm run dist:mac -- --arm64 --publish never', 'node scripts/verify-release-macos.js']) assert.ok(nativeCommands.includes(command));
+  for (const command of ['npm ci', 'node scripts/check-release-gate.js', 'npm run dist:mac -- --arm64 --publish never', 'node scripts/verify-release-macos.js']) assert.ok(nativeCommands.includes(command));
   assert.ok(nativeCommands.indexOf('npm run dist:mac -- --arm64 --publish never') < nativeCommands.indexOf('node scripts/verify-release-macos.js'));
   console.log('Release preflight and signing checks passed (ephemeral fixture keys only)');
 })().catch(error => { console.error(error); process.exitCode = 1; });

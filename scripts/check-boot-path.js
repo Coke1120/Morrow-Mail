@@ -83,6 +83,7 @@ const syntax = [
   "scripts/rust-crate-licenses.js",
   "scripts/verify-release-macos.js",
   "scripts/release-preflight.js",
+  "scripts/check-release-gate.js",
   "scripts/prepare-release-assets.js",
   "scripts/publish-release.js",
   "scripts/create-update-manifest.js",
