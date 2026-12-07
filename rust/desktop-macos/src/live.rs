@@ -518,6 +518,7 @@ fn validate_and_create_default_profile_dir(directory: &Path) -> io::Result<PathB
     Ok(directory.to_path_buf())
 }
 
+#[derive(Clone)]
 pub struct LiveProfile {
     core: LiveCore<MacOsEffects>,
 }
@@ -551,23 +552,32 @@ impl LiveProfile {
         })
     }
 
-    pub fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
-        self.core.effects.attach_host_pipe(pipe);
+    pub fn attach_host_pipe(&self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.core
+            .with_effects(|effects| effects.attach_host_pipe(pipe));
+    }
+
+    pub fn set_event_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.core.set_event_wake(wake);
+    }
+
+    pub fn drain_all_events(&self) -> Vec<(WindowKey, Vec<Value>)> {
+        self.core.drain_all_events()
     }
 
     pub fn counts(&self) -> usize {
         self.core.counts()
     }
 
-    pub fn smoke_clipboard_text(&self) -> Option<&str> {
+    pub fn smoke_clipboard_text(&self) -> Option<String> {
         self.core.smoke_clipboard_text()
     }
 
-    pub fn smoke_external_urls(&self) -> &[String] {
+    pub fn smoke_external_urls(&self) -> Vec<String> {
         self.core.smoke_external_urls()
     }
 
-    pub fn secrets_service(&self) -> &str {
+    pub fn secrets_service(&self) -> String {
         self.core.secrets_service()
     }
 
@@ -576,9 +586,9 @@ impl LiveProfile {
         self.core.updater_startup_ready()
     }
 
-    pub fn close_reader(&mut self) {
+    pub fn close_reader(&self) {
         self.core.close_reader();
-        self.core.session.close_window(WindowKey::Reader(1));
+        self.core.close_window(WindowKey::Reader(1));
     }
 
     pub fn place_window(
@@ -596,7 +606,7 @@ impl LiveProfile {
     }
 
     pub fn prepare_receipt_pdf(
-        &mut self,
+        &self,
         account_id: &str,
         email_id: &str,
         presentation: &str,
@@ -605,37 +615,38 @@ impl LiveProfile {
             .prepare_receipt_pdf(account_id, email_id, presentation)
     }
 
-    pub fn start_receipt_preview(&mut self, byte_len: usize) -> Value {
+    pub fn start_receipt_preview(&self, byte_len: usize) -> Value {
         self.core.start_receipt_preview(byte_len)
     }
 
-    pub fn cancel_receipt_preview(&mut self) {
+    pub fn cancel_receipt_preview(&self) {
         self.core.cancel_receipt_preview();
     }
 
-    pub fn reply_receipt_pdf(&mut self, channel: &str) -> Value {
+    pub fn reply_receipt_pdf(&self, channel: &str) -> Value {
         self.core.reply_receipt_pdf(channel)
     }
 
     #[cfg(test)]
-    pub fn reply(&mut self, window: Window, body: &Value) -> Value {
+    pub fn reply(&self, window: Window, body: &Value) -> Value {
         self.core.reply(window, body)
     }
 
     #[cfg(test)]
-    pub fn open_external_url_for_test(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
-        self.core.effects.open_external_url(url)
+    pub fn open_external_url_for_test(&self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.core
+            .with_effects(|effects| effects.open_external_url(url))
     }
 
-    pub fn reply_for_key(&mut self, key: WindowKey, body: &Value) -> Value {
+    pub fn reply_for_key(&self, key: WindowKey, body: &Value) -> Value {
         self.core.reply_for_key(key, body)
     }
 
-    pub fn close_window(&mut self, key: WindowKey) -> bool {
-        self.core.session.close_window(key)
+    pub fn close_window(&self, key: WindowKey) -> bool {
+        self.core.close_window(key)
     }
 
-    pub fn open_local_link_url(&mut self, url: Option<&str>) -> Value {
+    pub fn open_local_link_url(&self, url: Option<&str>) -> Value {
         match self.core.open_local_message_link(url) {
             Ok(seed) => json!({
                 "value": { "ok": true },
@@ -691,7 +702,7 @@ mod tests {
     fn macos_live_adapter_wires_shared_core_quiescence_and_sandbox_secrets() {
         let dir = temp_profile();
         seed_db(dir.path());
-        let mut live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
+        let live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
         assert_eq!(live.secrets_service(), MEMORY_SERVICE);
 
         let install = live.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
@@ -868,7 +879,10 @@ mod tests {
             sandboxed.write_clipboard("sandboxed-clip"),
             Ok(ClipboardOutput::InMemory)
         ));
-        assert_eq!(sandboxed.smoke_clipboard_text(), Some("sandboxed-clip"));
+        assert_eq!(
+            sandboxed.smoke_clipboard_text().as_deref(),
+            Some("sandboxed-clip")
+        );
 
         let mut mem_default =
             MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, true);
@@ -880,6 +894,9 @@ mod tests {
             mem_default.write_clipboard("memory-clip"),
             Ok(ClipboardOutput::InMemory)
         ));
-        assert_eq!(mem_default.smoke_clipboard_text(), Some("memory-clip"));
+        assert_eq!(
+            mem_default.smoke_clipboard_text().as_deref(),
+            Some("memory-clip")
+        );
     }
 }

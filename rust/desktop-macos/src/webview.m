@@ -13,6 +13,54 @@
 @implementation ComposeWindow
 @end
 
+@interface PendingWebReply : NSObject
+@property(nonatomic, copy) void (^replyHandler)(id, NSString *);
+@property(nonatomic, weak) WKWebView *webView;
+@property(nonatomic) BOOL reader;
+@property(nonatomic) BOOL pdf;
+@property(nonatomic, strong) NSNumber *composeID;
+@property(nonatomic, strong) NSNumber *translateID;
+@end
+
+@implementation PendingWebReply
+@end
+
+@interface SyncRustWaiter : NSObject
+@property(nonatomic, strong) NSCondition *cond;
+@property(nonatomic) BOOL done;
+@property(nonatomic, strong) NSDictionary *result;
+- (void)completeWithResult:(NSDictionary *)result;
+- (NSDictionary *)waitForResult;
+@end
+
+@implementation SyncRustWaiter
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _cond = [NSCondition new];
+    }
+    return self;
+}
+
+- (void)completeWithResult:(NSDictionary *)result {
+    [self.cond lock];
+    self.result = result;
+    self.done = YES;
+    [self.cond broadcast];
+    [self.cond unlock];
+}
+
+- (NSDictionary *)waitForResult {
+    [self.cond lock];
+    while (!self.done) {
+        [self.cond wait];
+    }
+    NSDictionary *res = self.result;
+    [self.cond unlock];
+    return res;
+}
+@end
+
 @interface MorrowWebView : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate,
                                       WKURLSchemeHandler, WKScriptMessageHandlerWithReply>
 @property(nonatomic, strong) NSWindow *window;
@@ -57,11 +105,29 @@
 @property(nonatomic, strong) NSURL *entry;
 @property(nonatomic, strong) NSURL *aiSetupEntry;
 @property(nonatomic) int status;
+@property(nonatomic, strong) NSLock *stdoutLock;
+@property(nonatomic, strong) NSLock *pendingLock;
+@property(nonatomic) uint64_t nextRequestId;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, PendingWebReply *> *pendingAsync;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, SyncRustWaiter *> *syncWaiters;
+@property(nonatomic) BOOL stdinClosed;
+- (void)startStdinReaderThread;
 - (void)fail:(NSString *)message;
 - (NSDictionary *)rustReply:(NSDictionary *)request;
 @end
 
 @implementation MorrowWebView
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _stdoutLock = [NSLock new];
+        _pendingLock = [NSLock new];
+        _pendingAsync = [NSMutableDictionary new];
+        _syncWaiters = [NSMutableDictionary new];
+    }
+    return self;
+}
 
 - (WKWebView *)makeWebView:(NSRect)frame {
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
@@ -438,7 +504,33 @@
     return NO;
 }
 
+- (void)cancelPendingRepliesForWebView:(WKWebView *)view reason:(NSString *)reason {
+    [self.pendingLock lock];
+    NSMutableArray<NSNumber *> *keys = [NSMutableArray new];
+    NSMutableArray<PendingWebReply *> *cancelled = [NSMutableArray new];
+    for (NSNumber *key in self.pendingAsync) {
+        PendingWebReply *item = self.pendingAsync[key];
+        if (!view || item.webView == view || item.webView == nil) {
+            [keys addObject:key];
+            [cancelled addObject:item];
+        }
+    }
+    if (keys.count) {
+        [self.pendingAsync removeObjectsForKeys:keys];
+    }
+    [self.pendingLock unlock];
+    NSString *msg = reason ?: @"Window closed";
+    for (PendingWebReply *item in cancelled) {
+        if (item.replyHandler) {
+            void (^handler)(id, NSString *) = item.replyHandler;
+            item.replyHandler = nil;
+            handler(nil, msg);
+        }
+    }
+}
+
 - (void)releaseView:(WKWebView *)view fromWindow:(NSWindow *)window {
+    [self cancelPendingRepliesForWebView:view reason:@"Window closed"];
     [view.configuration.userContentController removeScriptMessageHandlerForName:@"morrow"
         contentWorld:WKContentWorld.pageWorld];
     view.navigationDelegate = nil;
@@ -505,6 +597,7 @@
 }
 
 - (void)stop {
+    [self cancelPendingRepliesForWebView:nil reason:@"Bridge closed"];
     if (self.smokeActivity) {
         [NSProcessInfo.processInfo endActivity:self.smokeActivity];
         self.smokeActivity = nil;
@@ -598,37 +691,274 @@
 
 - (void)webView:(__unused WKWebView *)webView stopURLSchemeTask:(__unused id<WKURLSchemeTask>)task {}
 
+- (BOOL)writeRequestDictionary:(NSDictionary *)request withId:(NSNumber *)reqId {
+    NSMutableDictionary *wire = [request mutableCopy];
+    wire[@"requestId"] = reqId;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:wire options:0 error:nil];
+    if (!data) return NO;
+    [self.stdoutLock lock];
+    BOOL ok = fwrite(data.bytes, 1, data.length, stdout) == data.length
+        && fputc('\n', stdout) != EOF
+        && fflush(stdout) != EOF;
+    [self.stdoutLock unlock];
+    return ok;
+}
+
 - (NSDictionary *)rustReply:(NSDictionary *)request {
-    NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
-    if (!data) return nil;
-    // The Rust parent may emit sideband hostAction frames before the final reply line.
-    if (fwrite(data.bytes, 1, data.length, stdout) != data.length
-        || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) {
+    [self.pendingLock lock];
+    if (self.stdinClosed) {
+        [self.pendingLock unlock];
         return nil;
     }
-    for (;;) {
-        char *line = NULL;
-        size_t capacity = 0;
-        ssize_t length = getline(&line, &capacity, stdin);
-        NSData *bytes = length > 0 ? [NSData dataWithBytes:line length:(NSUInteger)length] : nil;
-        free(line);
-        if (!bytes) return nil;
-        id parsed = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
-        if (![parsed isKindOfClass:NSDictionary.class]) return nil;
-        NSDictionary *dict = (NSDictionary *)parsed;
-        if ([dict[@"hostAction"] isEqualToString:@"openExternalUrl"]) {
-            NSString *rawUrl = [dict[@"url"] isKindOfClass:NSString.class] ? dict[@"url"] : nil;
-            if (rawUrl.length && !self.smoke.length) {
-                NSURL *nsUrl = [NSURL URLWithString:rawUrl];
-                if (nsUrl && [nsUrl.scheme.lowercaseString isEqualToString:@"https"]
-                    && nsUrl.host.length && !nsUrl.user && !nsUrl.password) {
-                    [NSWorkspace.sharedWorkspace openURL:nsUrl];
-                }
-            }
-            continue;
-        }
-        return dict;
+    self.nextRequestId++;
+    NSNumber *reqId = @(self.nextRequestId);
+    SyncRustWaiter *waiter = [SyncRustWaiter new];
+    self.syncWaiters[reqId] = waiter;
+    [self.pendingLock unlock];
+
+    if (![self writeRequestDictionary:request withId:reqId]) {
+        [self.pendingLock lock];
+        [self.syncWaiters removeObjectForKey:reqId];
+        [self.pendingLock unlock];
+        return nil;
     }
+    return [waiter waitForResult];
+}
+
+- (void)sendAsyncRequest:(NSDictionary *)request pending:(PendingWebReply *)pending {
+    [self.pendingLock lock];
+    if (self.stdinClosed) {
+        [self.pendingLock unlock];
+        if (pending.replyHandler) {
+            void (^handler)(id, NSString *) = pending.replyHandler;
+            pending.replyHandler = nil;
+            handler(nil, @"Rust bridge failed");
+        }
+        return;
+    }
+    self.nextRequestId++;
+    NSNumber *reqId = @(self.nextRequestId);
+    self.pendingAsync[reqId] = pending;
+    [self.pendingLock unlock];
+
+    if (![self writeRequestDictionary:request withId:reqId]) {
+        [self.pendingLock lock];
+        PendingWebReply *removed = self.pendingAsync[reqId];
+        if (removed) [self.pendingAsync removeObjectForKey:reqId];
+        [self.pendingLock unlock];
+        if (removed && removed.replyHandler) {
+            void (^handler)(id, NSString *) = removed.replyHandler;
+            removed.replyHandler = nil;
+            handler(nil, @"Rust bridge failed");
+        }
+    }
+}
+
+- (void)deliverBackgroundEvents:(NSArray *)events target:(NSString *)target targetId:(NSNumber *)targetId {
+    WKWebView *view = nil;
+    if ([target isEqualToString:@"main"]) {
+        view = !self.shellClosed ? self.webView : nil;
+    } else if ([target isEqualToString:@"reader"]) {
+        view = self.readerView;
+    } else if ([target isEqualToString:@"compose"] && targetId) {
+        view = self.composeWindows[targetId].view;
+    } else if ([target isEqualToString:@"translate"] && targetId) {
+        view = (WKWebView *)self.translateWindows[targetId].contentView;
+    }
+    if (!view || ![self entryForView:view]) return;
+    [view callAsyncJavaScript:@"window.__morrowDeliverEvents(data)"
+        arguments:@{@"data": events} inFrame:nil
+        inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+}
+
+- (void)completeAsyncReplyForRequestId:(NSNumber *)reqId result:(NSDictionary *)result {
+    [self.pendingLock lock];
+    PendingWebReply *pending = self.pendingAsync[reqId];
+    if (pending) [self.pendingAsync removeObjectForKey:reqId];
+    [self.pendingLock unlock];
+    if (!pending || !pending.replyHandler) return;
+
+    void (^reply)(id, NSString *) = pending.replyHandler;
+    pending.replyHandler = nil;
+
+    WKWebView *view = pending.webView;
+    BOOL stillValid = view != nil && [self entryForView:view] != nil;
+    if (pending.composeID && self.composeWindows[pending.composeID].view != view) stillValid = NO;
+    if (pending.translateID && self.translateWindows[pending.translateID].contentView != view) stillValid = NO;
+    if (pending.reader && view != self.readerView) stillValid = NO;
+    if (pending.pdf && view != self.pdfView) stillValid = NO;
+    if (!pending.composeID && !pending.translateID && !pending.reader && !pending.pdf
+        && (view != self.webView || self.shellClosed)) {
+        stillValid = NO;
+    }
+    if (!stillValid) {
+        reply(nil, @"Window closed");
+        return;
+    }
+    if (!result) {
+        reply(nil, @"Rust bridge failed");
+        return;
+    }
+    if (pending.pdf && result[@"pdfAction"]) {
+        [self handlePdf:result[@"pdfAction"] reply:reply];
+        return;
+    }
+    if (!result[@"value"] && !result[@"error"]) {
+        reply(nil, @"Rust bridge failed");
+        return;
+    }
+    if ([result[@"openReader"] boolValue]) {
+        NSDictionary *target = [result[@"readerTarget"] isKindOfClass:NSDictionary.class] ? result[@"readerTarget"] : nil;
+        if (target) {
+            self.liveReaderAccountId = [target[@"accountId"] isKindOfClass:NSString.class] ? target[@"accountId"] : nil;
+            self.liveReaderMessageId = [target[@"messageId"] isKindOfClass:NSString.class] ? target[@"messageId"] : nil;
+            self.lastReaderKeepUnread = [target[@"keepUnread"] boolValue];
+        } else {
+            self.liveReaderAccountId = nil;
+            self.liveReaderMessageId = nil;
+            self.lastReaderKeepUnread = NO;
+        }
+        [self openReader];
+    }
+    if (result[@"openCompose"]) [self openCompose:result[@"openCompose"]];
+    if (result[@"composeTitle"] && pending.composeID) {
+        self.composeWindows[pending.composeID].window.title = result[@"composeTitle"];
+    }
+    if (result[@"openTranslate"]) [self openTranslate:result[@"openTranslate"]];
+    NSString *clipboardText = [result[@"clipboardText"] isKindOfClass:NSString.class] ? result[@"clipboardText"] : nil;
+    if (clipboardText.length && !self.smoke.length) {
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        [pasteboard clearContents];
+        [pasteboard setString:clipboardText forType:NSPasteboardTypeString];
+    }
+    reply(result[@"value"], result[@"error"]);
+    BOOL deliveredViaBus = [result[@"events"] isKindOfClass:NSArray.class];
+    if (deliveredViaBus) {
+        [view callAsyncJavaScript:@"window.__morrowDeliverEvents(data)"
+            arguments:@{@"data": result[@"events"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    NSDictionary *update = result[@"translateUpdate"];
+    if (update) {
+        WKWebView *target = (WKWebView *)self.translateWindows[update[@"id"]].contentView;
+        [target callAsyncJavaScript:@"window.__morrowFixtureTranslateUpdate(data)"
+            arguments:@{@"data": update[@"snapshot"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (!deliveredViaBus && result[@"mailTranslateEvent"]) {
+        WKWebView *target = pending.reader && self.readerView ? self.readerView : self.webView;
+        [target callAsyncJavaScript:@"window.__morrowLiveTranslateEvent(data)"
+            arguments:@{@"data": result[@"mailTranslateEvent"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (!deliveredViaBus && result[@"aiDraftWriteEvent"]) {
+        WKWebView *target = pending.composeID ? self.composeWindows[pending.composeID].view : self.webView;
+        [target callAsyncJavaScript:@"window.__morrowLiveDraftWriteEvent(data)"
+            arguments:@{@"data": result[@"aiDraftWriteEvent"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (!deliveredViaBus && result[@"updateState"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateState(data)"
+            arguments:@{@"data": result[@"updateState"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (!deliveredViaBus && result[@"updatePrepareForInstall"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdatePrepareForInstall(data)"
+            arguments:@{@"data": result[@"updatePrepareForInstall"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (!deliveredViaBus && result[@"updateResume"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateResume(data)"
+            arguments:@{@"data": result[@"updateResume"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (!deliveredViaBus && result[@"readerOpenFailed"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowLiveReaderOpenFailed(data)"
+            arguments:@{@"data": result[@"readerOpenFailed"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    // Programmatic close bypasses windowShouldClose after the renderer acknowledges.
+    if (pending.composeID && [result[@"closeCompose"] isEqual:pending.composeID]) {
+        [self.composeWindows[pending.composeID].window close];
+    }
+    if (!deliveredViaBus && result[@"syncStatus"]) {
+        [self.webView callAsyncJavaScript:@"window.__morrowFixtureSyncStatus(data)"
+            arguments:@{@"data": result[@"syncStatus"]} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+}
+
+- (void)stdinReaderLoop {
+    for (;;) {
+        @autoreleasepool {
+            char *line = NULL;
+            size_t capacity = 0;
+            ssize_t length = getline(&line, &capacity, stdin);
+            NSData *bytes = length > 0 ? [NSData dataWithBytes:line length:(NSUInteger)length] : nil;
+            free(line);
+            if (!bytes) break;
+            id parsed = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+            if (![parsed isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *dict = (NSDictionary *)parsed;
+            if ([dict[@"hostAction"] isEqualToString:@"openExternalUrl"]) {
+                NSString *rawUrl = [dict[@"url"] isKindOfClass:NSString.class] ? dict[@"url"] : nil;
+                if (rawUrl.length && !self.smoke.length) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        NSURL *nsUrl = [NSURL URLWithString:rawUrl];
+                        if (nsUrl && [nsUrl.scheme.lowercaseString isEqualToString:@"https"]
+                            && nsUrl.host.length && !nsUrl.user && !nsUrl.password) {
+                            [NSWorkspace.sharedWorkspace openURL:nsUrl];
+                        }
+                    });
+                }
+                continue;
+            }
+            if ([dict[@"hostAction"] isEqualToString:@"deliverEvents"]) {
+                NSString *target = [dict[@"windowTarget"] isKindOfClass:NSString.class] ? dict[@"windowTarget"] : nil;
+                NSNumber *targetId = [dict[@"windowId"] isKindOfClass:NSNumber.class] ? dict[@"windowId"] : nil;
+                NSArray *events = [dict[@"events"] isKindOfClass:NSArray.class] ? dict[@"events"] : nil;
+                if (events.count) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self deliverBackgroundEvents:events target:target targetId:targetId];
+                    });
+                }
+                continue;
+            }
+            NSNumber *reqId = [dict[@"requestId"] isKindOfClass:NSNumber.class] ? dict[@"requestId"] : nil;
+            if (!reqId) continue;
+            [self.pendingLock lock];
+            SyncRustWaiter *waiter = self.syncWaiters[reqId];
+            if (waiter) [self.syncWaiters removeObjectForKey:reqId];
+            [self.pendingLock unlock];
+            if (waiter) {
+                [waiter completeWithResult:dict];
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self completeAsyncReplyForRequestId:reqId result:dict];
+                });
+            }
+        }
+    }
+    [self.pendingLock lock];
+    self.stdinClosed = YES;
+    NSArray<SyncRustWaiter *> *danglingSync = self.syncWaiters.allValues;
+    [self.syncWaiters removeAllObjects];
+    NSArray<NSNumber *> *danglingAsyncKeys = self.pendingAsync.allKeys;
+    [self.pendingLock unlock];
+    for (SyncRustWaiter *waiter in danglingSync) {
+        [waiter completeWithResult:nil];
+    }
+    if (danglingAsyncKeys.count) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (NSNumber *reqId in danglingAsyncKeys) {
+                [self completeAsyncReplyForRequestId:reqId result:nil];
+            }
+        });
+    }
+}
+
+- (void)startStdinReaderThread {
+    [NSThread detachNewThreadSelector:@selector(stdinReaderLoop) toTarget:self withObject:nil];
 }
 
 - (void)userContentController:(__unused WKUserContentController *)controller
@@ -764,93 +1094,18 @@
         }
     }
     NSNumber *childID = translateID ?: identifier;
-    NSDictionary *result = [self rustReply:@{
+    PendingWebReply *pending = [PendingWebReply new];
+    pending.replyHandler = reply;
+    pending.webView = message.webView;
+    pending.reader = reader;
+    pending.pdf = pdf;
+    pending.composeID = identifier;
+    pending.translateID = translateID;
+    NSDictionary *request = @{
         @"source": pdf ? @"receiptPdf" : (translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main"))),
         @"request": childID ? @{@"id": childID, @"body": message.body} : message.body
-    }];
-    if (pdf && result[@"pdfAction"]) {
-        [self handlePdf:result[@"pdfAction"] reply:reply];
-        return;
-    }
-    if (!result[@"value"] && !result[@"error"]) {
-        reply(nil, @"Rust bridge failed");
-        return;
-    }
-    if ([result[@"openReader"] boolValue]) {
-        NSDictionary *target = [result[@"readerTarget"] isKindOfClass:NSDictionary.class] ? result[@"readerTarget"] : nil;
-        if (target) {
-            self.liveReaderAccountId = [target[@"accountId"] isKindOfClass:NSString.class] ? target[@"accountId"] : nil;
-            self.liveReaderMessageId = [target[@"messageId"] isKindOfClass:NSString.class] ? target[@"messageId"] : nil;
-            self.lastReaderKeepUnread = [target[@"keepUnread"] boolValue];
-        } else {
-            self.liveReaderAccountId = nil;
-            self.liveReaderMessageId = nil;
-            self.lastReaderKeepUnread = NO;
-        }
-        [self openReader];
-    }
-    if (result[@"openCompose"]) [self openCompose:result[@"openCompose"]];
-    if (result[@"composeTitle"] && identifier) self.composeWindows[identifier].window.title = result[@"composeTitle"];
-    if (result[@"openTranslate"]) [self openTranslate:result[@"openTranslate"]];
-    NSString *clipboardText = [result[@"clipboardText"] isKindOfClass:NSString.class] ? result[@"clipboardText"] : nil;
-    if (clipboardText.length && !self.smoke.length) {
-        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
-        [pasteboard clearContents];
-        [pasteboard setString:clipboardText forType:NSPasteboardTypeString];
-    }
-    reply(result[@"value"], result[@"error"]);
-    BOOL deliveredViaBus = [result[@"events"] isKindOfClass:NSArray.class];
-    if (deliveredViaBus) {
-        [message.webView callAsyncJavaScript:@"window.__morrowDeliverEvents(data)"
-            arguments:@{@"data": result[@"events"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
-    NSDictionary *update = result[@"translateUpdate"];
-    if (update) {
-        WKWebView *target = (WKWebView *)self.translateWindows[update[@"id"]].contentView;
-        [target callAsyncJavaScript:@"window.__morrowFixtureTranslateUpdate(data)"
-            arguments:@{@"data": update[@"snapshot"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
-    if (!deliveredViaBus && result[@"mailTranslateEvent"]) {
-        WKWebView *target = reader && self.readerView ? self.readerView : self.webView;
-        [target callAsyncJavaScript:@"window.__morrowLiveTranslateEvent(data)"
-            arguments:@{@"data": result[@"mailTranslateEvent"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
-    if (!deliveredViaBus && result[@"aiDraftWriteEvent"]) {
-        WKWebView *target = identifier ? self.composeWindows[identifier].view : self.webView;
-        [target callAsyncJavaScript:@"window.__morrowLiveDraftWriteEvent(data)"
-            arguments:@{@"data": result[@"aiDraftWriteEvent"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
-    if (!deliveredViaBus && result[@"updateState"]) {
-        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateState(data)"
-            arguments:@{@"data": result[@"updateState"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
-    if (!deliveredViaBus && result[@"updatePrepareForInstall"]) {
-        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdatePrepareForInstall(data)"
-            arguments:@{@"data": result[@"updatePrepareForInstall"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
-    if (!deliveredViaBus && result[@"updateResume"]) {
-        [self.webView callAsyncJavaScript:@"window.__morrowLiveUpdateResume(data)"
-            arguments:@{@"data": result[@"updateResume"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
-    if (!deliveredViaBus && result[@"readerOpenFailed"]) {
-        [self.webView callAsyncJavaScript:@"window.__morrowLiveReaderOpenFailed(data)"
-            arguments:@{@"data": result[@"readerOpenFailed"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
-    // Programmatic close bypasses windowShouldClose after the renderer acknowledges.
-    if (identifier && [result[@"closeCompose"] isEqual:identifier]) [self.composeWindows[identifier].window close];
-    if (!deliveredViaBus && result[@"syncStatus"]) {
-        [self.webView callAsyncJavaScript:@"window.__morrowFixtureSyncStatus(data)"
-            arguments:@{@"data": result[@"syncStatus"]} inFrame:nil
-            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
-    }
+    };
+    [self sendAsyncRequest:request pending:pending];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(__unused WKNavigation *)navigation {
@@ -1071,6 +1326,7 @@ int main(int argc, const char *argv[]) {
         host.writerSmoke = writerSmoke;
         host.liveSmoke = liveSmoke;
         host.liveMode = liveMode;
+        [host startStdinReaderThread];
         app.delegate = host;
         [app run];
         return host.status;

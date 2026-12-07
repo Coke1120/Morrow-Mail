@@ -17,7 +17,10 @@ mod translate;
 use compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES};
 use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
 use live::{LiveProfile, WindowKind};
-use morrow_desktop_runtime::windows::{place, Size};
+use morrow_desktop_runtime::{
+    live_core::async_ipc::{is_slow_spoke_channel, SpokePool, MAX_SPOKE_WORKERS},
+    windows::{place, Size},
+};
 use morrow_ipc_bridge::EventChannel;
 use morrow_ipc_dispatcher::{
     dedicated::classify_payload, max_payload_bytes, normalize_error, route, session::WindowKey,
@@ -193,6 +196,120 @@ enum BackendRef<'a> {
     Live(&'a mut LiveProfile),
 }
 
+fn write_reply(
+    output: &Arc<Mutex<Box<dyn Write + Send>>>,
+    request_id: Option<u64>,
+    mut response: Value,
+) -> io::Result<()> {
+    if let Some(id) = request_id {
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("requestId".to_owned(), json!(id));
+        }
+    }
+    let mut guard = output
+        .lock()
+        .map_err(|_| io::Error::other("Host reply pipe poisoned"))?;
+    writeln!(guard, "{response}")?;
+    guard.flush()
+}
+
+fn spawn_live_slow_if_needed(
+    spoke_pool: &SpokePool,
+    output: &Arc<Mutex<Box<dyn Write + Send>>>,
+    request_id: Option<u64>,
+    live: &LiveProfile,
+    window: Window,
+    key: WindowKey,
+    body: &Value,
+) -> Option<Value> {
+    if !is_slow_spoke_channel(window, body) {
+        return None;
+    }
+    let live_bg = live.clone();
+    let out_bg = Arc::clone(output);
+    let body_bg = body.clone();
+    if let Err(err) = spoke_pool.spawn(move || {
+        let mut reply = live_bg.reply_for_key(key, &body_bg);
+        if reply["value"]["success"] == false && reply["value"]["error"].is_object() {
+            reply["value"] = json!(normalize_error(&reply["value"]["error"]));
+        }
+        let _ = write_reply(&out_bg, request_id, reply);
+    }) {
+        return Some(json!({ "error": err }));
+    }
+    Some(Value::Null)
+}
+
+fn try_dispatch_window(
+    window: Window,
+    key: WindowKey,
+    body: &Value,
+    backend: &mut BackendRef<'_>,
+    compose: &mut ComposeWindows,
+    translate: &mut TranslateWindows,
+    spoke_pool: &SpokePool,
+    output: &Arc<Mutex<Box<dyn Write + Send>>>,
+    request_id: Option<u64>,
+) -> Option<Value> {
+    if let Some(sub_reply) = dispatch_subscription(window, body, backend, key) {
+        return Some(sub_reply);
+    }
+    let mut deferred = false;
+    let reply = dispatch(window, body, |owner, _| {
+        let local = match (window, owner) {
+            (Window::Main, Owner::Translate) => translate.reply(TranslateOrigin::Producer, body),
+            (Window::Main, Owner::Compose) => compose.reply(Origin::Main, body),
+            (Window::Reader, Owner::Translate) => translate.reply(TranslateOrigin::Producer, body),
+            (Window::Reader, Owner::Compose) => compose.reply(Origin::Reader, body),
+            (Window::Compose, Owner::Compose) => {
+                if let WindowKey::Compose(id) = key {
+                    compose.reply(Origin::Compose(id), body)
+                } else {
+                    None
+                }
+            }
+            (Window::Compose, Owner::Translate) => translate.reply(TranslateOrigin::Other, body),
+            (Window::Translate, Owner::Translate) => {
+                if let WindowKey::Translate(id) = key {
+                    translate.reply(TranslateOrigin::Translate(id), body)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(reply) = local {
+            return reply;
+        }
+        match backend {
+            BackendRef::Fixture(desktop) => match window {
+                Window::Main => desktop.reply(&body.to_string()),
+                Window::Reader => desktop.reply_reader(&body.to_string()),
+                Window::AiSetup => json!({ "error": "Unsupported in fixture mode" }),
+                Window::Compose => desktop.reply_compose(&body.to_string()),
+                Window::Translate => reply_translate_boot(desktop, body),
+                Window::ReceiptPdf => json!({ "error": "Unsupported channel" }),
+            },
+            BackendRef::Live(live) => {
+                if let Some(status) = spawn_live_slow_if_needed(
+                    spoke_pool, output, request_id, live, window, key, body,
+                ) {
+                    if status.is_null() {
+                        deferred = true;
+                    }
+                    return status;
+                }
+                live.reply_for_key(key, body)
+            }
+        }
+    });
+    if deferred {
+        None
+    } else {
+        Some(reply)
+    }
+}
+
 fn serve_loop(
     backend: &mut BackendRef<'_>,
     compose: &mut ComposeWindows,
@@ -201,104 +318,97 @@ fn serve_loop(
     input: impl BufRead,
     output: Arc<Mutex<Box<dyn Write + Send>>>,
 ) -> io::Result<()> {
+    let mut spoke_pool = SpokePool::new(MAX_SPOKE_WORKERS);
     for request in input.lines() {
         let request = request?;
-        let response = match serde_json::from_str(&request) {
-            Ok(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => {
-                if let Some(sub_reply) =
-                    dispatch_subscription(Window::Main, &body, backend, WindowKey::Main)
-                {
-                    sub_reply
-                } else {
-                    dispatch(Window::Main, &body, |owner, _| {
-                        match owner {
-                            Owner::Translate => translate.reply(TranslateOrigin::Producer, &body),
-                            Owner::Compose => compose.reply(Origin::Main, &body),
-                            _ => None,
-                        }
-                        .unwrap_or_else(|| match backend {
-                            BackendRef::Fixture(desktop) => desktop.reply(&body.to_string()),
-                            BackendRef::Live(live) => live.reply_for_key(WindowKey::Main, &body),
-                        })
-                    })
-                }
-            }
-            Ok(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => {
-                if let Some(sub_reply) =
-                    dispatch_subscription(Window::Reader, &body, backend, WindowKey::Reader(1))
-                {
-                    sub_reply
-                } else {
-                    dispatch(Window::Reader, &body, |owner, _| {
-                        match owner {
-                            Owner::Translate => translate.reply(TranslateOrigin::Producer, &body),
-                            Owner::Compose => compose.reply(Origin::Reader, &body),
-                            _ => None,
-                        }
-                        .unwrap_or_else(|| match backend {
-                            BackendRef::Fixture(desktop) => desktop.reply_reader(&body.to_string()),
-                            BackendRef::Live(live) => {
-                                live.reply_for_key(WindowKey::Reader(1), &body)
-                            }
-                        })
-                    })
-                }
-            }
-            Ok(HostRequest::AiSetup(body)) if request.len() <= MAX_COMPOSE_BYTES => {
-                dispatch(Window::AiSetup, &body, |_, _| match backend {
-                    BackendRef::Fixture(_) => json!({ "error": "Unsupported in fixture mode" }),
-                    BackendRef::Live(live) => live.reply_for_key(WindowKey::AiSetup, &body),
-                })
-            }
-            Ok(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
-                if let Some(sub_reply) =
-                    dispatch_subscription(Window::Compose, &body, backend, WindowKey::Compose(id))
-                {
-                    sub_reply
-                } else {
-                    dispatch(Window::Compose, &body, |owner, _| {
-                        match owner {
-                            Owner::Compose => compose.reply(Origin::Compose(id), &body),
-                            Owner::Translate => translate.reply(TranslateOrigin::Other, &body),
-                            _ => None,
-                        }
-                        .unwrap_or_else(|| match backend {
-                            BackendRef::Fixture(desktop) => {
-                                desktop.reply_compose(&body.to_string())
-                            }
-                            BackendRef::Live(live) => {
-                                live.reply_for_key(WindowKey::Compose(id), &body)
-                            }
-                        })
-                    })
-                }
-            }
-            Ok(HostRequest::Translate { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
-                if let Some(sub_reply) = dispatch_subscription(
-                    Window::Translate,
+        let raw_value = serde_json::from_str::<Value>(&request).ok();
+        let request_id = raw_value
+            .as_ref()
+            .and_then(|val| val.get("requestId"))
+            .and_then(Value::as_u64);
+        let parsed = raw_value.and_then(|val| serde_json::from_value::<HostRequest>(val).ok());
+        let response = match parsed {
+            Some(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+                let Some(reply) = try_dispatch_window(
+                    Window::Main,
+                    WindowKey::Main,
                     &body,
                     backend,
-                    WindowKey::Translate(id),
-                ) {
-                    sub_reply
-                } else {
-                    dispatch(Window::Translate, &body, |owner, _| {
-                        match owner {
-                            Owner::Translate => {
-                                translate.reply(TranslateOrigin::Translate(id), &body)
-                            }
-                            _ => None,
-                        }
-                        .unwrap_or_else(|| match backend {
-                            BackendRef::Fixture(desktop) => reply_translate_boot(desktop, &body),
-                            BackendRef::Live(live) => {
-                                live.reply_for_key(WindowKey::Translate(id), &body)
-                            }
-                        })
-                    })
-                }
+                    compose,
+                    translate,
+                    &spoke_pool,
+                    &output,
+                    request_id,
+                ) else {
+                    continue;
+                };
+                reply
             }
-            Ok(HostRequest::ReceiptPdf(body)) => {
+            Some(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+                let Some(reply) = try_dispatch_window(
+                    Window::Reader,
+                    WindowKey::Reader(1),
+                    &body,
+                    backend,
+                    compose,
+                    translate,
+                    &spoke_pool,
+                    &output,
+                    request_id,
+                ) else {
+                    continue;
+                };
+                reply
+            }
+            Some(HostRequest::AiSetup(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+                let Some(reply) = try_dispatch_window(
+                    Window::AiSetup,
+                    WindowKey::AiSetup,
+                    &body,
+                    backend,
+                    compose,
+                    translate,
+                    &spoke_pool,
+                    &output,
+                    request_id,
+                ) else {
+                    continue;
+                };
+                reply
+            }
+            Some(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
+                let Some(reply) = try_dispatch_window(
+                    Window::Compose,
+                    WindowKey::Compose(id),
+                    &body,
+                    backend,
+                    compose,
+                    translate,
+                    &spoke_pool,
+                    &output,
+                    request_id,
+                ) else {
+                    continue;
+                };
+                reply
+            }
+            Some(HostRequest::Translate { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
+                let Some(reply) = try_dispatch_window(
+                    Window::Translate,
+                    WindowKey::Translate(id),
+                    &body,
+                    backend,
+                    compose,
+                    translate,
+                    &spoke_pool,
+                    &output,
+                    request_id,
+                ) else {
+                    continue;
+                };
+                reply
+            }
+            Some(HostRequest::ReceiptPdf(body)) => {
                 dispatch(Window::ReceiptPdf, &body, |owner, channel| match owner {
                     Owner::ReceiptPdf => match backend {
                         BackendRef::Fixture(_) => json!({ "pdfAction": channel }),
@@ -307,7 +417,7 @@ fn serve_loop(
                     _ => json!({ "error": "Unsupported channel" }),
                 })
             }
-            Ok(HostRequest::PlaceWindow {
+            Some(HostRequest::PlaceWindow {
                 kind,
                 width,
                 height,
@@ -320,11 +430,11 @@ fn serve_loop(
                     live.place_window(kind.unwrap_or(WindowKind::Other), width, height, &displays)
                 }
             },
-            Ok(HostRequest::SaveWindowState { kind, patch }) => match backend {
+            Some(HostRequest::SaveWindowState { kind, patch }) => match backend {
                 BackendRef::Fixture(_) => json!({ "value": Value::Null }),
                 BackendRef::Live(live) => live.save_window_state(kind, &patch),
             },
-            Ok(HostRequest::PrepareReceiptPdf {
+            Some(HostRequest::PrepareReceiptPdf {
                 account_id,
                 email_id,
                 presentation,
@@ -334,49 +444,49 @@ fn serve_loop(
                     live.prepare_receipt_pdf(&account_id, &email_id, &presentation)
                 }
             },
-            Ok(HostRequest::StartReceiptPreview { byte_len }) => match backend {
+            Some(HostRequest::StartReceiptPreview { byte_len }) => match backend {
                 BackendRef::Fixture(_) => json!({ "value": { "id": 1 } }),
                 BackendRef::Live(live) => live.start_receipt_preview(byte_len),
             },
-            Ok(HostRequest::CancelReceiptPreview) => {
+            Some(HostRequest::CancelReceiptPreview) => {
                 if let BackendRef::Live(live) = backend {
                     live.cancel_receipt_preview();
                 }
                 json!({ "value": null })
             }
-            Ok(HostRequest::OpenUrl { url }) => match backend {
+            Some(HostRequest::OpenUrl { url }) => match backend {
                 BackendRef::Fixture(_) => {
                     json!({ "error": "That local message link is unavailable." })
                 }
                 BackendRef::Live(live) => live.open_local_link_url(url.as_deref()),
             },
-            Ok(HostRequest::SmokeClipboard) if smoke => match backend {
+            Some(HostRequest::SmokeClipboard) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.smoke_clipboard_text() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
             },
-            Ok(HostRequest::SmokeExternalUrls) if smoke => match backend {
+            Some(HostRequest::SmokeExternalUrls) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.smoke_external_urls() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
             },
-            Ok(HostRequest::SmokeSecretsService) if smoke => match backend {
+            Some(HostRequest::SmokeSecretsService) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.secrets_service() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
             },
-            Ok(HostRequest::TranslateClosed(id)) => {
+            Some(HostRequest::TranslateClosed(id)) => {
                 translate.remove(id);
                 if let BackendRef::Live(live) = backend {
                     live.close_window(WindowKey::Translate(id));
                 }
                 serde_json::json!({ "value": null })
             }
-            Ok(HostRequest::ReaderClosed) => {
+            Some(HostRequest::ReaderClosed) => {
                 match backend {
                     BackendRef::Fixture(desktop) => desktop.close_reader(),
                     BackendRef::Live(live) => live.close_reader(),
                 }
                 serde_json::json!({ "value": null })
             }
-            Ok(HostRequest::ComposeClosed(id)) => {
+            Some(HostRequest::ComposeClosed(id)) => {
                 compose.remove(id);
                 if let BackendRef::Live(live) = backend {
                     live.close_window(WindowKey::Compose(id));
@@ -385,14 +495,9 @@ fn serve_loop(
             }
             _ => serde_json::json!({ "error": "Invalid bridge request" }),
         };
-        {
-            let mut guard = output
-                .lock()
-                .map_err(|_| io::Error::other("Host reply pipe poisoned"))?;
-            writeln!(guard, "{response}")?;
-            guard.flush()?;
-        }
+        write_reply(&output, request_id, response)?;
     }
+    spoke_pool.shutdown();
     Ok(())
 }
 
@@ -603,6 +708,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Backend::Live(live) => {
                 if !smoke {
                     live.attach_host_pipe(Arc::clone(&replies));
+                    let event_live = live.clone();
+                    let event_pipe = Arc::clone(&replies);
+                    live.set_event_wake(move || {
+                        for (key, batch) in event_live.drain_all_events() {
+                            if batch.is_empty() {
+                                continue;
+                            }
+                            let (window_target, window_id) = match key {
+                                WindowKey::Main => ("main", None),
+                                WindowKey::Reader(_) => ("reader", None),
+                                WindowKey::Compose(id) => ("compose", Some(id)),
+                                WindowKey::Translate(id) => ("translate", Some(id)),
+                                WindowKey::AiSetup | WindowKey::ReceiptPdf(_) => continue,
+                            };
+                            let frame = json!({
+                                "hostAction": "deliverEvents",
+                                "windowTarget": window_target,
+                                "windowId": window_id,
+                                "events": batch,
+                            });
+                            if let Ok(mut guard) = event_pipe.lock() {
+                                let _ = writeln!(guard, "{frame}");
+                                let _ = guard.flush();
+                            }
+                        }
+                    });
                 }
                 BackendRef::Live(live)
             }
@@ -720,7 +851,7 @@ mod tests {
                 tx,
                 pending: Vec::new(),
             })));
-        let mut live = LiveProfile::new_native_pipe_for_test(dir.path().to_path_buf()).unwrap();
+        let live = LiveProfile::new_native_pipe_for_test(dir.path().to_path_buf()).unwrap();
         live.attach_host_pipe(Arc::clone(&shared_out));
 
         // Drive an immediate open_external_url through LiveProfile -> MacOsEffects -> PipeExternalUrlSink
@@ -729,7 +860,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let out_for_thread = Arc::clone(&shared_out);
         let worker = std::thread::spawn(move || {
-            let mut core_live = live;
+            let core_live = live;
             assert_eq!(
                 core_live
                     .open_external_url_for_test("https://accounts.google.com/o/oauth2/v2/auth"),
@@ -766,5 +897,89 @@ mod tests {
                 .clone();
         assert_eq!(final_reply["value"], expected_version);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn serve_loop_preserves_request_id_and_handles_concurrent_slow_and_fast_requests() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter {
+            tx: mpsc::Sender<String>,
+            pending: Vec<u8>,
+        }
+        impl Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    let s = String::from_utf8_lossy(&line).into_owned();
+                    self.tx
+                        .send(s)
+                        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, label TEXT, profile TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'a@example.invalid', 'A', 'custom');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');",
+        )
+        .unwrap();
+        drop(db);
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let shared_out: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(ChannelWriter {
+                tx,
+                pending: Vec::new(),
+            })));
+        let mut live = LiveProfile::new_with_mode(dir.path().to_path_buf(), true).unwrap();
+        let mut compose = ComposeWindows::default();
+        let mut translate = TranslateWindows::default();
+        let mut backend = BackendRef::Live(&mut live);
+
+        let slow_req = json!({
+            "requestId": 101,
+            "source": "main",
+            "request": { "operation": "invoke", "channel": "mail:listFromNetwork", "payload": { "accountId": "syn-1", "folderId": "INBOX" } }
+        });
+        let fast_req = json!({
+            "requestId": 102,
+            "source": "main",
+            "request": { "operation": "invoke", "channel": "mail:listAccounts" }
+        });
+        let input_data = format!("{slow_req}\n{fast_req}\n");
+        let cursor = io::Cursor::new(input_data.into_bytes());
+        serve_loop(
+            &mut backend,
+            &mut compose,
+            &mut translate,
+            true,
+            cursor,
+            shared_out,
+        )
+        .unwrap();
+
+        let lines: Vec<Value> = rx
+            .try_iter()
+            .map(|s| serde_json::from_str::<Value>(s.trim()).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let fast_reply = lines.iter().find(|v| v["requestId"] == 102).unwrap();
+        let slow_reply = lines.iter().find(|v| v["requestId"] == 101).unwrap();
+        assert_eq!(fast_reply["value"]["success"], true);
+        assert_eq!(fast_reply["value"]["data"][0]["id"], "syn-1");
+        assert_eq!(slow_reply["value"]["success"], false);
     }
 }
