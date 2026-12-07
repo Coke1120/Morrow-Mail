@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { spawn, spawnSync } = require("node:child_process");
 const httpLib = require("node:http");
 const path = require("node:path");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { requests, expected } = loadParityFixture("mail-client.json.gz");
 
@@ -39,7 +40,7 @@ async function sec07LoopbackCase(manifest) {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const tokenPort = server.address().port;
   try {
-    const child = spawn("cargo", ["run", "--quiet", "--locked", "--offline", "--manifest-path", manifest, "--example", "parity", "--", "--sec07-loopback"], {
+    const child = spawn(process.env.CARGO || "cargo", ["run", "--quiet", "--locked", "--manifest-path", manifest, "--example", "parity", "--", "--sec07-loopback"], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     child.stdin.end(JSON.stringify({ tokenPort }));
@@ -96,7 +97,7 @@ async function sec07LoopbackCase(manifest) {
 
 async function main() {
   const manifest = path.join(__dirname, "../rust/mail-client/Cargo.toml");
-  const rust = spawnSync("cargo", ["run", "--quiet", "--locked", "--offline", "--manifest-path", manifest, "--example", "parity"], {
+  const rust = spawnCargo(["run", "--quiet", "--locked", "--manifest-path", manifest, "--example", "parity"], {
     input: JSON.stringify(requests),
     encoding: "utf8", timeout: 120_000,
   });

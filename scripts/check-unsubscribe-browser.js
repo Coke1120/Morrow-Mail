@@ -5,9 +5,16 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
 const { JSDOM } = require("jsdom");
 const { renderer } = require("./check-ux-workflows");
-const { sanitizeComposeSeed } = require("../host/compose-window");
 const root = path.join(__dirname, "..");
 const clone = value => JSON.parse(JSON.stringify(value));
+function sanitizeComposeSeed(seed) {
+  if (seed == null) return {};
+  if (typeof seed !== "object" || Array.isArray(seed)) throw new Error("Compose could not be opened.");
+  const text = JSON.stringify(seed);
+  if (typeof text !== "string") throw new Error("That message could not be opened in a compose window.");
+  if (text.length > 8000000) throw new Error("That message is too large to open in a compose window.");
+  return JSON.parse(text);
+}
 const settle = async () => { for (let n = 0; n < 4; n++) await new Promise(resolve => setTimeout(resolve, 0)); };
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 
@@ -337,66 +344,6 @@ test("production compose suppresses automatic recipients and signatures for unsu
       assert.equal(f.get('#compose-cc').value, ''); assert.equal(f.get('#compose-bcc').value, '');
     } else assert.match(f.get('#compose-body').value, /Automatic signature/);
     assert.equal(f.calls.some(row => /mail:(send|upsertDraft|scheduleSend)/.test(row.channel)), false);
-  }
-});
-
-test("unsubscribe compose resolves the subscribed address through the actual host context and policy", async t => {
-  const os = require('node:os'), net = require('node:net');
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-unsubscribe-from-'));
-  const env = { ...process.env }, oldConnect = net.Socket.prototype.connect, oldFetch = global.fetch;
-  Object.assign(process.env, { MORROW_MAIL_DIR: directory, MORROW_USER_DATA: directory, MORROW_AI_CONFIG_DIR: directory, MORROW_MAIL_SECRETS: 'memory' });
-  net.Socket.prototype.connect = () => { throw new Error('Live sockets forbidden'); };
-  global.fetch = async () => { throw new Error('Live fetch forbidden'); };
-  const engine = require('../host/mail/engine'), db = require('../host/mail/db');
-  const settings = require('../host/settings'), mailFixture = require('./mail-performance-fixture');
-  try {
-    await engine.init();
-    db.insertAccount({ ...mailFixture.account, id: 'alpha' }); db.replaceFolders('alpha', mailFixture.folders);
-    settings.answer('emailBrain:saveComposeSettings', [{
-      ccByDomain: { 'fixture.invalid': ['copy@fixture.invalid'], 'alias.invalid': ['copy@alias.invalid'] },
-      bccByDomain: { 'fixture.invalid': ['audit@fixture.invalid'], 'alias.invalid': ['audit@alias.invalid'] },
-      accounts: { alpha: { aliases: [{ address: 'business@company.invalid' }, { address: 'lists@alias.invalid' }], preferredFromAddress: 'business@company.invalid' } },
-    }]);
-    db.applyFolderSync('alpha', 'INBOX', mailFixture.report([
-      mailFixture.message(1, { id: 'primary-list', to: ['owner@fixture.invalid'] }),
-      mailFixture.message(2, { id: 'alias-list', to: ['undisclosed-recipients:;'],
-        recipientHeaders: { originalTo: ['lists@alias.invalid'], deliveredTo: ['owner@fixture.invalid'], envelopeTo: [], replyTo: [] } }),
-    ]));
-    const ordinary = await engine.answer('mail:getComposeContext', [{ accountId: 'alpha', kind: 'new' }]);
-    assert.equal(ordinary.success, true); assert.equal(ordinary.data.fromAddress, 'business@company.invalid', 'positive control: preferred new-mail alias differs from both subscribers');
-    for (const [sourceMessageId, expectedFrom] of [['primary-list', 'owner@fixture.invalid'], ['alias-list', 'lists@alias.invalid']]) {
-      const f = fixture(t);
-      f.window.morrow.invoke = async (channel, payload) => {
-        f.calls.push({ channel, payload: clone(payload) });
-        if (channel === 'mail:unsubscribe') return { success: true, data: { status: 'draft', draft: {
-          accountId: 'alpha', sourceMessageId, to: 'leave@fixture.invalid', subject: 'Leave', text: 'Remove this address' } } };
-        if (channel === 'mail:getComposeContext') return engine.answer(channel, [payload]);
-        if (channel === 'mail:listSignatures') return { success: true, data: { signatures: [{ id: 'signature', text: 'Automatic signature' }], defaultSignaturePerAccount: { alpha: 'signature' } } };
-        throw new Error('Unexpected IPC: ' + channel);
-      };
-      f.window.morrow.openComposeWindow = async seed => {
-        const sanitized = sanitizeComposeSeed(seed); f.opened.push(sanitized); f.ui.context.nativeSeed = sanitized;
-        // Real compose initialization after the native-window seed boundary.
-        await f.ui.run('openCompose(nativeSeed)');
-      };
-      f.show({ id: sourceMessageId, unsubscribe: { kind: 'mailto', destination: 'leave@fixture.invalid' } });
-      await f.ui.run('requestUnsubscribe(state.email)');
-      assert.equal(f.opened.length, 1);
-      assert.equal(f.opened[0].sourceMessageId, sourceMessageId);
-      const contextCall = f.calls.find(row => row.channel === 'mail:getComposeContext');
-      assert.equal(contextCall.payload.sourceMessageId, sourceMessageId);
-      assert.equal(f.ui.run('state.composeMeta.fromAddress'), expectedFrom);
-      assert.equal(f.get('#compose-from').value, expectedFrom);
-      assert.equal(f.get('#compose-cc').value, ''); assert.equal(f.get('#compose-bcc').value, '');
-      assert.equal(f.get('#compose-body').value, 'Remove this address'); assert.equal(f.get('#signature').value, '');
-      assert.equal(f.ui.run('state.composeIdentity.signatureFollowsFrom'), false);
-      assert.equal(f.calls.some(row => /mail:(send|upsertDraft|scheduleSend)/.test(row.channel)), false);
-    }
-  } finally {
-    await engine.stopIdle(); await db.close();
-    net.Socket.prototype.connect = oldConnect; global.fetch = oldFetch;
-    for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
-    Object.assign(process.env, env); fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 

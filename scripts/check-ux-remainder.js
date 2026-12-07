@@ -59,7 +59,6 @@ async function run() {
   ui.context.raw=raw;
   const redacted=ui.run('redactDebugText(raw)');
   assert.doesNotMatch(redacted,/private words|private-refresh|private-bearer|1234567890_secret/);
-  assert.doesNotMatch(require('../host/debug-log').redactDebugText(raw),/private words|private-refresh|private-bearer|1234567890_secret/);
   ui.run(`globalThis.preference=null;globalThis.localStorage={getItem:()=>preference};`);
   assert.equal(ui.run('readNavCollapsed()'),false);
   ui.run(`preference='1'`);assert.equal(ui.run('readNavCollapsed()'),true);
@@ -70,26 +69,6 @@ async function run() {
   ui.run(`globalThis.reopened='';openDialog=id=>{reopened=id;};closeDialog=async()=>{};askConfirm=async()=>({ok:true});loadScheduled=async()=>{};resumeDraft=async()=>{throw new Error('Fixture read failure');};call=async()=>({emailId:'durable-draft',accountId:'a',sendAt:'2099-01-01T08:00:00Z'});`);
   await assert.rejects(ui.run(`editScheduledMail({id:'queued',accountId:'a',status:'pending'})`),/saved in local Drafts.*Resume it from Drafts/);
   assert.equal(ui.run('reopened'),'scheduled-dialog','editor failure must return to the visible queue error surface');
-  const vm = require('node:vm'), fs = require('node:fs'), path = require('node:path');
-  const events={}, ipc={};
-  const updater={on:(name,fn)=>{events[name]=fn;},setFeedURL(){},checkForUpdates:async()=>{}};
-  const host={module:{exports:{}},setTimeout(){},setImmediate(){},Date,require(name){
-    if(name==='electron')return {app:{isPackaged:true},ipcMain:{handle:(name,fn)=>{ipc[name]=fn;}}};
-    if(name==='electron-updater')return {autoUpdater:updater};
-    if(name==='node:process')return {platform:'win32'};
-    if(name==='./update-auth')return {resolveGithubToken:()=>null,githubFeed:()=>({}),explainUpdateError:e=>e.message,authFailureKind:()=>''};
-    throw new Error('Unexpected dependency '+name);
-  }};
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../host/updater.js'),'utf8'),host);
-  host.module.exports.init();host.module.exports.registerIpc();
-  assert.equal(host.module.exports.snapshot().lastCheckedAt,null);
-  events['checking-for-update']();events.error(new Error('Offline fixture'));
-  assert.equal(host.module.exports.snapshot().lastCheckedAt,null,'failed update attempt must not imply a completed check');
-  events['checking-for-update']();events['update-not-available']();
-  assert.ok(host.module.exports.snapshot().lastCheckedAt);
-  assert.equal(updater.autoInstallOnAppQuit,false);
-  events['update-downloaded']({version:'fixture'});
-  assert.throws(()=>ipc['host:updateInstall'](),/main application window/);
   console.log('ux-remainder-ok');
 }
 module.exports={run};

@@ -21,7 +21,7 @@ const compare = (label, request, expected) => cases.push({ label, request, expec
 function run(command, args, input) {
   const result = spawnSync(command, args, { encoding: "utf8", input, timeout: 90_000, maxBuffer: 16 * MiB });
   assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(result.status, 0, [result.stdout, result.stderr].filter(Boolean).join("\n"));
   return result.stdout;
 }
 

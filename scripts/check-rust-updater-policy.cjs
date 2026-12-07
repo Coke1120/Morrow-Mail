@@ -60,13 +60,12 @@ function buildStoredZip(entries) {
   return Buffer.concat([...locals, central, end]);
 }
 
+const { spawnCargo } = require('./fixtures/rust-parity/cargo-run');
+
 function runCargoExample(cargoManifest, example, input) {
   const args = ['run', '--quiet', '--locked', '--manifest-path', cargoManifest, '--example', example];
   const options = { input: JSON.stringify(input), encoding: 'utf8', timeout: 300_000 };
-  let res = spawnSync(process.env.CARGO || 'cargo', [...args, '--offline'], options);
-  if (res.status !== 0 && /using offline mode|attempting to make an HTTP request, but --offline|offline mode/i.test(res.stderr ?? '')) {
-    res = spawnSync(process.env.CARGO || 'cargo', args, options);
-  }
+  const res = spawnCargo(args, options);
   assert.ifError(res.error);
   assert.equal(res.status, 0, res.stderr);
   return JSON.parse(res.stdout);

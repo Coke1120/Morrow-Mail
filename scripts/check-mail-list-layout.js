@@ -1,11 +1,10 @@
 // Synthetic renderer/preload/settings and real paged database; no provider traffic.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), vm = require('node:vm');
+const fs = require('node:fs'), vm = require('node:vm');
 const { JSDOM } = require('jsdom');
 const { renderer } = require('./check-ux-workflows');
 const columns = require('../shared/mail-columns');
-const fixture = require('./mail-performance-fixture');
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0)); };
 function uiFixture(t) {
   const dom = new JSDOM(fs.readFileSync(require.resolve('../renderer/index.html'),'utf8'),{url:'https://fixture.invalid'});
@@ -36,22 +35,6 @@ test('column normalization upgrades missing/new columns and rejects unknown/dupl
   assert.deepEqual(columns.normalize(['time','subject','date','recipient','sender']),['star','subject','date','recipient','sender']);
   assert.deepEqual(columns.normalizeHidden(['time','time','subject','status']),[]);
   assert.deepEqual(columns.normalizeHidden(['status','sender']),['sender']);
-});
-test('actual preload/settings persist order independently of sorting and other preferences',async t=>{
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'morrow-layout-')),old=process.env.MORROW_USER_DATA;process.env.MORROW_USER_DATA=dir;
-  t.after(()=>{if(old===undefined)delete process.env.MORROW_USER_DATA;else process.env.MORROW_USER_DATA=old;fs.rmSync(dir,{recursive:true,force:true})});
-  const settings=require('../host/settings');let bridge;
-  vm.runInNewContext(fs.readFileSync(require.resolve('../renderer/preload'),'utf8'),{require:()=>({contextBridge:{exposeInMainWorld:(name,value)=>{if(name==='morrow')bridge=value}},ipcRenderer:{invoke:async(channel,payload)=>settings.answer(channel,[payload])}})});
-  await bridge.invoke('config:setTheme','dark');
-  await bridge.invoke('morrow:configSetMailColumnOrder',['subject','date','recipient']);
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnOrder'),['star','subject','date','recipient','sender']);
-  assert.equal(settings.answer('config:getTheme'),'dark');
-  await bridge.invoke('morrow:configSetMailHiddenColumns',['date','date','subject','unknown','status']);
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailHiddenColumns'),['date']);
-  await bridge.invoke('morrow:configSetMailHiddenColumns',['time','sender']);
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailHiddenColumns'),['sender']);
-  assert.deepEqual(columns.visible(['subject','date'],columns.defaults),['subject']);
-  await assert.rejects(bridge.invoke('unknown:layout'),/Unsupported/);
 });
 test('keyboard and dialog movement reorder headers and cells without sorting; reset restores defaults',async t=>{
   const f=uiFixture(t);const subject=f.document.querySelector('[data-sort-key="subject"] button');
@@ -110,53 +93,6 @@ test('Sent and Drafts invalidations resolve paths in the changed account', t => 
   assert.equal(f.ui.run('refreshes'), 2);
 });
 
-test('host aggregate lists match per-account flags and counts, with bounded pages and account-specific exclusions',async t=>{
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'morrow-aggregate-')),old={...process.env};
-  Object.assign(process.env,{MORROW_MAIL_DIR:dir,MORROW_USER_DATA:dir,MORROW_MAIL_SECRETS:'memory'});
-  const db=require('../host/mail/db'),engine=require('../host/mail/engine');
-  t.after(async()=>{await db.close();for(const key of ['MORROW_MAIL_DIR','MORROW_USER_DATA','MORROW_MAIL_SECRETS']){if(old[key]===undefined)delete process.env[key];else process.env[key]=old[key]}fs.rmSync(dir,{recursive:true,force:true})});
-  await engine.init();
-  const ask=async params=>{const result=await engine.answer('mail:listFromCache',[params]);assert.equal(result.success,true,JSON.stringify(result));return result.data};
-  for(const id of ['a','b']){
-    db.insertAccount({...fixture.account,id,email:id+'@fixture.invalid'});
-    db.replaceFolders(id,[...fixture.folders,{path:'Notes',name:'Notes'},{path:'Shared',name:'Shared',wellKnown:id==='a'?'deleteditems':null},{path:'Drafts',name:'Drafts',wellKnown:'drafts'},{path:'Spam',name:'Spam',wellKnown:'junkemail'}]);
-    for(const folder of ['INBOX','Sent','Notes','Shared','Drafts','Spam','Orphan','__search__']) db.applyFolderSync(id,folder,fixture.report(Array.from({length:81},(_,n)=>fixture.message(n+1,{id:`${id}-${folder}-${n}`,threadId:`${id}-${folder}-${n}`,unread:n%2===0,starred:n%3===0}))));
-  }
-  for (const [kind, folderId] of [['sent', 'Sent'], ['drafts', 'Drafts']]) {
-    const expected = (await Promise.all(['a', 'b'].map(accountId => ask({accountId, folderId, limit: 2000}))))
-      .flatMap(result => result.emails.map(row => row.id)).sort();
-    const ids = [];
-    let pageCursor;
-    for (let offset = 0; offset < expected.length; offset += 37) {
-      const page = await ask({aggregateView: kind, offset, limit: 37, pageCursor});
-      assert.equal(page.total, expected.length);
-      assert.ok(page.emails.length <= 37);
-      assert.ok(page.emails.every(row => row.folderId === folderId && !Object.hasOwn(row, 'htmlBody')));
-      ids.push(...page.emails.map(row => row.id));
-      pageCursor = page.nextCursor;
-    }
-    assert.deepEqual(ids.sort(), expected);
-    const scoped = await ask({aggregateView: kind, accountId: 'b', folderId: 'Shared',
-      mailboxes: [{accountId: 'a', path: 'INBOX'}], limit: 100});
-    assert.equal(scoped.total, 81);
-    assert.ok(scoped.emails.every(row => row.accountId === 'b' && row.folderId === folderId));
-  }
-  db.setSnooze('a','a-INBOX-0',new Date(Date.now()+3600000).toISOString());
-  for(const kind of ['starred','unread']){
-    const folderId=kind==='starred'?'__morrow_starred__':'__morrow_unread__';
-    const expected=(await Promise.all(['a','b'].map(accountId=>ask({accountId,folderId,limit:2000})))).flatMap(r=>r.emails).map(r=>r.id).sort();
-    const scoped=await ask({aggregateView:kind,accountId:'a',limit:2000});assert.ok(scoped.emails.every(row=>row.accountId==='a'));assert.equal(scoped.total,expected.filter(id=>id.startsWith('a-')).length);
-    const actual=[];
-    for(let offset=0;offset<expected.length;offset+=37){const result=await ask({aggregateView:kind,limit:37,offset,sortBy:'subject',sortDirection:'asc'});assert.equal(result.total,expected.length);assert.ok(result.emails.length<=37);actual.push(...result.emails.map(r=>r.id));}
-    assert.deepEqual(actual.sort(),expected);
-    if(kind==='unread'){assert.ok(!actual.includes('a-Shared-0'));assert.ok(actual.includes('b-Shared-0'));assert.ok(actual.includes('b-Orphan-0'));assert.ok(!actual.includes('a-INBOX-0'));}
-    const accounts=(await engine.answer('mail:listAccounts',[])).data;
-    const count=accounts.reduce((sum,a)=>sum+a.folders.primary.find(f=>f.id===folderId).totalCount,0);assert.equal(count,expected.length);
-  }
-  const before=await ask({aggregateView:'starred',limit:20});db.updateMessage('a-Notes-0',{starred:0});const after=await ask({aggregateView:'starred',limit:20});assert.equal(after.total,before.total-1);
-  const unread=await ask({aggregateView:'unread',limit:20});db.updateMessage('b-Notes-0',{unread:0});const read=await ask({aggregateView:'unread',limit:20});assert.equal(read.total,unread.total-1);
-  const held=await ask({aggregateView:'unread',retainIds:['b-Notes-0'],limit:2000});assert.ok(held.emails.some(r=>r.id==='b-Notes-0'));assert.equal(held.total,read.total+1);
-});
 test('repainting an unchanged header preserves keyboard focus and pending load cannot overwrite an edit',async t=>{
   const f=uiFixture(t),button=f.document.querySelector('[data-sort-key="subject"] button');button.focus();f.ui.run("paintMailListColumns($('message-list'))");assert.equal(f.document.activeElement,button);
   let finish;f.window.morrow.invoke=async channel=>channel==='morrow:configGetMailColumnOrder'?new Promise(resolve=>{finish=resolve}):null;
@@ -282,37 +218,6 @@ test('column width normalization accepts only finite own per-ID pixels, clamps b
   assert.deepEqual(columns.normalizeWidths(inherited), { subject: 420 });
   assert.deepEqual(columns.normalizeWidths({ date: 360, star: 2, recipient: 640, sender: 100, subject: 140 }),
     { star: 32, date: 360, recipient: 640, sender: 100, subject: 140 });
-});
-
-test('real preload and durable settings round-trip widths independently of visibility, ordering and pane sizes', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-column-widths-')), old = process.env.MORROW_USER_DATA;
-  process.env.MORROW_USER_DATA = dir;
-  t.after(() => { if (old === undefined) delete process.env.MORROW_USER_DATA; else process.env.MORROW_USER_DATA = old; fs.rmSync(dir, {recursive:true,force:true}); });
-  const settings = require('../host/settings'); let bridge;
-  vm.runInNewContext(fs.readFileSync(require.resolve('../renderer/preload'), 'utf8'), {
-    require: () => ({ contextBridge: { exposeInMainWorld(name, value) { if (name === 'morrow') bridge = value; } },
-      ipcRenderer: { invoke: async (channel, payload) => settings.answer(channel, [payload]) } })
-  });
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnWidths'), {});
-  await bridge.invoke('config:setTheme', 'dark');
-  await bridge.invoke('morrow:configSetMailColumnOrder', ['star','subject','sender','date','recipient']);
-  await bridge.invoke('morrow:configSetMailHiddenColumns', ['sender']);
-  const panes = settings.answer('morrow:configGetLayoutPanes');
-  await bridge.invoke('morrow:configSetMailColumnWidths', { sender: 280, subject: 520, date: 'bad', unknown: 900 });
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnWidths'), { sender: 280, subject: 520 });
-  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
-  assert.deepEqual(persisted.mailColumnWidths, { sender: 280, subject: 520 });
-  assert.deepEqual(persisted.mailHiddenColumns, ['sender']);
-  assert.deepEqual(persisted.mailColumnOrder, ['star','subject','sender','date','recipient']);
-  assert.equal(settings.answer('config:getTheme'), 'dark');
-  assert.deepEqual(settings.answer('morrow:configGetLayoutPanes'), panes);
-  delete require.cache[require.resolve('../host/settings')];
-  assert.deepEqual(require('../host/settings').answer('morrow:configGetMailColumnWidths'), {sender:280,subject:520});
-  persisted.mailColumnWidths = { sender: 'bad', date: -500, time: 99999, recipient: null, subject: 400.4 };
-  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(persisted));
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnWidths'), {date:80,subject:400});
-  await bridge.invoke('morrow:configSetMailColumnWidths', {});
-  assert.deepEqual(await bridge.invoke('morrow:configGetMailColumnWidths'), {});
 });
 
 test('per-ID widths follow hide, reorder, reload and reset without changing order or other preferences', async t => {

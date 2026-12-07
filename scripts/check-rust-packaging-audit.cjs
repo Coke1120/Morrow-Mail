@@ -112,13 +112,20 @@ function checkDesktop(load, binaries, files) {
   const macReleasePack = load("scripts/pack-native-macos.js");
   const winReleasePack = load("scripts/pack-native-windows.js");
   const pkg = JSON.parse(load("package.json"));
+  assert.equal(fs.existsSync(path.join(root, "host")), false, "Legacy host/ directory must not exist");
+  assert.equal(Object.hasOwn(pkg, "main"), false, "package.json must not retain legacy host main entrypoint");
+  assert.equal(Object.hasOwn(pkg, "build"), false, "package.json must not retain electron-builder build configuration");
   assert.equal(pkg.scripts.start, "node scripts/start-rust.js", "package.json start must point to native Rust launcher");
-  assert.equal(pkg.scripts["start:electron"], "electron .", "package.json must retain start:electron fallback");
   assert.equal(pkg.scripts["dist:mac"], "node scripts/pack-native-macos.js", "package.json dist:mac must point to native Rust packager");
   assert.equal(pkg.scripts["dist:win"], "node scripts/pack-native-windows.js", "package.json dist:win must point to native Rust packager");
   assert.equal(pkg.scripts["dist:unsigned"], "node scripts/pack-native-macos.js", "package.json dist:unsigned must point to native Rust packager");
-  assert.equal(pkg.scripts["dist:electron:mac"], "electron-builder --mac dir zip", "package.json must retain dist:electron:mac fallback");
-  assert.equal(pkg.scripts["dist:electron:win"], "electron-builder --win nsis portable --x64", "package.json must retain dist:electron:win fallback");
+  for (const retiredScript of ["start:electron", "pack:electron", "dist:electron", "dist:electron:mac", "predist:electron:win", "dist:electron:win"]) {
+    assert.equal(Object.hasOwn(pkg.scripts, retiredScript), false, `package.json must not retain retired script ${retiredScript}`);
+  }
+  for (const retiredDep of ["electron", "electron-builder", "electron-updater", "better-sqlite3"]) {
+    assert.equal(Boolean(pkg.dependencies?.[retiredDep] || pkg.devDependencies?.[retiredDep]), false,
+      `package.json must not declare retired dependency ${retiredDep}`);
+  }
   assertIncludes(macReleasePack, 'path.join(ROOT, "dist")');
   assertIncludes(winReleasePack, 'path.join(ROOT, "dist")');
   for (const prodPack of [macReleasePack, winReleasePack]) {
@@ -176,5 +183,5 @@ assert.throws(() => checkDesktop(file => {
   return file === "rust/desktop-macos/src/main.rs" ? text.replace("Command::new(adapter)", 'Command::new("node")') : text;
 }, binaries, files), /changed process targets/);
 
-console.log(`Rust packaging audit passed: ${manifests.length} manifests, native Rust production packagers, and preserved :electron fallbacks.`);
-console.log("rust-branch default cutover verified; external Developer ID/SignPath signing and real-account live OAuth remain post-cutover tracked limits.");
+console.log(`Rust packaging audit passed: ${manifests.length} manifests, native Rust production packagers, and zero legacy host/Electron dependencies.`);
+console.log("dev default cutover verified; external Developer ID/SignPath signing and real-account live OAuth remain post-cutover tracked limits.");

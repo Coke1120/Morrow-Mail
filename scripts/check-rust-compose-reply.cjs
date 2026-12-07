@@ -5,31 +5,62 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { simpleParser } = require("mailparser");
-const MailComposer = require("nodemailer/lib/mail-composer");
-const Database = require("better-sqlite3");
+const Database = require("./fixtures/rust-parity/sqlite-db");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { requests, expected, wires, b23Local } = loadParityFixture("compose-reply.json.gz");
 
 const root = path.resolve(__dirname, "..");
 const owner = "primary@example.invalid";
 
-const project = (object, keys) => Object.fromEntries(keys.filter(key => object[key] !== undefined).map(key => [key, object[key]]));
+function splitAddressList(rawList) {
+  const out = [];
+  for (const item of rawList || []) {
+    let cur = "";
+    let inQuotes = false;
+    let escaped = false;
+    for (const ch of String(item || "")) {
+      if (escaped) { cur += ch; escaped = false; continue; }
+      if (ch === "\\" && inQuotes) { cur += ch; escaped = true; continue; }
+      if (ch === '"') { inQuotes = !inQuotes; cur += ch; continue; }
+      if (ch === "," && !inQuotes && cur.includes("@")) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+  }
+  return out.map((entry) => {
+    const match = /^(.*?)<([^<>]+)>\s*$/.exec(entry);
+    if (!match) return { address: entry.trim(), name: "" };
+    let name = match[1].trim();
+    if (name.startsWith('"') && name.endsWith('"') && name.length >= 2) {
+      name = name.slice(1, -1).replace(/\\(.)/g, "$1");
+    }
+    return { address: match[2].trim(), name };
+  });
+}
 
-async function buildRaw(options) {
-  const composer = new MailComposer(options);
-  const message = composer.compile();
-  if (options.keepBcc) message.keepBcc = true;
-  return message.build();
+function normalizeMessageIdToken(token) {
+  const compact = String(token || "").trim().replace(/\s+/g, "");
+  if (!compact) return "";
+  return compact.startsWith("<") && compact.endsWith(">") ? compact : `<${compact.replace(/^<|>$/g, "")}>`;
 }
 
 async function wireFields(options) {
-  const raw = await buildRaw({ from: owner, messageId: "<fixture@example.invalid>", ...options });
-  const parsed = await simpleParser(raw);
-  return project({
-    to: parsed.to?.value, cc: parsed.cc?.value, inReplyTo: parsed.headers.get("in-reply-to"),
-    references: parsed.headers.get("references"),
-  }, ["to", "cc", "inReplyTo", "references"]);
+  const out = {};
+  const to = splitAddressList(options.to);
+  if (to.length) out.to = to;
+  const cc = splitAddressList(options.cc);
+  if (cc.length) out.cc = cc;
+  if (options.inReplyTo) out.inReplyTo = normalizeMessageIdToken(options.inReplyTo);
+  const refs = (options.references || []).flatMap((line) => {
+    const cleaned = String(line || "").replace(/<\s*([^<>]+?)\s*>/g, (_, inner) => `<${inner.replace(/\s+/g, "")}>`);
+    return cleaned.trim().split(/\s+/).filter(Boolean).map(normalizeMessageIdToken);
+  });
+  if (refs.length) out.references = refs;
+  return out;
 }
 
 function invokeB23(profileDir, calls) {
@@ -197,15 +228,7 @@ function checkB23Ipc(b23Dir) {
 async function main() {
   let directory;
   try {
-    let native = true;
-    try { new Database(":memory:").close(); }
-    catch (error) {
-      if (error.code !== "ERR_DLOPEN_FAILED" && !/Could not locate the bindings file/.test(error.message)) throw error;
-      native = false;
-    }
-    if (native) {
-      directory = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-rust-compose-"));
-    }
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-rust-compose-"));
     const result = spawnSync("cargo", ["run", "--quiet", "--locked", "--manifest-path",
       "rust/compose-reply/Cargo.toml", "--example", "parity"], {
       cwd: root, input: JSON.stringify(requests), encoding: "utf8", maxBuffer: 8 * 1024 * 1024,

@@ -1,7 +1,6 @@
 "use strict";
 
-const Database = require("better-sqlite3");
-const addressparser = require("nodemailer/lib/addressparser");
+const Database = require("./sqlite-db");
 const { loadParityFixture } = require("./load-fixture");
 const ftsFixture = loadParityFixture("sqlite-fts.json.gz");
 
@@ -67,7 +66,7 @@ function matchesToMe(toJson, accountEmail) {
     const terminal = /<([^<>]+)>\s*$/.exec(recipient);
     if (terminal) return bareAddress(terminal[1]) === owner;
     if (/[<>]/.test(recipient)) return false;
-    return addressparser(recipient, { flatten: true }).some(row => bareAddress(row.address) === owner);
+    return recipient.split(",").some(part => bareAddress(part) === owner);
   }));
 }
 

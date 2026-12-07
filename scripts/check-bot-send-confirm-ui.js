@@ -12,6 +12,18 @@ const source = file => fs.readFileSync(require.resolve("../" + file), "utf8");
 const settle = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };
 const clone = value => JSON.parse(JSON.stringify(value));
 
+const MAIL_ACTION_CAPS = new Set(["mail.archive", "mail.read_state.write", "mail.trash"]);
+function validateMailActionConsent(consent, accountIds, capabilities) {
+  const requested = [...new Set((capabilities || []).filter(cap => MAIL_ACTION_CAPS.has(cap)))].sort();
+  if (!requested.length) return;
+  if (!consent || typeof consent !== "object") throw new Error("Confirm mail-change consent first.");
+  const consentedAccounts = [...new Set(consent.accountIds || [])].sort();
+  const grantedAccounts = [...new Set(accountIds || [])].sort();
+  const consentedCaps = [...new Set(consent.capabilities || [])].sort();
+  assert.deepEqual(consentedAccounts, grantedAccounts);
+  assert.deepEqual(consentedCaps, requested);
+}
+
 function fixture(t, motion = false) {
   const dom = new JSDOM(source("renderer/index.html")), { window } = dom, { document } = window;
   t.after(() => window.close());
@@ -40,7 +52,7 @@ function fixture(t, motion = false) {
         calls.push({ channel, input: input === undefined ? undefined : clone(input) });
         if (channel === "bot:getAccess") return { success: true, data: clone(access) };
         if (channel === "bot:mintGrant") {
-          require("../host/bot/auth").validateMailActionConsent(input.mailActionConsent, input.accountIds, input.capabilities);
+          validateMailActionConsent(input.mailActionConsent, input.accountIds, input.capabilities);
           if (held) await held;
           if (failure === "transport") throw Error("Synthetic IPC failure");
           if (failure) return { success: false, error: { message: "Synthetic persistence failure" } };

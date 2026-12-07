@@ -12,6 +12,7 @@ const { copyCrateLicenses } = require("./rust-crate-licenses");
 const { API_VERSION, CALL_PATH, HOST, PORT } = require("./fixtures/rust-parity/bot/constants");
 const catalog = require("./fixtures/rust-parity/bot/catalog");
 const { toolsFor, uuid } = require("./fixtures/rust-parity/bot/mcp-catalog");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 
 const root = path.resolve(__dirname, "..");
 const target = "x86_64-pc-windows-msvc";
@@ -120,10 +121,13 @@ function checkNotices(licensesDir) {
     ["rust/desktop-windows/Cargo.toml", ["rusqlite", "libsqlite3-sys", "windows-sys", "webview2-com", "webview2-com-macros", "webview2-com-sys"]],
   ];
   for (const [manifestRel, expectedCrates] of cargoChecks) {
-    const metadata = JSON.parse(execFileSync("cargo", [
-      "metadata", "--locked", "--offline", "--manifest-path", path.join(root, manifestRel),
+    const metaRes = spawnCargo([
+      "metadata", "--locked", "--manifest-path", path.join(root, manifestRel),
       "--format-version", "1", "--filter-platform", target,
-    ], { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
+    ], { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    assert.ifError(metaRes.error);
+    assert.equal(metaRes.status, 0, metaRes.stderr);
+    const metadata = JSON.parse(metaRes.stdout);
     for (const pkgName of expectedCrates) {
       const pkg = metadata.packages.find((item) => item.name === pkgName && item.source);
       assert.ok(pkg, `Expected external Cargo dep ${pkgName} in ${manifestRel} (${target})`);

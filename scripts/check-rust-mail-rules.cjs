@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { requests, expected } = loadParityFixture("mail-rules.json.gz");
 
@@ -213,7 +214,9 @@ async function main() {
   expectedData.forEach((exp, index) => assert.deepEqual(result.data[index], exp, `mail-rules case ${index + 1} (${requests[index].op})`));
   await checkSec07Loopback(binary);
   const rulesManifest = path.join(root, "rust/mail-rules/Cargo.toml");
-  run("cargo", ["test", "--offline", "--locked", "--manifest-path", rulesManifest, "--lib"]);
+  const libTest = spawnCargo(["test", "--locked", "--manifest-path", rulesManifest, "--lib"], { encoding: "utf8", timeout: 120_000 });
+  assert.ifError(libTest.error);
+  assert.equal(libTest.status, 0, libTest.stderr || libTest.stdout);
   const rulesIpcSrc = fs.readFileSync(path.join(root, "rust/mail-rules/src/ipc.rs"), "utf8");
   for (const ch of [
     "mail:vacationGet", "mail:vacationPut", "mail:listInboxRules",
