@@ -1,9 +1,9 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { performance } = require("node:perf_hooks");
@@ -82,6 +82,10 @@ async function exchange(dir, helper, protocolVersion, earlyPing) {
 
 async function main() {
   const helper = path.resolve(process.argv[2] || "rust/mcp-initialize/target/release/morrow-mcp-initialize" + (process.platform === "win32" ? ".exe" : ""));
+  if (!process.argv[2] && !existsSync(helper)) {
+    execFileSync("cargo", ["build", "--release", "--locked", "--manifest-path",
+      path.join(__dirname, "../rust/mcp-initialize/Cargo.toml")], { stdio: "inherit" });
+  }
   const dir = mkdtempSync(path.join(os.tmpdir(), "morrow-mcp-rust-"));
   const samples = { js: [], rust: [], missing: [] };
   const pingSamples = { js: [], rust: [], missing: [] };

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
@@ -114,7 +114,7 @@ pub(crate) fn now_ms() -> i64 {
 
 #[cfg(unix)]
 fn read_urandom(out: &mut [u8]) -> bool {
-    let Ok(mut file) = File::open("/dev/urandom") else {
+    let Ok(mut file) = std::fs::File::open("/dev/urandom") else {
         return false;
     };
     file.read_exact(out).is_ok()

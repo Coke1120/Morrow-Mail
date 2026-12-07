@@ -1,3 +1,4 @@
+pub mod async_ipc;
 pub mod db;
 pub mod handlers;
 pub mod html;
@@ -9,8 +10,8 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
 };
 
@@ -121,6 +122,7 @@ impl SecretStore for MemorySandboxSecrets {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardOutput {
     InMemory,
     NativePasteboard(String),
@@ -249,21 +251,45 @@ pub struct SummaryPlan {
     pub needs_review: bool,
 }
 
+type EventWakeFn = Arc<dyn Fn() + Send + Sync>;
+
+pub(crate) struct LiveState {
+    pub(crate) reader_seed: Option<Value>,
+    pub(crate) receipts: ReceiptState,
+    pub(crate) active_drafts: HashSet<String>,
+    pub(crate) active_translations: HashMap<(bool, String), usize>,
+    pub(crate) summary_plans: HashMap<String, SummaryPlan>,
+    pub(crate) next_plan_id: u64,
+    pub(crate) next_checklist_seq: u64,
+    pub(crate) live_reads: usize,
+    pub(crate) updater: LiveUpdater,
+    pub(crate) last_link_notice: Option<String>,
+}
+
 pub struct LiveCore<E: PlatformEffects> {
     pub directory: PathBuf,
-    pub effects: E,
-    pub session: IpcSession,
-    pub reader_seed: Option<Value>,
-    pub receipts: ReceiptState,
-    pub active_drafts: HashSet<String>,
-    pub active_translations: HashMap<(bool, String), usize>,
-    pub summary_plans: HashMap<String, SummaryPlan>,
-    pub next_plan_id: u64,
-    pub next_checklist_seq: u64,
-    pub live_reads: usize,
-    pub updater: LiveUpdater,
-    pub debug_lines: Vec<Value>,
-    pub last_link_notice: Option<String>,
+    pub effects: Arc<Mutex<E>>,
+    pub session: Arc<Mutex<IpcSession>>,
+    pub(crate) state: Arc<Mutex<LiveState>>,
+    pub(crate) debug_lines: Arc<Mutex<Vec<Value>>>,
+    pub(crate) db_cache: Arc<Mutex<db::DbCache>>,
+    pub(crate) active_spokes: Arc<AtomicUsize>,
+    pub(crate) event_wake: Arc<Mutex<Option<EventWakeFn>>>,
+}
+
+impl<E: PlatformEffects> Clone for LiveCore<E> {
+    fn clone(&self) -> Self {
+        Self {
+            directory: self.directory.clone(),
+            effects: Arc::clone(&self.effects),
+            session: Arc::clone(&self.session),
+            state: Arc::clone(&self.state),
+            debug_lines: Arc::clone(&self.debug_lines),
+            db_cache: Arc::clone(&self.db_cache),
+            active_spokes: Arc::clone(&self.active_spokes),
+            event_wake: Arc::clone(&self.event_wake),
+        }
+    }
 }
 
 impl<E: PlatformEffects> LiveCore<E> {
@@ -282,23 +308,129 @@ impl<E: PlatformEffects> LiveCore<E> {
         session.open_window(WindowKey::Main);
         Ok(Self {
             directory,
-            effects,
-            session,
-            reader_seed: None,
-            receipts: ReceiptState::default(),
-            active_drafts: HashSet::new(),
-            active_translations: HashMap::new(),
-            summary_plans: HashMap::new(),
-            next_plan_id: 0,
-            next_checklist_seq: 0,
-            live_reads: 0,
-            updater,
-            debug_lines: Vec::new(),
-            last_link_notice: None,
+            effects: Arc::new(Mutex::new(effects)),
+            session: Arc::new(Mutex::new(session)),
+            state: Arc::new(Mutex::new(LiveState {
+                reader_seed: None,
+                receipts: ReceiptState::default(),
+                active_drafts: HashSet::new(),
+                active_translations: HashMap::new(),
+                summary_plans: HashMap::new(),
+                next_plan_id: 0,
+                next_checklist_seq: 0,
+                live_reads: 0,
+                updater,
+                last_link_notice: None,
+            })),
+            debug_lines: Arc::new(Mutex::new(Vec::new())),
+            db_cache: Arc::new(Mutex::new(db::DbCache::default())),
+            active_spokes: Arc::new(AtomicUsize::new(0)),
+            event_wake: Arc::new(Mutex::new(None)),
         })
     }
 
-    pub fn push_debug_line(&mut self, stage: &str, message: &str) {
+    pub fn with_effects<R>(&self, f: impl FnOnce(&mut E) -> R) -> R {
+        let mut guard = match self.effects.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        f(&mut guard)
+    }
+
+    pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut LiveState) -> R) -> R {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        f(&mut guard)
+    }
+
+    pub(crate) fn with_session<R>(&self, f: impl FnOnce(&mut IpcSession) -> R) -> R {
+        let mut guard = match self.session.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        f(&mut guard)
+    }
+
+    pub fn set_event_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let mut guard = match self.event_wake.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(Arc::new(wake));
+    }
+
+    pub(crate) fn notify_event_wake(&self) {
+        let wake = match self.event_wake.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(cb) = wake {
+            cb();
+        }
+    }
+
+    pub fn close_window(&self, key: WindowKey) -> bool {
+        self.with_session(|session| session.close_window(key))
+    }
+
+    pub fn drain_all_events(&self) -> Vec<(WindowKey, Vec<Value>)> {
+        self.with_session(|session| session.drain_all())
+    }
+
+    pub(crate) fn with_mail_db<T>(
+        &self,
+        f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let mut cache = match self.db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let open_file = |dir: &Path, name: &str| {
+            self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+        };
+        cache.with_mail_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+    }
+
+    pub(crate) fn with_optional_mail_db<T>(
+        &self,
+        f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
+    ) -> T {
+        let mut cache = match self.db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let open_file = |dir: &Path, name: &str| {
+            self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+        };
+        cache.with_optional_mail_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+    }
+
+    pub(crate) fn with_templates_db<T>(
+        &self,
+        f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let mut cache = match self.db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let open_file = |dir: &Path, name: &str| {
+            self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+        };
+        cache.with_templates_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_mail(&self) -> bool {
+        let guard = match self.db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.has_cached_mail()
+    }
+
+    pub fn push_debug_line(&self, stage: &str, message: &str) {
         let redacted = message
             .split_whitespace()
             .map(|tok| {
@@ -310,10 +442,14 @@ impl<E: PlatformEffects> LiveCore<E> {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        if self.debug_lines.len() >= 200 {
-            self.debug_lines.remove(0);
+        let mut lines = match self.debug_lines.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if lines.len() >= 200 {
+            lines.remove(0);
         }
-        self.debug_lines.push(json!({
+        lines.push(json!({
             "at": now_epoch_ms(),
             "stage": stage,
             "line": redacted,
@@ -321,51 +457,64 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn counts(&self) -> usize {
-        self.live_reads
+        self.with_state(|state| state.live_reads)
+    }
+
+    pub fn close_cached_db(&self) {
+        let mut guard = match self.db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.close_all();
     }
 
     pub fn directory(&self) -> &Path {
         &self.directory
     }
 
-    pub fn smoke_clipboard_text(&self) -> Option<&str> {
-        self.effects.smoke_clipboard_text()
+    pub fn smoke_clipboard_text(&self) -> Option<String> {
+        self.with_effects(|effects| effects.smoke_clipboard_text().map(str::to_owned))
     }
 
-    pub fn smoke_external_urls(&self) -> &[String] {
-        self.effects.smoke_external_urls()
+    pub fn smoke_external_urls(&self) -> Vec<String> {
+        self.with_effects(|effects| effects.smoke_external_urls().to_vec())
     }
 
-    pub fn secrets_service(&self) -> &str {
-        self.effects.secrets_service()
+    pub fn secrets_service(&self) -> String {
+        self.with_effects(|effects| effects.secrets_service().to_owned())
     }
 
-    pub fn last_link_notice(&self) -> Option<&str> {
-        self.last_link_notice.as_deref()
+    pub fn last_link_notice(&self) -> Option<String> {
+        self.with_state(|state| state.last_link_notice.clone())
     }
 
     pub fn updater_startup_ready(&self) -> bool {
-        self.updater.startup_ready()
+        self.with_state(|state| state.updater.startup_ready())
     }
 
-    pub fn seed_smoke_update_ready(&mut self, version: &str) {
-        self.updater.seed_smoke_update_ready(version);
+    pub fn seed_smoke_update_ready(&self, version: &str) {
+        self.with_state(|state| state.updater.seed_smoke_update_ready(version));
     }
 
     pub fn sandbox_status(&self) -> Value {
+        let secrets = self.with_effects(|effects| effects.secrets_status());
+        let updater = self.with_state(|state| state.updater.snapshot());
         json!({
-            "secrets": self.effects.secrets_status(),
-            "updater": self.updater.snapshot(),
+            "secrets": secrets,
+            "updater": updater,
         })
     }
 
-    pub fn close_reader(&mut self) {
-        self.reader_seed = None;
-        self.receipts.cancel();
-        self.active_translations
-            .retain(|(from_reader, _), _| !*from_reader);
-        self.summary_plans.retain(|_, plan| !plan.from_reader);
-        self.effects.on_reader_close();
+    pub fn close_reader(&self) {
+        self.with_state(|state| {
+            state.reader_seed = None;
+            state.receipts.cancel();
+            state
+                .active_translations
+                .retain(|(from_reader, _), _| !*from_reader);
+            state.summary_plans.retain(|_, plan| !plan.from_reader);
+        });
+        self.with_effects(|effects| effects.on_reader_close());
     }
 
     pub fn place_window(
@@ -424,40 +573,39 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn prepare_receipt_pdf(
-        &mut self,
+        &self,
         account_id: &str,
         email_id: &str,
         presentation: &str,
     ) -> Value {
-        self.live_reads += 1;
-        let result = (|| -> Result<String, Value> {
-            let db = db::open_mail_db(&self.effects, &self.directory)?;
-            let row = db::read_receipt_email(&db, account_id, email_id)?;
+        self.with_state(|state| state.live_reads += 1);
+        let result = self.with_mail_db(|cached| {
+            let row = db::read_receipt_email(&cached.conn, account_id, email_id)?;
             document::receipt_html(&row, presentation, html::tokenize_simple_html)
                 .map_err(|err| error_envelope("receipt-pdf", &err.to_string()))
-        })();
+        });
         match result {
             Ok(html) => json!({ "value": { "html": html } }),
             Err(envelope) => json!({ "value": envelope }),
         }
     }
 
-    pub fn start_receipt_preview(&mut self, byte_len: usize) -> Value {
-        match self.receipts.start(byte_len) {
+    pub fn start_receipt_preview(&self, byte_len: usize) -> Value {
+        self.with_state(|state| match state.receipts.start(byte_len) {
             Ok(id) => json!({ "value": { "id": id, "window": preview::WINDOW_OPTIONS } }),
             Err(message) => json!({ "error": message }),
-        }
+        })
     }
 
-    pub fn cancel_receipt_preview(&mut self) {
-        self.receipts.cancel();
+    pub fn cancel_receipt_preview(&self) {
+        self.with_state(|state| state.receipts.cancel());
     }
 
-    pub fn reply_receipt_pdf(&mut self, channel: &str) -> Value {
-        self.receipts.reply(channel)
+    pub fn reply_receipt_pdf(&self, channel: &str) -> Value {
+        self.with_state(|state| state.receipts.reply(channel))
     }
 
-    pub fn reply(&mut self, window: Window, body: &Value) -> Value {
+    pub fn reply(&self, window: Window, body: &Value) -> Value {
         let key = match window {
             Window::Main => WindowKey::Main,
             Window::Reader => WindowKey::Reader(1),
@@ -469,12 +617,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.reply_for_key(key, body)
     }
 
-    pub fn reply_for_key(&mut self, key: WindowKey, body: &Value) -> Value {
+    pub fn reply_for_key(&self, key: WindowKey, body: &Value) -> Value {
         handlers::reply_with_key(self, key, body)
     }
 
-    pub fn wrap_result(&mut self, result: Result<Value, Value>) -> Value {
-        self.live_reads += 1;
+    pub fn wrap_result(&self, result: Result<Value, Value>) -> Value {
+        self.with_state(|state| state.live_reads += 1);
         match result {
             Ok(data) => json!({ "value": { "success": true, "data": data } }),
             Err(envelope) => json!({ "value": envelope }),
@@ -482,13 +630,20 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn resolve_local_link(
-        &mut self,
+        &self,
         link: &str,
     ) -> Result<local_link::Target, local_link::LinkError> {
-        self.live_reads += 1;
-        let db = db::open_mail_db(&self.effects, &self.directory)
-            .map_err(|_| local_link::LinkError::ProofMismatch)?;
-        self.resolve_local_link_with_db(&db, link)
+        self.with_state(|state| state.live_reads += 1);
+        let directory = &self.directory;
+        let mut resolved = None;
+        let open_res = self.with_mail_db(|cached| {
+            resolved = Some(resolve_local_link_for_dir(directory, &cached.conn, link));
+            Ok(())
+        });
+        if open_res.is_err() {
+            return Err(local_link::LinkError::ProofMismatch);
+        }
+        resolved.unwrap_or(Err(local_link::LinkError::ProofMismatch))
     }
 
     pub fn resolve_local_link_with_db(
@@ -496,53 +651,63 @@ impl<E: PlatformEffects> LiveCore<E> {
         db: &Connection,
         link: &str,
     ) -> Result<local_link::Target, local_link::LinkError> {
-        local_link::resolve_link(&self.directory, link, |acct, msg, metadata| {
-            if metadata {
-                return None;
-            }
-            db::derive_db_local_link_proof(db, acct, msg, None)
-        })
+        resolve_local_link_for_dir(&self.directory, db, link)
     }
 
-    pub fn open_local_message_link(&mut self, link: Option<&str>) -> Result<Value, &'static str> {
-        if quiescence::admit(self.updater.gate_closed(), false).is_err() {
-            self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
+    pub fn open_local_message_link(&self, link: Option<&str>) -> Result<Value, &'static str> {
+        if self.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+            self.with_state(|state| {
+                state.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned())
+            });
             return Err(LOCAL_LINK_UNAVAILABLE);
         }
         let Some(url) = link.filter(|s| s.starts_with(local_link::PREFIX)) else {
-            self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
+            self.with_state(|state| {
+                state.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned())
+            });
             return Err(LOCAL_LINK_UNAVAILABLE);
         };
-        let target = match self.resolve_local_link(url) {
-            Ok(target) => target,
-            Err(_) => {
-                self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
-                return Err(LOCAL_LINK_UNAVAILABLE);
-            }
-        };
-        let Ok(db) = db::open_mail_db(&self.effects, &self.directory) else {
-            self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
+        self.with_state(|state| state.live_reads += 1);
+        let directory = &self.directory;
+        let mut resolved_target: Option<local_link::Target> = None;
+        let ok = self
+            .with_mail_db(|cached| {
+                let target = resolve_local_link_for_dir(directory, &cached.conn, url)
+                    .map_err(|_| Value::Null)?;
+                let exists: bool = cached
+                    .conn
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
+                    )
+                    .map_err(|_| Value::Null)?
+                    .query_row(
+                        rusqlite::params![target.account_id, target.message_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if !exists {
+                    return Err(Value::Null);
+                }
+                resolved_target = Some(target);
+                Ok(())
+            })
+            .is_ok();
+        let Some(target) = resolved_target.filter(|_| ok) else {
+            self.with_state(|state| {
+                state.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned())
+            });
             return Err(LOCAL_LINK_UNAVAILABLE);
         };
-        let exists: bool = db
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2)",
-                rusqlite::params![target.account_id, target.message_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !exists {
-            self.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned());
-            return Err(LOCAL_LINK_UNAVAILABLE);
-        }
         let seed = json!({
             "accountId": target.account_id,
             "messageId": target.message_id,
             "keepUnread": true,
         });
-        self.reader_seed = Some(seed.clone());
-        self.effects.on_reader_open(&seed);
-        self.last_link_notice = None;
+        self.with_state(|state| {
+            state.reader_seed = Some(seed.clone());
+            state.last_link_notice = None;
+        });
+        self.with_effects(|effects| effects.on_reader_open(&seed));
         Ok(seed)
     }
 
@@ -561,8 +726,7 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub fn read_optional_text(&self, filename: &str, max_bytes: u64) -> io::Result<Option<String>> {
         let file = match self
-            .effects
-            .open_regular_profile_file(&self.directory, filename)
+            .with_effects(|effects| effects.open_regular_profile_file(&self.directory, filename))
         {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -617,6 +781,19 @@ impl<E: PlatformEffects> LiveCore<E> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn resolve_local_link_for_dir(
+    directory: &Path,
+    db: &Connection,
+    link: &str,
+) -> Result<local_link::Target, local_link::LinkError> {
+    local_link::resolve_link(directory, link, |acct, msg, metadata| {
+        if metadata {
+            return None;
+        }
+        db::derive_db_local_link_proof(db, acct, msg, None)
+    })
 }
 
 pub fn error_envelope(code: &str, message: &str) -> Value {

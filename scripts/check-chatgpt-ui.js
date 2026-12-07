@@ -2,59 +2,32 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const { parseDocument, DomUtils } = require("htmlparser2");
+const { JSDOM } = require("jsdom");
 const { renderer } = require("./check-ux-workflows");
 
-class Element {
-  constructor(node, document) {
-    this.node = node; this.document = document; this.listeners = new Map(); this.dataset = {};
-    this._value = node.attribs?.value || ""; this.checked = Object.hasOwn(node.attribs || {}, "checked");
-    this.hidden = Object.hasOwn(node.attribs || {}, "hidden"); this.disabled = false; this.style = {};
-    const classes = new Set((node.attribs?.class || "").split(/\s+/).filter(Boolean));
-    this.classList = { add: key => classes.add(key), remove: key => classes.delete(key), contains: key => classes.has(key), toggle(key, force) { if (force === undefined) force = !classes.has(key); force ? classes.add(key) : classes.delete(key); return force; } };
-  }
-  get id() { return this.node.attribs?.id || ""; }
-  get options() { return (this.node.children || []).filter(node => node.name === "option").map(node => this.document.wrap(node)); }
-  get children() { return (this.node.children || []).filter(node => node.type === "tag").map(node => this.document.wrap(node)); }
-  get value() { return this.node.name === "select" ? this.options.find(option => option.value === this._value)?.value || "" : this._value; }
-  set value(value) { this._value = String(value); }
-  set textContent(value) { this.node.children = [{ type: "text", data: String(value), parent: this.node }]; }
-  get textContent() { return DomUtils.textContent(this.node); }
-  set innerHTML(value) { this.node.children = parseDocument(value).children; for (const child of this.node.children) child.parent = this.node; }
-  get innerHTML() { return DomUtils.getInnerHTML(this.node); }
-  setAttribute(name, value) { this.node.attribs[name] = String(value); }
-  getAttribute(name) { return this.node.attribs?.[name] ?? null; }
-  removeAttribute(name) { delete this.node.attribs[name]; }
-  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  querySelectorAll(selector) {
-    const found = DomUtils.findAll(node => selector.startsWith("#") ? node.attribs?.id === selector.slice(1) : selector === "[data-ai-provider]" ? Object.hasOwn(node.attribs || {}, "data-ai-provider") : false, this.node.children || []);
-    return found.map(node => this.document.wrap(node));
-  }
-  insertAdjacentHTML(position, html) {
-    assert.equal(position, "beforeend");
-    for (const child of parseDocument(html).children) this.appendChild(this.document.wrap(child));
-  }
-  replaceChildren(...nodes) { this.node.children = nodes.map(node => node.node); for (const child of this.node.children) child.parent = this.node; }
-  appendChild(node) { this.node.children ||= []; this.node.children.push(node.node); node.node.parent = this.node; return node; }
-  append(...nodes) { for (const node of nodes) this.appendChild(node); }
-  addEventListener(name, callback) { this.listeners.set(name, callback); }
-  async fire(name) { if (name === "click" && this.disabled) return; await this.listeners.get(name)?.({ target: this }); }
-  focus() { this.document.activeElement = this; }
-}
 function documentFor(html) {
-  const dom = parseDocument(html); const wrappers = new WeakMap();
-  const document = {
-    activeElement: null,
-    wrap(node) { if (!wrappers.has(node)) wrappers.set(node, new Element(node, document)); return wrappers.get(node); },
-    getElementById(id) { const node = DomUtils.findOne(node => node.attribs?.id === id, dom.children, true); return node ? document.wrap(node) : null; },
-    createElement(name) { return document.wrap(parseDocument(`<${name}></${name}>`).children[0]); },
-    querySelectorAll(selector) { return document.wrap({ type: "root", children: dom.children }).querySelectorAll(selector); },
+  const dom = new JSDOM(html, { url: "https://fixture.invalid" });
+  const { window } = dom;
+  const { document } = window;
+  const listeners = new WeakMap();
+  const origAdd = window.Element.prototype.addEventListener;
+  window.Element.prototype.addEventListener = function (name, cb, opts) {
+    if (!listeners.has(this)) listeners.set(this, new Map());
+    listeners.get(this).set(name, cb);
+    return origAdd.call(this, name, cb, opts);
   };
+  window.Element.prototype.fire = async function (name) {
+    if (name === "click" && this.disabled) return;
+    await listeners.get(this)?.get(name)?.({ target: this });
+  };
+  Object.defineProperty(window.HTMLSelectElement.prototype, "options", {
+    get() { return [...this.querySelectorAll("option")]; },
+  });
   return document;
 }
 async function run() {
   const html = fs.readFileSync(require.resolve("../renderer/index.html"), "utf8");
-  const setup = fs.readFileSync(require.resolve("../host/ai-setup.html"), "utf8");
+  const setup = fs.readFileSync(require.resolve("../renderer/ai-setup.html"), "utf8");
   const component = fs.readFileSync(require.resolve("../renderer/chatgpt-settings.js"), "utf8");
   const document = documentFor(html);
   const $ = id => document.getElementById(id);
@@ -184,7 +157,7 @@ async function run() {
   for (const name of ["Status", "Start", "Callback", "Cancel", "SignOut", "Select", "Preferences", "ResumeUsage"]) bridge[`chatgpt${name}`] = input => invoke(`host:chatgpt${name}`, input);
   const setupContext = vm.createContext({ document: setupDoc, window: { aiSetup: bridge, addEventListener() {} }, setTimeout: () => 1, clearTimeout() {} });
   vm.runInContext(component, setupContext);
-  vm.runInContext(fs.readFileSync(require.resolve("../host/ai-setup.js"), "utf8"), setupContext);
+  vm.runInContext(fs.readFileSync(require.resolve("../renderer/ai-setup.js"), "utf8"), setupContext);
   await new Promise(done => setImmediate(done));
   assert.equal(setupDoc.getElementById("ai-auth-mode").value, "api_key");
   assert.equal(setupDoc.getElementById("ai-auth-mode").options.find(row => row.value === "chatgpt").textContent, "Sign in with ChatGPT");
@@ -202,9 +175,9 @@ async function run() {
   document.addEventListener = () => {};
   ui.run(fs.readFileSync(require.resolve("../renderer/ai-provider-indicator.js"), "utf8"));
   await new Promise(done => setImmediate(done));
-  assert.ok(document.querySelectorAll("[data-ai-provider]").every(node => !node.hidden));
+  assert.ok([...document.querySelectorAll("[data-ai-provider]")].every(node => !node.hidden));
   ui.context.window.morrowAiIndicator.paint({ authMode: "api_key" });
-  assert.ok(document.querySelectorAll("[data-ai-provider]").every(node => node.hidden));
+  assert.ok([...document.querySelectorAll("[data-ai-provider]")].every(node => node.hidden));
   console.log("chatgpt-ui-ok: settings mode/login/cancel/manual callback/consent/models/save/test/logout and Features/CLI using synthetic DOM; no browser/native/live validation");
 }
 if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });

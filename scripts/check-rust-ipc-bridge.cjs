@@ -72,8 +72,8 @@ async function main() {
   });
 
   const morrow = methods(renderer, ["invoke", "on"]);
-  const aiSetup = methods(preload("host/setup-preload.js", "aiSetup"));
-  const receiptPdf = methods(preload("host/receipt-pdf-preview-preload.js", "receiptPdf"));
+  const aiSetup = methods(preload("scripts/fixtures/rust-parity/setup-preload.js", "aiSetup"));
+  const receiptPdf = methods(preload("scripts/fixtures/rust-parity/receipt-pdf-preview-preload.js", "receiptPdf"));
   for (const [label, entries] of Object.entries({ invoke: invokes, events, morrow, aiSetup, receiptPdf })) {
     equalEntries(label, rust[label], entries);
   }

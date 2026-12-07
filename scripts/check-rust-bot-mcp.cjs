@@ -8,9 +8,9 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { PassThrough } = require("node:stream");
-const adapter = require("../host/bot/mcp-client");
-const { CALL_PATH, HOST, PORT, ERRORS, MAX_RESPONSE_BYTES } = require("../host/bot/constants");
-const catalog = require("../host/bot/catalog");
+const adapter = require("./fixtures/rust-parity/bot/mcp-client");
+const { CALL_PATH, HOST, PORT, ERRORS, MAX_RESPONSE_BYTES } = require("./fixtures/rust-parity/bot/constants");
+const catalog = require("./fixtures/rust-parity/bot/catalog");
 
 const crate = path.resolve(__dirname, "../rust/bot-mcp-parity");
 const target = path.join(crate, "target");

@@ -1,187 +1,34 @@
 {
   "name": "morrow-mail",
-  "version": "2.0.0",
-  "description": "Morrow Mail. Open-source Electron mail client for Windows and macOS. Connect your own accounts, read and send mail, and install from GitHub Releases.",
-  "main": "host/main.js",
+  "version": "2.1.0",
+  "description": "Morrow Mail. Open-source native Rust mail client for Windows and macOS. Connect your own accounts, read and send mail, and install from GitHub Releases.",
   "private": true,
   "author": "Leo Ho",
   "license": "Apache-2.0",
   "scripts": {
     "prestart": "node scripts/check-boot-path/feature-catalog.js",
     "start": "node scripts/start-rust.js",
-    "start:electron": "electron .",
     "check": "node scripts/check-boot-path.js",
-    "pretest:timeline": "node scripts/check-boot-path/feature-catalog.js",
-    "test:timeline": "node scripts/timeline.test.js",
     "bot:call": "node scripts/morrow-bot-call.js",
     "mcp": "node scripts/morrow-mcp.js",
     "mcp:bundle": "node scripts/bundle-mcp.js",
-    "test:mcp": "node scripts/check-mcp.js",
     "postinstall": "node scripts/check-boot-path/feature-catalog.js && node scripts/bundle-motion.js && node scripts/bundle-pdf.js && node scripts/bundle-notices.js && node scripts/bundle-mcp.js",
     "motion:bundle": "node scripts/bundle-motion.js",
     "pdf:bundle": "node scripts/bundle-pdf.js",
-    "pack:electron": "electron-builder --dir",
-    "pack:calendar-rust": "node scripts/pack-calendar-rust.js",
-    "dist:electron": "electron-builder",
     "dist:mac": "node scripts/pack-native-macos.js",
-    "dist:electron:mac": "electron-builder --mac dir zip",
-    "predist:electron:win": "node scripts/stage-rust-helpers-windows.js",
     "dist:win": "node scripts/pack-native-windows.js",
-    "dist:electron:win": "electron-builder --win nsis portable --x64",
-    "dist:unsigned": "node scripts/pack-native-macos.js",
-    "publish:github": "electron-builder --publish always"
+    "dist:unsigned": "node scripts/pack-native-macos.js"
   },
   "dependencies": {
-    "@ui-sdk/core": "0.1.0-beta.23",
-    "@ui-sdk/web": "0.1.0-beta.23",
-    "@zone-eu/mailsplit": "5.4.21",
     "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1",
-    "better-sqlite3": "^12.11.1",
-    "electron-updater": "^6.3.9",
-    "htmlparser2": "10.1.0",
-    "iconv-lite": "^0.7.3",
-    "imapflow": "^2.5.0",
-    "jose": "^6.2.13",
-    "libmime": "5.4.8",
-    "mailauth": "8.0.6",
-    "mailparser": "^3.9.39",
-    "motion": "^14.3.0",
-    "nodemailer": "^10.1.1",
-    "sql.js": "^1.15.0"
+    "motion": "^14.3.0"
   },
   "devDependencies": {
-    "electron": "^33.4.11",
-    "electron-builder": "^25.1.8",
     "esbuild": "^0.28.2",
+    "js-yaml": "^4.1.0",
     "jsdom": "^26.1.0",
     "pdfjs-dist": "4.10.38",
     "pe-library": "^1.0.1",
     "resedit": "^2.0.3"
-  },
-  "build": {
-    "appId": "com.coke1120.morrow-mail",
-    "productName": "Morrow Mail",
-    "protocols": [{
-      "name": "Morrow Mail local message",
-      "schemes": ["morrow-message"],
-      "role": "Viewer"
-    }],
-    "copyright": "Copyright (c) 2026 Leo Ho / HWL-HK",
-    "directories": {
-      "output": "dist",
-      "buildResources": "build"
-    },
-    "files": [
-      "host/**/*",
-      "renderer/**/*",
-      "shared/**/*",
-      "package.json",
-      "LICENSE",
-      "LICENSE-MIT",
-      "NOTICE",
-      "THIRD_PARTY_NOTICES.md",
-      "!host/**/*.test.js",
-      "!**/*.map",
-      "!node_modules/motion/**",
-      "!node_modules/framer-motion/**",
-      "!node_modules/motion-dom/**",
-      "!node_modules/motion-utils/**"
-    ],
-    "extraResources": [
-      {
-        "from": "node_modules/electron/dist/LICENSE",
-        "to": "licenses/LICENSE.electron.txt"
-      },
-      {
-        "from": "node_modules/electron/dist/LICENSES.chromium.html",
-        "to": "licenses/LICENSES.chromium.html"
-      },
-      {
-        "from": "resources/",
-        "to": ".",
-        "filter": [
-          "**/*",
-          "!**/.gitkeep"
-        ]
-      },
-      {
-        "from": "build/icon.png",
-        "to": "icon.png"
-      },
-      {
-        "from": "build/icon.ico",
-        "to": "icon.ico"
-      }
-    ],
-    "beforePack": "./scripts/check-boot-path/feature-catalog.js",
-    "afterPack": "./scripts/after-pack.js",
-    "asar": true,
-    "asarUnpack": [
-      "**/node_modules/better-sqlite3/**"
-    ],
-    "detectUpdateChannel": false,
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "Coke1120",
-        "repo": "Morrow-Mail",
-        "private": false,
-        "releaseType": "release"
-      }
-    ],
-    "mac": {
-      "category": "public.app-category.productivity",
-      "target": [
-        "dir",
-        "zip"
-      ],
-      "icon": "build/icon.icns",
-      "sign": "./scripts/sign-macos.js",
-      "notarize": false,
-      "hardenedRuntime": false,
-      "gatekeeperAssess": false,
-      "artifactName": "Morrow-Mail-${arch}-mac.${ext}",
-      "extendInfo": {
-        "CFBundleDisplayName": "Morrow Mail",
-        "CFBundleName": "Morrow Mail"
-      }
-    },
-    "win": {
-      "icon": "build/icon.ico",
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "signAndEditExecutable": false
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico",
-      "artifactName": "Morrow-Mail-Setup.${ext}"
-    },
-    "portable": {
-      "artifactName": "Morrow-Mail.${ext}"
-    },
-    "linux": {
-      "icon": "build/icon.png",
-      "target": [
-        "AppImage"
-      ],
-      "category": "Office"
-    }
   }
 }

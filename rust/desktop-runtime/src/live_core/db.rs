@@ -1,8 +1,15 @@
-use std::{collections::HashSet, fmt::Write as _, io, path::Path};
+use std::{
+    collections::HashSet,
+    fmt::Write as _,
+    fs, io,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, UNIX_EPOCH},
+};
 
 use morrow_ipc_dispatcher::domain::{self, BotAccountEntry};
 use morrow_receipt_pdf::document;
-use morrow_sqlite_fts::{build_query, fts5_phrase, inspect_terms, Search, SortField};
+use morrow_sqlite_fts::{build_query, Search, SortField};
 use rusqlite::{
     functions::FunctionFlags, params, params_from_iter, Connection, OpenFlags, OptionalExtension,
     Row,
@@ -15,11 +22,337 @@ use crate::zip_directory;
 
 use super::{error_envelope, PlatformEffects, MAIL_DB, TEMPLATES_DB};
 
-pub fn check_db_sidecars(
-    effects: &dyn PlatformEffects,
+const READONLY_BUSY_TIMEOUT_MS: u64 = 2_500;
+const READONLY_CACHE_SIZE_KIB: i64 = -16_384;
+const STATEMENT_CACHE_CAPACITY: usize = 64;
+const LIST_COUNT_CACHE_CAPACITY: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified_ns: Option<u128>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    nlink: u64,
+}
+
+fn file_fingerprint(path: &Path) -> io::Result<FileFingerprint> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Database path must be a regular file without symlinks",
+        ));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Database path must not have extra hard links",
+        ));
+    }
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Ok(FileFingerprint {
+        len: meta.len(),
+        modified_ns,
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(&meta),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
+        #[cfg(unix)]
+        nlink: std::os::unix::fs::MetadataExt::nlink(&meta),
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ListCountScope {
+    Primary {
+        boxes_json: String,
+        filter_unread: bool,
+    },
+    Folder {
+        account_id: String,
+        folder_id: String,
+        filter_unread: bool,
+    },
+}
+
+pub(crate) struct CachedDb {
+    pub(crate) conn: Connection,
+    fingerprint: FileFingerprint,
+    data_version: i64,
+    count_cache: Vec<(ListCountScope, i64)>,
+}
+
+impl CachedDb {
+    fn lookup_count(&self, scope: &ListCountScope) -> Option<i64> {
+        self.count_cache
+            .iter()
+            .find_map(|(k, v)| (k == scope).then_some(*v))
+    }
+
+    fn insert_count(&mut self, scope: ListCountScope, total: i64) {
+        if let Some((_, existing)) = self.count_cache.iter_mut().find(|(k, _)| k == &scope) {
+            *existing = total;
+            return;
+        }
+        if self.count_cache.len() >= LIST_COUNT_CACHE_CAPACITY {
+            self.count_cache.remove(0);
+        }
+        self.count_cache.push((scope, total));
+    }
+
+    fn refresh_data_version(&mut self) -> Result<(), ()> {
+        let dv: i64 = self
+            .conn
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(|_| ())?;
+        if dv != self.data_version {
+            self.count_cache.clear();
+            self.data_version = dv;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct DbCache {
+    mail: Option<CachedDb>,
+    templates: Option<CachedDb>,
+}
+
+impl DbCache {
+    pub fn close_all(&mut self) {
+        self.mail = None;
+        self.templates = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_mail(&self) -> bool {
+        self.mail.is_some()
+    }
+
+    fn ensure_slot_once<'a>(
+        slot: &'a mut Option<CachedDb>,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        directory: &Path,
+        filename: &str,
+        register_functions: bool,
+    ) -> Result<&'a mut CachedDb, (Value, bool)> {
+        if let Err((err, transient)) = check_db_sidecars_with_opener(open_file, directory, filename)
+        {
+            *slot = None;
+            return Err((err, transient));
+        }
+        let Ok(fp) = file_fingerprint(&directory.join(filename)) else {
+            *slot = None;
+            let db =
+                open_readonly_db_after_sidecar_check_with_opener(open_file, directory, filename)?;
+            drop(db);
+            return Err((
+                error_envelope("mail_db", "Synthetic database is unavailable."),
+                false,
+            ));
+        };
+        let hit = match slot.as_mut() {
+            Some(cached) if cached.fingerprint == fp => cached.refresh_data_version().is_ok(),
+            _ => false,
+        };
+        if !hit {
+            *slot = None;
+            let db =
+                open_readonly_db_after_sidecar_check_with_opener(open_file, directory, filename)?;
+            if register_functions {
+                register_sqlite_functions(&db).map_err(|_| {
+                    (
+                        error_envelope("mail_db", "Synthetic mailbox functions failed."),
+                        false,
+                    )
+                })?;
+            }
+            let dv = db
+                .pragma_query_value(None, "data_version", |row| row.get(0))
+                .unwrap_or(0);
+            *slot = Some(CachedDb {
+                conn: db,
+                fingerprint: fp,
+                data_version: dv,
+                count_cache: Vec::new(),
+            });
+        }
+        Ok(slot.as_mut().expect("cached database slot populated"))
+    }
+
+    fn ensure_slot_with_opener<'a>(
+        slot: &'a mut Option<CachedDb>,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: Option<&AtomicUsize>,
+        directory: &Path,
+        filename: &str,
+        register_functions: bool,
+    ) -> Result<&'a mut CachedDb, Value> {
+        const MAX_SPOKE_RETRY_ATTEMPTS: usize = 25;
+        let is_active = || active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0);
+        let mut saw_active = is_active();
+        let mut attempt = 0usize;
+        loop {
+            match Self::ensure_slot_once(slot, open_file, directory, filename, register_functions) {
+                Ok(_) => return Ok(slot.as_mut().expect("cached database slot populated")),
+                Err((err, true)) => {
+                    let active_now = is_active();
+                    if active_now && attempt + 1 < MAX_SPOKE_RETRY_ATTEMPTS {
+                        saw_active = true;
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    } else if saw_active && !active_now {
+                        saw_active = false;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err((err, false)) => return Err(err),
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_mail_db<T>(
+        &mut self,
+        effects: &dyn PlatformEffects,
+        directory: &Path,
+        f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.mail,
+            &open_file,
+            None,
+            directory,
+            MAIL_DB,
+            true,
+        )?;
+        f(cached)
+    }
+
+    pub(crate) fn with_mail_db_shared<T>(
+        &mut self,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: &AtomicUsize,
+        directory: &Path,
+        f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.mail,
+            open_file,
+            Some(active_spokes),
+            directory,
+            MAIL_DB,
+            true,
+        )?;
+        f(cached)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_optional_mail_db<T>(
+        &mut self,
+        effects: &dyn PlatformEffects,
+        directory: &Path,
+        f: impl FnOnce(Option<&mut CachedDb>) -> T,
+    ) -> T {
+        let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.mail,
+            &open_file,
+            None,
+            directory,
+            MAIL_DB,
+            true,
+        )
+        .ok();
+        f(cached)
+    }
+
+    pub(crate) fn with_optional_mail_db_shared<T>(
+        &mut self,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: &AtomicUsize,
+        directory: &Path,
+        f: impl FnOnce(Option<&mut CachedDb>) -> T,
+    ) -> T {
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.mail,
+            open_file,
+            Some(active_spokes),
+            directory,
+            MAIL_DB,
+            true,
+        )
+        .ok();
+        f(cached)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_templates_db<T>(
+        &mut self,
+        effects: &dyn PlatformEffects,
+        directory: &Path,
+        f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.templates,
+            &open_file,
+            None,
+            directory,
+            TEMPLATES_DB,
+            false,
+        )?;
+        f(cached)
+    }
+
+    pub(crate) fn with_templates_db_shared<T>(
+        &mut self,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: &AtomicUsize,
+        directory: &Path,
+        f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let cached = Self::ensure_slot_with_opener(
+            &mut self.templates,
+            open_file,
+            Some(active_spokes),
+            directory,
+            TEMPLATES_DB,
+            false,
+        )?;
+        f(cached)
+    }
+}
+
+fn is_sharing_violation(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(32)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn check_db_sidecars_with_opener(
+    open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
     directory: &Path,
     db_name: &str,
-) -> Result<(), Value> {
+) -> Result<(), (Value, bool)> {
     for (suffix, journal) in [
         (".journal", true),
         (".journal.pending", true),
@@ -29,24 +362,141 @@ pub fn check_db_sidecars(
         ("-wal", false),
         ("-shm", false),
     ] {
-        match effects.open_regular_profile_file(directory, &format!("{db_name}{suffix}")) {
+        match open_file(directory, &format!("{db_name}{suffix}")) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Ok(file) if journal && file.metadata().is_ok_and(|m| m.len() == 0) => {}
             Ok(_) if journal => {
-                return Err(error_envelope(
-                    "mail_journal",
-                    "The mail journal needs replay before the mailbox can be read.",
+                return Err((
+                    error_envelope(
+                        "mail_journal",
+                        "The mail journal needs replay before the mailbox can be read.",
+                    ),
+                    false,
+                ));
+            }
+            Ok(_) if suffix == "-journal" => {
+                return Err((
+                    error_envelope(
+                        "mail_sidecar",
+                        "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                    ),
+                    true,
+                ));
+            }
+            Err(err) if suffix == "-journal" && is_sharing_violation(&err) => {
+                return Err((
+                    error_envelope(
+                        "mail_sidecar",
+                        "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                    ),
+                    true,
                 ));
             }
             _ => {
-                return Err(error_envelope(
-                    "mail_sidecar",
-                    "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                return Err((
+                    error_envelope(
+                        "mail_sidecar",
+                        "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                    ),
+                    false,
                 ));
             }
         }
     }
     Ok(())
+}
+
+pub fn check_db_sidecars(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    db_name: &str,
+) -> Result<(), Value> {
+    let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+    check_db_sidecars_with_opener(&open_file, directory, db_name).map_err(|(err, _)| err)
+}
+
+fn open_readonly_db_after_sidecar_check_with_opener(
+    open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+    directory: &Path,
+    filename: &str,
+) -> Result<Connection, (Value, bool)> {
+    let db_path = directory.join(filename);
+    let file = open_file(directory, filename).map_err(|err| {
+        let transient = is_sharing_violation(&err);
+        let code = if filename == TEMPLATES_DB && err.kind() == io::ErrorKind::NotFound {
+            "mail_not_ready"
+        } else {
+            "mail_db"
+        };
+        let message = if code == "mail_not_ready" {
+            "Local mail is still opening. Try again when the mailbox is ready."
+        } else {
+            "Synthetic database is unavailable."
+        };
+        (error_envelope(code, message), transient)
+    })?;
+    drop(file);
+    let _ = &db_path;
+    let canon_dir =
+        super::updater::strip_windows_verbatim(fs::canonicalize(directory).map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database is unavailable."),
+                false,
+            )
+        })?);
+    let canon_db_path = canon_dir.join(filename);
+    let db = Connection::open_with_flags(
+        &canon_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| {
+        (
+            error_envelope("mail_db", "Synthetic database could not be opened."),
+            false,
+        )
+    })?;
+    db.busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
+        .map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database configuration failed."),
+                false,
+            )
+        })?;
+    db.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database configuration failed."),
+                false,
+            )
+        })?;
+    db.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database configuration failed."),
+                false,
+            )
+        })?;
+    db.pragma_update(None, "cache_size", READONLY_CACHE_SIZE_KIB)
+        .map_err(|_| {
+            (
+                error_envelope("mail_db", "Synthetic database configuration failed."),
+                false,
+            )
+        })?;
+    db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    Ok(db)
+}
+
+fn open_readonly_db_after_sidecar_check(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    filename: &str,
+) -> Result<Connection, Value> {
+    let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+    open_readonly_db_after_sidecar_check_with_opener(&open_file, directory, filename)
+        .map_err(|(err, _)| err)
 }
 
 pub fn open_readonly_db(
@@ -55,33 +505,7 @@ pub fn open_readonly_db(
     filename: &str,
 ) -> Result<Connection, Value> {
     check_db_sidecars(effects, directory, filename)?;
-    let db_path = directory.join(filename);
-    let file = effects
-        .open_regular_profile_file(directory, filename)
-        .map_err(|err| {
-            let code = if filename == TEMPLATES_DB && err.kind() == io::ErrorKind::NotFound {
-                "mail_not_ready"
-            } else {
-                "mail_db"
-            };
-            let message = if code == "mail_not_ready" {
-                "Local mail is still opening. Try again when the mailbox is ready."
-            } else {
-                "Synthetic database is unavailable."
-            };
-            error_envelope(code, message)
-        })?;
-    drop(file);
-    let db = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|_| error_envelope("mail_db", "Synthetic database could not be opened."))?;
-    db.pragma_update(None, "temp_store", "MEMORY")
-        .map_err(|_| error_envelope("mail_db", "Synthetic database configuration failed."))?;
-    db.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| error_envelope("mail_db", "Synthetic database configuration failed."))?;
-    Ok(db)
+    open_readonly_db_after_sidecar_check(effects, directory, filename)
 }
 
 pub fn open_mail_db(effects: &dyn PlatformEffects, directory: &Path) -> Result<Connection, Value> {
@@ -221,7 +645,7 @@ pub fn read_full_email(
     email_id: &str,
 ) -> Result<Option<Value>, Value> {
     let mut stmt = db
-        .prepare(
+        .prepare_cached(
             "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
                     date_iso, unread, has_body, body_complete, body_warning, thread_id, snippet,
                     list_sort_ts, text_body, html_body, to_json, cc_json, bcc_json,
@@ -303,7 +727,7 @@ pub fn read_thread(
     thread_id: &str,
 ) -> Result<Vec<Value>, Value> {
     let mut stmt = db
-        .prepare(
+        .prepare_cached(
             "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
                     date_iso, unread, has_body, thread_id, snippet, list_sort_ts
              FROM main.messages
@@ -429,8 +853,8 @@ pub fn derive_db_local_link_proof(
     {
         return None;
     }
-    let row = db
-        .query_row(
+    let mut stmt = db
+        .prepare_cached(
             "SELECT m.folder_path, m.is_draft, m.draft_pending, m.body_complete, m.body_warning,
                     m.rfc_message_id, m.subject, m.text_body, m.html_body, f.well_known
              FROM main.messages m
@@ -438,22 +862,23 @@ pub fn derive_db_local_link_proof(
                ON f.account_id COLLATE BINARY = m.account_id
               AND f.path COLLATE BINARY = m.folder_path
              WHERE m.account_id COLLATE BINARY = ?1 AND m.id COLLATE BINARY = ?2",
-            params![account_id, message_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                ))
-            },
         )
+        .ok()?;
+    let row = stmt
+        .query_row(params![account_id, message_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })
         .ok()?;
     let (
         folder_path,
@@ -501,9 +926,14 @@ pub fn derive_db_local_link_proof(
 }
 
 pub fn handle_bot_get_access(effects: &dyn PlatformEffects, directory: &Path) -> Value {
-    let accounts = match open_mail_db(effects, directory) {
-        Ok(db) => db
-            .prepare("SELECT id, email, label FROM main.accounts ORDER BY id")
+    let db = open_mail_db(effects, directory).ok();
+    handle_bot_get_access_with_db(db.as_ref())
+}
+
+pub(crate) fn handle_bot_get_access_with_db(db: Option<&Connection>) -> Value {
+    let accounts = match db {
+        Some(db) => db
+            .prepare_cached("SELECT id, email, label FROM main.accounts ORDER BY id")
             .and_then(|mut stmt| {
                 stmt.query_map([], |row| {
                     Ok(BotAccountEntry {
@@ -515,7 +945,7 @@ pub fn handle_bot_get_access(effects: &dyn PlatformEffects, directory: &Path) ->
                 .collect::<rusqlite::Result<Vec<_>>>()
             })
             .unwrap_or_default(),
-        Err(_) => Vec::new(),
+        None => Vec::new(),
     };
     json!({ "value": { "success": true, "data": domain::bot_get_access_snapshot(accounts) } })
 }
@@ -526,14 +956,19 @@ pub fn handle_list_templates(
     payload: &Value,
 ) -> Result<Value, Value> {
     let db = open_readonly_db(effects, directory, TEMPLATES_DB)?;
+    handle_list_templates_with_db(&db, payload)
+}
+
+pub(crate) fn handle_list_templates_with_db(
+    db: &Connection,
+    payload: &Value,
+) -> Result<Value, Value> {
     let req = domain::parse_list_templates_request(payload).map_err(|err| json!(err))?;
     let account = req.account_id;
     let known: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.accounts WHERE id COLLATE BINARY = ?1)",
-            [account],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM main.accounts WHERE id COLLATE BINARY = ?1)")
+        .map_err(|_| error_envelope("mail_db", "Templates account query failed."))?
+        .query_row([account], |row| row.get(0))
         .map_err(|_| error_envelope("mail_db", "Templates account query failed."))?;
     if !known {
         return Err(error_envelope(
@@ -542,7 +977,7 @@ pub fn handle_list_templates(
         ));
     }
     let mut stmt = db
-        .prepare(
+        .prepare_cached(
             "SELECT id, name, subject, html_body FROM main.mail_templates
              WHERE account_id COLLATE BINARY = ?1 ORDER BY name COLLATE NOCASE, id",
         )
@@ -568,15 +1003,23 @@ pub fn handle_preview_attachment_data(
     seed: Option<&Value>,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let db = open_mail_db(effects, directory)?;
+    handle_preview_attachment_data_with_db(&db, seed, payload)
+}
+
+pub(crate) fn handle_preview_attachment_data_with_db(
+    db: &Connection,
+    seed: Option<&Value>,
+    payload: &Value,
+) -> Result<Value, Value> {
     let query =
         domain::parse_preview_attachment_request(seed, payload).map_err(|err| json!(err))?;
-    let db = open_mail_db(effects, directory)?;
     let has_table: bool = db
-        .query_row(
+        .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_list('zip_attachments') WHERE schema = 'main' AND type = 'table')",
-            [],
-            |row| row.get(0),
         )
+        .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?
+        .query_row([], |row| row.get(0))
         .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?;
     if !has_table {
         return Err(error_envelope(
@@ -584,8 +1027,8 @@ pub fn handle_preview_attachment_data(
             "That attachment is no longer available.",
         ));
     }
-    let bytes: Option<Vec<u8>> = db
-        .query_row(
+    let mut stmt = db
+        .prepare_cached(
             "SELECT CASE WHEN length(data) <= ?5 THEN data END FROM main.zip_attachments
              WHERE account_id COLLATE BINARY = ?1 AND email_id COLLATE BINARY = ?2
                AND attachment_id COLLATE BINARY = ?3
@@ -597,6 +1040,10 @@ pub fn handle_preview_attachment_data(
              GROUP BY attachment_id COLLATE BINARY
              HAVING count(*) = 1 AND typeof(data) = 'blob' AND filename <> ''
                AND (?4 IS NULL OR filename COLLATE BINARY = ?4)",
+        )
+        .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?;
+    let bytes: Option<Vec<u8>> = stmt
+        .query_row(
             params![
                 query.account_id,
                 query.email_id,
@@ -618,8 +1065,12 @@ pub fn handle_list_accounts(
     directory: &Path,
 ) -> Result<Value, Value> {
     let db = open_mail_db(effects, directory)?;
+    handle_list_accounts_with_db(&db)
+}
+
+pub(crate) fn handle_list_accounts_with_db(db: &Connection) -> Result<Value, Value> {
     let mut stmt = db
-        .prepare("SELECT id, email, label, profile FROM main.accounts ORDER BY id")
+        .prepare_cached("SELECT id, email, label, profile FROM main.accounts ORDER BY id")
         .map_err(|_| error_envelope("mail_db", "Accounts query failed."))?;
     let accounts = stmt
         .query_map([], |row| {
@@ -634,7 +1085,7 @@ pub fn handle_list_accounts(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| error_envelope("mail_db", "Accounts query failed."))?;
     let mut folder_stmt = db
-        .prepare(
+        .prepare_cached(
             "SELECT path, name, well_known FROM main.folders WHERE account_id COLLATE BINARY = ?1
              ORDER BY (path COLLATE BINARY = 'INBOX') DESC, path COLLATE BINARY",
         )
@@ -750,6 +1201,29 @@ pub fn handle_list_from_cache(
     directory: &Path,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let db = open_mail_db(effects, directory)?;
+    let mut cache = CachedDb {
+        conn: db,
+        fingerprint: FileFingerprint {
+            len: 0,
+            modified_ns: None,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            nlink: 1,
+        },
+        data_version: 0,
+        count_cache: Vec::new(),
+    };
+    handle_list_from_cache_with_db(&mut cache, payload)
+}
+
+pub(crate) fn handle_list_from_cache_with_db(
+    cached: &mut CachedDb,
+    payload: &Value,
+) -> Result<Value, Value> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct MailboxRef {
@@ -770,6 +1244,7 @@ pub fn handle_list_from_cache(
         sort_by: Option<String>,
         sort_direction: Option<String>,
         filter_unread: Option<bool>,
+        known_total: Option<i64>,
     }
     fn default_list_limit() -> u32 {
         200
@@ -783,12 +1258,8 @@ pub fn handle_list_from_cache(
             "Invalid cached mail page limit.",
         ));
     }
-    let db = open_mail_db(effects, directory)?;
-    let unread_clause = if query.filter_unread == Some(true) {
-        " AND unread = 1"
-    } else {
-        ""
-    };
+    let filter_unread = query.filter_unread == Some(true);
+    let unread_clause = if filter_unread { " AND unread = 1" } else { "" };
     let order_col = match query.sort_by.as_deref() {
         Some("sender") => "COALESCE(NULLIF(from_display_name, ''), from_addr, '') COLLATE NOCASE",
         Some("subject") => "COALESCE(subject, '') COLLATE NOCASE",
@@ -807,8 +1278,11 @@ pub fn handle_list_from_cache(
                 .filter(|b| !b.account_id.is_empty() && !b.path.is_empty())
                 .map(|b| (b.account_id, b.path))
                 .collect(),
-            None => db
-                .prepare("SELECT account_id, path FROM main.folders WHERE well_known = 'inbox'")
+            None => cached
+                .conn
+                .prepare_cached(
+                    "SELECT account_id, path FROM main.folders WHERE well_known = 'inbox'",
+                )
                 .map_err(|_| error_envelope("mail_db", "Folders query failed."))?
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -830,21 +1304,47 @@ pub fn handle_list_from_cache(
         let scope_sql = format!(
             "EXISTS (SELECT 1 FROM json_each(?1) j WHERE json_extract(j.value, '$.a') = account_id COLLATE BINARY AND json_extract(j.value, '$.p') = folder_path COLLATE BINARY){unread_clause}"
         );
-        let total: i64 = db
-            .query_row(
-                &format!("SELECT COUNT(*) FROM main.messages WHERE {scope_sql}"),
-                [&boxes_json],
-                |row| row.get(0),
-            )
-            .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
-        let mut stmt = db
-            .prepare(&format!(
-                "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                        date_iso, unread, has_body, thread_id, snippet, list_sort_ts
-                 FROM main.messages WHERE {scope_sql}
-                 ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
-                 LIMIT ?2 OFFSET ?3"
-            ))
+        let scope = ListCountScope::Primary {
+            boxes_json: boxes_json.clone(),
+            filter_unread,
+        };
+        let total = if query.offset > 0 {
+            if let Some(known) = query.known_total.filter(|&n| n >= 0) {
+                known
+            } else if let Some(cached_total) = cached.lookup_count(&scope) {
+                cached_total
+            } else {
+                let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {scope_sql}");
+                let computed: i64 = cached
+                    .conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|_| error_envelope("mail_db", "Message count failed."))?
+                    .query_row([&boxes_json], |row| row.get(0))
+                    .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+                cached.insert_count(scope, computed);
+                computed
+            }
+        } else {
+            let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {scope_sql}");
+            let computed: i64 = cached
+                .conn
+                .prepare_cached(&count_sql)
+                .map_err(|_| error_envelope("mail_db", "Message count failed."))?
+                .query_row([&boxes_json], |row| row.get(0))
+                .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+            cached.insert_count(scope, computed);
+            computed
+        };
+        let list_sql = format!(
+            "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                    date_iso, unread, has_body, thread_id, snippet, list_sort_ts
+             FROM main.messages WHERE {scope_sql}
+             ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
+             LIMIT ?2 OFFSET ?3"
+        );
+        let mut stmt = cached
+            .conn
+            .prepare_cached(&list_sql)
             .map_err(|_| error_envelope("mail_db", "Message list query failed."))?;
         let emails = stmt
             .query_map(
@@ -873,37 +1373,68 @@ pub fn handle_list_from_cache(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("unknown_folder", "Unknown synthetic folder"))?;
-    let known: bool = db
-        .query_row(
+    let known: bool = cached
+        .conn
+        .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2)",
-            params![account_id, folder_id],
-            |row| row.get(0),
         )
+        .map_err(|_| error_envelope("mail_db", "Folders query failed."))?
+        .query_row(params![account_id, folder_id], |row| row.get(0))
         .unwrap_or(false);
     if !known {
         return Err(error_envelope("unknown_folder", "Unknown synthetic folder"));
     }
 
-    let total: i64 = db
-        .query_row(
-            &format!(
+    let scope = ListCountScope::Folder {
+        account_id: account_id.to_owned(),
+        folder_id: folder_id.to_owned(),
+        filter_unread,
+    };
+    let total = if query.offset > 0 {
+        if let Some(known) = query.known_total.filter(|&n| n >= 0) {
+            known
+        } else if let Some(cached_total) = cached.lookup_count(&scope) {
+            cached_total
+        } else {
+            let count_sql = format!(
                 "SELECT COUNT(*) FROM main.messages
                  WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2{unread_clause}"
-            ),
-            params![account_id, folder_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+            );
+            let computed: i64 = cached
+                .conn
+                .prepare_cached(&count_sql)
+                .map_err(|_| error_envelope("mail_db", "Message count failed."))?
+                .query_row(params![account_id, folder_id], |row| row.get(0))
+                .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+            cached.insert_count(scope, computed);
+            computed
+        }
+    } else {
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM main.messages
+             WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2{unread_clause}"
+        );
+        let computed: i64 = cached
+            .conn
+            .prepare_cached(&count_sql)
+            .map_err(|_| error_envelope("mail_db", "Message count failed."))?
+            .query_row(params![account_id, folder_id], |row| row.get(0))
+            .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+        cached.insert_count(scope, computed);
+        computed
+    };
 
-    let mut stmt = db
-        .prepare(&format!(
-            "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                    date_iso, unread, has_body, thread_id, snippet, list_sort_ts
-             FROM main.messages
-             WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2{unread_clause}
-             ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
-             LIMIT ?3 OFFSET ?4"
-        ))
+    let list_sql = format!(
+        "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                date_iso, unread, has_body, thread_id, snippet, list_sort_ts
+         FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2{unread_clause}
+         ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
+         LIMIT ?3 OFFSET ?4"
+    );
+    let mut stmt = cached
+        .conn
+        .prepare_cached(&list_sql)
         .map_err(|_| error_envelope("mail_db", "Message list query failed."))?;
     let emails = stmt
         .query_map(
@@ -932,6 +1463,11 @@ pub fn handle_search(
     directory: &Path,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let db = open_mail_db(effects, directory)?;
+    handle_search_with_db(&db, payload)
+}
+
+pub(crate) fn handle_search_with_db(db: &Connection, payload: &Value) -> Result<Value, Value> {
     #[derive(Default, Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     struct SearchPayload {
@@ -952,15 +1488,13 @@ pub fn handle_search(
 
     let req = SearchPayload::deserialize(payload)
         .map_err(|_| error_envelope("search_invalid", "Invalid search request."))?;
-    let db = open_mail_db(effects, directory)?;
-
     if let Some(account_id) = req.account_id.as_deref().filter(|s| !s.is_empty()) {
         let exists: bool = db
-            .query_row(
+            .prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM main.accounts WHERE id COLLATE BINARY = ?1)",
-                [account_id],
-                |row| row.get(0),
             )
+            .map_err(|_| error_envelope("mail_db", "Search scope query failed."))?
+            .query_row([account_id], |row| row.get(0))
             .unwrap_or(false);
         if !exists {
             return Err(error_envelope(
@@ -977,11 +1511,11 @@ pub fn handle_search(
             ));
         };
         let exists: bool = db
-            .query_row(
+            .prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2)",
-                params![account_id, folder_id],
-                |row| row.get(0),
             )
+            .map_err(|_| error_envelope("mail_db", "Search scope query failed."))?
+            .query_row(params![account_id, folder_id], |row| row.get(0))
             .unwrap_or(false);
         if !exists {
             return Err(error_envelope(
@@ -993,9 +1527,6 @@ pub fn handle_search(
 
     let (date_from_iso, date_before_iso) =
         parse_date_bounds(req.date_from.as_deref(), req.date_through.as_deref())?;
-
-    let _inspected = inspect_terms(&req.query);
-    let _phrase = fts5_phrase(&req.query);
 
     let sort = req
         .sort_by
@@ -1035,33 +1566,40 @@ pub fn handle_search(
     else {
         return Ok(json!([]));
     };
-    let mut id_stmt = tx
-        .prepare(&planned.sql)
-        .map_err(|_| error_envelope("search_index", "Search query failed."))?;
-    let ids = id_stmt
-        .query_map(params_from_iter(&planned.bindings), |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(|_| error_envelope("search_index", "Search query failed."))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| error_envelope("search_index", "Search query failed."))?;
+    let ids = {
+        let mut id_stmt = tx
+            .prepare_cached(&planned.sql)
+            .map_err(|_| error_envelope("search_index", "Search query failed."))?;
+        let collected = id_stmt
+            .query_map(params_from_iter(&planned.bindings), |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| error_envelope("search_index", "Search query failed."))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| error_envelope("search_index", "Search query failed."))?;
+        collected
+    };
     if ids.is_empty() {
         return Ok(json!([]));
     }
 
-    let mut row_stmt = tx
-        .prepare(
-            "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                    date_iso, unread, has_body, thread_id, snippet, list_sort_ts
-             FROM main.messages WHERE id COLLATE BINARY = ?1",
-        )
-        .map_err(|_| error_envelope("mail_db", "Search projection failed."))?;
-    let mut rows = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Ok(item) = row_stmt.query_row([&id], map_summary_row) {
-            rows.push(item);
+    let rows = {
+        let mut row_stmt = tx
+            .prepare_cached(
+                "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                        date_iso, unread, has_body, thread_id, snippet, list_sort_ts
+                 FROM main.messages WHERE id COLLATE BINARY = ?1",
+            )
+            .map_err(|_| error_envelope("mail_db", "Search projection failed."))?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Ok(item) = row_stmt.query_row([&id], map_summary_row) {
+                out.push(item);
+            }
         }
-    }
+        out
+    };
+    drop(tx);
     Ok(json!(rows))
 }
 
@@ -1072,12 +1610,20 @@ pub fn handle_open_email(
     allow_thread: bool,
 ) -> Result<Value, Value> {
     let db = open_mail_db(effects, directory)?;
+    handle_open_email_with_db(&db, payload, allow_thread)
+}
+
+pub(crate) fn handle_open_email_with_db(
+    db: &Connection,
+    payload: &Value,
+    allow_thread: bool,
+) -> Result<Value, Value> {
     let email_id = payload["emailId"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("email-gone", "That message is no longer in the mailbox."))?;
     let account_id = payload["accountId"].as_str().filter(|s| !s.is_empty());
-    let mut email = read_full_email(&db, account_id, email_id)?.ok_or_else(|| {
+    let mut email = read_full_email(db, account_id, email_id)?.ok_or_else(|| {
         error_envelope("email-gone", "That message is no longer in this mailbox.")
     })?;
     if payload["cacheOnly"] == true
@@ -1091,7 +1637,7 @@ pub fn handle_open_email(
     if allow_thread && payload["includeThread"] != false {
         if let Some(thread_id) = email["threadId"].as_str().filter(|s| !s.is_empty()) {
             let acct = email["accountId"].as_str().unwrap_or_default();
-            members = read_thread(&db, acct, thread_id)?;
+            members = read_thread(db, acct, thread_id)?;
         }
     }
     Ok(json!({
@@ -1113,6 +1659,19 @@ pub fn handle_read_cached_body(
         ));
     }
     let db = open_mail_db(effects, directory)?;
+    handle_read_cached_body_with_db(&db, payload)
+}
+
+pub(crate) fn handle_read_cached_body_with_db(
+    db: &Connection,
+    payload: &Value,
+) -> Result<Value, Value> {
+    if payload.get("contextOwners").is_some() {
+        return Err(error_envelope(
+            "invalid_context",
+            "This reviewed message action is invalid. Close it and review the messages again.",
+        ));
+    }
     let account_id = payload["accountId"].as_str().filter(|s| !s.is_empty());
     let email_id = payload["emailId"].as_str().filter(|s| !s.is_empty());
     let (Some(account_id), Some(email_id)) = (account_id, email_id) else {
@@ -1121,7 +1680,7 @@ pub fn handle_read_cached_body(
             "That message is no longer in this mailbox.",
         ));
     };
-    let Some(email) = read_full_email(&db, Some(account_id), email_id)? else {
+    let Some(email) = read_full_email(db, Some(account_id), email_id)? else {
         return Err(error_envelope(
             "email-gone",
             "That message is no longer in this mailbox.",
@@ -1147,7 +1706,19 @@ pub fn handle_list_thread_messages(
         return Ok(json!([]));
     }
     let db = open_mail_db(effects, directory)?;
-    let members = read_thread(&db, account_id, thread_id)?;
+    handle_list_thread_messages_with_db(&db, payload)
+}
+
+pub(crate) fn handle_list_thread_messages_with_db(
+    db: &Connection,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let account_id = payload["accountId"].as_str().unwrap_or_default();
+    let thread_id = payload["threadId"].as_str().unwrap_or_default();
+    if account_id.is_empty() || thread_id.is_empty() {
+        return Ok(json!([]));
+    }
+    let members = read_thread(db, account_id, thread_id)?;
     Ok(json!(members))
 }
 
@@ -1156,15 +1727,22 @@ pub fn handle_search_sender(
     directory: &Path,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let db = open_mail_db(effects, directory)?;
+    handle_search_sender_with_db(&db, payload)
+}
+
+pub(crate) fn handle_search_sender_with_db(
+    db: &Connection,
+    payload: &Value,
+) -> Result<Value, Value> {
     let address = payload["address"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("invalid_sender", "Choose a sender address."))?
         .to_lowercase();
-    let db = open_mail_db(effects, directory)?;
     let mut stmt = db
-        .prepare(
+        .prepare_cached(
             "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
                     date_iso, unread, has_body, thread_id, snippet, list_sort_ts
              FROM main.messages
@@ -1182,9 +1760,30 @@ pub fn handle_search_sender(
     Ok(json!({ "rows": rows, "accounts": [], "resume": Value::Null }))
 }
 
+fn escape_like_pattern(needle: &str) -> String {
+    let mut out = String::with_capacity(needle.len() + 2);
+    out.push('%');
+    for ch in needle.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 pub fn handle_suggest_recipients(
     effects: &dyn PlatformEffects,
     directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let db = open_mail_db(effects, directory)?;
+    handle_suggest_recipients_with_db(&db, payload)
+}
+
+pub(crate) fn handle_suggest_recipients_with_db(
+    db: &Connection,
     payload: &Value,
 ) -> Result<Value, Value> {
     let needle = payload["query"]
@@ -1192,35 +1791,66 @@ pub fn handle_suggest_recipients(
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    let db = open_mail_db(effects, directory)?;
-    let mut stmt = db
-        .prepare(
-            "SELECT DISTINCT COALESCE(NULLIF(from_address, ''), from_addr, ''), from_display_name
-             FROM main.messages WHERE COALESCE(NULLIF(from_address, ''), from_addr, '') <> ''
-             LIMIT 200",
-        )
-        .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
     let mut suggestions = Vec::new();
     let mut seen = HashSet::new();
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })
-        .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
-    for (addr, name) in rows.flatten() {
-        let addr_lower = addr.to_lowercase();
-        let name_lower = name.as_deref().unwrap_or_default().to_lowercase();
-        if !needle.is_empty() && !addr_lower.contains(&needle) && !name_lower.contains(&needle) {
-            continue;
+    if needle.is_empty() {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT COALESCE(NULLIF(from_address, ''), from_addr, ''), from_display_name
+                 FROM main.messages
+                 WHERE COALESCE(NULLIF(from_address, ''), from_addr, '') <> ''
+                 ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC
+                 LIMIT 2000",
+            )
+            .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
+        for (addr, name) in rows.flatten() {
+            let addr_lower = addr.to_lowercase();
+            if seen.insert(addr_lower) {
+                suggestions.push(json!({
+                    "address": addr,
+                    "name": name.unwrap_or_default(),
+                }));
+            }
+            if suggestions.len() >= 20 {
+                break;
+            }
         }
-        if seen.insert(addr_lower) {
-            suggestions.push(json!({
-                "address": addr,
-                "name": name.unwrap_or_default(),
-            }));
-        }
-        if suggestions.len() >= 20 {
-            break;
+    } else {
+        let pattern = escape_like_pattern(&needle);
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT COALESCE(NULLIF(from_address, ''), from_addr, ''), from_display_name
+                 FROM main.messages
+                 WHERE COALESCE(NULLIF(from_address, ''), from_addr, '') <> ''
+                   AND (
+                     lower(COALESCE(NULLIF(from_address, ''), from_addr, '')) LIKE ?1 ESCAPE '\\'
+                     OR lower(COALESCE(from_display_name, '')) LIKE ?1 ESCAPE '\\'
+                   )
+                 ORDER BY +list_sort_ts DESC, +id COLLATE BINARY DESC
+                 LIMIT 2000",
+            )
+            .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
+        let rows = stmt
+            .query_map([&pattern], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
+        for (addr, name) in rows.flatten() {
+            let addr_lower = addr.to_lowercase();
+            if seen.insert(addr_lower) {
+                suggestions.push(json!({
+                    "address": addr,
+                    "name": name.unwrap_or_default(),
+                }));
+            }
+            if suggestions.len() >= 20 {
+                break;
+            }
         }
     }
     Ok(json!({ "suggestions": suggestions }))
@@ -1231,22 +1861,32 @@ pub fn handle_list_snoozed(
     directory: &Path,
     payload: &Value,
 ) -> Result<Value, Value> {
+    if payload["accountId"].as_str().is_none_or(str::is_empty) {
+        return Ok(json!({ "records": [] }));
+    }
+    let db = open_mail_db(effects, directory)?;
+    handle_list_snoozed_with_db(&db, payload)
+}
+
+pub(crate) fn handle_list_snoozed_with_db(
+    db: &Connection,
+    payload: &Value,
+) -> Result<Value, Value> {
     let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
         return Ok(json!({ "records": [] }));
     };
-    let db = open_mail_db(effects, directory)?;
     let has_snooze: bool = db
-        .query_row(
+        .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_list('snooze') WHERE schema = 'main' AND type = 'table')",
-            [],
-            |row| row.get(0),
         )
+        .map_err(|_| error_envelope("mail_db", "Snooze query failed."))?
+        .query_row([], |row| row.get(0))
         .unwrap_or(false);
     if !has_snooze {
         return Ok(json!({ "records": [] }));
     }
     let mut stmt = db
-        .prepare(
+        .prepare_cached(
             "SELECT thread_id, until_iso FROM main.snooze
              WHERE account_id COLLATE BINARY = ?1
                AND until_iso COLLATE BINARY > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')

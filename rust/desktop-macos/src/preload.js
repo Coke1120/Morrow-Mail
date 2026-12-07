@@ -1,6 +1,6 @@
 const mainEntry = "morrow://local/renderer/index.html";
 const rendererEntries = [mainEntry, ...["reader", "compose", "translate"].map(role => mainEntry + "?role=" + role)];
-const aiSetupEntry = "morrow://local/host/ai-setup.html";
+const aiSetupEntry = "morrow://local/renderer/ai-setup.html";
 const receiptEntry = "morrow://local/renderer/receipt-pdf-preview.html";
 const bridge = window.webkit.messageHandlers.morrow;
 

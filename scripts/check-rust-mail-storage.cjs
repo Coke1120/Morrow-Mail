@@ -4,8 +4,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
-const Database = require("better-sqlite3");
-const { Persistence } = require("../host/mail/persistence");
+const Database = require("./fixtures/rust-parity/sqlite-db");
+const { Persistence } = require("./fixtures/rust-parity/morrowj1");
 
 const crate = path.resolve(__dirname, "../rust/mail-storage");
 const rows = 10_000;

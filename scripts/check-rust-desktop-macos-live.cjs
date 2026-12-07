@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
-const { createLocalMessageLinks } = require("../host/local-message-link");
+const { createLocalMessageLinks } = require("./fixtures/rust-parity/local-message-link");
 
 assert.equal(process.platform, "darwin", "Run in a graphical macOS session");
 assert.equal(process.arch, "arm64", "Run on macOS ARM64 with native Node.js");
@@ -173,7 +173,7 @@ async function checkMacOsPreload() {
   offB();
   assert.deepEqual(refDoc.calls.filter(c => c.operation === "unsubscribe"), [{ operation: "unsubscribe", subscriptionId: 7 }]);
 
-  const setupDoc = loadMacOsPreload("morrow://local/host/ai-setup.html");
+  const setupDoc = loadMacOsPreload("morrow://local/renderer/ai-setup.html");
   assert.equal(setupDoc.window.morrow, undefined);
   assert.equal(setupDoc.window.receiptPdf, undefined);
   assert.ok(Object.isFrozen(setupDoc.window.aiSetup));
@@ -184,6 +184,10 @@ async function checkMacOsPreload() {
   ]) {
     assert.equal(typeof setupDoc.window.aiSetup[method], "function", `Missing window.aiSetup.${method}`);
   }
+  const legacySetupDoc = loadMacOsPreload("morrow://local/host/ai-setup.html");
+  assert.equal(legacySetupDoc.window.aiSetup, undefined);
+  assert.equal(legacySetupDoc.window.morrow, undefined);
+  assert.equal(legacySetupDoc.window.receiptPdf, undefined);
 }
 
 async function main() {
@@ -231,12 +235,12 @@ try {
   assert.equal(savedSettings.translateTargetLanguage, "ja");
 
   const shellState = JSON.parse(fs.readFileSync(path.join(profile, "window-state.json"), "utf8"));
-  assert.equal(shellState.width, 1040);
-  assert.equal(shellState.height, 710);
+  assert.equal(shellState.width, 860);
+  assert.equal(shellState.height, 560);
 
   const readerState = JSON.parse(fs.readFileSync(path.join(profile, "reader-window-state.json"), "utf8"));
-  assert.equal(readerState.width, 900);
-  assert.equal(readerState.height, 680);
+  assert.equal(readerState.width, 780);
+  assert.equal(readerState.height, 520);
 
   // Verify local-message-link.key minted by Rust SEC-03 sealing has strict 0o600 permissions and AEAD parity.
   const keyPath = path.join(profile, "local-message-link.key");
