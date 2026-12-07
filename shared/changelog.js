@@ -7,6 +7,11 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.1.0": [
+      "Speed up app startup, mail sync, and message list paging with cached database connections, pooled HTTP sessions, and parallel boot initialization.",
+      "Keep macOS and Windows scrolling and interactions responsive by moving slower background, network, and AI tasks off the UI thread and loading subwindow scripts by role.",
+      "Persist the private WebView2 profile on Windows, defer PDF preview rendering until needed, and remove legacy Electron runtime dependencies.",
+    ],
     "2.0.0": [
       "Switch the default desktop app on macOS ARM64 and Windows x64 to the native Rust runtime using system WebKit and WebView2.",
       "Store mailbox secrets natively via macOS Keychain and Windows DPAPI, alongside the native local MCP adapter and updated installer packages.",
