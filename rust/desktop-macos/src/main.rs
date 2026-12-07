@@ -760,7 +760,11 @@ mod tests {
         cb_tx.send(()).unwrap();
         let final_line = rx.recv().unwrap();
         let final_reply: Value = serde_json::from_str(final_line.trim()).unwrap();
-        assert_eq!(final_reply["value"], "1.0.0");
+        let expected_version: Value =
+            serde_json::from_str::<Value>(include_str!("../../../package.json")).unwrap()
+                ["version"]
+                .clone();
+        assert_eq!(final_reply["value"], expected_version);
         worker.join().unwrap();
     }
 }
