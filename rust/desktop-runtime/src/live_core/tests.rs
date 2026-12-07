@@ -670,3 +670,401 @@ fn app_get_version_matches_package_json() {
     );
     assert_eq!(reply["value"], expected_version);
 }
+
+#[test]
+fn cached_readonly_connection_releases_lock_and_close_hook_allows_replace() {
+    use std::time::Duration;
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    {
+        let setup = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        setup.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        let mut stmt = setup
+            .prepare(
+                "INSERT INTO messages VALUES (
+                   ?1, 'syn-1', 'INBOX', ?2, ?3, ?3, ?4,
+                   '2026-07-10T10:00:00Z', 'header', ?5, 1, 1, 1, '',
+                   'thr-1', 'Snippet', 'Body', '<p>Body</p>',
+                   '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, ?6, NULL
+                 )",
+            )
+            .unwrap();
+        for i in 0..25 {
+            stmt.execute(rusqlite::params![
+                format!("m-lock-{i}"),
+                format!("Lock Subject {i}"),
+                format!("lock-sender-{i}@example.invalid"),
+                format!("Lock Sender {i}"),
+                1_783_677_700_000i64 + i,
+                format!("<lock-{i}@example.invalid>")
+            ])
+            .unwrap();
+        }
+    }
+
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    assert!(!core.db_cache.has_cached_mail());
+
+    let list = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }
+        }),
+    );
+    assert_eq!(list["value"]["success"], true);
+    assert!(core.db_cache.has_cached_mail());
+
+    let opened = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1" }
+        }),
+    );
+    assert_eq!(opened["value"]["data"]["email"]["subject"], "Quarterly Invoice");
+
+    let searched = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:search",
+            "payload": { "query": "quarterly" }
+        }),
+    );
+    assert_eq!(searched["value"]["success"], true);
+
+    // Triggers early break at 20 suggestions; Rows/CachedStatement must reset to SQLITE_LOCK_NONE.
+    let suggested = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:suggestRecipients",
+            "payload": { "query": "" }
+        }),
+    );
+    assert_eq!(
+        suggested["value"]["data"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        20
+    );
+
+    // External writer with 0ms busy_timeout must acquire EXCLUSIVE lock immediately.
+    let writer = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    writer.busy_timeout(Duration::ZERO).unwrap();
+    writer
+        .execute_batch(
+            "BEGIN EXCLUSIVE;
+             UPDATE messages SET subject = 'Updated Subject' WHERE id = 'm-1';
+             COMMIT;",
+        )
+        .expect("cached read-only connection must hold SQLITE_LOCK_NONE when idle");
+    drop(writer);
+
+    // Cached connection observes external commit via data_version/fingerprint refresh.
+    let reopened = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1" }
+        }),
+    );
+    assert_eq!(reopened["value"]["data"]["email"]["subject"], "Updated Subject");
+
+    // Spoke dispatch & updater hooks proactively release cached handles.
+    let _ = core.reply(Window::Main, &json!({ "channel": "mail:listScheduled" }));
+    assert!(!core.db_cache.has_cached_mail());
+
+    // Re-open cache, then test explicit close_cached_db() + atomic file replacement.
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1" }
+        }),
+    );
+    assert!(core.db_cache.has_cached_mail());
+    core.close_cached_db();
+    assert!(!core.db_cache.has_cached_mail());
+
+    let replacement = dir.path().join("replacement.sqlite");
+    {
+        let next_db = Connection::open(&replacement).unwrap();
+        next_db
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+                 INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Replaced', 'custom');
+                 CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+                 INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+                 CREATE TABLE messages (
+                   id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+                   from_addr TEXT, from_address TEXT, from_display_name TEXT,
+                   date_iso TEXT, date_source TEXT, list_sort_ts INTEGER, unread INTEGER,
+                   has_body INTEGER, body_complete INTEGER, body_warning TEXT,
+                   thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
+                   to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
+                   is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+                 );
+                 INSERT INTO messages VALUES (
+                   'm-1', 'syn-1', 'INBOX', 'Replaced Snapshot', 's@example.invalid', 's@example.invalid', 'Bob',
+                   '2026-07-11T10:00:00Z', 'header', 1783677800000, 1, 1, 1, '',
+                   'thr-2', 'Replaced', 'Body', '<p>Body</p>',
+                   '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL
+                 );",
+            )
+            .unwrap();
+    }
+    std::fs::rename(&replacement, dir.path().join(MAIL_DB)).unwrap();
+
+    let after_replace = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1" }
+        }),
+    );
+    assert_eq!(
+        after_replace["value"]["data"]["email"]["subject"],
+        "Replaced Snapshot"
+    );
+
+    let _ = core.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+    assert!(!core.db_cache.has_cached_mail());
+}
+
+#[test]
+fn cached_readonly_connection_drops_on_sidecar_and_rejects_links() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let ok_list = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }
+        }),
+    );
+    assert_eq!(ok_list["value"]["success"], true);
+    assert!(core.db_cache.has_cached_mail());
+
+    std::fs::write(dir.path().join("mail.sqlite-wal"), b"wal").unwrap();
+    let blocked = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }
+        }),
+    );
+    assert_eq!(blocked["value"]["success"], false);
+    assert_eq!(blocked["value"]["error"]["code"], "mail_sidecar");
+    assert!(!core.db_cache.has_cached_mail());
+
+    std::fs::remove_file(dir.path().join("mail.sqlite-wal")).unwrap();
+    let recovered = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1" }
+        }),
+    );
+    assert_eq!(recovered["value"]["success"], true);
+    assert!(core.db_cache.has_cached_mail());
+
+    #[cfg(unix)]
+    {
+        let alias = dir.path().join("alias.sqlite");
+        std::fs::hard_link(dir.path().join(MAIL_DB), &alias).unwrap();
+        let hardlinked = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:openEmail",
+                "payload": { "accountId": "syn-1", "emailId": "m-1" }
+            }),
+        );
+        assert_eq!(hardlinked["value"]["success"], false);
+        assert_eq!(hardlinked["value"]["error"]["code"], "mail_db");
+        assert!(!core.db_cache.has_cached_mail());
+        std::fs::remove_file(&alias).unwrap();
+    }
+}
+
+#[test]
+fn list_from_cache_paging_reuses_count_and_invalidates_on_external_write() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    {
+        let setup = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let mut stmt = setup
+            .prepare(
+                "INSERT INTO messages VALUES (
+                   ?1, 'syn-1', 'INBOX', ?2, 's@example.invalid', 's@example.invalid', 'S',
+                   '2026-07-10T10:00:00Z', 'header', ?3, 1, 1, 1, '',
+                   'thr-1', 'Snippet', 'Body', '<p>Body</p>',
+                   '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, ?4, NULL
+                 )",
+            )
+            .unwrap();
+        for i in 0..24 {
+            stmt.execute(rusqlite::params![
+                format!("m-page-{i}"),
+                format!("Page Subject {i}"),
+                1_783_677_700_000i64 + i,
+                format!("<page-{i}@example.invalid>")
+            ])
+            .unwrap();
+        }
+    }
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let p0 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }
+        }),
+    );
+    assert_eq!(p0["value"]["data"]["total"], 25);
+    assert_eq!(p0["value"]["data"]["hasMoreInCache"], true);
+
+    let p1 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 10 }
+        }),
+    );
+    assert_eq!(p1["value"]["data"]["total"], 25);
+    assert_eq!(p1["value"]["data"]["emails"].as_array().unwrap().len(), 10);
+    assert_eq!(p1["value"]["data"]["hasMoreInCache"], true);
+
+    let p2 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "syn-1",
+                "folderId": "INBOX",
+                "limit": 10,
+                "offset": 20,
+                "knownTotal": 25
+            }
+        }),
+    );
+    assert_eq!(p2["value"]["data"]["total"], 25);
+    assert_eq!(p2["value"]["data"]["emails"].as_array().unwrap().len(), 5);
+    assert_eq!(p2["value"]["data"]["hasMoreInCache"], false);
+
+    // Explicit knownTotal on offset > 0 skips SELECT COUNT(*) (verifiable via sentinel value).
+    let skipped = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "syn-1",
+                "folderId": "INBOX",
+                "limit": 10,
+                "offset": 10,
+                "knownTotal": 99
+            }
+        }),
+    );
+    assert_eq!(skipped["value"]["data"]["total"], 99);
+
+    // External insert increments data_version and invalidates cached count.
+    let writer = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    writer
+        .execute(
+            "INSERT INTO messages VALUES (
+               'm-extra', 'syn-1', 'INBOX', 'Extra', 's@example.invalid', 's@example.invalid', 'S',
+               '2026-07-10T10:00:00Z', 'header', 1783677800000, 1, 1, 1, '',
+               'thr-1', 'Snippet', 'Body', '<p>Body</p>',
+               '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<extra@example.invalid>', NULL
+             )",
+            [],
+        )
+        .unwrap();
+    drop(writer);
+
+    let after_insert = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 10 }
+        }),
+    );
+    assert_eq!(after_insert["value"]["data"]["total"], 26);
+}
+
+#[test]
+fn suggest_recipients_finds_matches_past_200_senders_and_escapes_wildcards() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    {
+        let setup = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let mut stmt = setup
+            .prepare(
+                "INSERT INTO messages VALUES (
+                   ?1, 'syn-1', 'INBOX', 'Subj', ?2, ?2, ?3,
+                   '2026-07-10T10:00:00Z', 'header', ?4, 1, 1, 1, '',
+                   'thr-1', 'Snippet', 'Body', '<p>Body</p>',
+                   '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, ?5, NULL
+                 )",
+            )
+            .unwrap();
+        stmt.execute(rusqlite::params![
+            "m-vip-old",
+            "vip-late@example.invalid",
+            "VIP %_Contact",
+            1_700_000_000_000i64,
+            "<vip-old@example.invalid>"
+        ])
+        .unwrap();
+        for i in 0..250 {
+            stmt.execute(rusqlite::params![
+                format!("m-s-{i:03}"),
+                format!("sender-{i:03}@example.invalid"),
+                format!("Sender {i:03}"),
+                1_750_000_000_000i64 + i,
+                format!("<s-{i}@example.invalid>")
+            ])
+            .unwrap();
+        }
+    }
+    let mut core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let vip = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:suggestRecipients",
+            "payload": { "query": "vip-late" }
+        }),
+    );
+    let vip_rows = vip["value"]["data"]["suggestions"].as_array().unwrap();
+    assert_eq!(vip_rows.len(), 1);
+    assert_eq!(vip_rows[0]["address"], "vip-late@example.invalid");
+
+    let escaped = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:suggestRecipients",
+            "payload": { "query": "%_Contact" }
+        }),
+    );
+    let escaped_rows = escaped["value"]["data"]["suggestions"].as_array().unwrap();
+    assert_eq!(escaped_rows.len(), 1);
+    assert_eq!(escaped_rows[0]["address"], "vip-late@example.invalid");
+
+    let recent = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:suggestRecipients",
+            "payload": { "query": "" }
+        }),
+    );
+    let recent_rows = recent["value"]["data"]["suggestions"].as_array().unwrap();
+    assert_eq!(recent_rows.len(), 20);
+    assert_eq!(recent_rows[0]["address"], "sender@example.invalid");
+    assert_eq!(recent_rows[1]["address"], "sender-249@example.invalid");
+}
