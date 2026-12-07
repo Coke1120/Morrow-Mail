@@ -3563,17 +3563,9 @@ const cliDocs = squashCliDoc([
   fs.readFileSync(path.join(root, "docs/BOT_BRIDGE.md"), "utf8"),
   fs.readFileSync(path.join(root, "scripts/morrow-bot-call.js"), "utf8"),
 ].join("\n"));
-const RETIRED_CLI_COMMANDS = new Set([
-  "npm run start:electron",
-  "npm run pack:electron",
-  "npm run dist:electron",
-  "npm run dist:electron:win",
-  "npm run dist:electron:mac",
-  "npm run publish:github",
-]);
 for (const row of cliRows) {
   const command = row.command;
-  if (RETIRED_CLI_COMMANDS.has(command) || command.startsWith("MORROW_ASAR=")) continue;
+  assert.ok(!command.includes("electron") && !command.startsWith("MORROW_ASAR=") && command !== "npm run publish:github", `Retired Electron/ASAR CLI command must be removed: ${command}`);
   if (cliDocs.includes(command)) continue;
   const npmRun = /^npm run ([^\s]+)$/.exec(command);
   if (npmRun) {

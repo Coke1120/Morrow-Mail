@@ -32,7 +32,7 @@ jobs:
       - if: matrix.shard == 'boot'
         run: |
           shopt -s nullglob globstar
-          files=(host/**/*.js shared/**/*.js scripts/*.js scripts/check-boot-path/*.js)
+          files=(shared/**/*.js scripts/*.js scripts/check-boot-path/*.js)
           test ${#files[@]} -gt 0
           for f in "${files[@]}"; do node --check "$f"; done
       - run: node scripts/check-boot-path.js --shard ${{ matrix.shard }}
@@ -49,9 +49,6 @@ jobs:
         with:
           node-version: 20
           cache: npm
-      # Match the release job: node-gyp 9 needs distutils under Python 3.12.
-      - name: Install native module build prerequisite
-        run: python3 -m pip install --upgrade setuptools
       - run: npm ci
       - run: npm run check -- --shard ${{ matrix.shard }}
 

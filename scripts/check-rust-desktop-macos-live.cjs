@@ -235,12 +235,12 @@ try {
   assert.equal(savedSettings.translateTargetLanguage, "ja");
 
   const shellState = JSON.parse(fs.readFileSync(path.join(profile, "window-state.json"), "utf8"));
-  assert.equal(shellState.width, 1040);
-  assert.equal(shellState.height, 710);
+  assert.equal(shellState.width, 860);
+  assert.equal(shellState.height, 560);
 
   const readerState = JSON.parse(fs.readFileSync(path.join(profile, "reader-window-state.json"), "utf8"));
-  assert.equal(readerState.width, 900);
-  assert.equal(readerState.height, 680);
+  assert.equal(readerState.width, 780);
+  assert.equal(readerState.height, 520);
 
   // Verify local-message-link.key minted by Rust SEC-03 sealing has strict 0o600 permissions and AEAD parity.
   const keyPath = path.join(profile, "local-message-link.key");

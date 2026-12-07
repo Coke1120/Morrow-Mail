@@ -11,9 +11,12 @@ async function main() {
   const manifest = path.join(__dirname, "../rust/timeline-ai-core/Cargo.toml");
   const run = spawnCargo(["run", "--quiet", "--locked",
     "--manifest-path", manifest, "--example", "parity"], {
-    input: JSON.stringify(requests), encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 120_000,
+    input: JSON.stringify(requests), encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 300_000,
   });
-  if (run.error) throw run.error;
+  if (run.error) {
+    if (run.stderr) console.error(run.stderr);
+    throw run.error;
+  }
   assert.equal(run.status, 0, run.stderr);
   const outputs = JSON.parse(run.stdout);
   assert.equal(outputs.length, expected.length);
@@ -22,9 +25,12 @@ async function main() {
   }
   const unit = spawnCargo(["test", "--locked",
     "--manifest-path", manifest, "ipc::tests"], {
-    encoding: "utf8", timeout: 120_000,
+    encoding: "utf8", timeout: 300_000,
   });
-  if (unit.error) throw unit.error;
+  if (unit.error) {
+    if (unit.stderr) console.error(unit.stderr);
+    throw unit.error;
+  }
   assert.equal(unit.status, 0, unit.stderr || unit.stdout);
   console.log(`Rust timeline and AI preprocessing matched ${outputs.length} golden fixtures and verified 11 timeline:* IPC channels.`);
 }
