@@ -478,7 +478,7 @@ fn open_regular_profile_file(directory: &Path, filename: &str) -> io::Result<Fil
     Ok(file)
 }
 
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
