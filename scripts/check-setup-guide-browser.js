@@ -10,7 +10,7 @@ const server=http.createServer((req,res)=>{
  if(url.pathname==='/axe.js'){res.setHeader('Content-Type','application/javascript');res.end(fs.readFileSync(require.resolve(process.env.MORROW_AXE_MODULE || 'axe-core/axe.min.js')));return;}
  let file=path.join(root,url.pathname==='/'?'renderer/index.html':url.pathname);
  if(!file.startsWith(root+'/')){res.writeHead(403).end();return;}
- try {let body=fs.readFileSync(file); if(file.endsWith('index.html')) body=body.toString().replace('<script src="./app.js"></script>', '<script src="/scripts/fixtures/google-onboarding-startup.js"></script><script src="./app.js"></script>');
+ try {let body=fs.readFileSync(file); if(file.endsWith('index.html')) body=body.toString().replace('<script src="./window-scripts.js"></script>', '<script src="/scripts/fixtures/google-onboarding-startup.js"></script><script src="./window-scripts.js"></script>');
  res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':file.endsWith('.html')?'text/html':'application/octet-stream');res.end(body);}catch{res.writeHead(404).end();}
 });
 (async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));

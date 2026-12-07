@@ -80,7 +80,7 @@ function testWiring() {
   assert.ok(settings.includes("changelogSeen"));
   assert.ok(html.includes('id="changelog"'));
   assert.ok(html.includes('id="changelog-ok"') && html.includes('id="changelog-close"'));
-  assert.ok(html.indexOf('src="../shared/changelog.js"') < html.indexOf('src="./app.js"'));
+  assert.ok(html.indexOf('"../shared/changelog.js"') < html.indexOf('"./app.js"'));
 }
 
 function run() {

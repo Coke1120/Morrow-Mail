@@ -30,8 +30,8 @@ function fixture(t, layout = 'right', role = '') {
   }
   const run = code => vm.runInContext(code, dom.getInternalVMContext());
   const json = code => JSON.parse(run(`JSON.stringify(${code})`));
-  for (const script of document.querySelectorAll('script[src]')) {
-    const file = script.getAttribute('src');
+  const { readScriptManifest, scriptsForRole } = require('../renderer/window-scripts');
+  for (const file of scriptsForRole(role, readScriptManifest(document))) {
     if (file === './app.js' || file === './motion.bundle.js') continue;
     run(fs.readFileSync(path.resolve(root, file), 'utf8'));
   }
