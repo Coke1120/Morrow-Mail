@@ -168,11 +168,13 @@ pub fn build_query<E>(
     };
 
     let mut account_first = false;
+    let mut account_size: Option<u64> = None;
     if let Some(account) = account {
         let size = count(
             "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE account_id = ? LIMIT ?)",
             &[account.to_owned().into(), (ACCOUNT_PROBE as i64 + 1).into()],
         )?;
+        account_size = Some(size);
         account_first = size < seed.0;
         if !account_first && size <= ACCOUNT_PROBE && seed.0 > SCOPE_PROBE {
             let threshold = ACCOUNT_TERM_PROBE.min(size * 8);
@@ -264,12 +266,15 @@ pub fn build_query<E>(
         format!(" WHERE {}", filters.join(" AND "))
     };
 
+    let small_candidates =
+        (rest.is_empty() && seed.0 <= 200) || account_size.is_some_and(|size| size <= 200);
     let (sort_key, collation) = match options.sort.unwrap_or(SortField::Date) {
         SortField::Date => ("m.list_sort_ts", ""),
-        SortField::Sender => (
+        SortField::Sender if small_candidates => (
             "COALESCE(NULLIF(m.from_display_name, ''), m.from_addr, '')",
             " COLLATE NOCASE",
         ),
+        SortField::Sender => ("COALESCE(NULLIF(m.from_addr, ''), '')", " COLLATE NOCASE"),
         SortField::Subject => ("COALESCE(m.subject, '')", " COLLATE NOCASE"),
         SortField::Recipient if options.include_draft_to => (
             "COALESCE(morrow_first_draft_to(m.to_json), '')",
@@ -336,5 +341,35 @@ mod tests {
                 overlong: 1,
             }
         );
+    }
+
+    #[test]
+    fn sender_sort_avoids_display_name_overflow_for_large_candidate_sets() {
+        let small = build_query(
+            &Search {
+                query: "invoice",
+                sort: Some(SortField::Sender),
+                ascending: true,
+                ..Search::default()
+            },
+            |_, _| Ok::<u64, ()>(12),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(small.sql.contains("from_display_name"));
+
+        let large = build_query(
+            &Search {
+                query: "invoice",
+                sort: Some(SortField::Sender),
+                ascending: true,
+                ..Search::default()
+            },
+            |_, _| Ok::<u64, ()>(201),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!large.sql.contains("from_display_name"));
+        assert!(large.sql.contains("COALESCE(NULLIF(m.from_addr, ''), '')"));
     }
 }
