@@ -8,16 +8,45 @@ pub use rusqlite::types::Value;
 
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{params_from_iter, types::ToSqlOutput, Connection, Params, Row};
+use rusqlite::{params_from_iter, types::ToSqlOutput, Connection, OpenFlags, Params, Row};
+use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
+const MAX_REPLAY_FRAME_BYTES: u32 = 64 * 1024 * 1024;
+const REPLAY_BATCH_FRAMES: usize = 256;
+const REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+const DISPOSABLE_LEGACY_SIDECARS: &[&str] = &[
+    "mail.sqlite.live",
+    "mail.sqlite.live-journal",
+    "mail.sqlite.live-wal",
+    "mail.sqlite.live-shm",
+    "mail.sqlite.tmp",
+    "mail.sqlite.tmp-journal",
+    "mail.sqlite.tmp-wal",
+    "mail.sqlite.tmp-shm",
+];
+const LEGACY_JOURNAL_SIDECARS: &[&str] = &["mail.sqlite.journal.pending", "mail.sqlite.journal"];
+const SQLITE_NATIVE_SIDECARS: &[&str] =
+    &["mail.sqlite-journal", "mail.sqlite-wal", "mail.sqlite-shm"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacySettlement {
+    NoOp,
+    Settled {
+        replayed_frames: u64,
+        removed_sidecars: usize,
+        sequence: Option<u64>,
+    },
+}
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -333,6 +362,464 @@ impl Storage {
     }
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if !raw.starts_with("UNC\\") {
+            return PathBuf::from(raw);
+        }
+    }
+    path
+}
+
+fn check_regular_single_link_meta(meta: &fs::Metadata) -> io::Result<()> {
+    if meta.file_type().is_symlink() || is_reparse_point(meta) || !meta.is_file() {
+        return Err(invalid("mail storage requires a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(invalid("mail storage file has multiple hard links"));
+        }
+    }
+    Ok(())
+}
+
+fn apply_nofollow_flags(options: &mut OpenOptions) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o100000); // O_NOFOLLOW
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let _ = options;
+}
+
+fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    check_regular_single_link_meta(&meta)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    apply_nofollow_flags(&mut options);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = options.open(path)?;
+    let open_meta = file.metadata()?;
+    check_regular_single_link_meta(&open_meta)?;
+    Ok(file)
+}
+
+fn remove_verified_regular_file(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            check_regular_single_link_meta(&meta)?;
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+struct SettlementLock {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl SettlementLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => check_regular_single_link_meta(&meta)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        apply_nofollow_flags(&mut options);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0);
+        }
+        let file = options.open(path)?;
+        let open_meta = file.metadata()?;
+        check_regular_single_link_meta(&open_meta)?;
+        #[cfg(unix)]
+        file.try_lock()?;
+        Ok(Self {
+            file: Some(file),
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for SettlementLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = remove_verified_regular_file(&self.path);
+    }
+}
+
+struct OwnSqlGuard<'a>(&'a AtomicBool);
+
+impl<'a> OwnSqlGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        Self(flag)
+    }
+}
+
+impl Drop for OwnSqlGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+fn system_sql_conn(
+    db: &Connection,
+    own_sql: &AtomicBool,
+    sql: &str,
+    params: impl Params,
+) -> Result<usize> {
+    let _guard = OwnSqlGuard::enter(own_sql);
+    Ok(db.execute(sql, params)?)
+}
+
+struct BatchReplayState<'a> {
+    db: &'a Connection,
+    own_sql: &'a AtomicBool,
+    generation: &'a str,
+    current_sequence: u64,
+    in_tx: bool,
+    batch_frames: usize,
+    batch_bytes: usize,
+    replayed_frames: u64,
+}
+
+impl BatchReplayState<'_> {
+    fn commit_batch(&mut self) -> Result<()> {
+        if !self.in_tx {
+            return Ok(());
+        }
+        let updated = system_sql_conn(
+            self.db,
+            self.own_sql,
+            "UPDATE main.morrow_storage SET sequence = ? WHERE id = 1",
+            [self.current_sequence as i64],
+        )?;
+        if updated != 1 {
+            return Err(invalid("mail storage checkpoint state is missing").into());
+        }
+        system_sql_conn(self.db, self.own_sql, "COMMIT", [])?;
+        self.in_tx = false;
+        self.batch_frames = 0;
+        self.batch_bytes = 0;
+        Ok(())
+    }
+
+    fn rollback_if_active(&mut self) {
+        if self.in_tx || !self.db.is_autocommit() {
+            let _ = system_sql_conn(self.db, self.own_sql, "ROLLBACK", []);
+            self.in_tx = false;
+            self.batch_frames = 0;
+            self.batch_bytes = 0;
+        }
+    }
+}
+
+fn replay_legacy_stream(
+    state: &mut BatchReplayState<'_>,
+    file: File,
+    allow_torn_tail: bool,
+) -> Result<()> {
+    let file_size = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let mut offset: u64 = 0;
+    let mut previous: Option<u64> = None;
+
+    while file_size - offset >= journal::HEADER_SIZE as u64 {
+        let mut header = [0u8; journal::HEADER_SIZE];
+        reader.read_exact(&mut header)?;
+        if &header[..8] != journal::MAGIC || journal::header_digest(&header) != header[16..48] {
+            return Err(invalid("invalid mail journal header or checksum").into());
+        }
+        let length = u32::from_be_bytes(header[8..12].try_into()?);
+        let json_length = u32::from_be_bytes(header[12..16].try_into()?);
+        if length > MAX_REPLAY_FRAME_BYTES {
+            return Err(invalid("mail journal frame exceeds 64 MiB limit").into());
+        }
+        if json_length == 0 || json_length > length {
+            return Err(invalid("invalid mail journal length").into());
+        }
+        let Some(end) = offset.checked_add(journal::HEADER_SIZE as u64 + u64::from(length)) else {
+            return Err(invalid("mail journal frame length overflow").into());
+        };
+        if end > file_size {
+            break;
+        }
+
+        let mut payload = vec![0u8; length as usize];
+        reader.read_exact(&mut payload)?;
+        if Sha256::digest(&payload)[..] != header[48..] {
+            return Err(invalid("mail journal payload checksum mismatch").into());
+        }
+        let (json, blobs) = payload.split_at(json_length as usize);
+        let json = journal::normalize_utf16(json);
+        let record: journal::Record<'_> = serde_json::from_slice(&json)?;
+        let sequence = record.sequence;
+        if record.generation != state.generation
+            || !(1..=MAX_SEQUENCE).contains(&sequence)
+            || previous.is_some_and(|last| sequence != last + 1)
+        {
+            return Err(invalid("mail journal generation or sequence mismatch").into());
+        }
+        previous = Some(sequence);
+        if sequence > state.current_sequence {
+            if sequence != state.current_sequence + 1 {
+                return Err(invalid("mail journal has a transaction gap").into());
+            }
+            if !state.in_tx {
+                system_sql_conn(state.db, state.own_sql, "BEGIN IMMEDIATE", [])?;
+                state.in_tx = true;
+            }
+            journal::execute_commands(state.db, record.commands, blobs)?;
+            state.current_sequence = sequence;
+            state.batch_frames += 1;
+            state.batch_bytes = state.batch_bytes.saturating_add(payload.len());
+            state.replayed_frames += 1;
+            if state.batch_frames >= REPLAY_BATCH_FRAMES || state.batch_bytes >= REPLAY_BATCH_BYTES
+            {
+                state.commit_batch()?;
+            }
+        }
+        offset = end;
+    }
+
+    if offset != file_size {
+        if !allow_torn_tail {
+            return Err(invalid("incomplete sealed mail journal").into());
+        }
+        let remaining = (file_size - offset) as usize;
+        if remaining < journal::HEADER_SIZE {
+            let mut tail = vec![0u8; remaining];
+            reader.read_exact(&mut tail)?;
+            let prefix_len = tail.len().min(journal::MAGIC.len());
+            if tail[..prefix_len] != journal::MAGIC[..prefix_len] {
+                return Err(invalid("invalid mail journal header or checksum").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Settles legacy Electron `MORROWJ1` journals and disposable `.live`/`.tmp` sidecars in place.
+pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> {
+    let mut any_legacy_sidecar = false;
+    for name in DISPOSABLE_LEGACY_SIDECARS
+        .iter()
+        .chain(LEGACY_JOURNAL_SIDECARS.iter())
+    {
+        match fs::symlink_metadata(profile_dir.join(name)) {
+            Ok(_) => {
+                any_legacy_sidecar = true;
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if !any_legacy_sidecar {
+        return Ok(LegacySettlement::NoOp);
+    }
+
+    let dir_meta = fs::symlink_metadata(profile_dir)?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() || is_reparse_point(&dir_meta) {
+        return Err(invalid("mail storage requires a regular profile directory").into());
+    }
+    let canon_dir = strip_windows_verbatim(fs::canonicalize(profile_dir)?);
+    let canon_meta = fs::symlink_metadata(&canon_dir)?;
+    if !canon_meta.is_dir() || canon_meta.file_type().is_symlink() || is_reparse_point(&canon_meta)
+    {
+        return Err(invalid("mail storage requires a regular profile directory").into());
+    }
+
+    let db_path = canon_dir.join("mail.sqlite");
+    let db_meta = fs::symlink_metadata(&db_path)?;
+    check_regular_single_link_meta(&db_meta)?;
+    if db_meta.len() == 0 {
+        return Err(invalid("mail checkpoint database is empty").into());
+    }
+
+    for name in DISPOSABLE_LEGACY_SIDECARS
+        .iter()
+        .chain(LEGACY_JOURNAL_SIDECARS.iter())
+        .chain(SQLITE_NATIVE_SIDECARS.iter())
+    {
+        match fs::symlink_metadata(canon_dir.join(name)) {
+            Ok(meta) => check_regular_single_link_meta(&meta)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let _lock = SettlementLock::acquire(&canon_dir.join("morrow-storage.lock"))?;
+
+    let mut removed_sidecars = 0usize;
+    for name in DISPOSABLE_LEGACY_SIDECARS {
+        if remove_verified_regular_file(&canon_dir.join(name))? {
+            removed_sidecars += 1;
+        }
+    }
+
+    let pending_path = canon_dir.join("mail.sqlite.journal.pending");
+    let active_path = canon_dir.join("mail.sqlite.journal");
+    let file_len = |path: &Path| -> io::Result<u64> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                check_regular_single_link_meta(&meta)?;
+                Ok(meta.len())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(err),
+        }
+    };
+    let pending_len = file_len(&pending_path)?;
+    let active_len = file_len(&active_path)?;
+
+    if pending_len == 0 && active_len == 0 {
+        for path in [&pending_path, &active_path] {
+            if remove_verified_regular_file(path)? {
+                removed_sidecars += 1;
+            }
+        }
+        #[cfg(unix)]
+        File::open(&canon_dir)?.sync_all()?;
+        return Ok(LegacySettlement::Settled {
+            replayed_frames: 0,
+            removed_sidecars,
+            sequence: None,
+        });
+    }
+
+    let db = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    db.busy_timeout(Duration::from_millis(2500))?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    db.pragma_update(None, "journal_mode", "DELETE")?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    db.pragma_update(None, "foreign_keys", true)?;
+
+    let (generation, seq_i64) = db.query_row(
+        "SELECT generation, sequence FROM main.morrow_storage WHERE id = 1",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    if generation.is_empty() || !(0..=MAX_SEQUENCE as i64).contains(&seq_i64) {
+        return Err(invalid("invalid SQLite checkpoint state").into());
+    }
+
+    let own_sql = Arc::new(AtomicBool::new(false));
+    let trusted = Arc::clone(&own_sql);
+    db.authorizer(Some(move |context: AuthContext<'_>| {
+        authorize(context, trusted.load(Ordering::Relaxed))
+    }))?;
+
+    let mut state = BatchReplayState {
+        db: &db,
+        own_sql: &own_sql,
+        generation: &generation,
+        current_sequence: seq_i64 as u64,
+        in_tx: false,
+        batch_frames: 0,
+        batch_bytes: 0,
+        replayed_frames: 0,
+    };
+
+    let replay_result = (|| -> Result<()> {
+        if pending_len > 0 {
+            let pending_file = open_readonly_nofollow(&pending_path)?;
+            replay_legacy_stream(&mut state, pending_file, false)?;
+        }
+        if active_len > 0 {
+            let active_file = open_readonly_nofollow(&active_path)?;
+            replay_legacy_stream(&mut state, active_file, true)?;
+        }
+        state.commit_batch()?;
+        Ok(())
+    })();
+    if let Err(err) = replay_result {
+        state.rollback_if_active();
+        return Err(err);
+    }
+
+    let final_sequence = state.current_sequence;
+    let replayed_frames = state.replayed_frames;
+    db.close().map_err(|(_, err)| err)?;
+
+    for path in [&pending_path, &active_path] {
+        if remove_verified_regular_file(path)? {
+            removed_sidecars += 1;
+        }
+    }
+    #[cfg(unix)]
+    File::open(&canon_dir)?.sync_all()?;
+
+    Ok(LegacySettlement::Settled {
+        replayed_frames,
+        removed_sidecars,
+        sequence: Some(final_sequence),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +1017,152 @@ mod tests {
                 0
             );
             assert_eq!(fs::metadata(sidecar(&file, ".journal"))?.len(), 0);
+        }
+        Ok(())
+    }
+
+    fn encode_frame_bytes(
+        generation: &str,
+        sequence: u64,
+        commands: &[Command],
+    ) -> Result<Vec<u8>> {
+        Ok(journal::encode(generation, sequence, commands)?
+            .parts()
+            .flatten()
+            .copied()
+            .collect())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_noop_when_no_legacy_sidecars() -> Result<()> {
+        let (dir, _file) = checkpoint()?;
+        assert_eq!(
+            settle_legacy_checkpoint(dir.path())?,
+            LegacySettlement::NoOp
+        );
+        assert!(!dir.path().join("morrow-storage.lock").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_replays_pending_and_active_in_batches_and_cleans_sidecars(
+    ) -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        let mut pending_bytes = Vec::new();
+        for seq in 1..=3 {
+            let cmd = [command(&format!("INSERT INTO parent VALUES ({seq})"))];
+            pending_bytes.extend(encode_frame_bytes("test", seq, &cmd)?);
+        }
+        fs::write(sidecar(&file, ".journal.pending"), &pending_bytes)?;
+
+        // Also exceed REPLAY_BATCH_FRAMES (256) across active journal to verify multi-batch commit
+        // and idempotent skip on sequence 3 duplicated across rotation.
+        let mut active_bytes =
+            encode_frame_bytes("test", 3, &[command("INSERT INTO parent VALUES (3)")])?;
+        for seq in 4..=262 {
+            let cmd = [command(&format!("INSERT INTO parent VALUES ({seq})"))];
+            active_bytes.extend(encode_frame_bytes("test", seq, &cmd)?);
+        }
+        // Append a torn tail frame at EOF in .journal (allowed per Electron active journal semantics).
+        let torn = encode_frame_bytes("test", 263, &[command("INSERT INTO parent VALUES (263)")])?;
+        active_bytes.extend(&torn[..journal::HEADER_SIZE + 5]);
+        fs::write(sidecar(&file, ".journal"), &active_bytes)?;
+
+        for suffix in [".live", ".live-wal", ".live-shm", ".tmp", ".tmp-journal"] {
+            fs::write(sidecar(&file, suffix), b"disposable")?;
+        }
+
+        let outcome = settle_legacy_checkpoint(dir.path())?;
+        assert_eq!(
+            outcome,
+            LegacySettlement::Settled {
+                replayed_frames: 262,
+                removed_sidecars: 7,
+                sequence: Some(262),
+            }
+        );
+        for suffix in DISPOSABLE_LEGACY_SIDECARS
+            .iter()
+            .chain(LEGACY_JOURNAL_SIDECARS.iter())
+        {
+            assert!(
+                !dir.path().join(suffix).exists(),
+                "{suffix} should be removed"
+            );
+        }
+        assert!(!dir.path().join("morrow-storage.lock").exists());
+
+        let db = Connection::open(&file)?;
+        let (count, seq): (i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM parent), (SELECT sequence FROM morrow_storage WHERE id = 1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(count, 262);
+        assert_eq!(seq, 262);
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_fails_closed_and_rolls_back_on_corruption() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        let mut bytes = encode_frame_bytes("test", 1, &[command("INSERT INTO parent VALUES (1)")])?;
+        let mut corrupt =
+            encode_frame_bytes("test", 2, &[command("INSERT INTO parent VALUES (2)")])?;
+        *corrupt.last_mut().unwrap() ^= 1;
+        bytes.extend(corrupt);
+        let journal_path = sidecar(&file, ".journal");
+        fs::write(&journal_path, &bytes)?;
+
+        assert!(settle_legacy_checkpoint(dir.path()).is_err());
+        assert_eq!(fs::read(&journal_path)?, bytes);
+        assert!(!dir.path().join("morrow-storage.lock").exists());
+
+        let db = Connection::open(&file)?;
+        let (count, seq): (i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM parent), (SELECT sequence FROM morrow_storage WHERE id = 1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(count, 0);
+        assert_eq!(seq, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_rejects_oversized_or_authorized_rogue_frames_and_symlinks(
+    ) -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        // Oversized header (> 64 MiB payload_len) must fail closed without allocating.
+        let mut bad_header = [0u8; journal::HEADER_SIZE];
+        bad_header[..8].copy_from_slice(journal::MAGIC);
+        bad_header[8..12].copy_from_slice(&(MAX_REPLAY_FRAME_BYTES + 1).to_be_bytes());
+        bad_header[12..16].copy_from_slice(&16u32.to_be_bytes());
+        let digest = journal::header_digest(&bad_header);
+        bad_header[16..48].copy_from_slice(&digest);
+        fs::write(sidecar(&file, ".journal"), bad_header)?;
+        assert!(settle_legacy_checkpoint(dir.path()).is_err());
+        assert!(sidecar(&file, ".journal").exists());
+
+        // Authorizer must block ATTACH / PRAGMA / morrow_storage mutation and roll back.
+        let rogue = encode_frame_bytes("test", 1, &[command("ATTACH ':memory:' AS rogue")])?;
+        fs::write(sidecar(&file, ".journal"), &rogue)?;
+        assert!(settle_legacy_checkpoint(dir.path()).is_err());
+        assert_eq!(fs::read(sidecar(&file, ".journal"))?, rogue);
+
+        // Short non-MORROWJ1 garbage (< HEADER_SIZE) must also fail closed and stay on disk.
+        fs::write(sidecar(&file, ".journal"), b"CORRUPT_SHORT")?;
+        assert!(settle_legacy_checkpoint(dir.path()).is_err());
+        assert_eq!(fs::read(sidecar(&file, ".journal"))?, b"CORRUPT_SHORT");
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(sidecar(&file, ".journal"))?;
+            let target = dir.path().join("target.bin");
+            fs::write(&target, b"x")?;
+            std::os::unix::fs::symlink(&target, sidecar(&file, ".live"))?;
+            assert!(settle_legacy_checkpoint(dir.path()).is_err());
+            assert!(target.exists());
         }
         Ok(())
     }

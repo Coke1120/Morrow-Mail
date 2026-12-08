@@ -2,6 +2,7 @@ use crate::{invalid, Command, Result, Storage, Value, MAX_SEQUENCE};
 use rusqlite::{
     params_from_iter,
     types::{ToSqlOutput, ValueRef},
+    Connection,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,27 +10,27 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
 
-const MAGIC: &[u8; 8] = b"MORROWJ1";
-const HEADER_SIZE: usize = 80;
+pub(crate) const MAGIC: &[u8; 8] = b"MORROWJ1";
+pub(crate) const HEADER_SIZE: usize = 80;
 
 #[derive(Serialize, Deserialize)]
-struct Record<'a> {
+pub(crate) struct Record<'a> {
     #[serde(borrow)]
-    generation: Cow<'a, str>,
-    sequence: u64,
-    commands: Vec<WireCommand<'a>>,
+    pub(crate) generation: Cow<'a, str>,
+    pub(crate) sequence: u64,
+    pub(crate) commands: Vec<WireCommand<'a>>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireCommand<'a> {
+pub(crate) struct WireCommand<'a> {
     #[serde(borrow)]
-    sql: Cow<'a, str>,
-    bindings: Vec<Vec<Binding>>,
+    pub(crate) sql: Cow<'a, str>,
+    pub(crate) bindings: Vec<Vec<Binding>>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-enum Binding {
+pub(crate) enum Binding {
     Null,
     Number(serde_json::Number),
     Text(String),
@@ -50,7 +51,7 @@ impl Frame<'_> {
     }
 }
 
-fn header_digest(header: &[u8; HEADER_SIZE]) -> [u8; 32] {
+pub(crate) fn header_digest(header: &[u8; HEADER_SIZE]) -> [u8; 32] {
     Sha256::new()
         .chain_update(&header[..16])
         .chain_update(&header[48..])
@@ -191,7 +192,9 @@ pub(super) fn replay(storage: &mut Storage, file: &mut File, repair_tail: bool) 
             if sequence != storage.sequence + 1 {
                 return Err(invalid("mail journal has a transaction gap").into());
             }
-            storage.apply(sequence, |storage| execute(storage, record.commands, blobs))?;
+            storage.apply(sequence, |storage| {
+                execute_commands(&storage.db, record.commands, blobs)
+            })?;
             storage.sequence = sequence;
         }
         offset = end;
@@ -205,9 +208,13 @@ pub(super) fn replay(storage: &mut Storage, file: &mut File, repair_tail: bool) 
     Ok(())
 }
 
-fn execute(storage: &Storage, commands: Vec<WireCommand<'_>>, mut blobs: &[u8]) -> Result<()> {
+pub(crate) fn execute_commands(
+    db: &Connection,
+    commands: Vec<WireCommand<'_>>,
+    mut blobs: &[u8],
+) -> Result<()> {
     for command in commands {
-        let mut stmt = storage.db.prepare(&command.sql)?;
+        let mut stmt = db.prepare(&command.sql)?;
         for params in &command.bindings {
             let values = params
                 .iter()
@@ -240,7 +247,7 @@ fn execute(storage: &Storage, commands: Vec<WireCommand<'_>>, mut blobs: &[u8]) 
 
 // JSON.stringify escapes lone UTF-16 surrogates. SQLite's JS driver binds
 // those same code units as U+FFFD, while serde_json rejects the escapes.
-fn normalize_utf16(json: &[u8]) -> Cow<'_, [u8]> {
+pub(crate) fn normalize_utf16(json: &[u8]) -> Cow<'_, [u8]> {
     fn code_unit(at: &[u8]) -> Option<u16> {
         let hex = at.strip_prefix(br"\u")?.get(..4)?;
         u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
