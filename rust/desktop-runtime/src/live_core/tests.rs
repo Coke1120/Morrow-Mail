@@ -3229,6 +3229,225 @@ fn gmail_label_cache_distinguishes_threads_accounts_nested_labels_and_stale_memb
         &json!({ "channel": "mail:listFromCache", "payload": { "accountId": "g-1", "folderId": "Work" } }),
     );
     assert_eq!(work_after["value"]["data"]["total"], 0);
-    assert_eq!(work_after["value"]["data"]["emails"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        work_after["value"]["data"]["emails"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     srv.join().unwrap();
+}
+
+#[test]
+fn live_core_list_accounts_returns_full_metadata_stats_all_mail_and_virtual_folders() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                username TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                imap_host TEXT NOT NULL,
+                imap_port INTEGER NOT NULL,
+                imap_tls INTEGER NOT NULL,
+                smtp_host TEXT NOT NULL,
+                smtp_port INTEGER NOT NULL,
+                smtp_tls INTEGER NOT NULL,
+                delimiter TEXT NOT NULL DEFAULT '/',
+                auth_error TEXT,
+                created_at INTEGER NOT NULL,
+                display_name TEXT,
+                label TEXT,
+                auth_kind TEXT NOT NULL DEFAULT 'password',
+                mail_transport TEXT NOT NULL DEFAULT 'imap',
+                gmail_generation INTEGER,
+                send_as_json TEXT
+            );
+            INSERT INTO accounts VALUES (
+                'g-1', 'ada@gmail.com', 'ada@gmail.com', 'gmail',
+                'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 100,
+                'Ada', 'Personal', 'oauth2', 'gmail_api', 42, NULL
+            );
+            INSERT INTO accounts VALUES (
+                'o-1', 'bob@outlook.com', 'bob@outlook.com', 'outlook',
+                'outlook.office365.com', 993, 1, 'smtp.office365.com', 587, 1, '/', NULL, 200,
+                'Bob', 'Work', 'oauth2', 'imap', NULL, NULL
+            );
+            INSERT INTO accounts VALUES (
+                'c-1', 'carol@example.invalid', 'carol@example.invalid', 'custom',
+                'mail.example.invalid', 993, 1, 'smtp.example.invalid', 465, 1, '.', 'expired', 300,
+                'Carol', NULL, 'password', 'imap', NULL, NULL
+            );
+            CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                well_known TEXT,
+                provider_id TEXT,
+                uid_validity INTEGER,
+                unread INTEGER NOT NULL DEFAULT 0,
+                total INTEGER NOT NULL DEFAULT 0,
+                synced_at INTEGER,
+                PRIMARY KEY (account_id, path)
+            );
+            INSERT INTO folders VALUES ('g-1', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 2, 5, 1000);
+            INSERT INTO folders VALUES ('g-1', '[Gmail]/All Mail', '[Gmail]/All Mail', NULL, 'ALL_MAIL', 1, 0, 12, 1000);
+            INSERT INTO folders VALUES ('g-1', 'Work', 'Work', '', 'Label_Work', 1, 1, 3, 1000);
+            INSERT INTO folders VALUES ('o-1', 'INBOX', 'Inbox', 'inbox', 'AAMkInbox', 1, 4, 9, 1000);
+            INSERT INTO folders VALUES ('o-1', 'Projects', 'Projects', NULL, '', 1, 0, 2, 1000);
+            INSERT INTO folders VALUES ('c-1', 'INBOX', 'Inbox', 'inbox', NULL, 1, 0, 1, 1000);
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                unread INTEGER NOT NULL DEFAULT 0,
+                starred INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO messages VALUES
+                ('m-1', 'g-1', 'INBOX', 1, 1),
+                ('m-2', 'g-1', 'Work', 1, 0),
+                ('m-3', 'g-1', '[Gmail]/All Mail', 0, 1),
+                ('m-4', 'o-1', 'INBOX', 1, 0);",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let reply = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listAccounts", "payload": {} }),
+    );
+    assert_eq!(reply["value"]["success"], true);
+    let accounts = reply["value"]["data"].as_array().unwrap();
+    assert_eq!(accounts.len(), 3);
+
+    // 1. Gmail API account
+    let g = &accounts[0];
+    assert_eq!(g["id"], "g-1");
+    assert_eq!(g["platform"], "imap");
+    assert_eq!(g["mailTransport"], "gmail_api");
+    assert_eq!(g["profile"], "gmail");
+    assert_eq!(g["imapSmtpProfile"], "gmail");
+    assert_eq!(g["authKind"], "oauth2");
+    assert_eq!(g["isConnected"], true);
+    assert_eq!(g["needsReauth"], false);
+    assert_eq!(g["unreadCount"], 2);
+    assert_eq!(g["cachedPrimaryUnreadCount"], 2);
+    let g_primary = g["folders"]["primary"].as_array().unwrap();
+    assert_eq!(g_primary[0]["id"], "[Gmail]/All Mail");
+    assert_eq!(g_primary[0]["name"], "All Mail");
+    assert_eq!(g_primary[0]["wellKnownName"], "all");
+    assert_eq!(g_primary[0]["type"], "system");
+    assert_eq!(g_primary[0]["providerId"], "ALL_MAIL");
+    assert_eq!(g_primary[0]["totalCount"], 12);
+    assert_eq!(g_primary[1]["id"], "INBOX");
+    assert_eq!(g_primary[1]["wellKnownName"], "inbox");
+    assert_eq!(g_primary[1]["unreadCount"], 2);
+    assert_eq!(g_primary[1]["totalCount"], 5);
+    assert_eq!(g_primary[1]["providerId"], "INBOX");
+    assert_eq!(g_primary[1]["chip"], true);
+    let g_starred = g_primary
+        .iter()
+        .find(|f| f["id"] == "__morrow_starred__")
+        .expect("starred virtual folder");
+    assert_eq!(g_starred["type"], "virtual");
+    assert_eq!(g_starred["view"]["flagged"], true);
+    assert_eq!(g_starred["totalCount"], 2);
+    let g_unread = g_primary
+        .iter()
+        .find(|f| f["id"] == "__morrow_unread__")
+        .expect("unread virtual folder");
+    assert_eq!(g_unread["type"], "virtual");
+    assert_eq!(g_unread["view"]["unread"], true);
+    assert_eq!(g_unread["totalCount"], 2);
+    let g_more = g["folders"]["more"].as_array().unwrap();
+    assert_eq!(g_more.len(), 1);
+    assert_eq!(g_more[0]["id"], "Work");
+    assert_eq!(g_more[0]["providerId"], "Label_Work");
+    assert_eq!(g_more[0]["wellKnownName"], Value::Null);
+    assert_eq!(g_more[0]["type"], "user");
+    assert_eq!(g_more[0]["unreadCount"], 1);
+    assert_eq!(g_more[0]["totalCount"], 3);
+
+    // 2. Outlook OAuth account
+    let o = &accounts[1];
+    assert_eq!(o["id"], "o-1");
+    assert_eq!(o["platform"], "imap");
+    assert_eq!(o["mailTransport"], "imap");
+    assert_eq!(o["profile"], "outlook");
+    assert_eq!(o["imapSmtpProfile"], "outlook");
+    assert_eq!(o["unreadCount"], 4);
+    let o_more = o["folders"]["more"].as_array().unwrap();
+    assert_eq!(o_more[0]["id"], "Projects");
+    assert_eq!(o_more[0]["providerId"], Value::Null);
+    assert_eq!(o_more[0]["totalCount"], 2);
+
+    // 3. Custom IMAP password account with auth_error
+    let c = &accounts[2];
+    assert_eq!(c["id"], "c-1");
+    assert_eq!(c["platform"], "imap");
+    assert_eq!(c["mailTransport"], "imap");
+    assert_eq!(c["profile"], "custom");
+    assert_eq!(c["imapSmtpProfile"], "custom");
+    assert_eq!(c["delimiter"], ".");
+    assert_eq!(c["needsReauth"], true);
+    assert_eq!(c["reauthReason"], "expired");
+    assert_eq!(c["isConnected"], false);
+    assert_eq!(c["imapSmtpCustom"]["imap"]["host"], "mail.example.invalid");
+}
+
+#[test]
+fn live_core_list_accounts_supports_minimal_four_column_fixture_and_missing_table_error() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO folders VALUES ('syn-1', 'Projects', 'Projects', NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let reply = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listAccounts", "payload": {} }),
+    );
+    assert_eq!(reply["value"]["success"], true);
+    let acct = &reply["value"]["data"][0];
+    assert_eq!(acct["id"], "syn-1");
+    assert_eq!(acct["platform"], "imap");
+    assert_eq!(acct["mailTransport"], "imap");
+    assert_eq!(acct["profile"], "custom");
+    assert_eq!(acct["imapSmtpProfile"], "custom");
+    assert_eq!(acct["unreadCount"], 0);
+    let primary = acct["folders"]["primary"].as_array().unwrap();
+    assert_eq!(primary[0]["id"], "INBOX");
+    assert_eq!(primary[0]["unreadCount"], 0);
+    assert_eq!(primary[0]["totalCount"], 0);
+    assert_eq!(primary[0]["providerId"], Value::Null);
+    assert!(primary.iter().any(|f| f["id"] == "__morrow_starred__"));
+    assert!(primary.iter().any(|f| f["id"] == "__morrow_unread__"));
+    let more = acct["folders"]["more"].as_array().unwrap();
+    assert_eq!(more.len(), 1);
+    assert_eq!(more[0]["id"], "Projects");
+
+    // Missing main.accounts table returns mail_db error.
+    let empty_dir = temp_profile();
+    Connection::open(empty_dir.path().join(MAIL_DB))
+        .unwrap()
+        .execute_batch("CREATE TABLE meta (k TEXT);")
+        .unwrap();
+    let empty_core = LiveCore::new(empty_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let err_reply = empty_core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listAccounts", "payload": {} }),
+    );
+    assert_eq!(err_reply["value"]["success"], false);
+    assert_eq!(err_reply["value"]["error"]["code"], "mail_db");
 }
