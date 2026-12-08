@@ -27,6 +27,7 @@ function mailbox(run) {
   run("check-rust-mail-protocol-parse.cjs", 0);
   run("check-rust-mail-storage.cjs", 0);
   run("check-rust-sqlite-fts.cjs", 0);
+  run("bench-rust-baseline.cjs", 0, ["--check-digests"]);
   run("check-rust-mail-client.cjs", 0);
   run("check-rust-mail-engine.cjs", 0);
   run("check-rust-mailbox-state.cjs", 0);
