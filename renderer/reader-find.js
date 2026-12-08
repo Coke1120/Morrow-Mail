@@ -4,12 +4,28 @@
   const BLOCK_DISPLAY = /^(block|list-item|table(?:-row|-cell|-row-group|-header-group|-footer-group)?|flow-root|flex|grid)$/;
   const CLIPPED = /^(hidden|clip)$/;
   const SKIP = new Set(["SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT"]);
+  const PLAIN_INLINE = new Set([
+    "A", "ABBR", "B", "BDI", "BDO", "CITE", "CODE", "DATA", "DEL", "DFN",
+    "EM", "FONT", "I", "INS", "KBD", "MARK", "Q", "S", "SAMP", "SMALL",
+    "SPAN", "STRONG", "SUB", "SUP", "TIME", "U", "VAR", "WBR",
+  ]);
+  const NON_ASCII = /[^\x00-\x7F]/;
   const ALL_MARKS = "reader-find";
   const ACTIVE_MARK = "reader-find-current";
   const PAINTED_MATCHES = 500;
 
+  function toAsciiLower(text) {
+    if (!NON_ASCII.test(text)) return text.toLowerCase();
+    // Preserve exact UTF-16 code unit indices while matching Unicode /iu ASCII folds.
+    return text.replace(/[A-Z\u212a\u017f]/g, ch => (
+      ch === "\u212a" ? "k" : ch === "\u017f" ? "s" : ch.toLowerCase()
+    ));
+  }
+
   function textIndex(root) {
-    const win = root.ownerDocument.defaultView;
+    const doc = root.ownerDocument;
+    const win = doc.defaultView;
+    const hasCustomStyle = Boolean(doc.querySelector?.("style"));
     const parts = [];
     let length = 0;
     let pendingSpace;
@@ -18,7 +34,17 @@
     }
 
     function addText(node) {
-      for (const match of node.data.matchAll(/\s+|\S+/gu)) {
+      const data = node.data;
+      if (!/\s/.test(data)) {
+        if (pendingSpace) {
+          parts.push({ text: " ", start: length++, ...pendingSpace, separator: true });
+          pendingSpace = null;
+        }
+        parts.push({ text: data, start: length, node, offset: 0 });
+        length += data.length;
+        return;
+      }
+      for (const match of data.matchAll(/\s+|\S+/gu)) {
         const offset = match.index;
         const text = match[0];
         if (/^\s/u.test(text)) {
@@ -39,7 +65,17 @@
         if (visibility === "visible") addText(node);
         return;
       }
-      if (node.nodeType !== 1 || node.hidden || SKIP.has(node.tagName) || node.matches(".reader-quote-label")) return;
+      if (node.nodeType !== 1 || node.hidden || SKIP.has(node.tagName)) return;
+      const isQuoteLabel = node.classList
+        ? node.classList.contains("reader-quote-label")
+        : node.matches?.(".reader-quote-label");
+      if (isQuoteLabel) return;
+      if (!hasCustomStyle && PLAIN_INLINE.has(node.tagName)
+          && !node.hasAttribute("class") && !node.hasAttribute("style")
+          && !(node.style && node.style.length) && !node.hasAttribute("hidden")) {
+        for (const child of node.childNodes) walk(child, visibility);
+        return;
+      }
       const style = win.getComputedStyle(node);
       if (style.display === "none" || style.contentVisibility === "hidden" || style.opacity === "0") return;
       // HTML mail often hides preheader text in a zero-height clipping box.
@@ -56,7 +92,8 @@
       if (boundary) space({ node, offset: 0 });
     }
     walk(root);
-    return { doc: root.ownerDocument, parts, text: parts.map(part => part.text).join("") };
+    const text = parts.map(part => part.text).join("");
+    return { doc, parts, text, asciiLower: toAsciiLower(text) };
   }
 
   function rangeAt(index, start, length) {
@@ -84,9 +121,24 @@
   function matchPage(index, input, from, countAll) {
     const needle = input.replace(/\s+/gu, " ").trim();
     if (!needle) return { total: 0, offsets: [] };
-    const literal = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const offsets = [];
     let total = 0;
+    if (!NON_ASCII.test(needle)) {
+      const lowerNeedle = needle.toLowerCase();
+      const needleLen = lowerNeedle.length;
+      const haystack = index.asciiLower;
+      let pos = 0;
+      while ((pos = haystack.indexOf(lowerNeedle, pos)) !== -1) {
+        if (total >= from && offsets.length < PAINTED_MATCHES) {
+          offsets.push({ start: pos, length: needleLen });
+        }
+        total++;
+        if (!countAll && offsets.length === PAINTED_MATCHES) break;
+        pos += needleLen;
+      }
+      return { total, offsets };
+    }
+    const literal = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     for (const match of index.text.matchAll(new RegExp(literal, "giu"))) {
       if (total >= from && offsets.length < PAINTED_MATCHES) {
         offsets.push({ start: match.index, length: match[0].length });
@@ -134,13 +186,44 @@
       item.addEventListener("click", act);
       return item;
     }
-    const previous = button("Previous", () => step(-1));
-    const next = button("Next", () => step(1));
+    const previous = button("Previous", () => { flushSearch(); step(-1); });
+    const next = button("Next", () => { flushSearch(); step(1); });
     const done = button("Close", () => close(true));
     panel.append(input, previous, next, done, status);
 
     let root, savedFocus, index, total = 0, offsets = [], selected = 0, paintedFrom = -1;
-    const observer = new win.MutationObserver(() => search(false));
+    let pendingFrame = 0, pendingSearch = false, pendingShow = false, pendingInvalidate = false;
+    const scheduleFrame = typeof win.requestAnimationFrame === "function"
+      ? fn => win.requestAnimationFrame(fn)
+      : fn => win.setTimeout(fn, 0);
+    const cancelFrame = typeof win.cancelAnimationFrame === "function"
+      ? id => win.cancelAnimationFrame(id)
+      : id => win.clearTimeout(id);
+    function cancelSearch() {
+      if (pendingFrame) {
+        cancelFrame(pendingFrame);
+        pendingFrame = 0;
+      }
+      pendingSearch = pendingShow = pendingInvalidate = false;
+    }
+    function flushSearch() {
+      if (!pendingSearch) return;
+      const show = pendingShow;
+      const invalidate = pendingInvalidate;
+      cancelSearch();
+      search(show, invalidate);
+    }
+    function scheduleSearch(show, invalidate) {
+      pendingSearch = true;
+      if (show) pendingShow = true;
+      if (invalidate) pendingInvalidate = true;
+      if (pendingFrame) return;
+      pendingFrame = scheduleFrame(() => {
+        pendingFrame = 0;
+        flushSearch();
+      });
+    }
+    const observer = new win.MutationObserver(() => scheduleSearch(false, true));
     function paint(show) {
       highlights.delete(ACTIVE_MARK);
       previous.disabled = next.disabled = total === 0;
@@ -165,9 +248,10 @@
       selected = (selected + delta + total) % total;
       paint(true);
     }
-    function search(show = true) {
+    function search(show = true, invalidate = !show) {
+      cancelSearch();
       if (!root?.isConnected) return close();
-      if (!show) index = null;
+      if (invalidate) index = null;
       if (input.value.trim()) index ||= textIndex(root);
       else index = null;
       if (index) index.page = 0;
@@ -178,12 +262,14 @@
       paint(show);
     }
     function close(restoreFocus = false) {
+      cancelSearch();
       panel.hidden = true;
       panel.remove();
       input.value = "";
       total = 0;
       offsets = [];
       index = null;
+      observer.takeRecords();
       observer.disconnect();
       root = null;
       highlights.delete(ALL_MARKS);
@@ -193,9 +279,10 @@
       }
       savedFocus = null;
     }
-    input.addEventListener("input", () => search());
+    input.addEventListener("input", () => scheduleSearch(true, false));
     panel.addEventListener("submit", event => {
       event.preventDefault();
+      flushSearch();
       step(1);
     });
     panel.addEventListener("keydown", event => {
@@ -206,6 +293,7 @@
         close(true);
       } else if (event.target === input && event.key === "Enter") {
         event.preventDefault();
+        flushSearch();
         step(event.shiftKey ? -1 : 1);
       }
     });
