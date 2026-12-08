@@ -30330,6 +30330,8 @@ function checkedCalendarEvents(events) {
 }
 
 let calendarDetailKey = "";
+let calendarSearchScopeKey = "";
+let calendarLoadedScopeKey = "";
 let calendarEditorAccountId = "";
 let calendarEditingId = "";
 let calendarEditingIdentity = null;
@@ -30345,6 +30347,7 @@ function recordCalendarAuthFailure(accountId, error) {
   if (calendarAccount()?.id === accountId) {
     const grant = $("calendar-grant");
     if (grant) grant.textContent = "Reauthorize calendar";
+    paintCalendarSearch();
   }
   return true;
 }
@@ -30470,6 +30473,246 @@ function paintCalendarSelection(payload) {
   paintCalendarDetail(selected, calendarNameOf(payload?.calendars || [], selected?.calendarId || state.calendarId));
 }
 
+function currentCalendarScopeKey() {
+  const accountId = calendarAccount()?.id || "";
+  const cursor = state.calendarCursor;
+  if (!accountId || !(cursor instanceof Date) || Number.isNaN(cursor.getTime())) return accountId + ":none";
+  return JSON.stringify([accountId, cursor.getFullYear(), cursor.getMonth()]);
+}
+
+function clearCalendarSearch({ focusInput = false } = {}) {
+  calendarSearchScopeKey = currentCalendarScopeKey();
+  const input = $("calendar-search-input");
+  const clearBtn = $("calendar-search-clear");
+  const resultsEl = $("calendar-search-results");
+  if (input) input.value = "";
+  if (clearBtn) clearBtn.hidden = true;
+  if (resultsEl) {
+    if (typeof resultsEl.replaceChildren === "function") resultsEl.replaceChildren();
+    else resultsEl.textContent = "";
+    resultsEl.hidden = true;
+  }
+  if (focusInput && input && !input.disabled && typeof input.focus === "function") input.focus();
+}
+
+function syncCalendarSearchScope() {
+  const next = currentCalendarScopeKey();
+  if (next === calendarSearchScopeKey) return false;
+  clearCalendarSearch();
+  return true;
+}
+
+function calendarSearchDateLabel(event) {
+  const stamp = eventDay(event);
+  if (!stamp) return "";
+  if (typeof displayStamp === "function") {
+    const bits = stamp.split("-");
+    if (bits.length === 3) {
+      const date = new Date(Number(bits[0]), Number(bits[1]) - 1, Number(bits[2]));
+      if (!Number.isNaN(date.getTime())) {
+        const formatted = displayStamp(date, "date");
+        if (formatted) return formatted;
+      }
+    }
+  }
+  return stamp;
+}
+
+function currentCalendarSearchMatches() {
+  const searchApi = globalThis.morrowCalendarSearch;
+  const input = $("calendar-search-input");
+  const account = calendarAccount();
+  const payload = state.calendarPayload;
+  const cursor = state.calendarCursor;
+  if (!searchApi || !input || !account || !(cursor instanceof Date) || Number.isNaN(cursor.getTime())) {
+    return { canSearch: false, query: "", results: [] };
+  }
+  const view = calendarView(payload);
+  const scopeMatches = calendarLoadedScopeKey === currentCalendarScopeKey();
+  const canSearch = Boolean(
+    view.showGrid &&
+    scopeMatches &&
+    !calendarAuthFailures.has(account.id) &&
+    (!payload?.accountId || payload.accountId === account.id)
+  );
+  if (!canSearch) return { canSearch: false, query: "", results: [] };
+  const query = String(input.value || "");
+  if (!query.trim()) return { canSearch: true, query, results: [] };
+  const searchOut = searchApi.search(query, {
+    payload,
+    accountId: account.id,
+    checkedCalendarIds: state.calendarIds,
+    year: cursor.getFullYear(),
+    month: cursor.getMonth(),
+    authFailed: calendarAuthFailures.has(account.id),
+  });
+  if (!searchOut.ok) return { canSearch: false, query: "", results: [] };
+  return { canSearch: true, query, results: searchOut.results };
+}
+
+function openCalendarSearchResult(event) {
+  if (!event || !event.id) return;
+  const matches = currentCalendarSearchMatches();
+  if (!matches.canSearch) return;
+  const key = calendarEventKey(event);
+  const matched = matches.results.find((row) => calendarEventKey(row.event) === key);
+  if (!matched) return;
+  const current = calendarEventRecords.get(key) || matched.event;
+  const cursor = state.calendarCursor || new Date();
+  const year = cursor.getFullYear();
+  const month = cursor.getMonth();
+  const stamp = eventDay(current);
+  if (stamp) {
+    const monthStart = dayKey(year, month, 1);
+    const monthEnd = dayKey(year, month, new Date(year, month + 1, 0).getDate());
+    state.calendarFocusDay = stamp < monthStart ? monthStart : stamp > monthEnd ? monthEnd : stamp;
+    paintCalendarFocus(year, month);
+  }
+  selectCalendarEvent(current);
+  const body = $("calendar-body");
+  if (body) {
+    const esc = typeof globalThis.CSS?.escape === "function" ? globalThis.CSS.escape : (v) => String(v).replace(/["\\]/g, "\\$&");
+    body.querySelector(`[data-event-key="${esc(key)}"]`)?.scrollIntoView?.({ block: "nearest" });
+  }
+  const detail = $("calendar-detail");
+  if (detail && !detail.hidden) {
+    detail.tabIndex = -1;
+    if (typeof detail.focus === "function") detail.focus();
+  }
+}
+
+function paintCalendarSearch() {
+  syncCalendarSearchScope();
+  const input = $("calendar-search-input");
+  const clearBtn = $("calendar-search-clear");
+  const resultsEl = $("calendar-search-results");
+  if (!input || !resultsEl) return;
+  const { canSearch, query, results } = currentCalendarSearchMatches();
+  input.disabled = !canSearch;
+  if (!canSearch) {
+    if (clearBtn) clearBtn.hidden = true;
+    if (typeof resultsEl.replaceChildren === "function") resultsEl.replaceChildren();
+    else resultsEl.textContent = "";
+    resultsEl.hidden = true;
+    return;
+  }
+  if (clearBtn) clearBtn.hidden = !query.length;
+  if (!query.trim()) {
+    if (typeof resultsEl.replaceChildren === "function") resultsEl.replaceChildren();
+    else resultsEl.textContent = "";
+    resultsEl.hidden = true;
+    return;
+  }
+  resultsEl.hidden = false;
+  if (!results.length) {
+    const empty = document.createElement("p");
+    empty.className = "calendar-search-empty hint";
+    empty.setAttribute("role", "status");
+    empty.textContent = "No matching events in the loaded month.";
+    resultsEl.replaceChildren(empty);
+    return;
+  }
+  const nodes = results.map(({ event, calendarName }) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "calendar-search-result";
+    const key = calendarEventKey(event);
+    button.dataset.eventId = event.id;
+    button.dataset.eventKey = key;
+    button.style.setProperty("--event-color", calendarColor(event.calendarId));
+    const selected = key === state.calendarEventId;
+    button.classList.toggle("is-selected", selected);
+    button.setAttribute("aria-pressed", String(selected));
+    const dot = document.createElement("span");
+    dot.className = "calendar-search-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const main = document.createElement("span");
+    main.className = "calendar-search-main";
+    const title = document.createElement("span");
+    title.className = "calendar-search-title";
+    title.textContent = event.title || "(no title)";
+    const meta = document.createElement("span");
+    meta.className = "calendar-search-meta";
+    const dateLabel = calendarSearchDateLabel(event);
+    const whenLabel = formatEventWhen(event);
+    meta.textContent = [dateLabel, whenLabel, calendarName, event.location].filter(Boolean).join(" · ");
+    main.append(title, meta);
+    button.append(dot, main);
+    button.addEventListener("click", () => openCalendarSearchResult(event));
+    return button;
+  });
+  resultsEl.replaceChildren(...nodes);
+}
+
+function wireCalendarSearch() {
+  const input = $("calendar-search-input");
+  const clearBtn = $("calendar-search-clear");
+  const resultsEl = $("calendar-search-results");
+  if (!input || !resultsEl) return;
+  input.addEventListener("input", () => paintCalendarSearch());
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      if (!input.value.length) return;
+      event.preventDefault();
+      clearCalendarSearch({ focusInput: true });
+      return;
+    }
+    const buttons = [...resultsEl.querySelectorAll("button.calendar-search-result")];
+    if (event.key === "ArrowDown" && buttons.length) {
+      event.preventDefault();
+      buttons[0].focus();
+      return;
+    }
+    if (event.key === "ArrowUp" && buttons.length) {
+      event.preventDefault();
+      buttons[buttons.length - 1].focus();
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const matches = currentCalendarSearchMatches();
+      if (matches.canSearch && matches.results.length) {
+        openCalendarSearchResult(matches.results[0].event);
+      }
+    }
+  });
+  resultsEl.addEventListener("keydown", (event) => {
+    const buttons = [...resultsEl.querySelectorAll("button.calendar-search-result")];
+    const index = buttons.indexOf(document.activeElement);
+    if (event.key === "Escape") {
+      event.preventDefault();
+      clearCalendarSearch({ focusInput: true });
+      return;
+    }
+    if (!buttons.length) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (index >= 0 && index < buttons.length - 1) buttons[index + 1].focus();
+      else if (index < 0) buttons[0].focus();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (index > 0) buttons[index - 1].focus();
+      else input.focus();
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      buttons[0].focus();
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      buttons[buttons.length - 1].focus();
+    }
+  });
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => clearCalendarSearch({ focusInput: true }));
+  }
+}
+
 let calendarGridKey = "";
 let calendarEventsKey = "";
 const calendarEventRecords = new Map();
@@ -30506,6 +30749,7 @@ function calendarBuckets(events, year, month) {
 }
 function paintCalendar(payload) {
   calendarPaintedAccountId = calendarAccount()?.id || "";
+  syncCalendarSearchScope();
   const view = calendarView(payload);
   const cursor = state.calendarCursor || new Date();
   const year = cursor.getFullYear();
@@ -30535,7 +30779,10 @@ function paintCalendar(payload) {
   if (layout) layout.hidden = !view.showGrid;
   const body = $("calendar-body");
   if (!view.showGrid) {
+    calendarLoadedScopeKey = "";
     paintCalendarDetail(null, "");
+    clearCalendarSearch();
+    paintCalendarSearch();
     return;
   }
   fillCalendarPick(view.calendars);
@@ -30562,6 +30809,8 @@ function paintCalendar(payload) {
     paintAgenda(events);
   }
   paintCalendarSelection(payload);
+  calendarLoadedScopeKey = (!payload?.accountId || payload.accountId === account?.id) ? currentCalendarScopeKey() : "";
+  paintCalendarSearch();
 }
 
 function appendCalendarEvent(parent, event, key, color) {
@@ -30634,6 +30883,7 @@ function focusCalendarDay(year, month, day) {
     return;
   }
   state.calendarCursor = new Date(year, month, 1);
+  syncCalendarSearchScope();
   return loadCalendar().catch((error) => showStatus(error.message, true));
 }
 
@@ -31174,6 +31424,9 @@ function ensureCalendarGrid(year, month) {
   body.replaceChildren(grid);
 }
 function paintCalendarShell() {
+  calendarLoadedScopeKey = "";
+  clearCalendarSearch();
+  paintCalendarSearch();
   const cursor = state.calendarCursor || new Date();
   const year = cursor.getFullYear();
   const month = cursor.getMonth();
@@ -31312,6 +31565,7 @@ function showCalendar() {
     if (detail) detail.hidden = true;
   }
   fillCalendarAccounts();
+  syncCalendarSearchScope();
   showPrimary("calendar", "calendar-panel");
   if (account) prepareCalendarLoad(account, true);
   else setPageBusy("calendar-panel", false);
@@ -31463,6 +31717,7 @@ function shiftMonth(delta) {
   const cursor = state.calendarCursor || new Date();
   state.calendarCursor = new Date(cursor.getFullYear(), cursor.getMonth() + delta, 1);
   state.calendarFocusDay = "";
+  syncCalendarSearchScope();
   loadCalendar().catch((error) => showStatus(error.message, true));
 }
 
@@ -31471,6 +31726,7 @@ function showCalendarToday() {
   state.calendarCursor = now;
   state.calendarFocusDay = localDateStamp(now);
   state.calendarEventId = "";
+  syncCalendarSearchScope();
   loadCalendar().catch((error) => showStatus(error.message, true));
 }
 
@@ -33230,6 +33486,7 @@ function wire() {
   $("calendar-next").addEventListener("click", () => shiftMonth(1));
   $("calendar-today").addEventListener("click", showCalendarToday);
   wireCalendarDate();
+  wireCalendarSearch();
   $("calendar-grant").addEventListener("click", () => guard(grantCalendar));
   $("calendar-add").addEventListener("click", () => openCalendarEditor(null, state.calendarFocusDay));
   $("calendar-create").addEventListener("submit", submitCalendarForm);
@@ -33258,6 +33515,7 @@ function wire() {
     state.calendarId = "";
     state.calendarEventId = "";
     state.calendarFocusDay = "";
+    syncCalendarSearchScope();
     loadCalendar().catch((error) => showStatus(error.message, true));
   });
   $("calendar-pick").addEventListener("change", () => {
