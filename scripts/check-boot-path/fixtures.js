@@ -8,6 +8,7 @@ function mailbox(run) {
   run("check-reader-table-columns.js");
   run("check-mail-selection.js");
   run("check-folder-chips.js");
+  run("check-favorite-folders.js");
   run("check-cross-mailbox-move-ui.js", 60_000);
   run("check-cross-mailbox-copy-ui.js", 60_000);
   run("check-message-context-menu.js");
@@ -48,6 +49,8 @@ function startup(run) {
   run("check-reader-calendar-selection.js");
   run("check-ui-editor-feedback.js", 15_000);
   run("check-calendar-keyboard-followup.js", 15_000);
+  run("check-calendar-search.js", 15_000);
+  run("check-compose-recipient-paste.js", 15_000);
   run("check-undo-sync-races.js", 15_000);
   run("check-unread-hold.js", 15_000);
   run("check-update-publisher.js", 0);

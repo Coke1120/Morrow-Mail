@@ -60,6 +60,7 @@ pub(crate) struct SummaryColumns {
     pub(crate) has_starred: bool,
     pub(crate) has_is_draft: bool,
     pub(crate) has_has_attachments: bool,
+    pub(crate) has_gmail_id: bool,
 }
 
 impl SummaryColumns {
@@ -89,6 +90,7 @@ impl SummaryColumns {
                 "starred" => cols.has_starred = true,
                 "is_draft" => cols.has_is_draft = true,
                 "has_attachments" => cols.has_has_attachments = true,
+                "gmail_id" => cols.has_gmail_id = true,
                 _ => {}
             }
         }
@@ -678,6 +680,15 @@ fn has_table(db: &Connection, name: &str) -> bool {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
         [name],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1, 'main') WHERE name = ?2 COLLATE NOCASE)",
+        params![table, column],
         |row| row.get::<_, bool>(0),
     )
     .unwrap_or(false)
@@ -1365,6 +1376,114 @@ pub(crate) fn handle_preview_attachment_data_with_db(
     zip_directory::read(&bytes).map_err(|msg| error_envelope("invalid-data-preview", msg))
 }
 
+fn normalize_folder_entry(folder: &mut Value, is_gmail: bool) {
+    let Some(obj) = folder.as_object_mut() else {
+        return;
+    };
+    let well = obj
+        .get("wellKnownName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let provider_id = obj
+        .get("providerId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    let is_gmail_all = is_gmail
+        && (well.as_deref() == Some("all")
+            || matches!(id, "[Gmail]/All Mail" | "[Google Mail]/All Mail"));
+    let final_well = if is_gmail_all {
+        Some("all".to_owned())
+    } else {
+        well
+    };
+    obj.insert(
+        "wellKnownName".into(),
+        final_well.as_deref().map_or(Value::Null, |w| json!(w)),
+    );
+    obj.insert(
+        "providerId".into(),
+        provider_id.as_deref().map_or(Value::Null, |p| json!(p)),
+    );
+    obj.insert(
+        "type".into(),
+        json!(if final_well.is_some() {
+            "system"
+        } else {
+            "user"
+        }),
+    );
+    if is_gmail_all {
+        let cur_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+        if cur_name.is_empty() || matches!(cur_name, "[Gmail]/All Mail" | "[Google Mail]/All Mail")
+        {
+            obj.insert("name".into(), json!("All Mail"));
+        }
+    }
+}
+
+fn count_virtual_folder_totals(
+    db: &Connection,
+    account_id: &str,
+    has_messages: bool,
+    has_starred: bool,
+) -> Result<(i64, i64), Value> {
+    if !has_messages {
+        return Ok((0, 0));
+    }
+    if has_starred {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT COALESCE(SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0)
+                 FROM main.messages
+                 WHERE account_id COLLATE BINARY = ?1",
+            )
+            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
+        stmt.query_row([account_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))
+    } else {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT COALESCE(SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END), 0)
+                 FROM main.messages
+                 WHERE account_id COLLATE BINARY = ?1",
+            )
+            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
+        let unread = stmt
+            .query_row([account_id], |row| row.get(0))
+            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
+        Ok((unread, 0))
+    }
+}
+
+fn virtual_folder_view(
+    id: &str,
+    name: &str,
+    well_known: &str,
+    filter_key: &str,
+    total_count: i64,
+    copy: &str,
+) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "wellKnownName": well_known,
+        "type": "virtual",
+        "view": { filter_key: true },
+        "totalCount": total_count,
+        "unreadCount": 0,
+        "chip": true,
+        "dropCopy": copy,
+        "filterCopy": copy,
+        "children": [],
+    })
+}
+
 pub fn handle_list_accounts(
     effects: &dyn PlatformEffects,
     directory: &Path,
@@ -1374,49 +1493,144 @@ pub fn handle_list_accounts(
 }
 
 pub(crate) fn handle_list_accounts_with_db(db: &Connection) -> Result<Value, Value> {
-    let mut stmt = db
-        .prepare_cached("SELECT id, email, label, profile FROM main.accounts ORDER BY id")
-        .map_err(|_| error_envelope("mail_db", "Accounts query failed."))?;
-    let accounts = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .map_err(|_| error_envelope("mail_db", "Accounts query failed."))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| error_envelope("mail_db", "Accounts query failed."))?;
-    let mut folder_stmt = db
-        .prepare_cached(
-            "SELECT path, name, well_known FROM main.folders WHERE account_id COLLATE BINARY = ?1
-             ORDER BY (path COLLATE BINARY = 'INBOX') DESC, path COLLATE BINARY",
-        )
-        .map_err(|_| error_envelope("mail_db", "Folders query failed."))?;
-    let mut out = Vec::with_capacity(accounts.len());
-    for (id, email, label, profile) in accounts {
-        let primary = folder_stmt
-            .query_map([&id], |row| {
-                Ok(json!({
-                    "id": row.get::<_, String>(0)?,
-                    "name": row.get::<_, String>(1)?,
-                    "wellKnownName": row.get::<_, Option<String>>(2)?,
-                }))
-            })
-            .map_err(|_| error_envelope("mail_db", "Folders query failed."))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| error_envelope("mail_db", "Folders query failed."))?;
-        out.push(json!({
-            "id": id,
-            "email": email,
-            "label": label,
-            "profile": profile.unwrap_or_else(|| "custom".into()),
-            "folders": { "primary": primary },
-        }));
+    if !has_table(db, "accounts") {
+        return Err(error_envelope("mail_db", "Accounts query failed."));
     }
-    Ok(json!(out))
+    let has_messages = has_table(db, "messages");
+    let has_starred = has_messages && SummaryColumns::detect(db).has_starred;
+    let mut views = morrow_mail_engine::storage::account_views(db);
+
+    for view in &mut views {
+        let Some(obj) = view.as_object_mut() else {
+            continue;
+        };
+        let account_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let profile = obj
+            .get("imapSmtpProfile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("custom")
+            .to_owned();
+        obj.insert("imapSmtpProfile".into(), json!(profile));
+        obj.insert("profile".into(), json!(profile));
+        if obj.get("needsReauth").and_then(Value::as_bool) != Some(true) {
+            obj.insert("reauthReason".into(), Value::Null);
+            obj.insert("reauthDetectedAt".into(), Value::Null);
+        }
+
+        let is_gmail = matches!(profile.to_ascii_lowercase().as_str(), "gmail" | "google")
+            || obj.get("mailTransport").and_then(Value::as_str) == Some("gmail_api");
+
+        let mut primary = obj
+            .get("folders")
+            .and_then(|f| f.get("primary"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut more = obj
+            .get("folders")
+            .and_then(|f| f.get("more"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        for folder in &mut primary {
+            normalize_folder_entry(folder, is_gmail);
+        }
+        for folder in &mut more {
+            normalize_folder_entry(folder, is_gmail);
+        }
+
+        // Promote Gmail All Mail (wellKnownName == "all") ahead of Inbox in primary.
+        let mut all_mail_folders = Vec::new();
+        primary.retain_mut(|folder| {
+            if folder.get("wellKnownName").and_then(Value::as_str) == Some("all") {
+                all_mail_folders.push(folder.clone());
+                false
+            } else {
+                true
+            }
+        });
+        more.retain_mut(|folder| {
+            if folder.get("wellKnownName").and_then(Value::as_str) == Some("all") {
+                all_mail_folders.push(folder.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !all_mail_folders.is_empty() {
+            all_mail_folders.extend(primary);
+            primary = all_mail_folders;
+        }
+
+        for folder in &mut primary {
+            if let Some(folder_obj) = folder.as_object_mut() {
+                folder_obj.insert("chip".into(), json!(true));
+            }
+        }
+
+        if obj.get("unreadCount").and_then(Value::as_i64).unwrap_or(0) == 0 {
+            if let Some(inbox_unread) = primary.iter().chain(more.iter()).find_map(|f| {
+                let is_inbox = f.get("wellKnownName").and_then(Value::as_str) == Some("inbox")
+                    || f.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.eq_ignore_ascii_case("INBOX"));
+                is_inbox
+                    .then(|| f.get("unreadCount").and_then(Value::as_i64).unwrap_or(0))
+                    .filter(|&count| count > 0)
+            }) {
+                obj.insert("unreadCount".into(), json!(inbox_unread));
+                obj.insert("cachedPrimaryUnreadCount".into(), json!(inbox_unread));
+            }
+        }
+
+        let (unread_total, starred_total) =
+            count_virtual_folder_totals(db, &account_id, has_messages, has_starred)?;
+        let has_starred_folder = primary
+            .iter()
+            .chain(more.iter())
+            .any(|f| f.get("id").and_then(Value::as_str) == Some("__morrow_starred__"));
+        let has_unread_folder = primary
+            .iter()
+            .chain(more.iter())
+            .any(|f| f.get("id").and_then(Value::as_str) == Some("__morrow_unread__"));
+        if !has_starred_folder {
+            primary.push(virtual_folder_view(
+                "__morrow_starred__",
+                "Starred",
+                "starred",
+                "flagged",
+                starred_total,
+                "Starred is a filter. Use the star control to flag a message.",
+            ));
+        }
+        if !has_unread_folder {
+            primary.push(virtual_folder_view(
+                "__morrow_unread__",
+                "Unread",
+                "unread",
+                "unread",
+                unread_total,
+                "Unread is a filter. Mark a message unread instead.",
+            ));
+        }
+
+        obj.insert(
+            "folders".into(),
+            json!({
+                "primary": primary,
+                "more": more,
+            }),
+        );
+    }
+
+    Ok(Value::Array(views))
 }
 
 fn sqlite_ref_to_json(val: rusqlite::types::ValueRef<'_>) -> Value {
@@ -1645,6 +1859,9 @@ pub(crate) fn handle_list_from_cache_with_db(
 
     let mut is_drafts_scope = false;
     let count_scope: ListCountScope;
+    let has_gmail_messages = cols.has_gmail_id && has_table(&cached.conn, "gmail_messages");
+    let has_folder_provider_id =
+        has_gmail_messages && has_column(&cached.conn, "folders", "provider_id");
 
     let filter_key = format!(
         "u={};tm={};att={};lf={};er={}:{};ret={}",
@@ -1775,6 +1992,26 @@ pub(crate) fn handle_list_from_cache_with_db(
                 where_parts.push("unread = 1".to_owned());
             }
         }
+        if has_gmail_messages && has_folder_provider_id {
+            where_parts.push(
+                "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
+                    SELECT 1 FROM main.folders f
+                    JOIN main.gmail_messages gm
+                      ON gm.account_id COLLATE BINARY = messages.account_id
+                     AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                    WHERE f.account_id COLLATE BINARY = messages.account_id
+                      AND f.path COLLATE BINARY = messages.folder_path
+                      AND f.provider_id COLLATE BINARY = 'INBOX'
+                      AND json_valid(gm.labels_json)
+                      AND json_type(gm.labels_json) = 'array'
+                      AND (
+                          NOT EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value = 'INBOX')
+                          OR EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('TRASH', 'SPAM'))
+                      )
+                ))"
+                    .to_owned(),
+            );
+        }
         count_scope = ListCountScope::Primary {
             boxes_json,
             filter_key,
@@ -1818,16 +2055,21 @@ pub(crate) fn handle_list_from_cache_with_db(
                 where_parts.push("0 = 1".to_owned());
             }
         } else {
-            let well_known: Option<Option<String>> = cached
+            let folder_sql = if has_folder_provider_id {
+                "SELECT well_known, provider_id FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2 LIMIT 1"
+            } else {
+                "SELECT well_known, NULL AS provider_id FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2 LIMIT 1"
+            };
+            let folder_meta: Option<(Option<String>, Option<String>)> = cached
                 .conn
-                .prepare_cached(
-                    "SELECT well_known FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2 LIMIT 1",
-                )
+                .prepare_cached(folder_sql)
                 .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?
-                .query_row(params![account_id, folder_id], |row| row.get(0))
+                .query_row(params![account_id, folder_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()
                 .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?;
-            let Some(well_known) = well_known else {
+            let Some((well_known, provider_id)) = folder_meta else {
                 return Err(error_envelope("unknown_folder", "Unknown synthetic folder"));
             };
             is_drafts_scope = well_known
@@ -1838,6 +2080,68 @@ pub(crate) fn handle_list_from_cache_with_db(
             where_parts.push(format!(
                 "account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pf}"
             ));
+            if has_gmail_messages {
+                if let Some(pid) = provider_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let is_all_mail =
+                        well_known.as_deref() == Some("all") || pid == "__gmail_all__";
+                    if is_all_mail {
+                        where_parts.push(
+                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
+                                SELECT 1 FROM main.gmail_messages gm
+                                WHERE gm.account_id COLLATE BINARY = messages.account_id
+                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                                  AND json_valid(gm.labels_json)
+                                  AND json_type(gm.labels_json) = 'array'
+                                  AND EXISTS (
+                                      SELECT 1 FROM json_each(gm.labels_json) jl
+                                      WHERE jl.value IN ('TRASH', 'SPAM')
+                                  )
+                            ))"
+                            .to_owned(),
+                        );
+                    } else if pid == "TRASH" || pid == "SPAM" {
+                        let plid = push_param(&mut bindings, pid.to_owned().into());
+                        where_parts.push(format!(
+                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
+                                SELECT 1 FROM main.gmail_messages gm
+                                WHERE gm.account_id COLLATE BINARY = messages.account_id
+                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                                  AND json_valid(gm.labels_json)
+                                  AND json_type(gm.labels_json) = 'array'
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM json_each(gm.labels_json) jl
+                                      WHERE jl.value = {plid}
+                                  )
+                            ))"
+                        ));
+                    } else {
+                        let plid = push_param(&mut bindings, pid.to_owned().into());
+                        where_parts.push(format!(
+                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
+                                SELECT 1 FROM main.gmail_messages gm
+                                WHERE gm.account_id COLLATE BINARY = messages.account_id
+                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                                  AND json_valid(gm.labels_json)
+                                  AND json_type(gm.labels_json) = 'array'
+                                  AND (
+                                      NOT EXISTS (
+                                          SELECT 1 FROM json_each(gm.labels_json) jl
+                                          WHERE jl.value = {plid}
+                                      )
+                                      OR EXISTS (
+                                          SELECT 1 FROM json_each(gm.labels_json) jl
+                                          WHERE jl.value IN ('TRASH', 'SPAM')
+                                      )
+                                  )
+                            ))"
+                        ));
+                    }
+                }
+            }
             if filter_unread {
                 if let Some(ref rid) = retain_id {
                     let pr = push_param(&mut bindings, rid.clone().into());
@@ -2087,10 +2391,42 @@ pub(crate) fn handle_list_from_cache_with_db(
             .conn
             .prepare_cached(&row_sql)
             .map_err(|err| map_db_err(err, "mail_db", "Message list projection failed."))?;
+        let mut label_stmt = if has_gmail_messages {
+            cached
+                .conn
+                .prepare_cached(
+                    "SELECT gm.labels_json
+                     FROM main.messages m
+                     JOIN main.gmail_messages gm
+                       ON gm.account_id COLLATE BINARY = m.account_id
+                      AND gm.provider_id COLLATE BINARY = m.gmail_id
+                     WHERE m.id COLLATE BINARY = ?1
+                     LIMIT 1",
+                )
+                .ok()
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(page_ids.len());
         for id in page_ids {
             match row_stmt.query_row([&id], map_summary_row) {
-                Ok(item) => out.push(item),
+                Ok(mut item) => {
+                    if let Some(ref mut lstmt) = label_stmt {
+                        if let Ok(Some(raw_labels)) = lstmt
+                            .query_row([&id], |r| r.get::<_, Option<String>>(0))
+                            .optional()
+                        {
+                            if let Some(raw_str) = raw_labels {
+                                if let Ok(Value::Array(arr)) =
+                                    serde_json::from_str::<Value>(&raw_str)
+                                {
+                                    item["labelIds"] = Value::Array(arr);
+                                }
+                            }
+                        }
+                    }
+                    out.push(item);
+                }
                 Err(err) if recipient_index::is_interrupted(&err) => {
                     return Err(map_db_err(
                         err,

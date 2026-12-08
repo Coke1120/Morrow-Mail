@@ -501,6 +501,13 @@ async function loadLocalFolders() {
 
 function openLocalFolderMenu(folder, x, y) {
   const menu = ensureOrganizeMenu(); menu.replaceChildren(); menu.setAttribute("aria-label", "Local folder");
+  if (folder && !isVirtualMailbox(folder) && favoriteFoldersHelper()) {
+    const pinned = isFavoriteFolder(LOCAL_ACCOUNT_ID, folder.id, folder.providerId);
+    appendMenuAction(menu, pinned ? "Unpin from Favorites" : "Pin to Favorites", () => {
+      if (pinned) unpinFavoriteFolder(LOCAL_ACCOUNT_ID, folder.id, folder.providerId);
+      else pinFavoriteFolder(LOCAL_ACCOUNT_ID, folder.id, folder.providerId);
+    });
+  }
   appendMenuAction(menu, folder ? "New subfolder…" : "New local folder…", () => guard(() => manageLocalFolder("create", folder)));
   appendMenuAction(menu, "Import MBOX…", () => guard(() => openMboxImport(folder?.id)));
   appendMenuAction(menu, "Import EML…", () => guard(() => openMboxImport(folder?.id, "eml")));
@@ -893,28 +900,36 @@ function captureTransferFolderChoice(session) {
   session.folderCapabilityProof = transferDestinationCapabilityProof(session, folderId);
 }
 
-function retireCrossMailboxReview(session, reviewId = session?.reviewId) {
-  if (session && session.reviewId === reviewId) { session.reviewId = null; session.review = null; }
-  if (!reviewId) return;
-  if (session) {
-    session.retiredReviews ||= new Set();
-    if (session.retiredReviews.has(reviewId)) return;
-    session.retiredReviews.add(reviewId);
+function retireCrossMailboxReview(session, reviewId) {
+  const ids = reviewId ? [reviewId] : [...new Set([...(session?.reviewIds || []), ...(session?.reviewId ? [session.reviewId] : [])])];
+  if (!reviewId && session) { session.reviewId = null; session.review = null; session.reviewIds = []; }
+  else if (session && session.reviewId === reviewId) { session.reviewId = null; session.review = null; }
+  for (const id of ids) {
+    if (!id) continue;
+    if (session) {
+      session.retiredReviews ||= new Set();
+      if (session.retiredReviews.has(id)) continue;
+      session.retiredReviews.add(id);
+    }
+    // Cancellation retires an unused ticket only. It never retries or recalls an upload.
+    call("mail:crossMailboxCopy", { action: "cancelReview", reviewId: id }).catch(() => {});
   }
-  // Cancellation retires an unused ticket only. It never retries or recalls an upload.
-  return call("mail:crossMailboxCopy", { action: "cancelReview", reviewId }).catch(() => {});
 }
 
-function retireCrossMailboxMoveReview(session, reviewId = session?.moveReviewId) {
-  if (session?.moveReviewId === reviewId) { session.moveReviewId = null; session.moveReview = null; }
-  if (!reviewId) return;
-  if (session) {
-    session.retiredMoveReviews ||= new Set();
-    if (session.retiredMoveReviews.has(reviewId)) return;
-    session.retiredMoveReviews.add(reviewId);
+function retireCrossMailboxMoveReview(session, reviewId) {
+  const ids = reviewId ? [reviewId] : [...new Set([...(session?.moveReviewIds || []), ...(session?.moveReviewId ? [session.moveReviewId] : [])])];
+  if (!reviewId && session) { session.moveReviewId = null; session.moveReview = null; session.moveReviewIds = []; }
+  else if (session?.moveReviewId === reviewId) { session.moveReviewId = null; session.moveReview = null; }
+  for (const id of ids) {
+    if (!id) continue;
+    if (session) {
+      session.retiredMoveReviews ||= new Set();
+      if (session.retiredMoveReviews.has(id)) continue;
+      session.retiredMoveReviews.add(id);
+    }
+    // Revocation fences future source writes. It cannot recall a request that already started.
+    call("mail:crossMailboxMove", { action: "cancelReview", reviewId: id }).catch(() => {});
   }
-  // Revocation fences future source writes. It cannot recall a Gmail POST that started.
-  return call("mail:crossMailboxMove", { action: "cancelReview", reviewId }).catch(() => {});
 }
 
 function gmailApiTransferSources(session) {
@@ -925,10 +940,16 @@ function gmailApiTransferSources(session) {
   });
 }
 
+function remoteTransferSources(session) {
+  return !!session?.messages.length && session.messages.every(message => {
+    const account = state.accounts.find(row => row.id === message.accountId);
+    return !isLocalMail(message) && account?.platform === "imap" && !!message.contextOwner;
+  });
+}
+
 function crossMailboxMoveAvailable(session, folderId = $("local-transfer-folder").value) {
-  return gmailApiTransferSources(session) && session.moveCapabilities?.moveEnabled === true
-    && session.moveCapabilities.sourceGmailOnly === true && session.moveCapabilityFolder === folderId
-    && !session.moveLoading && !session.moveInvalidated;
+  return remoteTransferSources(session) && session.moveCapabilities?.moveEnabled === true
+    && session.moveCapabilityFolder === folderId && !session.moveLoading && !session.moveInvalidated;
 }
 
 function crossMailboxMoveNavigationKey() {
@@ -940,7 +961,7 @@ function crossMailboxMoveChoiceCurrent(session, generation, folderId) {
     && crossMailboxMoveAvailable(session, folderId) && transferChoiceCurrent(session, generation, folderId, "move");
 }
 
-function cancelCrossMailboxMoveIntent(session = localTransfer, reason = "Move review cancelled. Verified destination copies stay; remaining Gmail sources are retained.") {
+function cancelCrossMailboxMoveIntent(session = localTransfer, reason = "Move review cancelled. Verified destination copies stay; remaining source messages are retained.") {
   if (!session || session.destination?.accountId === LOCAL_ACCOUNT_ID || session.mode !== "move") return;
   session.moveInvalidated = reason;
   session.stop = true;
@@ -949,16 +970,55 @@ function cancelCrossMailboxMoveIntent(session = localTransfer, reason = "Move re
 }
 
 function cancelCrossMailboxMoveOnNavigation() {
-  cancelCrossMailboxMoveIntent(localTransfer, "Mailbox navigation changed. Remaining Gmail Trash actions were cancelled. Verified destination copies stay; a started source write cannot be recalled.");
+  cancelCrossMailboxMoveIntent(localTransfer, "Mailbox navigation changed. Remaining source move actions were cancelled. Verified destination copies stay; a started source write cannot be recalled.");
 }
 
 function observeCrossMailboxMoveContext() {
   const session = localTransfer;
   if (!session || session.mode !== "move" || session.destination?.accountId === LOCAL_ACCOUNT_ID || session.moveInvalidated) return;
   if (!session.current() || session.moveNavigation && session.moveNavigation !== crossMailboxMoveNavigationKey()
-    || session.moveReviewId && !transferChoiceCurrent(session, session.generation, $("local-transfer-folder").value, "move")) {
-    cancelCrossMailboxMoveIntent(session, "The reviewed source, destination, folder or navigation changed. Remaining Gmail Trash actions were cancelled; verified destination copies stay.");
+    || (session.moveReviewId || session.moveReviewIds?.length) && !transferChoiceCurrent(session, session.generation, $("local-transfer-folder").value, "move")) {
+    cancelCrossMailboxMoveIntent(session, "The reviewed source, destination, folder or navigation changed. Remaining source move actions were cancelled; verified destination copies stay.");
   }
+}
+
+const CROSS_MAILBOX_IPC_LIMIT_BYTES = 3800;
+const crossMailboxUtf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+function utf8ByteLength(text) {
+  if (crossMailboxUtf8Encoder) return crossMailboxUtf8Encoder.encode(text).length;
+  return unescape(encodeURIComponent(text)).length;
+}
+
+function crossMailboxTransferParamsFor(session, messages, action, folderId) {
+  return {
+    action,
+    items: messages.map(row => ({ emailId: row.id, accountId: row.accountId })),
+    contextOwners: messages.filter(row => !isLocalMail(row)).map(row => ({ ...row.contextOwner })),
+    destinationAccountId: session.destination.accountId,
+    destinationOwner: { ...session.destination.owner },
+    ...(folderId === undefined ? {} : { folderId }),
+  };
+}
+
+function crossMailboxChunkMessages(session, action, folderId, maxBytes = CROSS_MAILBOX_IPC_LIMIT_BYTES) {
+  const messages = session.messages || [];
+  if (!messages.length) return [];
+  if (utf8ByteLength(JSON.stringify(crossMailboxTransferParamsFor(session, messages, action, folderId))) <= maxBytes) {
+    return [messages];
+  }
+  const chunks = [];
+  let current = [];
+  for (const row of messages) {
+    const candidate = [...current, row];
+    if (current.length && utf8ByteLength(JSON.stringify(crossMailboxTransferParamsFor(session, candidate, action, folderId))) > maxBytes) {
+      chunks.push(current);
+      current = [row];
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
 }
 
 async function checkCrossMailboxMoveCapabilities(session, generation = session.generation) {
@@ -967,9 +1027,21 @@ async function checkCrossMailboxMoveCapabilities(session, generation = session.g
   if (session.destination?.accountId === LOCAL_ACCOUNT_ID || !folderId || !session.capabilities?.copyEnabled) { paintLocalTransferMode(); return; }
   session.moveLoading = true; paintLocalTransferMode();
   try {
-    const result = await call("mail:crossMailboxMove", crossMailboxTransferParams(session, "capabilities", folderId));
-    if (!transferChoiceCurrent(session, generation, folderId, mode)) return;
-    session.moveCapabilities = result?.sourceGmailOnly === true && typeof result.moveEnabled === "boolean" ? result : null;
+    const chunks = crossMailboxChunkMessages(session, "capabilities", folderId);
+    let merged = null;
+    for (const chunk of chunks) {
+      const result = await call("mail:crossMailboxMove", crossMailboxTransferParamsFor(session, chunk, "capabilities", folderId));
+      if (!transferChoiceCurrent(session, generation, folderId, mode)) return;
+      if (!result || typeof result.moveEnabled !== "boolean") { merged = null; break; }
+      if (!merged) {
+        merged = { ...result };
+      } else {
+        merged.moveEnabled = merged.moveEnabled && result.moveEnabled;
+        if (!result.moveEnabled && result.moveReason) merged.moveReason = result.moveReason;
+      }
+      if (!merged.moveEnabled) break;
+    }
+    session.moveCapabilities = merged;
     session.moveCapabilityFolder = folderId;
   } catch { /* Copy remains independent when Move capability discovery is unavailable. */ }
   finally {
@@ -977,60 +1049,90 @@ async function checkCrossMailboxMoveCapabilities(session, generation = session.g
   }
 }
 
-async function reviewCrossMailboxGmailTrash(session, generation, folderId, copies, copyReviewId) {
-  const retained = "Verified destination copies stay. Remaining Gmail sources were retained.";
-  if (!crossMailboxMoveChoiceCurrent(session, generation, folderId)) return { detail: retained + " " + (session.moveInvalidated || "Move was stopped before source review."), error: false };
-  let review;
+async function executeCrossMailboxSourceMove(session, generation, folderId, chunkCopies) {
+  const isGmailSource = gmailApiTransferSources(session);
+  const retained = "Verified destination copies stay. Remaining source messages were retained.";
+  if (!crossMailboxMoveChoiceCurrent(session, generation, folderId)) {
+    return { detail: retained + " " + (session.moveInvalidated || "Move was stopped before source removal."), error: false };
+  }
   const outcomes = [];
+  const openedReviewIds = [];
   try {
-    $("local-transfer-status").textContent = "Copy verified. Preparing a separate Gmail Trash review; no source Trash has been authorized.";
-    review = await call("mail:crossMailboxMove", crossMailboxTransferParams(session, "review", folderId));
-    if (!crossMailboxMoveChoiceCurrent(session, generation, folderId)) {
-      retireCrossMailboxMoveReview(session, review?.reviewId); return { detail: retained + " Move review was cancelled.", error: false };
-    }
-    const entries = Array.isArray(review?.entries) ? review.entries : [];
-    const expected = new Map(session.messages.map((message, index) => [JSON.stringify([message.accountId, message.id]), copies[index].receiptId]));
-    const seen = new Set();
-    const valid = review?.reviewId && review.reviewId !== copyReviewId && review.accountId === session.destination.accountId && review.folderId === folderId
-      && review.sourceCount === session.messages.length && entries.length === expected.size && entries.every(entry => {
-      const key = JSON.stringify([entry.accountId, entry.emailId]);
-      if (seen.has(key) || !entry.copyReceiptId || expected.get(key) !== entry.copyReceiptId) return false;
-      seen.add(key); return true;
-    });
-    if (!valid) throw new Error("The Move review did not match the exact verified Copy receipts. No source Trash was authorized.");
-    session.moveReviewId = review.reviewId; session.moveReview = review;
-    const sourceLabels = review.sourceLabels?.join(", ") || [...new Set(session.messages.map(message => accountLabel(state.accounts.find(account => account.id === message.accountId))))].join(", ");
-    const destinationLabel = review.destinationLabel || session.destination.accountId + " / " + folderId;
-    const body = `${review.sourceCount} verified destination cop${review.sourceCount === 1 ? "y is" : "ies are"} saved at ${destinationLabel}. This is a separate source action: move the reviewed Gmail originals from ${sourceLabels} to Gmail Trash across all their labels. Gmail retention can later delete Trash. The copy and source Trash are not atomic. No Undo is provided here. Cancel keeps the copies and the sources. Stop cancels later source writes; an already started Gmail request cannot be recalled. ${[...(review.notices || [])].join(" ")}`;
-    $("local-transfer-status").textContent = body;
-    const answer = await askConfirm({ title: "Move Gmail originals to Trash?", body, confirm: "Move Gmail originals to Trash", cancel: "Keep sources and copies" });
-    if (!crossMailboxMoveChoiceCurrent(session, generation, folderId) || session.moveReviewId !== review.reviewId || !answer?.ok) return { detail: retained + " Separate Gmail Trash confirmation was cancelled.", error: false };
-    if (review.expiresAt && new Date(review.expiresAt).getTime() <= Date.now()) return { detail: retained + " The separate Move review expired; no source request was started.", error: true };
-    for (const message of session.messages) {
-      if (!crossMailboxMoveChoiceCurrent(session, generation, folderId) || session.moveReviewId !== review.reviewId) break;
-      const copyReceiptId = expected.get(JSON.stringify([message.accountId, message.id]));
-      $("local-transfer-status").textContent = `Moving Gmail original ${outcomes.length + 1} of ${session.messages.length} to Trash… Verified destination copies stay.`;
-      let result;
-      try { result = await call("mail:crossMailboxMove", { action: "move", reviewId: review.reviewId, emailId: message.id, accountId: message.accountId, confirmed: true }); }
-      catch (failure) { return { detail: `${outcomes.filter(row => row.sourceTrashed).length} Gmail source Trash actions confirmed. A source result is uncertain: ${failure.message} Destination copies stay. No automatic retry or Undo is available; check Gmail before further action.`, error: true }; }
-      if (!result || !["moved", "already_moved", "source_retained", "unknown"].includes(result.status) || result.copyReceiptId !== copyReceiptId
-        || result.destination?.accountId !== session.destination.accountId || result.destination?.folderId !== folderId
-        || ["moved", "already_moved"].includes(result.status) && (!result.moveReceiptId || result.sourceTrashed !== true || result.sourceRetained !== false)
-        || result.status === "unknown" && (!result.moveReceiptId || result.sourceRetained !== null || result.sourceTrashed !== null)
-        || result.status === "source_retained" && (result.sourceRetained !== true || result.sourceTrashed !== false)) {
-        return { detail: "A Gmail source result could not be verified. Destination copies stay; source state is uncertain. No automatic retry or Undo is available. Check Gmail before further action.", error: true };
-      }
-      outcomes.push(result);
-      if (result.status === "unknown") return { detail: `${outcomes.filter(row => row.sourceTrashed).length} Gmail source Trash actions confirmed; one source outcome is uncertain. Destination copies stay. No automatic retry or Undo is available; check Gmail before further action. ${result.detail || ""}`, error: true };
-      if (result.status === "source_retained") break;
+    $("local-transfer-status").textContent = isGmailSource
+      ? "Copy verified. Removing only the current Gmail source label (other labels and All Mail stay intact)…"
+      : "Copy verified. Moving source messages via IMAP UID MOVE…";
+    for (const { chunk, copies, copyReviewId } of chunkCopies) {
       if (!crossMailboxMoveChoiceCurrent(session, generation, folderId)) break;
+      const review = await call("mail:crossMailboxMove", crossMailboxTransferParamsFor(session, chunk, "review", folderId));
+      if (!crossMailboxMoveChoiceCurrent(session, generation, folderId)) {
+        retireCrossMailboxMoveReview(session, review?.reviewId);
+        return { detail: retained + " Move review was cancelled.", error: false };
+      }
+      const entries = Array.isArray(review?.entries) ? review.entries : [];
+      const expected = new Map(chunk.map((message, index) => [JSON.stringify([message.accountId, message.id]), copies[index].receiptId]));
+      const seen = new Set();
+      const valid = review?.reviewId && review.reviewId !== copyReviewId && review.accountId === session.destination.accountId && review.folderId === folderId
+        && review.sourceCount === chunk.length && entries.length === expected.size && entries.every(entry => {
+          const key = JSON.stringify([entry.accountId, entry.emailId]);
+          if (seen.has(key) || !entry.copyReceiptId || expected.get(key) !== entry.copyReceiptId) return false;
+          seen.add(key); return true;
+        });
+      if (!valid) throw new Error("The Move review did not match the exact verified Copy receipts. No source message was removed.");
+      if (review.expiresAt && new Date(review.expiresAt).getTime() <= Date.now()) {
+        retireCrossMailboxMoveReview(session, review.reviewId);
+        return { detail: retained + " The Move review expired; no source request was started.", error: true };
+      }
+      session.moveReviewId = review.reviewId;
+      session.moveReview = review;
+      session.moveReviewIds = [...new Set([...(session.moveReviewIds || []), review.reviewId])];
+      openedReviewIds.push(review.reviewId);
+
+      for (const message of chunk) {
+        if (!crossMailboxMoveChoiceCurrent(session, generation, folderId) || session.moveReviewId !== review.reviewId) break;
+        const copyReceiptId = expected.get(JSON.stringify([message.accountId, message.id]));
+        $("local-transfer-status").textContent = isGmailSource
+          ? `Removing current Gmail source label ${outcomes.length + 1} of ${session.messages.length}… Verified destination copies stay.`
+          : `Moving IMAP source ${outcomes.length + 1} of ${session.messages.length} to Trash… Verified destination copies stay.`;
+        let result;
+        try {
+          result = await call("mail:crossMailboxMove", { action: "move", reviewId: review.reviewId, emailId: message.id, accountId: message.accountId, confirmed: true });
+        } catch (failure) {
+          const movedCount = outcomes.filter(row => row.sourceRemoved === true || row.sourceTrashed === true).length;
+          return { detail: `${movedCount} source removals confirmed. A source result is uncertain: ${failure.message} Destination copies stay. No automatic retry or Undo is available; check the source mailbox before further action.`, error: true };
+        }
+        const didRemove = result?.sourceRemoved === true || result?.sourceTrashed === true;
+        if (!result || !["moved", "already_moved", "source_retained", "unknown"].includes(result.status) || result.copyReceiptId !== copyReceiptId
+          || result.destination?.accountId !== session.destination.accountId || result.destination?.folderId !== folderId
+          || ["moved", "already_moved"].includes(result.status) && (!result.moveReceiptId || !didRemove || result.sourceRetained !== false)
+          || result.status === "unknown" && (!result.moveReceiptId || result.sourceRetained !== null || (result.sourceTrashed !== null && result.sourceRemoved !== null))
+          || result.status === "source_retained" && (result.sourceRetained !== true || didRemove)) {
+          return { detail: "A source move result could not be verified. Destination copies stay; source state is uncertain. No automatic retry or Undo is available. Check the source mailbox before further action.", error: true };
+        }
+        outcomes.push(result);
+        if (result.status === "unknown") {
+          const movedCount = outcomes.filter(row => row.sourceRemoved === true || row.sourceTrashed === true).length;
+          return { detail: `${movedCount} source removals confirmed; one source outcome is uncertain. Destination copies stay. No automatic retry or Undo is available; check the source mailbox before further action. ${result.detail || ""}`, error: true };
+        }
+        if (result.status === "source_retained") break;
+        if (!crossMailboxMoveChoiceCurrent(session, generation, folderId)) break;
+      }
+      retireCrossMailboxMoveReview(session, review.reviewId);
+      if (outcomes.at(-1)?.status === "source_retained" || !crossMailboxMoveChoiceCurrent(session, generation, folderId)) break;
     }
-    const moved = outcomes.filter(row => row.sourceTrashed === true).length;
+    const moved = outcomes.filter(row => row.sourceRemoved === true || row.sourceTrashed === true).length;
     const refreshPending = outcomes.some(row => row.cacheRefreshPending === true);
-    return { detail: `${moved} Gmail originals confirmed in Trash; ${session.messages.length - moved} retained or not attempted. Verified destination copies stay. Gmail retention applies; no Undo is provided. ${refreshPending ? "Local cache refresh is pending. Refresh the Gmail source mailbox to update its folders; do not repeat the Move. " : ""}${session.moveInvalidated || (session.stop ? "Stopped; remaining source requests were cancelled." : outcomes.find(row => row.status === "source_retained")?.detail || "")}`, error: refreshPending };
+    const summaryPrefix = isGmailSource
+      ? `${moved} Gmail message${moved === 1 ? "" : "s"} moved (current source label removed; other labels and All Mail preserved)`
+      : `${moved} IMAP source original${moved === 1 ? "" : "s"} moved to source Trash`;
+    return {
+      detail: `${summaryPrefix}; ${session.messages.length - moved} retained or not attempted. Verified destination copies stay. ${refreshPending ? "Local cache refresh is pending. Refresh the source mailbox to update its folders; do not repeat the Move. " : ""}${session.moveInvalidated || (session.stop ? "Stopped; remaining source requests were cancelled." : outcomes.find(row => row.status === "source_retained")?.detail || "")}`,
+      error: refreshPending,
+    };
   } catch (failure) {
-    return { detail: retained + " Separate Gmail Trash review failed: " + failure.message, error: true };
-  } finally { retireCrossMailboxMoveReview(session, review?.reviewId); }
+    return { detail: retained + " Source Move failed: " + failure.message, error: true };
+  } finally {
+    for (const rid of openedReviewIds) retireCrossMailboxMoveReview(session, rid);
+  }
 }
 
 function transferSessionCurrent(session, generation = session?.generation) {
@@ -1094,7 +1196,6 @@ async function chooseLocalTransferAccount() {
   const folderIndex = transferDestinationFolderIndex(account);
   session.destination = { accountId, owner: { accountId, bodyEpoch: account?.bodyEpoch, connection },
     delimiter: folderIndex.delimiter, folderProofs: new Map([...folderIndex.byId.keys()].map(id => [id, transferDestinationFolderProof(account, id, folderIndex)])) };
-  if (session.mode === "move") { session.mode = "copy"; $("local-transfer-mode").value = "copy"; }
   $("local-transfer-folder").replaceChildren();
   $("local-transfer-notices").replaceChildren();
   $("local-transfer-folder-reasons").replaceChildren();
@@ -1103,30 +1204,48 @@ async function chooseLocalTransferAccount() {
     paintLocalTransferMode(); return;
   }
   if (session.messages.length > 50) {
-    $("local-transfer-capability").textContent = "Connected mailbox Copy supports up to 50 messages and 32 MiB per original message, with 256 MiB total per review. Choose fewer messages, or use Local Folders (up to 200).";
+    $("local-transfer-capability").textContent = "Connected mailbox Copy/Move supports up to 50 messages and 32 MiB per original message, with 256 MiB total per review. Choose fewer messages, or use Local Folders (up to 200).";
     paintLocalTransferMode(); return;
   }
   const generation = session.generation, mode = session.mode;
   session.loading = true;
-  $("local-transfer-capability").textContent = "Checking this mailbox's verified Copy support and available folders…";
+  $("local-transfer-capability").textContent = "Checking this mailbox's verified Copy and Move support and available folders…";
   paintLocalTransferMode();
   try {
-    const result = await call("mail:crossMailboxCopy", crossMailboxTransferParams(session, "destinations"));
-    if (!transferChoiceCurrent(session, generation, undefined, mode)) {
-      if (transferSessionCurrent(session, generation)) $("local-transfer-capability").textContent = "The source or destination mailbox changed while checking support. Choose the mailbox again to review it.";
-      return;
+    const chunks = crossMailboxChunkMessages(session, "destinations", undefined);
+    let merged = null;
+    for (const chunk of chunks) {
+      const result = await call("mail:crossMailboxCopy", crossMailboxTransferParamsFor(session, chunk, "destinations"));
+      if (!transferChoiceCurrent(session, generation, undefined, mode)) {
+        if (transferSessionCurrent(session, generation)) $("local-transfer-capability").textContent = "The source or destination mailbox changed while checking support. Choose the mailbox again to review it.";
+        return;
+      }
+      if (result?.accountId !== accountId || !Array.isArray(result.folders)) throw new Error("The receiving mailbox returned an invalid capability result.");
+      if (!merged) {
+        merged = { ...result, folders: result.folders.map(f => ({ ...f })), notices: [...(result.notices || [])] };
+      } else {
+        merged.copyEnabled = merged.copyEnabled && result.copyEnabled;
+        if (!result.copyEnabled && result.copyReason) merged.copyReason = result.copyReason;
+        const folderById = new Map(result.folders.map(f => [f.id, f]));
+        merged.folders = merged.folders.map(f => {
+          const other = folderById.get(f.id);
+          if (!other) return { ...f, enabled: false, reason: f.reason || "Folder unavailable." };
+          const enabled = !!f.enabled && !!other.enabled;
+          return { ...f, enabled, reason: enabled ? "" : (f.reason || other.reason || "Verified Copy is unavailable.") };
+        });
+        for (const n of result.notices || []) if (!merged.notices.includes(n)) merged.notices.push(n);
+      }
     }
-    if (result?.accountId !== accountId || !Array.isArray(result.folders)) throw new Error("The receiving mailbox returned an invalid capability result.");
-    session.capabilities = result;
+    session.capabilities = merged;
     paintLocalTransferFolders();
     if ($("local-transfer-folder").value && !transferChoiceCurrent(session, generation, $("local-transfer-folder").value, mode)) {
       session.capabilities = null; $("local-transfer-folder").replaceChildren();
       $("local-transfer-capability").textContent = "The receiving folder or its parent changed while checking support. Choose the mailbox again to review it.";
       return;
     }
-    $("local-transfer-capability").textContent = [result.copyEnabled ? "Copy is available for enabled folders." : result.copyReason || "Verified Copy is unavailable for this mailbox.",
-      result.moveReason || "Move to a connected mailbox is unavailable. Copy keeps every source message.", "Maximum 50 messages; 32 MiB per original message; 256 MiB total per review."].join(" ");
-    $("local-transfer-notices").replaceChildren(...(result.notices || []).map(detail => { const row = document.createElement("li"); row.textContent = String(detail); return row; }));
+    $("local-transfer-capability").textContent = [merged.copyEnabled ? "Copy is available for enabled folders." : merged.copyReason || "Verified Copy is unavailable for this mailbox.",
+      merged.moveReason || "Checking Move support for this source mailbox.", "Maximum 50 messages; 32 MiB per original message; 256 MiB total per review."].join(" ");
+    $("local-transfer-notices").replaceChildren(...(merged.notices || []).map(detail => { const row = document.createElement("li"); row.textContent = String(detail); return row; }));
   } catch (failure) {
     if (transferSessionCurrent(session, generation)) $("local-transfer-capability").textContent = "Copy support could not be checked. " + failure.message + " Choose the mailbox again to check its current capabilities.";
   } finally {
@@ -1239,22 +1358,30 @@ function paintLocalTransferMode() {
   const session = localTransfer; if (!session) return;
   const mode = $("local-transfer-mode").value;
   const local = session.messages.every(isLocalMail), remote = $("local-transfer-account").value !== LOCAL_ACCOUNT_ID;
+  const isGmailSource = gmailApiTransferSources(session);
   const move = $("local-transfer-mode").querySelector('[value="move"]');
   const moveAvailable = remote && crossMailboxMoveAvailable(session);
   move.disabled = remote && !moveAvailable;
-  move.textContent = remote ? (moveAvailable ? "Move · Copy, then review Gmail Trash" : "Move · Unavailable for connected destinations") : local ? "Move between local folders" : "Move · Trash server original after copying";
+  move.textContent = remote
+    ? (moveAvailable
+      ? (isGmailSource ? "Move · Copy, then remove current Gmail label" : "Move · Copy, then move source via IMAP MOVE")
+      : "Move · Unavailable (use Copy)")
+    : local ? "Move between local folders"
+      : (isGmailSource ? "Move · Save locally, then remove current Gmail label" : "Move · Save locally, then move IMAP original to Trash");
   const moveHelp = $("local-transfer-move-capability");
   moveHelp.hidden = !remote;
-  moveHelp.textContent = remote ? (session.moveLoading ? "Checking the separate Gmail-source Move capability. Copy remains available." : moveAvailable
-    ? "Move first completes verified Copy, then asks separately before moving Gmail API originals to Trash across all labels. Cancel keeps copies and sources. No atomic transfer or Undo; Gmail retention applies."
-    : !gmailApiTransferSources(session) ? "Connected Move is unavailable for IMAP, Outlook, Yahoo, legacy Gmail IMAP and Local Folders sources. Copy remains available. Gmail API sources require verified Copy and a separate Gmail Trash review."
-      : session.moveCapabilities?.moveReason || "Gmail API-source Move is unavailable for this review. Copy keeps every source; check mailbox support and recovery storage.") : "";
+  moveHelp.textContent = remote ? (session.moveLoading ? "Checking source mailbox Move capability. Copy remains available." : moveAvailable
+    ? (isGmailSource
+      ? "Move verifies a complete copy at the destination first, then removes only the current Gmail source label. Other labels and All Mail are preserved; messages are not moved to Trash."
+      : "Move verifies a complete copy at the destination first, then moves the source message to source Trash using RFC 6851 UID MOVE (no EXPUNGE fallback).")
+    : local ? "Connected Move is unavailable for Local Folders sources. Copy keeps your local messages."
+      : session.moveCapabilities?.moveReason || "Connected Move is unavailable for this selection. Switch Action to Copy to keep every source message.") : "";
   $("local-transfer-folder-label").textContent = remote ? "Receiving folder or label" : "Local destination";
   $("local-transfer-title").textContent = "Move / Copy to other mailbox";
-  $("local-transfer-ok").textContent = mode === "move" ? (remote ? "Copy, then review Gmail Trash" : "Move") : "Copy";
-  $("local-transfer-help").textContent = remote ? "Copy keeps every source message. This mailbox must support preserving and verifying the complete original message, original headers, all attachments, and read/star state. Gmail imports use the original valid Date header for sorting; Gmail may classify or group messages and add labels. IMAP needs persistent UIDPLUS or IMAP4rev2 UIDs, full readback, flags and date support. Provider behavior is not identical. Maximum 50 messages; 32 MiB per original; 256 MiB total per review. Review does not upload mail. Copy needs an internet connection."
+  $("local-transfer-ok").textContent = mode === "move" ? "Move" : "Copy";
+  $("local-transfer-help").textContent = remote ? "Move is the default for remote sources; Copy stays available in Action. Transfers verify the complete original message, original headers, all attachments, and read/star state at the destination first. Gmail imports use the original valid Date header for sorting and may classify or group messages. IMAP requires persistent UIDPLUS or IMAP4rev2 UIDs. Maximum 50 messages; 32 MiB per original; 256 MiB total per review. Review does not upload mail."
     : local ? "Copy or move complete messages and attachments between local folders. No network connection is needed."
-    : mode === "move" ? "Download and verify a complete local copy first, then move the server original to its Trash. Gmail moves the message across all labels. Server Trash may be auto-deleted by your provider. Failed or unconfirmed moves keep the local copy; check the server before retrying. IMAP needs MOVE support. Maximum 64 MiB per original message."
+    : mode === "move" ? "Download and verify a complete local copy first, then remove only the current Gmail source label (keeping other labels and All Mail) or move IMAP originals to Trash via RFC 6851 MOVE. Maximum 64 MiB per original message (35 MiB for Gmail API)."
       : "Download the complete original message, headers and all attachments to this computer. Server messages stay in place. An internet connection and free disk space are needed. Maximum 64 MiB per original message.";
   $("local-transfer-form").setAttribute("aria-busy", String(!!(session.loading || session.reviewing || session.running)));
   const locked = !!(session.running || session.finished);
@@ -1271,79 +1398,112 @@ async function commitCrossMailboxTransfer(session) {
   const folder = session.capabilities?.folders.find(row => row.id === folderId);
   const moving = mode === "move";
   if (session.loading || session.reviewing || session.finished || !["copy", "move"].includes(mode) || moving && !crossMailboxMoveChoiceCurrent(session, generation, folderId) || !session.capabilities?.copyEnabled || !folder?.enabled) {
-    $("local-transfer-status").textContent = "Choose an enabled Copy destination. Move to a connected mailbox is unavailable."; return;
+    $("local-transfer-status").textContent = "Choose an enabled destination and supported action. Move is unavailable for this selection; you can switch Action to Copy."; return;
   }
   if (!transferChoiceCurrent(session, generation, folderId, mode)) {
     $("local-transfer-status").textContent = "The source, receiving mailbox, folder or action changed. Close this dialog and review the messages again."; return;
   }
   session.reviewing = true; paintLocalTransferMode();
-  let review;
+  const reviews = [];
   try {
-    review = await call("mail:crossMailboxCopy", crossMailboxTransferParams(session, "review", folderId));
-    if (!transferChoiceCurrent(session, generation, folderId, mode)) {
-      retireCrossMailboxReview(null, review?.reviewId);
-      if (transferSessionCurrent(session, generation)) $("local-transfer-status").textContent = "The source, receiving mailbox, folder or action changed during review. No copy was started.";
-      return;
+    const chunks = crossMailboxChunkMessages(session, "review", folderId);
+    for (const chunk of chunks) {
+      const review = await call("mail:crossMailboxCopy", crossMailboxTransferParamsFor(session, chunk, "review", folderId));
+      if (!transferChoiceCurrent(session, generation, folderId, mode)) {
+        retireCrossMailboxReview(null, review?.reviewId);
+        for (const r of reviews) retireCrossMailboxReview(null, r.review.reviewId);
+        if (transferSessionCurrent(session, generation)) $("local-transfer-status").textContent = `The source, receiving mailbox, folder or action changed during review. No ${moving ? "move" : "copy"} was started.`;
+        return;
+      }
+      if (!review?.reviewId || review.accountId !== session.destination.accountId || review.folderId !== folderId || review.sourceCount !== chunk.length) {
+        retireCrossMailboxReview(null, review?.reviewId);
+        for (const r of reviews) retireCrossMailboxReview(null, r.review.reviewId);
+        throw new Error("The transfer review did not match the captured messages and destination.");
+      }
+      reviews.push({ chunk, review });
+      session.reviewIds = reviews.map(r => r.review.reviewId);
     }
-    if (!review?.reviewId || review.accountId !== session.destination.accountId || review.folderId !== folderId || review.sourceCount !== session.messages.length) {
-      retireCrossMailboxReview(null, review?.reviewId); throw new Error("The Copy review did not match the captured messages and destination.");
-    }
-    session.reviewId = review.reviewId; session.review = review;
+    const primaryReview = reviews[0].review;
+    session.reviewId = primaryReview.reviewId;
+    session.review = primaryReview;
+    const totalCount = session.messages.length;
     const labels = [...new Set(session.messages.map(row => isLocalMail(row) ? "Local Folders" : accountLabel(state.accounts.find(account => account.id === row.accountId))))];
-    const sourceLabels = review.sourceLabels?.length ? review.sourceLabels.join(", ") : labels.join(", ");
-    const destinationLabel = review.destinationLabel || accountLabel(state.accounts.find(account => account.id === session.destination.accountId)) + " / " + (folder.path || folder.name);
-    const detail = `${review.sourceCount} message${review.sourceCount === 1 ? "" : "s"} from ${sourceLabels} will be copied to ${destinationLabel}. Every source message stays in place. Complete original headers, message bodies, all attachments and read/star state must be verified. Gmail uses the original valid Date header for sorting and may classify or group mail and add labels. Other providers may differ. Limits: 50 messages, 32 MiB per original and 256 MiB total per review. ${[...(session.capabilities.notices || []), ...(review.notices || [])].join(" ")} Stop cancels remaining messages after the current upload finishes; a started upload cannot be recalled.`;
+    const sourceLabels = [...new Set(reviews.flatMap(r => r.review.sourceLabels || []))];
+    const sourceText = sourceLabels.length ? sourceLabels.join(", ") : labels.join(", ");
+    const destinationLabel = primaryReview.destinationLabel || accountLabel(state.accounts.find(account => account.id === session.destination.accountId)) + " / " + (folder.path || folder.name);
+    const noticesText = [...new Set([...(session.capabilities.notices || []), ...reviews.flatMap(r => r.review.notices || [])])].join(" ");
+    const isGmailSource = gmailApiTransferSources(session);
+    const detail = moving
+      ? `${totalCount} message${totalCount === 1 ? "" : "s"} from ${sourceText} will be moved to ${destinationLabel}. Destination copies are uploaded and verified first (complete original headers, bodies, attachments, and read/star state). After every copy is verified, ${isGmailSource ? "only the current Gmail source label is removed (other labels and All Mail stay intact; messages are not moved to Trash)" : "each IMAP source is moved to source Trash using RFC 6851 UID MOVE"}. If any copy fails or is uncertain, sources stay in place. Not atomic; no Undo. Limits: 50 messages, 32 MiB per original, 256 MiB total. ${noticesText} Stop finishes the current request and cancels remaining messages.`
+      : `${totalCount} message${totalCount === 1 ? "" : "s"} from ${sourceText} will be copied to ${destinationLabel}. Every source message stays in place. Complete original headers, message bodies, all attachments and read/star state must be verified. Gmail uses the original valid Date header for sorting and may classify or group mail and add labels. Other providers may differ. Limits: 50 messages, 32 MiB per original and 256 MiB total per review. ${noticesText} Stop cancels remaining messages after the current upload finishes; a started upload cannot be recalled.`;
     $("local-transfer-status").textContent = detail;
-    const answer = await askConfirm({ title: `Copy ${review.sourceCount} message${review.sourceCount === 1 ? "" : "s"} to another mailbox?`, body: detail, confirm: "Copy messages", cancel: "Cancel" });
-    if (!transferChoiceCurrent(session, generation, folderId, mode) || session.reviewId !== review.reviewId) {
-      retireCrossMailboxReview(session, review.reviewId);
-      if (transferSessionCurrent(session, generation)) $("local-transfer-status").textContent = "The source, receiving mailbox, folder or action changed while confirmation was open. No copy was started.";
+    const answer = await askConfirm({
+      title: moving ? `Move ${totalCount} message${totalCount === 1 ? "" : "s"} to another mailbox?` : `Copy ${totalCount} message${totalCount === 1 ? "" : "s"} to another mailbox?`,
+      body: detail,
+      confirm: moving ? "Move messages" : "Copy messages",
+      cancel: "Cancel",
+    });
+    if (!transferChoiceCurrent(session, generation, folderId, mode) || session.reviewId !== primaryReview.reviewId) {
+      retireCrossMailboxReview(session);
+      if (transferSessionCurrent(session, generation)) $("local-transfer-status").textContent = `The source, receiving mailbox, folder or action changed while confirmation was open. No ${moving ? "move" : "copy"} was started.`;
       return;
     }
     if (!answer.ok || session.stop) {
-      retireCrossMailboxReview(session); $("local-transfer-status").textContent = "Copy cancelled. No messages were uploaded."; return;
+      retireCrossMailboxReview(session); $("local-transfer-status").textContent = `${moving ? "Move" : "Copy"} cancelled. No messages were uploaded.`;
+      confirmSettled().then(() => {
+        if (transferSessionCurrent(session, generation) && !$("local-transfer-ok").disabled) $("local-transfer-ok").focus();
+      });
+      return;
     }
-    if (review.expiresAt && new Date(review.expiresAt).getTime() <= Date.now()) {
-      retireCrossMailboxReview(session); $("local-transfer-status").textContent = "The Copy review expired. Press Copy to review the captured messages again."; return;
+    if (reviews.some(r => r.review.expiresAt && new Date(r.review.expiresAt).getTime() <= Date.now())) {
+      retireCrossMailboxReview(session); $("local-transfer-status").textContent = `The ${moving ? "Move" : "Copy"} review expired. Press ${moving ? "Move" : "Copy"} to review the captured messages again.`; return;
     }
     session.reviewing = false; session.running = true; session.finished = true; paintLocalTransferMode();
-    const results = []; let detailError = "";
-    for (const message of session.messages) {
-      if (session.stop) break;
-      if (!transferChoiceCurrent(session, generation, folderId, mode)) { detailError = "The source, receiving mailbox, folder or action changed. Remaining messages were not copied."; break; }
-      $("local-transfer-status").textContent = `Copying ${results.length + 1} of ${session.messages.length}… Sources stay in place.`;
-      try {
-        const result = await call("mail:crossMailboxCopy", { action: "copy", reviewId: review.reviewId, emailId: message.id, accountId: message.accountId });
-        if (!result || !["copied", "reused", "unknown", "failed"].includes(result.status) || !result.receiptId
-          || result.sourceRetained !== true || result.destination?.accountId !== session.destination.accountId || result.destination?.folderId !== folderId) {
-          detailError = "The copy result could not be verified. The destination may contain a copy. Automatic retry is blocked; check the destination before any further action."; break;
+    const results = [];
+    const chunkCopies = [];
+    let detailError = "";
+    for (const { chunk, review } of reviews) {
+      const chunkResults = [];
+      for (const message of chunk) {
+        if (session.stop) break;
+        if (!transferChoiceCurrent(session, generation, folderId, mode)) { detailError = `The source, receiving mailbox, folder or action changed. Remaining messages were not ${moving ? "moved" : "copied"}.`; break; }
+        $("local-transfer-status").textContent = `Copying ${results.length + 1} of ${session.messages.length}… Sources stay in place until destination verification finishes.`;
+        try {
+          const result = await call("mail:crossMailboxCopy", { action: "copy", reviewId: review.reviewId, emailId: message.id, accountId: message.accountId });
+          if (!result || !["copied", "reused", "unknown", "failed"].includes(result.status) || !result.receiptId
+            || result.sourceRetained !== true || result.destination?.accountId !== session.destination.accountId || result.destination?.folderId !== folderId) {
+            detailError = "The copy result could not be verified. The destination may contain a copy. Automatic retry is blocked; check the destination before any further action."; break;
+          }
+          results.push(result);
+          chunkResults.push(result);
+          if (result.status === "unknown") { detailError = `The destination may contain a copy. Automatic retry is blocked. ${result.detail || "The upload could not be verified."}`; break; }
+          if (result.status === "failed") { detailError = result.detail || "The message was not copied. Remaining messages were stopped."; break; }
+          if (!transferChoiceCurrent(session, generation, folderId, mode)) { detailError = "The source, receiving mailbox, folder or action changed during Copy. Remaining messages were not copied."; break; }
+        } catch (failure) {
+          detailError = `Copy stopped: ${failure.message} The destination may contain a copy. This dialog will not retry a started request.`; break;
         }
-        results.push(result);
-        if (result.status === "unknown") { detailError = `The destination may contain a copy. Automatic retry is blocked. ${result.detail || "The upload could not be verified."}`; break; }
-        if (result.status === "failed") { detailError = result.detail || "The message was not copied. Remaining messages were stopped."; break; }
-        if (!transferChoiceCurrent(session, generation, folderId, mode)) { detailError = "The source, receiving mailbox, folder or action changed during Copy. Remaining messages were not copied."; break; }
-      } catch (failure) {
-        detailError = `Copy stopped: ${failure.message} The destination may contain a copy. This dialog will not retry a started request.`; break;
       }
+      chunkCopies.push({ chunk, copies: chunkResults, copyReviewId: review.reviewId });
+      if (detailError || session.stop) break;
     }
     retireCrossMailboxReview(session);
     let moveOutcome = null;
     if (moving && results.length === session.messages.length && results.every(row => ["copied", "reused"].includes(row.status)) && !detailError) {
-      moveOutcome = await reviewCrossMailboxGmailTrash(session, generation, folderId, results, review.reviewId);
+      moveOutcome = await executeCrossMailboxSourceMove(session, generation, folderId, chunkCopies);
     }
     session.running = false;
     if (transferSessionCurrent(session, generation)) {
       const copied = results.filter(row => row.status === "copied").length, reused = results.filter(row => row.status === "reused").length;
-      const detail = `${copied} copied; ${reused} verified existing copies; ${session.messages.length - copied - reused} not confirmed or not attempted. ${moveOutcome?.detail || "Every source message was retained. " + (detailError || (session.stop ? "Stopped after the current message." : "Copy finished."))}`;
-      $("local-transfer-status").textContent = detail; paintLocalTransferMode(); showStatus(detail, !!detailError || !!moveOutcome?.error);
+      const statusSummary = `${copied} copied; ${reused} verified existing copies; ${session.messages.length - copied - reused} not confirmed or not attempted. ${moveOutcome?.detail || "Every source message was retained. " + (detailError || (session.stop ? "Stopped after the current message." : "Copy finished."))}`;
+      $("local-transfer-status").textContent = statusSummary; paintLocalTransferMode(); showStatus(statusSummary, !!detailError || !!moveOutcome?.error);
       confirmSettled().then(() => {
         if (!transferSessionCurrent(session, generation)) return;
         $("local-transfer-status").scrollIntoView({ block: "nearest" }); $("local-transfer-cancel").focus();
       });
     }
   } catch (failure) {
-    retireCrossMailboxReview(session, review?.reviewId);
-    if (transferSessionCurrent(session, generation)) $("local-transfer-status").textContent = "Copy review failed. " + failure.message;
+    retireCrossMailboxReview(session);
+    if (transferSessionCurrent(session, generation)) $("local-transfer-status").textContent = `${moving ? "Move" : "Copy"} review failed. ` + failure.message;
   } finally {
     retireCrossMailboxMoveReview(session);
     if (transferSessionCurrent(session, generation)) { session.reviewing = false; paintLocalTransferMode(); }
@@ -6087,7 +6247,7 @@ function folderNavNode(target, nav) {
   return line.querySelector("[data-nav-key]");
 }
 
-function applyFolderNavFocus(nav, navNodes) {
+function applyFolderNavFocus(nav, navNodes, restoreFocus = folderNavRestore) {
   if (!nav) return;
   const nodes = Array.isArray(navNodes) ? navNodes : Array.from(nav.querySelectorAll("[data-nav-key]"));
   if (!nodes.length) return;
@@ -6098,7 +6258,7 @@ function applyFolderNavFocus(nav, navNodes) {
     const nextTab = node === current ? 0 : -1;
     if (node.tabIndex !== nextTab) node.tabIndex = nextTab;
   }
-  if (folderNavRestore && found) {
+  if (restoreFocus && found) {
     current.focus();
     if (current.scrollIntoView) current.scrollIntoView({ block: "nearest" });
   }
@@ -6129,6 +6289,10 @@ function onFolderNavKey(event) {
   }
   folderNavKey = node.dataset.navKey || "";
   folderNavRestore = true;
+  if (node.dataset.navKind === "favorites") {
+    toggleFavoritesSection();
+    return;
+  }
   if (node.dataset.navKind === "all") {
     toggleAllAccountSection().catch((error) => showStatus(error.message, true));
     return;
@@ -6465,6 +6629,304 @@ function sidebarAccountHeading(entry, expanded, filtering, provider) {
   return heading;
 }
 
+function favoriteFoldersHelper() {
+  if (typeof morrowFavoriteFolders === "object" && morrowFavoriteFolders) return morrowFavoriteFolders;
+  return null;
+}
+
+function favoriteStorage() {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function readFavoriteFolders() {
+  const helper = favoriteFoldersHelper();
+  return helper ? helper.read(favoriteStorage()) : [];
+}
+
+function writeFavoriteFolders(list) {
+  const helper = favoriteFoldersHelper();
+  return helper ? helper.write(favoriteStorage(), list) : [];
+}
+
+function readFavoriteFoldersCollapsed() {
+  const helper = favoriteFoldersHelper();
+  return helper ? helper.readCollapsed(favoriteStorage()) : false;
+}
+
+function writeFavoriteFoldersCollapsed(collapsed) {
+  const helper = favoriteFoldersHelper();
+  return helper ? helper.writeCollapsed(favoriteStorage(), collapsed) : false;
+}
+
+function isFavoriteFolder(accountId, folderId, providerId = "") {
+  const helper = favoriteFoldersHelper();
+  if (!helper) return false;
+  return helper.isPinned(readFavoriteFolders(), accountId, folderId, providerId || "");
+}
+
+function pinFavoriteFolder(accountId, folderId, providerId = "") {
+  const helper = favoriteFoldersHelper();
+  if (!helper) return;
+  const next = helper.pin(readFavoriteFolders(), { accountId, folderId, providerId: providerId || "" });
+  writeFavoriteFolders(next);
+  paintSidebarFolderTree(() => connectButton());
+  showStatus("Pinned to Favorites.");
+}
+
+function unpinFavoriteFolder(accountId, folderId, providerId = "") {
+  const helper = favoriteFoldersHelper();
+  if (!helper) return;
+  const next = helper.unpin(readFavoriteFolders(), accountId, folderId, providerId || "");
+  writeFavoriteFolders(next);
+  paintSidebarFolderTree(() => connectButton());
+  showStatus("Removed from Favorites.");
+}
+
+function moveFavoriteFolder(index, delta) {
+  const helper = favoriteFoldersHelper();
+  if (!helper) return;
+  const next = helper.move(readFavoriteFolders(), index, delta);
+  writeFavoriteFolders(next);
+  paintSidebarFolderTree(() => connectButton());
+}
+
+function toggleFavoritesSection() {
+  writeFavoriteFoldersCollapsed(!readFavoriteFoldersCollapsed());
+  paintSidebarFolderTree(() => connectButton());
+  folderNavRestore = false;
+}
+
+function favoriteMailboxLabel(account) {
+  if (!account) return "";
+  if (account.isLocal) return String(account.label || account.name || "Local Folders").trim() || "Local Folders";
+  return String(account.label || account.email || account.displayEmail || account.name || account.id || "").trim();
+}
+
+function resolvedFavoriteFolders(models, rawFavorites = readFavoriteFolders()) {
+  const helper = favoriteFoldersHelper();
+  if (!helper || !rawFavorites.length) return [];
+  const entries = models.map((entry) => {
+    const liveFolders = new Map();
+    for (const item of foldersOf(entry.account)) {
+      if (item && item.id != null && item.id !== "" && !liveFolders.has(String(item.id))) {
+        liveFolders.set(String(item.id), item);
+      }
+    }
+    const folders = entry.tree.map((folder) => {
+      const live = folder && folder.id != null && folder.id !== "" ? liveFolders.get(String(folder.id)) : null;
+      return live ? { ...folder, unreadCount: live.unreadCount } : folder;
+    });
+    return { account: entry.account, folders };
+  });
+  const resolved = helper.resolve(rawFavorites, entries, {
+    isVirtual: isVirtualMailbox,
+    labelForFolder: (folder, account) => folder._chipText || sidebarFolderLabel(folder, account),
+    mailboxNameFor: favoriteMailboxLabel,
+    fullMailboxNameFor: (account) => account.isLocal ? favoriteMailboxLabel(account) : accountLabel(account),
+  });
+  let migrated = false;
+  const updated = rawFavorites.map((item, idx) => {
+    const match = resolved[idx];
+    if (match && match.available && match.folderId !== item.folderId) {
+      migrated = true;
+      return {
+        accountId: item.accountId,
+        folderId: match.folderId,
+        ...(match.providerId ? { providerId: match.providerId } : {}),
+      };
+    }
+    return item;
+  });
+  if (migrated) writeFavoriteFolders(updated);
+  return resolved;
+}
+
+function favoriteMatchesFilter(fav, query) {
+  if (!query) return true;
+  return [fav.label, fav.rawName, fav.mailboxBadge, fav.fullMailboxLabel].some(
+    (value) => String(value || "").toLowerCase().includes(query)
+  );
+}
+
+function openFavoriteFolderMenu(fav, totalCount, x, y, origin) {
+  const menu = ensureOrganizeMenu();
+  menu.replaceChildren();
+  menu.setAttribute("aria-label", "Favorite folder");
+  appendMenuAction(menu, "Unpin from Favorites", () => {
+    unpinFavoriteFolder(fav.accountId, fav.storedFolderId || fav.folderId, fav.providerId);
+  });
+  if (totalCount > 1) {
+    appendMenuAction(
+      menu,
+      "Move up in Favorites",
+      () => moveFavoriteFolder(fav.index, -1),
+      fav.index <= 0 ? "Already at the top of Favorites." : ""
+    );
+    appendMenuAction(
+      menu,
+      "Move down in Favorites",
+      () => moveFavoriteFolder(fav.index, 1),
+      fav.index >= totalCount - 1 ? "Already at the bottom of Favorites." : ""
+    );
+  }
+  placeMenu(menu, x, y, origin);
+}
+
+function favoriteSectionHeading(open, hasChild, filtering) {
+  const heading = document.createElement("button");
+  heading.type = "button";
+  heading.className = "account favorites-section-heading";
+  heading.setAttribute("data-testid", "favorites-section");
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = "Favorites";
+  heading.append(folderTwistMark(open), name);
+  heading.title = filtering ? "Favorites" : (open ? "Collapse Favorites" : "Expand Favorites");
+  heading.setAttribute("aria-expanded", open ? "true" : "false");
+  heading.setAttribute("aria-label", filtering ? "Favorites, expanded to show matching folders" : (open ? "Collapse Favorites" : "Expand Favorites"));
+  if (filtering) heading.setAttribute("aria-disabled", "true");
+  markFolderNav(heading, {
+    key: "favorites",
+    kind: "favorites",
+    hasChild: !!hasChild,
+    expanded: !!open,
+    lock: !!filtering,
+  });
+  heading.addEventListener("click", () => {
+    folderNavKey = "favorites";
+    folderNavRestore = true;
+    if (heading.dataset.navLock === "1") { folderNavRestore = false; return; }
+    toggleFavoritesSection();
+  });
+  return heading;
+}
+
+function favoriteFolderRowElement(fav, totalCount, filtering) {
+  const line = document.createElement("div");
+  line.className = "folder-line favorite-line" + (fav.available ? "" : " is-unavailable") + (filtering && fav.filterMatch ? " is-filter-match" : "");
+  const indent = document.createElement("span");
+  indent.className = "folder-indent";
+  indent.style.width = "14px";
+  indent.setAttribute("aria-hidden", "true");
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "favorite-folder" + (fav.available ? "" : " is-unavailable") + (filtering && fav.filterMatch ? " is-filter-match" : "");
+  button.setAttribute("data-testid", "favorite-folder-item");
+  button.dataset.accountId = fav.accountId;
+  button.dataset.folderId = fav.folderId;
+  const isCurrent = fav.available && !state.allInbox && !state.outbox && fav.accountId === state.accountId && fav.folderId === state.folderId;
+  if (isCurrent) button.setAttribute("aria-current", "true");
+  if (!fav.available) button.setAttribute("aria-disabled", "true");
+
+  const label = document.createElement("span");
+  label.className = "folder-label";
+  const icon = document.createElement("span");
+  icon.className = "folder-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = fav.available ? folderIcon(fav.wellKnownName) : "⚠️";
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = fav.label;
+  label.append(icon, name);
+  if (fav.showMailbox && fav.mailboxBadge) {
+    const mailbox = document.createElement("span");
+    mailbox.className = "favorite-mailbox";
+    mailbox.textContent = fav.mailboxBadge;
+    label.appendChild(mailbox);
+  }
+  button.appendChild(label);
+
+  const count = document.createElement("span");
+  count.className = "count";
+  count.textContent = fav.available && fav.unreadCount ? String(fav.unreadCount) : "";
+  count.hidden = !(fav.available && fav.unreadCount);
+  button.appendChild(count);
+
+  const unreadCopy = fav.available && fav.unreadCount ? ", " + fav.unreadCount + " unread" : "";
+  if (fav.available) {
+    button.title = fav.label + " · " + fav.fullMailboxLabel;
+    button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
+  } else {
+    button.title = "Unavailable folder · " + fav.fullMailboxLabel + ". Unpin to remove.";
+    button.setAttribute("aria-label", "Unavailable folder, " + fav.fullMailboxLabel + ". Unpin to remove.");
+  }
+
+  markFolderNav(button, {
+    key: "fav:" + fav.accountId + ":" + fav.folderId,
+    parent: "favorites",
+    kind: "favorite",
+    accountId: fav.accountId,
+    id: fav.folderId,
+    hasChild: false,
+    expanded: false,
+  });
+
+  button.addEventListener("click", () => {
+    folderNavKey = button.dataset.navKey || "";
+    if (!fav.available) {
+      showStatus("This pinned folder is unavailable. Unpin to remove it.", true);
+      return;
+    }
+    selectFolderFromControl(fav.accountId, fav.folderId).catch((error) => showStatus(error.message, true));
+  });
+  button.addEventListener("keydown", (event) => {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    event.preventDefault();
+    const rect = button.getBoundingClientRect();
+    openFavoriteFolderMenu(fav, totalCount, rect.left, rect.bottom, button);
+  });
+  line.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openFavoriteFolderMenu(fav, totalCount, event.clientX, event.clientY, button);
+  });
+
+  const unpin = document.createElement("button");
+  unpin.type = "button";
+  unpin.className = "favorite-unpin";
+  unpin.setAttribute("data-testid", "favorite-unpin");
+  unpin.setAttribute("aria-label", "Unpin " + fav.label + " from Favorites");
+  unpin.title = "Unpin from Favorites";
+  unpin.appendChild(strokeIcon(["M18 6 6 18", "M6 6l12 12"], 12));
+  unpin.addEventListener("click", (event) => {
+    event.stopPropagation();
+    unpinFavoriteFolder(fav.accountId, fav.storedFolderId || fav.folderId, fav.providerId);
+  });
+
+  line.append(indent, button, unpin);
+  return { line, button };
+}
+
+function syncFavoriteRowsBadges(nav, models) {
+  const buttons = nav.querySelectorAll("button.favorite-folder");
+  if (!buttons.length) return;
+  const resolved = resolvedFavoriteFolders(models);
+  const byKey = new Map(resolved.map((fav) => [fav.accountId + "\0" + fav.folderId, fav]));
+  for (const button of buttons) {
+    const accountId = button.dataset.accountId || "";
+    const folderId = button.dataset.folderId || "";
+    const fav = byKey.get(accountId + "\0" + folderId);
+    const current = !!(fav && fav.available) && !state.allInbox && !state.outbox && accountId === state.accountId && folderId === state.folderId;
+    if (current) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+    const count = button.querySelector(".count");
+    if (count && fav) {
+      const n = fav.available ? fav.unreadCount : 0;
+      count.textContent = n ? String(n) : "";
+      count.hidden = !n;
+      const unreadCopy = n ? ", " + n + " unread" : "";
+      if (fav.available) {
+        button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
+      }
+    }
+  }
+}
+
 function paintSidebarFolderTree(createConnectButton = connectButton) {
   const nav = $("folders");
   if (!nav) return;
@@ -6474,10 +6936,14 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     if (!activeIds.has(cachedId)) sidebarAccountTreeCache.delete(cachedId);
   }
   const models = accounts.map((account) => sidebarAccountModel(account));
+  const rawFavorites = readFavoriteFolders();
+  const favCollapsed = readFavoriteFoldersCollapsed();
   const folderQuery = String(folderFilterQuery() || "").trim().toLowerCase();
   // Sync status and folder selection do not change the folder tree.
   const key = [
     models.map((entry) => entry.sig).join("\x03"),
+    JSON.stringify(rawFavorites),
+    favCollapsed ? "1" : "0",
     state.accountId || "",
     state.prefs.gmailOpen ? "1" : "0",
     state.prefs.outlookOpen ? "1" : "0",
@@ -6497,12 +6963,13 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         syncSidebarFolderRowBadges(entry, row, liveFolders.get(folderId), current);
       }
     }
+    syncFavoriteRowsBadges(nav, models);
     applyAllAccountMailChrome(nav);
     applyOutboxChrome(nav.querySelector(".outbox-mail"));
     return;
   }
   folderRenderKey = key;
-  if (!accounts.length) {
+  if (!accounts.length && !rawFavorites.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "No accounts.";
@@ -6513,6 +6980,38 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   const domNodes = [];
   const navNodes = [];
   const filtering = !!folderQuery;
+  let shownFolder = false;
+  const resolvedFavs = resolvedFavoriteFolders(models, rawFavorites);
+  if (resolvedFavs.length) {
+    const favMatches = filtering
+      ? resolvedFavs.filter((fav) => favoriteMatchesFilter(fav, folderQuery)).map((fav) => ({ ...fav, filterMatch: true }))
+      : resolvedFavs;
+    const favTitleMatch = !filtering || "favorites".includes(folderQuery);
+    const showFavorites = favTitleMatch || favMatches.length > 0;
+    const favOpen = filtering ? favMatches.length > 0 : !favCollapsed;
+    if (showFavorites) {
+      shownFolder = true;
+      const favHeading = favoriteSectionHeading(favOpen, favMatches.length > 0, filtering);
+      domNodes.push(favHeading);
+      navNodes.push(favHeading);
+      if (favOpen) {
+        for (const fav of favMatches) {
+          const row = favoriteFolderRowElement(fav, resolvedFavs.length, filtering);
+          domNodes.push(row.line);
+          navNodes.push(row.button);
+        }
+      }
+    }
+  }
+  if (!accounts.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "No accounts.";
+    domNodes.push(empty, createConnectButton());
+    nav.replaceChildren(...domNodes);
+    applyFolderNavFocus(nav, navNodes);
+    return;
+  }
   const inboxMatch = inboxMatches(folderQuery);
   const outboxMatch = outboxMatches(folderQuery);
   const starredMatch = !folderQuery || "starred".includes(folderQuery);
@@ -6522,7 +7021,6 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   const sectionHasChild = inboxMatch || outboxMatch || starredMatch || unreadMatch || sentMatch || draftsMatch;
   const sectionOpen = filtering ? sectionHasChild : allAccountSectionOpen();
   const showSection = allAccountMailMatches(folderQuery) || (filtering && sectionHasChild);
-  let shownFolder = false;
   if (showSection) {
     shownFolder = true;
     const allRow = allAccountMailRow(sectionOpen, sectionHasChild, filtering);
@@ -6614,12 +7112,13 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     empty.textContent = "No matching folders.";
     domNodes.push(empty);
   }
+  const restoreFocus = folderNavRestore || !!(typeof document !== "undefined" && document.activeElement && nav.contains(document.activeElement) && document.activeElement !== nav);
   if (!sameDomSequence(nav, domNodes)) {
     const frag = document.createDocumentFragment();
     for (let i = 0; i < domNodes.length; i += 1) frag.appendChild(domNodes[i]);
     nav.replaceChildren(frag);
   }
-  applyFolderNavFocus(nav, navNodes);
+  applyFolderNavFocus(nav, navNodes, restoreFocus);
 }
 
 function renderAccounts() {
@@ -9971,10 +10470,12 @@ function renderActions(pane, email) {
   const menus = document.createElement("div");
   menus.className = "reader-menus";
   menus.append(move, organizeButton(email));
-  const localCopy = document.createElement("button"); localCopy.type = "button"; localCopy.className = "ghost";
-  localCopy.textContent = "Local Folders…"; localCopy.addEventListener("click", () => openLocalTransfer([email], "copy"));
-  localCopy.disabled = !!email.isDraft;
-  menus.appendChild(localCopy);
+  if (!isReaderWindow()) {
+    const localCopy = document.createElement("button"); localCopy.type = "button"; localCopy.className = "ghost";
+    localCopy.textContent = "Local Folders…"; localCopy.addEventListener("click", () => openLocalTransfer([email], isLocalMail(email) ? "copy" : "move"));
+    localCopy.disabled = !!email.isDraft;
+    menus.appendChild(localCopy);
+  }
   if (snooze) menus.append(snooze);
   const account = state.accounts.find(item => item.id === email.accountId);
   const role = canonicalFolderRole(foldersOf(account).find(folder => folder.id === email.folderId)?.wellKnownName);
@@ -15096,6 +15597,13 @@ function openImapFolderMenu(folder, account, x, y) {
   const menu = ensureOrganizeMenu();
   menu.setAttribute("aria-label", "Folder");
   menu.replaceChildren();
+  if (folder && account?.id && !isVirtualMailbox(folder) && favoriteFoldersHelper()) {
+    const pinned = isFavoriteFolder(account.id, folder.id, folder.providerId);
+    appendMenuAction(menu, pinned ? "Unpin from Favorites" : "Pin to Favorites", () => {
+      if (pinned) unpinFavoriteFolder(account.id, folder.id, folder.providerId);
+      else pinFavoriteFolder(account.id, folder.id, folder.providerId);
+    });
+  }
   appendSidebarFolderManagement(menu, account, folder);
   for (const item of model.items) {
     const blocked = folderManagementRecoveryBlocked(account);
@@ -15324,7 +15832,7 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   menu.replaceChildren();
   if (body) appendReaderBodyActions(menu, email, body);
   appendMenuAction(menu, "Move to folder…", context.run(openContextMove), model.move.length ? "" : "No writable folder destinations are available. Refresh this mailbox first.");
-  appendMenuAction(menu, "Move / Copy to other mailbox…", context.run(rows => openLocalTransfer(rows, "copy")), email.isDraft ? "Save and close the draft before transferring it." : "");
+  appendMenuAction(menu, "Move / Copy to other mailbox…", context.run(rows => openLocalTransfer(rows, "move")), email.isDraft ? "Save and close the draft before transferring it." : "");
   appendMenuAction(menu, "Labels…", context.run(openContextLabels), provider === "gmail" && model.add.length ? "" : provider === "gmail" ? "Refresh Gmail labels or authorize the existing Gmail label capability first." : "This mailbox uses folders. Labels are available for Gmail accounts.");
   appendMessageFlagActions(menu, context.rows, context.run);
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(context.rows));
@@ -15716,7 +16224,7 @@ function openSelectionMenu(x, y, origin) {
   menu.replaceChildren();
   const oneAccount = messages.every(row => row.accountId === email.accountId);
   appendMenuAction(menu, "Move to folder…", context.run(openContextMove), oneAccount && model.move.length ? "" : "Select messages in one mailbox with writable folder destinations.");
-  appendMenuAction(menu, "Move / Copy to other mailbox…", context.run(rows => openLocalTransfer(rows, "copy")), messages.some(row => row.isDraft) ? "Save and close drafts before transferring them." : "");
+  appendMenuAction(menu, "Move / Copy to other mailbox…", context.run(rows => openLocalTransfer(rows, "move")), messages.some(row => row.isDraft) ? "Save and close drafts before transferring them." : "");
   appendMenuAction(menu, "Labels…", context.run(openContextLabels), oneAccount && provider === "gmail" && model.add.length ? "" : "Select messages from one Gmail account with available labels.");
   appendMessageFlagActions(menu, messages, context.run);
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(messages));
@@ -17910,6 +18418,7 @@ function syncComposeRecipientRows() {
     bccBtn.setAttribute?.("aria-expanded", String(showBcc));
   }
   window.morrowComposeRecipientMove?.refresh();
+  window.morrowComposeRecipientPaste?.refresh();
 }
 
 function syncComposeActions() {
@@ -29822,6 +30331,8 @@ function checkedCalendarEvents(events) {
 }
 
 let calendarDetailKey = "";
+let calendarSearchScopeKey = "";
+let calendarLoadedScopeKey = "";
 let calendarEditorAccountId = "";
 let calendarEditingId = "";
 let calendarEditingIdentity = null;
@@ -29837,6 +30348,7 @@ function recordCalendarAuthFailure(accountId, error) {
   if (calendarAccount()?.id === accountId) {
     const grant = $("calendar-grant");
     if (grant) grant.textContent = "Reauthorize calendar";
+    paintCalendarSearch();
   }
   return true;
 }
@@ -29962,6 +30474,246 @@ function paintCalendarSelection(payload) {
   paintCalendarDetail(selected, calendarNameOf(payload?.calendars || [], selected?.calendarId || state.calendarId));
 }
 
+function currentCalendarScopeKey() {
+  const accountId = calendarAccount()?.id || "";
+  const cursor = state.calendarCursor;
+  if (!accountId || !(cursor instanceof Date) || Number.isNaN(cursor.getTime())) return accountId + ":none";
+  return JSON.stringify([accountId, cursor.getFullYear(), cursor.getMonth()]);
+}
+
+function clearCalendarSearch({ focusInput = false } = {}) {
+  calendarSearchScopeKey = currentCalendarScopeKey();
+  const input = $("calendar-search-input");
+  const clearBtn = $("calendar-search-clear");
+  const resultsEl = $("calendar-search-results");
+  if (input) input.value = "";
+  if (clearBtn) clearBtn.hidden = true;
+  if (resultsEl) {
+    if (typeof resultsEl.replaceChildren === "function") resultsEl.replaceChildren();
+    else resultsEl.textContent = "";
+    resultsEl.hidden = true;
+  }
+  if (focusInput && input && !input.disabled && typeof input.focus === "function") input.focus();
+}
+
+function syncCalendarSearchScope() {
+  const next = currentCalendarScopeKey();
+  if (next === calendarSearchScopeKey) return false;
+  clearCalendarSearch();
+  return true;
+}
+
+function calendarSearchDateLabel(event) {
+  const stamp = eventDay(event);
+  if (!stamp) return "";
+  if (typeof displayStamp === "function") {
+    const bits = stamp.split("-");
+    if (bits.length === 3) {
+      const date = new Date(Number(bits[0]), Number(bits[1]) - 1, Number(bits[2]));
+      if (!Number.isNaN(date.getTime())) {
+        const formatted = displayStamp(date, "date");
+        if (formatted) return formatted;
+      }
+    }
+  }
+  return stamp;
+}
+
+function currentCalendarSearchMatches() {
+  const searchApi = globalThis.morrowCalendarSearch;
+  const input = $("calendar-search-input");
+  const account = calendarAccount();
+  const payload = state.calendarPayload;
+  const cursor = state.calendarCursor;
+  if (!searchApi || !input || !account || !(cursor instanceof Date) || Number.isNaN(cursor.getTime())) {
+    return { canSearch: false, query: "", results: [] };
+  }
+  const view = calendarView(payload);
+  const scopeMatches = calendarLoadedScopeKey === currentCalendarScopeKey();
+  const canSearch = Boolean(
+    view.showGrid &&
+    scopeMatches &&
+    !calendarAuthFailures.has(account.id) &&
+    (!payload?.accountId || payload.accountId === account.id)
+  );
+  if (!canSearch) return { canSearch: false, query: "", results: [] };
+  const query = String(input.value || "");
+  if (!query.trim()) return { canSearch: true, query, results: [] };
+  const searchOut = searchApi.search(query, {
+    payload,
+    accountId: account.id,
+    checkedCalendarIds: state.calendarIds,
+    year: cursor.getFullYear(),
+    month: cursor.getMonth(),
+    authFailed: calendarAuthFailures.has(account.id),
+  });
+  if (!searchOut.ok) return { canSearch: false, query: "", results: [] };
+  return { canSearch: true, query, results: searchOut.results };
+}
+
+function openCalendarSearchResult(event) {
+  if (!event || !event.id) return;
+  const matches = currentCalendarSearchMatches();
+  if (!matches.canSearch) return;
+  const key = calendarEventKey(event);
+  const matched = matches.results.find((row) => calendarEventKey(row.event) === key);
+  if (!matched) return;
+  const current = calendarEventRecords.get(key) || matched.event;
+  const cursor = state.calendarCursor || new Date();
+  const year = cursor.getFullYear();
+  const month = cursor.getMonth();
+  const stamp = eventDay(current);
+  if (stamp) {
+    const monthStart = dayKey(year, month, 1);
+    const monthEnd = dayKey(year, month, new Date(year, month + 1, 0).getDate());
+    state.calendarFocusDay = stamp < monthStart ? monthStart : stamp > monthEnd ? monthEnd : stamp;
+    paintCalendarFocus(year, month);
+  }
+  selectCalendarEvent(current);
+  const body = $("calendar-body");
+  if (body) {
+    const esc = typeof globalThis.CSS?.escape === "function" ? globalThis.CSS.escape : (v) => String(v).replace(/["\\]/g, "\\$&");
+    body.querySelector(`[data-event-key="${esc(key)}"]`)?.scrollIntoView?.({ block: "nearest" });
+  }
+  const detail = $("calendar-detail");
+  if (detail && !detail.hidden) {
+    detail.tabIndex = -1;
+    if (typeof detail.focus === "function") detail.focus();
+  }
+}
+
+function paintCalendarSearch() {
+  syncCalendarSearchScope();
+  const input = $("calendar-search-input");
+  const clearBtn = $("calendar-search-clear");
+  const resultsEl = $("calendar-search-results");
+  if (!input || !resultsEl) return;
+  const { canSearch, query, results } = currentCalendarSearchMatches();
+  input.disabled = !canSearch;
+  if (!canSearch) {
+    if (clearBtn) clearBtn.hidden = true;
+    if (typeof resultsEl.replaceChildren === "function") resultsEl.replaceChildren();
+    else resultsEl.textContent = "";
+    resultsEl.hidden = true;
+    return;
+  }
+  if (clearBtn) clearBtn.hidden = !query.length;
+  if (!query.trim()) {
+    if (typeof resultsEl.replaceChildren === "function") resultsEl.replaceChildren();
+    else resultsEl.textContent = "";
+    resultsEl.hidden = true;
+    return;
+  }
+  resultsEl.hidden = false;
+  if (!results.length) {
+    const empty = document.createElement("p");
+    empty.className = "calendar-search-empty hint";
+    empty.setAttribute("role", "status");
+    empty.textContent = "No matching events in the loaded month.";
+    resultsEl.replaceChildren(empty);
+    return;
+  }
+  const nodes = results.map(({ event, calendarName }) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "calendar-search-result";
+    const key = calendarEventKey(event);
+    button.dataset.eventId = event.id;
+    button.dataset.eventKey = key;
+    button.style.setProperty("--event-color", calendarColor(event.calendarId));
+    const selected = key === state.calendarEventId;
+    button.classList.toggle("is-selected", selected);
+    button.setAttribute("aria-pressed", String(selected));
+    const dot = document.createElement("span");
+    dot.className = "calendar-search-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const main = document.createElement("span");
+    main.className = "calendar-search-main";
+    const title = document.createElement("span");
+    title.className = "calendar-search-title";
+    title.textContent = event.title || "(no title)";
+    const meta = document.createElement("span");
+    meta.className = "calendar-search-meta";
+    const dateLabel = calendarSearchDateLabel(event);
+    const whenLabel = formatEventWhen(event);
+    meta.textContent = [dateLabel, whenLabel, calendarName, event.location].filter(Boolean).join(" · ");
+    main.append(title, meta);
+    button.append(dot, main);
+    button.addEventListener("click", () => openCalendarSearchResult(event));
+    return button;
+  });
+  resultsEl.replaceChildren(...nodes);
+}
+
+function wireCalendarSearch() {
+  const input = $("calendar-search-input");
+  const clearBtn = $("calendar-search-clear");
+  const resultsEl = $("calendar-search-results");
+  if (!input || !resultsEl) return;
+  input.addEventListener("input", () => paintCalendarSearch());
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      if (!input.value.length) return;
+      event.preventDefault();
+      clearCalendarSearch({ focusInput: true });
+      return;
+    }
+    const buttons = [...resultsEl.querySelectorAll("button.calendar-search-result")];
+    if (event.key === "ArrowDown" && buttons.length) {
+      event.preventDefault();
+      buttons[0].focus();
+      return;
+    }
+    if (event.key === "ArrowUp" && buttons.length) {
+      event.preventDefault();
+      buttons[buttons.length - 1].focus();
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const matches = currentCalendarSearchMatches();
+      if (matches.canSearch && matches.results.length) {
+        openCalendarSearchResult(matches.results[0].event);
+      }
+    }
+  });
+  resultsEl.addEventListener("keydown", (event) => {
+    const buttons = [...resultsEl.querySelectorAll("button.calendar-search-result")];
+    const index = buttons.indexOf(document.activeElement);
+    if (event.key === "Escape") {
+      event.preventDefault();
+      clearCalendarSearch({ focusInput: true });
+      return;
+    }
+    if (!buttons.length) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (index >= 0 && index < buttons.length - 1) buttons[index + 1].focus();
+      else if (index < 0) buttons[0].focus();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (index > 0) buttons[index - 1].focus();
+      else input.focus();
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      buttons[0].focus();
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      buttons[buttons.length - 1].focus();
+    }
+  });
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => clearCalendarSearch({ focusInput: true }));
+  }
+}
+
 let calendarGridKey = "";
 let calendarEventsKey = "";
 const calendarEventRecords = new Map();
@@ -29998,6 +30750,7 @@ function calendarBuckets(events, year, month) {
 }
 function paintCalendar(payload) {
   calendarPaintedAccountId = calendarAccount()?.id || "";
+  syncCalendarSearchScope();
   const view = calendarView(payload);
   const cursor = state.calendarCursor || new Date();
   const year = cursor.getFullYear();
@@ -30027,7 +30780,10 @@ function paintCalendar(payload) {
   if (layout) layout.hidden = !view.showGrid;
   const body = $("calendar-body");
   if (!view.showGrid) {
+    calendarLoadedScopeKey = "";
     paintCalendarDetail(null, "");
+    clearCalendarSearch();
+    paintCalendarSearch();
     return;
   }
   fillCalendarPick(view.calendars);
@@ -30054,6 +30810,8 @@ function paintCalendar(payload) {
     paintAgenda(events);
   }
   paintCalendarSelection(payload);
+  calendarLoadedScopeKey = (!payload?.accountId || payload.accountId === account?.id) ? currentCalendarScopeKey() : "";
+  paintCalendarSearch();
 }
 
 function appendCalendarEvent(parent, event, key, color) {
@@ -30126,6 +30884,7 @@ function focusCalendarDay(year, month, day) {
     return;
   }
   state.calendarCursor = new Date(year, month, 1);
+  syncCalendarSearchScope();
   return loadCalendar().catch((error) => showStatus(error.message, true));
 }
 
@@ -30666,6 +31425,9 @@ function ensureCalendarGrid(year, month) {
   body.replaceChildren(grid);
 }
 function paintCalendarShell() {
+  calendarLoadedScopeKey = "";
+  clearCalendarSearch();
+  paintCalendarSearch();
   const cursor = state.calendarCursor || new Date();
   const year = cursor.getFullYear();
   const month = cursor.getMonth();
@@ -30804,6 +31566,7 @@ function showCalendar() {
     if (detail) detail.hidden = true;
   }
   fillCalendarAccounts();
+  syncCalendarSearchScope();
   showPrimary("calendar", "calendar-panel");
   if (account) prepareCalendarLoad(account, true);
   else setPageBusy("calendar-panel", false);
@@ -30955,6 +31718,7 @@ function shiftMonth(delta) {
   const cursor = state.calendarCursor || new Date();
   state.calendarCursor = new Date(cursor.getFullYear(), cursor.getMonth() + delta, 1);
   state.calendarFocusDay = "";
+  syncCalendarSearchScope();
   loadCalendar().catch((error) => showStatus(error.message, true));
 }
 
@@ -30963,6 +31727,7 @@ function showCalendarToday() {
   state.calendarCursor = now;
   state.calendarFocusDay = localDateStamp(now);
   state.calendarEventId = "";
+  syncCalendarSearchScope();
   loadCalendar().catch((error) => showStatus(error.message, true));
 }
 
@@ -32533,6 +33298,12 @@ function wire() {
     call, notify: showStatus, formatDate: value => shownWhen(new Date(value), true),
   });
   wireRecipientSuggest();
+  window.morrowComposeRecipientPaste?.mount({
+    owner: () => $("compose").open && !composeActionsLocked() && !state.composePartialReceipt
+      ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
+    update: syncComposeRecipientRows,
+    notify: setComposeStatus,
+  });
   window.morrowComposeRecipientMove?.mount({
     owner: () => $("compose").open && !composeActionsLocked() && !state.composePartialReceipt
       ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
@@ -32634,7 +33405,7 @@ function wire() {
         else closeDialog("quit-scheduled");
         return;
       }
-      if (dialog.id === "compose-link" || dialog.id === "compose-paste-table" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
+      if (dialog.id === "compose-link" || dialog.id === "compose-paste-table" || dialog.id === "compose-recipient-paste" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
       if (dialog.id === "connect") {
         event.preventDefault();
         dismissConnect();
@@ -32722,6 +33493,7 @@ function wire() {
   $("calendar-next").addEventListener("click", () => shiftMonth(1));
   $("calendar-today").addEventListener("click", showCalendarToday);
   wireCalendarDate();
+  wireCalendarSearch();
   $("calendar-grant").addEventListener("click", () => guard(grantCalendar));
   $("calendar-add").addEventListener("click", () => openCalendarEditor(null, state.calendarFocusDay));
   $("calendar-create").addEventListener("submit", submitCalendarForm);
@@ -32750,6 +33522,7 @@ function wire() {
     state.calendarId = "";
     state.calendarEventId = "";
     state.calendarFocusDay = "";
+    syncCalendarSearchScope();
     loadCalendar().catch((error) => showStatus(error.message, true));
   });
   $("calendar-pick").addEventListener("change", () => {

@@ -17,6 +17,68 @@ use morrow_ipc_dispatcher::{
     spoke::SpokeHost,
     Window,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferFetchRequest {
+    pub account_id: String,
+    pub folder_path: String,
+    pub uid: i64,
+    pub uid_validity: i64,
+    pub gmail_id: Option<String>,
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferFetchError {
+    Offline,
+    Failed { code: &'static str, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRemoveRequest {
+    pub account_id: String,
+    pub email_id: String,
+    pub folder_path: String,
+    pub uid: i64,
+    pub uid_validity: i64,
+    pub gmail_id: Option<String>,
+    pub rfc_message_id: Option<String>,
+    pub source_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferRemoveOutcome {
+    Removed {
+        cache_refresh_pending: bool,
+        detail: String,
+    },
+    NotRemoved {
+        detail: String,
+    },
+    Unknown {
+        detail: String,
+    },
+}
+
+/// Live transport hook supplied by `desktop-runtime` for `Window::Main` `mail:transferToLocal` only.
+pub trait TransferTransport {
+    fn fetch_raw(&mut self, req: &TransferFetchRequest) -> Result<Vec<u8>, TransferFetchError>;
+    fn remove_source(&mut self, req: &TransferRemoveRequest) -> TransferRemoveOutcome;
+}
+
+struct OfflineTransferTransport;
+
+impl TransferTransport for OfflineTransferTransport {
+    fn fetch_raw(&mut self, _req: &TransferFetchRequest) -> Result<Vec<u8>, TransferFetchError> {
+        Err(TransferFetchError::Offline)
+    }
+
+    fn remove_source(&mut self, _req: &TransferRemoveRequest) -> TransferRemoveOutcome {
+        TransferRemoveOutcome::NotRemoved {
+            detail: "Local copy saved. The server original could not be moved to Trash while offline; check the account and retry explicitly.".to_owned(),
+        }
+    }
+}
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
@@ -100,7 +162,10 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         "mail:mboxCancel" => handle_mbox_cancel(host, payload),
         "mail:mboxDiscard" => handle_mbox_discard(host, payload),
         "mail:manageLocalFolder" => handle_manage_local_folder(host, payload),
-        "mail:transferToLocal" => handle_transfer_to_local(host, payload),
+        "mail:transferToLocal" => {
+            let mut offline = OfflineTransferTransport;
+            handle_transfer_to_local(host, payload, &mut offline)
+        }
         "mail:moveLocalMessage" => handle_move_local_message(host, payload),
         "mail:exportLocalMessage" => handle_export_local_message(host, payload),
         "mail:exportLocalMbox" => handle_export_local_mbox(host, payload),
@@ -108,6 +173,21 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         _ => return None,
     };
     Some(wrap_outcome(result))
+}
+
+/// Dispatches `mail:transferToLocal` on `Window::Main` with a live transport backend.
+/// Preserves strict `Window::Main`-only isolation (returns `None` for all other windows).
+pub fn dispatch_transfer_to_local_with_transport(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+    transport: &mut dyn TransferTransport,
+) -> Option<Value> {
+    if host.window() != Window::Main {
+        return None;
+    }
+    Some(wrap_outcome(handle_transfer_to_local(
+        host, payload, transport,
+    )))
 }
 
 fn require_profile_dir(host: &dyn SpokeHost) -> Result<PathBuf, HandlerError> {
@@ -488,7 +568,11 @@ fn handle_move_local_message(host: &mut dyn SpokeHost, payload: &Value) -> Handl
     Ok(result)
 }
 
-fn handle_transfer_to_local(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult {
+fn handle_transfer_to_local(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+    transport: &mut dyn TransferTransport,
+) -> HandlerResult {
     let mode = payload["mode"].as_str().unwrap_or("");
     if !matches!(mode, "copy" | "move") {
         return Err(HandlerError::new(
@@ -525,100 +609,207 @@ fn handle_transfer_to_local(host: &mut dyn SpokeHost, payload: &Value) -> Handle
         })?;
 
     let profile_dir = require_profile_dir(host)?;
-    let mut store = LocalStore::open(&profile_dir)?;
-    store.ensure_folder(destination)?;
-
-    let Some(mail_db) = open_readonly_mail_db(&profile_dir).map_err(|err| {
-        if err.code == "local_archive" {
-            err
-        } else {
-            HandlerError::new(
+    let (source, source_key, resolved_gmail_id) = {
+        let Some(mail_db) = open_readonly_mail_db(&profile_dir).map_err(|err| {
+            if err.code == "local_archive" {
+                err
+            } else {
+                HandlerError::new(
+                    "email-gone",
+                    "That server message is no longer in this mailbox.",
+                )
+            }
+        })?
+        else {
+            return Err(HandlerError::new(
                 "email-gone",
                 "That server message is no longer in this mailbox.",
-            )
-        }
-    })?
-    else {
-        return Err(HandlerError::new(
-            "email-gone",
-            "That server message is no longer in this mailbox.",
-        ));
+            ));
+        };
+        let source = lookup_transfer_source(&mail_db, account_id, email_id)?;
+        let source_key = compute_transfer_source_key(&mail_db, &source)?;
+        let resolved_gmail_id = resolve_transfer_gmail_id(&mail_db, &source)?;
+        (source, source_key, resolved_gmail_id)
     };
-    let source = lookup_transfer_source(&mail_db, account_id, email_id)?;
-    let source_key = compute_transfer_source_key(&mail_db, &source)?;
     let move_mode = mode == "move";
 
-    let prior_source = store.source_receipt(&source_key)?;
-    let mut saved = store.receipt(&source_key, destination)?;
-    let mut mutated = false;
-    if saved.is_none() {
-        if let Some(prior) = &prior_source {
-            let raw = store.raw(&prior.message_id)?;
-            let archive = parse_archive(
-                &raw,
-                &SourceHint {
-                    date: source.date_iso.clone(),
-                    date_source: source.date_source.clone().unwrap_or_default(),
-                    folder_id: source.folder_path.clone(),
-                    account_email: source.account_email.clone(),
-                    replied: source.replied,
-                    forwarded: source.forwarded,
-                    imported_from_mbox: false,
-                },
-            )
-            .map_err(|e| HandlerError::new(e.code, e.message))?;
-            saved = Some(store.save_message(
-                &source_key,
-                destination,
-                &archive,
-                source.unread,
-                source.starred,
-                None,
-            )?);
-            mutated = true;
-        } else {
-            return Err(HandlerError::new(
-                "local_copy",
-                "This server message cannot be downloaded offline. Connect to the mail server or copy while online.",
-            ));
-        }
-    }
-
-    let mut receipt = saved.unwrap();
-    store.verify(&receipt.message_id)?;
-    if move_mode {
-        if let Some(prior) = &prior_source {
-            if matches!(prior.status.as_str(), "moved" | "remote_unknown") {
-                receipt =
-                    store.set_receipt(&source_key, destination, &prior.status, &prior.detail)?;
+    let (prior_source, mut receipt, mut mutated) = {
+        let mut store = LocalStore::open(&profile_dir)?;
+        store.ensure_folder(destination)?;
+        let prior_source = store.source_receipt(&source_key)?;
+        let mut saved = store.receipt(&source_key, destination)?;
+        let mut mutated = false;
+        if saved.is_none() {
+            if let Some(prior) = &prior_source {
+                let raw = store.raw(&prior.message_id)?;
+                let archive = parse_archive(
+                    &raw,
+                    &SourceHint {
+                        date: source.date_iso.clone(),
+                        date_source: source.date_source.clone().unwrap_or_default(),
+                        folder_id: source.folder_path.clone(),
+                        account_email: source.account_email.clone(),
+                        replied: source.replied,
+                        forwarded: source.forwarded,
+                        imported_from_mbox: false,
+                    },
+                )
+                .map_err(|e| HandlerError::new(e.code, e.message))?;
+                saved = Some(store.save_message(
+                    &source_key,
+                    destination,
+                    &archive,
+                    source.unread,
+                    source.starred,
+                    None,
+                )?);
                 mutated = true;
             }
         }
-    }
-    if !move_mode || matches!(receipt.status.as_str(), "moved" | "remote_unknown") {
-        if mutated {
-            emit_local_folders(host, &store);
+        if let Some(existing) = saved {
+            store.verify(&existing.message_id)?;
+            (prior_source, Some(existing), mutated)
+        } else {
+            (prior_source, None, mutated)
         }
-        return Ok(json!({
-            "localId": receipt.message_id,
-            "status": receipt.status,
-            "detail": receipt.detail,
-        }));
+    };
+
+    if receipt.is_none() {
+        let max_bytes = if source.mail_transport == "gmail_api" {
+            35 * 1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        };
+        let raw = transport
+            .fetch_raw(&TransferFetchRequest {
+                account_id: source.account_id.clone(),
+                folder_path: source.folder_path.clone(),
+                uid: source.uid,
+                uid_validity: source.uid_validity,
+                gmail_id: resolved_gmail_id.clone(),
+                max_bytes,
+            })
+            .map_err(|err| match err {
+                TransferFetchError::Offline => HandlerError::new(
+                    "local_copy",
+                    "This server message cannot be downloaded offline. Connect to the mail server or copy while online.",
+                ),
+                TransferFetchError::Failed { code, message } => HandlerError::new(code, message),
+            })?;
+        let archive = parse_archive(
+            &raw,
+            &SourceHint {
+                date: source.date_iso.clone(),
+                date_source: source.date_source.clone().unwrap_or_default(),
+                folder_id: source.folder_path.clone(),
+                account_email: source.account_email.clone(),
+                replied: source.replied,
+                forwarded: source.forwarded,
+                imported_from_mbox: false,
+            },
+        )
+        .map_err(|e| HandlerError::new(e.code, e.message))?;
+        let mut store = LocalStore::open(&profile_dir)?;
+        let saved = store.save_message(
+            &source_key,
+            destination,
+            &archive,
+            source.unread,
+            source.starred,
+            None,
+        )?;
+        store.verify(&saved.message_id)?;
+        receipt = Some(saved);
+        mutated = true;
     }
 
-    // Offline boundary: never fabricate remote Trash success without provider confirmation.
-    let updated = store.set_receipt(
-        &source_key,
-        destination,
-        "remote_failed",
-        "Local copy saved. The server original could not be moved to Trash while offline; check the account and retry explicitly.",
-    )?;
-    emit_local_folders(host, &store);
-    Ok(json!({
-        "localId": updated.message_id,
-        "status": updated.status,
-        "detail": updated.detail,
-    }))
+    let mut receipt = receipt.unwrap();
+    {
+        let store = LocalStore::open(&profile_dir)?;
+        store.verify(&receipt.message_id)?;
+        if move_mode {
+            if let Some(prior) = &prior_source {
+                if matches!(prior.status.as_str(), "moved" | "remote_unknown")
+                    && receipt.status != prior.status
+                {
+                    receipt = store.set_receipt(
+                        &source_key,
+                        destination,
+                        &prior.status,
+                        &prior.detail,
+                    )?;
+                    mutated = true;
+                }
+            }
+        }
+        if !move_mode || matches!(receipt.status.as_str(), "moved" | "remote_unknown") {
+            if mutated {
+                emit_local_folders(host, &store);
+            }
+            return Ok(json!({
+                "localId": receipt.message_id,
+                "status": receipt.status,
+                "detail": receipt.detail,
+            }));
+        }
+        // Persist remote_unknown BEFORE network mutation so an interrupted move never auto-retries.
+        store.set_receipt(
+            &source_key,
+            destination,
+            "remote_unknown",
+            "Removing source message/label on server; check the mailbox before retrying if interrupted.",
+        )?;
+    }
+
+    let outcome = transport.remove_source(&TransferRemoveRequest {
+        account_id: source.account_id.clone(),
+        email_id: email_id.to_owned(),
+        folder_path: source.folder_path.clone(),
+        uid: source.uid,
+        uid_validity: source.uid_validity,
+        gmail_id: resolved_gmail_id,
+        rfc_message_id: source.rfc_message_id.clone(),
+        source_key: source_key.clone(),
+    });
+
+    let store = LocalStore::open(&profile_dir)?;
+    match outcome {
+        TransferRemoveOutcome::Removed {
+            cache_refresh_pending,
+            detail,
+        } => {
+            let updated = store.set_receipt(&source_key, destination, "moved", &detail)?;
+            emit_local_folders(host, &store);
+            host.emit_event(
+                "mail:emailsUpdated",
+                json!({ "accountId": source.account_id }),
+            );
+            Ok(json!({
+                "localId": updated.message_id,
+                "status": updated.status,
+                "cacheRefreshPending": cache_refresh_pending,
+                "detail": updated.detail,
+            }))
+        }
+        TransferRemoveOutcome::NotRemoved { detail } => {
+            let updated = store.set_receipt(&source_key, destination, "remote_failed", &detail)?;
+            emit_local_folders(host, &store);
+            Ok(json!({
+                "localId": updated.message_id,
+                "status": updated.status,
+                "detail": updated.detail,
+            }))
+        }
+        TransferRemoveOutcome::Unknown { detail } => {
+            let updated = store.set_receipt(&source_key, destination, "remote_unknown", &detail)?;
+            emit_local_folders(host, &store);
+            Ok(json!({
+                "localId": updated.message_id,
+                "status": updated.status,
+                "detail": updated.detail,
+            }))
+        }
+    }
 }
 
 fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
@@ -1653,22 +1844,46 @@ fn lookup_transfer_source(
     Ok(source)
 }
 
+fn resolve_transfer_gmail_id(
+    mail_db: &Connection,
+    source: &TransferSourceRow,
+) -> Result<Option<String>, HandlerError> {
+    if source
+        .gmail_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Ok(source.gmail_id.clone());
+    }
+    if source.mail_transport != "gmail_api" {
+        return Ok(None);
+    }
+    let has_aliases: bool = mail_db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gmail_aliases')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_aliases {
+        return Ok(None);
+    }
+    Ok(mail_db
+        .query_row(
+            "SELECT provider_id FROM gmail_aliases WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4",
+            params![source.account_id, source.folder_path, source.uid, source.uid_validity],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 fn compute_transfer_source_key(
     mail_db: &Connection,
     source: &TransferSourceRow,
 ) -> Result<String, HandlerError> {
-    let mut gmail_id = source.gmail_id.clone();
-    if gmail_id.is_none() && source.mail_transport == "gmail_api" {
-        gmail_id = mail_db
-            .query_row(
-                "SELECT provider_id FROM gmail_aliases WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4",
-                params![source.account_id, source.folder_path, source.uid, source.uid_validity],
-                |r| r.get(0),
-            )
-            .optional()?;
-    }
+    let gmail_id = resolve_transfer_gmail_id(mail_db, source)?;
     let tail = if let Some(gid) = gmail_id {
-        json!(["gmail", gid])
+        json!(["gmail", gid, source.folder_path])
     } else {
         json!([
             source.folder_path,
@@ -2473,6 +2688,258 @@ mod tests {
         assert_eq!(
             found["value"]["data"],
             json!({ "accountId": "acct-1", "messageId": "m-incomplete" })
+        );
+    }
+
+    #[test]
+    fn online_transfer_to_local_verifies_destination_and_blocks_retry_on_unknown_removal() {
+        use std::cell::Cell;
+        let profile = TempProfile::new("online-transfer");
+        let mail_db = Connection::open(profile.dir.join("mail.sqlite")).unwrap();
+        mail_db
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, mail_transport TEXT, gmail_generation INTEGER, email TEXT);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, date_iso TEXT, date_source TEXT, unread INTEGER, starred INTEGER, replied INTEGER, forwarded INTEGER, is_draft INTEGER, draft_pending INTEGER, body_complete INTEGER, body_retry_blocked INTEGER, list_sort_ts INTEGER);
+                 INSERT INTO accounts VALUES('acct-1',1700000000,'u','imap.invalid',993,1,'imap',NULL,'u@example.invalid');
+                 INSERT INTO messages VALUES('m1','acct-1','INBOX',42,99,'<m1@example.invalid>',NULL,'2026-01-01T00:00:00Z','header',1,0,0,0,0,0,0,0,100);
+                 INSERT INTO messages VALUES('m2','acct-1','INBOX',43,99,'<m2@example.invalid>',NULL,'2026-01-01T00:00:00Z','header',0,0,0,0,0,0,0,0,101);",
+            )
+            .unwrap();
+        drop(mail_db);
+
+        struct OnlineMockHost {
+            dir: PathBuf,
+            window: Window,
+            seed: Option<Value>,
+            events: Vec<String>,
+        }
+        impl SpokeHost for OnlineMockHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                self.window
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                self.seed.as_ref()
+            }
+            fn emit_event(&mut self, channel: &str, _payload: Value) {
+                self.events.push(channel.to_owned());
+            }
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        struct MockTransport {
+            raw: Vec<u8>,
+            remove_calls: Cell<usize>,
+            next_outcome: Cell<u8>,
+        }
+        impl TransferTransport for MockTransport {
+            fn fetch_raw(
+                &mut self,
+                _req: &TransferFetchRequest,
+            ) -> Result<Vec<u8>, TransferFetchError> {
+                Ok(self.raw.clone())
+            }
+            fn remove_source(&mut self, _req: &TransferRemoveRequest) -> TransferRemoveOutcome {
+                self.remove_calls.set(self.remove_calls.get() + 1);
+                match self.next_outcome.get() {
+                    0 => TransferRemoveOutcome::NotRemoved {
+                        detail: "Not removed before send".into(),
+                    },
+                    1 => TransferRemoveOutcome::Unknown {
+                        detail: "Outcome ambiguous".into(),
+                    },
+                    _ => TransferRemoveOutcome::Removed {
+                        cache_refresh_pending: false,
+                        detail: "Source moved".into(),
+                    },
+                }
+            }
+        }
+
+        let raw = b"From: a@example.invalid\r\nSubject: Online\r\n\r\nBody\r\n".to_vec();
+        let mut host = OnlineMockHost {
+            dir: profile.dir.clone(),
+            window: Window::Main,
+            seed: None,
+            events: Vec::new(),
+        };
+        let mut transport = MockTransport {
+            raw,
+            remove_calls: Cell::new(0),
+            next_outcome: Cell::new(0),
+        };
+
+        // 1. NotRemoved retains local copy and allows explicit retry; later Removed succeeds.
+        let r1 = dispatch_transfer_to_local_with_transport(
+            &mut host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "m1", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(r1["value"]["data"]["status"], "remote_failed");
+        transport.next_outcome.set(2);
+        let r1_retry = dispatch_transfer_to_local_with_transport(
+            &mut host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "m1", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(r1_retry["value"]["data"]["status"], "moved");
+        assert_eq!(transport.remove_calls.get(), 2);
+
+        // 2. Re-running an already moved message does NOT call remove again.
+        let r1_again = dispatch_transfer_to_local_with_transport(
+            &mut host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "m1", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(r1_again["value"]["data"]["status"], "moved");
+        assert_eq!(transport.remove_calls.get(), 2);
+
+        // 3. Unknown outcome persists remote_unknown and permanently blocks automatic retry.
+        transport.next_outcome.set(1);
+        let r2 = dispatch_transfer_to_local_with_transport(
+            &mut host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "m2", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(r2["value"]["data"]["status"], "remote_unknown");
+        assert_eq!(transport.remove_calls.get(), 3);
+        transport.next_outcome.set(2);
+        let r2_blocked = dispatch_transfer_to_local_with_transport(
+            &mut host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "m2", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(r2_blocked["value"]["data"]["status"], "remote_unknown");
+        assert_eq!(transport.remove_calls.get(), 3);
+
+        // 4. Reader window must remain strictly rejected (Window::Main-only).
+        host.window = Window::Reader;
+        host.seed = Some(json!({ "accountId": "acct-1", "messageId": "m2" }));
+        assert!(
+            dispatch_transfer_to_local_with_transport(
+                &mut host,
+                &json!({ "mode": "copy", "accountId": "acct-1", "emailId": "m2", "folderId": ARCHIVE_ID }),
+                &mut transport,
+            )
+            .is_none(),
+            "Reader window must not be admitted for mail:transferToLocal"
+        );
+    }
+
+    #[test]
+    fn multi_label_gmail_moves_from_inbox_and_work_each_remove_corresponding_label() {
+        use std::cell::RefCell;
+
+        let profile = TempProfile::new("gmail-multi-label");
+        let mail_db = Connection::open(profile.dir.join("mail.sqlite")).unwrap();
+        mail_db
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, mail_transport TEXT, gmail_generation INTEGER, email TEXT);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, date_iso TEXT, date_source TEXT, unread INTEGER, starred INTEGER, replied INTEGER, forwarded INTEGER, is_draft INTEGER, draft_pending INTEGER, body_complete INTEGER, body_retry_blocked INTEGER, list_sort_ts INTEGER);
+                 INSERT INTO accounts VALUES('g1',1700000000,'u@gmail.com','imap.gmail.com',993,1,'gmail_api',1,'u@gmail.com');
+                 INSERT INTO messages VALUES('m-inbox','g1','INBOX',10,1,'<gm1@example.invalid>','gm-1','2026-01-01T00:00:00Z','header',1,0,0,0,0,0,1,0,100);
+                 INSERT INTO messages VALUES('m-work','g1','Work',11,1,'<gm1@example.invalid>','gm-1','2026-01-01T00:00:00Z','header',1,0,0,0,0,0,1,0,100);",
+            )
+            .unwrap();
+        let inbox_src = lookup_transfer_source(&mail_db, "g1", "m-inbox").unwrap();
+        let work_src = lookup_transfer_source(&mail_db, "g1", "m-work").unwrap();
+        assert_ne!(
+            compute_transfer_source_key(&mail_db, &inbox_src).unwrap(),
+            compute_transfer_source_key(&mail_db, &work_src).unwrap()
+        );
+        drop(mail_db);
+
+        struct MockHost {
+            dir: PathBuf,
+        }
+        impl SpokeHost for MockHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        struct RecordingTransport {
+            raw: Vec<u8>,
+            removed_folders: RefCell<Vec<String>>,
+        }
+        impl TransferTransport for RecordingTransport {
+            fn fetch_raw(
+                &mut self,
+                _req: &TransferFetchRequest,
+            ) -> Result<Vec<u8>, TransferFetchError> {
+                Ok(self.raw.clone())
+            }
+            fn remove_source(&mut self, req: &TransferRemoveRequest) -> TransferRemoveOutcome {
+                self.removed_folders
+                    .borrow_mut()
+                    .push(req.folder_path.clone());
+                TransferRemoveOutcome::Removed {
+                    cache_refresh_pending: false,
+                    detail: format!("Removed {}", req.folder_path),
+                }
+            }
+        }
+
+        let mut host = MockHost {
+            dir: profile.dir.clone(),
+        };
+        let mut transport = RecordingTransport {
+            raw: b"From: a@example.invalid\r\nSubject: Multi\r\n\r\nBody\r\n".to_vec(),
+            removed_folders: RefCell::new(Vec::new()),
+        };
+
+        let r_inbox = dispatch_transfer_to_local_with_transport(
+            &mut host,
+            &json!({ "mode": "move", "accountId": "g1", "emailId": "m-inbox", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(r_inbox["value"]["data"]["status"], "moved");
+
+        let r_work = dispatch_transfer_to_local_with_transport(
+            &mut host,
+            &json!({ "mode": "move", "accountId": "g1", "emailId": "m-work", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(r_work["value"]["data"]["status"], "moved");
+
+        assert_eq!(
+            *transport.removed_folders.borrow(),
+            vec!["INBOX".to_owned(), "Work".to_owned()]
         );
     }
 }

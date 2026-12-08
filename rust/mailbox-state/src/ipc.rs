@@ -389,6 +389,171 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mark_read_move_and_undo_recompute_folder_unread_and_total() {
+        let mut host = TestHost::new("folder-unread-counts");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER NOT NULL DEFAULT 0;
+             UPDATE folders SET unread = 2, total = 2 WHERE account_id = 'a1' AND path = 'INBOX';
+             UPDATE folders SET unread = 0, total = 0 WHERE account_id = 'a1' AND path = 'Archive';",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. markRead updates INBOX unread from 2 -> 1 while total stays 2
+        let r1 = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_uid5", "isRead": true }),
+        )
+        .unwrap();
+        let gen1 = r1["value"]["data"]["pending"][0]["generation"]
+            .as_i64()
+            .unwrap();
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let inbox_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'a1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_counts, (1, 2));
+        drop(conn);
+
+        // 2. restoreRead toggles INBOX unread back to 2
+        let r2 = dispatch(
+            &mut host,
+            "mail:markReadBatch",
+            &json!({ "restoreRead": true, "items": [{ "emailId": "m_uid5", "accountId": "a1", "generation": gen1 }] }),
+        )
+        .unwrap();
+        assert_eq!(r2["value"]["data"]["outcomes"][0]["status"], "completed");
+
+        // 3. moveToFolder moves unread m_uid0 from INBOX -> Archive, updating both folders
+        let mv = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "emailId": "m_uid0", "targetFolderId": "Archive" }),
+        )
+        .unwrap();
+        assert_eq!(mv["value"]["success"], true);
+        let op_id = mv["value"]["data"]["opIds"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let inbox_after_mv: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'a1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let arch_after_mv: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'a1' AND path = 'Archive'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_after_mv, (1, 1));
+        assert_eq!(arch_after_mv, (1, 1));
+        drop(conn);
+
+        // 4. undoRemoval restores m_uid0 to INBOX and recomputes both folders back to (2,2) and (0,0)
+        let undo = dispatch(&mut host, "mail:undoRemoval", &json!({ "opIds": [op_id] })).unwrap();
+        assert_eq!(undo["value"]["data"]["outcomes"][0]["status"], "completed");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let inbox_after_undo: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'a1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let arch_after_undo: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'a1' AND path = 'Archive'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_after_undo, (2, 2));
+        assert_eq!(arch_after_undo, (0, 0));
+    }
+
+    #[test]
+    fn gmail_move_to_folder_and_undo_sync_gmail_messages_labels_json() {
+        let mut host = TestHost::new("gmail-move-labels-json");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN provider_id TEXT DEFAULT '';
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             INSERT INTO accounts (id, mail_transport) VALUES ('g1', 'gmail_api');
+             INSERT INTO folders (account_id, path, well_known, provider_id)
+                VALUES ('g1', 'INBOX', 'inbox', 'INBOX'),
+                       ('g1', 'Projects', '', 'Label_Projects');
+             INSERT INTO messages
+                VALUES ('gm_local', 'g1', 'INBOX', 0, 0, 'tg1', '<gm1@x>', 'g_msg_1', 1, 0, 0);
+             INSERT INTO gmail_messages (account_id, provider_id, labels_json)
+                VALUES ('g1', 'g_msg_1', '[\"INBOX\",\"UNREAD\"]');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mv = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "emailId": "gm_local", "targetFolderId": "Projects" }),
+        )
+        .unwrap();
+        assert_eq!(mv["value"]["success"], true, "{mv}");
+        let op_id = mv["value"]["data"]["opIds"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (folder_after_mv, labels_after_mv): (String, String) = conn
+            .query_row(
+                "SELECT m.folder_path, gm.labels_json
+                 FROM messages m JOIN gmail_messages gm
+                   ON gm.account_id = m.account_id AND gm.provider_id = m.gmail_id
+                 WHERE m.id = 'gm_local'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(folder_after_mv, "Projects");
+        let parsed_mv: Vec<String> = serde_json::from_str(&labels_after_mv).unwrap();
+        assert!(!parsed_mv.contains(&"INBOX".to_string()));
+        assert!(parsed_mv.contains(&"Label_Projects".to_string()));
+        assert!(parsed_mv.contains(&"UNREAD".to_string()));
+        drop(conn);
+
+        let undo = dispatch(&mut host, "mail:undoRemoval", &json!({ "opIds": [op_id] })).unwrap();
+        assert_eq!(undo["value"]["data"]["outcomes"][0]["status"], "completed");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (folder_after_undo, labels_after_undo): (String, String) = conn
+            .query_row(
+                "SELECT m.folder_path, gm.labels_json
+                 FROM messages m JOIN gmail_messages gm
+                   ON gm.account_id = m.account_id AND gm.provider_id = m.gmail_id
+                 WHERE m.id = 'gm_local'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(folder_after_undo, "INBOX");
+        let parsed_undo: Vec<String> = serde_json::from_str(&labels_after_undo).unwrap();
+        assert!(parsed_undo.contains(&"INBOX".to_string()));
+        assert!(!parsed_undo.contains(&"Label_Projects".to_string()));
+    }
+
     struct StubWindowHost {
         dir: PathBuf,
         win: Window,
