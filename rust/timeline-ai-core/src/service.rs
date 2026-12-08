@@ -12,9 +12,9 @@ use serde_json::{json, Value};
 use crate::crypto::{is_valid_uuid, new_uuid_v4, write_atomic_nofollow};
 use crate::db_store::{
     account_by_id, delete_timeline, finish_job, get_timeline, inspect_search_tokens,
-    list_timelines, load_ai_status, message_by_id, namespace, open_timeline_db, public_identity,
-    save_timeline, search_messages, source_records, start_job, thread_messages, AiEndpointConfig,
-    MailRow,
+    list_timelines, load_ai_status, message_by_id, namespace, open_timeline_db,
+    open_timeline_db_readonly, public_identity, save_timeline, search_messages, source_records,
+    start_job, thread_messages, AiEndpointConfig, MailRow,
 };
 use crate::export::{export_html, export_json, export_markdown, export_pdf_bytes};
 use crate::extract::{
@@ -556,7 +556,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
 
     // Freeze sources from DB
     let sel = &obj["selection"];
-    let mut seeds = Vec::new();
+    let mut seeds: Vec<(MailRow, bool)> = Vec::new();
     if let Some(ref_msgs) = sel.get("messages").and_then(Value::as_array) {
         for r in ref_msgs {
             let mid = r["messageId"].as_str().unwrap_or("");
@@ -570,7 +570,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
                     "Message account mismatch.",
                 ));
             }
-            seeds.push(row);
+            seeds.push((row, false));
         }
     }
 
@@ -588,7 +588,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
             ));
         }
         matched = found.len();
-        seeds.extend(found);
+        seeds.extend(found.into_iter().map(|r| (r, true)));
     }
     if seeds.is_empty() {
         return Err(TimelineError::new(
@@ -599,7 +599,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
 
     let mut thread_keys = HashSet::new();
     let mut collected: HashMap<String, MailRow> = HashMap::new();
-    for seed in seeds {
+    for (seed, from_search) in seeds {
         let tid = if seed.thread_id.is_empty() {
             seed.id.clone()
         } else {
@@ -617,6 +617,11 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         }
         let thread_rows = if expand && !seed.thread_id.is_empty() {
             thread_messages(&conn, &seed.account_id, &seed.thread_id)?
+        } else if from_search {
+            match message_by_id(&conn, &seed.id)? {
+                Some(full) => vec![full],
+                None => vec![seed],
+            }
         } else {
             vec![seed]
         };
@@ -1065,7 +1070,7 @@ pub fn handle_search(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db(profile_dir)?;
+    let conn = open_timeline_db_readonly(profile_dir)?;
     let st = state_for_profile(Some(profile_dir));
     let root_account_id = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -2148,4 +2153,220 @@ pub fn handle_export(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     }
     let _ = is_valid_uuid;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morrow_ipc_dispatcher::Window;
+    use rusqlite::params;
+    use std::sync::atomic::AtomicU64;
+
+    static SVC_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TestProfile(PathBuf);
+    impl TestProfile {
+        fn new() -> Self {
+            let seq = SVC_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("morrow-sf3-svc-{}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(std::fs::canonicalize(&dir).unwrap_or(dir))
+        }
+    }
+    impl Drop for TestProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct StubHost {
+        profile: PathBuf,
+    }
+    impl SpokeHost for StubHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn timeline_search_and_prepare_with_fts_hit_5000th_message_and_hydrate_body() {
+        let profile = TestProfile::new();
+        std::fs::write(
+            profile.0.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "model": "synthetic-timeline-1",
+                "apiKey": "synthetic-key-0001",
+                "authMode": "api_key"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let db_path = profile.0.join("mail.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );
+             CREATE INDEX messages_folder_page ON messages(account_id, folder_path, list_sort_ts DESC, id DESC);
+             CREATE INDEX messages_global_page ON messages(list_sort_ts DESC, id DESC);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             CREATE INDEX message_fts_message ON message_fts(message_id);",
+        )
+        .unwrap();
+        let big_html = format!("<div>{}</div>", "x".repeat(40 * 1024));
+        let tx = conn.transaction().unwrap();
+        {
+            let mut ins_msg = tx
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, html_body, text_body, body_complete, date_source, from_display_name, from_address)
+                     VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?3, ?4, 'snippet', ?5, '[\"owner@example.invalid\"]', '[]', ?6, ?7, ?8, ?9, 1, 'header', ?10, ?11)",
+                )
+                .unwrap();
+            let mut ins_fts = tx
+                .prepare("INSERT INTO message_fts (term, message_id, field) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 0..10_000_i64 {
+                let id = format!("m-{i:05}");
+                let ts = 1_700_000_000_000_i64 + i * 1000;
+                let date_iso = format!(
+                    "2026-01-01T{:02}:{:02}:{:02}Z",
+                    (i / 3600) % 24,
+                    (i / 60) % 60,
+                    i % 60
+                );
+                let is_target = i == 5_000;
+                let subj = if is_target {
+                    "Case Zenith Milestone 5000"
+                } else {
+                    "Routine status update"
+                };
+                let text = if is_target {
+                    "Full archived body for zenith milestone 5000."
+                } else {
+                    "Routine body."
+                };
+                let from_addr = if is_target {
+                    "Alice5000 <alice5000@example.invalid>"
+                } else {
+                    "Sender <sender@example.invalid>"
+                };
+                ins_msg
+                    .execute(params![
+                        id,
+                        i + 1,
+                        format!("th-{i}"),
+                        subj,
+                        from_addr,
+                        date_iso,
+                        ts,
+                        big_html,
+                        text,
+                        "Alice",
+                        "alice@example.invalid"
+                    ])
+                    .unwrap();
+                if is_target {
+                    ins_fts.execute(params!["zenith", id, "subject"]).unwrap();
+                    ins_fts.execute(params!["milestone", id, "body"]).unwrap();
+                } else {
+                    ins_fts.execute(params!["routine", id, "subject"]).unwrap();
+                }
+            }
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let mut host = StubHost {
+            profile: profile.0.clone(),
+        };
+        let ctx = handle_prepare(
+            &mut host,
+            &json!({
+                "contextOnly": true,
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-09999" }], "expandThreads": false },
+                "options": { "title": "Ctx", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let tok = ctx["manifestToken"].as_str().unwrap().to_string();
+
+        let t0 = Instant::now();
+        let search_res = handle_search(
+            &mut host,
+            &json!({ "manifestToken": &tok, "query": "zenith" }),
+        )
+        .unwrap();
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "AFTER timeline:search IPC: matched={} elapsed_ms={dt_ms:.3}",
+            search_res["matched"]
+        );
+        assert_eq!(search_res["matched"], 1);
+        assert_eq!(search_res["messages"][0]["messageId"], "m-05000");
+        assert!(
+            dt_ms < 250.0,
+            "expected timeline:search well under CI bound, got {dt_ms:.3} ms"
+        );
+
+        // Ensure timeline:prepare with selection.search (expandThreads: false) still hydrates full body via message_by_id.
+        let prep = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "search": { "query": "zenith", "accountId": "acct-1" }, "expandThreads": false },
+                "options": { "title": "Zenith Prep", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(prep["missingBodies"], 0);
+        assert_eq!(
+            prep["processing"]["messages"][0]["bodyBytes"]
+                .as_u64()
+                .unwrap(),
+            "Full archived body for zenith milestone 5000.".len() as u64
+        );
+        let prep_tok = prep["manifestToken"].as_str().unwrap().to_string();
+        let src = handle_source(
+            &mut host,
+            &json!({ "manifestToken": &prep_tok, "messageId": "m-05000" }),
+        )
+        .unwrap();
+        assert!(src["text"]
+            .as_str()
+            .unwrap()
+            .contains("Full archived body for zenith milestone 5000."));
+    }
 }

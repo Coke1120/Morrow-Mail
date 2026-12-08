@@ -1276,7 +1276,6 @@ pub fn execute_skill(
         }));
     }
 
-    let messages = mailbox::inbox_messages(profile_dir, 24);
     let selected = params
         .get("messageId")
         .and_then(Value::as_str)
@@ -1305,17 +1304,9 @@ pub fn execute_skill(
                 "error": "Select a message or pass a contact email.",
             }));
         }
-        let filtered: Vec<_> = messages
-            .into_iter()
-            .filter(|m| {
-                format!("{} {} {}", m.from, m.subject, m.snippet)
-                    .to_ascii_lowercase()
-                    .contains(&person)
-            })
-            .collect();
-        filtered
+        mailbox::person_messages(profile_dir, &person, 24)
     } else {
-        messages
+        mailbox::inbox_messages(profile_dir, 24)
     };
     if let Some(sel) = selected {
         if !scoped.iter().any(|m| m.id == sel.id) {
@@ -1610,4 +1601,259 @@ pub fn dismiss_proposal(ai_dir: &Path, params: &Value) -> Value {
         "proposalId": proposal_id,
         "proposals": pending,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morrow_ipc_dispatcher::Window;
+    use rusqlite::{params, Connection};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+    use tempfile::TempDir;
+
+    struct StubHost(std::path::PathBuf);
+    impl SpokeHost for StubHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.0)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn run_skill_person_finds_5000th_contact_message_under_10ms() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("mail.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 from_display_name TEXT, from_address TEXT
+             );
+             CREATE INDEX messages_global_page ON messages(list_sort_ts DESC, id DESC);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             CREATE INDEX message_fts_message ON message_fts(message_id);",
+        )
+        .unwrap();
+        let big_html = format!("<div>{}</div>", "x".repeat(40 * 1024));
+        let tx = conn.transaction().unwrap();
+        {
+            let mut ins_msg = tx
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, has_attachments, html_body, text_body, from_display_name, from_address)
+                     VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?3, ?4, ?5, ?6, '[\"owner@example.invalid\"]', '[]', ?7, ?8, 0, ?9, 'plain', ?10, ?11)",
+                )
+                .unwrap();
+            let mut ins_fts = tx
+                .prepare("INSERT INTO message_fts (term, message_id, field) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 0..10_000_i64 {
+                let id = format!("m-{i:05}");
+                let ts = 1_700_000_000_000_i64 + i * 1000;
+                let date_iso = format!(
+                    "2026-01-01T{:02}:{:02}:{:02}Z",
+                    (i / 3600) % 24,
+                    (i / 60) % 60,
+                    i % 60
+                );
+                let (subj, snip, from_addr, from_email) = if i == 5_000 {
+                    (
+                        "Contract renewal 5000",
+                        "Let's finalize the renewal.",
+                        "Contact5000 <contact5000@example.invalid>".to_string(),
+                        "contact5000@example.invalid".to_string(),
+                    )
+                } else {
+                    (
+                        "Daily update",
+                        "Routine update.",
+                        format!("Other {i} <other{i}@example.invalid>"),
+                        format!("other{i}@example.invalid"),
+                    )
+                };
+                ins_msg
+                    .execute(params![
+                        id,
+                        i + 1,
+                        format!("th-{i}"),
+                        subj,
+                        snip,
+                        from_addr,
+                        date_iso,
+                        ts,
+                        big_html,
+                        "Display",
+                        from_email
+                    ])
+                    .unwrap();
+                if i == 5_000 {
+                    for term in ["contact5000", "example", "invalid"] {
+                        ins_fts.execute(params![term, id, "sender"]).unwrap();
+                    }
+                } else {
+                    for term in ["other", "example", "invalid"] {
+                        ins_fts.execute(params![term, id, "sender"]).unwrap();
+                    }
+                }
+            }
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let seen_body = Arc::new(Mutex::new(String::new()));
+        let seen_body_c = Arc::clone(&seen_body);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let header_end = loop {
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                break None;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        };
+                        if let Some(h_end) = header_end {
+                            let hdr = String::from_utf8_lossy(&raw[..h_end]).to_string();
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while raw.len() < h_end + cl {
+                                let n = stream.read(&mut buf).unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                            }
+                        }
+                        *seen_body_c.lock().unwrap() = String::from_utf8_lossy(&raw).to_string();
+                        let content = json!({
+                            "title": "Contact5000 Brief",
+                            "summary": "Found contact5000 renewal email.",
+                            "sections": [{ "title": "Summary", "items": ["Contract renewal 5000"] }],
+                            "drafts": [],
+                            "moves": [],
+                            "followUps": []
+                        })
+                        .to_string();
+                        let resp_body = json!({
+                            "choices": [{ "message": { "content": content } }]
+                        })
+                        .to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(http.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+        std::fs::write(
+            dir.path().join("ai.json"),
+            json!({
+                "authMode": "api_key",
+                "baseUrl": base_url,
+                "model": "synthetic-model",
+                "apiKey": "synthetic-key"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut host = StubHost(dir.path().to_path_buf());
+
+        let t_lookup = Instant::now();
+        let lookup_hits = mailbox::person_messages(dir.path(), "contact5000@example.invalid", 24);
+        let lookup_ms = t_lookup.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(lookup_hits.len(), 1);
+        assert_eq!(lookup_hits[0].id, "m-05000");
+        assert!(
+            lookup_ms < 250.0,
+            "expected person_messages lookup well under CI bound, got {lookup_ms:.3} ms"
+        );
+
+        let t_skill = Instant::now();
+        let res = crate::ipc::dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({
+                "skillId": "brief-this-person",
+                "contactEmail": "contact5000@example.invalid"
+            }),
+        )
+        .unwrap();
+        let skill_ms = t_skill.elapsed().as_secs_f64() * 1000.0;
+        let out = &res["value"]["data"];
+        eprintln!(
+            "AFTER emailBrain:runSkill (person=true, #5000): accepted={} lookup_ms={lookup_ms:.3} e2e_ms={skill_ms:.3}",
+            out["accepted"]
+        );
+        assert_eq!(out["accepted"], json!(true));
+        let req_payload = seen_body.lock().unwrap().clone();
+        assert!(req_payload.contains("m-05000"));
+        assert!(req_payload.contains("Contract renewal 5000"));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
 }

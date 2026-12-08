@@ -20,6 +20,7 @@ function mailbox(run) {
   run("check-google-oauth-default-ui.js");
   run("check-account-settings.js");
   run("check-pdf-preview.js");
+  run("check-find-smoothness.js");
   run("check-gmail-mail-api-ui.js");
   run("check-mime-decode-rust.js", 0);
   run("check-rust-mail-protocol-parse.cjs", 0);

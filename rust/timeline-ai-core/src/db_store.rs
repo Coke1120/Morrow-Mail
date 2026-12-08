@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::crypto::{
@@ -99,9 +99,35 @@ pub struct AccountRow {
     pub created_at: Value,
 }
 
-pub fn open_timeline_db(profile_dir: &Path) -> Result<Connection, TimelineError> {
-    let db_path = profile_dir.join("mail.sqlite");
-    verify_regular_file_nofollow(&db_path).map_err(|err| {
+fn check_db_sidecars(profile_dir: &Path) -> Result<(), TimelineError> {
+    for (suffix, allow_empty_journal) in [
+        (".journal", true),
+        (".journal.pending", true),
+        (".live", false),
+        (".tmp", false),
+        ("-journal", false),
+        ("-wal", false),
+        ("-shm", false),
+    ] {
+        let sidecar = profile_dir.join(format!("mail.sqlite{suffix}"));
+        match read_regular_file_nofollow(&sidecar, 0) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(None) => {}
+            Ok(Some(bytes)) if allow_empty_journal && bytes.is_empty() => {}
+            _ => {
+                return Err(TimelineError::new(
+                    "timeline-failed",
+                    "Mailbox database has active sidecar files.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonical_db_path(profile_dir: &Path) -> Result<std::path::PathBuf, TimelineError> {
+    let raw_db = profile_dir.join("mail.sqlite");
+    verify_regular_file_nofollow(&raw_db).map_err(|err| {
         let msg = if err.kind() == std::io::ErrorKind::NotFound {
             "Mailbox database is unavailable."
         } else {
@@ -109,9 +135,55 @@ pub fn open_timeline_db(profile_dir: &Path) -> Result<Connection, TimelineError>
         };
         TimelineError::new("timeline-failed", msg)
     })?;
+    let canon_dir = std::fs::canonicalize(profile_dir)
+        .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database is unavailable."))?;
+    #[cfg(windows)]
+    let canon_dir = {
+        let s = canon_dir.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{stripped}"))
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(stripped)
+        } else {
+            canon_dir
+        }
+    };
+    let canon_db = canon_dir.join("mail.sqlite");
+    if canon_db != raw_db {
+        verify_regular_file_nofollow(&canon_db).map_err(|_| {
+            TimelineError::new(
+                "timeline-failed",
+                "Mailbox database failed safe file verification.",
+            )
+        })?;
+    }
+    Ok(canon_db)
+}
+
+pub fn open_timeline_db_readonly(profile_dir: &Path) -> Result<Connection, TimelineError> {
+    check_db_sidecars(profile_dir)?;
+    let db_path = canonical_db_path(profile_dir)?;
     let conn = Connection::open_with_flags(
         &db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database could not be opened."))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2_500));
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "trusted_schema", false);
+    let _ = conn.pragma_update(None, "cache_size", -16_384_i64);
+    Ok(conn)
+}
+
+pub fn open_timeline_db(profile_dir: &Path) -> Result<Connection, TimelineError> {
+    let db_path = canonical_db_path(profile_dir)?;
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database could not be opened."))?;
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
@@ -220,17 +292,46 @@ fn table_cols(conn: &Connection, table: &str) -> HashSet<String> {
     cols
 }
 
-fn message_select_sql(conn: &Connection) -> String {
-    let cols = table_cols(conn, "messages");
+fn message_select_cols(
+    cols: &HashSet<String>,
+    alias: Option<&str>,
+    include_bodies: bool,
+) -> String {
+    let qualify = |name: &str| -> String {
+        match alias {
+            Some(a) => format!("{a}.{name}"),
+            None => name.to_string(),
+        }
+    };
     let pick = |name: &str, fallback: &str| -> String {
         if cols.contains(name) {
-            name.to_string()
+            qualify(name)
         } else {
             format!("{fallback} AS {name}")
         }
     };
+    let text_col = if include_bodies {
+        pick("text_body", "NULL")
+    } else {
+        "NULL AS text_body".to_string()
+    };
+    let html_col = if include_bodies {
+        pick("html_body", "NULL")
+    } else {
+        "NULL AS html_body".to_string()
+    };
+    let att_col = if include_bodies {
+        pick("attachments_json", "'[]'")
+    } else {
+        "'[]' AS attachments_json".to_string()
+    };
+    let rec_col = if include_bodies {
+        pick("recipient_headers_json", "'{}'")
+    } else {
+        "'{}' AS recipient_headers_json".to_string()
+    };
     format!(
-        "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM main.messages",
+        "{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {text_col}, {html_col}, {}, {}, {att_col}, {rec_col}, {}",
         pick("id", "''"),
         pick("account_id", "''"),
         pick("folder_path", "''"),
@@ -247,13 +348,17 @@ fn message_select_sql(conn: &Connection) -> String {
         pick("cc_json", "'[]'"),
         pick("date_iso", "''"),
         pick("date_source", "NULL"),
-        pick("text_body", "NULL"),
-        pick("html_body", "NULL"),
         pick("body_complete", "0"),
         pick("body_warning", "NULL"),
-        pick("attachments_json", "'[]'"),
-        pick("recipient_headers_json", "'{}'"),
         pick("draft_pending", "0"),
+    )
+}
+
+fn message_select_sql(conn: &Connection) -> String {
+    let cols = table_cols(conn, "messages");
+    format!(
+        "SELECT {} FROM main.messages",
+        message_select_cols(&cols, None, true)
     )
 }
 
@@ -325,7 +430,7 @@ pub fn inspect_search_tokens(query: &str) -> Result<Vec<String>, TimelineError> 
         .split_whitespace()
         .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-'))
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.to_lowercase())
         .collect();
     if tokens.is_empty() || tokens.len() > 16 || tokens.iter().any(|t| t.len() > 128) {
         return Err(TimelineError::new(
@@ -336,7 +441,190 @@ pub fn inspect_search_tokens(query: &str) -> Result<Vec<String>, TimelineError> 
     Ok(tokens)
 }
 
-pub fn search_messages(
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok_and(|v| v != 0)
+}
+
+fn prefix_upper(term: &str) -> String {
+    for (index, ch) in term.char_indices().rev() {
+        if (ch as u32) < 0x10fffd {
+            let mut upper = term[..index].to_owned();
+            upper.push(char::from_u32(ch as u32 + 1).unwrap_or(char::REPLACEMENT_CHARACTER));
+            return upper;
+        }
+    }
+    format!("{term}\u{10fffd}")
+}
+
+fn fts_query_terms(tokens: &[String]) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for tok in tokens {
+        for sub in tok
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+        {
+            let folded = sub.to_lowercase();
+            if !folded.is_empty() && seen.insert(folded.clone()) {
+                terms.push(folded);
+                if terms.len() >= 16 {
+                    return terms;
+                }
+            }
+        }
+    }
+    terms
+}
+
+fn search_messages_fts(
+    conn: &Connection,
+    account_id: Option<&str>,
+    tokens: &[String],
+) -> Result<Vec<MailRow>, TimelineError> {
+    const FTS_PROBE_LIMIT: i64 = 2049;
+    const ACCOUNT_PROBE_LIMIT: i64 = 8192;
+    const ACCOUNT_TERM_PROBE_LIMIT: i64 = 65536;
+
+    let fts_terms = fts_query_terms(tokens);
+    if fts_terms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut probed = Vec::with_capacity(fts_terms.len());
+    for term in fts_terms {
+        let upper = prefix_upper(&term);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM main.message_fts WHERE term >= ?1 AND term < ?2 LIMIT ?3)",
+                params![&term, &upper, FTS_PROBE_LIMIT],
+                |r| r.get(0),
+            )
+            .map_err(|_| TimelineError::new("timeline-failed", "Search query failed."))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        probed.push((count, term, upper));
+    }
+    probed.sort_by_key(|entry| entry.0);
+    let Some((seed, rest)) = probed.split_first() else {
+        return Ok(Vec::new());
+    };
+
+    let acct = account_id.filter(|a| !a.is_empty());
+    let mut account_first = false;
+    if let Some(a) = acct {
+        let acct_size: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM main.messages WHERE account_id COLLATE BINARY = ?1 LIMIT ?2)",
+                params![a, ACCOUNT_PROBE_LIMIT + 1],
+                |r| r.get(0),
+            )
+            .map_err(|_| TimelineError::new("timeline-failed", "Search query failed."))?;
+        if acct_size == 0 {
+            return Ok(Vec::new());
+        }
+        account_first = acct_size < seed.0;
+        if !account_first && acct_size <= ACCOUNT_PROBE_LIMIT && seed.0 >= FTS_PROBE_LIMIT {
+            let threshold = ACCOUNT_TERM_PROBE_LIMIT.min(acct_size * 8);
+            let term_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM main.message_fts WHERE term >= ?1 AND term < ?2 LIMIT ?3)",
+                    params![&seed.1, &seed.2, threshold + 1],
+                    |r| r.get(0),
+                )
+                .map_err(|_| TimelineError::new("timeline-failed", "Search query failed."))?;
+            account_first = term_cnt > threshold;
+        }
+    }
+
+    let mut bindings: Vec<rusqlite::types::Value> =
+        vec![seed.1.clone().into(), seed.2.clone().into()];
+    let mut scope_clause = String::new();
+    if let Some(a) = acct {
+        scope_clause.push_str(" AND scoped.account_id COLLATE BINARY = ?");
+        bindings.push(a.to_owned().into());
+    }
+    let seed_from = if acct.is_none() {
+        "main.message_fts f"
+    } else if account_first {
+        "main.messages scoped CROSS JOIN main.message_fts f ON f.message_id = scoped.id"
+    } else {
+        "main.message_fts f CROSS JOIN main.messages scoped ON scoped.id = f.message_id"
+    };
+
+    let mut sql = format!(
+        "WITH search_seed AS MATERIALIZED (
+            SELECT DISTINCT f.message_id
+            FROM {seed_from}
+            WHERE f.term >= ? AND f.term < ?{scope_clause}
+        )"
+    );
+    let mut joins = String::new();
+    let term_from = if account_first || seed.0 < FTS_PROBE_LIMIT {
+        "search_seed s CROSS JOIN main.message_fts f ON f.message_id = s.message_id"
+    } else {
+        "main.message_fts f"
+    };
+    for (idx, (_, term, upper)) in rest.iter().enumerate() {
+        let number = idx + 1;
+        sql.push_str(&format!(
+            ", search_term_{number} AS MATERIALIZED (
+                SELECT DISTINCT f.message_id
+                FROM {term_from}
+                WHERE f.term >= ? AND f.term < ?
+            )"
+        ));
+        bindings.push(term.clone().into());
+        bindings.push(upper.clone().into());
+        joins.push_str(&format!(
+            " CROSS JOIN search_term_{number} t{number} ON t{number}.message_id = t0.message_id"
+        ));
+    }
+
+    let cols = table_cols(conn, "messages");
+    let sort_col = if cols.contains("list_sort_ts") {
+        "m.list_sort_ts"
+    } else {
+        "m.date_iso"
+    };
+    let where_acct = if let Some(a) = acct {
+        bindings.push(a.to_owned().into());
+        " WHERE m.account_id COLLATE BINARY = ?"
+    } else {
+        ""
+    };
+    sql.push_str(&format!(
+        ", search_page AS MATERIALIZED (
+            SELECT m.id AS message_key, {sort_col} AS sort_key
+            FROM search_seed t0{joins}
+            CROSS JOIN main.messages m ON m.id = t0.message_id{where_acct}
+            ORDER BY sort_key DESC, message_key DESC
+            LIMIT 1001
+        )
+        SELECT {}
+        FROM search_page p
+        CROSS JOIN main.messages m ON m.id = p.message_key
+        ORDER BY p.sort_key DESC, p.message_key DESC",
+        message_select_cols(&cols, Some("m"), false)
+    ));
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|_| TimelineError::new("timeline-failed", "Search query failed."))?;
+    let rows = stmt
+        .query_map(params_from_iter(bindings.iter()), map_mail_row)
+        .map_err(|_| TimelineError::new("timeline-failed", "Search query failed."))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| TimelineError::new("timeline-failed", "Search query failed."))?;
+    Ok(rows)
+}
+
+fn search_messages_scan(
     conn: &Connection,
     account_id: Option<&str>,
     tokens: &[String],
@@ -377,10 +665,22 @@ pub fn search_messages(
                 row.text_body.as_deref().unwrap_or(""),
                 row.html_body.as_deref().unwrap_or("")
             )
-            .to_ascii_lowercase();
+            .to_lowercase();
             tokens.iter().all(|tok| hay.contains(tok))
         })
         .collect())
+}
+
+pub fn search_messages(
+    conn: &Connection,
+    account_id: Option<&str>,
+    tokens: &[String],
+) -> Result<Vec<MailRow>, TimelineError> {
+    if table_exists(conn, "message_fts") {
+        search_messages_fts(conn, account_id, tokens)
+    } else {
+        search_messages_scan(conn, account_id, tokens)
+    }
 }
 
 pub fn account_by_id(conn: &Connection, id: &str) -> Result<Option<AccountRow>, TimelineError> {
@@ -732,4 +1032,164 @@ pub fn load_ai_status(
         },
         provider_terms: "Provider handling depends on its service and settings.".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn search_messages_fts_hits_5000th_message_under_10ms_without_reading_bodies() {
+        let dir = std::env::temp_dir().join(format!("morrow-sf3-tl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );
+             CREATE INDEX messages_folder_page ON messages(account_id, folder_path, list_sort_ts DESC, id DESC);
+             CREATE INDEX messages_global_page ON messages(list_sort_ts DESC, id DESC);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             CREATE INDEX message_fts_message ON message_fts(message_id);",
+        )
+        .unwrap();
+        let big_html = format!("<div>{}</div>", "x".repeat(40 * 1024));
+        let tx = conn.transaction().unwrap();
+        {
+            let mut ins_msg = tx
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, html_body, text_body, body_complete, date_source, from_display_name, from_address)
+                     VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?3, ?4, 'snippet', ?5, ?6, '[]', ?7, ?8, ?9, 'plain', 1, 'header', ?10, ?11)",
+                )
+                .unwrap();
+            let mut ins_fts = tx
+                .prepare("INSERT INTO message_fts (term, message_id, field) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 0..10_000_i64 {
+                let id = format!("m-{i:05}");
+                let ts = 1_700_000_000_000_i64 + i * 1000;
+                let date_iso = format!(
+                    "2026-01-01T{:02}:{:02}:{:02}Z",
+                    (i / 3600) % 24,
+                    (i / 60) % 60,
+                    i % 60
+                );
+                let is_target = i == 5_000;
+                let subj = if is_target {
+                    "Project Helios Milestone 5000".to_string()
+                } else {
+                    format!("Routine update {i}")
+                };
+                let from_addr = if is_target {
+                    "Bob5000 <bob5000@example.invalid>".to_string()
+                } else {
+                    format!("Sender {i} <sender{i}@example.invalid>")
+                };
+                let from_name = if is_target {
+                    "Bob5000".to_string()
+                } else {
+                    format!("Sender {i}")
+                };
+                let from_email = if is_target {
+                    "bob5000@example.invalid".to_string()
+                } else {
+                    format!("sender{i}@example.invalid")
+                };
+                ins_msg
+                    .execute(params![
+                        id,
+                        i + 1,
+                        format!("th-{i}"),
+                        subj,
+                        from_addr,
+                        "[\"owner@example.invalid\"]",
+                        date_iso,
+                        ts,
+                        big_html,
+                        from_name,
+                        from_email
+                    ])
+                    .unwrap();
+                if is_target {
+                    ins_fts.execute(params!["helios", id, "subject"]).unwrap();
+                    ins_fts.execute(params!["milestone", id, "body"]).unwrap();
+                    ins_fts.execute(params!["routine", id, "subject"]).unwrap();
+                    ins_fts.execute(params!["bob5000", id, "sender"]).unwrap();
+                } else {
+                    ins_fts.execute(params!["routine", id, "subject"]).unwrap();
+                    ins_fts.execute(params!["update", id, "subject"]).unwrap();
+                }
+            }
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let ro = open_timeline_db_readonly(&dir).unwrap();
+        let toks = inspect_search_tokens("routine helios").unwrap();
+        let t0 = Instant::now();
+        let rows = search_messages(&ro, Some("acct-1"), &toks).unwrap();
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "AFTER timeline search_messages: hits={} elapsed_ms={dt_ms:.3}",
+            rows.len()
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "m-05000");
+        assert!(rows[0].text_body.is_none());
+        assert!(rows[0].html_body.is_none());
+        assert!(
+            dt_ms < 250.0,
+            "expected FTS search well under CI bound, got {dt_ms:.3} ms"
+        );
+
+        // Verify SQLite uses message_fts B-tree index rather than scanning messages.
+        let plan: Vec<String> = ro
+            .prepare("EXPLAIN QUERY PLAN SELECT message_id FROM main.message_fts WHERE term >= 'helios' AND term < 'heliot'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|p| p.contains("SEARCH") && p.contains("message_fts")),
+            "expected FTS index search plan, got {plan:?}"
+        );
+
+        // Prefix query & no-match short-circuit
+        let prefix_rows =
+            search_messages(&ro, Some("acct-1"), &inspect_search_tokens("heli").unwrap()).unwrap();
+        assert_eq!(prefix_rows.len(), 1);
+        let empty_rows = search_messages(
+            &ro,
+            Some("acct-1"),
+            &inspect_search_tokens("nonexistent999").unwrap(),
+        )
+        .unwrap();
+        assert!(empty_rows.is_empty());
+
+        // Sidecar check rejects active -wal/-journal files
+        drop(ro);
+        std::fs::write(dir.join("mail.sqlite-wal"), b"active").unwrap();
+        assert!(open_timeline_db_readonly(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
