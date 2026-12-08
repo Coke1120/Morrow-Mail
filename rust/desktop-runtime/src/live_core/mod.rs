@@ -1,7 +1,9 @@
 pub mod async_ipc;
 pub mod db;
+pub mod fts_sync;
 pub mod handlers;
 pub mod html;
+pub mod local_archive_read;
 pub mod recipient_index;
 pub mod updater;
 
@@ -11,7 +13,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -41,6 +43,7 @@ pub use updater::{
 };
 
 pub const MAIL_DB: &str = "mail.sqlite";
+pub const LOCAL_FOLDERS_DB: &str = "local-folders.sqlite";
 pub const TEMPLATES_DB: &str = "templates.sqlite";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const SHELL_STATE_FILE: &str = "window-state.json";
@@ -350,6 +353,8 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) query_interrupts: Arc<QueryInterrupts>,
     pub(crate) active_spokes: Arc<AtomicUsize>,
     pub(crate) event_wake: Arc<Mutex<Option<EventWakeFn>>>,
+    pub(crate) fts_sync_gate: Arc<Mutex<()>>,
+    pub(crate) fts_catch_up_clean: Arc<AtomicBool>,
 }
 
 impl<E: PlatformEffects> Clone for LiveCore<E> {
@@ -365,6 +370,8 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             query_interrupts: Arc::clone(&self.query_interrupts),
             active_spokes: Arc::clone(&self.active_spokes),
             event_wake: Arc::clone(&self.event_wake),
+            fts_sync_gate: Arc::clone(&self.fts_sync_gate),
+            fts_catch_up_clean: Arc::clone(&self.fts_catch_up_clean),
         }
     }
 }
@@ -429,6 +436,8 @@ impl<E: PlatformEffects> LiveCore<E> {
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             event_wake: Arc::new(Mutex::new(None)),
+            fts_sync_gate: Arc::new(Mutex::new(())),
+            fts_catch_up_clean: Arc::new(AtomicBool::new(false)),
         };
         if let Some(note) = settlement_note {
             core.push_debug_line("storage.replay", &note);
@@ -645,6 +654,30 @@ impl<E: PlatformEffects> LiveCore<E> {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.close_all();
+    }
+
+    pub fn run_fts_catch_up_slice(&self) -> Result<fts_sync::CatchUpReport, Value> {
+        if self.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+            return Ok(fts_sync::CatchUpReport::default());
+        }
+        let Ok(_gate) = self.fts_sync_gate.try_lock() else {
+            return Ok(fts_sync::CatchUpReport {
+                indexed: 0,
+                pruned: 0,
+                remaining: true,
+            });
+        };
+        let report = self.with_effects(|effects| {
+            fts_sync::catch_up_slice(
+                effects,
+                &self.directory,
+                fts_sync::CATCH_UP_BATCH_LIMIT,
+                fts_sync::CATCH_UP_SLICE_BUDGET,
+            )
+        })?;
+        self.fts_catch_up_clean
+            .store(!report.remaining, Ordering::SeqCst);
+        Ok(report)
     }
 
     pub fn directory(&self) -> &Path {
@@ -1001,6 +1034,14 @@ pub fn is_allowed_readable_file(filename: &str) -> bool {
             | "mail.sqlite.journal.pending"
             | "mail.sqlite.live"
             | "mail.sqlite.tmp"
+            | LOCAL_FOLDERS_DB
+            | "local-folders.sqlite-journal"
+            | "local-folders.sqlite-wal"
+            | "local-folders.sqlite-shm"
+            | "local-folders.sqlite.journal"
+            | "local-folders.sqlite.journal.pending"
+            | "local-folders.sqlite.live"
+            | "local-folders.sqlite.tmp"
             | TEMPLATES_DB
             | "templates.sqlite-journal"
             | "templates.sqlite-wal"
