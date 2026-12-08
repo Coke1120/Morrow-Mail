@@ -2421,12 +2421,15 @@ fn sf2_incremental_fts_sync_match_previews_and_cooperative_catch_up() {
     assert!(s1.remaining);
 
     // Drain remaining slices.
-    for _ in 0..32 {
+    let mut drained = false;
+    for _ in 0..300 {
         let rep = core.run_fts_catch_up_slice().unwrap();
         if !rep.remaining {
+            drained = true;
             break;
         }
     }
+    assert!(drained, "FTS catch-up should drain all 150 backlog rows");
 
     let doc_count: i64 = {
         let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
