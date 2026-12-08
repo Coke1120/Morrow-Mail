@@ -6709,7 +6709,19 @@ function favoriteMailboxLabel(account) {
 function resolvedFavoriteFolders(models, rawFavorites = readFavoriteFolders()) {
   const helper = favoriteFoldersHelper();
   if (!helper || !rawFavorites.length) return [];
-  const entries = models.map((entry) => ({ account: entry.account, folders: entry.tree }));
+  const entries = models.map((entry) => {
+    const liveFolders = new Map();
+    for (const item of foldersOf(entry.account)) {
+      if (item && item.id != null && item.id !== "" && !liveFolders.has(String(item.id))) {
+        liveFolders.set(String(item.id), item);
+      }
+    }
+    const folders = entry.tree.map((folder) => {
+      const live = folder && folder.id != null && folder.id !== "" ? liveFolders.get(String(folder.id)) : null;
+      return live ? { ...folder, unreadCount: live.unreadCount } : folder;
+    });
+    return { account: entry.account, folders };
+  });
   const resolved = helper.resolve(rawFavorites, entries, {
     isVirtual: isVirtualMailbox,
     labelForFolder: (folder, account) => folder._chipText || sidebarFolderLabel(folder, account),

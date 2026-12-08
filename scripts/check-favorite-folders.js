@@ -329,3 +329,52 @@ test("folder rename updates favorite label by stable ID, and deleted folder ente
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0].dataset.folderId, "local-custom-1");
 });
+
+test("favorite unread count and aria-label stay live when sidebarAccountTreeCache hits", (t) => {
+  const seed = {
+    [favs.STORAGE_KEY]: JSON.stringify([
+      { accountId: "alpha", folderId: "Projects/On Duty", providerId: "alpha-onduty-id" },
+    ]),
+  };
+  const f = createFixture(t, seed);
+  const selector = '#folders [data-testid="favorite-folder-item"][data-account-id="alpha"][data-folder-id="Projects/On Duty"]';
+  const initialBtn = f.document.querySelector(selector);
+  assert.equal(initialBtn.querySelector(".count").textContent, "4");
+  assert.equal(initialBtn.querySelector(".count").hidden, false);
+  assert.equal(initialBtn.getAttribute("aria-label"), "On Duty, payroll@alpha.invalid, 4 unread. Favorite");
+
+  f.run(`{
+    globalThis.__cachedTreeBefore = sidebarAccountTreeCache.get("alpha").tree;
+    const target = state.accounts[0].folders.more.find((row) => row.id === "Projects/On Duty");
+    target.unreadCount = 12;
+    renderAccounts();
+  }`);
+  assert.equal(f.run('sidebarAccountTreeCache.get("alpha").tree === globalThis.__cachedTreeBefore'), true);
+  const fastBtn = f.document.querySelector(selector);
+  assert.equal(fastBtn.querySelector(".count").textContent, "12");
+  assert.equal(fastBtn.querySelector(".count").hidden, false);
+  assert.equal(fastBtn.getAttribute("aria-label"), "On Duty, payroll@alpha.invalid, 12 unread. Favorite");
+
+  // Also verify clearing unreadCount to 0 and full re-render under the same cached tree
+  f.run(`{
+    const target = state.accounts[0].folders.more.find((row) => row.id === "Projects/On Duty");
+    target.unreadCount = 0;
+    renderAccounts();
+  }`);
+  assert.equal(f.run('sidebarAccountTreeCache.get("alpha").tree === globalThis.__cachedTreeBefore'), true);
+  assert.equal(fastBtn.querySelector(".count").textContent, "");
+  assert.equal(fastBtn.querySelector(".count").hidden, true);
+  assert.equal(fastBtn.getAttribute("aria-label"), "On Duty, payroll@alpha.invalid. Favorite");
+
+  f.run(`{
+    const target = state.accounts[0].folders.more.find((row) => row.id === "Projects/On Duty");
+    target.unreadCount = 7;
+    state.folderId = "Projects/Monthly Records";
+    renderAccounts();
+  }`);
+  assert.equal(f.run('sidebarAccountTreeCache.get("alpha").tree === globalThis.__cachedTreeBefore'), true);
+  const rerenderedBtn = f.document.querySelector(selector);
+  assert.equal(rerenderedBtn.querySelector(".count").textContent, "7");
+  assert.equal(rerenderedBtn.querySelector(".count").hidden, false);
+  assert.equal(rerenderedBtn.getAttribute("aria-label"), "On Duty, payroll@alpha.invalid, 7 unread. Favorite");
+});
