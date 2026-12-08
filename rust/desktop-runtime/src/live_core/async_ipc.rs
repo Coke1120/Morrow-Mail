@@ -36,8 +36,7 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             }
             !matches!(
                 channel,
-                "mail:suggestRecipients"
-                    | "compose:translateSelection"
+                "compose:translateSelection"
                     | "aiDraftWrite:start"
                     | "aiDraftWrite:cancel"
                     | "compose:open"
@@ -84,15 +83,10 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail:listImapSmtpPresets"
                     | "mail:listAccounts"
                     | "mail:listTemplates"
-                    | "mail:listFromCache"
-                    | "mail:searchLocal"
-                    | "mail:search"
                     | "mail:openEmail"
                     | "mail:readCachedBody"
                     | "mail:previewAttachmentData"
                     | "mail:listThreadMessages"
-                    | "mail:searchSender"
-                    | "mail:suggestRecipients"
                     | "mail-list:copyAsTable"
                     | "reader:privateChecklist"
                     | "mail:prepareSummary"
