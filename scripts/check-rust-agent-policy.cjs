@@ -5,6 +5,7 @@ const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const fs = require("node:fs");
 const path = require("node:path");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 const { requests, expected } = loadParityFixture("agent-policy.json.gz");
 
 const root = path.join(__dirname, "..");
@@ -54,7 +55,7 @@ function verifyAiSetupPreloadContracts() {
 }
 
 function verifyRustIpcSpoke(manifest) {
-  const targetDir = path.join(root, "rust/agent-policy/target");
+  const targetDir = resolveTargetDir(root, "rust/agent-policy");
   const testRes = spawnCargo(["test", "--locked", "--manifest-path", manifest, "--target-dir", targetDir], { encoding: "utf8", timeout: 120_000 });
   assert.equal(testRes.status, 0, testRes.stdout + testRes.stderr);
   const clippyRes = spawnCargo(["clippy", "--locked", "--manifest-path", manifest, "--target-dir", targetDir, "--all-targets", "--", "-D", "warnings"], { encoding: "utf8", timeout: 120_000 });

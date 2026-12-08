@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 const { bodies } = loadParityFixture("mime-decode.json.gz");
 
 const normalizeCharset = (charset) => {
@@ -15,9 +16,10 @@ const normalizeCharset = (charset) => {
 };
 
 const root = path.resolve(__dirname, "..");
+const targetDir = resolveTargetDir(root, "rust/mime-decode");
 const executable = process.env.MORROW_RUST_MIME_DECODE || path.resolve(
-  root,
-  "rust/mime-decode/target/release",
+  targetDir,
+  "release",
   process.platform === "win32" ? "morrow-mime-decode.exe" : "morrow-mime-decode",
 );
 const limit = 256 * 1024;
@@ -26,6 +28,7 @@ function ensureBuilt() {
   if (process.env.MORROW_RUST_MIME_DECODE) return;
   const build = spawnSync("cargo", [
     "build", "--release", "--locked", "--manifest-path", path.join(root, "rust/mime-decode/Cargo.toml"),
+    "--target-dir", targetDir,
   ], { cwd: root, encoding: "utf8", timeout: 120_000 });
   assert.ifError(build.error);
   assert.equal(build.status, 0, build.stderr);

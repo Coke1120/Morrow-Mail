@@ -4,6 +4,7 @@ const { execFileSync } = require("node:child_process");
 const { copyFileSync, mkdirSync, rmSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { parseCargoBuild, copyCrateLicenses, copyRustStandardLibraryNotices } = require("./rust-crate-licenses");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 if (process.platform === "win32") {
   const root = resolve(__dirname, "..");
@@ -17,7 +18,7 @@ if (process.platform === "win32") {
   rmSync(licenses, { recursive: true, force: true });
   for (const name of ["eml-header", "mboxrd-frame", "mbox-scan", "calendar-dates", "mime-decode"]) {
     const crate = join(root, "rust", name);
-    const targetDir = join(crate, "target");
+    const targetDir = resolveTargetDir(root, join("rust", name));
     const helper = `morrow-${name}.exe`;
     const shared = ["--locked", "--manifest-path", join(crate, "Cargo.toml")];
     const output = run("cargo", "build", ...shared, "--release", "--target", target,
