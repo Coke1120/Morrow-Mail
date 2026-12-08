@@ -1,5 +1,7 @@
 # Gmail-source Move after verified Copy
 
+> **Superseded in part (2026-12-08)**: See [2026-12-08-cross-mailbox-remote-move.md](2026-12-08-cross-mailbox-remote-move.md). Connected and local Move now default to Sticky `Move` (retaining `Copy` in Action) with a single explicit Move confirmation, remove only the active source Gmail label (`removeLabelIds`) while preserving other labels and `All Mail` (blocking `All Mail`/`Sent`/`Trash`/`Drafts`/`Spam` without `messages.trash`), and unlock IMAP `RFC 6851 UID MOVE`. Destination-first readback verification and non-replayable recovery journals remain unchanged.
+
 The Phase2 coordinator enables Gmail API sources after verified Copy and separate
 independent ownership and durable-journal review. Copy was integrated at dev
 0d4bb88 after exact-head Linux/Windows CI and review; the Move review findings

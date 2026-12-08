@@ -8,6 +8,7 @@
     <link rel="icon" href="./morrow-icon.svg" />
     <link rel="stylesheet" href="./app.css" />
     <link rel="stylesheet" href="./compose-recipient-review.css" />
+    <link rel="stylesheet" href="./compose-recipient-paste.css" />
     <link rel="stylesheet" href="./compose-draft-tools.css" />
     <link rel="stylesheet" href="./compose-table-paste.css" />
     <link rel="stylesheet" href="./reader-find.css" />
@@ -404,10 +405,19 @@
           <div id="calendar-agenda"></div>
         </aside>
         <div id="calendar-main">
+          <div id="calendar-search" class="calendar-search">
+            <div class="calendar-search-row">
+              <label class="sr" for="calendar-search-input">Search loaded month</label>
+              <input id="calendar-search-input" type="text" placeholder="Search titles or locations…" autocomplete="off" spellcheck="false" maxlength="200" aria-describedby="calendar-search-scope" aria-controls="calendar-search-results" />
+              <button type="button" class="ghost calendar-search-clear" id="calendar-search-clear" aria-label="Clear search" hidden>Clear</button>
+              <span id="calendar-search-scope" class="calendar-search-scope">Current mailbox · Loaded month only</span>
+            </div>
+            <div id="calendar-search-results" class="calendar-search-results" role="region" aria-label="Calendar search results" hidden></div>
+          </div>
           <div id="calendar-body"></div>
         </div>
       </div>
-      <div id="calendar-detail" hidden></div>
+      <div id="calendar-detail" hidden tabindex="-1" role="region" aria-label="Event details"></div>
     </section>
     <dialog id="calendar-date-dialog" aria-labelledby="calendar-date-title">
       <form id="calendar-date-form" novalidate>
@@ -1139,6 +1149,7 @@
             <input id="compose-bcc" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
           </div>
           <div class="row">
+            <button type="button" class="ghost field-toggle" id="compose-recipient-paste-open" aria-haspopup="dialog" aria-controls="compose-recipient-paste">Paste recipients…</button>
             <button type="button" class="ghost field-toggle" id="compose-recipient-move-open" aria-haspopup="dialog" aria-controls="compose-recipient-move">Move recipient…</button>
             <button type="button" class="ghost field-toggle" id="compose-recipient-move-undo" hidden>Undo recipient move</button>
           </div>
@@ -1309,6 +1320,26 @@
           <button type="button" class="ghost" id="compose-send-now" hidden>Send now</button>
           <button type="button" class="ghost" id="compose-save" aria-keyshortcuts="Control+S Meta+S">Save draft</button>
           <button type="button" class="ghost" id="compose-close">Close</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="compose-recipient-paste" aria-labelledby="compose-recipient-paste-title">
+      <form id="compose-recipient-paste-form">
+        <h2 id="compose-recipient-paste-title">Paste recipients</h2>
+        <p class="hint" id="compose-recipient-paste-help">Paste a spreadsheet column or copied address list (up to 64,000 characters). Data stays in this window.</p>
+        <label for="compose-recipient-paste-target">Add to field</label>
+        <select id="compose-recipient-paste-target">
+          <option value="to">To</option>
+          <option value="cc">Cc</option>
+          <option value="bcc">Bcc</option>
+        </select>
+        <label for="compose-recipient-paste-text">Recipients</label>
+        <textarea id="compose-recipient-paste-text" rows="5" autocomplete="off" spellcheck="false" aria-describedby="compose-recipient-paste-help compose-recipient-paste-status"></textarea>
+        <p id="compose-recipient-paste-status" class="hint" role="status" aria-live="polite"></p>
+        <div id="compose-recipient-paste-preview" role="region" aria-label="Pasted recipients preview" hidden></div>
+        <div class="row">
+          <button type="button" class="ghost" id="compose-recipient-paste-cancel">Cancel</button>
+          <button type="submit" class="primary" id="compose-recipient-paste-confirm" disabled>Add recipients</button>
         </div>
       </form>
     </dialog>
@@ -1667,7 +1698,7 @@
                 <p class="hint settings-inline-status" id="pref-schedule-status" role="status" hidden></p>
               </div>
               <div class="checks">
-                <p id="local-folders-help" class="hint">Local Folders stores complete messages and attachments on this computer. The plus (New local folder) and Import MBOX icon buttons beside its account-list heading have tooltips and keyboard focus. Use the message menu to Copy or Move to Local Folders; Move verifies the copy before putting the server original in Trash. Gmail affects all labels. Offline reading and local folder management remain available after disconnecting an account. Local copies are excluded from All Account Mail and All connected accounts search; choose Local Folders in search scope. Back up local-folders.sqlite with Morrow closed. Import MBOX… reviews mailbox exports, format and destination; stopped Thunderbird extensionless files are supported. From a completed job, choose Open original destination to view the folder if it still exists. .msf indexes and .sbd trees are unsupported. In the selected-message menu, Export selected as MBOX… reviews the local originals before choosing a new archive filename. See Features → Local Folders, MBOX import and MBOX export for limits and recovery.</p>
+                <p id="local-folders-help" class="hint">Local Folders stores complete messages and attachments on this computer. The plus (New local folder) and Import MBOX icon buttons beside its account-list heading have tooltips and keyboard focus. Use the message menu to Move or Copy to Local Folders (default Move for remote sources); Move verifies the local copy before removing only the current Gmail source label (preserving other labels and All Mail) or moving IMAP originals to Trash with RFC 6851 MOVE. Offline reading and local folder management remain available after disconnecting an account. Local copies are excluded from All Account Mail and All connected accounts search; choose Local Folders in search scope. Back up local-folders.sqlite with Morrow closed. Import MBOX… reviews mailbox exports, format and destination; stopped Thunderbird extensionless files are supported. From a completed job, choose Open original destination to view the folder if it still exists. .msf indexes and .sbd trees are unsupported. In the selected-message menu, Export selected as MBOX… reviews the local originals before choosing a new archive filename. See Features → Local Folders, MBOX import and MBOX export for limits and recovery.</p>
                 <label class="check" for="pref-conversation"><input id="pref-conversation" type="checkbox" /> Conversation view</label>
                 <p id="conversation-copy-help" class="hint">Gmail label copies appear once per conversation within the same account. The selected folder copy stays selected; folder records remain stored. Different provider messages and messages without a reliable provider ID stay separate. A single message has no Earlier section.</p>
                 <label class="check" for="pref-keep-inbox-unread"><input id="pref-keep-inbox-unread" type="checkbox" /> Keep Inbox messages unread when opened from the list</label>
@@ -2192,7 +2223,7 @@
         <p id="local-transfer-move-capability" class="hint" hidden></p>
         <ul id="local-transfer-notices" class="hint" aria-label="Provider preservation notices"></ul>
         <label for="local-transfer-mode">Action</label>
-        <select id="local-transfer-mode"><option value="copy">Copy · Keep original</option><option value="move">Move · Trash server original after copying</option></select>
+        <select id="local-transfer-mode"><option value="move">Move · Copy, then remove from source</option><option value="copy">Copy · Keep original</option></select>
         <label for="local-transfer-folder" id="local-transfer-folder-label">Local destination</label>
         <select id="local-transfer-folder" aria-describedby="local-transfer-folder-reasons"></select>
         <ul id="local-transfer-folder-reasons" class="hint" aria-label="Unavailable destination folders"></ul>
@@ -2520,6 +2551,7 @@
     { "src": "../shared/mailbox-roles.js", "roles": ["reader"] },
     { "src": "../shared/primary-mailboxes.js" },
     { "src": "../shared/folder-collapse.js" },
+    { "src": "../shared/favorite-folders.js" },
     { "src": "../shared/translate-lang.js", "roles": ["reader", "compose"] },
     { "src": "../shared/sync-retry.js" },
     { "src": "./brain-compose.js", "roles": ["compose"] },
@@ -2539,6 +2571,7 @@
     { "src": "./forward-originals.js" },
     { "src": "./compose-calendar-slots.js", "roles": ["compose"] },
     { "src": "./calendar-overlaps.js" },
+    { "src": "./calendar-search.js" },
     { "src": "./reader-table-columns.js", "roles": ["reader"] },
     { "src": "./reply-selection.js", "roles": ["reader", "compose"] },
     { "src": "./reader-local-time.js", "roles": ["reader"] },
@@ -2547,6 +2580,7 @@
     { "src": "./compose-schedule-zone.js", "roles": ["compose"] },
     { "src": "./compose-draft-tools.js", "roles": ["compose"] },
     { "src": "./compose-recipient-review.js", "roles": ["compose"] },
+    { "src": "./compose-recipient-paste.js", "roles": ["compose"] },
     { "src": "./compose-recipient-move.js", "roles": ["compose"] },
     { "src": "./compose-attachment-review.js", "roles": ["compose"] },
     { "src": "./compose-attachment-promises.js", "roles": ["compose"] },

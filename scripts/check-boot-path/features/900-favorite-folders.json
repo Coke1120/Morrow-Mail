@@ -1,0 +1,6 @@
+[
+  "favorite-folders",
+  "Favorite folders",
+  "Mail",
+  "Pin any real mailbox folder or Local Folder from its sidebar menu to open it directly from a collapsible Favorites section at the top of the folder list. Original folders remain in their account trees, and same-named favorites display their mailbox label. Favorites store only stable account and folder IDs with local UI order on this device (up to 100 entries) without creating folders, changing provider state or starting extra synchronization. Renamed folders keep tracking by stable ID, and missing or deleted folders remain safely marked unavailable with one-click unpinning. Works with arrow-key navigation and folder filtering."
+]

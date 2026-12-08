@@ -1,0 +1,6 @@
+{
+  "id": "calendar-search",
+  "title": "Search loaded month in Calendar",
+  "category": "Calendar",
+  "blurb": "In Calendar, search event titles and locations within the current mailbox, loaded month, and checked calendars. Results are sorted chronologically with date and calendar name, support keyboard navigation, and focus the matching event in the details view. Event descriptions and meeting links are excluded from search. Unchecking a calendar updates matches, switching months or mailboxes clears stale results, and no-result searches make zero provider requests."
+}

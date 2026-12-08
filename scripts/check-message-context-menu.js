@@ -109,7 +109,7 @@ test("confirmation and Local transfer survive navigation but reject replaced sou
   f.ui.run("call=async(channel,params)=>{hits.push({channel,params});return {status:'copied'}}; renderAccounts=async()=>{}; loadList=async()=>{};");
   accounts.value='b'; await f.ui.run('commitLocalTransfer()');
   assert.equal(f.ui.run('hits.some(row=>row.channel)'), false);
-  assert.match(f.document.getElementById('local-transfer-status').textContent, /Choose an enabled Copy destination/);
+  assert.match(f.document.getElementById('local-transfer-status').textContent, /Choose an enabled destination/);
   accounts.value = f.ui.run('LOCAL_ACCOUNT_ID');
   f.ui.run("state.accountId='b'; state.selectedIds=['selected']; state.email=state.emails[1]");
   await f.ui.run('commitLocalTransfer()');

@@ -38,6 +38,8 @@ const syntax = [
   "scripts/check-mail-selection.js",
   "scripts/check-mail-selection-browser.js",
   "scripts/check-folder-chips.js",
+  "shared/favorite-folders.js",
+  "scripts/check-favorite-folders.js",
   "scripts/check-send-previews.js",
   "scripts/check-send-previews-browser.js",
   "scripts/check-reply-history.js",
@@ -58,6 +60,7 @@ const syntax = [
   "renderer/app.js",
   "renderer/mail-html-sanitizer.js",
   "renderer/compose-format.js",
+  "renderer/compose-recipient-paste.js",
   "renderer/mail-templates.js",
   "renderer/compose-selection-format.js",
   "renderer/pdf-preview.js",
@@ -77,6 +80,11 @@ const syntax = [
   "scripts/check-google-onboarding-startup.js",
   "scripts/fixtures/google-onboarding-startup.js",
   "scripts/check-calendar-keyboard-followup.js",
+  "renderer/calendar-search.js",
+  "scripts/check-calendar-search.js",
+  "scripts/check-calendar-search-browser.js",
+  "scripts/check-compose-recipient-paste.js",
+  "scripts/check-compose-recipient-paste-browser.js",
   "renderer/motion-ui.js",
   "scripts/bake-google-desktop-oauth.js",
   "scripts/check-bake-google-oauth.js",
@@ -3659,6 +3667,7 @@ assert.ok(composeScripts.includes("./mail-html-sanitizer.js")
   && composeScripts.indexOf("./mail-html-sanitizer.js") < composeScripts.indexOf("./compose-format.js")
   && composeScripts.indexOf("./compose-format.js") < composeScripts.indexOf("./app.js")
   && composeScripts.includes("./compose-attachments.js")
+  && composeScripts.includes("./compose-recipient-paste.js")
   && composeScripts.includes("./compose-translation.js"),
   "Compose role must keep compose and sanitizer scripts before app.js");
 assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
@@ -3666,7 +3675,9 @@ assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
   && readerScripts.includes("./reader-find.js")
   && readerScripts.includes("./reader-links.js"),
   "Reader role must keep reader and attachment scripts before app.js");
-for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./sent-followup.js"]) {
+assert.ok(!readerScripts.includes("./compose-recipient-paste.js"), "Reader role must skip compose-only ./compose-recipient-paste.js");
+assert.ok(!translateScripts.includes("./compose-recipient-paste.js"), "Translate role must skip compose-only ./compose-recipient-paste.js");
+for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js", "./sent-followup.js"]) {
   assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);
   assert.ok(!composeScripts.includes(mainOnly), `Compose role must skip main-only script ${mainOnly}`);
 }

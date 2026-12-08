@@ -218,7 +218,8 @@ test("disabled capabilities, disabled folders, 50-selection limit and connected 
   assert.equal(f.rows("destinations").length, before); assert.match(f.get("local-transfer-capability").textContent, /up to 50 messages and 32 MiB/);
   await f.choose(f.ui.run("LOCAL_ACCOUNT_ID")); assert.equal(f.get("local-transfer-ok").disabled, false);
   f.get("local-transfer-cancel").click(); await f.open("[state.emails[0]]", "move"); await f.choose();
-  assert.equal(f.get("local-transfer-mode").value, "copy", "choosing a connected destination switches visibly to supported Copy");
+  assert.equal(f.get("local-transfer-mode").value, "move", "choosing a connected destination keeps Sticky Move mode");
+  assert.equal(f.get("local-transfer-mode").querySelector('[value="copy"]').disabled, false);
   f.get("local-transfer-mode").value = "move"; f.get("local-transfer-mode").dispatchEvent(new f.window.Event("change"));
   await f.ui.run("commitLocalTransfer()"); assert.equal(f.rows("review").length, 0);
 });
@@ -368,7 +369,7 @@ test("closing restores focus, host notices are inert text, and Features/CLI clai
   f.get("local-transfer-cancel").click(); assert.equal(f.document.activeElement, trigger);
   const catalog = require("../renderer/features-catalog");
   const item = catalog.items.find(row => row.id === "cross-mailbox-copy");
-  assert(item); assert.match(item.blurb, /Copy retains every source message.*separate reviewed Gmail Move/); assert.match(item.blurb, /Copy cannot authorize source removal.*separate Trash review.*CLI command/);
+  assert(item); assert.match(item.blurb, /Copy retains every source message.*Cross-mailbox Move/); assert.match(item.blurb, /Copy cannot authorize source removal.*CLI command/);
   const expected = require("./check-boot-path/feature-catalog").readExpectedFeatures().find(row => row[0] === item.id);
   assert.deepEqual([item.id, item.title, item.category, item.blurb], expected, "exact boot catalog tuple stays synchronized");
   assert.match(f.get("cli-unavailable").textContent, /cross-mailbox Copy\/Move.*no bot or CLI command/);

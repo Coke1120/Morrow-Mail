@@ -1,0 +1,3125 @@
+use crate::oauth_google::{
+    load_google_client, select_secret_key, StoredGrantBlob, MICROSOFT_CLIENT_ID,
+};
+use crate::storage::{
+    account_by_id, folders_for, now_ms, open_mail_db, table_columns, table_exists, AccountRecord,
+};
+use crate::transport::{is_online, TestLoopbackEndpoints};
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use morrow_ipc_dispatcher::spoke::SpokeHost;
+
+/// Request parameters for downloading an original RFC822 message for Local Folders archiving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferFetchRequest {
+    pub account_id: String,
+    pub folder_path: String,
+    pub uid: i64,
+    pub uid_validity: i64,
+    pub gmail_id: Option<String>,
+    pub max_bytes: usize,
+}
+
+/// Error returned when downloading an original server message for Local Folders archiving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferFetchError {
+    Offline,
+    Failed { code: &'static str, message: String },
+}
+
+/// Request parameters for removing a server source after verified Local Folders archival.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRemoveRequest {
+    pub account_id: String,
+    pub email_id: String,
+    pub folder_path: String,
+    pub uid: i64,
+    pub uid_validity: i64,
+    pub gmail_id: Option<String>,
+    pub rfc_message_id: Option<String>,
+    pub source_key: String,
+}
+
+/// Outcome of a remote source removal after verified Local Folders archival.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferRemoveOutcome {
+    Removed {
+        cache_refresh_pending: bool,
+        detail: String,
+    },
+    NotRemoved {
+        detail: String,
+    },
+    Unknown {
+        detail: String,
+    },
+}
+use morrow_mail_client::oauth_flow::{
+    refresh_loopback, validate_google_client_id, ImapLoginRetry, Provider,
+};
+use reqwest::redirect::Policy;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+const MAX_HTTP_JSON_BYTES: usize = 2 * 1024 * 1024;
+const IMAP_TIMEOUT: Duration = Duration::from_secs(15);
+
+static TLS_CLIENT_CONFIG: LazyLock<Result<Arc<rustls::ClientConfig>, String>> =
+    LazyLock::new(build_tls_client_config);
+
+static TLS_CONNECTOR: LazyLock<Result<tokio_rustls::TlsConnector, String>> =
+    LazyLock::new(build_tls_connector);
+
+trait AsyncMailStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncMailStream for T {}
+
+/// Bidirectional synchronous stream for cross-mailbox IMAP transport (plaintext TCP or verified TLS).
+pub trait CrossMailboxStream: std::io::Read + std::io::Write + Send {}
+impl<T: std::io::Read + std::io::Write + Send> CrossMailboxStream for T {}
+
+/// Parameters for opening a cross-mailbox IMAP transport session via `mail-engine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossMailboxImapRequest {
+    pub account_id: String,
+    pub username: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: bool,
+    pub auth_kind: String,
+    pub is_dest: bool,
+    pub force_oauth_refresh: bool,
+}
+
+/// Connected stream and resolved credential for cross-mailbox IMAP copy/move.
+pub struct CrossMailboxImapSession {
+    pub stream: Box<dyn CrossMailboxStream>,
+    pub credential: String,
+    pub can_retry_oauth: bool,
+}
+
+/// Error returned when establishing a cross-mailbox IMAP session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossMailboxImapError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CrossMailboxImapError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "TLS protocol setup failed".to_owned())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+    Ok(tokio_rustls::TlsConnector::from(TLS_CLIENT_CONFIG.clone()?))
+}
+
+fn tokio_rt() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Could not start network runtime.".to_owned())
+}
+
+async fn connect_mail_stream(
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    is_loopback_test: bool,
+) -> Result<Box<dyn AsyncMailStream>, String> {
+    let addr = if is_loopback_test {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    } else {
+        (host, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| format!("Could not resolve mail server {host}."))?
+    };
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+        .await
+        .map_err(|_| "Timed out connecting to mail server.".to_owned())?
+        .map_err(|_| "Could not connect to mail server.".to_owned())?;
+    if !use_tls || is_loopback_test {
+        return Ok(Box::new(tcp));
+    }
+    let connector = TLS_CONNECTOR.clone()?;
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| "Invalid mail server hostname.".to_owned())?;
+    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "Mail server TLS handshake timed out.".to_owned())?
+        .map_err(|_| "Mail server TLS certificate verification failed.".to_owned())?;
+    Ok(Box::new(tls))
+}
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err("Response exceeded maximum size.");
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "Failed reading response body.")?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Response exceeded maximum size.");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn read_bounded_text(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, &'static str> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn effective_now_ms(overrides: &TestLoopbackEndpoints) -> i64 {
+    overrides.now_ms.unwrap_or_else(now_ms)
+}
+
+fn xoauth2_sasl_base64(user: &str, access_token: &str) -> String {
+    let raw = format!("user={user}\x01auth=Bearer {access_token}\x01\x01");
+    BASE64_STD.encode(raw.as_bytes())
+}
+
+fn escape_imap_quoted(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn url_encode_segment(seg: &str) -> String {
+    url::form_urlencoded::byte_serialize(seg.as_bytes()).collect()
+}
+
+#[derive(Debug, Clone)]
+struct SourceSnapshot {
+    account: AccountRecord,
+    folder_path: String,
+    uid: i64,
+    uid_validity: i64,
+    gmail_id: Option<String>,
+}
+
+fn read_source_snapshot(
+    db: &Connection,
+    account_id: &str,
+    folder_path: &str,
+    uid: i64,
+    uid_validity: i64,
+    hint_gmail_id: Option<&str>,
+) -> Result<SourceSnapshot, String> {
+    let account = account_by_id(db, account_id)
+        .ok_or_else(|| "That mailbox is no longer connected.".to_owned())?;
+    let mut gmail_id = hint_gmail_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if gmail_id.is_none()
+        && account.mail_transport == "gmail_api"
+        && table_exists(db, "gmail_aliases")
+    {
+        gmail_id = db
+            .query_row(
+                "SELECT provider_id FROM gmail_aliases
+                 WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4
+                 LIMIT 1",
+                params![account_id, folder_path, uid, uid_validity],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+    }
+    Ok(SourceSnapshot {
+        account,
+        folder_path: folder_path.to_owned(),
+        uid,
+        uid_validity,
+        gmail_id,
+    })
+}
+
+fn verify_source_still_present(
+    db: &Connection,
+    account_id: &str,
+    folder_path: &str,
+    uid: i64,
+    uid_validity: i64,
+    expected_account: &AccountRecord,
+) -> Result<(), String> {
+    let current =
+        account_by_id(db, account_id).ok_or_else(|| "This mailbox was removed.".to_owned())?;
+    if current.created_at != expected_account.created_at
+        || current.auth_kind != expected_account.auth_kind
+        || current.mail_transport != expected_account.mail_transport
+    {
+        return Err("Mailbox connection changed during transfer.".to_owned());
+    }
+    let exists: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4
+               AND COALESCE(is_draft, 0) = 0 AND COALESCE(draft_pending, 0) = 0",
+            params![account_id, folder_path, uid, uid_validity],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if exists == 0 {
+        return Err("The source message changed before transfer completed.".to_owned());
+    }
+    Ok(())
+}
+
+fn ensure_fresh_oauth_for_transfer(
+    host: &mut dyn SpokeHost,
+    account: &AccountRecord,
+    overrides: &TestLoopbackEndpoints,
+) -> Result<(String, StoredGrantBlob), String> {
+    let provider = match account.provider() {
+        "google" => Provider::Google,
+        "microsoft" => Provider::Microsoft,
+        _ => return Err("Unsupported OAuth provider.".to_owned()),
+    };
+    let configured_google = if provider == Provider::Google {
+        let cfg = load_google_client(host.profile_dir())
+            .ok_or_else(|| "Google Desktop OAuth configuration is unavailable.".to_owned())?;
+        Some(cfg)
+    } else {
+        None
+    };
+    let cid = configured_google.as_ref().map(|c| c.client_id.as_str());
+    let (key, blob_opt) = select_secret_key(host, account, "imap", cid);
+    let blob = blob_opt.ok_or_else(|| "Mailbox OAuth credentials are unavailable.".to_owned())?;
+    if let Some(ref cfg) = configured_google {
+        validate_google_client_id(blob.google_client_id.as_deref(), Some(&cfg.client_id))
+            .map_err(|_| "Google Desktop client changed. Sign in again.".to_owned())?;
+    }
+
+    let now = effective_now_ms(overrides);
+    if !blob.to_oauth_grant().needs_refresh(now) && !blob.access_token.is_empty() {
+        return Ok((key, blob));
+    }
+
+    let (client_id, client_secret) = match &configured_google {
+        Some(cfg) => (cfg.client_id.clone(), Some(cfg.client_secret.clone())),
+        None => (MICROSOFT_CLIENT_ID.to_owned(), None),
+    };
+    let oauth_grant = blob.to_oauth_grant();
+    let token_port = match provider {
+        Provider::Google => overrides.token_port,
+        Provider::Microsoft => overrides.microsoft_token_port.or(overrides.token_port),
+    };
+    let renewed = if let Some(port) = token_port {
+        refresh_loopback(
+            port,
+            provider,
+            &oauth_grant,
+            &client_id,
+            client_secret.as_deref(),
+            now,
+        )
+        .map_err(|_| "Could not refresh OAuth access token.".to_owned())?
+    } else {
+        let token_url = match provider {
+            Provider::Google => "https://oauth2.googleapis.com/token",
+            Provider::Microsoft => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        };
+        let mut form = vec![
+            ("grant_type", "refresh_token".to_owned()),
+            ("refresh_token", oauth_grant.refresh_token.clone()),
+            ("client_id", client_id),
+        ];
+        if let Some(ref s) = client_secret {
+            form.push(("client_secret", s.clone()));
+        }
+        if provider == Provider::Microsoft && !oauth_grant.granted_scopes.is_empty() {
+            form.push(("scope", oauth_grant.granted_scopes.clone()));
+        }
+        let rt = tokio_rt()?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(Policy::none())
+            .build()
+            .map_err(|_| "HTTP client setup failed.".to_owned())?;
+        let (st, txt) = rt.block_on(async {
+            let resp = client
+                .post(token_url)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|_| "OAuth token refresh failed.".to_owned())?;
+            let st = resp.status().as_u16();
+            let txt = read_bounded_text(resp, MAX_HTTP_JSON_BYTES)
+                .await
+                .map_err(|_| "OAuth token refresh response exceeded size limit.".to_owned())?;
+            Ok::<(u16, String), String>((st, txt))
+        })?;
+        let parsed: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+        if !(200..300).contains(&st) {
+            return Err("Sign in again to reconnect this mailbox.".to_owned());
+        }
+        let new_access = parsed["access_token"].as_str().unwrap_or("").to_owned();
+        let new_refresh = parsed["refresh_token"].as_str().map(ToOwned::to_owned);
+        let exp = parsed["expires_in"].as_i64().unwrap_or(3600);
+        let sc = parsed["scope"].as_str().map(ToOwned::to_owned);
+        oauth_grant
+            .apply_refresh(new_access, new_refresh, exp, sc, now)
+            .map_err(|_| "OAuth token refresh failed.".to_owned())?
+    };
+
+    // Re-open mail.sqlite briefly after network refresh to verify incarnation before storing token.
+    {
+        let db = open_mail_db(host.profile_dir())
+            .map_err(|_| "Local mail is still opening.".to_owned())?;
+        let current = account_by_id(&db, &account.id)
+            .ok_or_else(|| "This mailbox was removed.".to_owned())?;
+        if current.created_at != account.created_at
+            || current.auth_kind != account.auth_kind
+            || current.mail_transport != account.mail_transport
+        {
+            return Err("Mailbox connection changed during token refresh.".to_owned());
+        }
+    }
+
+    let updated = StoredGrantBlob::from_oauth_grant(
+        account.provider(),
+        &blob.purpose,
+        &blob.requested_scopes,
+        &renewed,
+    );
+    let json_str = serde_json::to_string(&updated).unwrap_or_default();
+    host.write_secret(&key, &json_str)
+        .map_err(|_| "Could not persist refreshed OAuth grant.".to_owned())?;
+    Ok((key, updated))
+}
+
+fn gmail_api_base(overrides: &TestLoopbackEndpoints) -> String {
+    if let Some(port) = overrides.gmail_port.or(overrides.api_port) {
+        format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+    } else {
+        "https://gmail.googleapis.com/gmail/v1/users/me".to_owned()
+    }
+}
+
+fn decode_gmail_raw(encoded: &str) -> Result<Vec<u8>, String> {
+    let compact: String = encoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = compact.trim_end_matches('=');
+    let decoded = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_| "Gmail returned an invalid raw RFC822 payload.".to_owned())?;
+    if decoded.is_empty() {
+        return Err("Gmail returned an empty raw message.".to_owned());
+    }
+    Ok(decoded)
+}
+
+fn fetch_gmail_raw(
+    host: &mut dyn SpokeHost,
+    snap: &SourceSnapshot,
+    max_bytes: usize,
+    overrides: &TestLoopbackEndpoints,
+) -> Result<Vec<u8>, TransferFetchError> {
+    let Some(ref gid) = snap.gmail_id else {
+        return Err(TransferFetchError::Failed {
+            code: "local_copy",
+            message: "Gmail message identifier is missing; sync the folder first.".to_owned(),
+        });
+    };
+    let (_key, blob) =
+        ensure_fresh_oauth_for_transfer(host, &snap.account, overrides).map_err(|msg| {
+            TransferFetchError::Failed {
+                code: "auth",
+                message: msg,
+            }
+        })?;
+    let base = gmail_api_base(overrides);
+    let url = format!("{base}/messages/{}?format=raw", url_encode_segment(gid));
+    let max_json_bytes = (max_bytes / 3).saturating_mul(4).saturating_add(256 * 1024);
+
+    let rt = tokio_rt().map_err(|msg| TransferFetchError::Failed {
+        code: "local_copy",
+        message: msg,
+    })?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|_| TransferFetchError::Failed {
+            code: "local_copy",
+            message: "HTTP client setup failed.".to_owned(),
+        })?;
+    let body_txt = rt
+        .block_on(async {
+            let resp = client
+                .get(&url)
+                .bearer_auth(&blob.access_token)
+                .send()
+                .await
+                .map_err(|_| "Could not download the original message from Gmail.".to_owned())?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Gmail download failed (HTTP {}).",
+                    resp.status().as_u16()
+                ));
+            }
+            read_bounded_text(resp, max_json_bytes)
+                .await
+                .map_err(|msg| msg.to_owned())
+        })
+        .map_err(|msg| TransferFetchError::Failed {
+            code: "local_copy",
+            message: msg,
+        })?;
+
+    let parsed: Value =
+        serde_json::from_str(&body_txt).map_err(|_| TransferFetchError::Failed {
+            code: "local_copy",
+            message: "Gmail returned invalid message JSON.".to_owned(),
+        })?;
+    let raw_str = parsed["raw"]
+        .as_str()
+        .ok_or_else(|| TransferFetchError::Failed {
+            code: "local_copy",
+            message: "Gmail did not include the original raw MIME message.".to_owned(),
+        })?;
+    let raw_bytes = decode_gmail_raw(raw_str).map_err(|msg| TransferFetchError::Failed {
+        code: "local_copy",
+        message: msg,
+    })?;
+    if raw_bytes.len() > max_bytes {
+        return Err(TransferFetchError::Failed {
+            code: "local_copy",
+            message: "This original message exceeds the maximum transfer size.".to_owned(),
+        });
+    }
+    Ok(raw_bytes)
+}
+
+async fn authenticate_imap_session<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut R,
+    wr: &mut W,
+    auth_cmd: &str,
+) -> Result<(bool, String, Vec<String>), String> {
+    wr.write_all(auth_cmd.as_bytes())
+        .await
+        .map_err(|_| "IMAP login failed.".to_owned())?;
+    wr.flush()
+        .await
+        .map_err(|_| "IMAP login failed.".to_owned())?;
+    let mut lines = Vec::new();
+    let mut continuations = 0usize;
+    for _ in 0..1024 {
+        let mut line = String::new();
+        let n = tokio::time::timeout(IMAP_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .map_err(|_| "IMAP server timed out.".to_owned())?
+            .map_err(|_| "IMAP connection closed unexpectedly.".to_owned())?;
+        if n == 0 {
+            return Err("IMAP server closed the connection.".to_owned());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with("A001 ") {
+            let ok = trimmed.starts_with("A001 OK");
+            return Ok((ok, trimmed.to_owned(), lines));
+        }
+        if trimmed == "+" || trimmed.starts_with("+ ") {
+            continuations += 1;
+            if continuations > 4 {
+                return Err("IMAP authentication continuation exceeded limit.".to_owned());
+            }
+            wr.write_all(b"\r\n")
+                .await
+                .map_err(|_| "IMAP authentication continuation failed.".to_owned())?;
+            wr.flush()
+                .await
+                .map_err(|_| "IMAP authentication continuation failed.".to_owned())?;
+            continue;
+        }
+        lines.push(trimmed.to_owned());
+    }
+    Err("IMAP response exceeded line limit.".to_owned())
+}
+
+async fn read_imap_tagged_lines<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    tag: &str,
+) -> Result<(bool, String, Vec<String>), String> {
+    let mut lines = Vec::new();
+    let prefix = format!("{tag} ");
+    for _ in 0..1024 {
+        let mut line = String::new();
+        let n = tokio::time::timeout(IMAP_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .map_err(|_| "IMAP server timed out.".to_owned())?
+            .map_err(|_| "IMAP connection closed unexpectedly.".to_owned())?;
+        if n == 0 {
+            return Err("IMAP server closed the connection.".to_owned());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+        if trimmed.starts_with(&prefix) {
+            let ok = trimmed.starts_with(&format!("{tag} OK"));
+            return Ok((ok, trimmed, lines));
+        }
+        lines.push(trimmed);
+    }
+    Err("IMAP response exceeded line limit.".to_owned())
+}
+
+fn extract_uidvalidity(lines: &[String]) -> Option<i64> {
+    for line in lines {
+        let upper = line.to_ascii_uppercase();
+        if let Some(idx) = upper.find("[UIDVALIDITY ") {
+            let rest = &upper[idx + "[UIDVALIDITY ".len()..];
+            if let Some(end) = rest.find(']') {
+                if let Ok(val) = rest[..end].trim().parse::<i64>() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_capabilities(lines: &[String]) -> Vec<String> {
+    let mut caps = Vec::new();
+    for line in lines {
+        let upper = line.to_ascii_uppercase();
+        if let Some(idx) = upper.find("[CAPABILITY ") {
+            let rest = &upper[idx + "[CAPABILITY ".len()..];
+            let end = rest.find(']').unwrap_or(rest.len());
+            for tok in rest[..end].split_whitespace() {
+                caps.push(tok.to_owned());
+            }
+        } else if let Some(rest) = upper.strip_prefix("* CAPABILITY ") {
+            for tok in rest.split_whitespace() {
+                caps.push(tok.to_owned());
+            }
+        }
+    }
+    caps
+}
+
+fn parse_imap_fetch_header_tokens(
+    header_line: &str,
+) -> (Option<i64>, Option<usize>, Option<usize>) {
+    let upper = header_line.to_ascii_uppercase();
+    let uid = upper.find("UID ").and_then(|idx| {
+        let rest = &upper[idx + 4..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse::<i64>().ok()
+    });
+    let rfc_size = upper.find("RFC822.SIZE ").and_then(|idx| {
+        let rest = &upper[idx + "RFC822.SIZE ".len()..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse::<usize>().ok()
+    });
+    let literal_len = header_line.rfind('{').and_then(|open| {
+        let after = &header_line[open + 1..];
+        let close = after.find('}')?;
+        let digits = after[..close].trim_end_matches('+');
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            digits.parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    (uid, rfc_size, literal_len)
+}
+
+async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    tag: &str,
+    expected_uid: i64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let prefix = format!("{tag} ");
+    let mut fetched: Option<Vec<u8>> = None;
+    for _ in 0..1024 {
+        let mut line_buf = Vec::new();
+        let n = tokio::time::timeout(IMAP_TIMEOUT, reader.read_until(b'\n', &mut line_buf))
+            .await
+            .map_err(|_| "IMAP server timed out reading message.".to_owned())?
+            .map_err(|_| "IMAP connection dropped while reading message.".to_owned())?;
+        if n == 0 {
+            return Err("IMAP server closed the connection before finishing FETCH.".to_owned());
+        }
+        let line = String::from_utf8_lossy(&line_buf);
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with(&prefix) {
+            if !trimmed.starts_with(&format!("{tag} OK")) {
+                return Err("IMAP server rejected message download.".to_owned());
+            }
+            return fetched
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| "IMAP server did not return raw message bytes.".to_owned());
+        }
+        if trimmed.starts_with("* ") && trimmed.to_ascii_uppercase().contains(" FETCH ") {
+            let (uid, rfc_size, literal_len) = parse_imap_fetch_header_tokens(trimmed);
+            if let Some(len) = literal_len {
+                if let Some(got_uid) = uid {
+                    if got_uid != expected_uid {
+                        return Err("IMAP server returned a mismatched UID.".to_owned());
+                    }
+                }
+                if len == 0 || len > max_bytes {
+                    return Err(
+                        "IMAP message size is empty or exceeds the maximum transfer limit."
+                            .to_owned(),
+                    );
+                }
+                if let Some(sz) = rfc_size {
+                    if sz != len {
+                        return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
+                    }
+                }
+                let mut raw = vec![0u8; len];
+                tokio::time::timeout(Duration::from_secs(30), reader.read_exact(&mut raw))
+                    .await
+                    .map_err(|_| "IMAP message download timed out.".to_owned())?
+                    .map_err(|_| "IMAP message download was truncated.".to_owned())?;
+                fetched = Some(raw);
+            }
+        }
+    }
+    Err("IMAP FETCH response exceeded line limit.".to_owned())
+}
+
+fn build_imap_auth_command(
+    host: &mut dyn SpokeHost,
+    account: &AccountRecord,
+    overrides: &TestLoopbackEndpoints,
+) -> Result<(String, bool), String> {
+    if account.auth_kind == "oauth2" {
+        let (_key, blob) = ensure_fresh_oauth_for_transfer(host, account, overrides)?;
+        if account.username.contains(['\r', '\n']) || blob.access_token.contains(['\r', '\n']) {
+            return Err("Credentials contain unsupported line breaks.".to_owned());
+        }
+        let xoauth2 = xoauth2_sasl_base64(&account.username, &blob.access_token);
+        Ok((
+            format!("A001 AUTHENTICATE XOAUTH2 {xoauth2}\r\n"),
+            !blob.refresh_token.is_empty(),
+        ))
+    } else {
+        let pw = host
+            .read_secret(&account.id)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Mailbox password unavailable.".to_owned())?;
+        if account.username.contains(['\r', '\n']) || pw.contains(['\r', '\n']) {
+            return Err("Credentials contain unsupported line breaks.".to_owned());
+        }
+        Ok((
+            format!(
+                "A001 LOGIN \"{}\" \"{}\"\r\n",
+                escape_imap_quoted(&account.username),
+                escape_imap_quoted(&pw)
+            ),
+            false,
+        ))
+    }
+}
+
+fn force_oauth_expiry_for_retry(host: &mut dyn SpokeHost, account: &AccountRecord) -> bool {
+    let cfg = load_google_client(host.profile_dir());
+    let cid = cfg.as_ref().map(|c| c.client_id.as_str());
+    let (key, blob_opt) = select_secret_key(host, account, "imap", cid);
+    let Some(mut b) = blob_opt else {
+        return false;
+    };
+    b.expires_at = 1;
+    b.expires_at_ms = 1;
+    serde_json::to_string(&b)
+        .ok()
+        .is_some_and(|s| host.write_secret(&key, &s).is_ok())
+}
+
+fn fetch_imap_raw(
+    host: &mut dyn SpokeHost,
+    snap: &SourceSnapshot,
+    max_bytes: usize,
+    overrides: &TestLoopbackEndpoints,
+) -> Result<Vec<u8>, TransferFetchError> {
+    if snap.folder_path.contains(['\r', '\n', '\0']) {
+        return Err(TransferFetchError::Failed {
+            code: "local_copy",
+            message: "Source folder path contains unsupported line breaks.".to_owned(),
+        });
+    }
+    let is_loopback = overrides.imap_port.is_some() || snap.account.imap_host == "127.0.0.1";
+    let port = overrides.imap_port.unwrap_or(snap.account.imap_port);
+    let mut retry = ImapLoginRetry::default();
+
+    loop {
+        let (auth_cmd, can_renew) = build_imap_auth_command(host, &snap.account, overrides)
+            .map_err(|msg| TransferFetchError::Failed {
+                code: "auth",
+                message: msg,
+            })?;
+
+        let rt = tokio_rt().map_err(|msg| TransferFetchError::Failed {
+            code: "local_copy",
+            message: msg,
+        })?;
+        let res: Result<Vec<u8>, (&'static str, String)> = rt.block_on(async {
+            let stream = connect_mail_stream(
+                &snap.account.imap_host,
+                port,
+                snap.account.imap_tls,
+                is_loopback,
+            )
+            .await
+            .map_err(|e| ("connect", e))?;
+            let (rd, mut wr) = tokio::io::split(stream);
+            let mut reader = BufReader::new(rd);
+
+            let mut greeting = String::new();
+            tokio::time::timeout(IMAP_TIMEOUT, reader.read_line(&mut greeting))
+                .await
+                .map_err(|_| ("greet", "IMAP greeting timed out.".to_owned()))?
+                .map_err(|_| ("greet", "IMAP greeting failed.".to_owned()))?;
+            if !greeting.starts_with("* OK") {
+                return Err(("greet", "IMAP greeting failed.".to_owned()));
+            }
+
+            let (auth_ok, _, _) = authenticate_imap_session(&mut reader, &mut wr, &auth_cmd)
+                .await
+                .map_err(|e| ("auth", e))?;
+            if !auth_ok {
+                return Err(("auth", "IMAP authentication rejected.".to_owned()));
+            }
+
+            let select_cmd = format!(
+                "A002 SELECT \"{}\"\r\n",
+                escape_imap_quoted(&snap.folder_path)
+            );
+            wr.write_all(select_cmd.as_bytes())
+                .await
+                .map_err(|_| ("select", "IMAP SELECT failed.".to_owned()))?;
+            wr.flush()
+                .await
+                .map_err(|_| ("select", "IMAP SELECT failed.".to_owned()))?;
+            let (select_ok, _, select_lines) = read_imap_tagged_lines(&mut reader, "A002")
+                .await
+                .map_err(|e| ("select", e))?;
+            if !select_ok {
+                return Err(("select", "IMAP could not select source folder.".to_owned()));
+            }
+            if snap.uid_validity > 0 {
+                if let Some(got_uv) = extract_uidvalidity(&select_lines) {
+                    if got_uv != snap.uid_validity {
+                        return Err((
+                            "uidvalidity",
+                            "Mailbox UIDVALIDITY changed; refresh before transferring.".to_owned(),
+                        ));
+                    }
+                }
+            }
+
+            let fetch_cmd = format!(
+                "A003 UID FETCH {} (UID RFC822.SIZE BODY.PEEK[])\r\n",
+                snap.uid
+            );
+            wr.write_all(fetch_cmd.as_bytes())
+                .await
+                .map_err(|_| ("fetch", "IMAP FETCH failed.".to_owned()))?;
+            wr.flush()
+                .await
+                .map_err(|_| ("fetch", "IMAP FETCH failed.".to_owned()))?;
+            let raw = read_imap_fetch_raw(&mut reader, "A003", snap.uid, max_bytes)
+                .await
+                .map_err(|e| ("fetch", e))?;
+            let _ = wr.write_all(b"A004 LOGOUT\r\n").await;
+            let _ = wr.flush().await;
+            Ok(raw)
+        });
+
+        match res {
+            Ok(raw) => return Ok(raw),
+            Err(("auth", msg)) if retry.on_login_rejected(can_renew) => {
+                if !force_oauth_expiry_for_retry(host, &snap.account) {
+                    return Err(TransferFetchError::Failed {
+                        code: "auth",
+                        message: msg,
+                    });
+                }
+            }
+            Err((_, msg)) => {
+                return Err(TransferFetchError::Failed {
+                    code: "local_copy",
+                    message: msg,
+                });
+            }
+        }
+    }
+}
+
+/// Downloads the full original RFC822 MIME message for `mail:transferToLocal` when online.
+/// Never holds a SQLite handle across network I/O.
+pub fn fetch_source_raw(
+    host: &mut dyn SpokeHost,
+    req: &TransferFetchRequest,
+) -> Result<Vec<u8>, TransferFetchError> {
+    if !is_online() {
+        return Err(TransferFetchError::Offline);
+    }
+    let overrides = active_loopback_overrides();
+    let snap = {
+        let db = open_mail_db(host.profile_dir()).map_err(|_| TransferFetchError::Failed {
+            code: "local_copy",
+            message: "Local mail is still opening.".to_owned(),
+        })?;
+        let s = read_source_snapshot(
+            &db,
+            &req.account_id,
+            &req.folder_path,
+            req.uid,
+            req.uid_validity,
+            req.gmail_id.as_deref(),
+        )
+        .map_err(|msg| TransferFetchError::Failed {
+            code: "email-gone",
+            message: msg,
+        })?;
+        verify_source_still_present(
+            &db,
+            &req.account_id,
+            &req.folder_path,
+            req.uid,
+            req.uid_validity,
+            &s.account,
+        )
+        .map_err(|msg| TransferFetchError::Failed {
+            code: "email-gone",
+            message: msg,
+        })?;
+        s
+    };
+
+    let raw = if snap.account.mail_transport == "gmail_api" {
+        fetch_gmail_raw(host, &snap, req.max_bytes, &overrides)?
+    } else {
+        fetch_imap_raw(host, &snap, req.max_bytes, &overrides)?
+    };
+
+    {
+        let db = open_mail_db(host.profile_dir()).map_err(|_| TransferFetchError::Failed {
+            code: "local_copy",
+            message: "Local mail is still opening.".to_owned(),
+        })?;
+        verify_source_still_present(
+            &db,
+            &req.account_id,
+            &req.folder_path,
+            req.uid,
+            req.uid_validity,
+            &snap.account,
+        )
+        .map_err(|msg| TransferFetchError::Failed {
+            code: "email-gone",
+            message: msg,
+        })?;
+    }
+
+    Ok(raw)
+}
+
+fn is_gmail_non_removable_folder(
+    folder_path: &str,
+    well_known: Option<&str>,
+    provider_id: Option<&str>,
+) -> bool {
+    let wk = well_known.map(|w| w.trim().to_ascii_lowercase());
+    if matches!(
+        wk.as_deref(),
+        Some(
+            "all"
+                | "deleteditems"
+                | "trash"
+                | "junkemail"
+                | "spam"
+                | "sentitems"
+                | "sent"
+                | "drafts"
+        )
+    ) {
+        return true;
+    }
+    if matches!(
+        provider_id.map(str::trim),
+        Some("__gmail_all__" | "TRASH" | "SPAM" | "SENT" | "DRAFT")
+    ) {
+        return true;
+    }
+    let lower = folder_path.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "[gmail]/all mail"
+            | "[google mail]/all mail"
+            | "[gmail]/trash"
+            | "[google mail]/trash"
+            | "[gmail]/bin"
+            | "[google mail]/bin"
+            | "[gmail]/spam"
+            | "[google mail]/spam"
+            | "[gmail]/sent mail"
+            | "[google mail]/sent mail"
+            | "[gmail]/drafts"
+            | "[google mail]/drafts"
+            | "sent"
+            | "draft"
+            | "drafts"
+    )
+}
+
+fn resolve_gmail_source_label_id(
+    client: &reqwest::Client,
+    rt: &tokio::runtime::Runtime,
+    base: &str,
+    access_token: &str,
+    folder_path: &str,
+    well_known: Option<&str>,
+    provider_id: Option<&str>,
+) -> Result<String, String> {
+    if is_gmail_non_removable_folder(folder_path, well_known, provider_id) {
+        return Err(
+            "Local copy saved. This Gmail view has no single removable source label (All Mail / Sent / Drafts / Trash / Spam); the Gmail original was preserved without moving to Trash."
+                .to_owned(),
+        );
+    }
+    if let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(pid.to_owned());
+    }
+    let labels_url = format!("{base}/labels");
+    let labels_txt = rt.block_on(async {
+        let resp = client
+            .get(&labels_url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|_| {
+                "Local copy saved. Could not look up the source Gmail label; the original was preserved."
+                    .to_owned()
+            })?;
+        if !resp.status().is_success() {
+            return Err(
+                "Local copy saved. Gmail label lookup failed; the original was preserved."
+                    .to_owned(),
+            );
+        }
+        read_bounded_text(resp, MAX_HTTP_JSON_BYTES)
+            .await
+            .map_err(|_| {
+                "Local copy saved. Gmail label response exceeded limit; the original was preserved."
+                    .to_owned()
+            })
+    })?;
+    let parsed: Value = serde_json::from_str(&labels_txt).unwrap_or(Value::Null);
+    if let Some(arr) = parsed["labels"].as_array() {
+        for item in arr {
+            let name = item["name"].as_str().unwrap_or("");
+            let id = item["id"].as_str().unwrap_or("");
+            if !id.is_empty()
+                && !matches!(id, "TRASH" | "SPAM" | "SENT" | "DRAFT")
+                && (name == folder_path || id == folder_path)
+            {
+                return Ok(id.to_owned());
+            }
+        }
+    }
+    Err(
+        "Local copy saved. No removable Gmail label ID was found for the source folder; the Gmail original was preserved without moving to Trash."
+            .to_owned(),
+    )
+}
+
+fn recompute_folder_counts(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    folder_paths: &[&str],
+) -> bool {
+    if !table_exists(tx, "folders") || !table_exists(tx, "messages") {
+        return true;
+    }
+    let fcols = table_columns(tx, "folders");
+    let has_total = fcols.contains("total");
+    let has_unread = fcols.contains("unread");
+    if !has_total && !has_unread {
+        return true;
+    }
+    let mcols = table_columns(tx, "messages");
+    let unread_expr = if mcols.contains("unread") {
+        "COALESCE(SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END), 0)"
+    } else {
+        "0"
+    };
+    let count_sql = format!(
+        "SELECT COUNT(*), {unread_expr} FROM messages WHERE account_id = ?1 AND folder_path = ?2"
+    );
+    let mut seen = std::collections::HashSet::new();
+    for &fp in folder_paths {
+        if !seen.insert(fp) {
+            continue;
+        }
+        let Ok((total, unread)) = tx.query_row(&count_sql, params![account_id, fp], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        }) else {
+            return false;
+        };
+        let res = match (has_total, has_unread) {
+            (true, true) => tx.execute(
+                "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
+                params![total, unread, account_id, fp],
+            ),
+            (true, false) => tx.execute(
+                "UPDATE folders SET total = ?1 WHERE account_id = ?2 AND path = ?3",
+                params![total, account_id, fp],
+            ),
+            (false, true) => tx.execute(
+                "UPDATE folders SET unread = ?1 WHERE account_id = ?2 AND path = ?3",
+                params![unread, account_id, fp],
+            ),
+            (false, false) => Ok(0),
+        };
+        if res.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn update_local_cache_after_gmail_unlabel(
+    host: &dyn SpokeHost,
+    account_id: &str,
+    email_id: &str,
+    folder_path: &str,
+    gmail_id: &str,
+    removed_label: &str,
+) -> bool {
+    let Ok(mut db) = open_mail_db(host.profile_dir()) else {
+        return false;
+    };
+    let Ok(tx) = db.transaction() else {
+        return false;
+    };
+    if tx
+        .execute(
+            "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND folder_path = ?3",
+            params![email_id, account_id, folder_path],
+        )
+        .is_err()
+    {
+        return false;
+    }
+    if table_exists(&tx, "gmail_messages") {
+        let existing_labels: Option<String> = tx
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2 LIMIT 1",
+                params![account_id, gmail_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(raw_labels) = existing_labels {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_labels) {
+                let filtered: Vec<Value> = arr
+                    .into_iter()
+                    .filter(|v| v.as_str() != Some(removed_label))
+                    .collect();
+                if let Ok(updated_json) = serde_json::to_string(&filtered) {
+                    if tx
+                        .execute(
+                            "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
+                            params![updated_json, account_id, gmail_id],
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if !recompute_folder_counts(&tx, account_id, &[folder_path]) {
+        return false;
+    }
+    tx.commit().is_ok()
+}
+
+fn remove_gmail_source_label(
+    host: &mut dyn SpokeHost,
+    req: &TransferRemoveRequest,
+    snap: &SourceSnapshot,
+    folder_well_known: Option<&str>,
+    folder_provider_id: Option<&str>,
+    overrides: &TestLoopbackEndpoints,
+) -> TransferRemoveOutcome {
+    let Some(ref gid) = snap.gmail_id else {
+        return TransferRemoveOutcome::NotRemoved {
+            detail: "Local copy saved. Gmail message ID was unavailable; the original was preserved without moving to Trash.".to_owned(),
+        };
+    };
+    let (_key, blob) = match ensure_fresh_oauth_for_transfer(host, &snap.account, overrides) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            return TransferRemoveOutcome::NotRemoved {
+                detail: format!("Local copy saved. {msg}"),
+            };
+        }
+    };
+    let base = gmail_api_base(overrides);
+    let rt = match tokio_rt() {
+        Ok(rt) => rt,
+        Err(msg) => {
+            return TransferRemoveOutcome::NotRemoved {
+                detail: format!("Local copy saved. {msg}"),
+            };
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return TransferRemoveOutcome::NotRemoved {
+                detail: "Local copy saved. HTTP client setup failed.".to_owned(),
+            };
+        }
+    };
+
+    let source_label_id = match resolve_gmail_source_label_id(
+        &client,
+        &rt,
+        &base,
+        &blob.access_token,
+        &req.folder_path,
+        folder_well_known,
+        folder_provider_id,
+    ) {
+        Ok(lid) => lid,
+        Err(detail) => return TransferRemoveOutcome::NotRemoved { detail },
+    };
+
+    // Final re-validation right before sending the source mutation.
+    {
+        let Ok(db) = open_mail_db(host.profile_dir()) else {
+            return TransferRemoveOutcome::NotRemoved {
+                detail: "Local copy saved. Local mail database became unavailable before source label removal.".to_owned(),
+            };
+        };
+        if let Err(msg) = verify_source_still_present(
+            &db,
+            &req.account_id,
+            &req.folder_path,
+            req.uid,
+            req.uid_validity,
+            &snap.account,
+        ) {
+            return TransferRemoveOutcome::NotRemoved {
+                detail: format!("Local copy saved. {msg}"),
+            };
+        }
+    }
+
+    let encoded_gid = url_encode_segment(gid);
+    let modify_url = format!("{base}/messages/{encoded_gid}/modify");
+    let modify_body = json!({ "removeLabelIds": [source_label_id] });
+
+    enum ModifyResult {
+        Succeeded,
+        RejectedNotIssued(String),
+        Ambiguous(String),
+    }
+
+    let mod_outcome = rt.block_on(async {
+        let resp = match client
+            .post(&modify_url)
+            .bearer_auth(&blob.access_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(modify_body.to_string())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if err.is_connect() {
+                    return ModifyResult::RejectedNotIssued(
+                        "Local copy saved. Could not connect to Gmail to remove the source label; the original was preserved."
+                            .to_owned(),
+                    );
+                }
+                return ModifyResult::Ambiguous(
+                    "Local copy saved, but the Gmail label-removal request outcome is uncertain. Check Gmail before retrying."
+                        .to_owned(),
+                );
+            }
+        };
+        let status = resp.status().as_u16();
+        let body_txt = read_bounded_text(resp, MAX_HTTP_JSON_BYTES).await.unwrap_or_default();
+        let body_json: Option<Value> = serde_json::from_str(&body_txt).ok();
+        let explicitly_not_issued = body_json
+            .as_ref()
+            .and_then(|v| v.get("operationIssued").and_then(Value::as_bool))
+            == Some(false);
+        if (200..300).contains(&status) {
+            ModifyResult::Succeeded
+        } else if (400..500).contains(&status) && (explicitly_not_issued || status != 429) {
+            ModifyResult::RejectedNotIssued(format!(
+                "Local copy saved. Gmail rejected removing the source label (HTTP {status}); the original was preserved."
+            ))
+        } else {
+            ModifyResult::Ambiguous(format!(
+                "Local copy saved, but Gmail label removal returned an uncertain response (HTTP {status}). Check Gmail before retrying."
+            ))
+        }
+    });
+
+    match mod_outcome {
+        ModifyResult::RejectedNotIssued(detail) => {
+            return TransferRemoveOutcome::NotRemoved { detail };
+        }
+        ModifyResult::Ambiguous(detail) => {
+            return TransferRemoveOutcome::Unknown { detail };
+        }
+        ModifyResult::Succeeded => {}
+    }
+
+    // Readback confirmation: verify source label was removed and message was NOT moved to Trash.
+    let verify_url = format!("{base}/messages/{encoded_gid}?format=metadata");
+    let verified = rt.block_on(async {
+        let resp = client
+            .get(&verify_url)
+            .bearer_auth(&blob.access_token)
+            .send()
+            .await
+            .map_err(|_| ())?;
+        if !resp.status().is_success() {
+            return Err(());
+        }
+        let txt = read_bounded_text(resp, MAX_HTTP_JSON_BYTES)
+            .await
+            .map_err(|_| ())?;
+        let val: Value = serde_json::from_str(&txt).map_err(|_| ())?;
+        if val.get("id").and_then(Value::as_str) != Some(gid.as_str()) {
+            return Err(());
+        }
+        let labels: &[Value] = match val.get("labelIds") {
+            None | Some(Value::Null) => &[],
+            Some(Value::Array(arr)) => arr.as_slice(),
+            Some(_) => return Err(()),
+        };
+        let still_has_source = labels
+            .iter()
+            .any(|v| v.as_str() == Some(source_label_id.as_str()));
+        let was_trashed = labels.iter().any(|v| v.as_str() == Some("TRASH"));
+        if still_has_source || was_trashed {
+            Err(())
+        } else {
+            Ok(())
+        }
+    });
+    if verified.is_err() {
+        return TransferRemoveOutcome::Unknown {
+            detail: "Local copy saved, but Gmail label-removal readback could not confirm the source label was cleared. Check Gmail before retrying."
+                .to_owned(),
+        };
+    }
+
+    let cache_ok = update_local_cache_after_gmail_unlabel(
+        host,
+        &req.account_id,
+        &req.email_id,
+        &req.folder_path,
+        gid,
+        &source_label_id,
+    );
+    TransferRemoveOutcome::Removed {
+        cache_refresh_pending: !cache_ok,
+        detail: format!(
+            "Local copy verified and source Gmail label '{source_label_id}' removed (other labels and All Mail preserved).{}",
+            if cache_ok {
+                ""
+            } else {
+                " Local cache refresh is pending."
+            }
+        ),
+    }
+}
+
+fn update_local_cache_after_imap_move(
+    host: &dyn SpokeHost,
+    account_id: &str,
+    email_id: &str,
+    folder_path: &str,
+    trash_path: &str,
+) -> bool {
+    let Ok(mut db) = open_mail_db(host.profile_dir()) else {
+        return false;
+    };
+    let Ok(tx) = db.transaction() else {
+        return false;
+    };
+    let res = tx.execute(
+        "UPDATE messages SET folder_path = ?1 WHERE id = ?2 AND account_id = ?3 AND folder_path = ?4",
+        params![trash_path, email_id, account_id, folder_path],
+    );
+    if res.is_err() {
+        return false;
+    }
+    if !recompute_folder_counts(&tx, account_id, &[folder_path, trash_path]) {
+        return false;
+    }
+    tx.commit().is_ok()
+}
+
+fn remove_imap_source(
+    host: &mut dyn SpokeHost,
+    req: &TransferRemoveRequest,
+    snap: &SourceSnapshot,
+    trash_path: Option<&str>,
+    overrides: &TestLoopbackEndpoints,
+) -> TransferRemoveOutcome {
+    let Some(trash) = trash_path.filter(|p| !p.is_empty() && *p != req.folder_path) else {
+        return TransferRemoveOutcome::NotRemoved {
+            detail: "Local copy saved. No separate Trash folder is available; the IMAP original was preserved without EXPUNGE."
+                .to_owned(),
+        };
+    };
+    if snap.folder_path.contains(['\r', '\n', '\0']) || trash.contains(['\r', '\n', '\0']) {
+        return TransferRemoveOutcome::NotRemoved {
+            detail: "Local copy saved. Folder path contains unsupported line breaks; original preserved."
+                .to_owned(),
+        };
+    }
+
+    let is_loopback = overrides.imap_port.is_some() || snap.account.imap_host == "127.0.0.1";
+    let port = overrides.imap_port.unwrap_or(snap.account.imap_port);
+    let mut retry = ImapLoginRetry::default();
+
+    enum ImapMoveOutcome {
+        Moved,
+        NotMoved(String),
+        Unknown(String),
+        RetryAuth(String),
+    }
+
+    loop {
+        let (auth_cmd, can_renew) = match build_imap_auth_command(host, &snap.account, overrides) {
+            Ok(v) => v,
+            Err(msg) => {
+                return TransferRemoveOutcome::NotRemoved {
+                    detail: format!("Local copy saved. {msg}"),
+                };
+            }
+        };
+        let rt = match tokio_rt() {
+            Ok(rt) => rt,
+            Err(msg) => {
+                return TransferRemoveOutcome::NotRemoved {
+                    detail: format!("Local copy saved. {msg}"),
+                };
+            }
+        };
+
+        let outcome = rt.block_on(async {
+            let stream = match connect_mail_stream(
+                &snap.account.imap_host,
+                port,
+                snap.account.imap_tls,
+                is_loopback,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => return ImapMoveOutcome::NotMoved(format!("Local copy saved. {e}")),
+            };
+            let (rd, mut wr) = tokio::io::split(stream);
+            let mut reader = BufReader::new(rd);
+
+            let mut greeting = String::new();
+            if tokio::time::timeout(IMAP_TIMEOUT, reader.read_line(&mut greeting))
+                .await
+                .is_err()
+                || !greeting.starts_with("* OK")
+            {
+                return ImapMoveOutcome::NotMoved(
+                    "Local copy saved. IMAP greeting failed.".to_owned(),
+                );
+            }
+            let mut caps = extract_capabilities(&[greeting]);
+
+            let Ok((auth_ok, auth_line, auth_lines)) =
+                authenticate_imap_session(&mut reader, &mut wr, &auth_cmd).await
+            else {
+                return ImapMoveOutcome::NotMoved(
+                    "Local copy saved. IMAP login failed before sending MOVE.".to_owned(),
+                );
+            };
+            if !auth_ok {
+                return ImapMoveOutcome::RetryAuth(
+                    "IMAP authentication rejected.".to_owned(),
+                );
+            }
+            caps.extend(extract_capabilities(&[auth_line]));
+            caps.extend(extract_capabilities(&auth_lines));
+
+            if !caps.iter().any(|c| c == "MOVE") {
+                if wr.write_all(b"A002 CAPABILITY\r\n").await.is_err() || wr.flush().await.is_err() {
+                    return ImapMoveOutcome::NotMoved(
+                        "Local copy saved. Could not check IMAP CAPABILITY; original preserved."
+                            .to_owned(),
+                    );
+                }
+                if let Ok((cap_ok, cap_line, cap_lines)) =
+                    read_imap_tagged_lines(&mut reader, "A002").await
+                {
+                    if cap_ok {
+                        caps.extend(extract_capabilities(&[cap_line]));
+                        caps.extend(extract_capabilities(&cap_lines));
+                    }
+                }
+            }
+            if !caps.iter().any(|c| c == "MOVE") {
+                let _ = wr.write_all(b"A009 LOGOUT\r\n").await;
+                let _ = wr.flush().await;
+                return ImapMoveOutcome::NotMoved(
+                    "Local copy saved. IMAP server does not support RFC 6851 MOVE; original preserved without EXPUNGE."
+                        .to_owned(),
+                );
+            }
+
+            let select_cmd = format!(
+                "A003 SELECT \"{}\"\r\n",
+                escape_imap_quoted(&snap.folder_path)
+            );
+            if wr.write_all(select_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+                return ImapMoveOutcome::NotMoved(
+                    "Local copy saved. IMAP SELECT failed before MOVE.".to_owned(),
+                );
+            }
+            let Ok((select_ok, _, select_lines)) =
+                read_imap_tagged_lines(&mut reader, "A003").await
+            else {
+                return ImapMoveOutcome::NotMoved(
+                    "Local copy saved. IMAP SELECT failed before MOVE.".to_owned(),
+                );
+            };
+            if !select_ok {
+                return ImapMoveOutcome::NotMoved(
+                    "Local copy saved. Source folder could not be selected.".to_owned(),
+                );
+            }
+            if snap.uid_validity > 0 {
+                if let Some(got_uv) = extract_uidvalidity(&select_lines) {
+                    if got_uv != snap.uid_validity {
+                        return ImapMoveOutcome::NotMoved(
+                            "Local copy saved. Source folder UIDVALIDITY changed; original preserved."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+
+            let move_cmd = format!(
+                "A004 UID MOVE {} \"{}\"\r\n",
+                snap.uid,
+                escape_imap_quoted(trash)
+            );
+            if wr.write_all(move_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+                return ImapMoveOutcome::NotMoved(
+                    "Local copy saved. Failed to send IMAP UID MOVE; original preserved."
+                        .to_owned(),
+                );
+            }
+            match read_imap_tagged_lines(&mut reader, "A004").await {
+                Ok((true, _, _)) => {
+                    let _ = wr.write_all(b"A005 LOGOUT\r\n").await;
+                    let _ = wr.flush().await;
+                    ImapMoveOutcome::Moved
+                }
+                Ok((false, _, _)) => {
+                    let _ = wr.write_all(b"A005 LOGOUT\r\n").await;
+                    let _ = wr.flush().await;
+                    ImapMoveOutcome::NotMoved(
+                        "Local copy saved. IMAP server refused UID MOVE; original preserved."
+                            .to_owned(),
+                    )
+                }
+                Err(_) => ImapMoveOutcome::Unknown(
+                    "Local copy saved, but the IMAP UID MOVE outcome is uncertain after sending. Check the mailbox before retrying."
+                        .to_owned(),
+                ),
+            }
+        });
+
+        match outcome {
+            ImapMoveOutcome::Moved => {
+                let cache_ok = update_local_cache_after_imap_move(
+                    host,
+                    &req.account_id,
+                    &req.email_id,
+                    &req.folder_path,
+                    trash,
+                );
+                return TransferRemoveOutcome::Removed {
+                    cache_refresh_pending: !cache_ok,
+                    detail: format!(
+                        "Local copy verified and server original moved to Trash via IMAP UID MOVE.{}",
+                        if cache_ok {
+                            ""
+                        } else {
+                            " Local cache refresh is pending."
+                        }
+                    ),
+                };
+            }
+            ImapMoveOutcome::RetryAuth(msg) if retry.on_login_rejected(can_renew) => {
+                if !force_oauth_expiry_for_retry(host, &snap.account) {
+                    return TransferRemoveOutcome::NotRemoved {
+                        detail: format!("Local copy saved. {msg}"),
+                    };
+                }
+            }
+            ImapMoveOutcome::RetryAuth(msg) => {
+                return TransferRemoveOutcome::NotRemoved {
+                    detail: format!("Local copy saved. {msg}"),
+                };
+            }
+            ImapMoveOutcome::NotMoved(detail) => {
+                return TransferRemoveOutcome::NotRemoved { detail }
+            }
+            ImapMoveOutcome::Unknown(detail) => return TransferRemoveOutcome::Unknown { detail },
+        }
+    }
+}
+
+fn read_cross_mailbox_password(host: &dyn SpokeHost, account_id: &str) -> Result<String, String> {
+    for key in [account_id.to_owned(), format!("{account_id}:imap")] {
+        if let Ok(Some(raw)) = host.read_secret(&key) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                let candidate = parsed
+                    .get("password")
+                    .or_else(|| parsed.get("accessToken"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if let Some(pw) = candidate {
+                    return Ok(pw.to_owned());
+                }
+            } else if !raw.is_empty() {
+                return Ok(raw);
+            }
+        }
+    }
+    Err("Mailbox password or OAuth token is unavailable.".to_owned())
+}
+
+#[cfg(not(test))]
+fn test_tls_override() -> Option<(u16, Arc<rustls::ClientConfig>)> {
+    None
+}
+
+#[cfg(test)]
+fn test_tls_override() -> Option<(u16, Arc<rustls::ClientConfig>)> {
+    tests::TEST_TLS_OVERRIDE.with(|cell| cell.borrow().clone())
+}
+
+/// Opens a synchronous TCP or verified `rustls` TLS IMAP stream for `morrow-mailbox-transfer`
+/// and resolves the current password or refreshed OAuth2 access token without holding `mail.sqlite`.
+pub fn connect_cross_mailbox_imap(
+    host: &mut dyn SpokeHost,
+    req: &CrossMailboxImapRequest,
+) -> Result<CrossMailboxImapSession, CrossMailboxImapError> {
+    if !is_online() {
+        return Err(CrossMailboxImapError::new(
+            "PROVIDER_ERROR",
+            "Connect to the internet before transferring messages.",
+        ));
+    }
+    if req.imap_host.contains(['\r', '\n', '\0']) || req.username.contains(['\r', '\n', '\0']) {
+        return Err(CrossMailboxImapError::new(
+            "auth",
+            "Credentials contain unsupported control characters.",
+        ));
+    }
+    let overrides = active_loopback_overrides();
+    let override_port = if req.is_dest {
+        overrides.dest_imap_port.or(overrides.imap_port)
+    } else {
+        overrides.imap_port
+    };
+    let tls_test = test_tls_override();
+    let is_loopback_tcp =
+        override_port.is_some() || (req.imap_host == "127.0.0.1" && tls_test.is_none());
+    let connect_host = if override_port.is_some() || req.imap_host.is_empty() {
+        "127.0.0.1".to_owned()
+    } else {
+        req.imap_host.clone()
+    };
+    let port = if let Some((tls_port, _)) = tls_test {
+        tls_port
+    } else {
+        override_port.unwrap_or(req.imap_port)
+    };
+    if port == 0 {
+        return Err(CrossMailboxImapError::new(
+            "imap_config",
+            "IMAP server port is not configured.",
+        ));
+    }
+
+    let (credential, can_retry_oauth) = if req.auth_kind == "oauth2" {
+        let account = {
+            let db = open_mail_db(host.profile_dir()).map_err(|_| {
+                CrossMailboxImapError::new("mail_db", "Local mail is still opening.")
+            })?;
+            account_by_id(&db, &req.account_id).ok_or_else(|| {
+                CrossMailboxImapError::new("auth", "That mailbox is no longer connected.")
+            })?
+        };
+        if req.force_oauth_refresh && !force_oauth_expiry_for_retry(host, &account) {
+            return Err(CrossMailboxImapError::new(
+                "auth",
+                "Mailbox OAuth credentials are unavailable.",
+            ));
+        }
+        let (_key, blob) = ensure_fresh_oauth_for_transfer(host, &account, &overrides)
+            .map_err(|msg| CrossMailboxImapError::new("auth", msg))?;
+        if blob.access_token.contains(['\r', '\n', '\0']) {
+            return Err(CrossMailboxImapError::new(
+                "auth",
+                "Credentials contain unsupported control characters.",
+            ));
+        }
+        let can_retry = !req.force_oauth_refresh && !blob.refresh_token.is_empty();
+        (blob.access_token, can_retry)
+    } else {
+        let pw = read_cross_mailbox_password(host, &req.account_id)
+            .map_err(|msg| CrossMailboxImapError::new("auth", msg))?;
+        if pw.contains(['\r', '\n', '\0']) {
+            return Err(CrossMailboxImapError::new(
+                "auth",
+                "Credentials contain unsupported control characters.",
+            ));
+        }
+        (pw, false)
+    };
+
+    let addr = if is_loopback_tcp || tls_test.is_some() {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    } else {
+        (connect_host.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| {
+                CrossMailboxImapError::new(
+                    "PROVIDER_ERROR",
+                    format!("Could not resolve mail server {}.", req.imap_host),
+                )
+            })?
+    };
+
+    let mut tcp =
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|_| {
+            CrossMailboxImapError::new("PROVIDER_ERROR", "Could not connect to mail server.")
+        })?;
+    let _ = tcp.set_read_timeout(Some(IMAP_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(IMAP_TIMEOUT));
+
+    if !req.imap_tls || is_loopback_tcp {
+        return Ok(CrossMailboxImapSession {
+            stream: Box::new(tcp),
+            credential,
+            can_retry_oauth,
+        });
+    }
+
+    let config = if let Some((_, test_cfg)) = tls_test {
+        test_cfg
+    } else {
+        TLS_CLIENT_CONFIG
+            .clone()
+            .map_err(|msg| CrossMailboxImapError::new("PROVIDER_ERROR", msg))?
+    };
+    let server_name =
+        rustls::pki_types::ServerName::try_from(req.imap_host.clone()).map_err(|_| {
+            CrossMailboxImapError::new("PROVIDER_ERROR", "Invalid mail server hostname.")
+        })?;
+    let mut conn = rustls::ClientConnection::new(config, server_name)
+        .map_err(|_| CrossMailboxImapError::new("PROVIDER_ERROR", "TLS handshake setup failed."))?;
+    while conn.is_handshaking() {
+        if let Err(err) = conn.complete_io(&mut tcp) {
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let msg = if matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                "Mail server TLS handshake timed out."
+            } else {
+                "Mail server TLS certificate verification failed."
+            };
+            return Err(CrossMailboxImapError::new("PROVIDER_ERROR", msg));
+        }
+    }
+
+    Ok(CrossMailboxImapSession {
+        stream: Box::new(rustls::StreamOwned::new(conn, tcp)),
+        credential,
+        can_retry_oauth,
+    })
+}
+
+/// Removes the source message/label on the remote server ONLY after destination verification.
+/// - Gmail API: removes ONLY the source Gmail label (`removeLabelIds`), preserving other labels & All Mail,
+///   and NEVER falls back to `/trash` when no removable label exists.
+/// - IMAP: uses `RFC 6851 UID MOVE` to Trash, and NEVER falls back to `EXPUNGE`.
+pub fn remove_transfer_source(
+    host: &mut dyn SpokeHost,
+    req: &TransferRemoveRequest,
+) -> TransferRemoveOutcome {
+    if !is_online() {
+        return TransferRemoveOutcome::NotRemoved {
+            detail: "Local copy saved. The server original could not be moved while offline; check the account and retry explicitly.".to_owned(),
+        };
+    }
+    let overrides = active_loopback_overrides();
+    let (snap, well_known, provider_id, trash_path) = {
+        let Ok(db) = open_mail_db(host.profile_dir()) else {
+            return TransferRemoveOutcome::NotRemoved {
+                detail: "Local copy saved. Local mail database is unavailable.".to_owned(),
+            };
+        };
+        let Ok(s) = read_source_snapshot(
+            &db,
+            &req.account_id,
+            &req.folder_path,
+            req.uid,
+            req.uid_validity,
+            req.gmail_id.as_deref(),
+        ) else {
+            return TransferRemoveOutcome::NotRemoved {
+                detail: "Local copy saved. That mailbox is no longer connected.".to_owned(),
+            };
+        };
+        if let Err(msg) = verify_source_still_present(
+            &db,
+            &req.account_id,
+            &req.folder_path,
+            req.uid,
+            req.uid_validity,
+            &s.account,
+        ) {
+            return TransferRemoveOutcome::NotRemoved {
+                detail: format!("Local copy saved. {msg}"),
+            };
+        }
+        let folders = folders_for(&db, &req.account_id);
+        let src_folder = folders.iter().find(|f| f.path == req.folder_path);
+        let wk = src_folder.and_then(|f| f.well_known.clone());
+        let pid = src_folder.and_then(|f| f.provider_id.clone());
+        let trash = folders
+            .iter()
+            .find(|f| matches!(f.well_known.as_deref(), Some("deleteditems" | "trash")))
+            .map(|f| f.path.clone());
+        (s, wk, pid, trash)
+    };
+
+    if snap.account.mail_transport == "gmail_api" {
+        remove_gmail_source_label(
+            host,
+            req,
+            &snap,
+            well_known.as_deref(),
+            provider_id.as_deref(),
+            &overrides,
+        )
+    } else {
+        remove_imap_source(host, req, &snap, trash_path.as_deref(), &overrides)
+    }
+}
+
+#[cfg(not(test))]
+fn active_loopback_overrides() -> TestLoopbackEndpoints {
+    TestLoopbackEndpoints::from_env()
+}
+
+#[cfg(test)]
+fn active_loopback_overrides() -> TestLoopbackEndpoints {
+    tests::TEST_LOOPBACK_OVERRIDE.with(|cell| {
+        cell.borrow()
+            .clone()
+            .unwrap_or_else(TestLoopbackEndpoints::from_env)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    thread_local! {
+        pub(super) static TEST_LOOPBACK_OVERRIDE: RefCell<Option<TestLoopbackEndpoints>> =
+            const { RefCell::new(None) };
+        pub(super) static TEST_TLS_OVERRIDE: RefCell<Option<(u16, Arc<rustls::ClientConfig>)>> =
+            const { RefCell::new(None) };
+    }
+
+    struct TlsOverrideGuard;
+    impl TlsOverrideGuard {
+        fn set(port: u16, cfg: Arc<rustls::ClientConfig>) -> Self {
+            TEST_TLS_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = Some((port, cfg));
+            });
+            Self
+        }
+    }
+    impl Drop for TlsOverrideGuard {
+        fn drop(&mut self) {
+            TEST_TLS_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
+    struct LoopbackGuard;
+    impl LoopbackGuard {
+        fn set(val: Value) -> Self {
+            let parsed: TestLoopbackEndpoints = serde_json::from_value(val).unwrap();
+            TEST_LOOPBACK_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = Some(parsed);
+            });
+            Self
+        }
+    }
+    impl Drop for LoopbackGuard {
+        fn drop(&mut self) {
+            TEST_LOOPBACK_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
+    fn write_test_google_oauth(host: &TestHost) {
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": "cid-1.apps.googleusercontent.com", "client_secret": "sec-1" } }).to_string(),
+        )
+        .unwrap();
+    }
+
+    struct TestHost {
+        dir: PathBuf,
+        secrets: HashMap<String, String>,
+    }
+
+    impl TestHost {
+        fn new(name: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("morrow-transfer-io-{name}-{unique}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self {
+                dir,
+                secrets: HashMap::new(),
+            }
+        }
+    }
+
+    impl Drop for TestHost {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl SpokeHost for TestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> morrow_ipc_dispatcher::Window {
+            morrow_ipc_dispatcher::Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.secrets.get(account).cloned())
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets
+                .insert(account.to_owned(), secret_json.to_owned());
+            Ok(())
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            Ok(self.secrets.remove(account).is_some())
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn gmail_fetch_raw_and_unlabel_only_preserves_other_labels_and_never_trashes_all_mail() {
+        let mut host = TestHost::new("gmail-unlabel");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT);
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, is_draft INTEGER, draft_pending INTEGER);
+             INSERT INTO accounts VALUES ('g1','u@gmail.com','u@gmail.com','gmail','imap.gmail.com',993,1,'smtp.gmail.com',465,1,'/',1700000000,'oauth2','gmail_api',1);
+             INSERT INTO folders VALUES ('g1','INBOX','Inbox','inbox','INBOX'),('g1','Work','Work',NULL,'Label_Work'),('g1','[Gmail]/All Mail','All Mail','all','__gmail_all__');
+             INSERT INTO gmail_messages VALUES ('g1','gm-1',10,'[\"INBOX\",\"Label_Work\"]');
+             INSERT INTO messages VALUES ('m-inbox','g1','INBOX',10,1,'<m1@example.invalid>','gm-1',0,0),
+                                         ('m-all','g1','[Gmail]/All Mail',10,1,'<m1@example.invalid>','gm-1',0,0);",
+        )
+        .unwrap();
+        drop(db);
+
+        write_test_google_oauth(&host);
+        host.write_secret(
+            "g1",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "googleClientId": "cid-1.apps.googleusercontent.com",
+                "accessToken": "tok-1",
+                "refreshToken": "rt-1",
+                "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                "expiresAtMs": 9_999_999_999_999i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let raw_eml = b"From: Alice <alice@example.invalid>\r\nSubject: Gmail Move\r\nMessage-ID: <m1@example.invalid>\r\n\r\nHello\r\n";
+        let raw_b64 = URL_SAFE_NO_PAD.encode(raw_eml);
+        let trash_called = Arc::new(AtomicBool::new(false));
+        let trash_called_srv = Arc::clone(&trash_called);
+        let unlabelled = Arc::new(AtomicBool::new(false));
+        let unlabelled_srv = Arc::clone(&unlabelled);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(val) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                if target.contains("/trash") {
+                    trash_called_srv.store(true, Ordering::SeqCst);
+                }
+                let resp_json = if target == "/gmail/v1/users/me/messages/gm-1?format=raw" {
+                    json!({ "id": "gm-1", "raw": raw_b64 }).to_string()
+                } else if target == "/gmail/v1/users/me/messages/gm-1/modify" {
+                    let req_val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    assert_eq!(req_val["removeLabelIds"], json!(["INBOX"]));
+                    unlabelled_srv.store(true, Ordering::SeqCst);
+                    json!({ "id": "gm-1", "labelIds": ["Label_Work"] }).to_string()
+                } else if target == "/gmail/v1/users/me/messages/gm-1?format=metadata" {
+                    let labels = if unlabelled_srv.load(Ordering::SeqCst) {
+                        json!(["Label_Work"])
+                    } else {
+                        json!(["INBOX", "Label_Work"])
+                    };
+                    json!({ "id": "gm-1", "labelIds": labels }).to_string()
+                } else {
+                    "{}".to_owned()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = s.write_all(http.as_bytes());
+            }
+        });
+
+        let _loopback = LoopbackGuard::set(json!({ "gmailPort": port, "nowMs": 60_000 }));
+
+        let fetched = fetch_source_raw(
+            &mut host,
+            &TransferFetchRequest {
+                account_id: "g1".into(),
+                folder_path: "INBOX".into(),
+                uid: 10,
+                uid_validity: 1,
+                gmail_id: Some("gm-1".into()),
+                max_bytes: 35 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(fetched, raw_eml);
+
+        // Moving from All Mail must NOT default to Trash.
+        let all_mail_res = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "g1".into(),
+                email_id: "m-all".into(),
+                folder_path: "[Gmail]/All Mail".into(),
+                uid: 10,
+                uid_validity: 1,
+                gmail_id: Some("gm-1".into()),
+                rfc_message_id: Some("<m1@example.invalid>".into()),
+                source_key: "sk-all".into(),
+            },
+        );
+        assert!(matches!(
+            all_mail_res,
+            TransferRemoveOutcome::NotRemoved { .. }
+        ));
+        assert!(!trash_called.load(Ordering::SeqCst));
+
+        // Moving from INBOX removes ONLY INBOX label and preserves Label_Work & All Mail.
+        let inbox_res = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "g1".into(),
+                email_id: "m-inbox".into(),
+                folder_path: "INBOX".into(),
+                uid: 10,
+                uid_validity: 1,
+                gmail_id: Some("gm-1".into()),
+                rfc_message_id: Some("<m1@example.invalid>".into()),
+                source_key: "sk-inbox".into(),
+            },
+        );
+        assert!(
+            matches!(
+                inbox_res,
+                TransferRemoveOutcome::Removed {
+                    cache_refresh_pending: false,
+                    ..
+                }
+            ),
+            "{inbox_res:?}"
+        );
+        assert!(!trash_called.load(Ordering::SeqCst));
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let inbox_left: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'm-inbox'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let all_left: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'm-all'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let labels_after: String = db
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g1' AND provider_id = 'gm-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox_left, 0);
+        assert_eq!(all_left, 1);
+        assert_eq!(labels_after, "[\"Label_Work\"]");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn imap_fetch_raw_and_uid_move_never_falls_back_to_expunge() {
+        let mut host = TestHost::new("imap-move");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, is_draft INTEGER, draft_pending INTEGER);
+             INSERT INTO accounts VALUES ('imap-1','u@imap.invalid','u@imap.invalid','imap','127.0.0.1',993,0,'127.0.0.1',465,0,'/',1700000000,'password','imap',NULL);
+             INSERT INTO folders VALUES ('imap-1','INBOX','Inbox','inbox',NULL),('imap-1','Trash','Trash','deleteditems',NULL);
+             INSERT INTO messages VALUES ('m1','imap-1','INBOX',42,99,'<m1@imap.invalid>',NULL,0,0);",
+        )
+        .unwrap();
+        drop(db);
+        host.write_secret("imap-1", "secret-pw").unwrap();
+
+        let raw_eml = b"From: Bob <bob@imap.invalid>\r\nSubject: IMAP Raw\r\n\r\nBody\r\n".to_vec();
+        let raw_eml_srv = raw_eml.clone();
+        let saw_expunge = Arc::new(AtomicBool::new(false));
+        let saw_expunge_srv = Arc::clone(&saw_expunge);
+        let advertise_move = Arc::new(AtomicBool::new(false));
+        let advertise_move_srv = Arc::clone(&advertise_move);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = trimmed.splitn(3, ' ');
+                    let tag = parts.next().unwrap_or("A000");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    let rest = parts.next().unwrap_or("");
+                    if cmd == "EXPUNGE"
+                        || (cmd == "UID" && rest.to_ascii_uppercase().contains("EXPUNGE"))
+                    {
+                        saw_expunge_srv.store(true, Ordering::SeqCst);
+                    }
+                    match cmd.as_str() {
+                        "LOGIN" => {
+                            let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                        }
+                        "CAPABILITY" => {
+                            if advertise_move_srv.load(Ordering::SeqCst) {
+                                let _ = s.write_all(b"* CAPABILITY IMAP4rev1 UIDPLUS MOVE\r\n");
+                            } else {
+                                let _ = s.write_all(b"* CAPABILITY IMAP4rev1 UIDPLUS\r\n");
+                            }
+                            let _ = s.write_all(format!("{tag} OK CAPABILITY\r\n").as_bytes());
+                        }
+                        "SELECT" => {
+                            let _ = s.write_all(
+                                format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 99] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes(),
+                            );
+                        }
+                        "UID" if rest.to_ascii_uppercase().starts_with("FETCH ") => {
+                            let hdr = format!(
+                                "* 1 FETCH (UID 42 RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                                raw_eml_srv.len(),
+                                raw_eml_srv.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&raw_eml_srv);
+                            let _ = s.write_all(format!(")\r\n{tag} OK UID FETCH\r\n").as_bytes());
+                        }
+                        "UID" if rest.to_ascii_uppercase().starts_with("MOVE 42 ") => {
+                            let _ = s.write_all(format!("{tag} OK UID MOVE\r\n").as_bytes());
+                        }
+                        "LOGOUT" => {
+                            let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                            break;
+                        }
+                        _ => {
+                            let _ = s.write_all(format!("{tag} BAD unsupported\r\n").as_bytes());
+                        }
+                    }
+                }
+            }
+        });
+
+        let _loopback = LoopbackGuard::set(json!({ "imapPort": port }));
+
+        let fetched = fetch_source_raw(
+            &mut host,
+            &TransferFetchRequest {
+                account_id: "imap-1".into(),
+                folder_path: "INBOX".into(),
+                uid: 42,
+                uid_validity: 99,
+                gmail_id: None,
+                max_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(fetched, raw_eml);
+
+        // Without MOVE capability, must refuse removal and never EXPUNGE.
+        let no_move = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "imap-1".into(),
+                email_id: "m1".into(),
+                folder_path: "INBOX".into(),
+                uid: 42,
+                uid_validity: 99,
+                gmail_id: None,
+                rfc_message_id: Some("<m1@imap.invalid>".into()),
+                source_key: "sk-imap".into(),
+            },
+        );
+        assert!(matches!(no_move, TransferRemoveOutcome::NotRemoved { .. }));
+        assert!(!saw_expunge.load(Ordering::SeqCst));
+
+        // With MOVE capability, executes UID MOVE and updates cache.
+        advertise_move.store(true, Ordering::SeqCst);
+        let moved = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "imap-1".into(),
+                email_id: "m1".into(),
+                folder_path: "INBOX".into(),
+                uid: 42,
+                uid_validity: 99,
+                gmail_id: None,
+                rfc_message_id: Some("<m1@imap.invalid>".into()),
+                source_key: "sk-imap".into(),
+            },
+        );
+        assert!(
+            matches!(
+                moved,
+                TransferRemoveOutcome::Removed {
+                    cache_refresh_pending: false,
+                    ..
+                }
+            ),
+            "{moved:?}"
+        );
+        assert!(!saw_expunge.load(Ordering::SeqCst));
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let new_folder: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_folder, "Trash");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn gmail_500_or_readback_mismatch_returns_unknown_without_mutating_cache() {
+        let mut host = TestHost::new("gmail-500");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT);
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, is_draft INTEGER, draft_pending INTEGER);
+             INSERT INTO accounts VALUES ('g1','u@gmail.com','u@gmail.com','gmail','imap.gmail.com',993,1,'smtp.gmail.com',465,1,'/',1700000000,'oauth2','gmail_api',1);
+             INSERT INTO folders VALUES ('g1','Work','Work',NULL,'');
+             INSERT INTO gmail_messages VALUES ('g1','gm-9',10,'[\"INBOX\",\"Label_Work\"]');
+             INSERT INTO messages VALUES ('m-work','g1','Work',10,1,'<m9@example.invalid>','gm-9',0,0);",
+        )
+        .unwrap();
+        drop(db);
+
+        write_test_google_oauth(&host);
+        host.write_secret(
+            "g1",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "googleClientId": "cid-1.apps.googleusercontent.com",
+                "accessToken": "tok-1",
+                "refreshToken": "rt-1",
+                "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                "expiresAtMs": 9_999_999_999_999i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status_line, resp_json) = if target == "/gmail/v1/users/me/labels" {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({ "labels": [{ "id": "Label_Work", "name": "Work" }] }).to_string(),
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 500 Internal Server Error",
+                        json!({ "error": { "code": 500 } }).to_string(),
+                    )
+                };
+                let http = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = s.write_all(http.as_bytes());
+            }
+        });
+
+        let _loopback = LoopbackGuard::set(json!({ "gmailPort": port, "nowMs": 60_000 }));
+
+        let res = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "g1".into(),
+                email_id: "m-work".into(),
+                folder_path: "Work".into(),
+                uid: 10,
+                uid_validity: 1,
+                gmail_id: Some("gm-9".into()),
+                rfc_message_id: Some("<m9@example.invalid>".into()),
+                source_key: "sk-work".into(),
+            },
+        );
+        assert!(
+            matches!(res, TransferRemoveOutcome::Unknown { .. }),
+            "{res:?}"
+        );
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'm-work'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn gmail_omitted_label_ids_returns_removed_and_blocks_sent_and_draft() {
+        let mut host = TestHost::new("gmail-omitted-labels");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, unread INTEGER NOT NULL DEFAULT 0, is_draft INTEGER, draft_pending INTEGER);
+             INSERT INTO accounts VALUES ('g1','u@gmail.com','u@gmail.com','gmail','imap.gmail.com',993,1,'smtp.gmail.com',465,1,'/',1700000000,'oauth2','gmail_api',1);
+             INSERT INTO folders VALUES
+                ('g1','INBOX','Inbox','inbox','INBOX',1,1),
+                ('g1','[Gmail]/Sent Mail','Sent Mail','sentitems','SENT',0,1),
+                ('g1','CustomSent','CustomSent',NULL,NULL,0,1),
+                ('g1','CustomDraft','CustomDraft',NULL,'DRAFT',0,1);
+             INSERT INTO gmail_messages VALUES ('g1','gm-1',10,'[\"INBOX\"]'),('g1','gm-2',11,'[\"SENT\"]'),('g1','gm-3',12,'[\"DRAFT\"]');
+             INSERT INTO messages VALUES
+                ('m-inbox','g1','INBOX',10,1,'<m1@example.invalid>','gm-1',1,0,0),
+                ('m-sent','g1','[Gmail]/Sent Mail',11,1,'<m2@example.invalid>','gm-2',0,0,0),
+                ('m-custom-sent','g1','CustomSent',12,1,'<m2b@example.invalid>','gm-2',0,0,0),
+                ('m-draft','g1','CustomDraft',13,1,'<m3@example.invalid>','gm-3',0,0,0);",
+        )
+        .unwrap();
+        drop(db);
+
+        write_test_google_oauth(&host);
+        host.write_secret(
+            "g1",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "googleClientId": "cid-1.apps.googleusercontent.com",
+                "accessToken": "tok-1",
+                "refreshToken": "rt-1",
+                "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                "expiresAtMs": 9_999_999_999_999i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let modify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let modify_calls_srv = Arc::clone(&modify_calls);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(val) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let resp_json = if target == "/gmail/v1/users/me/labels" {
+                    json!({ "labels": [{ "id": "SENT", "name": "CustomSent" }] }).to_string()
+                } else if target == "/gmail/v1/users/me/messages/gm-1/modify" {
+                    modify_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    json!({ "id": "gm-1" }).to_string()
+                } else if target == "/gmail/v1/users/me/messages/gm-1?format=metadata" {
+                    // Omitted labelIds after removing the sole label.
+                    json!({ "id": "gm-1" }).to_string()
+                } else {
+                    "{}".to_owned()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = s.write_all(http.as_bytes());
+            }
+        });
+
+        let _loopback = LoopbackGuard::set(json!({ "gmailPort": port, "nowMs": 60_000 }));
+
+        // SENT & DRAFT (by path, well_known, provider_id, and /labels lookup) must be refused without /modify.
+        for (email_id, folder_path, uid, gid) in [
+            ("m-sent", "[Gmail]/Sent Mail", 11, "gm-2"),
+            ("m-custom-sent", "CustomSent", 12, "gm-2"),
+            ("m-draft", "CustomDraft", 13, "gm-3"),
+        ] {
+            let blocked = remove_transfer_source(
+                &mut host,
+                &TransferRemoveRequest {
+                    account_id: "g1".into(),
+                    email_id: email_id.into(),
+                    folder_path: folder_path.into(),
+                    uid,
+                    uid_validity: 1,
+                    gmail_id: Some(gid.into()),
+                    rfc_message_id: None,
+                    source_key: format!("sk-{email_id}"),
+                },
+            );
+            assert!(
+                matches!(blocked, TransferRemoveOutcome::NotRemoved { .. }),
+                "{folder_path}: {blocked:?}"
+            );
+        }
+        assert_eq!(modify_calls.load(Ordering::SeqCst), 0);
+
+        // Removing the sole label (INBOX) with omitted labelIds in metadata readback succeeds.
+        let res = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "g1".into(),
+                email_id: "m-inbox".into(),
+                folder_path: "INBOX".into(),
+                uid: 10,
+                uid_validity: 1,
+                gmail_id: Some("gm-1".into()),
+                rfc_message_id: Some("<m1@example.invalid>".into()),
+                source_key: "sk-inbox-sole".into(),
+            },
+        );
+        assert!(
+            matches!(
+                res,
+                TransferRemoveOutcome::Removed {
+                    cache_refresh_pending: false,
+                    ..
+                }
+            ),
+            "{res:?}"
+        );
+        assert_eq!(modify_calls.load(Ordering::SeqCst), 1);
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let labels_after: String = db
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g1' AND provider_id = 'gm-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (total, unread): (i64, i64) = db
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(labels_after, "[]");
+        assert_eq!((total, unread), (0, 0));
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn imap_xoauth2_continuation_retries_oauth_and_rejects_crlf_folder_paths() {
+        let mut host = TestHost::new("imap-xoauth2-cont");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, unread INTEGER NOT NULL DEFAULT 0, is_draft INTEGER, draft_pending INTEGER);
+             INSERT INTO accounts VALUES ('imap-oa','u@gmail.com','u@gmail.com','gmail','127.0.0.1',993,0,'127.0.0.1',465,0,'/',1700000000,'oauth2','imap',NULL),('imap-bad-trash','u2@imap.invalid','u2@imap.invalid','imap','127.0.0.1',993,0,'127.0.0.1',465,0,'/',1700000000,'password','imap',NULL);
+             INSERT INTO folders VALUES ('imap-oa','INBOX','Inbox','inbox',NULL,1,1),('imap-oa','Trash','Trash','deleteditems',NULL,0,0),('imap-oa','Bad\r\nFolder','Bad',NULL,NULL,0,1),('imap-bad-trash','INBOX','Inbox','inbox',NULL,0,1),('imap-bad-trash','Trash\r\nEvil','Trash','deleteditems',NULL,0,0);
+             INSERT INTO messages VALUES ('m1','imap-oa','INBOX',42,99,'<m1@imap.invalid>',NULL,1,0,0),('m-crlf','imap-oa','Bad\r\nFolder',43,99,'<m2@imap.invalid>',NULL,0,0,0),('m-bad-trash','imap-bad-trash','INBOX',44,99,'<m3@imap.invalid>',NULL,0,0,0);",
+        )
+        .unwrap();
+        drop(db);
+
+        write_test_google_oauth(&host);
+        host.write_secret(
+            "imap-oa",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "googleClientId": "cid-1.apps.googleusercontent.com",
+                "accessToken": "expired-tok",
+                "refreshToken": "rt-1",
+                "grantedScopes": "https://mail.google.com/",
+                "expiresAtMs": 9_999_999_999_999i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_tok = Arc::clone(&stop);
+        let tok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tok_port = tok_listener.local_addr().unwrap().port();
+        tok_listener.set_nonblocking(true).unwrap();
+        let tok_srv = std::thread::spawn(move || {
+            while !stop_tok.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = tok_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(val) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let resp = json!({
+                    "access_token": "fresh-tok",
+                    "expires_in": 3600
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = s.write_all(http.as_bytes());
+            }
+        });
+
+        let fresh_xoauth2 = xoauth2_sasl_base64("u@gmail.com", "fresh-tok");
+        let saw_continuation_ack = Arc::new(AtomicBool::new(false));
+        let saw_continuation_ack_srv = Arc::clone(&saw_continuation_ack);
+        let stop_imap = Arc::clone(&stop);
+        let imap_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 MOVE] ready\r\n");
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = trimmed.splitn(3, ' ');
+                    let tag = parts.next().unwrap_or("A000");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    let rest = parts.next().unwrap_or("");
+                    match cmd.as_str() {
+                        "AUTHENTICATE" => {
+                            if rest.ends_with(&fresh_xoauth2) {
+                                let _ = s.write_all(format!("{tag} OK AUTH\r\n").as_bytes());
+                            } else {
+                                // Send RFC 7628 "+ <base64>" error challenge and require client "\r\n" before NO.
+                                let _ = s.write_all(b"+ eyJzdGF0dXMiOiI0MDAifQ==\r\n");
+                                let mut cont_ack = String::new();
+                                if reader.read_line(&mut cont_ack).unwrap_or(0) > 0
+                                    && cont_ack == "\r\n"
+                                {
+                                    saw_continuation_ack_srv.store(true, Ordering::SeqCst);
+                                    let _ = s.write_all(
+                                        format!("{tag} NO [AUTHENTICATIONFAILED] expired\r\n")
+                                            .as_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                        "SELECT" => {
+                            let _ = s.write_all(
+                                format!(
+                                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 99] ok\r\n{tag} OK SELECT\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                        "UID" if rest.to_ascii_uppercase().starts_with("MOVE 42 ") => {
+                            let _ = s.write_all(format!("{tag} OK UID MOVE\r\n").as_bytes());
+                        }
+                        "LOGOUT" => {
+                            let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                            break;
+                        }
+                        _ => {
+                            let _ = s.write_all(format!("{tag} BAD unsupported\r\n").as_bytes());
+                        }
+                    }
+                }
+            }
+        });
+
+        let _loopback = LoopbackGuard::set(
+            json!({ "imapPort": imap_port, "tokenPort": tok_port, "nowMs": 60_000 }),
+        );
+
+        // CRLF folder_path must be rejected before sending any IMAP commands.
+        let crlf_fetch = fetch_source_raw(
+            &mut host,
+            &TransferFetchRequest {
+                account_id: "imap-oa".into(),
+                folder_path: "Bad\r\nFolder".into(),
+                uid: 43,
+                uid_validity: 99,
+                gmail_id: None,
+                max_bytes: 1024 * 1024,
+            },
+        );
+        assert!(matches!(crlf_fetch, Err(TransferFetchError::Failed { .. })));
+
+        let crlf_move = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "imap-oa".into(),
+                email_id: "m-crlf".into(),
+                folder_path: "Bad\r\nFolder".into(),
+                uid: 43,
+                uid_validity: 99,
+                gmail_id: None,
+                rfc_message_id: None,
+                source_key: "sk-crlf".into(),
+            },
+        );
+        assert!(matches!(
+            crlf_move,
+            TransferRemoveOutcome::NotRemoved { .. }
+        ));
+
+        let crlf_trash_move = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "imap-bad-trash".into(),
+                email_id: "m-bad-trash".into(),
+                folder_path: "INBOX".into(),
+                uid: 44,
+                uid_validity: 99,
+                gmail_id: None,
+                rfc_message_id: None,
+                source_key: "sk-bad-trash".into(),
+            },
+        );
+        assert!(matches!(
+            crlf_trash_move,
+            TransferRemoveOutcome::NotRemoved { .. }
+        ));
+
+        // XOAUTH2 "+ <base64>" continuation triggers "\r\n" -> A001 NO -> OAuth refresh -> UID MOVE.
+        let moved = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "imap-oa".into(),
+                email_id: "m1".into(),
+                folder_path: "INBOX".into(),
+                uid: 42,
+                uid_validity: 99,
+                gmail_id: None,
+                rfc_message_id: Some("<m1@imap.invalid>".into()),
+                source_key: "sk-imap-oa".into(),
+            },
+        );
+        assert!(
+            matches!(
+                moved,
+                TransferRemoveOutcome::Removed {
+                    cache_refresh_pending: false,
+                    ..
+                }
+            ),
+            "{moved:?}"
+        );
+        assert!(saw_continuation_ack.load(Ordering::SeqCst));
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (inbox_total, inbox_unread): (i64, i64) = db
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'imap-oa' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let (trash_total, trash_unread): (i64, i64) = db
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'imap-oa' AND path = 'Trash'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((inbox_total, inbox_unread), (0, 0));
+        assert_eq!((trash_total, trash_unread), (1, 1));
+
+        stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
+        tok_srv.join().unwrap();
+    }
+
+    const TEST_TLS_CA_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x82, 0x30, 0x82, 0x01, 0x28, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14,
+        0x3c, 0x4c, 0xae, 0x7a, 0xf4, 0x26, 0xe3, 0xb3, 0xb8, 0xd6, 0x66, 0x21, 0x71, 0x6e, 0x49,
+        0x8e, 0x73, 0x6c, 0x1a, 0x5d, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+        0x03, 0x02, 0x30, 0x1e, 0x31, 0x1c, 0x30, 0x1a, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x13,
+        0x4d, 0x6f, 0x72, 0x72, 0x6f, 0x77, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x52, 0x6f, 0x6f,
+        0x74, 0x20, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x30, 0x38, 0x31,
+        0x35, 0x31, 0x36, 0x32, 0x31, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x35, 0x30, 0x35, 0x32,
+        0x30, 0x31, 0x35, 0x31, 0x36, 0x32, 0x31, 0x5a, 0x30, 0x1e, 0x31, 0x1c, 0x30, 0x1a, 0x06,
+        0x03, 0x55, 0x04, 0x03, 0x0c, 0x13, 0x4d, 0x6f, 0x72, 0x72, 0x6f, 0x77, 0x20, 0x54, 0x65,
+        0x73, 0x74, 0x20, 0x52, 0x6f, 0x6f, 0x74, 0x20, 0x43, 0x41, 0x30, 0x59, 0x30, 0x13, 0x06,
+        0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xb8, 0x01, 0x4c, 0xed, 0xfc, 0x34, 0x5e, 0xee,
+        0x0f, 0x0c, 0xc5, 0xcb, 0x47, 0x7b, 0xa3, 0x38, 0x18, 0xf8, 0xe6, 0x95, 0xf7, 0xe1, 0x58,
+        0x03, 0xaf, 0x4f, 0x1b, 0xf6, 0x40, 0xc4, 0xfd, 0x0e, 0xbf, 0xb0, 0x4f, 0x0d, 0x04, 0x3f,
+        0x13, 0x79, 0x5d, 0xdd, 0x74, 0xbe, 0x85, 0x09, 0xd5, 0x9a, 0xc1, 0xeb, 0x29, 0xc6, 0xb0,
+        0xc5, 0x72, 0xdb, 0x2a, 0xce, 0x7b, 0x9c, 0x79, 0xe2, 0x83, 0x3a, 0xa3, 0x42, 0x30, 0x40,
+        0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01,
+        0x01, 0xff, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03,
+        0x02, 0x01, 0x06, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0x66,
+        0x66, 0xb3, 0x77, 0xa7, 0x83, 0x34, 0xdb, 0xd2, 0x4d, 0x61, 0x77, 0xb7, 0x61, 0x13, 0x1c,
+        0x92, 0x26, 0x74, 0x10, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03,
+        0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x21, 0x00, 0x98, 0x78, 0x82, 0xb8, 0x13, 0xda,
+        0x66, 0x06, 0xb9, 0x11, 0x0f, 0xc9, 0x3e, 0x5d, 0x66, 0x5a, 0xac, 0x9b, 0x61, 0x31, 0x52,
+        0x9a, 0x9f, 0xf0, 0x14, 0xe4, 0xdd, 0x40, 0xbf, 0x9e, 0x8d, 0xc5, 0x02, 0x20, 0x24, 0x33,
+        0x5f, 0x2a, 0x93, 0x05, 0xf6, 0x13, 0x25, 0xa5, 0xc8, 0xb0, 0x67, 0x6a, 0xd5, 0x5f, 0x40,
+        0xcd, 0x04, 0x4f, 0x67, 0xe0, 0xf3, 0xa1, 0x42, 0x69, 0xb6, 0xdc, 0x6a, 0xb8, 0xab, 0x40,
+    ];
+    const TEST_TLS_LEAF_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0xb7, 0x30, 0x82, 0x01, 0x5d, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14,
+        0x34, 0x43, 0x1c, 0x85, 0xfa, 0xa8, 0x48, 0x30, 0xe6, 0x1c, 0xe0, 0xc9, 0xdd, 0xd4, 0x44,
+        0x8b, 0x18, 0x19, 0x13, 0x85, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+        0x03, 0x02, 0x30, 0x1e, 0x31, 0x1c, 0x30, 0x1a, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x13,
+        0x4d, 0x6f, 0x72, 0x72, 0x6f, 0x77, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x52, 0x6f, 0x6f,
+        0x74, 0x20, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x30, 0x38, 0x31,
+        0x35, 0x31, 0x36, 0x32, 0x31, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x35, 0x30, 0x35, 0x32,
+        0x30, 0x31, 0x35, 0x31, 0x36, 0x32, 0x31, 0x5a, 0x30, 0x23, 0x31, 0x21, 0x30, 0x1f, 0x06,
+        0x03, 0x55, 0x04, 0x03, 0x0c, 0x18, 0x69, 0x6d, 0x61, 0x70, 0x2e, 0x73, 0x6f, 0x75, 0x72,
+        0x63, 0x65, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74, 0x65, 0x73, 0x74,
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xdb, 0x80, 0xa6,
+        0x56, 0x0b, 0x39, 0x3a, 0x1f, 0x1a, 0xd4, 0x88, 0x0a, 0xdc, 0x84, 0xb4, 0xea, 0xa4, 0x2a,
+        0x25, 0x39, 0xce, 0xc4, 0x3f, 0x1b, 0x6b, 0x46, 0x4c, 0x83, 0x84, 0x43, 0xba, 0x8e, 0x9b,
+        0x53, 0x92, 0x1c, 0x67, 0x49, 0x5c, 0xfd, 0x6c, 0x15, 0x1e, 0x40, 0x80, 0x1a, 0x0a, 0x0d,
+        0x35, 0x79, 0x08, 0x1a, 0xab, 0xd5, 0x4c, 0xff, 0x00, 0x26, 0xe8, 0x42, 0x8a, 0xa9, 0x27,
+        0x23, 0xa3, 0x72, 0x30, 0x70, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff,
+        0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04,
+        0x04, 0x03, 0x02, 0x07, 0x80, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30,
+        0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x3b, 0x06, 0x03,
+        0x55, 0x1d, 0x11, 0x04, 0x34, 0x30, 0x32, 0x82, 0x18, 0x69, 0x6d, 0x61, 0x70, 0x2e, 0x73,
+        0x6f, 0x75, 0x72, 0x63, 0x65, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74,
+        0x65, 0x73, 0x74, 0x82, 0x16, 0x69, 0x6d, 0x61, 0x70, 0x2e, 0x64, 0x65, 0x73, 0x74, 0x2e,
+        0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x30, 0x0a, 0x06,
+        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02,
+        0x20, 0x40, 0x71, 0x86, 0x4e, 0xdd, 0x52, 0x62, 0x60, 0xc3, 0xb3, 0xd1, 0x55, 0x24, 0x44,
+        0x34, 0x27, 0x0e, 0x13, 0xa8, 0xa8, 0x8c, 0x6f, 0x2e, 0x04, 0xe8, 0x7c, 0x1c, 0xff, 0xcf,
+        0xe0, 0x91, 0x1a, 0x02, 0x21, 0x00, 0xd8, 0xee, 0x9f, 0xaf, 0xd1, 0xf0, 0x32, 0x01, 0xc8,
+        0x5f, 0xa1, 0xef, 0x33, 0xf5, 0x8f, 0x40, 0xc5, 0xf4, 0x12, 0x40, 0xa5, 0xb8, 0x04, 0x39,
+        0x54, 0x93, 0xe4, 0x1b, 0x3f, 0x62, 0x8f, 0xa7,
+    ];
+    const TEST_TLS_KEY_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
+        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0xd8, 0x83, 0xf9, 0x75, 0x9b, 0x8d, 0xf0, 0x18, 0x48,
+        0xaf, 0x0a, 0x36, 0x39, 0xc0, 0x66, 0xa0, 0xa9, 0xb8, 0x9d, 0x26, 0xfd, 0xae, 0xb7, 0xb8,
+        0xb2, 0x54, 0xa8, 0x9e, 0xf3, 0x48, 0xc6, 0x85, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xdb,
+        0x80, 0xa6, 0x56, 0x0b, 0x39, 0x3a, 0x1f, 0x1a, 0xd4, 0x88, 0x0a, 0xdc, 0x84, 0xb4, 0xea,
+        0xa4, 0x2a, 0x25, 0x39, 0xce, 0xc4, 0x3f, 0x1b, 0x6b, 0x46, 0x4c, 0x83, 0x84, 0x43, 0xba,
+        0x8e, 0x9b, 0x53, 0x92, 0x1c, 0x67, 0x49, 0x5c, 0xfd, 0x6c, 0x15, 0x1e, 0x40, 0x80, 0x1a,
+        0x0a, 0x0d, 0x35, 0x79, 0x08, 0x1a, 0xab, 0xd5, 0x4c, 0xff, 0x00, 0x26, 0xe8, 0x42, 0x8a,
+        0xa9, 0x27, 0x23,
+    ];
+
+    #[test]
+    fn connect_cross_mailbox_imap_uses_verified_tls_and_rejects_mismatched_host_or_crlf() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::io::{BufRead as _, Write as _};
+
+        let ca_cert = CertificateDer::from(TEST_TLS_CA_DER.to_vec());
+        let leaf_cert = CertificateDer::from(TEST_TLS_LEAF_DER.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_TLS_KEY_DER.to_vec()));
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_cert], key)
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert).unwrap();
+        let cli_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let mut tls_conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                while tls_conn.is_handshaking() {
+                    if tls_conn.complete_io(&mut tcp).is_err() {
+                        break;
+                    }
+                }
+                if tls_conn.is_handshaking() {
+                    continue;
+                }
+                let mut stream = rustls::StreamOwned::new(tls_conn, tcp);
+                let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS MOVE] TLS ready\r\n");
+                let _ = stream.flush();
+                let mut reader = StdBufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 && line.contains("CAPABILITY") {
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"* CAPABILITY IMAP4rev1 UIDPLUS MOVE\r\nT1 OK CAPABILITY\r\n");
+                    let _ = reader.get_mut().flush();
+                }
+            }
+        });
+
+        let mut host = TestHost::new("cross-tls");
+        host.secrets.insert("acc-tls".into(), "pw-tls-1".into());
+        let _tls_guard = TlsOverrideGuard::set(port, cli_cfg);
+
+        // 1. Valid SAN host succeeds TLS handshake and encrypted IMAP exchange.
+        let mut sess = connect_cross_mailbox_imap(
+            &mut host,
+            &CrossMailboxImapRequest {
+                account_id: "acc-tls".into(),
+                username: "user@example.test".into(),
+                imap_host: "imap.source.example.test".into(),
+                imap_port: 993,
+                imap_tls: true,
+                auth_kind: "password".into(),
+                is_dest: false,
+                force_oauth_refresh: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(sess.credential, "pw-tls-1");
+        assert!(!sess.can_retry_oauth);
+        let mut reader = StdBufReader::new(&mut sess.stream);
+        let mut greeting = String::new();
+        reader.read_line(&mut greeting).unwrap();
+        assert!(greeting.starts_with("* OK [CAPABILITY"));
+        reader.get_mut().write_all(b"T1 CAPABILITY\r\n").unwrap();
+        reader.get_mut().flush().unwrap();
+        let mut cap_resp = String::new();
+        reader.read_line(&mut cap_resp).unwrap();
+        assert!(cap_resp.contains("UIDPLUS MOVE"));
+
+        // 2. Hostname mismatch fails TLS certificate verification immediately.
+        let bad_host = connect_cross_mailbox_imap(
+            &mut host,
+            &CrossMailboxImapRequest {
+                account_id: "acc-tls".into(),
+                username: "user@example.test".into(),
+                imap_host: "imap.wrong.example.test".into(),
+                imap_port: 993,
+                imap_tls: true,
+                auth_kind: "password".into(),
+                is_dest: true,
+                force_oauth_refresh: false,
+            },
+        );
+        assert!(matches!(
+            bad_host,
+            Err(CrossMailboxImapError { code: "PROVIDER_ERROR", ref message })
+                if message.contains("certificate verification failed")
+        ));
+
+        // 3. CRLF in username or host is rejected before any network I/O.
+        let bad_crlf = connect_cross_mailbox_imap(
+            &mut host,
+            &CrossMailboxImapRequest {
+                account_id: "acc-tls".into(),
+                username: "user\r\n@example.test".into(),
+                imap_host: "imap.source.example.test".into(),
+                imap_port: 993,
+                imap_tls: true,
+                auth_kind: "password".into(),
+                is_dest: false,
+                force_oauth_refresh: false,
+            },
+        );
+        assert!(matches!(
+            bad_crlf,
+            Err(CrossMailboxImapError { code: "auth", .. })
+        ));
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+    }
+}

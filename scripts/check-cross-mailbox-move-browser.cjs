@@ -63,49 +63,51 @@ const root = path.resolve(__dirname, ".."), output = process.env.MORROW_UI_OUTPU
     });
     const source = page.locator("button.message").first(); await source.focus();
     const open = async enabled => {
-      await page.evaluate(async enabled => { window.moveGate = enabled; await openLocalTransfer(state.emails, "copy"); }, enabled);
+      await page.evaluate(async enabled => { window.moveGate = enabled; await openLocalTransfer(state.emails, "move"); }, enabled);
       await page.locator("#local-transfer-account").selectOption("b");
       await page.waitForFunction(() => !localTransfer.loading && !localTransfer.moveLoading && localTransfer.moveCapabilityFolder === "Archive");
     };
     await open(false);
+    assert.equal(await page.locator("#local-transfer-mode").inputValue(), "move");
     assert.equal(await page.locator('#local-transfer-mode option[value="move"]').isDisabled(), true);
+    assert.equal(await page.locator('#local-transfer-mode option[value="copy"]').isDisabled(), false);
     assert.match(await page.locator("#local-transfer-move-capability").textContent(), /unavailable under this synthetic disabled policy/);
+    assert.equal(await page.locator("#local-transfer-ok").isEnabled(), false);
+    await page.locator("#local-transfer-mode").selectOption("copy");
     assert.equal(await page.locator("#local-transfer-ok").isEnabled(), true);
     await page.locator("#local-transfer-cancel").click();
     await page.waitForFunction(() => !document.getElementById("local-transfer").open);
     assert.equal(await source.evaluate(node => document.activeElement === node), true);
     await open(true);
-    await page.locator("#local-transfer-mode").selectOption("move");
     await page.waitForFunction(() => !localTransfer.moveLoading && !document.getElementById("local-transfer-ok").disabled);
-    assert.equal(await page.locator("#local-transfer-ok").textContent(), "Copy, then review Gmail Trash");
+    assert.equal(await page.locator("#local-transfer-mode").inputValue(), "move");
+    assert.equal(await page.locator("#local-transfer-ok").textContent(), "Move");
     await page.locator("#local-transfer-ok").click();
-    await page.waitForFunction(() => document.getElementById("confirm").open && document.getElementById("confirm-ok").textContent === "Copy messages");
+    await page.waitForFunction(() => document.getElementById("confirm").open && document.getElementById("confirm-ok").textContent === "Move messages");
+    assert.equal(await page.evaluate(() => calls.filter(row => row.params.action === "copy").length), 0);
     assert.equal(await page.evaluate(() => calls.filter(row => row.params.action === "move").length), 0);
-    await page.locator("#confirm-ok").press("Enter");
-    await page.waitForFunction(() => document.getElementById("confirm").open && document.getElementById("confirm-ok").textContent === "Move Gmail originals to Trash");
-    assert.equal(await page.evaluate(() => calls.filter(row => row.params.action === "copy").length), 2);
-    assert.equal(await page.evaluate(() => calls.filter(row => row.params.action === "move").length), 0);
-    assert.match(await page.locator("#confirm-body").textContent(), /separate source action.*across all their labels.*not atomic.*No Undo/);
+    assert.match(await page.locator("#confirm-body").textContent(), /only the current Gmail source label is removed.*All Mail stay intact.*Not atomic; no Undo/);
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 960 });
       for (const theme of ["light", "dark"]) {
         await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
         assert.equal(await page.locator("#confirm").evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
-        await page.screenshot({ path: path.join(output, `separate-trash-review-${width}-${theme}.png`) });
+        await page.screenshot({ path: path.join(output, `single-move-review-${width}-${theme}.png`) });
       }
     }
     await page.locator("#confirm-cancel").press("Enter");
-    await page.waitForFunction(() => document.getElementById("local-transfer-status").textContent.includes("sources were retained"));
-    await page.waitForFunction(() => document.activeElement === document.getElementById("local-transfer-cancel"));
+    await page.waitForFunction(() => document.getElementById("local-transfer-status").textContent.includes("Move cancelled"));
+    await page.waitForFunction(() => document.activeElement === document.getElementById("local-transfer-ok"));
+    assert.equal(await page.evaluate(() => calls.filter(row => row.params.action === "copy").length), 0);
     assert.equal(await page.evaluate(() => calls.filter(row => row.params.action === "move").length), 0);
     await page.locator("#local-transfer-cancel").click();
     await page.waitForFunction(() => !document.getElementById("local-transfer").open);
     // Stop revokes the source ticket while the first source request is still awaiting its response.
-    await open(true); await page.locator("#local-transfer-mode").selectOption("move");
+    await open(true);
     await page.waitForFunction(() => !localTransfer.moveLoading && !document.getElementById("local-transfer-ok").disabled);
     await page.evaluate(() => { window.holdMove = true; window.moveStatus = "source_retained"; });
-    await page.locator("#local-transfer-ok").click(); await page.locator("#confirm-ok").click();
-    await page.waitForFunction(() => document.getElementById("confirm-ok").textContent === "Move Gmail originals to Trash");
+    await page.locator("#local-transfer-ok").click();
+    await page.waitForFunction(() => document.getElementById("confirm").open && document.getElementById("confirm-ok").textContent === "Move messages");
     await page.locator("#confirm-ok").click(); await page.waitForFunction(() => typeof window.releaseMove === "function");
     const beforeStop = await page.evaluate(() => calls.filter(row => row.channel === "mail:crossMailboxMove" && row.params.action === "cancelReview").length);
     await page.locator("#local-transfer-cancel").click();
@@ -114,11 +116,11 @@ const root = path.resolve(__dirname, ".."), output = process.env.MORROW_UI_OUTPU
     assert.equal(await page.evaluate(() => calls.filter(row => row.params.action === "move").length), 1);
     await page.locator("#local-transfer-cancel").click(); await page.waitForFunction(() => !document.getElementById("local-transfer").open);
     // The real window-close listener dispatches revocation before a waiting source response settles.
-    await open(true); await page.locator("#local-transfer-mode").selectOption("move");
+    await open(true);
     await page.waitForFunction(() => !localTransfer.moveLoading && !document.getElementById("local-transfer-ok").disabled);
     await page.evaluate(() => { window.holdMove = true; window.moveStatus = "source_retained"; });
-    await page.locator("#local-transfer-ok").click(); await page.locator("#confirm-ok").click();
-    await page.waitForFunction(() => document.getElementById("confirm-ok").textContent === "Move Gmail originals to Trash");
+    await page.locator("#local-transfer-ok").click();
+    await page.waitForFunction(() => document.getElementById("confirm").open && document.getElementById("confirm-ok").textContent === "Move messages");
     await page.locator("#confirm-ok").click(); await page.waitForFunction(() => typeof window.releaseMove === "function");
     const beforeClose = await page.evaluate(() => calls.filter(row => row.channel === "mail:crossMailboxMove" && row.params.action === "cancelReview").length);
     const attemptsBeforeClose = await page.evaluate(() => calls.filter(row => row.params.action === "move").length);
@@ -128,11 +130,11 @@ const root = path.resolve(__dirname, ".."), output = process.env.MORROW_UI_OUTPU
     assert.equal(await page.evaluate(() => calls.filter(row => row.params.action === "move").length), attemptsBeforeClose);
     await page.locator("#local-transfer-cancel").click(); await page.waitForFunction(() => !document.getElementById("local-transfer").open);
     // An uncertain source result is displayed honestly and cannot be resubmitted.
-    await open(true); await page.locator("#local-transfer-mode").selectOption("move");
+    await open(true);
     await page.waitForFunction(() => !localTransfer.moveLoading && !document.getElementById("local-transfer-ok").disabled);
     await page.evaluate(() => { window.holdMove = false; window.moveStatus = "unknown"; });
-    await page.locator("#local-transfer-ok").click(); await page.locator("#confirm-ok").click();
-    await page.waitForFunction(() => document.getElementById("confirm-ok").textContent === "Move Gmail originals to Trash");
+    await page.locator("#local-transfer-ok").click();
+    await page.waitForFunction(() => document.getElementById("confirm").open && document.getElementById("confirm-ok").textContent === "Move messages");
     await page.locator("#confirm-ok").click(); await page.waitForFunction(() => !localTransfer.running);
     assert.match(await page.locator("#local-transfer-status").textContent(), /uncertain.*No automatic retry or Undo/);
     const attempts = await page.evaluate(() => calls.filter(row => row.params.action === "move").length);
@@ -140,9 +142,9 @@ const root = path.resolve(__dirname, ".."), output = process.env.MORROW_UI_OUTPU
     await page.locator("#local-transfer-cancel").click(); await page.waitForFunction(() => !document.getElementById("local-transfer").open);
     await page.evaluate(() => showFeatures());
     const feature = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Cross-mailbox Gmail Move", exact: true }) });
-    await feature.scrollIntoViewIfNeeded(); assert.match(await feature.textContent(), /Gmail API sources only.*separate explicit source Trash review.*Copy confirmation never authorizes source Trash/);
+    await feature.scrollIntoViewIfNeeded(); assert.match(await feature.textContent(), /Sticky default Move.*single explicit Move confirmation.*single-label removal/);
     await page.screenshot({ path: path.join(output, "gmail-move-feature-narrow-dark.png") });
     assert.deepEqual(errors, []);
-    console.log("cross-mailbox-move-browser-ok: disabled-policy negative, eligible Gmail-source flow, separate Copy/Trash confirmations, keyboard/focus, Stop/window-close revocation while pending, uncertain no replay, 390/1440 light/dark, rendered enabled Features; synthetic only");
+    console.log("cross-mailbox-move-browser-ok: disabled-policy negative, eligible Gmail-source flow, single Move confirmation, keyboard/focus, Stop/window-close revocation while pending, uncertain no replay, 390/1440 light/dark, rendered enabled Features; synthetic only");
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
