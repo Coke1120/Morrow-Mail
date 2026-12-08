@@ -1,5 +1,7 @@
 # Verified cross-mailbox Copy, before Move
 
+> **Updated (2026-12-08)**: See [2026-12-08-cross-mailbox-remote-move.md](2026-12-08-cross-mailbox-remote-move.md) for Sticky default `Move` modal behavior, Gmail single-label removal (preserving `All Mail` and other labels), IMAP `RFC 6851 UID MOVE`, and frontend IPC chunking under `4096` bytes. All destination-first upload, complete readback verification, and non-replayable recovery guarantees below remain in full force.
+
 Copy is a distinct first-party reviewed operation. It does not use SMTP,
 Gmail draft upload, Graph within-mailbox copy or source deletion. Existing Local
 Folders Copy/Move keeps its existing independent implementation. Remote Move
