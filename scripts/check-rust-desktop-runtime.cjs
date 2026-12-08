@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
@@ -170,9 +171,7 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
 
 async function main() {
   const smokeReadOnlyOnly = process.argv.includes("--smoke-readonly-only");
-  const target = path.join(crate, "target");
-  fs.mkdirSync(target, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(target, "desktop-parity-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-desktop-parity-"));
   process.env.MORROW_USER_DATA = dir;
   try {
     const parityExe = buildParityBinary();
