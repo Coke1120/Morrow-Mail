@@ -11,9 +11,9 @@ use crate::storage::{
     account_by_email, account_by_id, account_view, account_views, bare_address,
     cleanup_submitted_draft, fail, fail_redacted, fail_send, fail_with, file_sent_message_locally,
     folders_for, gmail_migration_blockers, list_from_cache, now_iso_utc, now_ms, ok, open_mail_db,
-    random_hex, record_unknown_delivery_recovery, set_auth_error, upsert_account_and_folders,
-    upsert_synced_messages_batch, validate_outgoing_from, AccountRecord, FolderSpec, OutboxJournal,
-    OutboxState, SentMessageLocal, SyncedMessage, UpsertAccountInput,
+    random_hex, reconcile_gmail_folder_sync, record_unknown_delivery_recovery, set_auth_error,
+    set_folder_provider_id, upsert_account_and_folders, validate_outgoing_from, AccountRecord,
+    FolderSpec, OutboxJournal, OutboxState, SentMessageLocal, SyncedMessage, UpsertAccountInput,
 };
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -27,7 +27,7 @@ use morrow_mail_client::oauth_flow::{
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -2222,6 +2222,26 @@ struct OwnedSyncedRow {
     unread: bool,
 }
 
+fn gmail_system_label_for_well_known(well_known: Option<&str>) -> Option<&'static str> {
+    match well_known
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "inbox" => Some("INBOX"),
+        "sentitems" | "sent" => Some("SENT"),
+        "drafts" => Some("DRAFT"),
+        "deleteditems" | "trash" => Some("TRASH"),
+        "junkemail" | "spam" => Some("SPAM"),
+        _ => None,
+    }
+}
+
+fn is_gmail_system_label_id(id: &str) -> bool {
+    matches!(id, "INBOX" | "SENT" | "DRAFT" | "TRASH" | "SPAM")
+}
+
 fn sync_gmail_folder(
     host: &mut dyn SpokeHost,
     db: &mut rusqlite::Connection,
@@ -2256,121 +2276,233 @@ fn sync_gmail_folder(
     } else {
         "https://gmail.googleapis.com/gmail/v1/users/me".to_owned()
     };
-    let label_id = folders_for(db, &account.id)
+    let folder = folders_for(db, &account.id)
         .into_iter()
-        .find(|f| f.path == folder_id)
-        .and_then(|f| f.provider_id)
-        .unwrap_or_else(|| folder_id.to_owned());
-
-    let list_url = format!("{base}/messages?labelIds={label_id}&maxResults=25");
-    let details: Vec<(String, Value)> = session.block_on(async {
-        let client = session.client();
-        let resp = client
-            .get(&list_url)
-            .bearer_auth(&blob.access_token)
-            .send()
-            .await
-            .map_err(|_| "Gmail network sync failed.".to_owned())?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "Gmail sync failed (HTTP {}).",
-                resp.status().as_u16()
-            ));
-        }
-        let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
-            .await
-            .map_err(|_| "Gmail message list response exceeded size limit.".to_owned())?;
-        let list_json = serde_json::from_str::<Value>(&txt)
-            .map_err(|_| "Gmail returned invalid message list JSON.".to_owned())?;
-        let msgs = list_json["messages"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut fetched = Vec::with_capacity(msgs.len());
-        for item in msgs {
-            let Some(gid) = item["id"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let detail_url = format!("{base}/messages/{gid}?format=metadata");
-            let Ok(resp) = client
-                .get(&detail_url)
+        .find(|f| f.path == folder_id);
+    let is_all_mail = folder.as_ref().is_some_and(|f| {
+        f.well_known.as_deref() == Some("all")
+            || f.provider_id.as_deref() == Some("__gmail_all__")
+    });
+    let mut resolved_from_labels = false;
+    let label_id = if is_all_mail {
+        "__gmail_all__".to_owned()
+    } else if let Some(pid) = folder
+        .as_ref()
+        .and_then(|f| f.provider_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        pid.to_owned()
+    } else if let Some(sys) = folder
+        .as_ref()
+        .and_then(|f| gmail_system_label_for_well_known(f.well_known.as_deref()))
+    {
+        sys.to_owned()
+    } else if folder.is_none() && is_gmail_system_label_id(folder_id) {
+        folder_id.to_owned()
+    } else if folder.is_some() {
+        let labels_url = format!("{base}/labels");
+        let resolved = session.block_on(async {
+            let client = session.client();
+            let resp = client
+                .get(&labels_url)
                 .bearer_auth(&blob.access_token)
                 .send()
                 .await
-            else {
-                continue;
-            };
+                .map_err(|_| "Gmail label lookup failed.".to_owned())?;
             if !resp.status().is_success() {
-                continue;
+                return Err(format!(
+                    "Gmail label lookup failed (HTTP {}).",
+                    resp.status().as_u16()
+                ));
             }
-            let Ok(txt) = read_bounded_text(resp, MAX_HTTP_BODY_BYTES).await else {
-                continue;
-            };
-            if let Ok(detail) = serde_json::from_str::<Value>(&txt) {
-                fetched.push((gid.to_owned(), detail));
+            let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
+                .await
+                .map_err(|_| "Gmail label list exceeded size limit.".to_owned())?;
+            let labels_json = serde_json::from_str::<Value>(&txt)
+                .map_err(|_| "Gmail returned invalid label list JSON.".to_owned())?;
+            let arr = labels_json["labels"]
+                .as_array()
+                .ok_or_else(|| "Gmail label list was missing.".to_owned())?;
+            let exact: Vec<String> = arr
+                .iter()
+                .filter(|item| item["name"].as_str() == Some(folder_id))
+                .filter_map(|item| item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_owned)
+                .collect();
+            if exact.len() == 1 {
+                return Ok(exact.into_iter().next().unwrap());
             }
+            let ci: Vec<String> = arr
+                .iter()
+                .filter(|item| {
+                    item["name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(folder_id))
+                })
+                .filter_map(|item| item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_owned)
+                .collect();
+            if ci.len() == 1 {
+                return Ok(ci.into_iter().next().unwrap());
+            }
+            Err("This cached folder is not available from Gmail. Refresh the folder list; cached mail was retained.".to_owned())
+        })?;
+        resolved_from_labels = true;
+        resolved
+    } else {
+        return Err("This cached folder is not available from Gmail. Refresh the folder list; cached mail was retained.".to_owned());
+    };
+    if resolved_from_labels {
+        set_folder_provider_id(db, &account.id, folder_id, &label_id);
+    }
+
+    let list_url = {
+        let mut url = Url::parse(&format!("{base}/messages"))
+            .map_err(|_| "Invalid Gmail sync URL.".to_owned())?;
+        let mut qp = url.query_pairs_mut();
+        if !is_all_mail {
+            qp.append_pair("labelIds", &label_id);
         }
-        Ok(fetched)
-    })?;
+        qp.append_pair("maxResults", "25");
+        drop(qp);
+        url.to_string()
+    };
+    let (listed_gids, has_next_page, details): (HashSet<String>, bool, Vec<(String, Value)>) =
+        session.block_on(async {
+            let client = session.client();
+            let resp = client
+                .get(&list_url)
+                .bearer_auth(&blob.access_token)
+                .send()
+                .await
+                .map_err(|_| "Gmail network sync failed.".to_owned())?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Gmail sync failed (HTTP {}).",
+                    resp.status().as_u16()
+                ));
+            }
+            let txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
+                .await
+                .map_err(|_| "Gmail message list response exceeded size limit.".to_owned())?;
+            let list_json = serde_json::from_str::<Value>(&txt)
+                .map_err(|_| "Gmail returned invalid message list JSON.".to_owned())?;
+            let has_next_page = list_json["nextPageToken"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+            let msgs = list_json["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut listed_gids = HashSet::with_capacity(msgs.len());
+            let mut fetched = Vec::with_capacity(msgs.len());
+            for item in msgs {
+                let Some(gid) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                listed_gids.insert(gid.to_owned());
+                let detail_url = format!("{base}/messages/{gid}?format=metadata");
+                let Ok(resp) = client
+                    .get(&detail_url)
+                    .bearer_auth(&blob.access_token)
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let Ok(txt) = read_bounded_text(resp, MAX_HTTP_BODY_BYTES).await else {
+                    continue;
+                };
+                if let Ok(detail) = serde_json::from_str::<Value>(&txt) {
+                    fetched.push((gid.to_owned(), detail));
+                }
+            }
+            Ok((listed_gids, has_next_page, fetched))
+        })?;
 
     let uid_validity = account.gmail_generation.unwrap_or(1);
-    let rows: Vec<OwnedSyncedRow> = details
-        .into_iter()
-        .map(|(gid, detail)| {
-            let headers = detail["payload"]["headers"].as_array();
-            let header = |name: &str| -> String {
-                headers
-                    .and_then(|arr| {
-                        arr.iter().find(|h| {
-                            h["name"]
-                                .as_str()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                        })
-                    })
-                    .and_then(|h| h["value"].as_str())
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            let subject = header("Subject");
-            let from_addr = header("From");
-            let to_addr = header("To");
-            let rfc_id = header("Message-ID");
-            let snippet = detail["snippet"].as_str().unwrap_or("").to_owned();
-            let thread_id = detail["threadId"].as_str().unwrap_or(&gid).to_owned();
-            let ts = detail["internalDate"]
-                .as_str()
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or_else(|| effective_now_ms(&overrides));
-            let unread = detail["labelIds"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|l| l.as_str() == Some("UNREAD")));
-            let bare_from = bare_address(&from_addr);
-            let to_json = serde_json::to_string(&if to_addr.is_empty() {
-                Vec::<String>::new()
+    let mut rows: Vec<OwnedSyncedRow> = Vec::with_capacity(details.len());
+    let mut excluded_gids: Vec<String> = Vec::new();
+    let mut label_updates: Vec<(String, String)> = Vec::with_capacity(details.len());
+    for (gid, detail) in details {
+        let detail_labels: Option<Vec<String>> = detail["labelIds"].as_array().map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+        if let Some(ref labels) = detail_labels {
+            label_updates.push((gid.clone(), json!(labels).to_string()));
+            let has_trash_or_spam = labels.iter().any(|l| l == "TRASH" || l == "SPAM");
+            let belongs = if is_all_mail {
+                !has_trash_or_spam
+            } else if label_id == "TRASH" || label_id == "SPAM" {
+                labels.iter().any(|l| l == &label_id)
             } else {
-                vec![to_addr]
-            })
-            .unwrap_or_else(|_| "[]".into());
-            let date_iso = now_iso_utc(ts);
-            let row_id = format!("{}:{gid}", account.id);
-            OwnedSyncedRow {
-                id: row_id,
-                gid,
-                uid: ts.abs() % 1_000_000_000,
-                uid_validity,
-                thread_id,
-                rfc_id: (!rfc_id.is_empty()).then_some(rfc_id),
-                subject,
-                snippet,
-                from_addr,
-                bare_from,
-                to_json,
-                date_iso,
-                list_sort_ts: ts,
-                unread,
+                labels.iter().any(|l| l == &label_id) && !has_trash_or_spam
+            };
+            if !belongs {
+                excluded_gids.push(gid);
+                continue;
             }
+        }
+        let headers = detail["payload"]["headers"].as_array();
+        let header = |name: &str| -> String {
+            headers
+                .and_then(|arr| {
+                    arr.iter().find(|h| {
+                        h["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    })
+                })
+                .and_then(|h| h["value"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let subject = header("Subject");
+        let from_addr = header("From");
+        let to_addr = header("To");
+        let rfc_id = header("Message-ID");
+        let snippet = detail["snippet"].as_str().unwrap_or("").to_owned();
+        let thread_id = detail["threadId"].as_str().unwrap_or(&gid).to_owned();
+        let ts = detail["internalDate"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or_else(|| effective_now_ms(&overrides));
+        let unread = detail_labels
+            .as_ref()
+            .is_some_and(|arr| arr.iter().any(|l| l == "UNREAD"));
+        let bare_from = bare_address(&from_addr);
+        let to_json = serde_json::to_string(&if to_addr.is_empty() {
+            Vec::<String>::new()
+        } else {
+            vec![to_addr]
         })
-        .collect();
+        .unwrap_or_else(|_| "[]".into());
+        let date_iso = now_iso_utc(ts);
+        let row_id = format!("{}:{gid}", account.id);
+        rows.push(OwnedSyncedRow {
+            id: row_id,
+            gid,
+            uid: ts.abs() % 1_000_000_000,
+            uid_validity,
+            thread_id,
+            rfc_id: (!rfc_id.is_empty()).then_some(rfc_id),
+            subject,
+            snippet,
+            from_addr,
+            bare_from,
+            to_json,
+            date_iso,
+            list_sort_ts: ts,
+            unread,
+        });
+    }
 
     let batch: Vec<SyncedMessage<'_>> = rows
         .iter()
@@ -2396,8 +2528,19 @@ fn sync_gmail_folder(
         })
         .collect();
 
-    upsert_synced_messages_batch(db, &batch)
-        .map_err(|_| "Could not persist synced messages.".to_owned())?;
+    reconcile_gmail_folder_sync(
+        db,
+        &account.id,
+        folder_id,
+        &label_id,
+        is_all_mail,
+        !has_next_page,
+        &listed_gids,
+        &excluded_gids,
+        &label_updates,
+        &batch,
+    )
+    .map_err(|_| "Could not persist synced messages.".to_owned())?;
     Ok(())
 }
 

@@ -1082,16 +1082,129 @@ pub fn handle_modify_message_labels(
     let result = res
         .body
         .unwrap_or_else(|| json!({ "messageId": provider_id, "labelIds": [] }));
+    let result_labels: Option<Vec<String>> = result
+        .get("labelIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
     if table_exists(&conn, "gmail_messages") {
         let labels_json = result.get("labelIds").unwrap_or(&json!([])).to_string();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO gmail_messages (account_id, provider_id, labels_json) VALUES (?1, ?2, ?3)",
-            params![account.id, provider_id, labels_json],
-        );
+        let updated = conn
+            .execute(
+                "UPDATE gmail_messages SET labels_json = ?3 WHERE account_id = ?1 AND provider_id = ?2",
+                params![account.id, provider_id, labels_json],
+            )
+            .unwrap_or(0);
+        if updated == 0 {
+            if column_exists(&conn, "gmail_messages", "local_uid") {
+                let next_uid: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(local_uid), 0) + 1 FROM gmail_messages WHERE account_id = ?1",
+                        [&account.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                let _ = conn.execute(
+                    "INSERT INTO gmail_messages (account_id, provider_id, local_uid, labels_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![account.id, provider_id, next_uid, labels_json],
+                );
+            } else {
+                let _ = conn.execute(
+                    "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES (?1, ?2, ?3)",
+                    params![account.id, provider_id, labels_json],
+                );
+            }
+        }
+    }
+
+    let mut affected_folders: Vec<String> = vec![msg.folder_path.clone()];
+    if let Some(ref labels) = result_labels {
+        let new_labels: HashSet<&str> = labels.iter().map(String::as_str).collect();
+        let is_trashed_or_spam = new_labels.contains("TRASH") || new_labels.contains("SPAM");
+        let requested_remove: HashSet<String> = remove_labels
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let folders = load_folders(&conn, &account.id).unwrap_or_default();
+        let mut by_path: HashMap<String, &FolderRow> = HashMap::new();
+        for f in &folders {
+            by_path.insert(f.path.clone(), f);
+            let pid = f.provider_id.trim();
+            if (!pid.is_empty() && new_labels.contains(pid))
+                || requested_remove.contains(pid)
+                || requested_remove.contains(&f.path)
+            {
+                if !affected_folders.contains(&f.path) {
+                    affected_folders.push(f.path.clone());
+                }
+            }
+        }
+        let has_gmail_col = column_exists(&conn, "messages", "gmail_id");
+        let has_pending_col = column_exists(&conn, "messages", "draft_pending");
+        let not_pending = if has_pending_col {
+            "COALESCE(draft_pending, 0) = 0"
+        } else {
+            "1 = 1"
+        };
+        let query_sql = if has_gmail_col && !msg.gmail_id.is_empty() {
+            format!(
+                "SELECT id, folder_path FROM messages WHERE account_id = ?1 AND (gmail_id = ?2 OR id = ?3) AND {not_pending}"
+            )
+        } else {
+            format!(
+                "SELECT id, folder_path FROM messages WHERE account_id = ?1 AND id = ?3 AND {not_pending}"
+            )
+        };
+        let candidate_rows: Vec<(String, String)> = conn
+            .prepare(&query_sql)
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![account.id, provider_id, msg.id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        for (row_id, row_fp) in candidate_rows {
+            let folder_opt = by_path.get(&row_fp).copied();
+            let should_remove = if let Some(f) = folder_opt {
+                let pid = f.provider_id.trim();
+                let is_all = f.well_known.eq_ignore_ascii_case("all") || pid == "__gmail_all__";
+                if is_all {
+                    is_trashed_or_spam
+                } else if !pid.is_empty() {
+                    if pid == "TRASH" || pid == "SPAM" {
+                        !new_labels.contains(pid)
+                    } else {
+                        !new_labels.contains(pid) || is_trashed_or_spam
+                    }
+                } else {
+                    requested_remove.contains(&row_fp)
+                }
+            } else {
+                requested_remove.contains(&row_fp)
+            };
+            if should_remove {
+                let _ = conn.execute("DELETE FROM messages WHERE id = ?1", [row_id]);
+                if !affected_folders.contains(&row_fp) {
+                    affected_folders.push(row_fp);
+                }
+            }
+        }
     }
     emit(
         "mail:emailsUpdated",
-        json!({ "accountId": account.id, "folderId": msg.folder_path }),
+        json!({ "accountId": account.id, "folderId": msg.folder_path, "folderIds": affected_folders }),
     );
     Ok(result)
 }

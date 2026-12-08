@@ -32,6 +32,7 @@ pub(crate) fn should_sync_after_spoke(channel: &str) -> bool {
             | "mail:delete"
             | "mail:deleteBatch"
             | "mail:threadTrash"
+            | "mail:modifyMessageLabels"
     )
 }
 
@@ -100,7 +101,7 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                 let _ = index_message_ids(&mut conn, &[sent_id.to_owned()]);
             }
         }
-        "mail:delete" | "mail:deleteBatch" | "mail:threadTrash" => {
+        "mail:delete" | "mail:deleteBatch" | "mail:threadTrash" | "mail:modifyMessageLabels" => {
             let mut ids = Vec::new();
             collect_payload_ids(payload, &mut ids);
             if !ids.is_empty() {
