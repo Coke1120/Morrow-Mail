@@ -33,6 +33,7 @@ pub(crate) fn should_sync_after_spoke(channel: &str) -> bool {
             | "mail:deleteBatch"
             | "mail:threadTrash"
             | "mail:modifyMessageLabels"
+            | "mail:transferToLocal"
     )
 }
 
@@ -43,6 +44,9 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
     reply: &Value,
 ) {
     if !should_sync_after_spoke(channel) || reply["value"]["success"] != true {
+        return;
+    }
+    if channel == "mail:transferToLocal" && reply["value"]["data"]["status"] != "moved" {
         return;
     }
     if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
@@ -101,7 +105,11 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                 let _ = index_message_ids(&mut conn, &[sent_id.to_owned()]);
             }
         }
-        "mail:delete" | "mail:deleteBatch" | "mail:threadTrash" | "mail:modifyMessageLabels" => {
+        "mail:delete"
+        | "mail:deleteBatch"
+        | "mail:threadTrash"
+        | "mail:modifyMessageLabels"
+        | "mail:transferToLocal" => {
             let mut ids = Vec::new();
             collect_payload_ids(payload, &mut ids);
             if !ids.is_empty() {
