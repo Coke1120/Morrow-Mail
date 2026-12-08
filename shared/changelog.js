@@ -7,6 +7,11 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.1.4": [
+      "Add local Favorites folder pinning above All Account Mail, batch pasted-recipient review before adding to To/Cc/Bcc in Compose, and quick title/location search within the loaded Calendar month.",
+      "Deliver cross-mailbox copy and move across Gmail, IMAP, and Local Folders with sticky Move/Copy selection, external TLS IMAP transport, RFC 6851 UID MOVE, and single-label Gmail unlabeling without trashing All Mail.",
+      "Restore mailbox account metadata, folder counts, virtual folders, native IMAP CREATE/RENAME, and isolated Gmail label sync and modification.",
+    ],
     "2.1.3": [
       "Significantly speed up local mail search, filtering, and recipient autocomplete with async SQLite query cancellation, incremental full-text search catch-up, match previews, and accelerated Sender History, Local Folders, Timeline, and Agent contact lookups.",
       "Keep sidebar folder and label filtering, picker dialogs, mail-list paging, and Reader, Compose, and PDF text find smooth without unnecessary background refreshes.",
