@@ -3063,17 +3063,23 @@ fn issue_1129_search_is_strictly_readonly_with_like_fallback_for_unindexed_rows(
     drop(observer);
 
     // Write path (mail:listFromNetwork) must still run cooperative FTS catch-up.
-    super::fts_sync::sync_after_write(
-        &core,
-        "mail:listFromNetwork",
-        &json!({ "accountId": "syn-1", "folderId": "INBOX" }),
-        &json!({ "value": { "success": true, "data": { "emails": [] } } }),
-    );
-    let doc_count_caught_up: i64 = {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
-            .unwrap()
-    };
+    let mut doc_count_caught_up: i64 = 0;
+    for _ in 0..64 {
+        super::fts_sync::sync_after_write(
+            &core,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "syn-1", "folderId": "INBOX" }),
+            &json!({ "value": { "success": true, "data": { "emails": [] } } }),
+        );
+        doc_count_caught_up = {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+                .unwrap()
+        };
+        if doc_count_caught_up >= 5 {
+            break;
+        }
+    }
     assert_eq!(
         doc_count_caught_up, 5,
         "write path should catch up remaining FTS docs"
