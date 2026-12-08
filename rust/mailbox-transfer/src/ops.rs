@@ -30,6 +30,33 @@ const MAX_COPY_BATCH_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const REVIEW_TTL_SECS: u64 = 120;
 const LABEL_GRACE_MS: i64 = 30_000;
+const GMAIL_DEFAULT_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+const GRAPH_DEFAULT_API_BASE: &str = "https://graph.microsoft.com/v1.0";
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestLoopbackEndpoints {
+    gmail_port: Option<u16>,
+    graph_port: Option<u16>,
+    api_port: Option<u16>,
+    folder_grace_ms: Option<i64>,
+}
+
+impl TestLoopbackEndpoints {
+    fn from_env() -> Self {
+        let Ok(raw) = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON") else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+}
+
+fn effective_label_grace_ms() -> i64 {
+    TestLoopbackEndpoints::from_env()
+        .folder_grace_ms
+        .map(|ms| ms.clamp(10, 60_000))
+        .unwrap_or(LABEL_GRACE_MS)
+}
 
 #[derive(Debug, Clone)]
 pub struct OpError {
@@ -110,7 +137,10 @@ struct MoveReviewTicket {
 struct FolderReviewTicket {
     id: String,
     account_id: String,
+    intent: String,
     folder_id: String,
+    provider_id: String,
+    folder_name: String,
     expected_epoch: i64,
     created_at_secs: u64,
 }
@@ -125,6 +155,11 @@ struct ProfileReviews {
 fn review_store() -> &'static Mutex<HashMap<PathBuf, ProfileReviews>> {
     static STORE: OnceLock<Mutex<HashMap<PathBuf, ProfileReviews>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn recovered_folder_profiles() -> &'static Mutex<HashSet<PathBuf>> {
+    static RECOVERED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    RECOVERED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn now_secs() -> u64 {
@@ -517,6 +552,198 @@ fn http_json(method: &str, url: &str, token: &str, payload: Option<&Value>) -> H
     })
 }
 
+fn resolve_provider_base(provider: &str, secret: &ProviderSecret) -> Result<String, OpError> {
+    if let Some(raw) = secret
+        .api_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let base = allowed_api_origin(raw)?;
+        if provider == "google" && base == "https://gmail.googleapis.com/gmail/v1" {
+            return Ok(GMAIL_DEFAULT_API_BASE.to_string());
+        }
+        return Ok(base.to_string());
+    }
+    let overrides = TestLoopbackEndpoints::from_env();
+    if provider == "google" {
+        if let Some(port) = overrides.gmail_port.or(overrides.api_port) {
+            return Ok(format!("http://127.0.0.1:{port}/gmail/v1/users/me"));
+        }
+        return Ok(GMAIL_DEFAULT_API_BASE.to_string());
+    }
+    if let Some(port) = overrides.graph_port.or(overrides.api_port) {
+        return Ok(format!("http://127.0.0.1:{port}/v1.0"));
+    }
+    Ok(GRAPH_DEFAULT_API_BASE.to_string())
+}
+
+fn extract_folders_array(body: Option<&Value>) -> Option<&Vec<Value>> {
+    body.and_then(|b| {
+        b.get("folders")
+            .or_else(|| b.get("labels"))
+            .or_else(|| b.get("value"))
+    })
+    .and_then(Value::as_array)
+}
+
+fn is_editable_provider_folder(folder: &Value, provider: &str) -> bool {
+    let is_system = folder.get("type").and_then(Value::as_str) == Some("system");
+    let has_well = folder
+        .get("wellKnown")
+        .and_then(Value::as_str)
+        .is_some_and(|w| !w.is_empty());
+    let editable = folder.get("editable").and_then(Value::as_bool);
+    if is_system || has_well || editable == Some(false) {
+        return false;
+    }
+    if provider == "google" {
+        editable == Some(true) || folder.get("type").and_then(Value::as_str) == Some("user")
+    } else {
+        editable == Some(true)
+    }
+}
+
+fn upsert_folder_row(
+    conn: &Connection,
+    account_id: &str,
+    path: &str,
+    name: &str,
+    well_known: &str,
+    provider_id: &str,
+) -> Result<(), OpError> {
+    let has_pid = column_exists(conn, "folders", "provider_id");
+    let has_wk = column_exists(conn, "folders", "well_known");
+    let updated = if has_pid {
+        conn.execute(
+            "UPDATE folders SET name = ?1, provider_id = CASE WHEN ?2 != '' THEN ?2 ELSE provider_id END WHERE account_id = ?3 AND path = ?4",
+            params![name, provider_id, account_id, path],
+        )
+    } else {
+        conn.execute(
+            "UPDATE folders SET name = ?1 WHERE account_id = ?2 AND path = ?3",
+            params![name, account_id, path],
+        )
+    }
+    .map_err(|_| OpError::new("mail_db", "Folder cache update failed."))?;
+
+    if updated == 0 {
+        let res = match (has_pid, has_wk) {
+            (true, true) => conn.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![account_id, path, name, well_known, provider_id],
+            ),
+            (true, false) => conn.execute(
+                "INSERT INTO folders (account_id, path, name, provider_id) VALUES (?1, ?2, ?3, ?4)",
+                params![account_id, path, name, provider_id],
+            ),
+            (false, true) => conn.execute(
+                "INSERT INTO folders (account_id, path, name, well_known) VALUES (?1, ?2, ?3, ?4)",
+                params![account_id, path, name, well_known],
+            ),
+            (false, false) => conn.execute(
+                "INSERT INTO folders (account_id, path, name) VALUES (?1, ?2, ?3)",
+                params![account_id, path, name],
+            ),
+        };
+        res.map_err(|_| OpError::new("mail_db", "Folder cache insert failed."))?;
+    }
+    Ok(())
+}
+
+fn rename_folder_sqlite(
+    conn: &Connection,
+    account_id: &str,
+    old_path: &str,
+    new_path: &str,
+    new_name: &str,
+    provider_id: &str,
+) -> Result<(), OpError> {
+    let has_pid = column_exists(conn, "folders", "provider_id");
+    let dest_exists: i64 = if new_path != old_path {
+        conn.query_row(
+            "SELECT COUNT(*) FROM folders WHERE account_id = ?1 AND path = ?2",
+            params![account_id, new_path],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    if dest_exists > 0 {
+        return Err(OpError::new(
+            "conflict",
+            "The local folder cache already has a folder at the target path.",
+        ));
+    }
+    let updated = if has_pid && !provider_id.is_empty() {
+        conn.execute(
+            "UPDATE folders SET path = ?1, name = ?2 WHERE account_id = ?3 AND (path = ?4 OR provider_id = ?5)",
+            params![new_path, new_name, account_id, old_path, provider_id],
+        )
+    } else {
+        conn.execute(
+            "UPDATE folders SET path = ?1, name = ?2 WHERE account_id = ?3 AND path = ?4",
+            params![new_path, new_name, account_id, old_path],
+        )
+    }
+    .map_err(|_| OpError::new("mail_db", "Folder cache rewrite failed."))?;
+    if updated == 0 {
+        upsert_folder_row(conn, account_id, new_path, new_name, "", provider_id)?;
+    }
+    if !old_path.is_empty() && old_path != new_path && table_exists(conn, "messages") {
+        conn.execute(
+            "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
+            params![new_path, account_id, old_path],
+        )
+        .map_err(|_| OpError::new("mail_db", "Message folder cache rewrite failed."))?;
+    }
+    Ok(())
+}
+
+fn recompute_folder_counts(conn: &Connection, account_id: &str, folder_paths: &[&str]) {
+    let has_unread = column_exists(conn, "folders", "unread");
+    let has_total = column_exists(conn, "folders", "total");
+    if (!has_unread && !has_total) || !table_exists(conn, "messages") {
+        return;
+    }
+    let not_pending = if column_exists(conn, "messages", "draft_pending") {
+        "COALESCE(draft_pending, 0) = 0"
+    } else {
+        "1 = 1"
+    };
+    let mut seen = HashSet::new();
+    for &fp in folder_paths {
+        if fp.is_empty() || !seen.insert(fp) {
+            continue;
+        }
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
+             FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}"
+        );
+        if let Ok((total, unread)) = conn.query_row(&sql, params![account_id, fp], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            if has_unread && has_total {
+                let _ = conn.execute(
+                    "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
+                    params![total, unread, account_id, fp],
+                );
+            } else if has_unread {
+                let _ = conn.execute(
+                    "UPDATE folders SET unread = ?1 WHERE account_id = ?2 AND path = ?3",
+                    params![unread, account_id, fp],
+                );
+            } else {
+                let _ = conn.execute(
+                    "UPDATE folders SET total = ?1 WHERE account_id = ?2 AND path = ?3",
+                    params![total, account_id, fp],
+                );
+            }
+        }
+    }
+}
+
 fn require_account_and_secret(
     profile_dir: &Path,
     account_id: &str,
@@ -533,13 +760,7 @@ fn require_account_and_secret(
         ));
     }
     let secret = read_provider_secret(read_secret, &account.id)?;
-    let default_base = if provider == "google" {
-        "https://gmail.googleapis.com/gmail/v1"
-    } else {
-        "https://graph.microsoft.com/v1.0"
-    };
-    let base =
-        allowed_api_origin(secret.api_base_url.as_deref().unwrap_or(default_base))?.to_string();
+    let base = resolve_provider_base(provider, &secret)?;
     Ok((conn, account, provider, secret, base))
 }
 
@@ -594,12 +815,7 @@ pub fn handle_list_provider_folders(
             "source": "imap"
         }));
     };
-    let default_base = if provider == "google" {
-        "https://gmail.googleapis.com/gmail/v1"
-    } else {
-        "https://graph.microsoft.com/v1.0"
-    };
-    let base = allowed_api_origin(secret.api_base_url.as_deref().unwrap_or(default_base))?;
+    let base = resolve_provider_base(provider, &secret)?;
     let url = if provider == "google" {
         format!("{base}/labels")
     } else {
@@ -618,15 +834,9 @@ pub fn handle_list_provider_folders(
         ));
     };
     let _ = status;
-    let folders = res
-        .body
-        .as_ref()
-        .and_then(|b| {
-            b.get("folders")
-                .or_else(|| b.get("labels"))
-                .or_else(|| b.get("value"))
-        })
+    let folders = extract_folders_array(res.body.as_ref())
         .cloned()
+        .map(Value::Array)
         .unwrap_or_else(|| Value::Array(Vec::new()));
     Ok(json!({
         "api": true,
@@ -643,47 +853,129 @@ pub fn handle_create_provider_folder(
     profile_dir: &Path,
     payload: &Value,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, OpError> {
     assert_folder_journal_ok(&profile_dir.join("folder-recovery.sqlite"))?;
     let account_id = payload
         .get("accountId")
         .and_then(Value::as_str)
         .ok_or_else(|| OpError::new("no_account", "Connect the mailbox first."))?;
-    let name = payload
+    let raw_name = payload
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| OpError::new("invalid", "Enter a folder name."))?;
-    let (_conn, _acc, provider, secret, base) =
+    let (conn, acc, provider, secret, base) =
         require_account_and_secret(profile_dir, account_id, read_secret)?;
-    let url = if provider == "google" {
-        format!("{base}/labels")
+    let token = secret.access_token.as_deref().unwrap_or("");
+    let parent_id = payload
+        .get("parentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (url, body, target_path, display_name) = if provider == "google" {
+        let delimiter = if acc.delimiter.is_empty() {
+            "/"
+        } else {
+            acc.delimiter.as_str()
+        };
+        let leaf = crate::folder_name(raw_name, delimiter)
+            .map_err(|code| OpError::new(code, "Enter a valid folder name."))?;
+        let full_name = if let Some(pid) = parent_id {
+            let local_parent = load_folders(&conn, &acc.id)?
+                .into_iter()
+                .find(|f| (!f.provider_id.is_empty() && f.provider_id == pid) || f.path == pid);
+            let parent_name = if let Some(p) = local_parent {
+                if !p.well_known.is_empty() || p.path.eq_ignore_ascii_case("INBOX") {
+                    return Err(OpError::new(
+                        "unsupported",
+                        "Folder creation is not permitted under this parent.",
+                    ));
+                }
+                p.path
+            } else {
+                let listed = http_json("GET", &format!("{base}/labels"), token, None);
+                let folders = extract_folders_array(listed.body.as_ref()).ok_or_else(|| {
+                    OpError::new("PROVIDER_ERROR", "Could not verify parent label.")
+                })?;
+                let found = folders
+                    .iter()
+                    .find(|f| {
+                        f.get("id").and_then(Value::as_str) == Some(pid)
+                            || f.get("name").and_then(Value::as_str) == Some(pid)
+                    })
+                    .ok_or_else(|| OpError::new("not-found", "Parent label was not found."))?;
+                if !is_editable_provider_folder(found, provider) {
+                    return Err(OpError::new(
+                        "unsupported",
+                        "Folder creation is not permitted under this parent.",
+                    ));
+                }
+                found
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(pid)
+                    .to_string()
+            };
+            format!("{parent_name}{delimiter}{leaf}")
+        } else {
+            leaf.to_string()
+        };
+        (
+            format!("{base}/labels"),
+            json!({ "name": full_name }),
+            full_name.clone(),
+            full_name,
+        )
     } else {
-        format!("{base}/mailFolders")
+        (
+            format!("{base}/mailFolders"),
+            json!({
+                "name": raw_name,
+                "parentId": payload.get("parentId").cloned().unwrap_or(Value::Null),
+            }),
+            raw_name.to_string(),
+            raw_name.to_string(),
+        )
     };
-    let body = json!({
-        "name": name,
-        "parentId": payload.get("parentId").cloned().unwrap_or(Value::Null),
-    });
-    let res = http_json(
-        "POST",
-        &url,
-        secret.access_token.as_deref().unwrap_or(""),
-        Some(&body),
-    );
-    if res.status.is_some_and(|s| (200..300).contains(&s)) {
-        return Ok(res.body.unwrap_or_else(|| json!({ "name": name })));
+    drop(conn);
+
+    let res = http_json("POST", &url, token, Some(&body));
+    if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+        return Err(OpError::new(
+            "PROVIDER_ERROR",
+            "Could not create provider folder.",
+        ));
     }
-    Err(OpError::new(
-        "PROVIDER_ERROR",
-        "Could not create provider folder.",
-    ))
+    let out = res.body.unwrap_or_else(|| json!({ "name": target_path }));
+    let created_pid = out.get("id").and_then(Value::as_str).unwrap_or("");
+    let created_path = out
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target_path);
+    let created_name = if provider == "google" {
+        created_path
+    } else {
+        &display_name
+    };
+    let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+    upsert_folder_row(&conn, &acc.id, created_path, created_name, "", created_pid)?;
+    emit("mail:accountsUpdated", json!({ "source": "server" }));
+    emit(
+        "mail:folderManagementChanged",
+        json!({ "accountId": acc.id }),
+    );
+    Ok(out)
 }
 
 pub fn handle_rename_provider_folder(
     profile_dir: &Path,
     payload: &Value,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, OpError> {
     assert_folder_journal_ok(&profile_dir.join("folder-recovery.sqlite"))?;
     let account_id = payload
@@ -693,13 +985,19 @@ pub fn handle_rename_provider_folder(
     let folder_id = payload
         .get("folderId")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| OpError::new("unsupported", "Choose a folder to rename."))?;
     let name = payload
         .get("name")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| OpError::new("invalid", "Enter a new folder name."))?;
-    let (_conn, _acc, provider, secret, base) =
+    let (conn, acc, provider, secret, base) =
         require_account_and_secret(profile_dir, account_id, read_secret)?;
+    let local_rows = load_folders(&conn, &acc.id)?;
+    drop(conn);
+
     let token = secret.access_token.as_deref().unwrap_or("");
     let list_url = if provider == "google" {
         format!("{base}/labels")
@@ -707,51 +1005,76 @@ pub fn handle_rename_provider_folder(
         format!("{base}/mailFolders")
     };
     let listed = http_json("GET", &list_url, token, None);
-    let folders = listed
-        .body
-        .as_ref()
-        .and_then(|b| {
-            b.get("folders")
-                .or_else(|| b.get("labels"))
-                .or_else(|| b.get("value"))
-        })
-        .and_then(Value::as_array)
+    let folders = extract_folders_array(listed.body.as_ref())
         .ok_or_else(|| OpError::new("PROVIDER_ERROR", "Could not verify folder listing."))?;
     let source = folders
         .iter()
-        .find(|f| f.get("id").and_then(Value::as_str) == Some(folder_id));
-    let editable = source.and_then(|f| f.get("editable").and_then(Value::as_bool)) == Some(true);
-    let is_system = source.and_then(|f| f.get("type").and_then(Value::as_str)) == Some("system");
-    let has_well = source
-        .and_then(|f| f.get("wellKnown").and_then(Value::as_str))
-        .is_some_and(|w| !w.is_empty());
-    if !editable || is_system || has_well {
+        .find(|f| f.get("id").and_then(Value::as_str) == Some(folder_id))
+        .or_else(|| {
+            folders
+                .iter()
+                .find(|f| f.get("name").and_then(Value::as_str) == Some(folder_id))
+        });
+    let Some(source) = source else {
+        return Err(OpError::new(
+            "unsupported",
+            "Choose an existing editable user folder or label in this mailbox. System folders are protected.",
+        ));
+    };
+    if !is_editable_provider_folder(source, provider) {
         return Err(OpError::new(
             "unsupported",
             "Choose an existing editable user folder or label in this mailbox. System folders are protected.",
         ));
     }
+    let actual_id = source
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(folder_id);
+    let old_name = source
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(folder_id);
     let patch_url = if provider == "google" {
-        format!("{base}/labels/{folder_id}")
+        format!("{base}/labels/{actual_id}")
     } else {
-        format!("{base}/mailFolders/{folder_id}")
+        format!("{base}/mailFolders/{actual_id}")
     };
     let res = http_json("PATCH", &patch_url, token, Some(&json!({ "name": name })));
-    if res.status.is_some_and(|s| (200..300).contains(&s)) {
-        return Ok(res
-            .body
-            .unwrap_or_else(|| json!({ "id": folder_id, "name": name })));
+    if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+        return Err(OpError::new(
+            "PROVIDER_ERROR",
+            "Could not rename provider folder.",
+        ));
     }
-    Err(OpError::new(
-        "PROVIDER_ERROR",
-        "Could not rename provider folder.",
-    ))
+    let out = res
+        .body
+        .unwrap_or_else(|| json!({ "id": actual_id, "name": name }));
+    let new_path = out
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name);
+    let old_path = local_rows
+        .iter()
+        .find(|r| (!r.provider_id.is_empty() && r.provider_id == actual_id) || r.path == old_name)
+        .map(|r| r.path.as_str())
+        .unwrap_or(old_name);
+    let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+    rename_folder_sqlite(&conn, &acc.id, old_path, new_path, new_path, actual_id)?;
+    emit("mail:accountsUpdated", json!({ "source": "server" }));
+    emit(
+        "mail:folderManagementChanged",
+        json!({ "accountId": acc.id }),
+    );
+    Ok(out)
 }
 
 pub fn handle_move_provider_folder(
     profile_dir: &Path,
     payload: &Value,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, OpError> {
     assert_folder_journal_ok(&profile_dir.join("folder-recovery.sqlite"))?;
     let account_id = payload
@@ -761,25 +1084,210 @@ pub fn handle_move_provider_folder(
     let folder_id = payload
         .get("folderId")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| OpError::new("invalid", "Missing folderId."))?;
     let destination_id = payload
         .get("destinationId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (_conn, _acc, provider, secret, base) =
+    let (conn, acc, provider, secret, base) =
         require_account_and_secret(profile_dir, account_id, read_secret)?;
-    let url = if provider == "google" {
-        format!("{base}/labels/{folder_id}/move")
-    } else {
-        format!("{base}/mailFolders/{folder_id}/move")
-    };
+    let token = secret.access_token.as_deref().unwrap_or("");
+
+    if provider == "google" {
+        let delimiter = if acc.delimiter.is_empty() {
+            "/"
+        } else {
+            acc.delimiter.as_str()
+        };
+        let local_rows = load_folders(&conn, &acc.id)?;
+        drop(conn);
+
+        let listed = http_json("GET", &format!("{base}/labels"), token, None);
+        let labels = extract_folders_array(listed.body.as_ref())
+            .ok_or_else(|| OpError::new("PROVIDER_ERROR", "Could not verify Gmail labels."))?;
+        let source = labels
+            .iter()
+            .find(|f| f.get("id").and_then(Value::as_str) == Some(folder_id))
+            .or_else(|| {
+                labels
+                    .iter()
+                    .find(|f| f.get("name").and_then(Value::as_str) == Some(folder_id))
+            })
+            .ok_or_else(|| OpError::new("not-found", "That label is no longer in Gmail."))?;
+        if !is_editable_provider_folder(source, provider) {
+            return Err(OpError::new(
+                "unsupported",
+                "Only user labels can be moved.",
+            ));
+        }
+        let source_id = source
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(folder_id);
+        let source_name = source
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(folder_id);
+        let leaf = source_name
+            .rfind(delimiter)
+            .map_or(source_name, |idx| &source_name[idx + delimiter.len()..]);
+        if leaf.is_empty() {
+            return Err(OpError::new("invalid", "That label name cannot be moved."));
+        }
+
+        let new_name = if destination_id.is_empty() {
+            leaf.to_string()
+        } else {
+            let dest_label = labels
+                .iter()
+                .find(|f| f.get("id").and_then(Value::as_str) == Some(destination_id))
+                .or_else(|| {
+                    labels
+                        .iter()
+                        .find(|f| f.get("name").and_then(Value::as_str) == Some(destination_id))
+                })
+                .ok_or_else(|| OpError::new("not-found", "Destination label was not found."))?;
+            if !is_editable_provider_folder(dest_label, provider) {
+                return Err(OpError::new(
+                    "unsupported",
+                    "Move into a user label or top level.",
+                ));
+            }
+            let dest_name = dest_label
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(destination_id);
+            let child_prefix = format!("{source_name}{delimiter}");
+            if dest_name == source_name || dest_name.starts_with(&child_prefix) {
+                return Err(OpError::new(
+                    "invalid",
+                    "A label cannot move into itself or one of its own sub-labels.",
+                ));
+            }
+            format!("{dest_name}{delimiter}{leaf}")
+        };
+        if new_name == source_name {
+            return Err(OpError::new("invalid", "This label is already there."));
+        }
+
+        let child_prefix = format!("{source_name}{delimiter}");
+        let mut moves: Vec<(String, String, String)> = vec![(
+            source_id.to_string(),
+            source_name.to_string(),
+            new_name.clone(),
+        )];
+        let mut children: Vec<(String, String)> = labels
+            .iter()
+            .filter_map(|f| {
+                let id = f.get("id").and_then(Value::as_str)?;
+                let name = f.get("name").and_then(Value::as_str)?;
+                if name.starts_with(&child_prefix) {
+                    Some((id.to_string(), name.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        children.sort_by_key(|(_, name)| name.len());
+        for (cid, cname) in children {
+            let next_child = format!("{new_name}{}", &cname[source_name.len()..]);
+            moves.push((cid, cname, next_child));
+        }
+
+        let moving_ids: HashSet<&str> = moves.iter().map(|(id, _, _)| id.as_str()).collect();
+        for (_, _, target) in &moves {
+            let collision = labels.iter().any(|f| {
+                let id = f.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = f.get("name").and_then(Value::as_str).unwrap_or("");
+                !moving_ids.contains(id) && name.eq_ignore_ascii_case(target)
+            });
+            if collision {
+                return Err(OpError::new(
+                    "collision",
+                    format!("“{target}” already exists, so this move was not started."),
+                ));
+            }
+        }
+
+        let mut primary_body: Option<Value> = None;
+        let mut updated_steps: Vec<(String, String, String)> = Vec::new();
+        for (idx, (lbl_id, old_path, next_path)) in moves.iter().enumerate() {
+            let res = http_json(
+                "PATCH",
+                &format!("{base}/labels/{lbl_id}"),
+                token,
+                Some(&json!({ "name": next_path })),
+            );
+            if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+                if idx == 0 {
+                    return Err(OpError::new(
+                        "PROVIDER_ERROR",
+                        "Could not move provider folder.",
+                    ));
+                }
+                let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+                for (u_id, u_old, u_new) in &updated_steps {
+                    let db_old = local_rows
+                        .iter()
+                        .find(|r| r.provider_id == *u_id || r.path == *u_old)
+                        .map(|r| r.path.as_str())
+                        .unwrap_or(u_old.as_str());
+                    let _ = rename_folder_sqlite(&conn, &acc.id, db_old, u_new, u_new, u_id);
+                }
+                emit("mail:accountsUpdated", json!({ "source": "server" }));
+                emit(
+                    "mail:folderManagementChanged",
+                    json!({ "accountId": acc.id }),
+                );
+                return Err(OpError::new(
+                    "partial",
+                    "The label moved, but one or more nested child labels could not be moved.",
+                ));
+            }
+            if idx == 0 {
+                primary_body = res.body;
+            }
+            updated_steps.push((lbl_id.clone(), old_path.clone(), next_path.clone()));
+        }
+
+        let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+        for (u_id, u_old, u_new) in &updated_steps {
+            let db_old = local_rows
+                .iter()
+                .find(|r| r.provider_id == *u_id || r.path == *u_old)
+                .map(|r| r.path.as_str())
+                .unwrap_or(u_old.as_str());
+            rename_folder_sqlite(&conn, &acc.id, db_old, u_new, u_new, u_id)?;
+        }
+        emit("mail:accountsUpdated", json!({ "source": "server" }));
+        emit(
+            "mail:folderManagementChanged",
+            json!({ "accountId": acc.id }),
+        );
+        return Ok(primary_body.unwrap_or_else(|| {
+            json!({
+                "id": source_id,
+                "name": new_name,
+                "destinationId": destination_id,
+            })
+        }));
+    }
+
+    drop(conn);
+    let url = format!("{base}/mailFolders/{folder_id}/move");
     let res = http_json(
         "POST",
         &url,
-        secret.access_token.as_deref().unwrap_or(""),
+        token,
         Some(&json!({ "destinationId": destination_id })),
     );
     if res.status.is_some_and(|s| (200..300).contains(&s)) {
+        emit("mail:accountsUpdated", json!({ "source": "server" }));
+        emit(
+            "mail:folderManagementChanged",
+            json!({ "accountId": acc.id }),
+        );
         return Ok(res
             .body
             .unwrap_or_else(|| json!({ "id": folder_id, "destinationId": destination_id })));
@@ -1045,12 +1553,7 @@ pub fn handle_modify_message_labels(
         ));
     }
     let secret = read_provider_secret(read_secret, &account.id)?;
-    let base = allowed_api_origin(
-        secret
-            .api_base_url
-            .as_deref()
-            .unwrap_or("https://gmail.googleapis.com/gmail/v1"),
-    )?;
+    let base = resolve_provider_base("google", &secret)?;
     let provider_id = if msg.gmail_id.is_empty() {
         msg.id.clone()
     } else {
@@ -1082,10 +1585,8 @@ pub fn handle_modify_message_labels(
     let result = res
         .body
         .unwrap_or_else(|| json!({ "messageId": provider_id, "labelIds": [] }));
-    let result_labels: Option<Vec<String>> = result
-        .get("labelIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
+    let result_labels: Option<Vec<String>> =
+        result.get("labelIds").and_then(Value::as_array).map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
@@ -1122,6 +1623,16 @@ pub fn handle_modify_message_labels(
     }
 
     let mut affected_folders: Vec<String> = vec![msg.folder_path.clone()];
+    project_added_gmail_labels(
+        &conn,
+        &account.id,
+        &msg,
+        &provider_id,
+        &add_labels,
+        &remove_labels,
+        &result,
+        &mut affected_folders,
+    );
     if let Some(ref labels) = result_labels {
         let new_labels: HashSet<&str> = labels.iter().map(String::as_str).collect();
         let is_trashed_or_spam = new_labels.contains("TRASH") || new_labels.contains("SPAM");
@@ -1202,11 +1713,151 @@ pub fn handle_modify_message_labels(
             }
         }
     }
+    let count_refs: Vec<&str> = affected_folders.iter().map(String::as_str).collect();
+    recompute_folder_counts(&conn, &account.id, &count_refs);
     emit(
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": msg.folder_path, "folderIds": affected_folders }),
     );
     Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_added_gmail_labels(
+    conn: &Connection,
+    account_id: &str,
+    msg: &MessageRow,
+    provider_id: &str,
+    add_labels: &Value,
+    remove_labels: &Value,
+    result: &Value,
+    affected_paths: &mut Vec<String>,
+) {
+    let add_set: HashSet<&str> = add_labels
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let rem_set: HashSet<&str> = remove_labels
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let result_set: Option<HashSet<&str>> = result
+        .get("labelIds")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+
+    let effective_add: HashSet<&str> = match result_set {
+        Some(ref rs) => add_set
+            .iter()
+            .copied()
+            .filter(|id| rs.contains(id))
+            .collect(),
+        None => add_set.clone(),
+    };
+
+    let has_gmail_col = column_exists(conn, "messages", "gmail_id");
+    let match_where = if has_gmail_col && !msg.gmail_id.is_empty() {
+        "account_id = ?2 AND (gmail_id = ?3 OR id = ?4)"
+    } else {
+        "account_id = ?2 AND id = ?4"
+    };
+
+    if effective_add.contains("UNREAD") {
+        let _ = conn.execute(
+            &format!("UPDATE messages SET unread = ?1 WHERE {match_where}"),
+            params![1i64, account_id, provider_id, msg.id],
+        );
+    } else if rem_set.contains("UNREAD") {
+        let _ = conn.execute(
+            &format!("UPDATE messages SET unread = ?1 WHERE {match_where}"),
+            params![0i64, account_id, provider_id, msg.id],
+        );
+    }
+
+    if effective_add.contains("STARRED") {
+        let _ = conn.execute(
+            &format!("UPDATE messages SET starred = ?1 WHERE {match_where}"),
+            params![1i64, account_id, provider_id, msg.id],
+        );
+    } else if rem_set.contains("STARRED") {
+        let _ = conn.execute(
+            &format!("UPDATE messages SET starred = ?1 WHERE {match_where}"),
+            params![0i64, account_id, provider_id, msg.id],
+        );
+    }
+
+    if !effective_add.is_empty() {
+        let folders = load_folders(conn, account_id).unwrap_or_default();
+        let cols = table_column_names(conn, "messages");
+        if !cols.is_empty() {
+            for f in folders {
+                let pid = f.provider_id.trim();
+                if pid == "__gmail_all__" {
+                    continue;
+                }
+                let matched = (!pid.is_empty() && effective_add.contains(pid))
+                    || effective_add.contains(f.path.as_str());
+                if !matched {
+                    continue;
+                }
+                if !affected_paths.contains(&f.path) {
+                    affected_paths.push(f.path.clone());
+                }
+                let already: i64 = if has_gmail_col && !provider_id.is_empty() {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND (gmail_id = ?3 OR id = ?4)",
+                        params![account_id, f.path, provider_id, msg.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0)
+                } else {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND id = ?3",
+                        params![account_id, f.path, msg.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0)
+                };
+                if already == 0 {
+                    let projected_id = format!("{account_id}:{}:{provider_id}", f.path);
+                    let col_list = cols.join(", ");
+                    let select_list = cols
+                        .iter()
+                        .map(|c| match c.as_str() {
+                            "id" => "?2".to_string(),
+                            "folder_path" => "?3".to_string(),
+                            "unread" if effective_add.contains("UNREAD") => "1".to_string(),
+                            "unread" if rem_set.contains("UNREAD") => "0".to_string(),
+                            "starred" if effective_add.contains("STARRED") => "1".to_string(),
+                            "starred" if rem_set.contains("STARRED") => "0".to_string(),
+                            other => other.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let insert_sql = format!(
+                        "INSERT OR IGNORE INTO messages ({col_list}) SELECT {select_list} FROM messages WHERE id = ?1"
+                    );
+                    let _ = conn.execute(&insert_sql, params![msg.id, projected_id, f.path]);
+                }
+            }
+        }
+    }
+}
+
+fn table_column_names(conn: &Connection, table: &str) -> Vec<String> {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 pub fn handle_move_provider_message(
@@ -1385,6 +2036,360 @@ fn recover_folder_journal(conn: &Connection) -> Result<(), OpError> {
     Ok(())
 }
 
+fn folder_row_is_user(row: &FolderRow) -> bool {
+    row.well_known.is_empty() && !row.path.eq_ignore_ascii_case("INBOX")
+}
+
+fn folder_model_for_row(row: &FolderRow) -> Folder<'_> {
+    let is_user = folder_row_is_user(row);
+    Folder {
+        id: &row.path,
+        name: &row.name,
+        kind: if is_user { "user" } else { "system" },
+        well_known: &row.well_known,
+        selectable: Some(true),
+        read_only: false,
+        editable: is_user,
+    }
+}
+
+fn ui_folder_id(backend: Backend, row: &FolderRow) -> &str {
+    if backend == Backend::Gmail && !row.provider_id.is_empty() {
+        &row.provider_id
+    } else {
+        &row.path
+    }
+}
+
+fn op_matches_folder(op: &Value, row: &FolderRow) -> bool {
+    let sid = op.get("sourceId").and_then(Value::as_str).unwrap_or("");
+    let fpath = op.get("folderPath").and_then(Value::as_str).unwrap_or("");
+    let pid = op.get("providerId").and_then(Value::as_str).unwrap_or("");
+    (!sid.is_empty()
+        && (sid == row.path || (!row.provider_id.is_empty() && sid == row.provider_id)))
+        || (!fpath.is_empty() && fpath == row.path)
+        || (!pid.is_empty() && !row.provider_id.is_empty() && pid == row.provider_id)
+}
+
+fn refresh_op_for_client(mut op: Value, now: i64) -> Value {
+    let phase = op.get("phase").and_then(Value::as_str).unwrap_or("");
+    let remaining = if phase == "pending" {
+        let deadline = op.get("deadlineMs").and_then(Value::as_i64).unwrap_or(0);
+        (deadline - now).max(0)
+    } else {
+        0
+    };
+    if let Some(obj) = op.as_object_mut() {
+        obj.insert("remainingMs".to_string(), json!(remaining));
+        obj.remove("needsChangedEmit");
+    }
+    op
+}
+
+fn ensure_folder_journal_recovered(
+    profile_dir: &Path,
+    journal: &Connection,
+) -> Result<(), OpError> {
+    let key = fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
+    let mut guard = recovered_folder_profiles().lock().unwrap();
+    if !guard.contains(&key) {
+        recover_folder_journal(journal)?;
+        guard.insert(key);
+    }
+    Ok(())
+}
+
+fn list_folder_ops_raw(journal: &Connection, account_id: &str) -> Result<Vec<Value>, OpError> {
+    let mut stmt = journal
+        .prepare("SELECT body, sha FROM folder_operations WHERE account_id = ?1 ORDER BY updated_at DESC")
+        .map_err(|_| OpError::new("folder_recovery", "Folder recovery read failed."))?;
+    let rows = stmt
+        .query_map([account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|_| OpError::new("folder_recovery", "Folder recovery read failed."))?;
+    let mut ops = Vec::new();
+    for row in rows {
+        let (body, sha) = row.map_err(|_| OpError::new("folder_recovery", "Corrupt row."))?;
+        ops.push(decode_folder_op(&body, &sha)?);
+    }
+    Ok(ops)
+}
+
+fn cleanup_deleted_gmail_label_sqlite(
+    mail_db: &Connection,
+    account_id: &str,
+    folder_path: &str,
+    provider_id: &str,
+) {
+    if column_exists(mail_db, "folders", "provider_id") && !provider_id.is_empty() {
+        let _ = mail_db.execute(
+            "DELETE FROM folders WHERE account_id = ?1 AND (path = ?2 OR provider_id = ?3)",
+            params![account_id, folder_path, provider_id],
+        );
+    } else {
+        let _ = mail_db.execute(
+            "DELETE FROM folders WHERE account_id = ?1 AND path = ?2",
+            params![account_id, folder_path],
+        );
+    }
+    if table_exists(mail_db, "messages") && !folder_path.is_empty() {
+        let _ = mail_db.execute(
+            "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2",
+            params![account_id, folder_path],
+        );
+    }
+    if table_exists(mail_db, "gmail_messages") {
+        let rows: Vec<(String, String)> = mail_db
+            .prepare("SELECT provider_id, labels_json FROM gmail_messages WHERE account_id = ?1")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([account_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|it| it.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        for (msg_pid, raw_json) in rows {
+            if let Ok(mut arr) = serde_json::from_str::<Vec<String>>(&raw_json) {
+                let before = arr.len();
+                arr.retain(|lbl| {
+                    lbl != provider_id && (folder_path.is_empty() || lbl != folder_path)
+                });
+                if arr.len() != before {
+                    if let Ok(next_json) = serde_json::to_string(&arr) {
+                        let _ = mail_db.execute(
+                            "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
+                            params![next_json, account_id, msg_pid],
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn commit_pending_folder_delete(
+    profile_dir: &Path,
+    account_id: &str,
+    expected_epoch: i64,
+    op_id: &str,
+    secret: &ProviderSecret,
+    from_background: bool,
+) -> Result<Option<Value>, OpError> {
+    let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+    let row: Option<(String, String, String)> = journal
+        .query_row(
+            "SELECT phase, body, sha FROM folder_operations WHERE id = ?1 AND account_id = ?2",
+            params![op_id, account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| OpError::new("folder_recovery", "Folder recovery read failed."))?;
+    let Some((phase, body, sha)) = row else {
+        return Ok(None);
+    };
+    if phase != "pending" {
+        return Ok(None);
+    }
+    let mut op = decode_folder_op(&body, &sha)?;
+
+    let mail_db = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+    let account_opt = load_account(&mail_db, account_id)?;
+    let epoch_ok = account_opt
+        .as_ref()
+        .is_some_and(|acc| acc.gmail_generation == expected_epoch && provider_of(acc) == "google");
+    drop(mail_db);
+    if !epoch_ok {
+        let ts_pause = now_ms();
+        op["phase"] = json!("paused");
+        op["reason"] = json!("connection_or_folder_changed");
+        op["updatedAt"] = json!(ts_pause);
+        op["remainingMs"] = json!(0);
+        op["canUndo"] = json!(true);
+        let enc_pause = op.to_string();
+        let dig_pause = sha256_hex(enc_pause.as_bytes());
+        let _ = journal.execute(
+            "UPDATE folder_operations SET phase = 'paused', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4 AND phase = 'pending'",
+            params![ts_pause, enc_pause, dig_pause, op_id],
+        );
+        return Ok(None);
+    }
+
+    let ts_run = now_ms();
+    op["phase"] = json!("running");
+    op["updatedAt"] = json!(ts_run);
+    op["remainingMs"] = json!(0);
+    op["canUndo"] = json!(false);
+    let enc_run = op.to_string();
+    let dig_run = sha256_hex(enc_run.as_bytes());
+    let claimed = journal
+        .execute(
+            "UPDATE folder_operations SET phase = 'running', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4 AND phase = 'pending'",
+            params![ts_run, enc_run, dig_run, op_id],
+        )
+        .map_err(|_| OpError::new("folder_recovery", "Could not lock folder operation."))?;
+    if claimed != 1 {
+        return Ok(None);
+    }
+    drop(journal);
+
+    let target_provider_id = op
+        .get("providerId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| op.get("sourceId").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let folder_path = op
+        .get("folderPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target_provider_id)
+        .to_string();
+
+    let base = resolve_provider_base("google", secret)?;
+    let res = http_json(
+        "DELETE",
+        &format!("{base}/labels/{target_provider_id}"),
+        secret.access_token.as_deref().unwrap_or(""),
+        None,
+    );
+
+    let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+    let ts_done = now_ms();
+    if res.status.is_some_and(|s| (200..300).contains(&s)) {
+        op["phase"] = json!("deleted");
+        op["updatedAt"] = json!(ts_done);
+        op["remainingMs"] = json!(0);
+        op["canUndo"] = json!(false);
+        if from_background {
+            op["needsChangedEmit"] = json!(true);
+        }
+        let enc_done = op.to_string();
+        let dig_done = sha256_hex(enc_done.as_bytes());
+        let _ = journal.execute(
+            "UPDATE folder_operations SET phase = 'deleted', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4",
+            params![ts_done, enc_done, dig_done, op_id],
+        );
+        drop(journal);
+        if let Ok(mail_db) = open_rw_sqlite(&profile_dir.join("mail.sqlite")) {
+            cleanup_deleted_gmail_label_sqlite(
+                &mail_db,
+                account_id,
+                &folder_path,
+                &target_provider_id,
+            );
+        }
+        Ok(Some(op))
+    } else {
+        op["phase"] = json!("uncertain");
+        op["reason"] = json!("unconfirmed");
+        op["updatedAt"] = json!(ts_done);
+        op["remainingMs"] = json!(0);
+        op["canUndo"] = json!(false);
+        if from_background {
+            op["needsChangedEmit"] = json!(true);
+        }
+        let enc_unc = op.to_string();
+        let dig_unc = sha256_hex(enc_unc.as_bytes());
+        let _ = journal.execute(
+            "UPDATE folder_operations SET phase = 'uncertain', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4",
+            params![ts_done, enc_unc, dig_unc, op_id],
+        );
+        Err(OpError::new(
+            "folder_uncertain",
+            "The provider deletion outcome could not be confirmed and will not replay automatically.",
+        ))
+    }
+}
+
+fn process_due_folder_deletions(
+    profile_dir: &Path,
+    account_id: &str,
+    expected_epoch: i64,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<(), OpError> {
+    let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+    let ops = list_folder_ops_raw(&journal, account_id)?;
+    let now = now_ms();
+    let mut changed = false;
+    let mut deleted_any = false;
+    let mut due_ids = Vec::new();
+    for mut op in ops {
+        let phase = op
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if phase == "pending" {
+            let deadline = op
+                .get("deadlineMs")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX);
+            if now >= deadline {
+                if let Some(id) = op.get("id").and_then(Value::as_str) {
+                    due_ids.push(id.to_string());
+                }
+            }
+        } else if op.get("needsChangedEmit").and_then(Value::as_bool) == Some(true) {
+            if let Some(id) = op.get("id").and_then(Value::as_str).map(str::to_string) {
+                if let Some(obj) = op.as_object_mut() {
+                    obj.remove("needsChangedEmit");
+                }
+                let encoded = op.to_string();
+                let digest = sha256_hex(encoded.as_bytes());
+                let _ = journal.execute(
+                    "UPDATE folder_operations SET body = ?1, sha = ?2 WHERE id = ?3",
+                    params![encoded, digest, id],
+                );
+                changed = true;
+                if phase == "deleted" {
+                    deleted_any = true;
+                }
+            }
+        }
+    }
+    drop(journal);
+
+    if !due_ids.is_empty() {
+        if let Ok(secret) = read_provider_secret(read_secret, account_id) {
+            for op_id in due_ids {
+                match commit_pending_folder_delete(
+                    profile_dir,
+                    account_id,
+                    expected_epoch,
+                    &op_id,
+                    &secret,
+                    false,
+                ) {
+                    Ok(Some(_)) => {
+                        changed = true;
+                        deleted_any = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if deleted_any {
+        emit("mail:accountsUpdated", json!({ "source": "server" }));
+    }
+    if changed {
+        emit(
+            "mail:folderManagementChanged",
+            json!({ "accountId": account_id }),
+        );
+    }
+    Ok(())
+}
+
 pub fn handle_folder_management(
     profile_dir: &Path,
     payload: &Value,
@@ -1409,86 +2414,240 @@ pub fn handle_folder_management(
         ));
     }
 
-    let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
-    recover_folder_journal(&journal)?;
-
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let backend = if provider_of(&account) == "google" {
         Backend::Gmail
     } else {
         Backend::Imap
     };
-    let owner_digest = sha256_hex(account.id.as_bytes());
-    let list_ops = || -> Result<Vec<Value>, OpError> {
-        let mut stmt = journal
-            .prepare("SELECT body, sha FROM folder_operations WHERE account_id = ?1 ORDER BY updated_at DESC")
-            .map_err(|_| OpError::new("folder_recovery", "Folder recovery read failed."))?;
-        let rows = stmt
-            .query_map([&account.id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|_| OpError::new("folder_recovery", "Folder recovery read failed."))?;
-        let mut ops = Vec::new();
-        for row in rows {
-            let (body, sha) = row.map_err(|_| OpError::new("folder_recovery", "Corrupt row."))?;
-            ops.push(decode_folder_op(&body, &sha)?);
-        }
-        Ok(ops)
+    let backend_str = if backend == Backend::Gmail {
+        "gmail"
+    } else {
+        "imap"
     };
+    let owner_digest = sha256_hex(account.id.as_bytes());
 
-    match action {
-        "list" => {
-            let folders = load_folders(&mail_db, &account.id)?;
-            Ok(json!({
-                "accountId": account.id,
-                "delimiter": account.delimiter,
-                "folders": folders.iter().map(|f| json!({
-                    "id": f.path,
-                    "name": f.name,
+    if action == "list" {
+        let folders = load_folders(&mail_db, &account.id)?;
+        let pending_writes: i64 = if table_exists(&mail_db, "mail_actions") {
+            mail_db
+                .query_row(
+                    "SELECT COUNT(*) FROM mail_actions WHERE account_id = ?1 AND phase IN ('accepted', 'publishing')",
+                    [&account.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        drop(mail_db);
+
+        let journal_res = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))
+            .and_then(|j| {
+                ensure_folder_journal_recovered(profile_dir, &j)?;
+                Ok(j)
+            });
+        let (recovery_available, recovery_error, ops) = match journal_res {
+            Ok(j) => {
+                drop(j);
+                let _ = process_due_folder_deletions(
+                    profile_dir,
+                    &account.id,
+                    expected_epoch,
+                    read_secret,
+                    emit,
+                );
+                let j2 = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+                let list = list_folder_ops_raw(&j2, &account.id)?;
+                (true, Value::Null, list)
+            }
+            Err(err) => (false, json!(err.message), Vec::new()),
+        };
+
+        let now = now_ms();
+        let can_create_root =
+            recovery_available && folder_creation_allowed(backend, &account.delimiter, None, false);
+        let delimiter_val = if account.delimiter.is_empty() {
+            Value::Null
+        } else {
+            json!(account.delimiter)
+        };
+        let folder_items: Vec<Value> = folders
+            .iter()
+            .map(|f| {
+                let model = folder_model_for_row(f);
+                let is_user = folder_row_is_user(f);
+                let active_recovery = ops.iter().any(|o| {
+                    op_matches_folder(o, f)
+                        && o.get("phase")
+                            .and_then(Value::as_str)
+                            .is_some_and(folder_op_is_active)
+                });
+                let can_create = recovery_available
+                    && folder_creation_allowed(backend, &account.delimiter, Some(&model), false);
+                let deletion = if !recovery_available {
+                    json!({ "enabled": false, "reason": recovery_error })
+                } else if let Some(reason) = folder_delete_block(
+                    &model,
+                    backend,
+                    account.profile == "gmail" && backend == Backend::Imap,
+                    active_recovery,
+                    pending_writes > 0,
+                ) {
+                    json!({ "enabled": false, "reason": reason })
+                } else {
+                    json!({
+                        "enabled": true,
+                        "mode": "label-grace",
+                        "reason": "Only this label is removed. Messages and child labels stay. Undo cancels during the 30-second grace period before any write.",
+                    })
+                };
+                json!({
+                    "id": ui_folder_id(backend, f),
+                    "name": if backend == Backend::Gmail { &f.path } else { &f.name },
+                    "type": if is_user { "user" } else { "system" },
                     "wellKnown": f.well_known,
                     "providerId": f.provider_id,
-                    "protected": protected_folder(Some(&Folder {
-                        id: &f.path,
-                        name: &f.name,
-                        kind: if f.well_known.is_empty() && !f.path.eq_ignore_ascii_case("INBOX") { "user" } else { "system" },
-                        well_known: &f.well_known,
-                        selectable: Some(true),
-                        read_only: false,
-                        editable: f.well_known.is_empty() && !f.path.eq_ignore_ascii_case("INBOX"),
-                    })),
-                })).collect::<Vec<_>>(),
-            }))
+                    "flags": [],
+                    "selectable": true,
+                    "readOnly": false,
+                    "canCreate": can_create,
+                    "protected": protected_folder(Some(&model)),
+                    "deletion": deletion,
+                })
+            })
+            .collect();
+        let ops_out: Vec<Value> = ops
+            .into_iter()
+            .map(|op| refresh_op_for_client(op, now))
+            .collect();
+        return Ok(json!({
+            "accountId": account.id,
+            "backend": backend_str,
+            "delimiter": delimiter_val,
+            "recoveryAvailable": recovery_available,
+            "recoveryError": recovery_error,
+            "canCreate": can_create_root,
+            "folders": folder_items,
+            "operations": ops_out,
+        }));
+    }
+
+    let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+    ensure_folder_journal_recovered(profile_dir, &journal)?;
+
+    match action {
+        "operations" => {
+            drop(mail_db);
+            drop(journal);
+            process_due_folder_deletions(
+                profile_dir,
+                &account.id,
+                expected_epoch,
+                read_secret,
+                emit,
+            )?;
+            let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+            let now = now_ms();
+            let ops_out: Vec<Value> = list_folder_ops_raw(&journal, &account.id)?
+                .into_iter()
+                .map(|op| refresh_op_for_client(op, now))
+                .collect();
+            Ok(json!({ "accountId": account.id, "operations": ops_out }))
         }
-        "operations" => Ok(json!({ "accountId": account.id, "operations": list_ops()? })),
         "review" => {
+            let intent = payload
+                .get("intent")
+                .and_then(Value::as_str)
+                .unwrap_or("delete");
+            if intent != "create" && intent != "delete" {
+                return Err(OpError::new(
+                    "unsupported",
+                    "Unsupported folder review intent.",
+                ));
+            }
+            let folders = load_folders(&mail_db, &account.id)?;
+            if intent == "create" {
+                let parent_id_opt = payload
+                    .get("folderId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (parent_path, parent_pid, parent_name) = if let Some(pid) = parent_id_opt {
+                    let row = folders
+                        .iter()
+                        .find(|f| {
+                            f.path == pid || (!f.provider_id.is_empty() && f.provider_id == pid)
+                        })
+                        .ok_or_else(|| {
+                            OpError::new("conflict", "That folder is no longer in this mailbox.")
+                        })?;
+                    let model = folder_model_for_row(row);
+                    if !folder_creation_allowed(backend, &account.delimiter, Some(&model), false) {
+                        return Err(OpError::new(
+                            "unsupported",
+                            "This folder cannot accept subfolders.",
+                        ));
+                    }
+                    let display = if backend == Backend::Gmail {
+                        row.path.clone()
+                    } else {
+                        row.name.clone()
+                    };
+                    (row.path.clone(), row.provider_id.clone(), display)
+                } else {
+                    if !folder_creation_allowed(backend, &account.delimiter, None, false) {
+                        return Err(OpError::new(
+                            "unsupported",
+                            "Top-level folder creation is not available for this mailbox.",
+                        ));
+                    }
+                    (String::new(), String::new(), "Top level".to_string())
+                };
+                let review_id = next_id("frev");
+                let ticket = FolderReviewTicket {
+                    id: review_id.clone(),
+                    account_id: account.id.clone(),
+                    intent: "create".to_string(),
+                    folder_id: parent_path.clone(),
+                    provider_id: parent_pid,
+                    folder_name: parent_name.clone(),
+                    expected_epoch,
+                    created_at_secs: now_secs(),
+                };
+                let mut store = review_store().lock().unwrap();
+                let entry = store.entry(profile_dir.to_path_buf()).or_default();
+                entry.folder_reviews.insert(review_id.clone(), ticket);
+                return Ok(json!({
+                    "reviewId": review_id,
+                    "accountId": account.id,
+                    "mailbox": account.email,
+                    "intent": "create",
+                    "folderId": if parent_path.is_empty() { Value::Null } else { json!(parent_path) },
+                    "name": "",
+                    "parentName": parent_name,
+                    "disclosure": "",
+                    "graceMs": 0,
+                }));
+            }
+
             let folder_id = payload
                 .get("folderId")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| OpError::new("unsupported", "Choose a folder."))?;
-            let folders = load_folders(&mail_db, &account.id)?;
             let row = folders
                 .iter()
-                .find(|f| f.path == folder_id)
+                .find(|f| {
+                    f.path == folder_id || (!f.provider_id.is_empty() && f.provider_id == folder_id)
+                })
                 .ok_or_else(|| {
                     OpError::new("conflict", "That folder is no longer in this mailbox.")
                 })?;
-            let kind = if row.well_known.is_empty() && !row.path.eq_ignore_ascii_case("INBOX") {
-                "user"
-            } else {
-                "system"
-            };
-            let folder = Folder {
-                id: &row.path,
-                name: &row.name,
-                kind,
-                well_known: &row.well_known,
-                selectable: Some(true),
-                read_only: false,
-                editable: kind == "user",
-            };
-            let ops = list_ops()?;
+            let model = folder_model_for_row(row);
+            let ops = list_folder_ops_raw(&journal, &account.id)?;
             let active_recovery = ops.iter().any(|o| {
-                o.get("sourceId").and_then(Value::as_str) == Some(folder_id)
+                op_matches_folder(o, row)
                     && o.get("phase")
                         .and_then(Value::as_str)
                         .is_some_and(folder_op_is_active)
@@ -1505,7 +2664,7 @@ pub fn handle_folder_management(
                 0
             };
             if let Some(reason) = folder_delete_block(
-                &folder,
+                &model,
                 backend,
                 account.profile == "gmail" && backend == Backend::Imap,
                 active_recovery,
@@ -1513,11 +2672,19 @@ pub fn handle_folder_management(
             ) {
                 return Err(OpError::new("unsupported", reason));
             }
+            let grace_ms = effective_label_grace_ms();
             let review_id = next_id("frev");
             let ticket = FolderReviewTicket {
                 id: review_id.clone(),
                 account_id: account.id.clone(),
-                folder_id: folder_id.to_string(),
+                intent: "delete".to_string(),
+                folder_id: row.path.clone(),
+                provider_id: row.provider_id.clone(),
+                folder_name: if backend == Backend::Gmail {
+                    row.path.clone()
+                } else {
+                    row.name.clone()
+                },
                 expected_epoch,
                 created_at_secs: now_secs(),
             };
@@ -1527,9 +2694,14 @@ pub fn handle_folder_management(
             Ok(json!({
                 "reviewId": review_id,
                 "accountId": account.id,
-                "folderId": folder_id,
+                "mailbox": account.email,
+                "intent": "delete",
+                "folderId": ui_folder_id(backend, row),
+                "name": if backend == Backend::Gmail { &row.path } else { &row.name },
+                "parentName": "",
+                "disclosure": "Only this label is removed. Messages and child labels stay. Undo cancels during the 30-second grace period before any write.",
                 "mode": "label-grace",
-                "graceMs": LABEL_GRACE_MS,
+                "graceMs": grace_ms,
             }))
         }
         "delete" => {
@@ -1557,15 +2729,48 @@ pub fn handle_folder_management(
             if now_secs().saturating_sub(ticket.created_at_secs) > REVIEW_TTL_SECS
                 || ticket.account_id != account.id
                 || ticket.expected_epoch != expected_epoch
+                || ticket.intent != "delete"
             {
                 return Err(OpError::new(
                     "conflict",
                     "This mailbox or folder changed. Review the action again.",
                 ));
             }
-            let ops = list_ops()?;
+            if backend != Backend::Gmail {
+                return Err(OpError::new(
+                    "unsupported",
+                    "Recoverable deletion is only supported for Gmail labels.",
+                ));
+            }
+            let folders = load_folders(&mail_db, &account.id)?;
+            let row_opt = folders.iter().find(|f| {
+                f.path == ticket.folder_id
+                    || (!ticket.provider_id.is_empty() && f.provider_id == ticket.provider_id)
+            });
+            let folder_path = row_opt
+                .map(|r| r.path.clone())
+                .unwrap_or_else(|| ticket.folder_id.clone());
+            let target_provider_id = if !ticket.provider_id.is_empty() {
+                ticket.provider_id.clone()
+            } else if let Some(r) = row_opt.filter(|r| !r.provider_id.is_empty()) {
+                r.provider_id.clone()
+            } else {
+                folder_path.clone()
+            };
+            let ui_source_id = if !target_provider_id.is_empty() {
+                target_provider_id.clone()
+            } else {
+                folder_path.clone()
+            };
+            let folder_name = row_opt
+                .map(|r| r.path.clone())
+                .unwrap_or_else(|| ticket.folder_name.clone());
+
+            let ops = list_folder_ops_raw(&journal, &account.id)?;
             if ops.iter().any(|o| {
-                o.get("sourceId").and_then(Value::as_str) == Some(&ticket.folder_id)
+                let sid = o.get("sourceId").and_then(Value::as_str).unwrap_or("");
+                let fp = o.get("folderPath").and_then(Value::as_str).unwrap_or("");
+                (sid == ui_source_id || sid == folder_path || fp == folder_path)
                     && o.get("phase")
                         .and_then(Value::as_str)
                         .is_some_and(folder_op_is_active)
@@ -1578,18 +2783,24 @@ pub fn handle_folder_management(
 
             let op_id = next_id("fop");
             let ts = now_ms();
-            let mut op = json!({
+            let grace_ms = effective_label_grace_ms();
+            let op = json!({
                 "id": op_id,
                 "accountId": account.id,
                 "owner": owner_digest,
                 "intent": "delete",
                 "mode": "label-grace",
-                "sourceId": ticket.folder_id,
+                "sourceId": ui_source_id,
+                "folderPath": folder_path,
+                "providerId": target_provider_id,
+                "name": folder_name,
                 "phase": "pending",
                 "updatedAt": ts,
-                "deadlineMs": ts + LABEL_GRACE_MS,
+                "deadlineMs": ts + grace_ms,
+                "remainingMs": grace_ms,
                 "reason": "",
                 "canUndo": true,
+                "canReview": false,
             });
             let commit_now = payload.get("commitNow").and_then(Value::as_bool) == Some(true);
             let encoded = op.to_string();
@@ -1597,64 +2808,56 @@ pub fn handle_folder_management(
             journal
                 .execute(
                     "INSERT INTO folder_operations (id, account_id, source_id, phase, updated_at, body, sha) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6)",
-                    params![op_id, account.id, ticket.folder_id, ts, encoded, digest],
+                    params![op_id, account.id, ui_source_id, ts, encoded, digest],
                 )
                 .map_err(|_| OpError::new("folder_recovery", "Could not persist folder operation."))?;
+            drop(journal);
+            drop(mail_db);
 
             if commit_now {
-                let ts_run = now_ms();
-                op["phase"] = json!("running");
-                op["updatedAt"] = json!(ts_run);
-                op["canUndo"] = json!(false);
-                let enc_run = op.to_string();
-                let dig_run = sha256_hex(enc_run.as_bytes());
-                let _ = journal.execute(
-                    "UPDATE folder_operations SET phase = 'running', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4",
-                    params![ts_run, enc_run, dig_run, op_id],
-                );
                 let secret = read_provider_secret(read_secret, &account.id)?;
-                let base = allowed_api_origin(
-                    secret
-                        .api_base_url
-                        .as_deref()
-                        .unwrap_or("https://gmail.googleapis.com/gmail/v1"),
-                )?;
-                let res = http_json(
-                    "DELETE",
-                    &format!("{base}/labels/{}", ticket.folder_id),
-                    secret.access_token.as_deref().unwrap_or(""),
-                    None,
-                );
-                let ts_done = now_ms();
-                if res.status.is_some_and(|s| (200..300).contains(&s)) {
-                    op["phase"] = json!("deleted");
-                    op["updatedAt"] = json!(ts_done);
-                    let enc_done = op.to_string();
-                    let dig_done = sha256_hex(enc_done.as_bytes());
-                    let _ = journal.execute(
-                        "UPDATE folder_operations SET phase = 'deleted', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4",
-                        params![ts_done, enc_done, dig_done, op_id],
-                    );
-                } else {
-                    op["phase"] = json!("uncertain");
-                    op["reason"] = json!("unconfirmed");
-                    op["updatedAt"] = json!(ts_done);
-                    let enc_unc = op.to_string();
-                    let dig_unc = sha256_hex(enc_unc.as_bytes());
-                    let _ = journal.execute(
-                        "UPDATE folder_operations SET phase = 'uncertain', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4",
-                        params![ts_done, enc_unc, dig_unc, op_id],
-                    );
-                    emit(
-                        "mail:folderManagementChanged",
-                        json!({ "accountId": account.id }),
-                    );
-                    return Err(OpError::new(
-                        "folder_uncertain",
-                        "The provider deletion outcome could not be confirmed and will not replay automatically.",
-                    ));
+                match commit_pending_folder_delete(
+                    profile_dir,
+                    &account.id,
+                    expected_epoch,
+                    &op_id,
+                    &secret,
+                    false,
+                ) {
+                    Ok(Some(settled)) => {
+                        emit("mail:accountsUpdated", json!({ "source": "server" }));
+                        emit(
+                            "mail:folderManagementChanged",
+                            json!({ "accountId": account.id }),
+                        );
+                        return Ok(refresh_op_for_client(settled, now_ms()));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        emit(
+                            "mail:folderManagementChanged",
+                            json!({ "accountId": account.id }),
+                        );
+                        return Err(err);
+                    }
                 }
+            } else if let Ok(secret) = read_provider_secret(read_secret, &account.id) {
+                let bg_dir = profile_dir.to_path_buf();
+                let bg_acc = account.id.clone();
+                let bg_op = op_id.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(grace_ms.max(0) as u64));
+                    let _ = commit_pending_folder_delete(
+                        &bg_dir,
+                        &bg_acc,
+                        expected_epoch,
+                        &bg_op,
+                        &secret,
+                        true,
+                    );
+                });
             }
+
             emit(
                 "mail:folderManagementChanged",
                 json!({ "accountId": account.id }),
@@ -1700,6 +2903,7 @@ pub fn handle_folder_management(
             let ts = now_ms();
             val["phase"] = json!("cancelled");
             val["canUndo"] = json!(false);
+            val["remainingMs"] = json!(0);
             val["updatedAt"] = json!(ts);
             let encoded = val.to_string();
             let digest = sha256_hex(encoded.as_bytes());
@@ -1722,29 +2926,62 @@ pub fn handle_folder_management(
             Ok(json!({ "cancelled": true, "operation": val }))
         }
         "create" => {
+            let reviewed_parent =
+                if let Some(review_id) = payload.get("reviewId").and_then(Value::as_str) {
+                    let ticket = {
+                        let mut store = review_store().lock().unwrap();
+                        store
+                            .entry(profile_dir.to_path_buf())
+                            .or_default()
+                            .folder_reviews
+                            .remove(review_id)
+                            .ok_or_else(|| {
+                                OpError::new("conflict", "Folder review expired or already used.")
+                            })?
+                    };
+                    if now_secs().saturating_sub(ticket.created_at_secs) > REVIEW_TTL_SECS
+                        || ticket.account_id != account.id
+                        || ticket.expected_epoch != expected_epoch
+                        || ticket.intent != "create"
+                    {
+                        return Err(OpError::new(
+                            "conflict",
+                            "This mailbox or folder changed. Review the action again.",
+                        ));
+                    }
+                    if ticket.folder_id.is_empty() {
+                        None
+                    } else {
+                        Some(ticket.folder_id)
+                    }
+                } else {
+                    payload
+                        .get("parentId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+
             let name = payload
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| OpError::new("unsupported", "Enter a folder name."))?;
             let existing = load_folders(&mail_db, &account.id)?;
-            let parent_path = payload.get("parentId").and_then(Value::as_str);
-            let folder_models: Vec<Folder<'_>> = existing
-                .iter()
-                .map(|f| Folder {
-                    id: &f.path,
-                    name: &f.name,
-                    kind: if f.well_known.is_empty() && !f.path.eq_ignore_ascii_case("INBOX") {
-                        "user"
-                    } else {
-                        "system"
-                    },
-                    well_known: &f.well_known,
-                    selectable: Some(true),
-                    read_only: false,
-                    editable: f.well_known.is_empty() && !f.path.eq_ignore_ascii_case("INBOX"),
-                })
-                .collect();
-            let parent_ref = parent_path.and_then(|p| folder_models.iter().find(|f| f.id == p));
+            let folder_models: Vec<Folder<'_>> =
+                existing.iter().map(folder_model_for_row).collect();
+            let parent_ref = reviewed_parent.as_deref().and_then(|p| {
+                existing
+                    .iter()
+                    .position(|f| f.path == p || (!f.provider_id.is_empty() && f.provider_id == p))
+                    .map(|idx| &folder_models[idx])
+            });
+            if reviewed_parent.is_some() && parent_ref.is_none() {
+                return Err(OpError::new(
+                    "conflict",
+                    "Parent folder is no longer in this mailbox.",
+                ));
+            }
             if !folder_creation_allowed(backend, &account.delimiter, parent_ref, false) {
                 return Err(OpError::new(
                     "unsupported",
@@ -1759,15 +2996,62 @@ pub fn handle_folder_management(
                 folder_models.iter(),
             )
             .map_err(|code| OpError::new(code, "That folder name conflicts or is unsupported."))?;
-            let _ = mail_db.execute(
-                "INSERT OR IGNORE INTO folders (account_id, path, name) VALUES (?1, ?2, ?3)",
-                params![account.id, target, name.trim()],
-            );
-            emit(
-                "mail:folderManagementChanged",
-                json!({ "accountId": account.id }),
-            );
-            Ok(json!({ "created": true, "path": target }))
+
+            drop(journal);
+            drop(mail_db);
+
+            if backend == Backend::Gmail {
+                let secret = read_provider_secret(read_secret, &account.id)?;
+                let base = resolve_provider_base("google", &secret)?;
+                let res = http_json(
+                    "POST",
+                    &format!("{base}/labels"),
+                    secret.access_token.as_deref().unwrap_or(""),
+                    Some(&json!({ "name": target })),
+                );
+                if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+                    return Err(OpError::new(
+                        "PROVIDER_ERROR",
+                        "Could not create Gmail label.",
+                    ));
+                }
+                let created_pid = res
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.get("id").and_then(Value::as_str))
+                    .unwrap_or("");
+                let created_path = res
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.get("name").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&target);
+                let mail_db = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+                upsert_folder_row(
+                    &mail_db,
+                    &account.id,
+                    created_path,
+                    created_path,
+                    "",
+                    created_pid,
+                )?;
+                emit("mail:accountsUpdated", json!({ "source": "server" }));
+                emit(
+                    "mail:folderManagementChanged",
+                    json!({ "accountId": account.id }),
+                );
+                return Ok(json!({
+                    "created": true,
+                    "id": created_pid,
+                    "path": created_path,
+                    "name": created_path,
+                }));
+            }
+
+            Err(OpError::new(
+                "unsupported",
+                "IMAP folder creation requires mail-engine IMAP transport.",
+            ))
         }
         "cancelReview" => {
             if let Some(review_id) = payload.get("reviewId").and_then(Value::as_str) {
@@ -2753,12 +4037,7 @@ pub fn handle_cross_mailbox_move(
             )?;
 
             let src_secret = read_provider_secret(read_secret, &msg.account_id)?;
-            let src_base = allowed_api_origin(
-                src_secret
-                    .api_base_url
-                    .as_deref()
-                    .unwrap_or("https://gmail.googleapis.com/gmail/v1"),
-            )?;
+            let src_base = resolve_provider_base("google", &src_secret)?;
             let provider_id = if msg.gmail_id.is_empty() {
                 msg.id.clone()
             } else {
