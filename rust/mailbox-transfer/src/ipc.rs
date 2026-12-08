@@ -592,4 +592,74 @@ mod tests {
             let _ = fs::remove_file(host.dir.join("mail.sqlite-journal"));
         }
     }
+
+    #[test]
+    fn modify_message_labels_preserves_local_uid_and_prunes_removed_label_rows() {
+        let drop_trash = Arc::new(AtomicBool::new(false));
+        let (port, _, _) = spawn_transfer_mock(drop_trash);
+        let mut host = TestHost::new("modify-labels-prune");
+        let secret = json!({
+            "accessToken": "tok",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}"),
+        })
+        .to_string();
+        host.secrets.insert("src".into(), secret);
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "DROP TABLE gmail_messages;
+             CREATE TABLE gmail_messages (
+                account_id TEXT,
+                provider_id TEXT,
+                local_uid INTEGER,
+                labels_json TEXT,
+                PRIMARY KEY (account_id, provider_id)
+             );
+             UPDATE folders SET provider_id = 'INBOX' WHERE account_id = 'src' AND path = 'INBOX';
+             UPDATE folders SET provider_id = 'Label_Projects' WHERE account_id = 'src' AND path = 'Projects';
+             INSERT INTO gmail_messages (account_id, provider_id, local_uid, labels_json)
+                VALUES ('src', 'g1', 42, '[\"INBOX\",\"Label_Projects\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, unread, starred)
+                VALUES ('m1-projects', 'src', 'Projects', 42, 1, '<m1@example>', 'g1', 0, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Mock returns labelIds: ["STARRED"] for g1/modify, so both INBOX and Projects were removed.
+        let res = dispatch(
+            &mut host,
+            "mail:modifyMessageLabels",
+            &json!({
+                "accountId": "src",
+                "emailId": "m1-projects",
+                "addLabelIds": ["STARRED"],
+                "removeLabelIds": ["Label_Projects", "INBOX"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["value"]["success"], true, "{res}");
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (local_uid, labels_json): (i64, String) = conn
+            .query_row(
+                "SELECT local_uid, labels_json FROM gmail_messages WHERE account_id = 'src' AND provider_id = 'g1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(local_uid, 42, "local_uid must be preserved on label modify");
+        assert_eq!(labels_json, "[\"STARRED\"]");
+
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'src' AND gmail_id = 'g1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "stale folder rows for removed labels must be deleted"
+        );
+    }
 }

@@ -3085,3 +3085,150 @@ fn issue_1129_search_is_strictly_readonly_with_like_fallback_for_unindexed_rows(
         "write path should catch up remaining FTS docs"
     );
 }
+
+#[test]
+fn gmail_label_cache_distinguishes_threads_accounts_nested_labels_and_stale_memberships() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = json!({ "messageId": "gm-work-1", "labelIds": ["INBOX"] }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gmail-label-1126', 1);
+             CREATE TABLE accounts (
+                id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT,
+                imap_host TEXT, imap_port INTEGER, imap_tls INTEGER,
+                smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER,
+                delimiter TEXT, auth_error TEXT, created_at INTEGER,
+                display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER
+             );
+             INSERT INTO accounts VALUES
+                ('g-1', 'one@gmail.com', 'one@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 100, 'One', NULL, 'oauth2', 'gmail_api', 1),
+                ('g-2', 'two@gmail.com', 'two@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 200, 'Two', NULL, 'oauth2', 'gmail_api', 1);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT);
+             INSERT INTO folders VALUES
+                ('g-1', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                ('g-1', 'Work', 'Work', NULL, 'Label_Work'),
+                ('g-1', 'Work/2026', '2026', NULL, 'Label_Work_2026'),
+                ('g-1', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__'),
+                ('g-2', 'Work', 'Work', NULL, 'Label_Work_G2');
+             CREATE TABLE gmail_messages (
+                account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT,
+                PRIMARY KEY (account_id, provider_id)
+             );
+             INSERT INTO gmail_messages VALUES
+                ('g-1', 'gm-work-1', 1, '[\"INBOX\",\"Label_Work\"]'),
+                ('g-1', 'gm-thread-other', 2, '[\"INBOX\"]'),
+                ('g-1', 'gm-nested', 3, '[\"Label_Work_2026\"]'),
+                ('g-1', 'gm-stale-removed', 4, '[\"INBOX\"]'),
+                ('g-1', 'gm-stale-trashed', 5, '[\"Label_Work\",\"TRASH\"]'),
+                ('g-2', 'gm-g2-work', 1, '[\"Label_Work_G2\"]');
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+                unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+                html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+                draft_pending INTEGER NOT NULL DEFAULT 0,
+                from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY);
+             INSERT INTO messages (
+                id, account_id, folder_path, uid, thread_id, subject, snippet,
+                from_addr, date_iso, list_sort_ts, gmail_id, has_body
+             ) VALUES
+                ('m-work-1', 'g-1', 'Work', 1, 'thr-shared', 'Work Legitimate', 'Belongs to Work', 'a@example.test', '2026-12-01T00:00:00Z', 1000, 'gm-work-1', 1),
+                ('m-inbox-same-thread', 'g-1', 'INBOX', 2, 'thr-shared', 'Inbox Same Thread', 'Other msg in thread', 'b@example.test', '2026-12-01T01:00:00Z', 1100, 'gm-thread-other', 1),
+                ('m-nested', 'g-1', 'Work/2026', 3, 'thr-nested', 'Nested Label Only', '2026', 'c@example.test', '2026-12-01T02:00:00Z', 1200, 'gm-nested', 1),
+                ('m-stale-removed', 'g-1', 'Work', 4, 'thr-stale-1', 'Stale Label Removed', 'Should be hidden', 'd@example.test', '2026-12-01T03:00:00Z', 1300, 'gm-stale-removed', 1),
+                ('m-stale-trashed', 'g-1', 'Work', 5, 'thr-stale-2', 'Stale Trashed', 'Should be hidden', 'e@example.test', '2026-12-01T04:00:00Z', 1400, 'gm-stale-trashed', 1),
+                ('m-all-trashed', 'g-1', '[Gmail]/All Mail', 5, 'thr-stale-2', 'All Mail Trashed', 'Should be hidden', 'e@example.test', '2026-12-01T04:00:00Z', 1400, 'gm-stale-trashed', 1),
+                ('m-g2-work', 'g-2', 'Work', 1, 'thr-g2', 'Other Account Work', 'Cross account', 'f@example.test', '2026-12-01T05:00:00Z', 1500, 'gm-g2-work', 1);",
+        )
+        .unwrap();
+    }
+
+    let mut effects = TestEffects::default();
+    effects
+        .write_secret(
+            "g-1",
+            &json!({ "accessToken": "tok", "apiBaseUrl": format!("http://127.0.0.1:{port}") })
+                .to_string(),
+        )
+        .unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+
+    // 1. Listing g-1 Work must exclude: same-thread INBOX-only msg, nested Work/2026 msg, cross-account g-2 msg, and stale/trashed rows contradicted by gmail_messages.
+    let work = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listFromCache", "payload": { "accountId": "g-1", "folderId": "Work" } }),
+    );
+    assert_eq!(work["value"]["success"], true, "{work}");
+    assert_eq!(work["value"]["data"]["total"], 1);
+    let emails = work["value"]["data"]["emails"].as_array().unwrap();
+    assert_eq!(emails.len(), 1);
+    assert_eq!(emails[0]["id"], "m-work-1");
+    assert_eq!(emails[0]["labelIds"], json!(["INBOX", "Label_Work"]));
+
+    // 2. Same thread still returns both conversation members in mail:listThreadMessages (expected conversation view, distinct from label list).
+    let thread = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listThreadMessages", "payload": { "accountId": "g-1", "threadId": "thr-shared" } }),
+    );
+    assert_eq!(thread["value"]["data"].as_array().unwrap().len(), 2);
+
+    // 3. All Mail must exclude TRASH.
+    let all_mail = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listFromCache", "payload": { "accountId": "g-1", "folderId": "[Gmail]/All Mail" } }),
+    );
+    assert_eq!(all_mail["value"]["data"]["total"], 0);
+
+    // 4. Modify labels via mail:modifyMessageLabels removes Label_Work -> cache immediately invalidates and returns 0 rows.
+    let modified = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:modifyMessageLabels",
+            "payload": {
+                "accountId": "g-1",
+                "emailId": "m-work-1",
+                "addLabelIds": [],
+                "removeLabelIds": ["Label_Work"]
+            }
+        }),
+    );
+    assert_eq!(modified["value"]["success"], true, "{modified}");
+    let work_after = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listFromCache", "payload": { "accountId": "g-1", "folderId": "Work" } }),
+    );
+    assert_eq!(work_after["value"]["data"]["total"], 0);
+    assert_eq!(work_after["value"]["data"]["emails"].as_array().unwrap().len(), 0);
+    srv.join().unwrap();
+}
