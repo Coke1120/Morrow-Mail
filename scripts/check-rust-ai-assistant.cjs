@@ -29,7 +29,7 @@ async function run() {
   delete cleanEnv.MORROW_AI_API_KEY;
   delete cleanEnv.XAI_API_KEY;
   const ipcResult = spawnCargo([
-    "test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests::",
+    "test", "--locked", "--manifest-path", manifest, "--lib",
   ], { encoding: "utf8", env: cleanEnv, timeout: 120_000 });
   assert.ifError(ipcResult.error);
   assert.equal(ipcResult.status, 0, ipcResult.stderr || ipcResult.stdout);
