@@ -17,6 +17,7 @@ const {
   copyCrateLicenses,
   copyRustStandardLibraryNotices,
 } = require("./rust-crate-licenses");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 const ROOT = path.resolve(__dirname, "..");
 const DEFAULT_OUT_DIR = path.join(ROOT, "dist");
@@ -521,7 +522,7 @@ async function packNativeWindows(options = {}) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-native-windows-"));
   try {
     const stageDir = path.join(scratch, "stage");
-    const cargoTargetDir = options.cargoTargetDir || path.join(ROOT, "rust/desktop-windows/target");
+    const cargoTargetDir = resolveTargetDir(ROOT, "rust/desktop-windows", options.cargoTargetDir);
     stageWindowsCandidate({ stageDir, binDir: options.binDir, cargoTargetDir });
 
     const launcherPath = path.join(stageDir, INSTALLED_LAUNCHER);

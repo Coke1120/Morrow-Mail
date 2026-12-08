@@ -20,3 +20,5 @@ resources/morrow-mcp.cjs
 /renderer/features-catalog.js
 github-update.json
 .env
+/target/
+/rust/target/

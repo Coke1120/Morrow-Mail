@@ -5,9 +5,11 @@ const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 const { CALL_PATH, API_VERSION, MAX_RESPONSE_BYTES } = require("./fixtures/rust-parity/bot/constants");
 const catalog = require("./fixtures/rust-parity/bot/catalog");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 const root = path.join(__dirname, "..");
 const manifest = path.join(root, "rust", "bot-call", "Cargo.toml");
@@ -36,9 +38,8 @@ function invoke(command, prefix, args) {
 }
 
 async function main() {
-  const target = path.join(path.dirname(manifest), "target");
-  fs.mkdirSync(target, { recursive: true });
-  const scratch = fs.mkdtempSync(path.join(target, "bot-call-parity-"));
+  const target = resolveTargetDir(root, "rust/bot-call");
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-bot-call-parity-"));
   const binary = path.join(target, "debug", process.platform === "win32" ? "morrow-bot-call.exe" : "morrow-bot-call");
   const cli = [process.execPath, [path.join(__dirname, "morrow-bot-call.js")]];
   const received = [];

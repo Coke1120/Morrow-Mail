@@ -11,9 +11,11 @@ const { PassThrough } = require("node:stream");
 const adapter = require("./fixtures/rust-parity/bot/mcp-client");
 const { CALL_PATH, HOST, PORT, ERRORS, MAX_RESPONSE_BYTES } = require("./fixtures/rust-parity/bot/constants");
 const catalog = require("./fixtures/rust-parity/bot/catalog");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
-const crate = path.resolve(__dirname, "../rust/bot-mcp-parity");
-const target = path.join(crate, "target");
+const root = path.resolve(__dirname, "..");
+const crate = path.join(root, "rust/bot-mcp-parity");
+const target = resolveTargetDir(root, "rust/bot-mcp-parity");
 const token = "mmb_v1_fixture01." + "x".repeat(40);
 const installation = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const id = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";

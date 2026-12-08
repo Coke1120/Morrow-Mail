@@ -8,6 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const { createLocalMessageLinks } = require("./fixtures/rust-parity/local-message-link");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 assert.equal(process.platform, "darwin", "Run in a graphical macOS session");
 assert.equal(process.arch, "arm64", "Run on macOS ARM64 with native Node.js");
@@ -15,7 +16,7 @@ assert.equal(process.arch, "arm64", "Run on macOS ARM64 with native Node.js");
 const root = path.resolve(__dirname, "..");
 const crate = "rust/desktop-macos";
 const manifest = path.join(crate, "Cargo.toml");
-const target = path.join(root, crate, "target");
+const target = resolveTargetDir(root, crate);
 const env = { ...process.env, CARGO_TARGET_DIR: target };
 const binary = path.join(target, "debug", "morrow-desktop-macos");
 

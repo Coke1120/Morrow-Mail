@@ -7,10 +7,13 @@ const { resolve } = require("node:path");
 const { crc32, unzipFiles, zipFiles } = require("./fixtures/rust-parity/zip/zip-bytes");
 const { createZipQueue } = require("./fixtures/rust-parity/zip/zip-worker");
 const rust = require("./fixtures/rust-parity/zip/zip-worker-rust");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
-const executable = resolve(process.argv[2] || `rust/zip-archive/target/release/morrow-zip-archive${process.platform === "win32" ? ".exe" : ""}`);
+const root = resolve(__dirname, "..");
+const targetDir = resolveTargetDir(root, "rust/zip-archive");
+const executable = resolve(process.argv[2] || resolve(targetDir, "release", `morrow-zip-archive${process.platform === "win32" ? ".exe" : ""}`));
 if (!process.argv[2] && !fs.existsSync(executable)) {
-  const build = spawnSync("cargo", ["build", "--release", "--locked", "--manifest-path", resolve(__dirname, "../rust/zip-archive/Cargo.toml")], {
+  const build = spawnSync("cargo", ["build", "--release", "--locked", "--manifest-path", resolve(root, "rust/zip-archive/Cargo.toml"), "--target-dir", targetDir], {
     encoding: "utf8",
     timeout: 120_000,
   });
