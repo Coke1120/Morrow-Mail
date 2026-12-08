@@ -81,6 +81,8 @@ pub struct TestLoopbackEndpoints {
     pub gmail_port: Option<u16>,
     pub graph_port: Option<u16>,
     pub imap_port: Option<u16>,
+    #[serde(default)]
+    pub dest_imap_port: Option<u16>,
     pub smtp_port: Option<u16>,
     pub autoconfig_port: Option<u16>,
     #[serde(default)]

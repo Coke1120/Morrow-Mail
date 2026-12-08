@@ -3719,6 +3719,84 @@ fn gmail_uses_legacy_mock_endpoints(account: &AccountRow, base: &str) -> bool {
         || (account.mail_transport != "gmail_api" && !base.contains("/gmail/v1/users/me"))
 }
 
+/// Bidirectional IMAP byte stream (plaintext TCP or verified TLS stream).
+pub trait ImapStream: Read + Write + Send {}
+impl<T: Read + Write + Send> ImapStream for T {}
+
+/// Endpoint and auth metadata passed to a `CrossMailboxImapTransport`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImapConnectRequest {
+    pub account_id: String,
+    pub username: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: bool,
+    pub auth_kind: String,
+    pub is_dest: bool,
+    pub force_oauth_refresh: bool,
+}
+
+/// Connected IMAP stream and resolved credential (password or OAuth2 access token).
+pub struct ImapStreamSession {
+    pub stream: Box<dyn ImapStream>,
+    pub credential: String,
+    pub can_retry_oauth: bool,
+}
+
+/// Live transport hook supplied by `desktop-runtime` to provide TLS + OAuth refresh for IMAP.
+pub trait CrossMailboxImapTransport {
+    fn connect_imap(&mut self, req: &ImapConnectRequest) -> Result<ImapStreamSession, OpError>;
+}
+
+struct PlaintextImapTransport<'a> {
+    read_secret: &'a dyn Fn(&str) -> Result<Option<String>, String>,
+}
+
+impl CrossMailboxImapTransport for PlaintextImapTransport<'_> {
+    fn connect_imap(&mut self, req: &ImapConnectRequest) -> Result<ImapStreamSession, OpError> {
+        let overrides = active_loopback_overrides();
+        let account = AccountRow {
+            id: req.account_id.clone(),
+            email: String::new(),
+            username: req.username.clone(),
+            profile: String::new(),
+            auth_kind: req.auth_kind.clone(),
+            delimiter: String::new(),
+            mail_transport: "imap".to_string(),
+            gmail_generation: 0,
+            imap_host: req.imap_host.clone(),
+            imap_port: req.imap_port,
+            imap_tls: req.imap_tls,
+        };
+        let (host, port) = resolve_imap_endpoint(&account, req.is_dest, &overrides)?;
+        let credential = read_imap_credential(self.read_secret, &account)?;
+        if req.username.contains(['\r', '\n', '\0']) || credential.contains(['\r', '\n', '\0']) {
+            return Err(OpError::new(
+                "auth",
+                "Credentials contain unsupported control characters.",
+            ));
+        }
+        let addr: SocketAddr = if host == "127.0.0.1" {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+        } else {
+            (host.as_str(), port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+                .ok_or_else(|| OpError::new("PROVIDER_ERROR", "Could not resolve IMAP server."))?
+        };
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+            .map_err(|_| OpError::new("PROVIDER_ERROR", "Could not connect to IMAP server."))?;
+        let _ = stream.set_read_timeout(Some(IMAP_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IMAP_IO_TIMEOUT));
+        Ok(ImapStreamSession {
+            stream: Box::new(stream),
+            credential,
+            can_retry_oauth: false,
+        })
+    }
+}
+
 fn read_imap_credential(
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     account: &AccountRow,
@@ -3879,130 +3957,142 @@ fn parse_imap_fetch_tokens(
 }
 
 struct ImapClient {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    reader: BufReader<Box<dyn ImapStream>>,
     tag_seq: u32,
     capabilities: Vec<String>,
 }
 
 impl ImapClient {
     fn connect_and_auth(
-        host: &str,
-        port: u16,
         account: &AccountRow,
-        secret: &str,
+        is_dest: bool,
+        transport: &mut dyn CrossMailboxImapTransport,
     ) -> Result<Self, OpError> {
-        if account.username.contains(['\r', '\n', '\0']) || secret.contains(['\r', '\n', '\0']) {
+        if account.username.contains(['\r', '\n', '\0']) {
             return Err(OpError::new(
                 "auth",
                 "Credentials contain unsupported control characters.",
             ));
         }
-        let addr: SocketAddr = if host == "127.0.0.1" {
-            SocketAddr::from((Ipv4Addr::LOCALHOST, port))
-        } else {
-            (host, port)
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next())
-                .ok_or_else(|| OpError::new("PROVIDER_ERROR", "Could not resolve IMAP server."))?
-        };
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-            .map_err(|_| OpError::new("PROVIDER_ERROR", "Could not connect to IMAP server."))?;
-        let _ = stream.set_read_timeout(Some(IMAP_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IMAP_IO_TIMEOUT));
-        let writer = stream
-            .try_clone()
-            .map_err(|_| OpError::new("PROVIDER_ERROR", "IMAP stream setup failed."))?;
-        let mut reader = BufReader::new(stream);
+        for attempt in 0..=1 {
+            let sess = transport.connect_imap(&ImapConnectRequest {
+                account_id: account.id.clone(),
+                username: account.username.clone(),
+                imap_host: account.imap_host.clone(),
+                imap_port: account.imap_port,
+                imap_tls: account.imap_tls,
+                auth_kind: account.auth_kind.clone(),
+                is_dest,
+                force_oauth_refresh: attempt == 1,
+            })?;
+            if sess.credential.contains(['\r', '\n', '\0']) {
+                return Err(OpError::new(
+                    "auth",
+                    "Credentials contain unsupported control characters.",
+                ));
+            }
+            let can_retry = sess.can_retry_oauth;
+            let mut reader = BufReader::new(sess.stream);
+            let mut greeting = String::new();
+            reader
+                .read_line(&mut greeting)
+                .map_err(|_| OpError::new("PROVIDER_ERROR", "IMAP greeting failed."))?;
+            if !greeting.starts_with("* OK") {
+                return Err(OpError::new("PROVIDER_ERROR", "IMAP greeting rejected."));
+            }
+            let mut caps = extract_imap_capabilities(&[greeting]);
 
-        let mut greeting = String::new();
-        reader
-            .read_line(&mut greeting)
-            .map_err(|_| OpError::new("PROVIDER_ERROR", "IMAP greeting failed."))?;
-        if !greeting.starts_with("* OK") {
-            return Err(OpError::new("PROVIDER_ERROR", "IMAP greeting rejected."));
-        }
-        let mut caps = extract_imap_capabilities(&[greeting]);
+            let mut client = Self {
+                reader,
+                tag_seq: 0,
+                capabilities: Vec::new(),
+            };
 
-        let mut client = Self {
-            reader,
-            writer,
-            tag_seq: 0,
-            capabilities: Vec::new(),
-        };
-
-        let tag = client.next_tag();
-        let auth_cmd = if account.auth_kind == "oauth2" {
-            let raw = format!(
-                "user={}\x01auth=Bearer {}\x01\x01",
-                account.username, secret
-            );
-            let xoauth2 = base64_encode_std(raw.as_bytes());
-            format!("{tag} AUTHENTICATE XOAUTH2 {xoauth2}\r\n")
-        } else {
-            format!(
-                "{tag} LOGIN \"{}\" \"{}\"\r\n",
-                escape_imap_quoted(&account.username),
-                escape_imap_quoted(secret)
-            )
-        };
-        client
-            .writer
-            .write_all(auth_cmd.as_bytes())
-            .and_then(|_| client.writer.flush())
-            .map_err(|_| OpError::new("auth", "IMAP authentication write failed."))?;
-
-        let mut continuations = 0usize;
-        let auth_prefix = format!("{tag} ");
-        let mut auth_lines = Vec::new();
-        let auth_ok_line = loop {
-            let mut line = String::new();
-            let n = client
+            let tag = client.next_tag();
+            let auth_cmd = if account.auth_kind == "oauth2" {
+                let raw = format!(
+                    "user={}\x01auth=Bearer {}\x01\x01",
+                    account.username, sess.credential
+                );
+                let xoauth2 = base64_encode_std(raw.as_bytes());
+                format!("{tag} AUTHENTICATE XOAUTH2 {xoauth2}\r\n")
+            } else {
+                format!(
+                    "{tag} LOGIN \"{}\" \"{}\"\r\n",
+                    escape_imap_quoted(&account.username),
+                    escape_imap_quoted(&sess.credential)
+                )
+            };
+            client
                 .reader
-                .read_line(&mut line)
-                .map_err(|_| OpError::new("auth", "IMAP authentication failed."))?;
-            if n == 0 {
-                return Err(OpError::new("auth", "IMAP server closed connection."));
-            }
-            let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-            if trimmed.starts_with(&auth_prefix) {
-                if !trimmed.starts_with(&format!("{tag} OK")) {
-                    return Err(OpError::new("auth", "IMAP authentication rejected."));
-                }
-                break trimmed;
-            }
-            if trimmed == "+" || trimmed.starts_with("+ ") {
-                continuations += 1;
-                if continuations > 4 {
-                    return Err(OpError::new(
-                        "auth",
-                        "IMAP auth continuation exceeded limit.",
-                    ));
-                }
-                client
-                    .writer
-                    .write_all(b"\r\n")
-                    .and_then(|_| client.writer.flush())
-                    .map_err(|_| OpError::new("auth", "IMAP continuation failed."))?;
-                continue;
-            }
-            auth_lines.push(trimmed);
-        };
-        caps.extend(extract_imap_capabilities(&[auth_ok_line]));
-        caps.extend(extract_imap_capabilities(&auth_lines));
+                .get_mut()
+                .write_all(auth_cmd.as_bytes())
+                .and_then(|_| client.reader.get_mut().flush())
+                .map_err(|_| OpError::new("auth", "IMAP authentication write failed."))?;
 
-        if caps.is_empty()
-            || (!caps.iter().any(|c| c == "UIDPLUS") && !caps.iter().any(|c| c == "MOVE"))
-        {
-            let (cap_ok, cap_line, cap_lines) = client.command("CAPABILITY")?;
-            if cap_ok {
-                caps.extend(extract_imap_capabilities(&[cap_line]));
-                caps.extend(extract_imap_capabilities(&cap_lines));
+            let mut continuations = 0usize;
+            let auth_prefix = format!("{tag} ");
+            let mut auth_lines = Vec::new();
+            let mut auth_rejected = false;
+            let mut auth_ok_line = String::new();
+            loop {
+                let mut line = String::new();
+                let n = client
+                    .reader
+                    .read_line(&mut line)
+                    .map_err(|_| OpError::new("auth", "IMAP authentication failed."))?;
+                if n == 0 {
+                    return Err(OpError::new("auth", "IMAP server closed connection."));
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+                if trimmed.starts_with(&auth_prefix) {
+                    if !trimmed.starts_with(&format!("{tag} OK")) {
+                        auth_rejected = true;
+                        break;
+                    }
+                    auth_ok_line = trimmed;
+                    break;
+                }
+                if trimmed == "+" || trimmed.starts_with("+ ") {
+                    continuations += 1;
+                    if continuations > 4 {
+                        return Err(OpError::new(
+                            "auth",
+                            "IMAP auth continuation exceeded limit.",
+                        ));
+                    }
+                    client
+                        .reader
+                        .get_mut()
+                        .write_all(b"\r\n")
+                        .and_then(|_| client.reader.get_mut().flush())
+                        .map_err(|_| OpError::new("auth", "IMAP continuation failed."))?;
+                    continue;
+                }
+                auth_lines.push(trimmed);
             }
+            if auth_rejected {
+                if attempt == 0 && can_retry {
+                    continue;
+                }
+                return Err(OpError::new("auth", "IMAP authentication rejected."));
+            }
+            caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+            caps.extend(extract_imap_capabilities(&auth_lines));
+
+            if caps.is_empty()
+                || (!caps.iter().any(|c| c == "UIDPLUS") && !caps.iter().any(|c| c == "MOVE"))
+            {
+                let (cap_ok, cap_line, cap_lines) = client.command("CAPABILITY")?;
+                if cap_ok {
+                    caps.extend(extract_imap_capabilities(&[cap_line]));
+                    caps.extend(extract_imap_capabilities(&cap_lines));
+                }
+            }
+            client.capabilities = caps;
+            return Ok(client);
         }
-        client.capabilities = caps;
-        Ok(client)
+        Err(OpError::new("auth", "IMAP authentication rejected."))
     }
 
     fn next_tag(&mut self) -> String {
@@ -4043,9 +4133,10 @@ impl ImapClient {
 
     fn command(&mut self, cmd: &str) -> Result<(bool, String, Vec<String>), OpError> {
         let tag = self.next_tag();
-        self.writer
+        self.reader
+            .get_mut()
             .write_all(format!("{tag} {cmd}\r\n").as_bytes())
-            .and_then(|_| self.writer.flush())
+            .and_then(|_| self.reader.get_mut().flush())
             .map_err(|_| OpError::new("PROVIDER_ERROR", "IMAP command write failed."))?;
         self.read_tagged_lines(&tag)
     }
@@ -4093,9 +4184,10 @@ impl ImapClient {
     ) -> Result<(Vec<u8>, bool, bool), OpError> {
         let tag = self.next_tag();
         let cmd = format!("{tag} UID FETCH {expected_uid} (UID RFC822.SIZE FLAGS BODY.PEEK[])\r\n");
-        self.writer
+        self.reader
+            .get_mut()
             .write_all(cmd.as_bytes())
-            .and_then(|_| self.writer.flush())
+            .and_then(|_| self.reader.get_mut().flush())
             .map_err(|_| OpError::new("PROVIDER_ERROR", "IMAP FETCH write failed."))?;
         let prefix = format!("{tag} ");
         let mut fetched: Option<Vec<u8>> = None;
@@ -4197,9 +4289,10 @@ impl ImapClient {
             flags,
             raw.len()
         );
-        self.writer
+        self.reader
+            .get_mut()
             .write_all(cmd.as_bytes())
-            .and_then(|_| self.writer.flush())
+            .and_then(|_| self.reader.get_mut().flush())
             .map_err(|_| OpError::new("copy_rejected", "Failed sending IMAP APPEND."))?;
 
         let mut cont = String::new();
@@ -4212,10 +4305,11 @@ impl ImapClient {
                 "IMAP server rejected APPEND before accepting bytes.",
             ));
         }
-        self.writer
+        self.reader
+            .get_mut()
             .write_all(raw)
-            .and_then(|_| self.writer.write_all(b"\r\n"))
-            .and_then(|_| self.writer.flush())
+            .and_then(|_| self.reader.get_mut().write_all(b"\r\n"))
+            .and_then(|_| self.reader.get_mut().flush())
             .map_err(|_| OpError::new("copy_unknown", "IMAP APPEND upload interrupted."))?;
 
         let (ok, ok_line, _) = self
@@ -4245,9 +4339,10 @@ impl ImapClient {
             escape_imap_quoted(trash_folder)
         );
         if self
-            .writer
+            .reader
+            .get_mut()
             .write_all(cmd.as_bytes())
-            .and_then(|_| self.writer.flush())
+            .and_then(|_| self.reader.get_mut().flush())
             .is_err()
         {
             return Ok(false);
@@ -4265,9 +4360,10 @@ impl ImapClient {
     fn logout(mut self) {
         let tag = self.next_tag();
         let _ = self
-            .writer
+            .reader
+            .get_mut()
             .write_all(format!("{tag} LOGOUT\r\n").as_bytes());
-        let _ = self.writer.flush();
+        let _ = self.reader.get_mut().flush();
     }
 }
 
@@ -4330,12 +4426,10 @@ fn readback_gmail_raw_matches(expected_raw: &[u8], expected_sha: &str, fetched_r
     })
 }
 
-fn resolve_gmail_dest_label_id(
+fn cached_gmail_dest_label_id(
     mail_db: &Connection,
     dest_acc_id: &str,
     dest_folder_id: &str,
-    dest_base: &str,
-    dest_token: &str,
 ) -> Option<String> {
     if dest_folder_id.eq_ignore_ascii_case("INBOX") {
         return Some("INBOX".to_string());
@@ -4349,6 +4443,21 @@ fn resolve_gmail_dest_label_id(
                 return Some(f.provider_id.clone());
             }
         }
+    }
+    None
+}
+
+fn resolve_gmail_dest_label_id(
+    cached_label_id: Option<&str>,
+    dest_folder_id: &str,
+    dest_base: &str,
+    dest_token: &str,
+) -> Option<String> {
+    if dest_folder_id.eq_ignore_ascii_case("INBOX") {
+        return Some("INBOX".to_string());
+    }
+    if let Some(pid) = cached_label_id.filter(|s| !s.is_empty()) {
+        return Some(pid.to_string());
     }
     let res = http_json("GET", &format!("{dest_base}/labels"), dest_token, None);
     if res.status.is_some_and(|s| (200..300).contains(&s)) {
@@ -4366,12 +4475,11 @@ fn resolve_gmail_dest_label_id(
 }
 
 fn resolve_gmail_source_label_id(
-    mail_db: &Connection,
+    folders: &[FolderRow],
     msg: &MessageRow,
     src_base: &str,
     src_token: &str,
 ) -> Result<String, String> {
-    let folders = load_folders(mail_db, &msg.account_id).unwrap_or_default();
     let folder = folders.iter().find(|f| f.path == msg.folder_path);
     let wk = folder.map(|f| f.well_known.as_str()).unwrap_or("");
     let pid = folder.map(|f| f.provider_id.as_str()).unwrap_or("");
@@ -4448,6 +4556,16 @@ pub fn handle_cross_mailbox_copy(
     payload: &Value,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
 ) -> Result<Value, OpError> {
+    let mut plaintext = PlaintextImapTransport { read_secret };
+    handle_cross_mailbox_copy_with_transport(profile_dir, payload, read_secret, &mut plaintext)
+}
+
+pub fn handle_cross_mailbox_copy_with_transport(
+    profile_dir: &Path,
+    payload: &Value,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    transport: &mut dyn CrossMailboxImapTransport,
+) -> Result<Value, OpError> {
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let mail_db = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
     let copy_db = open_copy_journal(&profile_dir.join("copy-recovery.sqlite"))?;
@@ -4497,7 +4615,7 @@ pub fn handle_cross_mailbox_copy(
                     }
                 }
                 let folders = load_folders(&mail_db, &dest_acc.id)?;
-                let overrides = active_loopback_overrides();
+                drop(mail_db);
                 let backend = if dest_acc.mail_transport == "gmail_api" {
                     Backend::Gmail
                 } else {
@@ -4533,31 +4651,13 @@ pub fn handle_cross_mailbox_copy(
                         .and_then(|s| s.api_base_url)
                         .is_some();
                     if !has_mock_url {
-                        match resolve_imap_endpoint(&dest_acc, true, &overrides) {
-                            Ok((host, port)) => {
-                                match read_imap_credential(read_secret, &dest_acc) {
-                                    Ok(secret) => match ImapClient::connect_and_auth(
-                                        &host, port, &dest_acc, &secret,
-                                    ) {
-                                        Ok(client) => {
-                                            if !client.has_cap("UIDPLUS")
-                                                && !client.has_cap("IMAP4REV2")
-                                            {
-                                                copy_enabled = false;
-                                                copy_reason = "Destination IMAP server lacks UIDPLUS or IMAP4rev2 APPENDUID support.".to_string();
-                                            }
-                                            client.logout();
-                                        }
-                                        Err(e) => {
-                                            copy_enabled = false;
-                                            copy_reason = e.message;
-                                        }
-                                    },
-                                    Err(e) => {
-                                        copy_enabled = false;
-                                        copy_reason = e.message;
-                                    }
+                        match ImapClient::connect_and_auth(&dest_acc, true, transport) {
+                            Ok(client) => {
+                                if !client.has_cap("UIDPLUS") && !client.has_cap("IMAP4REV2") {
+                                    copy_enabled = false;
+                                    copy_reason = "Destination IMAP server lacks UIDPLUS or IMAP4rev2 APPENDUID support.".to_string();
                                 }
+                                client.logout();
                             }
                             Err(e) => {
                                 copy_enabled = false;
@@ -4833,15 +4933,34 @@ pub fn handle_cross_mailbox_copy(
                     "Source mailbox changed after review.",
                 ));
             }
+            let src_gmail_id = resolve_gmail_id(&mail_db, &msg);
+            let src_acc = if msg.raw_bytes.as_ref().is_none_or(|b| b.is_empty()) {
+                Some(
+                    load_account(&mail_db, &msg.account_id)?
+                        .ok_or_else(|| OpError::new("copy_review", "Source mailbox not found."))?,
+                )
+            } else {
+                None
+            };
+            let dest_acc = load_account(&mail_db, &ticket.dest_account_id)?
+                .ok_or_else(|| OpError::new("copy_review", "Destination mailbox not found."))?;
+            let dest_folders = load_folders(&mail_db, &dest_acc.id)?;
+            let dest_expected_uv = dest_folders
+                .iter()
+                .find(|f| f.path == ticket.dest_folder_id)
+                .map(|f| f.uid_validity)
+                .unwrap_or(0);
+            let dest_label_hint =
+                cached_gmail_dest_label_id(&mail_db, &dest_acc.id, &ticket.dest_folder_id);
+            drop(mail_db);
+
             let overrides = active_loopback_overrides();
             let raw_bytes = if let Some(bytes) = msg.raw_bytes.clone().filter(|b| !b.is_empty()) {
                 bytes
             } else {
-                let src_acc = load_account(&mail_db, &msg.account_id)?
-                    .ok_or_else(|| OpError::new("copy_review", "Source mailbox not found."))?;
+                let src_acc = src_acc.as_ref().unwrap();
                 if src_acc.mail_transport == "gmail_api" {
-                    let gid = resolve_gmail_id(&mail_db, &msg);
-                    if gid.is_empty() {
+                    if src_gmail_id.is_empty() {
                         return Err(OpError::new(
                             "copy_rejected",
                             "Gmail message identifier is missing; sync the folder first.",
@@ -4854,7 +4973,7 @@ pub fn handle_cross_mailbox_copy(
                         "GET",
                         &format!(
                             "{src_base}/messages/{}?format=raw",
-                            percent_encode_segment(&gid)
+                            percent_encode_segment(&src_gmail_id)
                         ),
                         src_secret.access_token.as_deref().unwrap_or(""),
                         None,
@@ -4874,9 +4993,7 @@ pub fn handle_cross_mailbox_copy(
                         })?;
                     base64_url_decode(raw_b64)?
                 } else {
-                    let (host, port) = resolve_imap_endpoint(&src_acc, false, &overrides)?;
-                    let secret = read_imap_credential(read_secret, &src_acc)?;
-                    let mut client = ImapClient::connect_and_auth(&host, port, &src_acc, &secret)?;
+                    let mut client = ImapClient::connect_and_auth(src_acc, false, transport)?;
                     client.select_folder(&msg.folder_path, msg.uid_validity, false)?;
                     let res = client.fetch_raw(msg.uid, MAX_COPY_SINGLE_BYTES);
                     client.logout();
@@ -4893,11 +5010,7 @@ pub fn handle_cross_mailbox_copy(
             let source_key = sha256_hex(
                 format!(
                     "{}:{}:{}:{}:{}",
-                    msg.account_id,
-                    msg.folder_path,
-                    msg.uid,
-                    resolve_gmail_id(&mail_db, &msg),
-                    raw_sha
+                    msg.account_id, msg.folder_path, msg.uid, src_gmail_id, raw_sha
                 )
                 .as_bytes(),
             );
@@ -4929,9 +5042,6 @@ pub fn handle_cross_mailbox_copy(
                 None => None,
             };
 
-            let dest_acc = load_account(&mail_db, &ticket.dest_account_id)?
-                .ok_or_else(|| OpError::new("copy_review", "Destination mailbox not found."))?;
-
             match CopyPhase::action(existing_phase, verify_existing) {
                 CopyAction::ReportUnknown => {
                     return Ok(json!({
@@ -4952,7 +5062,7 @@ pub fn handle_cross_mailbox_copy(
                         .map_err(|_| OpError::new("copy_recovery", "Invalid copy receipt."))?;
                     return readback_and_verify_copy(
                         profile_dir,
-                        &mail_db,
+                        dest_label_hint.as_deref(),
                         &copy_db,
                         &dest_acc,
                         &ticket.dest_folder_id,
@@ -4963,6 +5073,7 @@ pub fn handle_cross_mailbox_copy(
                         msg.unread,
                         msg.starred,
                         read_secret,
+                        transport,
                         true,
                     );
                 }
@@ -5041,8 +5152,7 @@ pub fn handle_cross_mailbox_copy(
                     use_mock_http = true;
                 } else {
                     let dest_label_id = resolve_gmail_dest_label_id(
-                        &mail_db,
-                        &dest_acc.id,
+                        dest_label_hint.as_deref(),
                         &ticket.dest_folder_id,
                         &dest_base,
                         dest_token,
@@ -5116,9 +5226,7 @@ pub fn handle_cross_mailbox_copy(
                     });
                 }
             } else if dest_acc.mail_transport == "imap" && !use_mock_http {
-                let (host, port) = resolve_imap_endpoint(&dest_acc, true, &overrides)?;
-                let secret = read_imap_credential(read_secret, &dest_acc)?;
-                let mut client = ImapClient::connect_and_auth(&host, port, &dest_acc, &secret)?;
+                let mut client = ImapClient::connect_and_auth(&dest_acc, true, transport)?;
                 if !client.has_cap("UIDPLUS") && !client.has_cap("IMAP4REV2") {
                     client.logout();
                     save_copy_receipt(
@@ -5136,12 +5244,7 @@ pub fn handle_cross_mailbox_copy(
                         "Destination IMAP server does not support UIDPLUS or IMAP4rev2 APPENDUID.",
                     ));
                 }
-                let expected_uv = load_folders(&mail_db, &dest_acc.id)?
-                    .into_iter()
-                    .find(|f| f.path == ticket.dest_folder_id)
-                    .map(|f| f.uid_validity)
-                    .unwrap_or(0);
-                client.select_folder(&ticket.dest_folder_id, expected_uv, true)?;
+                client.select_folder(&ticket.dest_folder_id, dest_expected_uv, true)?;
                 let append_res = client.append_message(
                     &ticket.dest_folder_id,
                     &raw_bytes,
@@ -5329,7 +5432,7 @@ pub fn handle_cross_mailbox_copy(
 
             readback_and_verify_copy(
                 profile_dir,
-                &mail_db,
+                dest_label_hint.as_deref(),
                 &copy_db,
                 &dest_acc,
                 &ticket.dest_folder_id,
@@ -5340,6 +5443,7 @@ pub fn handle_cross_mailbox_copy(
                 msg.unread,
                 msg.starred,
                 read_secret,
+                transport,
                 false,
             )
         }
@@ -5388,7 +5492,7 @@ fn verify_imap_readback(
 #[allow(clippy::too_many_arguments)]
 fn readback_and_verify_copy(
     profile_dir: &Path,
-    mail_db: &Connection,
+    dest_label_hint: Option<&str>,
     copy_db: &Connection,
     dest_acc: &AccountRow,
     dest_folder_id: &str,
@@ -5399,6 +5503,7 @@ fn readback_and_verify_copy(
     expected_unread: bool,
     expected_starred: bool,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    transport: &mut dyn CrossMailboxImapTransport,
     is_reused: bool,
 ) -> Result<Value, OpError> {
     let copy_key = receipt_body["copyKey"].as_str().unwrap_or("").to_string();
@@ -5442,9 +5547,7 @@ fn readback_and_verify_copy(
         let dest_uv = receipt_body["destination"]["uidValidity"]
             .as_i64()
             .unwrap_or(0);
-        let (host, port) = resolve_imap_endpoint(dest_acc, true, &overrides)?;
-        let secret = read_imap_credential(read_secret, dest_acc)?;
-        let mut client = ImapClient::connect_and_auth(&host, port, dest_acc, &secret)?;
+        let mut client = ImapClient::connect_and_auth(dest_acc, true, transport)?;
         let res = verify_imap_readback(
             &mut client,
             dest_folder_id,
@@ -5530,13 +5633,7 @@ fn readback_and_verify_copy(
             .as_str()
             .map(str::to_string)
             .or_else(|| {
-                resolve_gmail_dest_label_id(
-                    mail_db,
-                    &dest_acc.id,
-                    dest_folder_id,
-                    &dest_base,
-                    dest_token,
-                )
+                resolve_gmail_dest_label_id(dest_label_hint, dest_folder_id, &dest_base, dest_token)
             });
         let has_dest_label = expected_label
             .as_deref()
@@ -5758,9 +5855,10 @@ fn save_copy_receipt(
 
 fn evaluate_move_capabilities(
     profile_dir: &Path,
-    mail_db: &Connection,
+    mail_db: Connection,
     payload: &Value,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    transport: &mut dyn CrossMailboxImapTransport,
 ) -> Value {
     let items = payload
         .get("items")
@@ -5775,9 +5873,14 @@ fn evaluate_move_capabilities(
             "moveReason": "Select at least one message to check Move support.",
         });
     }
-    let overrides = active_loopback_overrides();
+    struct MoveCapCheck {
+        kind: &'static str,
+        src_acc: AccountRow,
+        folder_path: String,
+        folders: Vec<FolderRow>,
+    }
     let mut backend_kind = "";
-    let mut imap_accounts_checked: HashSet<String> = HashSet::new();
+    let mut checks = Vec::with_capacity(items.len());
 
     for item in items {
         let email_id = item
@@ -5786,7 +5889,8 @@ fn evaluate_move_capabilities(
             .and_then(Value::as_str)
             .unwrap_or("");
         let acc_hint = item.get("accountId").and_then(Value::as_str);
-        let Ok((msg, is_local)) = load_any_source_message(profile_dir, mail_db, email_id, acc_hint)
+        let Ok((msg, is_local)) =
+            load_any_source_message(profile_dir, &mail_db, email_id, acc_hint)
         else {
             return json!({
                 "moveEnabled": false,
@@ -5803,7 +5907,7 @@ fn evaluate_move_capabilities(
                 "moveReason": "Local Folders and draft sources cannot use connected Move. Copy remains available.",
             });
         }
-        let Ok(Some(src_acc)) = load_account(mail_db, &msg.account_id) else {
+        let Ok(Some(src_acc)) = load_account(&mail_db, &msg.account_id) else {
             return json!({
                 "moveEnabled": false,
                 "sourceBackend": "",
@@ -5827,12 +5931,23 @@ fn evaluate_move_capabilities(
         if backend_kind.is_empty() {
             backend_kind = kind;
         }
-        let folders = load_folders(mail_db, &src_acc.id).unwrap_or_default();
-        let src_folder = folders.iter().find(|f| f.path == msg.folder_path);
-        if kind == "gmail_api" {
+        let folders = load_folders(&mail_db, &src_acc.id).unwrap_or_default();
+        checks.push(MoveCapCheck {
+            kind,
+            src_acc,
+            folder_path: msg.folder_path,
+            folders,
+        });
+    }
+    drop(mail_db);
+
+    let mut imap_accounts_checked: HashSet<String> = HashSet::new();
+    for check in checks {
+        if check.kind == "gmail_api" {
+            let src_folder = check.folders.iter().find(|f| f.path == check.folder_path);
             let wk = src_folder.map(|f| f.well_known.as_str()).unwrap_or("");
             let pid = src_folder.map(|f| f.provider_id.as_str()).unwrap_or("");
-            if is_gmail_non_removable_folder(&msg.folder_path, wk, pid) {
+            if is_gmail_non_removable_folder(&check.folder_path, wk, pid) {
                 return json!({
                     "moveEnabled": false,
                     "sourceBackend": "gmail_api",
@@ -5840,7 +5955,7 @@ fn evaluate_move_capabilities(
                     "moveReason": "This Gmail view has no single removable label (All Mail / Sent / Drafts / Trash / Spam). Open a specific label or Inbox to move, or choose Copy.",
                 });
             }
-            if let Err(e) = read_provider_secret(read_secret, &src_acc.id)
+            if let Err(e) = read_provider_secret(read_secret, &check.src_acc.id)
                 .and_then(|sec| check_google_secret_binding(profile_dir, &sec))
             {
                 return json!({
@@ -5851,11 +5966,11 @@ fn evaluate_move_capabilities(
                 });
             }
         } else {
-            let has_trash = folders.iter().any(|f| {
+            let has_trash = check.folders.iter().any(|f| {
                 matches!(
                     f.well_known.to_ascii_lowercase().as_str(),
                     "deleteditems" | "trash"
-                ) && f.path != msg.folder_path
+                ) && f.path != check.folder_path
             });
             if !has_trash {
                 return json!({
@@ -5865,42 +5980,20 @@ fn evaluate_move_capabilities(
                     "moveReason": "No separate Trash folder is available for this IMAP mailbox. Copy remains available.",
                 });
             }
-            if imap_accounts_checked.insert(src_acc.id.clone()) {
-                match resolve_imap_endpoint(&src_acc, false, &overrides) {
-                    Ok((host, port)) => match read_imap_credential(read_secret, &src_acc) {
-                        Ok(secret) => {
-                            match ImapClient::connect_and_auth(&host, port, &src_acc, &secret) {
-                                Ok(client) => {
-                                    let has_move = client.has_cap("MOVE");
-                                    client.logout();
-                                    if !has_move {
-                                        return json!({
-                                            "moveEnabled": false,
-                                            "sourceBackend": "imap",
-                                            "sourceGmailOnly": false,
-                                            "moveReason": "IMAP server does not support RFC 6851 MOVE. Copy remains available without EXPUNGE.",
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    return json!({
-                                        "moveEnabled": false,
-                                        "sourceBackend": "imap",
-                                        "sourceGmailOnly": false,
-                                        "moveReason": e.message,
-                                    });
-                                }
-                            }
-                        }
-                        Err(e) => {
+            if imap_accounts_checked.insert(check.src_acc.id.clone()) {
+                match ImapClient::connect_and_auth(&check.src_acc, false, transport) {
+                    Ok(client) => {
+                        let has_move = client.has_cap("MOVE");
+                        client.logout();
+                        if !has_move {
                             return json!({
                                 "moveEnabled": false,
                                 "sourceBackend": "imap",
                                 "sourceGmailOnly": false,
-                                "moveReason": e.message,
+                                "moveReason": "IMAP server does not support RFC 6851 MOVE. Copy remains available without EXPUNGE.",
                             });
                         }
-                    },
+                    }
                     Err(e) => {
                         return json!({
                             "moveEnabled": false,
@@ -6015,6 +6108,23 @@ pub fn handle_cross_mailbox_move(
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, OpError> {
+    let mut plaintext = PlaintextImapTransport { read_secret };
+    handle_cross_mailbox_move_with_transport(
+        profile_dir,
+        payload,
+        read_secret,
+        emit,
+        &mut plaintext,
+    )
+}
+
+pub fn handle_cross_mailbox_move_with_transport(
+    profile_dir: &Path,
+    payload: &Value,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    emit: &mut dyn FnMut(&str, Value),
+    transport: &mut dyn CrossMailboxImapTransport,
+) -> Result<Value, OpError> {
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let mail_db = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
     let copy_db = open_copy_journal(&profile_dir.join("copy-recovery.sqlite"))?;
@@ -6024,9 +6134,10 @@ pub fn handle_cross_mailbox_move(
     match action {
         "capabilities" => Ok(evaluate_move_capabilities(
             profile_dir,
-            &mail_db,
+            mail_db,
             payload,
             read_secret,
+            transport,
         )),
         "review" => {
             let items = payload
@@ -6240,9 +6351,14 @@ pub fn handle_cross_mailbox_move(
                 .ok_or_else(|| OpError::new("move_review", "Source account not found."))?;
             let dest_acc = load_account(&mail_db, &ticket.dest_account_id)?
                 .ok_or_else(|| OpError::new("move_review", "Destination account not found."))?;
+            let src_gmail_id = resolve_gmail_id(&mail_db, &msg);
+            let src_folders = load_folders(&mail_db, &src_acc.id)?;
+            let dest_label_hint =
+                cached_gmail_dest_label_id(&mail_db, &dest_acc.id, &ticket.dest_folder_id);
             let dest_key = sha256_hex(
                 format!("{}:{}", ticket.dest_account_id, ticket.dest_folder_id).as_bytes(),
             );
+            drop(mail_db);
             let overrides = active_loopback_overrides();
 
             // Locate verified Copy receipt (using exact raw_sha if present in DB, or matching source tuple).
@@ -6255,7 +6371,7 @@ pub fn handle_cross_mailbox_move(
                             msg.account_id,
                             msg.folder_path,
                             msg.uid,
-                            resolve_gmail_id(&mail_db, &msg),
+                            src_gmail_id,
                             rsha
                         )
                         .as_bytes(),
@@ -6326,7 +6442,7 @@ pub fn handle_cross_mailbox_move(
             // Re-verify destination copy is live & intact before mutating source.
             let verify_res = readback_and_verify_copy(
                 profile_dir,
-                &mail_db,
+                dest_label_hint.as_deref(),
                 &copy_db,
                 &dest_acc,
                 &ticket.dest_folder_id,
@@ -6337,6 +6453,7 @@ pub fn handle_cross_mailbox_move(
                 msg.unread,
                 msg.starred,
                 read_secret,
+                transport,
                 false,
             )?;
             if verify_res["phase"] != "verified" {
@@ -6387,7 +6504,7 @@ pub fn handle_cross_mailbox_move(
                     "accountId": msg.account_id,
                     "folderPath": msg.folder_path,
                     "uid": msg.uid,
-                    "providerId": resolve_gmail_id(&mail_db, &msg),
+                    "providerId": src_gmail_id,
                     "rawSha": raw_sha,
                     "binding": sha256_hex(msg.account_id.as_bytes()),
                 },
@@ -6423,7 +6540,7 @@ pub fn handle_cross_mailbox_move(
                 check_google_secret_binding(profile_dir, &src_secret)?;
                 let src_base = resolve_transfer_gmail_base(&src_secret, false, &overrides)?;
                 let src_token = src_secret.access_token.as_deref().unwrap_or("");
-                let provider_id = resolve_gmail_id(&mail_db, &msg);
+                let provider_id = src_gmail_id.clone();
                 if provider_id.is_empty() {
                     save_move_receipt(
                         &move_db,
@@ -6447,7 +6564,7 @@ pub fn handle_cross_mailbox_move(
                     }));
                 }
                 let source_label_id =
-                    match resolve_gmail_source_label_id(&mail_db, &msg, &src_base, src_token) {
+                    match resolve_gmail_source_label_id(&src_folders, &msg, &src_base, src_token) {
                         Ok(lid) => lid,
                         Err(detail) => {
                             save_move_receipt(
@@ -6589,7 +6706,6 @@ pub fn handle_cross_mailbox_move(
                     now_ms(),
                     &move_body,
                 )?;
-                drop(mail_db);
                 let (cache_ok, affected_folders) = update_mail_sqlite_after_gmail_unlabel(
                     profile_dir,
                     &msg.account_id,
@@ -6626,7 +6742,6 @@ pub fn handle_cross_mailbox_move(
             }
 
             // IMAP source Move via RFC 6851 UID MOVE (never EXPUNGE fallback).
-            let src_folders = load_folders(&mail_db, &src_acc.id)?;
             let trash_path = src_folders
                 .into_iter()
                 .find(|f| {
@@ -6658,9 +6773,7 @@ pub fn handle_cross_mailbox_move(
                     "detail": "No separate Trash folder is available for this IMAP mailbox; original preserved without EXPUNGE.",
                 }));
             };
-            let (host, port) = resolve_imap_endpoint(&src_acc, false, &overrides)?;
-            let secret = read_imap_credential(read_secret, &src_acc)?;
-            let mut client = ImapClient::connect_and_auth(&host, port, &src_acc, &secret)?;
+            let mut client = ImapClient::connect_and_auth(&src_acc, false, transport)?;
             if !client.has_cap("MOVE") {
                 client.logout();
                 save_move_receipt(
@@ -6734,7 +6847,6 @@ pub fn handle_cross_mailbox_move(
                         now_ms(),
                         &move_body,
                     )?;
-                    drop(mail_db);
                     let cache_ok = update_mail_sqlite_after_imap_move(
                         profile_dir,
                         &msg.account_id,
