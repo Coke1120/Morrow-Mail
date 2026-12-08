@@ -24,7 +24,7 @@ async function main() {
     assert.deepEqual(outputs[index], expected[index], `${requests[index].op} fixture ${index + 1}`);
   }
   const unit = spawnCargo(["test", "--locked",
-    "--manifest-path", manifest, "ipc::tests"], {
+    "--manifest-path", manifest, "--lib"], {
     encoding: "utf8", timeout: 300_000,
   });
   if (unit.error) {
