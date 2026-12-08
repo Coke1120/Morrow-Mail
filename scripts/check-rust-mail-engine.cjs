@@ -110,11 +110,12 @@ async function main() {
     "mail:discoverMail", "mail:connectImapSmtp", "mail:addAccount", "mail:migrateGmail",
     "mail:cancelOAuth", "mail:oauthStatus", "mail:googleOauthStatus", "mail:importGoogleOauth",
     "mail:clearGoogleOauth", "mail:removeAccount", "mail:setAccountLabel", "mail:setOnline",
-    "mail:listFromNetwork", "mail:send", "mail:grantOrganize", "mail:grantVacation", "mail:grantRules",
+    "mail:listFromNetwork", "mail:moveFolder", "mail:folderManagement", "mail:send",
+    "mail:grantOrganize", "mail:grantVacation", "mail:grantRules",
   ]) {
     assert.ok(ipcSource.includes(`"${ch}"`), `mail-engine ipc.rs missing channel ${ch}`);
   }
-  console.log(`rust-mail-engine parity ok (${requests.length} fixtures + SEC-07 127.0.0.1:0 loopback + 17 B4-2 IPC channels)`);
+  console.log(`rust-mail-engine parity ok (${requests.length} fixtures + SEC-07 127.0.0.1:0 loopback + 19 mail-engine IPC channels)`);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

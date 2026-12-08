@@ -4,8 +4,9 @@ use crate::oauth_google::google_oauth_status;
 use crate::storage::ok;
 use crate::transport::{
     add_account, cancel_oauth, clear_google_oauth_cmd, connect_imap_smtp, discover_mail,
-    grant_purpose, import_google_oauth_cmd, list_from_network, migrate_gmail, oauth_status_cmd,
-    remove_account_cmd, send_mail, set_account_label_cmd, set_online,
+    folder_management_imap, grant_purpose, import_google_oauth_cmd, list_from_network,
+    migrate_gmail, move_imap_folder, oauth_status_cmd, remove_account_cmd, send_mail,
+    set_account_label_cmd, set_online,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_ipc_dispatcher::Window;
@@ -44,6 +45,8 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             ok(json!({ "online": current }))
         }
         "mail:listFromNetwork" => list_from_network(host, payload),
+        "mail:moveFolder" => move_imap_folder(host, payload),
+        "mail:folderManagement" => folder_management_imap(host, payload),
         "mail:send" => send_mail(host, payload),
         "mail:grantOrganize" => grant_purpose(host, payload, Purpose::Organize),
         "mail:grantVacation" => grant_purpose(host, payload, Purpose::Vacation),
@@ -292,7 +295,7 @@ mod tests {
                     } else if cmd.starts_with("A002 LIST ") {
                         s.write_all(b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\Sent) \"/\" \"Sent\"\r\n* LIST (\\Drafts) \"/\" \"Drafts\"\r\nA002 OK LIST completed\r\n").unwrap();
                     } else if cmd.starts_with("A002 SELECT ") {
-                        s.write_all(b"* 3 EXISTS\r\nA002 OK [READ-WRITE] SELECT completed\r\n")
+                        s.write_all(b"* 0 EXISTS\r\nA002 OK [READ-WRITE] SELECT completed\r\n")
                             .unwrap();
                     } else if cmd == "A003 LOGOUT" {
                         s.write_all(b"* BYE\r\nA003 OK LOGOUT\r\n").unwrap();
@@ -1100,14 +1103,19 @@ mod tests {
                 }
                 let target = req_line.split_whitespace().nth(1).unwrap_or("");
                 let resp = if target.starts_with("/gmail/v1/users/me/messages?") {
-                    let ids: Vec<Value> = (0..25).map(|i| json!({ "id": format!("gm-{i}") })).collect();
+                    let ids: Vec<Value> = (0..25)
+                        .map(|i| json!({ "id": format!("gm-{i}") }))
+                        .collect();
                     json!({ "messages": ids }).to_string()
                 } else {
                     let gid = target
                         .strip_prefix("/gmail/v1/users/me/messages/")
                         .and_then(|s| s.split('?').next())
                         .unwrap_or("gm-0");
-                    let idx: i64 = gid.strip_prefix("gm-").and_then(|n| n.parse().ok()).unwrap_or(0);
+                    let idx: i64 = gid
+                        .strip_prefix("gm-")
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
                     json!({
                         "id": gid,
                         "threadId": format!("th-{idx}"),
@@ -1245,7 +1253,8 @@ mod tests {
                     })
                     .to_string()
                 } else if target.starts_with("/gmail/v1/users/me/messages?labelIds=INBOX") {
-                    json!({ "messages": [{ "id": "gm-shared" }, { "id": "gm-inbox-only" }] }).to_string()
+                    json!({ "messages": [{ "id": "gm-shared" }, { "id": "gm-inbox-only" }] })
+                        .to_string()
                 } else if target.starts_with("/gmail/v1/users/me/messages?labelIds=Label_Work&") {
                     if work_removed_srv.load(Ordering::SeqCst) {
                         json!({ "messages": [] }).to_string()
@@ -1260,10 +1269,12 @@ mod tests {
                         })
                         .to_string()
                     }
-                } else if target.starts_with("/gmail/v1/users/me/messages?labelIds=Label_Work_2026") {
+                } else if target.starts_with("/gmail/v1/users/me/messages?labelIds=Label_Work_2026")
+                {
                     json!({ "messages": [{ "id": "gm-nested" }] }).to_string()
                 } else if target == "/gmail/v1/users/me/messages?maxResults=25" {
-                    json!({ "messages": [{ "id": "gm-shared" }, { "id": "gm-trashed" }] }).to_string()
+                    json!({ "messages": [{ "id": "gm-shared" }, { "id": "gm-trashed" }] })
+                        .to_string()
                 } else {
                     let gid = target
                         .strip_prefix("/gmail/v1/users/me/messages/")
@@ -1332,7 +1343,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(work["value"]["success"], true, "{work}");
-        assert!(!saw_empty_label_query.load(Ordering::SeqCst), "empty labelIds= leaked");
+        assert!(
+            !saw_empty_label_query.load(Ordering::SeqCst),
+            "empty labelIds= leaked"
+        );
         assert_eq!(work["value"]["data"]["total"], 1);
         assert_eq!(work["value"]["data"]["emails"][0]["subject"], "Shared Msg");
 
@@ -1345,7 +1359,10 @@ mod tests {
         .unwrap();
         assert_eq!(nested["value"]["success"], true, "{nested}");
         assert_eq!(nested["value"]["data"]["total"], 1);
-        assert_eq!(nested["value"]["data"]["emails"][0]["subject"], "Nested 2026");
+        assert_eq!(
+            nested["value"]["data"]["emails"][0]["subject"],
+            "Nested 2026"
+        );
 
         // 4. Sync All Mail (__gmail_all__): must exclude TRASH.
         let all_mail = dispatch(
@@ -1376,9 +1393,505 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(inbox_count, 2, "INBOX copy must not be overwritten or pruned");
+        assert_eq!(
+            inbox_count, 2,
+            "INBOX copy must not be overwritten or pruned"
+        );
 
         stop_srv.store(true, Ordering::SeqCst);
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn imap_sync_fetches_messages_updates_unread_uidvalidity_and_shrinks_total() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _cleanup = EnvReset;
+
+        let mut host = TestHost::new("imap-sync-shrink");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES
+                ('imap-pw', 'pw@example.test', 'pw@example.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, 100, 'password', 'imap'),
+                ('imap-xo', 'xo@example.test', 'xo@example.test', 'outlook', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, 101, 'oauth2', 'imap');
+             INSERT INTO folders (account_id, path, name, well_known, total, unread, uid_validity)
+             VALUES
+                ('imap-pw', 'INBOX', 'Inbox', 'inbox', 0, 0, 0),
+                ('imap-xo', 'INBOX', 'Inbox', 'inbox', 0, 0, 0);",
+        )
+        .unwrap();
+        drop(db);
+        host.write_secret("imap-pw", "pw-secret-99").unwrap();
+        host.write_secret(
+            "imap-xo",
+            &json!({
+                "provider": "microsoft",
+                "purpose": "imap",
+                "accessToken": "xo-access-1",
+                "refreshToken": "xo-refresh-1",
+                "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+                "expiresAtMs": 9_999_999_999_999i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let deleted_one = Arc::new(AtomicBool::new(false));
+        let deleted_srv = Arc::clone(&deleted_one);
+        let saw_xoauth2 = Arc::new(AtomicBool::new(false));
+        let xoauth2_srv = Arc::clone(&saw_xoauth2);
+        let session_count = Arc::new(AtomicUsize::new(0));
+        let sessions_srv = Arc::clone(&session_count);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).unwrap();
+
+        let handle = thread::spawn(move || {
+            let msg1_hdr = b"From: Alice <alice@example.test>\r\nTo: pw@example.test\r\nSubject: First Unread\r\nDate: Mon, 08 Dec 2026 10:00:00 +0000\r\nMessage-ID: <m1@example.test>\r\n\r\n";
+            let msg1_body = b"Hello from IMAP body one";
+            let msg2_hdr = b"From: Bob <bob@example.test>\r\nTo: pw@example.test\r\nSubject: Second Read\r\nDate: Mon, 08 Dec 2026 11:00:00 +0000\r\nMessage-ID: <m2@example.test>\r\n\r\n";
+            let msg2_body = b"Second body already seen";
+
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = srv.accept() else {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                sessions_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                s.write_all(b"* OK mock IMAP ready\r\n").unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.starts_with("A001 LOGIN ") {
+                        s.write_all(b"A001 OK LOGIN completed\r\n").unwrap();
+                    } else if cmd.starts_with("A001 AUTHENTICATE XOAUTH2 ") {
+                        xoauth2_srv.store(true, Ordering::SeqCst);
+                        s.write_all(b"A001 OK AUTHENTICATE completed\r\n").unwrap();
+                    } else if cmd.starts_with("A002 SELECT ") {
+                        let exists = if deleted_srv.load(Ordering::SeqCst) {
+                            1
+                        } else {
+                            2
+                        };
+                        s.write_all(
+                            format!(
+                                "* {exists} EXISTS\r\n* OK [UIDVALIDITY 777] ok\r\nA002 OK [READ-WRITE] SELECT completed\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .unwrap();
+                    } else if cmd.ends_with("UID SEARCH ALL") {
+                        if deleted_srv.load(Ordering::SeqCst) {
+                            s.write_all(
+                                format!("* SEARCH 11\r\n{tag} OK SEARCH completed\r\n").as_bytes(),
+                            )
+                            .unwrap();
+                        } else {
+                            s.write_all(
+                                format!("* SEARCH 10 11\r\n{tag} OK SEARCH completed\r\n")
+                                    .as_bytes(),
+                            )
+                            .unwrap();
+                        }
+                    } else if cmd.contains("UID FETCH ") {
+                        let mut out = Vec::new();
+                        if !deleted_srv.load(Ordering::SeqCst) {
+                            out.extend_from_slice(
+                                format!(
+                                    "* 1 FETCH (UID 10 FLAGS () INTERNALDATE \"08-Dec-2026 10:00:00 +0000\" BODY[HEADER] {{{}}}\r\n",
+                                    msg1_hdr.len()
+                                )
+                                .as_bytes(),
+                            );
+                            out.extend_from_slice(msg1_hdr);
+                            out.extend_from_slice(
+                                format!(" BODY[TEXT]<0> {{{}}}\r\n", msg1_body.len()).as_bytes(),
+                            );
+                            out.extend_from_slice(msg1_body);
+                            out.extend_from_slice(b")\r\n");
+                        }
+                        out.extend_from_slice(
+                            format!(
+                                "* 2 FETCH (UID 11 FLAGS (\\Seen) INTERNALDATE \"08-Dec-2026 11:00:00 +0000\" BODY[HEADER] {{{}}}\r\n",
+                                msg2_hdr.len()
+                            )
+                            .as_bytes(),
+                        );
+                        out.extend_from_slice(msg2_hdr);
+                        out.extend_from_slice(
+                            format!(" BODY[TEXT]<0> {{{}}}\r\n", msg2_body.len()).as_bytes(),
+                        );
+                        out.extend_from_slice(msg2_body);
+                        out.extend_from_slice(
+                            format!(")\r\n{tag} OK UID FETCH completed\r\n").as_bytes(),
+                        );
+                        s.write_all(&out).unwrap();
+                    } else if cmd.ends_with(" LOGOUT") {
+                        s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "imapPort": port, "nowMs": 90_000 }).to_string(),
+        );
+
+        // 1. Initial sync (2 messages: 1 unread, 1 seen)
+        let first = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "imap-pw", "folderId": "INBOX", "limit": 50 }),
+        )
+        .unwrap();
+        assert_eq!(first["value"]["success"], true, "{first}");
+        assert_eq!(first["value"]["data"]["total"], 2);
+        assert_eq!(
+            first["value"]["data"]["emails"][0]["subject"],
+            "Second Read"
+        );
+        assert_eq!(
+            first["value"]["data"]["emails"][1]["subject"],
+            "First Unread"
+        );
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (tot1, unr1, uv1): (i64, i64, i64) = db
+            .query_row(
+                "SELECT total, unread, uid_validity FROM folders WHERE account_id = 'imap-pw' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((tot1, unr1, uv1), (2, 1, 777));
+        let body1: String = db
+            .query_row(
+                "SELECT text_body FROM messages WHERE account_id = 'imap-pw' AND uid = 10",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(body1, "Hello from IMAP body one");
+        drop(db);
+
+        // 2. Server deletes unread UID 10 -> folders.total MUST shrink 2 -> 1 and unread 1 -> 0
+        deleted_one.store(true, Ordering::SeqCst);
+        let second = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "imap-pw", "folderId": "INBOX", "limit": 50 }),
+        )
+        .unwrap();
+        assert_eq!(second["value"]["success"], true, "{second}");
+        assert_eq!(second["value"]["data"]["total"], 1);
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (tot2, unr2): (i64, i64) = db
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'imap-pw' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (tot2, unr2),
+            (1, 0),
+            "folders.total must shrink when server deletes messages"
+        );
+        drop(db);
+
+        // 3. XOAUTH2 IMAP sync works too
+        let xo_res = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "imap-xo", "folderId": "INBOX", "limit": 50 }),
+        )
+        .unwrap();
+        assert_eq!(xo_res["value"]["success"], true, "{xo_res}");
+        assert_eq!(xo_res["value"]["data"]["total"], 1);
+        assert!(saw_xoauth2.load(Ordering::SeqCst));
+        assert!(session_count.load(Ordering::SeqCst) >= 3);
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn imap_folder_management_create_and_move_folder_password_and_xoauth2() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _cleanup = EnvReset;
+
+        let mut host = TestHost::new("imap-folder-ops");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, auth_kind, mail_transport, gmail_generation)
+             VALUES
+                ('imap-pw', 'pw@example.test', 'pw@example.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 100, 'password', 'imap', 2),
+                ('imap-xo', 'xo@example.test', 'xo@example.test', 'outlook', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 101, 'oauth2', 'imap', 3);
+             INSERT INTO folders (account_id, path, name, well_known)
+             VALUES
+                ('imap-pw', 'INBOX', 'Inbox', 'inbox'),
+                ('imap-pw', 'Projects', 'Projects', NULL),
+                ('imap-pw', 'Projects/Q4', 'Q4', NULL),
+                ('imap-pw', 'Clients', 'Clients', NULL),
+                ('imap-xo', 'INBOX', 'Inbox', 'inbox'),
+                ('imap-xo', 'Work', 'Work', NULL);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts)
+             VALUES
+                ('m-proj', 'imap-pw', 'Projects', 1, 1, 't1', 'Proj', '2026-12-08T00:00:00Z', 100),
+                ('m-q4', 'imap-pw', 'Projects/Q4', 2, 1, 't2', 'Q4', '2026-12-08T00:00:00Z', 101);",
+        )
+        .unwrap();
+        drop(db);
+        host.write_secret("imap-pw", "pw-secret-123").unwrap();
+        host.write_secret(
+            "imap-xo",
+            &json!({
+                "provider": "microsoft",
+                "purpose": "imap",
+                "accessToken": "xo-tok-2",
+                "refreshToken": "xo-rt-2",
+                "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+                "expiresAtMs": 9_999_999_999_999i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mailboxes = Arc::new(StdMutex::new(vec![
+            "INBOX".to_owned(),
+            "Projects".to_owned(),
+            "Projects/Q4".to_owned(),
+            "Clients".to_owned(),
+            "Work".to_owned(),
+        ]));
+        let commands = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let mb_srv = Arc::clone(&mailboxes);
+        let cmd_srv = Arc::clone(&commands);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).unwrap();
+
+        let handle = thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = srv.accept() else {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                s.write_all(b"* OK mock IMAP folder server\r\n").unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    cmd_srv.lock().unwrap().push(cmd.clone());
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.starts_with("A001 LOGIN ")
+                        || cmd.starts_with("A001 AUTHENTICATE XOAUTH2 ")
+                    {
+                        s.write_all(b"A001 OK auth ok\r\n").unwrap();
+                    } else if let Some(rest) = cmd.strip_prefix(&format!("{tag} CREATE ")) {
+                        let name = rest.trim().trim_matches('"').to_owned();
+                        mb_srv.lock().unwrap().push(name);
+                        s.write_all(format!("{tag} OK CREATE completed\r\n").as_bytes())
+                            .unwrap();
+                    } else if let Some(rest) = cmd.strip_prefix(&format!("{tag} RENAME ")) {
+                        let args: Vec<&str> = rest.split('"').collect();
+                        if args.len() >= 4 {
+                            let from = args[1].to_owned();
+                            let to = args[3].to_owned();
+                            let prefix = format!("{from}/");
+                            let mut guard = mb_srv.lock().unwrap();
+                            for item in guard.iter_mut() {
+                                if *item == from {
+                                    *item = to.clone();
+                                } else if item.starts_with(&prefix) {
+                                    let suffix = item[from.len()..].to_owned();
+                                    *item = format!("{to}{suffix}");
+                                }
+                            }
+                        }
+                        s.write_all(format!("{tag} OK RENAME completed\r\n").as_bytes())
+                            .unwrap();
+                    } else if let Some(rest) = cmd.strip_prefix(&format!("{tag} LIST \"\" ")) {
+                        let pattern = rest.trim().trim_matches('"');
+                        let guard = mb_srv.lock().unwrap();
+                        for item in guard.iter() {
+                            if pattern == "*" || item == pattern {
+                                s.write_all(
+                                    format!("* LIST (\\HasNoChildren) \"/\" \"{item}\"\r\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                            }
+                        }
+                        s.write_all(format!("{tag} OK LIST completed\r\n").as_bytes())
+                            .unwrap();
+                    } else if cmd.ends_with(" LOGOUT") {
+                        s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "imapPort": port, "nowMs": 95_000 }).to_string(),
+        );
+
+        // 1. CRLF / NUL injection must be rejected before any TCP traffic
+        let crlf_create = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "create", "accountId": "imap-pw", "name": "Bad\r\nCREATE Evil", "expectedEpoch": 2 }),
+        )
+        .unwrap();
+        assert_eq!(crlf_create["value"]["success"], false);
+        let nul_move = dispatch(
+            &mut host,
+            "mail:moveFolder",
+            &json!({ "accountId": "imap-pw", "folderId": "Projects\0Evil", "destinationId": "Clients" }),
+        )
+        .unwrap();
+        assert_eq!(nul_move["value"]["success"], false);
+        assert!(commands.lock().unwrap().is_empty());
+
+        // 2. Non-Main windows must reject mail:moveFolder and mail:folderManagement
+        host.window = Window::Reader;
+        assert!(dispatch(&mut host, "mail:moveFolder", &json!({})).is_none());
+        assert!(dispatch(&mut host, "mail:folderManagement", &json!({})).is_none());
+        host.window = Window::Main;
+
+        // 3. Password IMAP review + CREATE (root) + LIST readback
+        let rev = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "review", "intent": "create", "accountId": "imap-pw", "expectedEpoch": 2 }),
+        )
+        .unwrap();
+        assert_eq!(rev["value"]["success"], true, "{rev}");
+        let rev_id = rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let created = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "create", "accountId": "imap-pw", "reviewId": rev_id, "name": "Invoices", "expectedEpoch": 2 }),
+        )
+        .unwrap();
+        assert_eq!(created["value"]["success"], true, "{created}");
+        assert_eq!(created["value"]["data"]["path"], "Invoices");
+
+        // 4. XOAUTH2 IMAP CREATE (subfolder under Work)
+        let xo_created = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "create", "accountId": "imap-xo", "parentId": "Work", "name": "2026", "expectedEpoch": 3 }),
+        )
+        .unwrap();
+        assert_eq!(xo_created["value"]["success"], true, "{xo_created}");
+        assert_eq!(xo_created["value"]["data"]["path"], "Work/2026");
+
+        // 5. Password IMAP mail:moveFolder (RENAME Projects -> Clients/Projects + child Projects/Q4 -> Clients/Projects/Q4)
+        let moved = dispatch(
+            &mut host,
+            "mail:moveFolder",
+            &json!({ "accountId": "imap-pw", "folderId": "Projects", "destinationId": "Clients" }),
+        )
+        .unwrap();
+        assert_eq!(moved["value"]["success"], true, "{moved}");
+        assert_eq!(moved["value"]["data"]["id"], "Clients/Projects");
+
+        // 6. XOAUTH2 IMAP mail:moveFolder (RENAME Work/2026 -> top-level 2026)
+        let xo_moved = dispatch(
+            &mut host,
+            "mail:moveFolder",
+            &json!({ "accountId": "imap-xo", "folderId": "Work/2026", "destinationId": "" }),
+        )
+        .unwrap();
+        assert_eq!(xo_moved["value"]["success"], true, "{xo_moved}");
+        assert_eq!(xo_moved["value"]["data"]["id"], "2026");
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let inv_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'imap-pw' AND path = 'Invoices'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inv_count, 1);
+        let q4_msg_folder: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm-q4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q4_msg_folder, "Clients/Projects/Q4");
+        let xo_folder_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'imap-xo' AND path = '2026'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(xo_folder_count, 1);
+
+        let recorded_cmds = commands.lock().unwrap();
+        assert!(recorded_cmds
+            .iter()
+            .any(|c| c.contains("CREATE \"Invoices\"")));
+        assert!(recorded_cmds
+            .iter()
+            .any(|c| c.contains("CREATE \"Work/2026\"")));
+        assert!(recorded_cmds
+            .iter()
+            .any(|c| c.contains("RENAME \"Projects\" \"Clients/Projects\"")));
+        assert!(recorded_cmds
+            .iter()
+            .any(|c| c.contains("RENAME \"Work/2026\" \"2026\"")));
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
     }
 }
