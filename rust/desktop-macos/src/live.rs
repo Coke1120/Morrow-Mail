@@ -13,7 +13,9 @@ use morrow_desktop_runtime::{
         is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
         MemorySandboxSecrets, PlatformEffects,
     },
-    paths::{resolve as resolve_runtime_paths, Environment, Platform},
+    paths::{
+        resolve as resolve_runtime_paths, select_default_user_data_dir, Environment, Platform,
+    },
 };
 use morrow_ipc_dispatcher::session::WindowKey;
 #[cfg(test)]
@@ -452,11 +454,14 @@ fn resolve_default_profile_dir_from(
         .find(|v| !v.is_empty())
         .is_some_and(|v| !trim_ecmascript(v).is_empty());
     let home_trimmed = home.map(trim_ecmascript).unwrap_or("");
-    if !has_env_override && home_trimmed.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Missing HOME directory for Morrow Mail profile",
-        ));
+    if !has_env_override {
+        if home_trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing HOME directory for Morrow Mail profile",
+            ));
+        }
+        return select_default_user_data_dir(Platform::Darwin, home_trimmed, &env);
     }
     let resolved = resolve_runtime_paths(Platform::Darwin, home_trimmed, &env, None, None);
     Ok(PathBuf::from(resolved.user_data))
@@ -535,11 +540,28 @@ impl LiveProfile {
 
     pub fn new_default(directory: PathBuf, smoke: bool) -> io::Result<Self> {
         Ok(Self {
-            core: LiveCore::new(
+            core: LiveCore::new_with_settlement(
                 directory,
                 MacOsEffects::new_with_options(ProfileMode::DefaultUser, smoke),
+                !smoke,
             )?,
         })
+    }
+
+    #[cfg(test)]
+    pub fn new_default_memory_for_test(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new_with_settlement(
+                directory,
+                MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, smoke, true),
+                !smoke,
+            )?,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn debug_lines(&self) -> Vec<Value> {
+        self.core.debug_lines()
     }
 
     #[cfg(test)]
@@ -898,5 +920,102 @@ mod tests {
             mem_default.smoke_clipboard_text().as_deref(),
             Some("memory-clip")
         );
+    }
+
+    #[test]
+    fn macos_legacy_morrow_mail_dir_and_settlement_cutover() {
+        use morrow_sqlite_fts::{Command, Storage};
+
+        // 1. Legacy morrow-mail/ with Rank 2 DB is chosen over Morrow Mail/ with Rank 0/1 shell/config.
+        let fake_home = tempfile::tempdir().unwrap();
+        let app_support = fake_home.path().join("Library").join("Application Support");
+        let standard = app_support.join("Morrow Mail");
+        let legacy = app_support.join("morrow-mail");
+        fs::create_dir_all(&standard).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(standard.join("window-state.json"), "{}").unwrap();
+        fs::write(standard.join("settings.json"), "{}").unwrap();
+
+        let db_path = legacy.join(MAIL_DB);
+        seed_db(&legacy);
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+                 INSERT INTO morrow_storage VALUES (1, 'mac-gen', 1);",
+            )
+            .unwrap();
+        {
+            let mut store = Storage::open(&db_path).unwrap();
+            store
+                .transact(&[Command {
+                    sql: "INSERT INTO messages VALUES (
+                        'm-2', 'syn-1', 'INBOX', 'From Journal', 'j@example.invalid', 'j@example.invalid', 'Journal',
+                        '2026-07-11T10:00:00Z', 'header', 1783764000000, 1, 1, 1, '',
+                        'thr-2', 'From Journal', 'Body', '<p>Body</p>', '[]', '[]', '[]', '[]', 0, 0, '<m2@e>', NULL
+                    )".to_owned(),
+                    bindings: vec![vec![]],
+                }])
+                .unwrap();
+        }
+        fs::write(legacy.join("mail.sqlite.live"), b"stale-live").unwrap();
+
+        let chosen = resolve_default_profile_dir_from(
+            Some(fake_home.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen, legacy);
+
+        // 2. Smoke mode (smoke=true) must NOT touch .journal or .live.
+        let smoke_live = LiveProfile::new_default_memory_for_test(chosen.clone(), true).unwrap();
+        assert!(legacy.join("mail.sqlite.journal").exists());
+        assert!(legacy.join("mail.sqlite.live").exists());
+        let blocked = smoke_live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
+        );
+        assert_eq!(blocked["value"]["error"]["code"], "mail_journal");
+        drop(smoke_live);
+
+        // 3. DefaultUser (!smoke) settles MORROWJ1 in place and immediately reads journaled mail.
+        let live = LiveProfile::new_default_memory_for_test(chosen, false).unwrap();
+        assert!(!legacy.join("mail.sqlite.journal").exists());
+        assert!(!legacy.join("mail.sqlite.live").exists());
+        let accounts = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
+        );
+        assert_eq!(accounts["value"]["success"], true);
+        assert_eq!(accounts["value"]["data"][0]["id"], "syn-1");
+
+        let list = live.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "operation": "invoke",
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(list["value"]["success"], true);
+        let items = list["value"]["data"]["emails"].as_array().unwrap();
+        assert!(items.iter().any(|m| m["id"] == "m-2"));
+
+        // 4. Corrupt journal fails closed without crashing window, logs storage.replay, preserves .journal.
+        drop(live);
+        fs::write(legacy.join("mail.sqlite.journal"), b"CORRUPT_HEADER").unwrap();
+        let degraded = LiveProfile::new_default_memory_for_test(legacy.clone(), false).unwrap();
+        assert!(legacy.join("mail.sqlite.journal").exists());
+        assert!(degraded
+            .debug_lines()
+            .iter()
+            .any(|line| line["stage"] == "storage.replay"));
+        let err_reply = degraded.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
+        );
+        assert_eq!(err_reply["value"]["error"]["code"], "mail_journal");
     }
 }
