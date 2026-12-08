@@ -3841,6 +3841,117 @@ button.folder.is-filter-match:not([aria-current="true"]) {
   background: rgba(255, 255, 255, 0.08);
 }
 
+button.account.favorites-section-heading {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+}
+
+button.account.favorites-section-heading .folder-twist-mark {
+  flex: none;
+  margin: 0;
+}
+
+button.account.favorites-section-heading .name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.favorite-line {
+  gap: 2px;
+}
+
+.favorite-line > button.favorite-folder {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  height: 32px;
+  border: 0;
+  border-radius: 6px;
+  padding: 0 6px 0 4px;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  color: #fff;
+}
+
+button.favorite-folder:hover { background: rgba(255, 255, 255, 0.1); }
+button.favorite-folder[aria-current="true"] { background: rgba(255, 255, 255, 0.16); }
+button.favorite-folder.is-unavailable {
+  color: rgba(255, 255, 255, 0.62);
+}
+button.favorite-folder.is-unavailable:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+button.favorite-folder.is-filter-match:not([aria-current="true"]) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+button.favorite-folder .folder-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+button.favorite-folder .name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.favorite-mailbox {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+button.favorite-unpin {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  opacity: 0;
+}
+
+.favorite-line:hover button.favorite-unpin,
+.favorite-line:focus-within button.favorite-unpin,
+.favorite-line.is-unavailable button.favorite-unpin {
+  opacity: 1;
+}
+
+button.favorite-unpin:hover,
+button.favorite-unpin:focus-visible {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+
+#folders .favorite-unpin:focus-visible {
+  outline: 2px solid #b9d5ad;
+  outline-offset: -2px;
+}
+
 button.folder-twist,
 .folder-twist-spacer,
 .folder-twist-mark {
