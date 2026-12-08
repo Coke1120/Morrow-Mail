@@ -459,6 +459,24 @@ function checkWindowsLive() {
         const beforeLegacyMailSha = sha256(legacyMailDb);
         const beforeLegacyTemplatesSha = sha256(legacyTemplatesDb);
 
+        const legacyCanon = fs.realpathSync.native(legacyDir);
+        const legacySwapStaging = path.join(legacyCanon, ".morrow-update-0.9.9");
+        const legacySwapBackup = path.join(legacySwapStaging, "previous.app");
+        const legacySwapTarget = path.join(legacyCanon, "app-target");
+        fs.mkdirSync(legacySwapBackup, { recursive: true });
+        fs.writeFileSync(path.join(legacySwapBackup, "sentinel.txt"), "restored-win-legacy-live", "utf8");
+        fs.writeFileSync(
+          path.join(legacySwapStaging, "journal.json"),
+          JSON.stringify({
+            state: "swapping",
+            version: "0.9.9",
+            target: legacySwapTarget,
+            sha256: "0".repeat(64),
+            size: 128,
+          }),
+          "utf8",
+        );
+
         const legacyEnv = { ...env, APPDATA: fakeAppData, MORROW_MAIL_SECRETS: "memory" };
         delete legacyEnv.MORROW_USER_DATA;
         delete legacyEnv.MORROW_MAIL_DIR;
@@ -468,6 +486,11 @@ function checkWindowsLive() {
 
         assert.equal(sha256(legacyMailDb), beforeLegacyMailSha, "Fake-APPDATA default live smoke must leave mail.sqlite untouched");
         assert.equal(sha256(legacyTemplatesDb), beforeLegacyTemplatesSha, "Fake-APPDATA default live smoke must leave templates.sqlite untouched");
+        assert.equal(
+          fs.readFileSync(path.join(legacySwapTarget, "sentinel.txt"), "utf8"),
+          "restored-win-legacy-live",
+          "Interrupted swap backup was not restored on legacy default live startup",
+        );
         const legacySettings = JSON.parse(fs.readFileSync(path.join(legacyDir, "settings.json"), "utf8"));
         assert.equal(legacySettings.theme, "dark", "Expected default live smoke to resolve legacy morrow-mail profile");
         assert.ok(!fs.existsSync(path.join(standardDir, "settings.json")), "Shell-only Morrow Mail must not receive settings.json");
