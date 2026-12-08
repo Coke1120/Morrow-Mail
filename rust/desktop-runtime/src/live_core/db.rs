@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     fs, io,
     path::Path,
@@ -20,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::zip_directory;
 
 use super::{
-    error_envelope,
+    error_envelope, fts_sync,
     local_archive_read::{build_search_excerpt, fold_nfc_lower},
     recipient_index::{self, DbIdentity, RecipientIndex},
     PlatformEffects, MAIL_DB, TEMPLATES_DB,
@@ -48,6 +49,8 @@ fn map_db_err(err: rusqlite::Error, code: &str, message: &str) -> Value {
 pub(crate) struct SummaryColumns {
     pub(crate) has_from_address: bool,
     pub(crate) has_from_display_name: bool,
+    pub(crate) has_text_body: bool,
+    pub(crate) has_html_body: bool,
     pub(crate) has_has_body: bool,
     pub(crate) has_body_complete: bool,
     pub(crate) has_body_warning: bool,
@@ -75,6 +78,8 @@ impl SummaryColumns {
             match name.as_str() {
                 "from_address" => cols.has_from_address = true,
                 "from_display_name" => cols.has_from_display_name = true,
+                "text_body" => cols.has_text_body = true,
+                "html_body" => cols.has_html_body = true,
                 "has_body" => cols.has_has_body = true,
                 "body_complete" => cols.has_body_complete = true,
                 "body_warning" => cols.has_body_warning = true,
@@ -2123,28 +2128,21 @@ pub fn handle_search(
 
 pub(crate) fn handle_search_with_db(db: &Connection, payload: &Value) -> Result<Value, Value> {
     let cols = SummaryColumns::detect(db);
+    let has_fts = has_table(db, "message_fts");
     let has_fts_doc = has_table(db, "message_fts_doc");
-    let fts_complete = if has_fts_doc {
-        Some(!has_missing_fts_doc(db))
-    } else {
-        Some(false)
-    };
-    let (result, _) = handle_search_inner(db, cols, has_fts_doc, fts_complete, payload)?;
-    Ok(result)
+    let fts_complete = has_fts && has_fts_doc && !has_missing_fts_doc(db);
+    handle_search_inner(db, cols, has_fts, has_fts_doc, fts_complete, payload)
 }
 
 pub(crate) fn handle_search_with_cache(
     cached: &mut CachedDb,
     payload: &Value,
-) -> Result<(Value, bool), Value> {
-    let fts_complete = if cached.has_fts_doc {
-        Some(cached.check_fts_doc_complete())
-    } else {
-        Some(false)
-    };
+) -> Result<Value, Value> {
+    let fts_complete = cached.has_fts && cached.check_fts_doc_complete();
     handle_search_inner(
         &cached.conn,
         cached.summary_cols,
+        cached.has_fts,
         cached.has_fts_doc,
         fts_complete,
         payload,
@@ -2154,10 +2152,11 @@ pub(crate) fn handle_search_with_cache(
 fn handle_search_inner(
     db: &Connection,
     cols: SummaryColumns,
+    has_fts: bool,
     has_fts_doc: bool,
-    fts_complete_hint: Option<bool>,
+    fts_complete: bool,
     payload: &Value,
-) -> Result<(Value, bool), Value> {
+) -> Result<Value, Value> {
     #[derive(Default, Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     struct SearchPayload {
@@ -2258,35 +2257,89 @@ fn handle_search_inner(
     let tx = db
         .unchecked_transaction()
         .map_err(|err| map_db_err(err, "mail_db", "Search snapshot failed."))?;
-    let count = |sql: &str, bindings: &[morrow_sqlite_fts::Value]| {
-        tx.query_row(sql, params_from_iter(bindings), |row| {
-            row.get::<_, i64>(0).map(|n| n as u64)
-        })
+    if options.account_required && options.account.filter(|v| !v.is_empty()).is_none() {
+        return Ok(json!([]));
+    }
+    let extracted_terms;
+    let raw_terms: &[String] = match options.tokens {
+        Some(tokens) => tokens,
+        None => {
+            extracted_terms = inspect_terms(options.query).tokens;
+            &extracted_terms
+        }
     };
-    let Some(planned) = build_query(&options, count)
-        .map_err(|err| map_db_err(err, "search_index", "Search index query failed."))?
-    else {
-        let needs_catch_up =
-            has_fts_doc && !fts_complete_hint.unwrap_or_else(|| !has_missing_fts_doc(&tx));
-        return Ok((json!([]), needs_catch_up));
+    let search_terms: Vec<&str> = raw_terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| !term.is_empty() && term.encode_utf16().count() <= 80)
+        .take(16)
+        .collect();
+    if search_terms.is_empty() {
+        return Ok(json!([]));
+    }
+    let limit = if options.timeline {
+        1001
+    } else {
+        options
+            .limit
+            .filter(|n| n.is_finite())
+            .unwrap_or(100.0)
+            .clamp(1.0, 100.0) as usize
     };
-    let ids = {
-        let mut id_stmt = tx
-            .prepare_cached(&planned.sql)
-            .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?;
-        let collected = id_stmt
-            .query_map(params_from_iter(&planned.bindings), |row| {
-                row.get::<_, String>(0)
+    let mut ids = if has_fts {
+        let count = |sql: &str, bindings: &[morrow_sqlite_fts::Value]| {
+            tx.query_row(sql, params_from_iter(bindings), |row| {
+                row.get::<_, i64>(0).map(|n| n as u64)
             })
-            .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?;
-        collected
+        };
+        if let Some(planned) = build_query(&options, count)
+            .map_err(|err| map_db_err(err, "search_index", "Search index query failed."))?
+        {
+            let mut id_stmt = tx
+                .prepare_cached(&planned.sql)
+                .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?;
+            let collected = id_stmt
+                .query_map(params_from_iter(&planned.bindings), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?;
+            collected
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
     };
-    let needs_catch_up =
-        has_fts_doc && !fts_complete_hint.unwrap_or_else(|| !has_missing_fts_doc(&tx));
+    if !fts_complete {
+        let fallback_ids = like_fallback_ids(
+            &tx,
+            cols,
+            has_fts,
+            has_fts_doc,
+            &options,
+            &search_terms,
+            limit as i64,
+        )?;
+        if !fallback_ids.is_empty() {
+            if ids.is_empty() {
+                ids = fallback_ids;
+            } else {
+                let mut seen: HashSet<String> = ids.iter().cloned().collect();
+                for fid in fallback_ids {
+                    if ids.len() >= limit {
+                        break;
+                    }
+                    if seen.insert(fid.clone()) {
+                        ids.push(fid);
+                    }
+                }
+            }
+        }
+    }
     if ids.is_empty() {
-        return Ok((json!([]), needs_catch_up));
+        return Ok(json!([]));
     }
 
     let preview_needles: Vec<String> = if req.include_search_preview {
@@ -2325,6 +2378,38 @@ fn handle_search_inner(
         } else {
             None
         };
+        let mut raw_doc_stmt = if req.include_search_preview && !fts_complete {
+            let from_address = if cols.has_from_address {
+                "from_address"
+            } else {
+                "NULL AS from_address"
+            };
+            let from_display_name = if cols.has_from_display_name {
+                "from_display_name"
+            } else {
+                "NULL AS from_display_name"
+            };
+            let text_body = if cols.has_text_body {
+                "text_body"
+            } else {
+                "NULL AS text_body"
+            };
+            let html_body = if cols.has_html_body {
+                "html_body"
+            } else {
+                "NULL AS html_body"
+            };
+            let sql = format!(
+                "SELECT subject, from_addr, {from_address}, {from_display_name}, snippet, {text_body}, {html_body}
+                 FROM main.messages WHERE id COLLATE BINARY = ?1"
+            );
+            Some(
+                tx.prepare_cached(&sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Search preview query failed."))?,
+            )
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(ids.len());
         for (idx, id) in ids.iter().enumerate() {
             let item_res = row_stmt.query_row([id], |row| {
@@ -2337,9 +2422,9 @@ fn handle_search_inner(
             });
             match item_res {
                 Ok(mut item) => {
-                    if idx < 100 {
-                        if let Some(ref mut dstmt) = doc_stmt {
-                            if let Ok(Some((subj, sender, body))) = dstmt
+                    if idx < 100 && req.include_search_preview {
+                        let fts_doc = doc_stmt.as_mut().and_then(|dstmt| {
+                            dstmt
                                 .query_row([id], |r| {
                                     Ok((
                                         r.get::<_, String>(0)?,
@@ -2348,12 +2433,58 @@ fn handle_search_inner(
                                     ))
                                 })
                                 .optional()
+                                .ok()
+                                .flatten()
+                        });
+                        let preview_doc = fts_doc.or_else(|| {
+                            raw_doc_stmt.as_mut().and_then(|rstmt| {
+                                rstmt
+                                    .query_row([id], |r| {
+                                        let subj =
+                                            r.get::<_, Option<String>>(0)?.unwrap_or_default();
+                                        let from_addr =
+                                            r.get::<_, Option<String>>(1)?.unwrap_or_default();
+                                        let from_address = r.get::<_, Option<String>>(2)?;
+                                        let from_display_name = r.get::<_, Option<String>>(3)?;
+                                        let snippet =
+                                            r.get::<_, Option<String>>(4)?.unwrap_or_default();
+                                        let text_body = r.get::<_, Option<String>>(5)?;
+                                        let html_body = r.get::<_, Option<String>>(6)?;
+                                        let sender = sender_preview(
+                                            from_addr,
+                                            from_address,
+                                            from_display_name,
+                                        );
+                                        let body = if let Some(tb) = text_body
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            tb.to_owned()
+                                        } else if let Some(hb) = html_body
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            fts_sync::strip_html_to_text(
+                                                hb,
+                                                fts_sync::MAX_FTS_BODY_CHARS,
+                                            )
+                                        } else {
+                                            snippet
+                                        };
+                                        Ok((subj, sender, body))
+                                    })
+                                    .optional()
+                                    .ok()
+                                    .flatten()
+                            })
+                        });
+                        if let Some((subj, sender, body)) = preview_doc {
+                            if let Some(preview) =
+                                build_fts_doc_preview(&subj, &sender, &body, &needle_refs)
                             {
-                                if let Some(preview) =
-                                    build_fts_doc_preview(&subj, &sender, &body, &needle_refs)
-                                {
-                                    item["searchPreview"] = preview;
-                                }
+                                item["searchPreview"] = preview;
                             }
                         }
                     }
@@ -2368,7 +2499,217 @@ fn handle_search_inner(
         out
     };
     drop(tx);
-    Ok((json!(rows), needs_catch_up))
+    Ok(json!(rows))
+}
+
+fn escape_like_pattern(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 2);
+    out.push('%');
+    for ch in term.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn like_fallback_ids(
+    tx: &rusqlite::Transaction<'_>,
+    cols: SummaryColumns,
+    has_fts: bool,
+    has_fts_doc: bool,
+    options: &Search<'_>,
+    terms: &[&str],
+    limit: i64,
+) -> Result<Vec<String>, Value> {
+    let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::new();
+    let push_param =
+        |bindings: &mut Vec<morrow_sqlite_fts::Value>, val: morrow_sqlite_fts::Value| -> String {
+            bindings.push(val);
+            format!("?{}", bindings.len())
+        };
+    let mut filters: Vec<String> = Vec::new();
+
+    if has_fts && has_fts_doc {
+        filters.push(
+            "NOT EXISTS (SELECT 1 FROM main.message_fts_doc d WHERE d.message_id = m.id)"
+                .to_owned(),
+        );
+    } else if has_fts {
+        filters.push(
+            "NOT EXISTS (SELECT 1 FROM main.message_fts f WHERE f.message_id = m.id)".to_owned(),
+        );
+    }
+
+    if let Some(account) = options.account.filter(|v| !v.is_empty()) {
+        let p = push_param(&mut bindings, account.to_owned().into());
+        filters.push(format!("m.account_id = {p}"));
+    }
+    if let Some(folder) = options.folder.filter(|v| !v.is_empty()) {
+        let p = push_param(&mut bindings, folder.to_owned().into());
+        filters.push(format!("m.folder_path = {p}"));
+    }
+    if options.date_from.is_some() || options.date_before.is_some() {
+        filters.push("m.date_source IS NOT 'unknown'".to_owned());
+        if let Some(date_from) = options.date_from {
+            let p = push_param(&mut bindings, date_from.to_owned().into());
+            filters.push(format!("julianday(m.date_iso) >= julianday({p})"));
+        }
+        if let Some(date_before) = options.date_before {
+            let p = push_param(&mut bindings, date_before.to_owned().into());
+            filters.push(format!("julianday(m.date_iso) < julianday({p})"));
+        }
+    }
+    if options.filter_to_me {
+        filters.push(
+            "EXISTS (SELECT 1 FROM main.accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)"
+                .to_owned(),
+        );
+    }
+
+    let raw_words: Vec<&str> = if options.tokens.is_none() {
+        options
+            .query
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let use_raw_words = raw_words.len() == terms.len();
+
+    let mut term_pats: Vec<(String, Option<String>)> = Vec::with_capacity(terms.len());
+    for (idx, term) in terms.iter().enumerate() {
+        let pat = escape_like_pattern(term);
+        let alt_pat = if use_raw_words {
+            raw_words
+                .get(idx)
+                .copied()
+                .filter(|raw| !raw.is_ascii() && *raw != *term)
+                .map(escape_like_pattern)
+        } else {
+            None
+        };
+        term_pats.push((pat, alt_pat));
+    }
+
+    let build_field_like = |col_expr: &str, p_pat: &str, p_alt: Option<&str>| -> String {
+        if let Some(pa) = p_alt {
+            format!("({col_expr} LIKE {p_pat} ESCAPE '\\' OR {col_expr} LIKE {pa} ESCAPE '\\')")
+        } else {
+            format!("{col_expr} LIKE {p_pat} ESCAPE '\\'")
+        }
+    };
+
+    let mut relevance_parts = Vec::with_capacity(term_pats.len());
+    for (pat, alt_pat) in term_pats {
+        let p_pat = push_param(&mut bindings, pat.into());
+        let p_alt = alt_pat.map(|a| push_param(&mut bindings, a.into()));
+        let p_alt_ref = p_alt.as_deref();
+
+        let subj_cond = build_field_like("COALESCE(m.subject, '')", &p_pat, p_alt_ref);
+        let mut sender_branches = vec![build_field_like(
+            "COALESCE(m.from_addr, '')",
+            &p_pat,
+            p_alt_ref,
+        )];
+        if cols.has_from_address {
+            sender_branches.push(build_field_like(
+                "COALESCE(m.from_address, '')",
+                &p_pat,
+                p_alt_ref,
+            ));
+        }
+        if cols.has_from_display_name {
+            sender_branches.push(build_field_like(
+                "COALESCE(m.from_display_name, '')",
+                &p_pat,
+                p_alt_ref,
+            ));
+        }
+        let sender_cond = sender_branches.join(" OR ");
+
+        let mut all_branches = vec![
+            subj_cond.clone(),
+            sender_cond.clone(),
+            build_field_like("COALESCE(m.snippet, '')", &p_pat, p_alt_ref),
+        ];
+        if cols.has_text_body {
+            all_branches.push(build_field_like(
+                "COALESCE(m.text_body, '')",
+                &p_pat,
+                p_alt_ref,
+            ));
+        }
+        if cols.has_html_body {
+            all_branches.push(build_field_like(
+                "COALESCE(m.html_body, '')",
+                &p_pat,
+                p_alt_ref,
+            ));
+        }
+        filters.push(format!("({})", all_branches.join(" OR ")));
+        if options.sort.is_none() {
+            relevance_parts.push(format!(
+                "(CASE WHEN {subj_cond} THEN 6 WHEN ({sender_cond}) THEN 4 ELSE 1 END)"
+            ));
+        }
+    }
+
+    let (sort_key, collation) = match options.sort.unwrap_or(SortField::Date) {
+        SortField::Date => ("m.list_sort_ts", ""),
+        SortField::Sender if cols.has_from_display_name => (
+            "COALESCE(NULLIF(m.from_display_name, ''), m.from_addr, '')",
+            " COLLATE NOCASE",
+        ),
+        SortField::Sender => ("COALESCE(NULLIF(m.from_addr, ''), '')", " COLLATE NOCASE"),
+        SortField::Subject => ("COALESCE(m.subject, '')", " COLLATE NOCASE"),
+        SortField::Recipient if options.include_draft_to => (
+            "COALESCE(morrow_first_draft_to(m.to_json), '')",
+            " COLLATE NOCASE",
+        ),
+        SortField::Recipient => (
+            "COALESCE(json_extract(m.to_json, '$[0]'), '')",
+            " COLLATE NOCASE",
+        ),
+    };
+    let direction = if options.sort.is_some() && options.ascending {
+        "ASC"
+    } else {
+        "DESC"
+    };
+    let order = if options.sort.is_none() {
+        let rel_expr = relevance_parts.join(" + ");
+        format!(
+            "({rel_expr}) DESC, {sort_key}{collation} {direction}, m.id COLLATE BINARY {direction}"
+        )
+    } else {
+        format!("{sort_key}{collation} {direction}, m.id COLLATE BINARY {direction}")
+    };
+    let p_limit = push_param(&mut bindings, limit.into());
+    let where_clause = filters.join(" AND ");
+    let sql = format!(
+        "SELECT m.id
+         FROM main.messages m
+         CROSS JOIN main.accounts connected ON connected.id = m.account_id
+         WHERE {where_clause}
+         ORDER BY {order}
+         LIMIT {p_limit}"
+    );
+    let mut stmt = tx
+        .prepare_cached(&sql)
+        .map_err(|err| map_db_err(err, "search_index", "Search fallback query failed."))?;
+    let rows = stmt
+        .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
+        .map_err(|err| map_db_err(err, "search_index", "Search fallback query failed."))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|err| map_db_err(err, "search_index", "Search fallback query failed."))?;
+    Ok(rows)
 }
 
 fn has_missing_fts_doc(db: &Connection) -> bool {
