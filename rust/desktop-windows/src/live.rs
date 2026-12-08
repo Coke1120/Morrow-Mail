@@ -12,7 +12,9 @@ use morrow_desktop_runtime::{
         is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, ExternalUrlOutput,
         LiveCore, MemorySandboxSecrets, PlatformEffects, RecoveryScan,
     },
-    paths::{resolve as resolve_runtime_paths, Environment, Platform},
+    paths::{
+        resolve as resolve_runtime_paths, select_default_user_data_dir, Environment, Platform,
+    },
 };
 use morrow_ipc_dispatcher::session::WindowKey;
 #[cfg(windows)]
@@ -566,8 +568,7 @@ fn resolve_default_profile_dir_from(
             "Missing APPDATA and USERPROFILE for Morrow Mail profile",
         ));
     }
-    let resolved = resolve_runtime_paths(platform, home_trimmed, &env, None, None);
-    Ok(PathBuf::from(resolved.user_data))
+    select_default_user_data_dir(platform, home_trimmed, &env)
 }
 
 fn validate_and_create_default_profile_dir(directory: &Path) -> io::Result<PathBuf> {
@@ -656,11 +657,28 @@ impl LiveProfile {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn new_default(directory: PathBuf, smoke: bool) -> io::Result<Self> {
         Ok(Self {
-            core: LiveCore::new(
+            core: LiveCore::new_with_settlement(
                 directory,
                 WindowsEffects::new_with_options(ProfileMode::DefaultUser, smoke)?,
+                !smoke,
             )?,
         })
+    }
+
+    #[cfg(test)]
+    pub fn new_default_memory_for_test(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new_with_settlement(
+                directory,
+                WindowsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, smoke, true)?,
+                !smoke,
+            )?,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn debug_lines(&self) -> Vec<Value> {
+        self.core.debug_lines()
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -1219,5 +1237,137 @@ mod tests {
         assert_eq!(fast["value"]["data"][0]["id"], "syn-1");
 
         drop(rw_conn);
+    }
+
+    #[test]
+    fn windows_legacy_morrow_mail_dir_and_settlement_cutover() {
+        use morrow_sqlite_fts::{Command, Storage};
+
+        let root = temp_profile();
+        #[cfg(windows)]
+        let (base_dir, platform, home_arg, appdata_arg) = {
+            let appdata = root.path().join("AppData").join("Roaming");
+            (appdata, Platform::Win32, None, true)
+        };
+        #[cfg(not(windows))]
+        let (base_dir, platform, home_arg, appdata_arg) = {
+            let app_support = root.path().join("Library").join("Application Support");
+            (
+                app_support,
+                Platform::Darwin,
+                Some(root.path().to_str().unwrap()),
+                false,
+            )
+        };
+        let appdata_str = base_dir.to_str().unwrap();
+        let standard = base_dir.join("Morrow Mail");
+        let legacy = base_dir.join("morrow-mail");
+        fs::create_dir_all(standard.join("webview2-ebwebview")).unwrap();
+        fs::write(standard.join("window-state.json"), "{}").unwrap();
+        fs::write(standard.join("morrow-instance.lock"), "999").unwrap();
+        fs::write(standard.join("settings.json"), "{}").unwrap();
+
+        fs::create_dir_all(&legacy).unwrap();
+        let db_path = legacy.join(MAIL_DB);
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+                 INSERT INTO morrow_storage VALUES (1, 'win-gen', 1);
+                 CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+                 INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom');
+                 CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+                 INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+                 CREATE TABLE messages (
+                   id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+                   from_addr TEXT, from_address TEXT, from_display_name TEXT,
+                   date_iso TEXT, date_source TEXT, list_sort_ts INTEGER, unread INTEGER,
+                   has_body INTEGER, body_complete INTEGER, body_warning TEXT,
+                   thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
+                   to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
+                   is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+                 );
+                 CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);",
+            )
+            .unwrap();
+        {
+            let mut store = Storage::open(&db_path).unwrap();
+            store
+                .transact(&[Command {
+                    sql: "INSERT INTO messages VALUES (
+                        'm-win', 'syn-1', 'INBOX', 'Win Journal', 'w@example.invalid', 'w@example.invalid', 'Win',
+                        '2026-07-11T10:00:00Z', 'header', 1783764000000, 1, 1, 1, '',
+                        'thr-w', 'Win Journal', 'Body', '<p>Body</p>', '[]', '[]', '[]', '[]', 0, 0, '<mw@e>', NULL
+                    )".to_owned(),
+                    bindings: vec![vec![]],
+                }])
+                .unwrap();
+        }
+        fs::write(legacy.join("mail.sqlite.live"), b"stale-live").unwrap();
+
+        let chosen = resolve_default_profile_dir_from(
+            platform,
+            home_arg,
+            appdata_arg.then_some(appdata_str),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen, legacy);
+
+        // Portable mode still outranks legacy APPDATA\morrow-mail when present.
+        let portable_host = temp_profile();
+        let portable_data = portable_host.path().join("morrow-portable-data");
+        fs::create_dir(&portable_data).unwrap();
+        let portable_chosen = resolve_default_profile_dir_from(
+            platform,
+            home_arg,
+            appdata_arg.then_some(appdata_str),
+            Some(portable_host.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(portable_chosen, portable_data);
+
+        // Smoke mode leaves sidecars untouched.
+        let smoke_live = LiveProfile::new_default_memory_for_test(chosen.clone(), true).unwrap();
+        assert!(legacy.join("mail.sqlite.journal").exists());
+        assert!(legacy.join("mail.sqlite.live").exists());
+        drop(smoke_live);
+
+        // DefaultUser (!smoke) settles MORROWJ1 and exposes journaled mail.
+        let live = LiveProfile::new_default_memory_for_test(chosen, false).unwrap();
+        assert!(!legacy.join("mail.sqlite.journal").exists());
+        assert!(!legacy.join("mail.sqlite.live").exists());
+        let list = live.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "operation": "invoke",
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(list["value"]["success"], true);
+        let items = list["value"]["data"]["emails"].as_array().unwrap();
+        assert!(items.iter().any(|m| m["id"] == "m-win"));
+
+        // Corrupt journal fails closed without panic, records storage.replay, preserves .journal.
+        drop(live);
+        fs::write(legacy.join("mail.sqlite.journal"), b"CORRUPT_WIN").unwrap();
+        let degraded = LiveProfile::new_default_memory_for_test(legacy.clone(), false).unwrap();
+        assert!(legacy.join("mail.sqlite.journal").exists());
+        assert!(degraded
+            .debug_lines()
+            .iter()
+            .any(|line| line["stage"] == "storage.replay"));
+        let err_reply = degraded.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
+        );
+        assert_eq!(err_reply["value"]["error"]["code"], "mail_journal");
     }
 }
