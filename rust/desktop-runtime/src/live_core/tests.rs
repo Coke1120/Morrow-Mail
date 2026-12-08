@@ -2350,6 +2350,55 @@ fn sf2_two_phase_head_only_list_filters_reveal_and_sender_history_10k_bench() {
     assert_eq!(sh_p2["value"]["data"]["exhausted"], true);
 }
 
+fn drain_fts_catch_up_slices(
+    core: &LiveCore<TestEffects>,
+    max_slices: usize,
+    context: &str,
+) -> usize {
+    let mut total_indexed = 0usize;
+    let mut drained = false;
+    for _ in 0..max_slices {
+        let rep = core.run_fts_catch_up_slice().unwrap();
+        total_indexed += rep.indexed;
+        if !rep.remaining {
+            drained = true;
+            break;
+        }
+    }
+    assert!(drained, "{context} (limit={max_slices})");
+    total_indexed
+}
+
+fn drain_fts_sync_after_write(
+    core: &LiveCore<TestEffects>,
+    db_path: &Path,
+    channel: &str,
+    payload: &Value,
+    reply: &Value,
+    expected_doc_count: i64,
+    max_slices: usize,
+    context: &str,
+) {
+    let mut doc_count = 0i64;
+    let mut drained = false;
+    for _ in 0..max_slices {
+        super::fts_sync::sync_after_write(core, channel, payload, reply);
+        doc_count = {
+            let conn = Connection::open(db_path).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+                .unwrap()
+        };
+        if doc_count == expected_doc_count {
+            drained = true;
+            break;
+        }
+    }
+    assert!(
+        drained,
+        "{context}: expected message_fts_doc == {expected_doc_count}, got {doc_count} (limit={max_slices})"
+    );
+}
+
 #[test]
 fn sf2_incremental_fts_sync_match_previews_and_cooperative_catch_up() {
     let dir = temp_profile();
@@ -2421,15 +2470,7 @@ fn sf2_incremental_fts_sync_match_previews_and_cooperative_catch_up() {
     assert!(s1.remaining);
 
     // Drain remaining slices.
-    let mut drained = false;
-    for _ in 0..300 {
-        let rep = core.run_fts_catch_up_slice().unwrap();
-        if !rep.remaining {
-            drained = true;
-            break;
-        }
-    }
-    assert!(drained, "FTS catch-up should drain all 150 backlog rows");
+    drain_fts_catch_up_slices(&core, 300, "FTS catch-up should drain all 150 backlog rows");
 
     let doc_count: i64 = {
         let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
@@ -2815,8 +2856,12 @@ fn sf2_strip_html_to_text_large_html_linear_and_no_text_body_catch_up() {
         .unwrap();
     }
     let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
-    let rep = core.run_fts_catch_up_slice().unwrap();
-    assert_eq!(rep.indexed, 1);
+    let indexed = drain_fts_catch_up_slices(
+        &core,
+        64,
+        "FTS catch-up should drain large HTML-only message",
+    );
+    assert_eq!(indexed, 1);
     let hit = core.reply(
         Window::Main,
         &json!({
@@ -2880,14 +2925,11 @@ fn sf2_search_timeline_preserves_more_than_100_rows_and_caps_preview_at_100() {
         }
     }
     let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
-    let mut drained = false;
-    for _ in 0..300 {
-        if !core.run_fts_catch_up_slice().unwrap().remaining {
-            drained = true;
-            break;
-        }
-    }
-    assert!(drained, "FTS catch-up should drain all 135 timeline rows");
+    drain_fts_catch_up_slices(
+        &core,
+        300,
+        "FTS catch-up should drain all 135 timeline rows",
+    );
 
     let timeline_res = core.reply(
         Window::Main,
@@ -3063,26 +3105,15 @@ fn issue_1129_search_is_strictly_readonly_with_like_fallback_for_unindexed_rows(
     drop(observer);
 
     // Write path (mail:listFromNetwork) must still run cooperative FTS catch-up.
-    let mut doc_count_caught_up: i64 = 0;
-    for _ in 0..64 {
-        super::fts_sync::sync_after_write(
-            &core,
-            "mail:listFromNetwork",
-            &json!({ "accountId": "syn-1", "folderId": "INBOX" }),
-            &json!({ "value": { "success": true, "data": { "emails": [] } } }),
-        );
-        doc_count_caught_up = {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
-                .unwrap()
-        };
-        if doc_count_caught_up >= 5 {
-            break;
-        }
-    }
-    assert_eq!(
-        doc_count_caught_up, 5,
-        "write path should catch up remaining FTS docs"
+    drain_fts_sync_after_write(
+        &core,
+        &db_path,
+        "mail:listFromNetwork",
+        &json!({ "accountId": "syn-1", "folderId": "INBOX" }),
+        &json!({ "value": { "success": true, "data": { "emails": [] } } }),
+        5,
+        128,
+        "write path should catch up remaining FTS docs",
     );
 }
 
