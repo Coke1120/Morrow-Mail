@@ -6,10 +6,14 @@ use morrow_ipc_dispatcher::{
 use serde_json::Value;
 
 use crate::ops::{
-    handle_create_provider_folder, handle_cross_mailbox_copy, handle_cross_mailbox_move,
-    handle_folder_management, handle_list_provider_folders, handle_modify_message_labels,
-    handle_move_folder, handle_move_provider_folder, handle_move_provider_message,
-    handle_rename_provider_folder, OpError,
+    handle_create_provider_folder, handle_cross_mailbox_copy,
+    handle_cross_mailbox_copy_with_transport, handle_cross_mailbox_move,
+    handle_cross_mailbox_move_with_transport, handle_folder_management,
+    handle_list_provider_folders, handle_modify_message_labels, handle_move_folder,
+    handle_move_provider_folder, handle_move_provider_message, handle_rename_provider_folder,
+};
+pub use crate::ops::{
+    CrossMailboxImapTransport, ImapConnectRequest, ImapStream, ImapStreamSession, OpError,
 };
 
 /// Handles all 11 mailbox transfer & folder management IPC channels with strict window isolation.
@@ -90,6 +94,57 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         | "mail:crossMailboxMove" => Some(dispatch_profile(host, channel, payload)),
         _ => None,
     }
+}
+
+/// Dispatches `mail:crossMailboxCopy` or `mail:crossMailboxMove` on `Window::Main` with an
+/// injected IMAP transport (for live TLS + OAuth refresh via `mail-engine`).
+/// Preserves strict `Window::Main`-only isolation (`None` for all other windows).
+pub fn dispatch_cross_mailbox_with_transport(
+    host: &mut dyn SpokeHost,
+    channel: &str,
+    payload: &Value,
+    transport: &mut dyn CrossMailboxImapTransport,
+) -> Option<Value> {
+    if host.window() != Window::Main
+        || !matches!(channel, "mail:crossMailboxCopy" | "mail:crossMailboxMove")
+    {
+        return None;
+    }
+    let Some(profile_dir) = host.profile_dir().map(|p| p.to_path_buf()) else {
+        return Some(wrap_live_result(Err(error_envelope(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ))));
+    };
+    let mut emitted = Vec::<(String, Value)>::new();
+    let result = {
+        let read_secret = |account: &str| host.read_secret(account);
+        let mut emit = |ev_channel: &str, ev_payload: Value| {
+            emitted.push((ev_channel.to_string(), ev_payload));
+        };
+        match channel {
+            "mail:crossMailboxCopy" => handle_cross_mailbox_copy_with_transport(
+                &profile_dir,
+                payload,
+                &read_secret,
+                transport,
+            ),
+            "mail:crossMailboxMove" => handle_cross_mailbox_move_with_transport(
+                &profile_dir,
+                payload,
+                &read_secret,
+                &mut emit,
+                transport,
+            ),
+            _ => unreachable!(),
+        }
+    };
+    for (ev_channel, ev_payload) in emitted {
+        host.emit_event(&ev_channel, ev_payload);
+    }
+    Some(wrap_live_result(result.map_err(
+        |OpError { code, message }| error_envelope(code, &message),
+    )))
 }
 
 fn dispatch_profile(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Value {
@@ -1566,9 +1621,8 @@ mod tests {
                     let tag = parts.next().unwrap_or("M001");
                     let rest = parts.next().unwrap_or("");
                     let upper = rest.to_ascii_uppercase();
-                    if upper.starts_with("LOGIN ") {
-                        let _ =
-                            stream.write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes());
+                    if upper.starts_with("LOGIN ") || upper.starts_with("AUTHENTICATE XOAUTH2 ") {
+                        let _ = stream.write_all(format!("{tag} OK AUTH completed\r\n").as_bytes());
                     } else if upper == "CAPABILITY" {
                         let _ = stream.write_all(format!("* CAPABILITY IMAP4rev1 {caps}\r\n{tag} OK CAPABILITY completed\r\n").as_bytes());
                     } else if upper.starts_with("SELECT ") {
@@ -1733,5 +1787,444 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("RFC 6851 MOVE"));
+    }
+
+    #[test]
+    fn external_tls_imap_requires_injected_transport_and_supports_copy_move_oauth_and_readback_guards(
+    ) {
+        let (src_port, src_log) = spawn_imap_loopback("UIDPLUS MOVE AUTH=XOAUTH2");
+        let (dst_port, dst_log) = spawn_imap_loopback("UIDPLUS MOVE");
+
+        let mut host = TestHost::new("ext-tls-transport");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE accounts ADD COLUMN username TEXT;
+             ALTER TABLE accounts ADD COLUMN imap_host TEXT;
+             ALTER TABLE accounts ADD COLUMN imap_port INTEGER;
+             ALTER TABLE accounts ADD COLUMN imap_tls INTEGER;
+             ALTER TABLE folders ADD COLUMN unread INTEGER DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER DEFAULT 0;
+             INSERT INTO accounts (id, email, username, profile, auth_kind, mail_transport, imap_host, imap_port, imap_tls)
+               VALUES ('tls-src', 's@ext.example.test', 's@ext.example.test', 'outlook', 'oauth2', 'imap', 'imap.source.example.test', 993, 1),
+                      ('tls-dst', 'd@ext.example.test', 'd@ext.example.test', 'custom', 'password', 'imap', 'imap.dest.example.test', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, uid_validity, unread, total)
+               VALUES ('tls-src', 'Projects', 'Projects', '', 77, 1, 1),
+                      ('tls-src', 'Trash', 'Trash', 'deleteditems', 77, 0, 0),
+                      ('tls-dst', 'Archive', 'Archive', '', 77, 0, 0);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, unread, starred, raw_mime)
+               VALUES ('tm-1', 'tls-src', 'Projects', 10, 77, '<tm1@invalid>', 1, 1, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Without injected TLS transport, standalone dispatch fails closed with imap_tls_unsupported.
+        let un_dest = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "destinations", "items": [{ "emailId": "tm-1", "accountId": "tls-src" }], "destinationAccountId": "tls-dst" }),
+        )
+        .unwrap();
+        assert_eq!(un_dest["value"]["data"]["copyEnabled"], false);
+        assert!(un_dest["value"]["data"]["copyReason"]
+            .as_str()
+            .unwrap()
+            .contains("mail-engine TLS"));
+
+        // 2. With injected CrossMailboxImapTransport, Window::Main routes external imap_tls=true cleanly.
+        struct MockTlsTransport {
+            src_port: u16,
+            dst_port: u16,
+            seen_tls_hosts: Vec<(String, u16, bool, bool)>,
+        }
+        impl CrossMailboxImapTransport for MockTlsTransport {
+            fn connect_imap(
+                &mut self,
+                req: &ImapConnectRequest,
+            ) -> Result<ImapStreamSession, OpError> {
+                assert!(req.imap_tls);
+                self.seen_tls_hosts.push((
+                    req.imap_host.clone(),
+                    req.imap_port,
+                    req.is_dest,
+                    req.force_oauth_refresh,
+                ));
+                let port = if req.is_dest {
+                    self.dst_port
+                } else {
+                    self.src_port
+                };
+                let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let cred = if req.auth_kind == "oauth2" {
+                    "tok-tls-oauth".to_string()
+                } else {
+                    "pw-tls-dest".to_string()
+                };
+                Ok(ImapStreamSession {
+                    stream: Box::new(stream),
+                    credential: cred,
+                    can_retry_oauth: req.auth_kind == "oauth2",
+                })
+            }
+        }
+        let mut transport = MockTlsTransport {
+            src_port,
+            dst_port,
+            seen_tls_hosts: Vec::new(),
+        };
+
+        // Non-Main windows must remain rejected by dispatch_cross_mailbox_with_transport.
+        struct ReaderHost(PathBuf);
+        impl SpokeHost for ReaderHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.0)
+            }
+            fn window(&self) -> Window {
+                Window::Reader
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _ch: &str, _p: Value) {}
+            fn read_secret(&self, _a: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _a: &str, _s: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _a: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _s: &str, _m: &str) {}
+        }
+        let mut reader = ReaderHost(host.dir.clone());
+        assert!(dispatch_cross_mailbox_with_transport(
+            &mut reader,
+            "mail:crossMailboxCopy",
+            &json!({}),
+            &mut transport,
+        )
+        .is_none());
+
+        let dest = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "destinations", "items": [{ "emailId": "tm-1", "accountId": "tls-src" }], "destinationAccountId": "tls-dst" }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(dest["value"]["data"]["copyEnabled"], true, "{dest}");
+
+        let c_rev = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "review", "items": [{ "emailId": "tm-1", "accountId": "tls-src" }], "destinationAccountId": "tls-dst", "folderId": "Archive" }),
+            &mut transport,
+        )
+        .unwrap();
+        let c_rev_id = c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let copy_res = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "copy", "reviewId": c_rev_id, "emailId": "tm-1", "accountId": "tls-src" }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(copy_res["value"]["data"]["status"], "copied", "{copy_res}");
+        assert_eq!(copy_res["value"]["data"]["destination"]["uid"], 501);
+
+        let m_rev = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "review", "items": [{ "emailId": "tm-1", "accountId": "tls-src" }], "destinationAccountId": "tls-dst", "folderId": "Archive" }),
+            &mut transport,
+        )
+        .unwrap();
+        let m_rev_id = m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let move_res = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "move", "reviewId": m_rev_id, "emailId": "tm-1", "accountId": "tls-src", "confirmed": true }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(move_res["value"]["data"]["status"], "moved", "{move_res}");
+        assert_eq!(move_res["value"]["data"]["sourceRemoved"], true);
+        assert_eq!(move_res["value"]["data"]["sourceTrashed"], true);
+
+        assert!(transport
+            .seen_tls_hosts
+            .iter()
+            .any(|(h, p, is_d, _)| h == "imap.source.example.test" && *p == 993 && !is_d));
+        assert!(transport
+            .seen_tls_hosts
+            .iter()
+            .any(|(h, p, is_d, _)| h == "imap.dest.example.test" && *p == 993 && *is_d));
+        let src_cmds = src_log.lock().unwrap();
+        assert!(src_cmds.iter().any(|c| c.contains("AUTHENTICATE XOAUTH2")));
+        assert!(src_cmds.iter().any(|c| c.contains("UID MOVE 10 \"Trash\"")));
+        assert!(!src_cmds.iter().any(|c| c.contains("EXPUNGE")));
+        let dst_cmds = dst_log.lock().unwrap();
+        assert!(dst_cmds.iter().any(|c| c.contains("APPEND \"Archive\"")));
+        assert!(dst_cmds.iter().any(|c| c.contains("UID FETCH 501")));
+    }
+
+    #[test]
+    fn external_tls_imap_oauth_retry_crlf_guard_and_readback_failure_keep_source_intact() {
+        // Server rejects first XOAUTH2 attempt with "+ <base64>" then accepts refreshed token;
+        // destination tampers readback bytes so Copy ends in Unknown and Move refuses to remove source.
+        let src_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let src_port = src_listener.local_addr().unwrap().port();
+        let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let auth_c = auth_attempts.clone();
+        let move_called = Arc::new(AtomicUsize::new(0));
+        let move_c = move_called.clone();
+        thread::spawn(move || {
+            for mut stream in src_listener.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ =
+                    stream.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 MOVE] Ready\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("M001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("AUTHENTICATE XOAUTH2 ") {
+                        let attempt = auth_c.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            let _ = stream.write_all(b"+ eyJzdGF0dXMiOiI0MDAifQ==\r\n");
+                            let mut cont_ack = String::new();
+                            let _ = reader.read_line(&mut cont_ack);
+                            let _ = stream.write_all(
+                                format!("{tag} NO [AUTHENTICATIONFAILED] expired\r\n").as_bytes(),
+                            );
+                        } else {
+                            let _ = stream.write_all(format!("{tag} OK AUTH\r\n").as_bytes());
+                        }
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = stream.write_all(
+                            format!("* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH 10 ") {
+                        let msg = b"From: a@ext.invalid\r\nSubject: Hi\r\n\r\nBody\r\n";
+                        let _ = stream.write_all(
+                            format!(
+                                "* 1 FETCH (UID 10 RFC822.SIZE {} FLAGS () BODY[] {{{}}}\r\n",
+                                msg.len(),
+                                msg.len()
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = stream.write_all(msg);
+                        let _ = stream
+                            .write_all(format!(")\r\n{tag} OK UID FETCH completed\r\n").as_bytes());
+                    } else if upper.starts_with("UID MOVE ") {
+                        move_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(format!("{tag} OK UID MOVE\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ =
+                            stream.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                }
+            }
+        });
+
+        let dst_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dst_port = dst_listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut stream in dst_listener.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("M001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = stream.write_all(
+                            format!("* OK [UIDVALIDITY 88] ok\r\n{tag} OK SELECT\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("APPEND ") {
+                        let len = trimmed
+                            .rsplit_once('{')
+                            .and_then(|(_, r)| r.trim_end_matches('}').parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let _ = stream.write_all(b"+ Ready\r\n");
+                        let mut buf = vec![0u8; len];
+                        let _ = reader.read_exact(&mut buf);
+                        let mut crlf = String::new();
+                        let _ = reader.read_line(&mut crlf);
+                        let _ = stream.write_all(
+                            format!("{tag} OK [APPENDUID 88 601] APPEND\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH 601 ") {
+                        let tampered = b"From: a@ext.invalid\r\nSubject: Tampered\r\n\r\nBad\r\n";
+                        let _ = stream.write_all(
+                            format!(
+                                "* 1 FETCH (UID 601 RFC822.SIZE {} FLAGS () BODY[] {{{}}}\r\n",
+                                tampered.len(),
+                                tampered.len()
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = stream.write_all(tampered);
+                        let _ = stream
+                            .write_all(format!(")\r\n{tag} OK UID FETCH completed\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ =
+                            stream.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut host = TestHost::new("ext-tls-oauth-readback");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE accounts ADD COLUMN username TEXT;
+             ALTER TABLE accounts ADD COLUMN imap_host TEXT;
+             ALTER TABLE accounts ADD COLUMN imap_port INTEGER;
+             ALTER TABLE accounts ADD COLUMN imap_tls INTEGER;
+             INSERT INTO accounts (id, email, username, profile, auth_kind, mail_transport, imap_host, imap_port, imap_tls)
+               VALUES ('oa-src', 'o@outlook.com', 'o@outlook.com', 'outlook', 'oauth2', 'imap', 'outlook.office365.com', 993, 1),
+                      ('tls-dst', 'd@ext.example.test', 'd@ext.example.test', 'custom', 'password', 'imap', 'imap.dest.example.test', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+               VALUES ('oa-src', 'INBOX', 'Inbox', 'inbox', 77),
+                      ('oa-src', 'Bad\r\nFolder', 'Bad', '', 77),
+                      ('oa-src', 'Trash', 'Trash', 'deleteditems', 77),
+                      ('tls-dst', 'Archive', 'Archive', '', 88);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, unread, starred, raw_mime)
+               VALUES ('m-ok', 'oa-src', 'INBOX', 10, 77, '<mok@invalid>', 1, 0, NULL),
+                      ('m-crlf', 'oa-src', 'Bad\r\nFolder', 11, 77, '<mcrlf@invalid>', 1, 0, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        struct RetryTransport {
+            src_port: u16,
+            dst_port: u16,
+            refresh_calls: usize,
+        }
+        impl CrossMailboxImapTransport for RetryTransport {
+            fn connect_imap(
+                &mut self,
+                req: &ImapConnectRequest,
+            ) -> Result<ImapStreamSession, OpError> {
+                let port = if req.is_dest {
+                    self.dst_port
+                } else {
+                    self.src_port
+                };
+                if req.force_oauth_refresh {
+                    self.refresh_calls += 1;
+                }
+                let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let cred = if req.auth_kind == "oauth2" {
+                    if req.force_oauth_refresh {
+                        "fresh-oauth".to_string()
+                    } else {
+                        "stale-oauth".to_string()
+                    }
+                } else {
+                    "pw".to_string()
+                };
+                Ok(ImapStreamSession {
+                    stream: Box::new(stream),
+                    credential: cred,
+                    can_retry_oauth: req.auth_kind == "oauth2" && !req.force_oauth_refresh,
+                })
+            }
+        }
+        let mut transport = RetryTransport {
+            src_port,
+            dst_port,
+            refresh_calls: 0,
+        };
+
+        // CRLF folder_path is rejected before sending any IMAP bytes.
+        let crlf_rev = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "review", "items": [{ "emailId": "m-crlf", "accountId": "oa-src" }], "destinationAccountId": "tls-dst", "folderId": "Archive" }),
+            &mut transport,
+        )
+        .unwrap();
+        let crlf_rev_id = crlf_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let crlf_copy = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "copy", "reviewId": crlf_rev_id, "emailId": "m-crlf", "accountId": "oa-src" }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(crlf_copy["value"]["success"], false);
+        assert_eq!(crlf_copy["value"]["error"]["code"], "invalid");
+
+        // OAuth retry succeeds, destination readback mismatch returns status=unknown, and Move leaves source untouched.
+        let c_rev = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "review", "items": [{ "emailId": "m-ok", "accountId": "oa-src" }], "destinationAccountId": "tls-dst", "folderId": "Archive" }),
+            &mut transport,
+        )
+        .unwrap();
+        let c_rev_id = c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let copy_res = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "copy", "reviewId": c_rev_id, "emailId": "m-ok", "accountId": "oa-src" }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(copy_res["value"]["data"]["status"], "unknown", "{copy_res}");
+        assert_eq!(copy_res["value"]["data"]["sourceRetained"], true);
+        assert_eq!(transport.refresh_calls, 1);
+        assert!(auth_attempts.load(Ordering::SeqCst) >= 2);
+
+        let m_rev = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "review", "items": [{ "emailId": "m-ok", "accountId": "oa-src" }], "destinationAccountId": "tls-dst", "folderId": "Archive" }),
+            &mut transport,
+        )
+        .unwrap();
+        let m_rev_id = m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let move_res = dispatch_cross_mailbox_with_transport(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "move", "reviewId": m_rev_id, "emailId": "m-ok", "accountId": "oa-src", "confirmed": true }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(move_res["value"]["success"], false, "{move_res}");
+        assert_eq!(move_called.load(Ordering::SeqCst), 0);
     }
 }

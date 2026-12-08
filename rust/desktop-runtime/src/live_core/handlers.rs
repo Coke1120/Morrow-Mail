@@ -173,6 +173,45 @@ impl<E: PlatformEffects> morrow_mbox_archive::ipc::TransferTransport
     }
 }
 
+struct LiveCoreCrossMailboxTransport<'a, E: PlatformEffects> {
+    core: &'a LiveCore<E>,
+    window: Window,
+}
+
+impl<E: PlatformEffects> morrow_mailbox_transfer::ipc::CrossMailboxImapTransport
+    for LiveCoreCrossMailboxTransport<'_, E>
+{
+    fn connect_imap(
+        &mut self,
+        req: &morrow_mailbox_transfer::ipc::ImapConnectRequest,
+    ) -> Result<
+        morrow_mailbox_transfer::ipc::ImapStreamSession,
+        morrow_mailbox_transfer::ipc::OpError,
+    > {
+        let mut transport_host = CoreSpokeHost::new(self.core, self.window);
+        let engine_req = morrow_mail_engine::transfer_io::CrossMailboxImapRequest {
+            account_id: req.account_id.clone(),
+            username: req.username.clone(),
+            imap_host: req.imap_host.clone(),
+            imap_port: req.imap_port,
+            imap_tls: req.imap_tls,
+            auth_kind: req.auth_kind.clone(),
+            is_dest: req.is_dest,
+            force_oauth_refresh: req.force_oauth_refresh,
+        };
+        morrow_mail_engine::transfer_io::connect_cross_mailbox_imap(
+            &mut transport_host,
+            &engine_req,
+        )
+        .map(|sess| morrow_mailbox_transfer::ipc::ImapStreamSession {
+            stream: Box::new(sess.stream),
+            credential: sess.credential,
+            can_retry_oauth: sess.can_retry_oauth,
+        })
+        .map_err(|err| morrow_mailbox_transfer::ipc::OpError::new(err.code, err.message))
+    }
+}
+
 pub(super) fn probe_https_get_impl(
     endpoint: &str,
     timeout_ms: u64,
@@ -903,6 +942,20 @@ fn dispatch_spoke<E: PlatformEffects>(
         let mut transport = LiveCoreTransferTransport { core, window };
         let res = morrow_mbox_archive::ipc::dispatch_transfer_to_local_with_transport(
             &mut host,
+            payload,
+            &mut transport,
+        );
+        if res.is_some() {
+            host.core.with_state(|state| state.live_reads += 1);
+        }
+        res
+    } else if window == Window::Main
+        && matches!(channel, "mail:crossMailboxCopy" | "mail:crossMailboxMove")
+    {
+        let mut transport = LiveCoreCrossMailboxTransport { core, window };
+        let res = morrow_mailbox_transfer::ipc::dispatch_cross_mailbox_with_transport(
+            &mut host,
+            channel,
             payload,
             &mut transport,
         );
@@ -2491,6 +2544,545 @@ mod transfer_to_local_tests {
 
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_cross_imap_mock(
+        caps: &'static str,
+        reject_first_xoauth2: bool,
+    ) -> (
+        u16,
+        Arc<AtomicBool>,
+        Arc<Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_c = Arc::clone(&log);
+        let stored: Arc<Mutex<Option<(Vec<u8>, String)>>> = Arc::new(Mutex::new(None));
+        let stored_c = Arc::clone(&stored);
+        let rejected_once = Arc::new(AtomicBool::new(false));
+
+        let handle = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ =
+                    s.write_all(format!("* OK [CAPABILITY IMAP4rev1 {caps}] Ready\r\n").as_bytes());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+                    log_c.lock().unwrap().push(trimmed.clone());
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("M001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("AUTHENTICATE XOAUTH2 ") {
+                        if reject_first_xoauth2 && !rejected_once.swap(true, Ordering::SeqCst) {
+                            let _ = s.write_all(b"+ eyJzdGF0dXMiOiI0MDAifQ==\r\n");
+                            let mut ack = String::new();
+                            let _ = reader.read_line(&mut ack);
+                            let _ = s.write_all(
+                                format!("{tag} NO [AUTHENTICATIONFAILED] expired\r\n").as_bytes(),
+                            );
+                        } else {
+                            let _ = s.write_all(format!("{tag} OK AUTH\r\n").as_bytes());
+                        }
+                    } else if upper == "CAPABILITY" {
+                        let _ = s.write_all(
+                            format!("* CAPABILITY IMAP4rev1 {caps}\r\n{tag} OK CAPABILITY\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* FLAGS (\\Seen \\Flagged)\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH 10 ") {
+                        let msg = b"From: src@ext.example\r\nSubject: TLS Cross\r\nMessage-ID: <tls1@ext.example>\r\n\r\nHello TLS\r\n";
+                        let _ = s.write_all(
+                            format!(
+                                "* 1 FETCH (UID 10 RFC822.SIZE {} FLAGS (\\Flagged) BODY[] {{{}}}\r\n",
+                                msg.len(),
+                                msg.len()
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = s.write_all(msg);
+                        let _ = s.write_all(format!(")\r\n{tag} OK UID FETCH\r\n").as_bytes());
+                    } else if upper.starts_with("APPEND ") {
+                        let len = trimmed
+                            .rsplit_once('{')
+                            .and_then(|(_, r)| r.trim_end_matches('}').parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let flags = trimmed
+                            .split('(')
+                            .nth(1)
+                            .and_then(|v| v.split(')').next())
+                            .unwrap_or("")
+                            .to_owned();
+                        let _ = s.write_all(b"+ Ready\r\n");
+                        let mut buf = vec![0u8; len];
+                        let _ = reader.read_exact(&mut buf);
+                        let mut crlf = String::new();
+                        let _ = reader.read_line(&mut crlf);
+                        *stored_c.lock().unwrap() = Some((buf, flags));
+                        let _ = s.write_all(
+                            format!("{tag} OK [APPENDUID 77 701] APPEND\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH 701 ") {
+                        let (msg, flags) = stored_c.lock().unwrap().clone().unwrap_or_default();
+                        let _ = s.write_all(
+                            format!(
+                                "* 1 FETCH (UID 701 RFC822.SIZE {} FLAGS ({flags}) BODY[] {{{}}}\r\n",
+                                msg.len(),
+                                msg.len()
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = s.write_all(&msg);
+                        let _ = s.write_all(format!(")\r\n{tag} OK UID FETCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID MOVE 10 ") {
+                        let _ = s.write_all(
+                            format!("{tag} OK [COPYUID 77 10 901] UID MOVE\r\n").as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} BAD unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+        (port, stop, log, handle)
+    }
+
+    #[test]
+    fn live_core_cross_mailbox_tls_imap_and_gmail_copy_move_respects_window_and_oauth() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-live-cross-tls-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-live-cross', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, replied INTEGER, forwarded INTEGER, is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER);
+             INSERT INTO accounts VALUES
+               ('tls-oa','oa@outlook.com','oa@outlook.com','outlook','outlook.office365.com',993,1,'smtp.office365.com',587,1,'/',NULL,1700000000,'OA',NULL,'oauth2','imap',0),
+               ('tls-pw','pw@imap.example.test','pw@imap.example.test','custom','imap.example.test',993,1,'smtp.example.test',465,1,'/',NULL,1700000000,'PW',NULL,'password','imap',0),
+               ('tls-bad','bad@imap.example.test','bad@imap.example.test','custom','bad\nhost',993,1,'smtp.example.test',465,1,'/',NULL,1700000000,'BAD',NULL,'password','imap',0),
+               ('g1','u@gmail.com','u@gmail.com','gmail','imap.gmail.com',993,1,'smtp.gmail.com',465,1,'/',NULL,1700000000,'G',NULL,'oauth2','gmail_api',1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total) VALUES
+               ('tls-oa','INBOX','Inbox','inbox',NULL,77,1,1),
+               ('tls-oa','Trash','Trash','deleteditems',NULL,77,0,0),
+               ('tls-pw','Archive','Archive','',NULL,77,1,1),
+               ('tls-pw','Trash','Trash','deleteditems',NULL,77,0,0),
+               ('g1','INBOX','Inbox','inbox','INBOX',1,1,1),
+               ('g1','Projects','Projects',NULL,'Label_Projects',1,1,1);
+             INSERT INTO gmail_messages VALUES ('g1','gm-1',10,'[\"INBOX\",\"Label_Projects\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, date_iso, date_source, list_sort_ts, unread, starred, gmail_id) VALUES
+               ('m-oa','tls-oa','INBOX',10,77,'t1','<tls1@ext.example>','TLS Cross','2026-12-08T00:00:00Z','header',1000,1,1,NULL),
+               ('m-pw','tls-pw','Archive',10,77,'t3','<tls1@ext.example>','TLS To Gmail','2026-12-08T00:02:00Z','header',1002,0,1,NULL),
+               ('m-g1','g1','Projects',10,1,'t2','<g1@example.invalid>','Gmail To TLS','2026-12-08T00:01:00Z','header',1001,1,0,'gm-1');",
+        )
+        .unwrap();
+        drop(db);
+
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-live.apps.googleusercontent.com", "client_secret": "sec-live" } }).to_string(),
+        );
+
+        let mut effects = TestEffects::new();
+        effects
+            .write_secret(
+                "tls-oa",
+                &json!({
+                    "provider": "microsoft",
+                    "purpose": "imap",
+                    "accessToken": "stale-ms-tok",
+                    "refreshToken": "rt-ms-1",
+                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+                    "expiresAtMs": 9_999_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        effects.write_secret("tls-pw", "pw-secret").unwrap();
+        effects
+            .write_secret(
+                "g1",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "cid-live.apps.googleusercontent.com",
+                    "accessToken": "tok-g1",
+                    "refreshToken": "rt-g1",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                    "expiresAtMs": 9_999_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let (src_port, src_stop, src_log, src_srv) =
+            spawn_cross_imap_mock("UIDPLUS MOVE AUTH=XOAUTH2", true);
+        let (dst_port, dst_stop, dst_log, dst_srv) = spawn_cross_imap_mock("UIDPLUS MOVE", false);
+
+        // OAuth token refresh endpoint for Microsoft IMAP retry.
+        let tok_stop = Arc::new(AtomicBool::new(false));
+        let tok_stop_srv = Arc::clone(&tok_stop);
+        let tok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tok_port = tok_listener.local_addr().unwrap().port();
+        tok_listener.set_nonblocking(true).unwrap();
+        let tok_srv = std::thread::spawn(move || {
+            while !tok_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = tok_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(val) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let resp =
+                    json!({ "access_token": "fresh-ms-tok", "expires_in": 3600 }).to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = s.write_all(http.as_bytes());
+            }
+        });
+
+        // Gmail loopback endpoint for Gmail -> TLS IMAP Copy/Move.
+        let raw_eml = b"From: g@gmail.com\r\nSubject: Gmail To TLS\r\nMessage-ID: <g1@example.invalid>\r\n\r\nHi from Gmail\r\n";
+        let raw_b64 = base64_url_encode(raw_eml);
+        let g_stop = Arc::new(AtomicBool::new(false));
+        let g_stop_srv = Arc::clone(&g_stop);
+        let g_trashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g_trashes_srv = Arc::clone(&g_trashes);
+        let g_unlabeled = Arc::new(AtomicBool::new(false));
+        let g_unlabeled_srv = Arc::clone(&g_unlabeled);
+        let g_imported: Arc<Mutex<Option<(String, Vec<String>)>>> = Arc::new(Mutex::new(None));
+        let g_imported_srv = Arc::clone(&g_imported);
+        let g_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let g_port = g_listener.local_addr().unwrap().port();
+        g_listener.set_nonblocking(true).unwrap();
+        let g_srv = std::thread::spawn(move || {
+            while !g_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = g_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(val) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let resp_json = if target == "/gmail/v1/users/me/messages/gm-1?format=raw" {
+                    json!({ "id": "gm-1", "raw": raw_b64 }).to_string()
+                } else if target.starts_with("/gmail/v1/users/me/messages/import") {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let raw_val = v["raw"].as_str().unwrap_or("").to_owned();
+                    let labels: Vec<String> = v["labelIds"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    *g_imported_srv.lock().unwrap() = Some((raw_val, labels));
+                    json!({ "id": "gm-imp-1" }).to_string()
+                } else if target == "/gmail/v1/users/me/messages/gm-imp-1?format=raw" {
+                    let raw_val = g_imported_srv
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(r, _)| r.clone())
+                        .unwrap_or_default();
+                    json!({ "id": "gm-imp-1", "raw": raw_val }).to_string()
+                } else if target == "/gmail/v1/users/me/messages/gm-imp-1?format=metadata" {
+                    let labels = g_imported_srv
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_default();
+                    json!({ "id": "gm-imp-1", "labelIds": labels }).to_string()
+                } else if target == "/gmail/v1/users/me/messages/gm-1/trash" {
+                    g_trashes_srv.fetch_add(1, Ordering::SeqCst);
+                    "{}".to_owned()
+                } else if target == "/gmail/v1/users/me/messages/gm-1/modify" {
+                    g_unlabeled_srv.store(true, Ordering::SeqCst);
+                    json!({ "id": "gm-1", "labelIds": ["INBOX"] }).to_string()
+                } else if target == "/gmail/v1/users/me/messages/gm-1?format=metadata" {
+                    let labels = if g_unlabeled_srv.load(Ordering::SeqCst) {
+                        json!(["INBOX"])
+                    } else {
+                        json!(["INBOX", "Label_Projects"])
+                    };
+                    json!({ "id": "gm-1", "labelIds": labels }).to_string()
+                } else {
+                    "{}".to_owned()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = s.write_all(http.as_bytes());
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({
+                "imapPort": src_port,
+                "destImapPort": dst_port,
+                "gmailPort": g_port,
+                "microsoftTokenPort": tok_port,
+                "nowMs": 60_000
+            })
+            .to_string(),
+        );
+
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        let opened = core.reply(
+            Window::Main,
+            &json!({ "channel": "reader:open", "payload": { "accountId": "tls-oa", "messageId": "m-oa" } }),
+        );
+        assert_eq!(opened["value"]["ok"], true, "{opened}");
+
+        // 1. Window::Reader must remain blocked for cross-mailbox Copy and Move.
+        let reader_copy = core.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "destinations", "destinationAccountId": "tls-pw" } }),
+        );
+        assert_eq!(reader_copy["value"]["success"], false, "{reader_copy}");
+        assert_eq!(reader_copy["value"]["error"]["code"], "invalid");
+
+        // Non-loopback imap_tls=1 routes through mail-engine TLS transport (never imap_tls_unsupported).
+        let bad_host = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "destinations", "items": [{ "emailId": "m-oa", "accountId": "tls-oa" }], "destinationAccountId": "tls-bad" } }),
+        );
+        assert_eq!(
+            bad_host["value"]["data"]["copyEnabled"], false,
+            "{bad_host}"
+        );
+        assert!(bad_host["value"]["data"]["copyReason"]
+            .as_str()
+            .unwrap()
+            .contains("control characters"));
+
+        // 2. External OAuth2 TLS IMAP -> External Password TLS IMAP Copy (with OAuth retry) & Move.
+        let dest_check = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "destinations", "items": [{ "emailId": "m-oa", "accountId": "tls-oa" }], "destinationAccountId": "tls-pw" } }),
+        );
+        assert_eq!(
+            dest_check["value"]["data"]["copyEnabled"], true,
+            "{dest_check}"
+        );
+
+        let c_rev = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "review", "items": [{ "emailId": "m-oa", "accountId": "tls-oa" }], "destinationAccountId": "tls-pw", "folderId": "Archive" } }),
+        );
+        let c_rev_id = c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let copied = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "copy", "reviewId": c_rev_id, "emailId": "m-oa", "accountId": "tls-oa" } }),
+        );
+        assert_eq!(copied["value"]["data"]["status"], "copied", "{copied}");
+        assert_eq!(copied["value"]["data"]["destination"]["uid"], 701);
+
+        let m_rev = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxMove", "payload": { "action": "review", "items": [{ "emailId": "m-oa", "accountId": "tls-oa" }], "destinationAccountId": "tls-pw", "folderId": "Archive" } }),
+        );
+        let m_rev_id = m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let moved = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxMove", "payload": { "action": "move", "reviewId": m_rev_id, "emailId": "m-oa", "accountId": "tls-oa", "confirmed": true } }),
+        );
+        assert_eq!(moved["value"]["data"]["status"], "moved", "{moved}");
+        assert_eq!(moved["value"]["data"]["sourceRemoved"], true);
+        assert_eq!(moved["value"]["data"]["sourceTrashed"], true);
+
+        // 3. Gmail API -> External Password TLS IMAP Copy & Move (removes only Label_Projects, zero /trash).
+        let g_c_rev = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "review", "items": [{ "emailId": "m-g1", "accountId": "g1" }], "destinationAccountId": "tls-pw", "folderId": "Archive" } }),
+        );
+        let g_c_rev_id = g_c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let g_copied = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "copy", "reviewId": g_c_rev_id, "emailId": "m-g1", "accountId": "g1" } }),
+        );
+        assert_eq!(g_copied["value"]["data"]["status"], "copied", "{g_copied}");
+
+        let g_m_rev = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxMove", "payload": { "action": "review", "items": [{ "emailId": "m-g1", "accountId": "g1" }], "destinationAccountId": "tls-pw", "folderId": "Archive" } }),
+        );
+        let g_m_rev_id = g_m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let g_moved = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxMove", "payload": { "action": "move", "reviewId": g_m_rev_id, "emailId": "m-g1", "accountId": "g1", "confirmed": true } }),
+        );
+        assert_eq!(g_moved["value"]["data"]["status"], "moved", "{g_moved}");
+        assert_eq!(g_moved["value"]["data"]["removedLabelId"], "Label_Projects");
+        assert_eq!(g_trashes.load(Ordering::SeqCst), 0);
+
+        // 4. External Password TLS IMAP -> Gmail API Copy & Move (UID MOVE without EXPUNGE).
+        let ig_c_rev = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "review", "items": [{ "emailId": "m-pw", "accountId": "tls-pw" }], "destinationAccountId": "g1", "folderId": "Projects" } }),
+        );
+        let ig_c_rev_id = ig_c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ig_copied = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "copy", "reviewId": ig_c_rev_id, "emailId": "m-pw", "accountId": "tls-pw" } }),
+        );
+        assert_eq!(
+            ig_copied["value"]["data"]["status"], "copied",
+            "{ig_copied}"
+        );
+
+        let ig_m_rev = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxMove", "payload": { "action": "review", "items": [{ "emailId": "m-pw", "accountId": "tls-pw" }], "destinationAccountId": "g1", "folderId": "Projects" } }),
+        );
+        let ig_m_rev_id = ig_m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ig_moved = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:crossMailboxMove", "payload": { "action": "move", "reviewId": ig_m_rev_id, "emailId": "m-pw", "accountId": "tls-pw", "confirmed": true } }),
+        );
+        assert_eq!(ig_moved["value"]["data"]["status"], "moved", "{ig_moved}");
+        assert_eq!(ig_moved["value"]["data"]["sourceTrashed"], true);
+
+        let src_cmds = src_log.lock().unwrap();
+        assert!(src_cmds.iter().any(|c| c.contains("UID MOVE 10 \"Trash\"")));
+        assert!(!src_cmds.iter().any(|c| c.contains("EXPUNGE")));
+        let dst_cmds = dst_log.lock().unwrap();
+        assert!(dst_cmds.iter().any(|c| c.contains("APPEND \"Archive\"")));
+        assert!(dst_cmds.iter().any(|c| c.contains("UID FETCH 701")));
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (oa_inbox_tot, oa_inbox_unr): (i64, i64) = db
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'tls-oa' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let (oa_trash_tot, oa_trash_unr): (i64, i64) = db
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'tls-oa' AND path = 'Trash'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((oa_inbox_tot, oa_inbox_unr), (0, 0));
+        assert_eq!((oa_trash_tot, oa_trash_unr), (1, 1));
+
+        src_stop.store(true, Ordering::SeqCst);
+        dst_stop.store(true, Ordering::SeqCst);
+        tok_stop.store(true, Ordering::SeqCst);
+        g_stop.store(true, Ordering::SeqCst);
+        src_srv.join().unwrap();
+        dst_srv.join().unwrap();
+        tok_srv.join().unwrap();
+        g_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

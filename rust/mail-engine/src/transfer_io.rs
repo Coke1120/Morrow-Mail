@@ -69,13 +69,56 @@ use tokio::net::TcpStream;
 const MAX_HTTP_JSON_BYTES: usize = 2 * 1024 * 1024;
 const IMAP_TIMEOUT: Duration = Duration::from_secs(15);
 
+static TLS_CLIENT_CONFIG: LazyLock<Result<Arc<rustls::ClientConfig>, String>> =
+    LazyLock::new(build_tls_client_config);
+
 static TLS_CONNECTOR: LazyLock<Result<tokio_rustls::TlsConnector, String>> =
     LazyLock::new(build_tls_connector);
 
 trait AsyncMailStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncMailStream for T {}
 
-fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+/// Bidirectional synchronous stream for cross-mailbox IMAP transport (plaintext TCP or verified TLS).
+pub trait CrossMailboxStream: std::io::Read + std::io::Write + Send {}
+impl<T: std::io::Read + std::io::Write + Send> CrossMailboxStream for T {}
+
+/// Parameters for opening a cross-mailbox IMAP transport session via `mail-engine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossMailboxImapRequest {
+    pub account_id: String,
+    pub username: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: bool,
+    pub auth_kind: String,
+    pub is_dest: bool,
+    pub force_oauth_refresh: bool,
+}
+
+/// Connected stream and resolved credential for cross-mailbox IMAP copy/move.
+pub struct CrossMailboxImapSession {
+    pub stream: Box<dyn CrossMailboxStream>,
+    pub credential: String,
+    pub can_retry_oauth: bool,
+}
+
+/// Error returned when establishing a cross-mailbox IMAP session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossMailboxImapError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CrossMailboxImapError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -86,7 +129,11 @@ fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
         .map_err(|_| "TLS protocol setup failed".to_owned())?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+    Ok(Arc::new(config))
+}
+
+fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+    Ok(tokio_rustls::TlsConnector::from(TLS_CLIENT_CONFIG.clone()?))
 }
 
 fn tokio_rt() -> Result<tokio::runtime::Runtime, String> {
@@ -1595,6 +1642,184 @@ fn remove_imap_source(
     }
 }
 
+fn read_cross_mailbox_password(host: &dyn SpokeHost, account_id: &str) -> Result<String, String> {
+    for key in [account_id.to_owned(), format!("{account_id}:imap")] {
+        if let Ok(Some(raw)) = host.read_secret(&key) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                let candidate = parsed
+                    .get("password")
+                    .or_else(|| parsed.get("accessToken"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if let Some(pw) = candidate {
+                    return Ok(pw.to_owned());
+                }
+            } else if !raw.is_empty() {
+                return Ok(raw);
+            }
+        }
+    }
+    Err("Mailbox password or OAuth token is unavailable.".to_owned())
+}
+
+#[cfg(not(test))]
+fn test_tls_override() -> Option<(u16, Arc<rustls::ClientConfig>)> {
+    None
+}
+
+#[cfg(test)]
+fn test_tls_override() -> Option<(u16, Arc<rustls::ClientConfig>)> {
+    tests::TEST_TLS_OVERRIDE.with(|cell| cell.borrow().clone())
+}
+
+/// Opens a synchronous TCP or verified `rustls` TLS IMAP stream for `morrow-mailbox-transfer`
+/// and resolves the current password or refreshed OAuth2 access token without holding `mail.sqlite`.
+pub fn connect_cross_mailbox_imap(
+    host: &mut dyn SpokeHost,
+    req: &CrossMailboxImapRequest,
+) -> Result<CrossMailboxImapSession, CrossMailboxImapError> {
+    if !is_online() {
+        return Err(CrossMailboxImapError::new(
+            "PROVIDER_ERROR",
+            "Connect to the internet before transferring messages.",
+        ));
+    }
+    if req.imap_host.contains(['\r', '\n', '\0']) || req.username.contains(['\r', '\n', '\0']) {
+        return Err(CrossMailboxImapError::new(
+            "auth",
+            "Credentials contain unsupported control characters.",
+        ));
+    }
+    let overrides = active_loopback_overrides();
+    let override_port = if req.is_dest {
+        overrides.dest_imap_port.or(overrides.imap_port)
+    } else {
+        overrides.imap_port
+    };
+    let tls_test = test_tls_override();
+    let is_loopback_tcp =
+        override_port.is_some() || (req.imap_host == "127.0.0.1" && tls_test.is_none());
+    let connect_host = if override_port.is_some() || req.imap_host.is_empty() {
+        "127.0.0.1".to_owned()
+    } else {
+        req.imap_host.clone()
+    };
+    let port = if let Some((tls_port, _)) = tls_test {
+        tls_port
+    } else {
+        override_port.unwrap_or(req.imap_port)
+    };
+    if port == 0 {
+        return Err(CrossMailboxImapError::new(
+            "imap_config",
+            "IMAP server port is not configured.",
+        ));
+    }
+
+    let (credential, can_retry_oauth) = if req.auth_kind == "oauth2" {
+        let account = {
+            let db = open_mail_db(host.profile_dir()).map_err(|_| {
+                CrossMailboxImapError::new("mail_db", "Local mail is still opening.")
+            })?;
+            account_by_id(&db, &req.account_id).ok_or_else(|| {
+                CrossMailboxImapError::new("auth", "That mailbox is no longer connected.")
+            })?
+        };
+        if req.force_oauth_refresh && !force_oauth_expiry_for_retry(host, &account) {
+            return Err(CrossMailboxImapError::new(
+                "auth",
+                "Mailbox OAuth credentials are unavailable.",
+            ));
+        }
+        let (_key, blob) = ensure_fresh_oauth_for_transfer(host, &account, &overrides)
+            .map_err(|msg| CrossMailboxImapError::new("auth", msg))?;
+        if blob.access_token.contains(['\r', '\n', '\0']) {
+            return Err(CrossMailboxImapError::new(
+                "auth",
+                "Credentials contain unsupported control characters.",
+            ));
+        }
+        let can_retry = !req.force_oauth_refresh && !blob.refresh_token.is_empty();
+        (blob.access_token, can_retry)
+    } else {
+        let pw = read_cross_mailbox_password(host, &req.account_id)
+            .map_err(|msg| CrossMailboxImapError::new("auth", msg))?;
+        if pw.contains(['\r', '\n', '\0']) {
+            return Err(CrossMailboxImapError::new(
+                "auth",
+                "Credentials contain unsupported control characters.",
+            ));
+        }
+        (pw, false)
+    };
+
+    let addr = if is_loopback_tcp || tls_test.is_some() {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    } else {
+        (connect_host.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or_else(|| {
+                CrossMailboxImapError::new(
+                    "PROVIDER_ERROR",
+                    format!("Could not resolve mail server {}.", req.imap_host),
+                )
+            })?
+    };
+
+    let mut tcp =
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|_| {
+            CrossMailboxImapError::new("PROVIDER_ERROR", "Could not connect to mail server.")
+        })?;
+    let _ = tcp.set_read_timeout(Some(IMAP_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(IMAP_TIMEOUT));
+
+    if !req.imap_tls || is_loopback_tcp {
+        return Ok(CrossMailboxImapSession {
+            stream: Box::new(tcp),
+            credential,
+            can_retry_oauth,
+        });
+    }
+
+    let config = if let Some((_, test_cfg)) = tls_test {
+        test_cfg
+    } else {
+        TLS_CLIENT_CONFIG
+            .clone()
+            .map_err(|msg| CrossMailboxImapError::new("PROVIDER_ERROR", msg))?
+    };
+    let server_name =
+        rustls::pki_types::ServerName::try_from(req.imap_host.clone()).map_err(|_| {
+            CrossMailboxImapError::new("PROVIDER_ERROR", "Invalid mail server hostname.")
+        })?;
+    let mut conn = rustls::ClientConnection::new(config, server_name)
+        .map_err(|_| CrossMailboxImapError::new("PROVIDER_ERROR", "TLS handshake setup failed."))?;
+    while conn.is_handshaking() {
+        if let Err(err) = conn.complete_io(&mut tcp) {
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let msg = if matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                "Mail server TLS handshake timed out."
+            } else {
+                "Mail server TLS certificate verification failed."
+            };
+            return Err(CrossMailboxImapError::new("PROVIDER_ERROR", msg));
+        }
+    }
+
+    Ok(CrossMailboxImapSession {
+        stream: Box::new(rustls::StreamOwned::new(conn, tcp)),
+        credential,
+        can_retry_oauth,
+    })
+}
+
 /// Removes the source message/label on the remote server ONLY after destination verification.
 /// - Gmail API: removes ONLY the source Gmail label (`removeLabelIds`), preserving other labels & All Mail,
 ///   and NEVER falls back to `/trash` when no removable label exists.
@@ -1693,6 +1918,25 @@ mod tests {
     thread_local! {
         pub(super) static TEST_LOOPBACK_OVERRIDE: RefCell<Option<TestLoopbackEndpoints>> =
             const { RefCell::new(None) };
+        pub(super) static TEST_TLS_OVERRIDE: RefCell<Option<(u16, Arc<rustls::ClientConfig>)>> =
+            const { RefCell::new(None) };
+    }
+
+    struct TlsOverrideGuard;
+    impl TlsOverrideGuard {
+        fn set(port: u16, cfg: Arc<rustls::ClientConfig>) -> Self {
+            TEST_TLS_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = Some((port, cfg));
+            });
+            Self
+        }
+    }
+    impl Drop for TlsOverrideGuard {
+        fn drop(&mut self) {
+            TEST_TLS_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
     }
 
     struct LoopbackGuard;
@@ -2667,5 +2911,215 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         imap_srv.join().unwrap();
         tok_srv.join().unwrap();
+    }
+
+    const TEST_TLS_CA_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x82, 0x30, 0x82, 0x01, 0x28, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14,
+        0x3c, 0x4c, 0xae, 0x7a, 0xf4, 0x26, 0xe3, 0xb3, 0xb8, 0xd6, 0x66, 0x21, 0x71, 0x6e, 0x49,
+        0x8e, 0x73, 0x6c, 0x1a, 0x5d, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+        0x03, 0x02, 0x30, 0x1e, 0x31, 0x1c, 0x30, 0x1a, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x13,
+        0x4d, 0x6f, 0x72, 0x72, 0x6f, 0x77, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x52, 0x6f, 0x6f,
+        0x74, 0x20, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x30, 0x38, 0x31,
+        0x35, 0x31, 0x36, 0x32, 0x31, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x35, 0x30, 0x35, 0x32,
+        0x30, 0x31, 0x35, 0x31, 0x36, 0x32, 0x31, 0x5a, 0x30, 0x1e, 0x31, 0x1c, 0x30, 0x1a, 0x06,
+        0x03, 0x55, 0x04, 0x03, 0x0c, 0x13, 0x4d, 0x6f, 0x72, 0x72, 0x6f, 0x77, 0x20, 0x54, 0x65,
+        0x73, 0x74, 0x20, 0x52, 0x6f, 0x6f, 0x74, 0x20, 0x43, 0x41, 0x30, 0x59, 0x30, 0x13, 0x06,
+        0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xb8, 0x01, 0x4c, 0xed, 0xfc, 0x34, 0x5e, 0xee,
+        0x0f, 0x0c, 0xc5, 0xcb, 0x47, 0x7b, 0xa3, 0x38, 0x18, 0xf8, 0xe6, 0x95, 0xf7, 0xe1, 0x58,
+        0x03, 0xaf, 0x4f, 0x1b, 0xf6, 0x40, 0xc4, 0xfd, 0x0e, 0xbf, 0xb0, 0x4f, 0x0d, 0x04, 0x3f,
+        0x13, 0x79, 0x5d, 0xdd, 0x74, 0xbe, 0x85, 0x09, 0xd5, 0x9a, 0xc1, 0xeb, 0x29, 0xc6, 0xb0,
+        0xc5, 0x72, 0xdb, 0x2a, 0xce, 0x7b, 0x9c, 0x79, 0xe2, 0x83, 0x3a, 0xa3, 0x42, 0x30, 0x40,
+        0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01,
+        0x01, 0xff, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03,
+        0x02, 0x01, 0x06, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0x66,
+        0x66, 0xb3, 0x77, 0xa7, 0x83, 0x34, 0xdb, 0xd2, 0x4d, 0x61, 0x77, 0xb7, 0x61, 0x13, 0x1c,
+        0x92, 0x26, 0x74, 0x10, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03,
+        0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x21, 0x00, 0x98, 0x78, 0x82, 0xb8, 0x13, 0xda,
+        0x66, 0x06, 0xb9, 0x11, 0x0f, 0xc9, 0x3e, 0x5d, 0x66, 0x5a, 0xac, 0x9b, 0x61, 0x31, 0x52,
+        0x9a, 0x9f, 0xf0, 0x14, 0xe4, 0xdd, 0x40, 0xbf, 0x9e, 0x8d, 0xc5, 0x02, 0x20, 0x24, 0x33,
+        0x5f, 0x2a, 0x93, 0x05, 0xf6, 0x13, 0x25, 0xa5, 0xc8, 0xb0, 0x67, 0x6a, 0xd5, 0x5f, 0x40,
+        0xcd, 0x04, 0x4f, 0x67, 0xe0, 0xf3, 0xa1, 0x42, 0x69, 0xb6, 0xdc, 0x6a, 0xb8, 0xab, 0x40,
+    ];
+    const TEST_TLS_LEAF_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0xb7, 0x30, 0x82, 0x01, 0x5d, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14,
+        0x34, 0x43, 0x1c, 0x85, 0xfa, 0xa8, 0x48, 0x30, 0xe6, 0x1c, 0xe0, 0xc9, 0xdd, 0xd4, 0x44,
+        0x8b, 0x18, 0x19, 0x13, 0x85, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+        0x03, 0x02, 0x30, 0x1e, 0x31, 0x1c, 0x30, 0x1a, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x13,
+        0x4d, 0x6f, 0x72, 0x72, 0x6f, 0x77, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x52, 0x6f, 0x6f,
+        0x74, 0x20, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x30, 0x38, 0x31,
+        0x35, 0x31, 0x36, 0x32, 0x31, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x35, 0x30, 0x35, 0x32,
+        0x30, 0x31, 0x35, 0x31, 0x36, 0x32, 0x31, 0x5a, 0x30, 0x23, 0x31, 0x21, 0x30, 0x1f, 0x06,
+        0x03, 0x55, 0x04, 0x03, 0x0c, 0x18, 0x69, 0x6d, 0x61, 0x70, 0x2e, 0x73, 0x6f, 0x75, 0x72,
+        0x63, 0x65, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74, 0x65, 0x73, 0x74,
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xdb, 0x80, 0xa6,
+        0x56, 0x0b, 0x39, 0x3a, 0x1f, 0x1a, 0xd4, 0x88, 0x0a, 0xdc, 0x84, 0xb4, 0xea, 0xa4, 0x2a,
+        0x25, 0x39, 0xce, 0xc4, 0x3f, 0x1b, 0x6b, 0x46, 0x4c, 0x83, 0x84, 0x43, 0xba, 0x8e, 0x9b,
+        0x53, 0x92, 0x1c, 0x67, 0x49, 0x5c, 0xfd, 0x6c, 0x15, 0x1e, 0x40, 0x80, 0x1a, 0x0a, 0x0d,
+        0x35, 0x79, 0x08, 0x1a, 0xab, 0xd5, 0x4c, 0xff, 0x00, 0x26, 0xe8, 0x42, 0x8a, 0xa9, 0x27,
+        0x23, 0xa3, 0x72, 0x30, 0x70, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff,
+        0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04,
+        0x04, 0x03, 0x02, 0x07, 0x80, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30,
+        0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x3b, 0x06, 0x03,
+        0x55, 0x1d, 0x11, 0x04, 0x34, 0x30, 0x32, 0x82, 0x18, 0x69, 0x6d, 0x61, 0x70, 0x2e, 0x73,
+        0x6f, 0x75, 0x72, 0x63, 0x65, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74,
+        0x65, 0x73, 0x74, 0x82, 0x16, 0x69, 0x6d, 0x61, 0x70, 0x2e, 0x64, 0x65, 0x73, 0x74, 0x2e,
+        0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x30, 0x0a, 0x06,
+        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02,
+        0x20, 0x40, 0x71, 0x86, 0x4e, 0xdd, 0x52, 0x62, 0x60, 0xc3, 0xb3, 0xd1, 0x55, 0x24, 0x44,
+        0x34, 0x27, 0x0e, 0x13, 0xa8, 0xa8, 0x8c, 0x6f, 0x2e, 0x04, 0xe8, 0x7c, 0x1c, 0xff, 0xcf,
+        0xe0, 0x91, 0x1a, 0x02, 0x21, 0x00, 0xd8, 0xee, 0x9f, 0xaf, 0xd1, 0xf0, 0x32, 0x01, 0xc8,
+        0x5f, 0xa1, 0xef, 0x33, 0xf5, 0x8f, 0x40, 0xc5, 0xf4, 0x12, 0x40, 0xa5, 0xb8, 0x04, 0x39,
+        0x54, 0x93, 0xe4, 0x1b, 0x3f, 0x62, 0x8f, 0xa7,
+    ];
+    const TEST_TLS_KEY_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
+        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0xd8, 0x83, 0xf9, 0x75, 0x9b, 0x8d, 0xf0, 0x18, 0x48,
+        0xaf, 0x0a, 0x36, 0x39, 0xc0, 0x66, 0xa0, 0xa9, 0xb8, 0x9d, 0x26, 0xfd, 0xae, 0xb7, 0xb8,
+        0xb2, 0x54, 0xa8, 0x9e, 0xf3, 0x48, 0xc6, 0x85, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xdb,
+        0x80, 0xa6, 0x56, 0x0b, 0x39, 0x3a, 0x1f, 0x1a, 0xd4, 0x88, 0x0a, 0xdc, 0x84, 0xb4, 0xea,
+        0xa4, 0x2a, 0x25, 0x39, 0xce, 0xc4, 0x3f, 0x1b, 0x6b, 0x46, 0x4c, 0x83, 0x84, 0x43, 0xba,
+        0x8e, 0x9b, 0x53, 0x92, 0x1c, 0x67, 0x49, 0x5c, 0xfd, 0x6c, 0x15, 0x1e, 0x40, 0x80, 0x1a,
+        0x0a, 0x0d, 0x35, 0x79, 0x08, 0x1a, 0xab, 0xd5, 0x4c, 0xff, 0x00, 0x26, 0xe8, 0x42, 0x8a,
+        0xa9, 0x27, 0x23,
+    ];
+
+    #[test]
+    fn connect_cross_mailbox_imap_uses_verified_tls_and_rejects_mismatched_host_or_crlf() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::io::{BufRead as _, Write as _};
+
+        let ca_cert = CertificateDer::from(TEST_TLS_CA_DER.to_vec());
+        let leaf_cert = CertificateDer::from(TEST_TLS_LEAF_DER.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_TLS_KEY_DER.to_vec()));
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_cert], key)
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert).unwrap();
+        let cli_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let mut tls_conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                while tls_conn.is_handshaking() {
+                    if tls_conn.complete_io(&mut tcp).is_err() {
+                        break;
+                    }
+                }
+                if tls_conn.is_handshaking() {
+                    continue;
+                }
+                let mut stream = rustls::StreamOwned::new(tls_conn, tcp);
+                let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS MOVE] TLS ready\r\n");
+                let _ = stream.flush();
+                let mut reader = StdBufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 && line.contains("CAPABILITY") {
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"* CAPABILITY IMAP4rev1 UIDPLUS MOVE\r\nT1 OK CAPABILITY\r\n");
+                    let _ = reader.get_mut().flush();
+                }
+            }
+        });
+
+        let mut host = TestHost::new("cross-tls");
+        host.secrets.insert("acc-tls".into(), "pw-tls-1".into());
+        let _tls_guard = TlsOverrideGuard::set(port, cli_cfg);
+
+        // 1. Valid SAN host succeeds TLS handshake and encrypted IMAP exchange.
+        let mut sess = connect_cross_mailbox_imap(
+            &mut host,
+            &CrossMailboxImapRequest {
+                account_id: "acc-tls".into(),
+                username: "user@example.test".into(),
+                imap_host: "imap.source.example.test".into(),
+                imap_port: 993,
+                imap_tls: true,
+                auth_kind: "password".into(),
+                is_dest: false,
+                force_oauth_refresh: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(sess.credential, "pw-tls-1");
+        assert!(!sess.can_retry_oauth);
+        let mut reader = StdBufReader::new(&mut sess.stream);
+        let mut greeting = String::new();
+        reader.read_line(&mut greeting).unwrap();
+        assert!(greeting.starts_with("* OK [CAPABILITY"));
+        reader.get_mut().write_all(b"T1 CAPABILITY\r\n").unwrap();
+        reader.get_mut().flush().unwrap();
+        let mut cap_resp = String::new();
+        reader.read_line(&mut cap_resp).unwrap();
+        assert!(cap_resp.contains("UIDPLUS MOVE"));
+
+        // 2. Hostname mismatch fails TLS certificate verification immediately.
+        let bad_host = connect_cross_mailbox_imap(
+            &mut host,
+            &CrossMailboxImapRequest {
+                account_id: "acc-tls".into(),
+                username: "user@example.test".into(),
+                imap_host: "imap.wrong.example.test".into(),
+                imap_port: 993,
+                imap_tls: true,
+                auth_kind: "password".into(),
+                is_dest: true,
+                force_oauth_refresh: false,
+            },
+        );
+        assert!(matches!(
+            bad_host,
+            Err(CrossMailboxImapError { code: "PROVIDER_ERROR", ref message })
+                if message.contains("certificate verification failed")
+        ));
+
+        // 3. CRLF in username or host is rejected before any network I/O.
+        let bad_crlf = connect_cross_mailbox_imap(
+            &mut host,
+            &CrossMailboxImapRequest {
+                account_id: "acc-tls".into(),
+                username: "user\r\n@example.test".into(),
+                imap_host: "imap.source.example.test".into(),
+                imap_port: 993,
+                imap_tls: true,
+                auth_kind: "password".into(),
+                is_dest: false,
+                force_oauth_refresh: false,
+            },
+        );
+        assert!(matches!(
+            bad_crlf,
+            Err(CrossMailboxImapError { code: "auth", .. })
+        ));
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
     }
 }
