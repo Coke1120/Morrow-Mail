@@ -2926,3 +2926,156 @@ fn sf2_search_timeline_preserves_more_than_100_rows_and_caps_preview_at_100() {
     );
     assert_eq!(regular_res["value"]["data"].as_array().unwrap().len(), 100);
 }
+
+#[test]
+fn issue_1129_search_is_strictly_readonly_with_like_fallback_for_unindexed_rows() {
+    use rusqlite::OpenFlags;
+    use sha2::{Digest, Sha256};
+
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'issue-1129-ro', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom', 'Owner');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               rfc_message_id TEXT, in_reply_to TEXT, has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO messages (
+               id, account_id, folder_path, subject, snippet, from_addr, from_address,
+               from_display_name, date_iso, list_sort_ts, text_body, html_body
+             ) VALUES
+               ('m-indexed', 'syn-1', 'INBOX', 'Indexed Subject', 'Snip',
+                'idx@example.invalid', 'idx@example.invalid', 'Idx',
+                '2026-07-10T10:00:00Z', 1780000000100, 'Body indexedkw token', '<p>Indexed</p>'),
+               ('m-legacy-subj', 'syn-1', 'INBOX', 'LegacyQuarterly Report', 'Snip',
+                'old@example.invalid', 'old@example.invalid', 'Legacy Sender',
+                '2026-07-10T10:01:00Z', 1780000000200, 'Plain body', '<p>Plain</p>'),
+               ('m-legacy-body', 'syn-1', 'INBOX', 'Old Mail', 'Snip',
+                'old2@example.invalid', 'old2@example.invalid', 'Old2',
+                '2026-07-10T10:02:00Z', 1780000000300, 'Context before unindexedneedle token here', '<p>Body</p>'),
+               ('m-legacy-html', 'syn-1', 'INBOX', 'HTML Legacy', 'Snip',
+                'old3@example.invalid', 'old3@example.invalid', 'Old3',
+                '2026-07-10T10:03:00Z', 1780000000400, NULL, '<p>Pure HtmlFallbackNeedle text</p>'),
+               ('m-legacy-cjk', 'syn-1', 'INBOX', '東京レガシー 請求書', 'Snip',
+                'old4@example.invalid', 'old4@example.invalid', 'Old4',
+                '2026-07-10T10:04:00Z', 1780000000500, 'Body', '<p>Body</p>');
+             INSERT INTO message_fts_doc (message_id, subject, sender, body)
+               VALUES ('m-indexed', 'Indexed Subject', 'Idx <idx@example.invalid>', 'Body indexedkw token');
+             INSERT INTO message_fts (term, message_id, field) VALUES
+               ('indexed', 'm-indexed', 'subject'),
+               ('indexedkw', 'm-indexed', 'body');",
+        )
+        .unwrap();
+    }
+
+    let canon_db = std::fs::canonicalize(&db_path).unwrap();
+    let observer = Connection::open_with_flags(
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let dv_before: i64 = observer
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .unwrap();
+    let sha_before: Vec<u8> = Sha256::digest(std::fs::read(&db_path).unwrap()).to_vec();
+    let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    for (channel, query, expected_id, check_preview) in [
+        ("mail:searchLocal", "unindexedneedle", "m-legacy-body", true),
+        ("mail:search", "legacyquarterly", "m-legacy-subj", false),
+        (
+            "mail:searchLocal",
+            "htmlfallbackneedle",
+            "m-legacy-html",
+            true,
+        ),
+        ("mail:search", "東京レガシー", "m-legacy-cjk", false),
+        ("mail:searchLocal", "indexedkw", "m-indexed", true),
+    ] {
+        let res = core.reply(
+            Window::Main,
+            &json!({
+                "channel": channel,
+                "payload": {
+                    "query": query,
+                    "accountId": "syn-1",
+                    "includeSearchPreview": check_preview
+                }
+            }),
+        );
+        assert_eq!(res["value"]["success"], true, "query={query}");
+        let rows = res["value"]["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "expected 1 hit for query={query}: {rows:?}");
+        assert_eq!(rows[0]["id"], expected_id, "query={query}");
+        if check_preview {
+            assert!(
+                rows[0]["searchPreview"]["text"]
+                    .as_str()
+                    .is_some_and(|t| !t.is_empty()),
+                "expected searchPreview for query={query}"
+            );
+        }
+    }
+
+    let dv_after: i64 = observer
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .unwrap();
+    let sha_after: Vec<u8> = Sha256::digest(std::fs::read(&db_path).unwrap()).to_vec();
+    let mtime_after = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    let doc_count_after: i64 = observer
+        .query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+        .unwrap();
+
+    assert_eq!(
+        sha_after, sha_before,
+        "search IPC mutated mail.sqlite bytes"
+    );
+    assert_eq!(
+        mtime_after, mtime_before,
+        "search IPC mutated mail.sqlite mtime"
+    );
+    assert_eq!(dv_after, dv_before, "search IPC bumped SQLite data_version");
+    assert_eq!(
+        doc_count_after, 1,
+        "search IPC must not write message_fts_doc"
+    );
+    drop(observer);
+
+    // Write path (mail:listFromNetwork) must still run cooperative FTS catch-up.
+    super::fts_sync::sync_after_write(
+        &core,
+        "mail:listFromNetwork",
+        &json!({ "accountId": "syn-1", "folderId": "INBOX" }),
+        &json!({ "value": { "success": true, "data": { "emails": [] } } }),
+    );
+    let doc_count_caught_up: i64 = {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        doc_count_caught_up, 5,
+        "write path should catch up remaining FTS docs"
+    );
+}

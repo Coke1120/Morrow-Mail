@@ -532,23 +532,12 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 };
                 return core.wrap_result(res);
             }
-            let mut needs_catch_up = false;
             let res = core.with_cancellable_mail_db(
                 QueryLane::Search,
                 gen,
                 || json!([]),
-                |cached| {
-                    let (val, missing_fts) = db::handle_search_with_cache(cached, payload)?;
-                    needs_catch_up = missing_fts;
-                    Ok(val)
-                },
+                |cached| db::handle_search_with_cache(cached, payload),
             );
-            if res.is_ok()
-                && needs_catch_up
-                && !core.query_interrupts.is_stale(QueryLane::Search, gen)
-            {
-                let _ = core.run_fts_catch_up_slice();
-            }
             core.wrap_result(res)
         }
         "mail:openEmail" => {
