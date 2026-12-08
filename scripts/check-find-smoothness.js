@@ -427,6 +427,17 @@ async function testPdfFind(useBundle) {
       { get: (t, k) => (k in t ? t[k] : () => {}) },
     );
 
+    // WebKit/Chromium provide Promise.withResolvers; Node 20 CI does not. Supply
+    // it only inside the synthetic JSDOM VM realm before loading pdf-preview.bundle.js.
+    vm.runInContext(`
+      if (typeof Promise.withResolvers !== "function") {
+        Object.defineProperty(Promise, "withResolvers", { configurable: true, writable: true, value: function () {
+          let resolve, reject;
+          const promise = new this((res, rej) => { resolve = res; reject = rej; });
+          return { promise, resolve, reject };
+        } });
+      }
+    `, ctx);
     vm.runInContext(useBundle ? bundle : source, ctx, { filename: useBundle ? "pdf-preview.bundle.js" : "pdf-preview.js" });
     const controller = new AbortController();
     const pdfBytes = useBundle ? syntheticPdf(totalPages) : Uint8Array.of(1);
