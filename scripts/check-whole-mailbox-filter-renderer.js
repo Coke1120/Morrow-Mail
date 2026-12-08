@@ -10,11 +10,13 @@ function fixture(t) {
     url: 'https://fixture.invalid', runScripts: 'outside-only', pretendToBeVisual: true,
   });
   t.after(() => dom.window.close());
-  const { window } = dom, { document } = window, timers = new Map(); let serial = 0;
+  const { window } = dom, { document } = window, timers = new Map(), frames = new Map(); let serial = 0, frameSerial = 0;
   window.morrow = { on() {}, invoke: async () => ({ success: true, data: null }) };
   window.HTMLElement.prototype.scrollIntoView = () => {};
   window.setTimeout = (fn, delay) => { const id = ++serial; timers.set(id, { fn, delay }); return id; };
   window.clearTimeout = id => timers.delete(id);
+  window.requestAnimationFrame = fn => { const id = ++frameSerial; frames.set(id, fn); return id; };
+  window.cancelAnimationFrame = id => frames.delete(id);
   for (const dialog of document.querySelectorAll('dialog')) {
     dialog.showModal = () => dialog.setAttribute('open', '');
     dialog.close = () => { dialog.removeAttribute('open'); dialog.dispatchEvent(new window.Event('close')); };
@@ -44,7 +46,8 @@ function fixture(t) {
     renderAccounts();`);
   const input = value => { document.getElementById('list-filter').value = value; document.getElementById('list-filter').dispatchEvent(new window.Event('input')); };
   const flush = async (delay = 180) => { for (const [id, item] of [...timers]) if (item.delay === delay) { timers.delete(id); item.fn(); } await tick(); };
-  return { run, json, document, input, flush, timers };
+  const flushFrames = async () => { for (const [id, fn] of [...frames]) { frames.delete(id); fn(); } await tick(); };
+  return { run, json, document, input, flush, flushFrames, timers, frames };
 }
 test('whole selected view: beyond first page, exact totals, paging, sort, zero, literal Unicode and clear', async t => {
   const f = fixture(t); await f.run('loadList(false,0)');
@@ -560,4 +563,175 @@ test('a failed filter reports unavailable results without stale totals or a stuc
   assert.equal(f.run('state.listTotal'),250);
   assert.equal(f.document.getElementById('list-next').disabled,false);
   assert.match(f.document.getElementById('list-coverage').textContent,/250 matches/);
+});
+
+test('downloadedListRequest sends knownTotal only when offset > 0 and scope/filter are unchanged', async t => {
+  const f = fixture(t);
+  await f.run('loadList(false,0)');
+  assert.equal(f.run('calls.at(-1).params.offset'), 0);
+  assert.equal(f.run('calls.at(-1).params.knownTotal'), undefined);
+
+  await f.run('changeListPage(1)');
+  assert.equal(f.run('calls.at(-1).params.offset'), 200);
+  assert.equal(f.run('calls.at(-1).params.knownTotal'), 650);
+
+  // Changed listFilter must omit knownTotal even if offset > 0.
+  assert.equal(f.run('downloadedListRequest("needle", 200, undefined, false, true).params.knownTotal'), undefined);
+  // Changed scope must omit knownTotal even if offset > 0.
+  f.run("state.folderId='Archive'");
+  assert.equal(f.run('downloadedListRequest("", 200, undefined, false, true).params.knownTotal'), undefined);
+  // Live network refresh must omit knownTotal.
+  f.run("state.folderId='INBOX'");
+  assert.equal(f.run('downloadedListRequest("", 200, undefined, true, false).params.knownTotal'), undefined);
+});
+
+test('SF-4: 500 nested folders/labels decouple #folder-filter from account side-effects and coalesce picker/provider filters with sync flush', async t => {
+  const f = fixture(t);
+  const { window } = f.document.defaultView ? { window: f.document.defaultView } : { window: null };
+  const EventCtor = f.document.defaultView.Event;
+  const KeyCtor = f.document.defaultView.KeyboardEvent;
+
+  const imapMore = [];
+  const gmailLabels = [];
+  for (let g = 0; g < 20; g++) {
+    const group = `Dept${String(g).padStart(2, '0')}`;
+    imapMore.push({ id: group, name: group });
+    gmailLabels.push({ id: `L_${group}`, name: group, editable: true });
+    for (let c = 0; c < 4; c++) {
+      const sub = `${group}/Team${c}`;
+      imapMore.push({ id: sub, name: sub });
+      gmailLabels.push({ id: `L_${sub}`, name: sub, parentId: `L_${group}`, editable: true });
+      for (let k = 0; k < 5; k++) {
+        const tag = g === 17 && c === 2 && k === 3 ? 'ZenithQuarterlyAudit' : `Box_${g}_${c}_${k}`;
+        const leaf = `${sub}/${tag}`;
+        imapMore.push({ id: leaf, name: leaf });
+        gmailLabels.push({ id: `L_${leaf}`, name: leaf, parentId: `L_${sub}`, editable: true });
+      }
+    }
+  }
+  assert.equal(imapMore.length, 500);
+  assert.equal(gmailLabels.length, 500);
+
+  f.run(`
+    state.accounts = [{
+      id: 'alpha',
+      email: 'alpha@fixture.invalid',
+      platform: 'imap',
+      imapSmtpProfile: 'gmail',
+      delimiter: '/',
+      folders: {
+        primary: [{ id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox' }],
+        more: ${JSON.stringify(imapMore)},
+      },
+    }];
+    state.accountId = 'alpha';
+    state.folderId = 'INBOX';
+    state.providerFolders = { accountId: 'alpha', api: true, folders: ${JSON.stringify(gmailLabels)} };
+    globalThis.sf4Counts = { vacation: 0, settings: 0, recipients: 0 };
+    refreshMailVacation = async () => { sf4Counts.vacation++; };
+    renderSettingsAccounts = () => { sf4Counts.settings++; };
+    paintDraftRecipients = () => { sf4Counts.recipients++; };
+    renderAccounts();
+    sf4Counts = { vacation: 0, settings: 0, recipients: 0 };
+  `);
+
+  // 1. #folder-filter: 10-char typing must trigger 0 account side-effects and keep DOM updates fast.
+  const folderFilter = f.document.getElementById('folder-filter');
+  const folderTimings = [];
+  for (const ch of 'zenithquar') {
+    folderFilter.value += ch;
+    const t0 = performance.now();
+    folderFilter.dispatchEvent(new EventCtor('input', { bubbles: true }));
+    folderTimings.push(performance.now() - t0);
+  }
+  assert.deepEqual(f.json('sf4Counts'), { vacation: 0, settings: 0, recipients: 0 });
+  const visibleFolderNames = [...f.document.querySelectorAll('#folders button.folder .name')].map(n => n.textContent);
+  assert.deepEqual(visibleFolderNames, ['Dept17', 'Team2', 'ZenithQuarterlyAudit']);
+  assert.equal(f.document.querySelector('#folders button.folder.is-filter-match .name').textContent, 'ZenithQuarterlyAudit');
+  // After initial filter tree transition on first char, subsequent cached keystrokes stay < 3 ms.
+  const steadyMaxMs = Math.max(...folderTimings.slice(1));
+  assert.ok(steadyMaxMs < 3, `expected steady #folder-filter DOM update < 3 ms, got ${steadyMaxMs.toFixed(3)} ms (${folderTimings.map(n => n.toFixed(3)).join(', ')})`);
+
+  // Escape clears non-empty #folder-filter and restores full tree synchronously.
+  folderFilter.focus();
+  folderFilter.dispatchEvent(new KeyCtor('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  assert.equal(folderFilter.value, '');
+  assert.equal(f.document.querySelectorAll('#folders button.folder').length, 507);
+  assert.deepEqual(f.json('sf4Counts'), { vacation: 0, settings: 0, recipients: 0 });
+
+  // 2. #move-picker-filter: coalesces multiple inputs into 1 rAF and flushes synchronously on ArrowDown + Enter.
+  f.run("openRelocatePicker('gmail', { id: 'L_Dept00', name: 'Dept00' }, state.accounts[0], state.providerFolders.folders, '/');");
+  const moveFilter = f.document.getElementById('move-picker-filter');
+  f.frames.clear();
+  for (const ch of 'zenithquar') {
+    moveFilter.value += ch;
+    moveFilter.dispatchEvent(new EventCtor('input', { bubbles: true }));
+  }
+  assert.equal(f.frames.size, 1, 'multiple inputs within a frame coalesce to 1 rAF');
+  assert.equal(f.run('moveSession.query'), '', 'rAF has not fired before flush');
+  moveFilter.dispatchEvent(new KeyCtor('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  assert.equal(f.frames.size, 0, 'ArrowDown synchronously flushes pending rAF');
+  assert.equal(f.run('moveSession.query'), 'zenithquar');
+  const moveNames = [...f.document.querySelectorAll('#move-picker-tree .move-node')].map(n => n.textContent);
+  assert.ok(moveNames.includes('ZenithQuarterlyAudit'), JSON.stringify(moveNames));
+
+  // Rapid re-type + immediate ArrowDown/Enter without waiting for rAF must target latest query.
+  moveFilter.value = '';
+  for (const ch of 'box_18_3_4') {
+    moveFilter.value += ch;
+    moveFilter.dispatchEvent(new EventCtor('input', { bubbles: true }));
+  }
+  assert.equal(f.frames.size, 1);
+  moveFilter.dispatchEvent(new KeyCtor('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.equal(f.frames.size, 0);
+  assert.equal(f.run('moveSession.query'), 'box_18_3_4');
+  assert.equal(f.run('activeMoveTarget(moveSession)?.id'), 'L_Dept18');
+  moveFilter.dispatchEvent(new KeyCtor('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  moveFilter.dispatchEvent(new KeyCtor('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  assert.equal(f.run('activeMoveTarget(moveSession)?.id'), 'L_Dept18/Team3/Box_18_3_4');
+  f.run('closeMovePicker()');
+
+  // 3. #label-picker-filter: coalesces multiple inputs into 1 rAF and flushes on search / Enter / Escape.
+  f.run("openLabelPicker([{ id: 'm1', accountId: 'alpha', subject: 'Hello', labelIds: [] }], false);");
+  const labelFilter = f.document.getElementById('label-picker-filter');
+  f.frames.clear();
+  for (const ch of 'zenithquar') {
+    labelFilter.value += ch;
+    labelFilter.dispatchEvent(new EventCtor('input', { bubbles: true }));
+  }
+  assert.equal(f.frames.size, 1);
+  assert.equal(f.run('labelSession.query'), '');
+  labelFilter.dispatchEvent(new KeyCtor('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.equal(f.frames.size, 0, 'Enter flushes pending #label-picker-filter rAF');
+  assert.equal(f.run('labelSession.query'), 'zenithquar');
+  assert.deepEqual(
+    [...f.document.querySelectorAll('#label-picker-list .label-row input')].map(i => i.value),
+    ['L_Dept17/Team2/ZenithQuarterlyAudit'],
+  );
+  labelFilter.value = '';
+  labelFilter.dispatchEvent(new EventCtor('search', { bubbles: true }));
+  assert.equal(f.document.querySelectorAll('#label-picker-list .label-row').length, 500);
+  f.run('closeLabelPicker()');
+
+  // 4. #provider-filter: coalesces multiple inputs into 1 rAF and flushes on Enter / clear / Escape.
+  f.run('loadProviderFolders = async () => {}; showProviderPage();');
+  const provFilter = f.document.getElementById('provider-filter');
+  const provClear = f.document.getElementById('provider-filter-clear');
+  f.frames.clear();
+  for (const ch of 'zenithquar') {
+    provFilter.value += ch;
+    provFilter.dispatchEvent(new EventCtor('input', { bubbles: true }));
+  }
+  assert.equal(provClear.hidden, false);
+  assert.equal(f.frames.size, 1);
+  provFilter.dispatchEvent(new KeyCtor('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  assert.equal(f.frames.size, 0);
+  assert.deepEqual(f.json('state.providerColumnPath'), [
+    'L_Dept17',
+    'L_Dept17/Team2',
+    'L_Dept17/Team2/ZenithQuarterlyAudit',
+  ]);
+  provClear.click();
+  assert.equal(provFilter.value, '');
+  assert.equal(provClear.hidden, true);
 });

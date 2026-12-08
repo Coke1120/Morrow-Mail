@@ -2302,6 +2302,9 @@ function mailListRequest(view, includeSearchPreview = false) {
   const source = view || {};
   const limit = source.limit || 200;
   const offset = Number.isFinite(source.offset) ? source.offset : 0;
+  const knownTotal = offset > 0 && Number.isFinite(source.knownTotal) && source.knownTotal >= 0
+    ? source.knownTotal
+    : undefined;
   if (source.query) {
     const params = { query: source.query, limit: 100, ...(source.listSort || {}), ...source.searchDateRange };
     if (source.searchAccountId) params.accountId = source.searchAccountId;
@@ -2322,6 +2325,7 @@ function mailListRequest(view, includeSearchPreview = false) {
     if (source.toMeOnly) params.filterToMe = true;
     if (retainId && source.aggregateView === "unread") params.retainIds = [retainId];
     if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
+    if (knownTotal !== undefined) params.knownTotal = knownTotal;
     return { channel: "mail:listFromCache", params };
   }
   if (source.allInbox) {
@@ -2335,12 +2339,14 @@ function mailListRequest(view, includeSearchPreview = false) {
     }
     if (source.unreadOnly) params.filterUnread = true;
     if (retainId) params.retainIds = [retainId];
+    if (knownTotal !== undefined) params.knownTotal = knownTotal;
     return { channel: "mail:listFromCache", params };
   }
   const params = { accountId: source.accountId, folderId: source.folderId, limit, offset, ...filterParams, ...(source.listSort || {}) };
   if (source.toMeOnly) params.filterToMe = true;
   if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
   if (retainId) params.retainIds = [retainId];
+  if (knownTotal !== undefined) params.knownTotal = knownTotal;
   return {
     channel: source.fromNetwork && !source.recipientFilter && !filterParams.cacheOnly ? "mail:listFromNetwork" : "mail:listFromCache",
     params,
@@ -2581,27 +2587,40 @@ function providerColumns(tree, pathIds, query) {
     else children.set(parent, [folder]);
   }
   function textHits(folder) {
-    const label = String(folder.label || folder.name || folder.id).toLowerCase();
-    const name = String(folder.name || "").toLowerCase();
+    const label = folder._searchLabel !== undefined ? folder._searchLabel : String(folder.label || folder.name || folder.id).toLowerCase();
+    const name = folder._searchName !== undefined ? folder._searchName : String(folder.name || "").toLowerCase();
     return label.indexOf(q) >= 0 || name.indexOf(q) >= 0;
   }
-  function visibleMatch(folder, seen) {
+  const visibleMemo = new Map();
+  const visiting = new Set();
+  function visibleMatch(folder) {
     if (!q) return true;
-    if (textHits(folder)) return true;
     const id = String(folder.id);
-    if (seen.has(id)) return false;
-    seen.add(id);
-    const kids = children.get(id) || [];
-    for (let n = 0; n < kids.length; n += 1) {
-      if (visibleMatch(kids[n], seen)) return true;
+    if (visibleMemo.has(id)) return visibleMemo.get(id);
+    if (textHits(folder)) {
+      visibleMemo.set(id, true);
+      return true;
     }
-    return false;
+    if (visiting.has(id)) return false;
+    visiting.add(id);
+    const kids = children.get(id) || [];
+    let matched = false;
+    for (let n = 0; n < kids.length; n += 1) {
+      if (visibleMatch(kids[n])) {
+        matched = true;
+        break;
+      }
+    }
+    visiting.delete(id);
+    visibleMemo.set(id, matched);
+    return matched;
   }
   function columnFor(parentId) {
     const kids = children.get(parentId) || [];
+    if (!q) return kids.slice();
     const out = [];
     for (let n = 0; n < kids.length; n += 1) {
-      if (visibleMatch(kids[n], new Set())) out.push(kids[n]);
+      if (visibleMatch(kids[n])) out.push(kids[n]);
     }
     return out;
   }
@@ -2644,8 +2663,8 @@ function providerFilterReveal(tree, query) {
   let match = null;
   for (let i = 0; i < rows.length; i += 1) {
     const folder = rows[i];
-    const label = String(folder.label || folder.name || folder.id).toLowerCase();
-    const name = String(folder.name || "").toLowerCase();
+    const label = folder._searchLabel !== undefined ? folder._searchLabel : String(folder.label || folder.name || folder.id).toLowerCase();
+    const name = folder._searchName !== undefined ? folder._searchName : String(folder.name || "").toLowerCase();
     if (label.indexOf(q) >= 0 || name.indexOf(q) >= 0) {
       match = folder;
       break;
@@ -2831,21 +2850,24 @@ function filterMoveNodes(nodes, query) {
   if (!q) return list.map((node) => Object.assign({}, node, { match: false }));
   const byId = new Map(list.map((node) => [node.id, node]));
   const keep = new Set();
+  const matchIds = new Set();
   for (const node of list) {
-    const hay = String(node.path || node.name || node.label || "").toLowerCase();
+    const hay = node._searchKey !== undefined ? node._searchKey : String(node.path || node.name || node.label || "").toLowerCase();
     if (!hay.includes(q)) continue;
+    matchIds.add(node.id);
     keep.add(node.id);
     let parent = node.parentId;
-    const seen = new Set();
-    while (parent && byId.has(parent) && !seen.has(parent)) {
-      seen.add(parent);
+    while (parent && byId.has(parent) && !keep.has(parent)) {
       keep.add(parent);
       parent = byId.get(parent).parentId;
     }
   }
-  return list.filter((node) => keep.has(node.id)).map((node) => Object.assign({}, node, {
-    match: String(node.path || node.name || node.label || "").toLowerCase().includes(q),
-  }));
+  const out = [];
+  for (const node of list) {
+    if (!keep.has(node.id)) continue;
+    out.push(Object.assign({}, node, { match: matchIds.has(node.id) }));
+  }
+  return out;
 }
 
 function showMoveRoot(query) {
@@ -2858,6 +2880,10 @@ function visibleMoveNodes(nodes, expanded, filtering) {
   const list = Array.isArray(nodes) ? nodes : [];
   if (filtering) return list.slice();
   const open = expanded instanceof Set ? expanded : new Set(expanded || []);
+  const hasChildIds = new Set();
+  for (const node of list) {
+    if (node.parentId) hasChildIds.add(node.parentId);
+  }
   const hidden = new Set();
   const out = [];
   for (const node of list) {
@@ -2866,14 +2892,7 @@ function visibleMoveNodes(nodes, expanded, filtering) {
       continue;
     }
     out.push(node);
-    let hasChild = false;
-    for (const other of list) {
-      if (other.parentId === node.id) {
-        hasChild = true;
-        break;
-      }
-    }
-    if (hasChild && !open.has(node.id)) hidden.add(node.id);
+    if (hasChildIds.has(node.id) && !open.has(node.id)) hidden.add(node.id);
   }
   return out;
 }
@@ -3123,9 +3142,9 @@ function filterEditableLabels(labels, query) {
   const q = String(query || "").trim().toLowerCase();
   if (!q) return rows.slice();
   return rows.filter((row) => {
-    const label = String(row.label || "").toLowerCase();
-    const name = String(row.name || "").toLowerCase();
-    const id = String(row.id || "").toLowerCase();
+    const label = row._searchLabel !== undefined ? row._searchLabel : String(row.label || "").toLowerCase();
+    const name = row._searchName !== undefined ? row._searchName : String(row.name || "").toLowerCase();
+    const id = row._searchId !== undefined ? row._searchId : String(row.id || "").toLowerCase();
     return label.indexOf(q) >= 0 || name.indexOf(q) >= 0 || id.indexOf(q) >= 0;
   });
 }
@@ -5748,9 +5767,11 @@ function folderRootDrop(kind, accountId) {
   return row;
 }
 
-function applyNestDrag(node, kind, folder, accountId, baseTitle, baseLabel) {
-  const blocked = folderManagementRecoveryBlocked(state.accounts.find(account => account.id === accountId));
-  const nest = blocked ? { ok: false, reason: blocked } : folderCanNest(kind, folder);
+function applyNestDrag(node, kind, folder, accountId, baseTitle, baseLabel, blockedReason, cachedNest) {
+  const blocked = blockedReason !== undefined
+    ? blockedReason
+    : folderManagementRecoveryBlocked(state.accounts.find(account => account.id === accountId));
+  const nest = blocked ? { ok: false, reason: blocked } : (cachedNest || folderCanNest(kind, folder));
   node.dataset.nestKind = kind;
   node.dataset.nestId = String((folder && folder.id) || "");
   node.dataset.nestAccount = accountId || "";
@@ -5941,22 +5962,27 @@ function filterSidebarTree(rows, query) {
   const keep = new Set();
   const match = new Set();
   for (const folder of list) {
-    if (![chipLabel(folder), folder.name].some(value => String(value || "").toLowerCase().includes(q))) continue;
+    const hit = folder._searchChip !== undefined && folder._searchName !== undefined
+      ? (folder._searchChip.includes(q) || folder._searchName.includes(q))
+      : [chipLabel(folder), folder.name].some(value => String(value || "").toLowerCase().includes(q));
+    if (!hit) continue;
     const id = String(folder.id);
     match.add(id);
     keep.add(id);
     let parent = folder.parentId ? String(folder.parentId) : "";
-    const seen = new Set();
-    while (parent && byId.has(parent) && !seen.has(parent)) {
-      seen.add(parent);
+    while (parent && byId.has(parent) && !keep.has(parent)) {
       keep.add(parent);
       const next = byId.get(parent);
       parent = next && next.parentId ? String(next.parentId) : "";
     }
   }
-  return list.filter((folder) => keep.has(String(folder.id))).map((folder) => Object.assign({}, folder, {
-    filterMatch: match.has(String(folder.id)),
-  }));
+  const out = [];
+  for (const folder of list) {
+    const id = String(folder.id);
+    if (!keep.has(id)) continue;
+    out.push(Object.assign({}, folder, { filterMatch: match.has(id) }));
+  }
+  return out;
 }
 
 function sidebarRowsFor(tree, accountId, collapsed, query, collapse) {
@@ -6061,14 +6087,17 @@ function folderNavNode(target, nav) {
   return line.querySelector("[data-nav-key]");
 }
 
-function applyFolderNavFocus(nav) {
+function applyFolderNavFocus(nav, navNodes) {
   if (!nav) return;
-  const nodes = Array.from(nav.querySelectorAll("[data-nav-key]"));
+  const nodes = Array.isArray(navNodes) ? navNodes : Array.from(nav.querySelectorAll("[data-nav-key]"));
   if (!nodes.length) return;
   let current = folderNavKey ? nodes.find((node) => node.dataset.navKey === folderNavKey) : null;
   const found = !!current;
   if (!current) current = nodes[0];
-  for (const node of nodes) node.tabIndex = node === current ? 0 : -1;
+  for (const node of nodes) {
+    const nextTab = node === current ? 0 : -1;
+    if (node.tabIndex !== nextTab) node.tabIndex = nextTab;
+  }
   if (folderNavRestore && found) {
     current.focus();
     if (current.scrollIntoView) current.scrollIntoView({ block: "nearest" });
@@ -6115,30 +6144,340 @@ function onFolderNavKey(event) {
   folderNavRestore = false;
 }
 
-function renderAccounts() {
-  if (state.view === "templates") window.morrowMailTemplates?.refresh();
-  paintDraftRecipients();
-  observeCrossMailboxMoveContext();
-  renderSettingsAccounts();
-  if (state.view === "mail") refreshMailVacation();
+const sidebarAccountTreeCache = new Map();
+
+function sidebarAccountTreeSignature(account, recoveryBlocked) {
+  const folders = foldersOf(account);
+  let sig = [
+    mailAccountKey,
+    account.id || "",
+    account.email || "",
+    account.displayEmail || "",
+    account.label || "",
+    account.name || "",
+    account.senderName || "",
+    account.isLocal ? "1" : "0",
+    account.platform || "",
+    account.profile || "",
+    account.imapSmtpProfile || "",
+    account.needsReauth ? "1" : "0",
+    account.reauthReason || "",
+    account.delimiter || "",
+    recoveryBlocked || "",
+  ].join("\x01");
+  for (let i = 0; i < folders.length; i += 1) {
+    const folder = folders[i];
+    if (!folder) continue;
+    sig += "\x02" + [
+      folder.id || "",
+      folder.name || "",
+      folder.providerId || "",
+      folder.wellKnownName || "",
+      folder.wellKnown || "",
+      folder.type || "",
+      folder.parentId || "",
+    ].join("\x01");
+  }
+  return sig;
+}
+
+function sidebarAccountModel(account) {
+  const recoveryBlocked = folderManagementRecoveryBlocked(account);
+  const sig = sidebarAccountTreeSignature(account, recoveryBlocked);
+  const cached = sidebarAccountTreeCache.get(account.id);
+  if (cached && cached.accountKey === mailAccountKey && cached.sig === sig) {
+    cached.account = account;
+    return cached;
+  }
+  const tree = folderTree(foldersOf(account), accountDelimiter(account)).map((folder) => {
+    const label = sidebarFolderLabel(folder, account);
+    const chip = chipLabel({ ...folder, label });
+    const virtual = isVirtualMailbox(folder);
+    const nest = virtual || account.isLocal
+      ? null
+      : (recoveryBlocked ? { ok: false, reason: recoveryBlocked } : folderCanNest("imap", folder));
+    return {
+      ...folder,
+      label,
+      _chipText: chip,
+      _searchChip: chip.toLowerCase(),
+      _searchName: String(folder.name || "").toLowerCase(),
+      _nest: nest,
+    };
+  });
+  const entry = {
+    accountId: account.id,
+    accountKey: mailAccountKey,
+    sig,
+    recoveryBlocked,
+    account,
+    tree,
+    rowCache: new Map(),
+    heading: null,
+    headingState: "",
+    rootDrop: null,
+  };
+  sidebarAccountTreeCache.set(account.id, entry);
+  return entry;
+}
+
+function sameDomSequence(container, nodes) {
+  const kids = container.children;
+  if (kids.length !== nodes.length) return false;
+  for (let i = 0; i < nodes.length; i += 1) {
+    if (kids[i] !== nodes[i]) return false;
+  }
+  return true;
+}
+
+function sidebarFolderRowElement(entry, folder, liveFolder) {
+  const account = entry.account;
+  const unreadCount = liveFolder ? liveFolder.unreadCount : folder.unreadCount;
+  const isCurrent = !state.allInbox && !state.outbox && account.id === state.accountId && folder.id === state.folderId;
+  const twistState = folder.hasChild
+    ? (folder.filtering ? (folder.expanded !== false ? "mo" : "mc") : (folder.expanded !== false ? "to" : "tc"))
+    : "sp";
+  const labelText = folder._chipText || chipLabel(folder);
+  const virtual = isVirtualMailbox(folder);
+  let row = entry.rowCache.get(folder.id);
+  if (!row) {
+    const line = document.createElement("div");
+    line.className = "folder-line account-folder-line";
+    const indent = document.createElement("span");
+    indent.className = "folder-indent";
+    indent.style.width = ((folder.depth || 0) * 14) + "px";
+    indent.setAttribute("aria-hidden", "true");
+    line.appendChild(indent);
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "folder";
+    button.dataset.accountId = account.id;
+    button.dataset.folderId = folder.id;
+    if (virtual) {
+      button.dataset.dropKind = "virtual";
+      button.dataset.dropId = folder.id;
+      button.dataset.dropAccount = account.id;
+      button.dataset.dropCopy = folder.dropCopy || "";
+    } else if (!account.isLocal) {
+      button.dataset.dropKind = "imap";
+      button.dataset.dropId = folder.id;
+      button.dataset.dropAccount = account.id;
+    }
+    const label = document.createElement("span");
+    label.className = "folder-label";
+    const icon = document.createElement("span");
+    icon.className = "folder-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = folderIcon(folder.wellKnownName || folder.wellKnown);
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = labelText;
+    const serverName = String(folder.name || folder.id || "");
+    const baseTitle = serverName && serverName !== labelText ? serverName : labelText;
+    name.title = baseTitle;
+    label.append(icon, name);
+    button.appendChild(label);
+
+    const count = document.createElement("span");
+    count.className = "count";
+    count.hidden = true;
+    button.appendChild(count);
+
+    button.addEventListener("click", () => {
+      folderNavKey = button.dataset.navKey || "";
+      selectFolderFromControl(account.id, folder.id).catch((error) => showStatus(error.message, true));
+    });
+    button.addEventListener("keydown", (event) => {
+      if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+      if (virtual) return;
+      event.preventDefault();
+      const rect = button.getBoundingClientRect();
+      if (account.isLocal) openLocalFolderMenu(folder, rect.left, rect.bottom);
+      else openImapFolderMenu(folder, entry.account, rect.left, rect.bottom);
+    });
+    if (!virtual) {
+      line.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (account.isLocal) openLocalFolderMenu(folder, event.clientX, event.clientY);
+        else openImapFolderMenu(folder, entry.account, event.clientX, event.clientY);
+      });
+    }
+
+    const twistNode = document.createElement("span");
+    twistNode.className = "folder-twist-spacer";
+    twistNode.setAttribute("aria-hidden", "true");
+    line.append(twistNode, button);
+    markFolderNav(button, {
+      key: "folder:" + account.id + ":" + folder.id,
+      parent: folder.parentId ? "folder:" + account.id + ":" + folder.parentId : "account:" + account.id,
+      kind: "folder",
+      accountId: account.id,
+      id: String(folder.id),
+      hasChild: !!folder.hasChild,
+      expanded: !!(folder.hasChild && folder.expanded !== false),
+      lock: !!folder.filtering,
+    });
+    row = {
+      line,
+      button,
+      count,
+      twistNode,
+      twistNodes: { sp: twistNode },
+      twistState: "sp",
+      unreadCount: undefined,
+      isCurrent: null,
+      filterMatch: null,
+      navSig: (folder.hasChild ? "1" : "0") + (folder.expanded !== false ? "1" : "0") + (folder.filtering ? "1" : "0"),
+      baseTitle,
+      labelText,
+      virtual,
+    };
+    if (!virtual && !account.isLocal) {
+      applyNestDrag(button, "imap", folder, account.id, baseTitle, `${labelText || "Folder"}. Right-click to move.`, entry.recoveryBlocked, folder._nest);
+      mirrorFolderTarget(line, button);
+    } else if (virtual) {
+      mirrorFolderTarget(line, button);
+    }
+    entry.rowCache.set(folder.id, row);
+  }
+
+  if (row.filterMatch !== !!folder.filterMatch) {
+    row.filterMatch = !!folder.filterMatch;
+    row.button.classList.toggle("is-filter-match", row.filterMatch);
+  }
+  if (row.isCurrent !== isCurrent) {
+    row.isCurrent = isCurrent;
+    if (isCurrent) row.button.setAttribute("aria-current", "true");
+    else row.button.removeAttribute("aria-current");
+  }
+  if (row.unreadCount !== unreadCount) {
+    row.unreadCount = unreadCount;
+    row.count.textContent = unreadCount ? String(unreadCount) : "";
+    row.count.hidden = !unreadCount;
+    const unread = unreadCount ? `, ${unreadCount} unread` : "";
+    if (row.virtual) {
+      row.button.title = folder.title || row.labelText;
+      row.button.setAttribute("aria-label", (folder.ariaLabel || row.labelText) + unread);
+    } else if (account.isLocal) {
+      row.button.title = row.baseTitle + ". Stored on this computer. Right-click to manage.";
+      row.button.setAttribute("aria-label", row.labelText + unread + ". Local folder");
+    } else {
+      const baseLabel = `${row.labelText || "Folder"}${unread}. Right-click to move.`;
+      const nest = entry.recoveryBlocked ? { ok: false, reason: entry.recoveryBlocked } : (folder._nest || folderCanNest("imap", folder));
+      row.button.setAttribute("aria-label", nest.ok ? baseLabel + " Drag onto a folder to nest, or onto Top level to unnest." : baseLabel + (nest.reason ? " " + nest.reason : ""));
+    }
+  }
+  if (row.twistState !== twistState) {
+    row.twistState = twistState;
+    let nextTwist = row.twistNodes[twistState];
+    if (!nextTwist) {
+      if (folder.hasChild) {
+        nextTwist = folder.filtering
+          ? folderTwistMark(folder.expanded !== false)
+          : folderTwist(folder, account.id, row.labelText);
+      } else {
+        nextTwist = document.createElement("span");
+        nextTwist.className = "folder-twist-spacer";
+        nextTwist.setAttribute("aria-hidden", "true");
+      }
+      row.twistNodes[twistState] = nextTwist;
+    }
+    row.line.replaceChild(nextTwist, row.twistNode);
+    row.twistNode = nextTwist;
+  }
+  const navSig = (folder.hasChild ? "1" : "0") + (folder.expanded !== false ? "1" : "0") + (folder.filtering ? "1" : "0");
+  if (row.navSig !== navSig) {
+    row.navSig = navSig;
+    row.button.dataset.navChild = folder.hasChild ? "1" : "0";
+    row.button.dataset.navOpen = folder.hasChild && folder.expanded !== false ? "1" : "0";
+    if (folder.filtering) row.button.dataset.navLock = "1";
+    else delete row.button.dataset.navLock;
+    if (folder.hasChild) row.button.setAttribute("aria-expanded", folder.expanded !== false ? "true" : "false");
+    else row.button.removeAttribute("aria-expanded");
+  }
+  return row;
+}
+
+function sidebarAccountHeading(entry, expanded, filtering, provider) {
+  const account = entry.account;
+  const stateKey = (expanded ? "1" : "0") + (filtering ? "1" : "0");
+  if (!entry.heading) {
+    const heading = document.createElement("button");
+    heading.type = "button";
+    heading.className = "account mailbox-account";
+    const identity = sidebarAccountIdentity(account);
+    heading.setAttribute("aria-description", identity.querySelector(".account-detail").textContent);
+    heading.append(folderTwistMark(expanded), identity);
+    heading.title = accountLabel(account);
+    heading.addEventListener("click", () => {
+      folderNavKey = "account:" + account.id;
+      folderNavRestore = true;
+      if (heading.dataset.navLock === "1") { folderNavRestore = false; return; }
+      toggleAccountFolders(account.id).catch((error) => showStatus(error.message, true));
+    });
+    markFolderNav(heading, {
+      key: "account:" + account.id,
+      kind: "account",
+      accountId: account.id,
+      id: provider || "",
+      hasChild: true,
+      expanded: !!expanded,
+      lock: filtering,
+    });
+    heading.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openAccountLabelMenu(entry.account, event.clientX, event.clientY);
+    });
+    heading.addEventListener("keydown", event => {
+      if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+      event.preventDefault(); const rect = heading.getBoundingClientRect(); openAccountLabelMenu(entry.account, rect.left, rect.bottom);
+    });
+    entry.heading = heading;
+    entry.headingState = "";
+  }
+  const heading = entry.heading;
+  if (entry.headingState !== stateKey) {
+    entry.headingState = stateKey;
+    heading.setAttribute("aria-expanded", expanded ? "true" : "false");
+    heading.setAttribute("aria-label", filtering ? accountLabel(account) + ", expanded to show matching folders"
+      : (expanded ? "Collapse " : "Expand ") + accountLabel(account));
+    if (filtering) heading.setAttribute("aria-disabled", "true");
+    else heading.removeAttribute("aria-disabled");
+    heading.dataset.navOpen = expanded ? "1" : "0";
+    if (filtering) heading.dataset.navLock = "1";
+    else delete heading.dataset.navLock;
+    const nextTwist = folderTwistMark(expanded);
+    if (heading.firstElementChild) heading.replaceChild(nextTwist, heading.firstElementChild);
+  }
+  return heading;
+}
+
+function paintSidebarFolderTree(createConnectButton = connectButton) {
   const nav = $("folders");
+  if (!nav) return;
+  const accounts = mailAccounts();
+  const activeIds = new Set(accounts.map((account) => account.id));
+  for (const cachedId of sidebarAccountTreeCache.keys()) {
+    if (!activeIds.has(cachedId)) sidebarAccountTreeCache.delete(cachedId);
+  }
+  const models = accounts.map((account) => sidebarAccountModel(account));
   const folderQuery = String(folderFilterQuery() || "").trim().toLowerCase();
   // Sync status and folder selection do not change the folder tree.
-  const key = JSON.stringify([
-    mailAccounts().map(account => [account.id, account.email, account.displayEmail, account.label, account.name, account.senderName,
-      account.isLocal, account.platform, account.profile, account.imapSmtpProfile,
-      account.needsReauth, account.reauthReason, account.delimiter,
-      foldersOf(account).map(folder => [folder.id, folder.name, folder.providerId, folder.wellKnownName, folder.wellKnown, folder.type])]),
-    state.accountId,
-    state.prefs.gmailOpen,
-    state.prefs.outlookOpen,
-    state.prefs.accountExpanded,
-    state.prefs.collapsedFolders || {},
+  const key = [
+    models.map((entry) => entry.sig).join("\x03"),
+    state.accountId || "",
+    state.prefs.gmailOpen ? "1" : "0",
+    state.prefs.outlookOpen ? "1" : "0",
+    JSON.stringify(state.prefs.accountExpanded || {}),
+    JSON.stringify(state.prefs.collapsedFolders || {}),
     folderQuery,
-  ]);
+  ].join("\x04");
   if (key === folderRenderKey) {
     const foldersByAccount = new Map();
-    for (const account of mailAccounts()) {
+    for (const account of accounts) {
       const folders = new Map();
       for (const folder of foldersOf(account)) if (!folders.has(folder.id)) folders.set(folder.id, folder);
       if (!foldersByAccount.has(account.id)) foldersByAccount.set(account.id, folders);
@@ -6162,15 +6501,16 @@ function renderAccounts() {
     return;
   }
   folderRenderKey = key;
-  nav.replaceChildren();
-  if (!mailAccounts().length) {
+  if (!accounts.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "No accounts.";
-    nav.append(empty, connectButton());
-    applyFolderNavFocus(nav);
+    nav.replaceChildren(empty, createConnectButton());
+    applyFolderNavFocus(nav, []);
     return;
   }
+  const domNodes = [];
+  const navNodes = [];
   const filtering = !!folderQuery;
   const inboxMatch = inboxMatches(folderQuery);
   const outboxMatch = outboxMatches(folderQuery);
@@ -6184,91 +6524,64 @@ function renderAccounts() {
   let shownFolder = false;
   if (showSection) {
     shownFolder = true;
-    nav.appendChild(allAccountMailRow(sectionOpen, sectionHasChild, filtering));
-    if (sectionOpen && inboxMatch) nav.appendChild(allAccountInboxRow());
-    if (sectionOpen && outboxMatch) nav.appendChild(outboxMailRow());
-    if (sectionOpen && starredMatch) nav.appendChild(allAccountFlagRow("starred"));
-    if (sectionOpen && unreadMatch) nav.appendChild(allAccountFlagRow("unread"));
-    if (sectionOpen && sentMatch) nav.appendChild(allAccountFlagRow("sent"));
-    if (sectionOpen && draftsMatch) nav.appendChild(allAccountFlagRow("drafts"));
+    const allRow = allAccountMailRow(sectionOpen, sectionHasChild, filtering);
+    domNodes.push(allRow);
+    navNodes.push(allRow);
+    if (sectionOpen && inboxMatch) { const r = allAccountInboxRow(); domNodes.push(r); navNodes.push(r.lastElementChild); }
+    if (sectionOpen && outboxMatch) { const r = outboxMailRow(); domNodes.push(r); navNodes.push(r.lastElementChild); }
+    if (sectionOpen && starredMatch) { const r = allAccountFlagRow("starred"); domNodes.push(r); navNodes.push(r.lastElementChild); }
+    if (sectionOpen && unreadMatch) { const r = allAccountFlagRow("unread"); domNodes.push(r); navNodes.push(r.lastElementChild); }
+    if (sectionOpen && sentMatch) { const r = allAccountFlagRow("sent"); domNodes.push(r); navNodes.push(r.lastElementChild); }
+    if (sectionOpen && draftsMatch) { const r = allAccountFlagRow("drafts"); domNodes.push(r); navNodes.push(r.lastElementChild); }
   }
-  for (const account of mailAccounts()) {
+  const collapse = folderCollapse();
+  for (const entry of models) {
+    const account = entry.account;
     const provider = folderProvider(account);
-    const filtering = !!folderQuery;
     const expanded = filtering || accountFoldersExpanded(account);
-    const tree = folderTree(foldersOf(account), accountDelimiter(account))
-      .map(folder => ({ ...folder, label: sidebarFolderLabel(folder, account) }));
-    const rows = expanded ? sidebarFolderRows(tree, account.id) : [];
+    const rows = expanded ? sidebarRowsFor(entry.tree, account.id, state.prefs.collapsedFolders, folderQuery, collapse) : [];
     if (filtering && !rows.length) continue;
     shownFolder = true;
-    const heading = document.createElement("button");
-    heading.type = "button";
-    heading.className = "account mailbox-account";
-    heading.setAttribute("aria-expanded", expanded ? "true" : "false");
-    heading.setAttribute("aria-label", filtering ? accountLabel(account) + ", expanded to show matching folders"
-      : (expanded ? "Collapse " : "Expand ") + accountLabel(account));
-    if (filtering) heading.setAttribute("aria-disabled", "true");
-    const identity = sidebarAccountIdentity(account);
-    heading.setAttribute("aria-description", identity.querySelector(".account-detail").textContent);
-    heading.append(folderTwistMark(expanded), identity);
-    heading.title = accountLabel(account);
-    heading.addEventListener("click", () => {
-      folderNavKey = "account:" + account.id;
-      folderNavRestore = true;
-      if (filtering) { folderNavRestore = false; return; }
-      toggleAccountFolders(account.id).catch((error) => showStatus(error.message, true));
-    });
-    markFolderNav(heading, {
-      key: "account:" + account.id,
-      kind: "account",
-      accountId: account.id,
-      id: provider || "",
-      hasChild: true,
-      expanded: !!expanded,
-      lock: filtering,
-    });
-    heading.addEventListener("contextmenu", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      openAccountLabelMenu(account, event.clientX, event.clientY);
-    });
-    heading.addEventListener("keydown", event => {
-      if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-      event.preventDefault(); const rect = heading.getBoundingClientRect(); openAccountLabelMenu(account, rect.left, rect.bottom);
-    });
+    const heading = sidebarAccountHeading(entry, expanded, filtering, provider);
+    navNodes.push(heading);
     if (account.isLocal) {
-      const row = document.createElement("div");
-      row.className = "local-account-heading";
-      const actions = document.createElement("div");
-      actions.className = "local-folder-actions";
-      actions.setAttribute("role", "group");
-      actions.setAttribute("aria-label", "Local Folders actions");
-      const create = document.createElement("button");
-      create.type = "button"; create.className = "local-folder-action local-folder-create";
-      create.title = "New local folder…";
-      create.setAttribute("aria-label", create.title);
-      create.setAttribute("aria-haspopup", "dialog");
-      create.setAttribute("aria-controls", "confirm");
-      create.appendChild(strokeIcon(["M12 5v14", "M5 12h14"], 16));
-      create.addEventListener("click", () => guard(() => manageLocalFolder("create")));
-      const importer = document.createElement("button");
-      importer.type = "button"; importer.className = "local-folder-action local-mbox-open";
-      importer.title = "Import MBOX…";
-      importer.setAttribute("aria-label", importer.title);
-      importer.setAttribute("aria-haspopup", "dialog");
-      importer.setAttribute("aria-controls", "mbox-import");
-      importer.appendChild(strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], 16));
-      importer.addEventListener("click", () => guard(() => openMboxImport()));
-      const emlImporter = importer.cloneNode(true);
-      emlImporter.classList.replace("local-mbox-open", "local-eml-open");
-      emlImporter.title = "Import EML…";
-      emlImporter.setAttribute("aria-label", emlImporter.title);
-      emlImporter.replaceChildren(strokeIcon(["M6 3h8l4 4v14H6z", "M14 3v5h5", "M9 13h6", "M9 17h6"], 16));
-      emlImporter.addEventListener("click", () => guard(() => openMboxImport(undefined, "eml")));
-      actions.append(create, importer, emlImporter);
-      row.append(heading, actions);
-      nav.appendChild(row);
-    } else nav.appendChild(heading);
+      if (!entry.localHeadingRow) {
+        const row = document.createElement("div");
+        row.className = "local-account-heading";
+        const actions = document.createElement("div");
+        actions.className = "local-folder-actions";
+        actions.setAttribute("role", "group");
+        actions.setAttribute("aria-label", "Local Folders actions");
+        const create = document.createElement("button");
+        create.type = "button"; create.className = "local-folder-action local-folder-create";
+        create.title = "New local folder…";
+        create.setAttribute("aria-label", create.title);
+        create.setAttribute("aria-haspopup", "dialog");
+        create.setAttribute("aria-controls", "confirm");
+        create.appendChild(strokeIcon(["M12 5v14", "M5 12h14"], 16));
+        create.addEventListener("click", () => guard(() => manageLocalFolder("create")));
+        const importer = document.createElement("button");
+        importer.type = "button"; importer.className = "local-folder-action local-mbox-open";
+        importer.title = "Import MBOX…";
+        importer.setAttribute("aria-label", importer.title);
+        importer.setAttribute("aria-haspopup", "dialog");
+        importer.setAttribute("aria-controls", "mbox-import");
+        importer.appendChild(strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], 16));
+        importer.addEventListener("click", () => guard(() => openMboxImport()));
+        const emlImporter = importer.cloneNode(true);
+        emlImporter.classList.replace("local-mbox-open", "local-eml-open");
+        emlImporter.title = "Import EML…";
+        emlImporter.setAttribute("aria-label", emlImporter.title);
+        emlImporter.replaceChildren(strokeIcon(["M6 3h8l4 4v14H6z", "M14 3v5h5", "M9 13h6", "M9 17h6"], 16));
+        emlImporter.addEventListener("click", () => guard(() => openMboxImport(undefined, "eml")));
+        actions.append(create, importer, emlImporter);
+        row.append(heading, actions);
+        entry.localHeadingRow = row;
+      } else if (entry.localHeadingRow.firstElementChild !== heading) {
+        entry.localHeadingRow.prepend(heading);
+      }
+      domNodes.push(entry.localHeadingRow);
+    } else domNodes.push(heading);
     if (account.needsReauth && account.reauthReason) {
       const note = document.createElement("p");
       note.className = "reauth";
@@ -6278,119 +6591,43 @@ function renderAccounts() {
       reconnect.textContent = "Reconnect " + account.email;
       reconnect.title = reconnect.textContent;
       reconnect.onclick = () => openConnectFor(account);
-      nav.append(note, reconnect);
+      domNodes.push(note, reconnect);
     }
     if (expanded) {
-    if (!account.isLocal) nav.appendChild(folderRootDrop("imap", account.id));
-    for (const folder of rows) {
-      const line = document.createElement("div");
-      line.className = "folder-line account-folder-line";
-      const indent = document.createElement("span");
-      indent.className = "folder-indent";
-      indent.style.width = ((folder.depth || 0) * 14) + "px";
-      indent.setAttribute("aria-hidden", "true");
-      line.appendChild(indent);
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "folder";
-      button.dataset.accountId = account.id;
-      button.dataset.folderId = folder.id;
-      const virtual = isVirtualMailbox(folder);
-      if (virtual) {
-        button.dataset.dropKind = "virtual";
-        button.dataset.dropId = folder.id;
-        button.dataset.dropAccount = account.id;
-        button.dataset.dropCopy = folder.dropCopy || "";
-      } else if (!account.isLocal) {
-        button.dataset.dropKind = "imap";
-        button.dataset.dropId = folder.id;
-        button.dataset.dropAccount = account.id;
+      if (!account.isLocal) {
+        if (!entry.rootDrop) entry.rootDrop = folderRootDrop("imap", account.id);
+        domNodes.push(entry.rootDrop);
       }
-      if (!state.allInbox && !state.outbox && account.id === state.accountId && folder.id === state.folderId) {
-        button.setAttribute("aria-current", "true");
+      const liveFolders = new Map();
+      for (const item of foldersOf(account)) if (item && item.id && !liveFolders.has(item.id)) liveFolders.set(item.id, item);
+      for (const folder of rows) {
+        const row = sidebarFolderRowElement(entry, folder, liveFolders.get(folder.id));
+        domNodes.push(row.line);
+        navNodes.push(row.button);
       }
-      const label = document.createElement("span");
-      label.className = "folder-label";
-      const icon = document.createElement("span");
-      icon.className = "folder-icon";
-      icon.setAttribute("aria-hidden", "true");
-      icon.textContent = folderIcon(folder.wellKnownName || folder.wellKnown);
-      const name = document.createElement("span");
-      name.className = "name";
-      const labelText = chipLabel(folder);
-      name.textContent = labelText;
-      if (folder.filterMatch) button.classList.add("is-filter-match");
-      label.append(icon, name);
-      button.appendChild(label);
-      if (folder.unreadCount) {
-        const count = document.createElement("span");
-        count.className = "count";
-        count.textContent = String(folder.unreadCount);
-        button.appendChild(count);
-      }
-      const unread = folder.unreadCount ? `, ${folder.unreadCount} unread` : "";
-      const serverName = String(folder.name || folder.id || "");
-      const baseTitle = serverName && serverName !== labelText ? serverName : labelText;
-      name.title = baseTitle;
-      const baseLabel = `${labelText || "Folder"}${unread}. Right-click to move.`;
-      if (virtual) {
-        button.title = folder.title || labelText;
-        button.setAttribute("aria-label", (folder.ariaLabel || labelText) + unread);
-      } else if (account.isLocal) {
-        button.title = baseTitle + ". Stored on this computer. Right-click to manage.";
-        button.setAttribute("aria-label", labelText + unread + ". Local folder");
-      } else {
-        applyNestDrag(button, "imap", folder, account.id, baseTitle, baseLabel);
-      }
-      markFolderNav(button, {
-        key: "folder:" + account.id + ":" + folder.id,
-        parent: folder.parentId ? "folder:" + account.id + ":" + folder.parentId : "account:" + account.id,
-        kind: "folder",
-        accountId: account.id,
-        id: String(folder.id),
-        hasChild: !!folder.hasChild,
-        expanded: !!(folder.hasChild && folder.expanded !== false),
-        lock: !!folder.filtering,
-      });
-      button.addEventListener("click", () => {
-        folderNavKey = button.dataset.navKey || "";
-        selectFolderFromControl(account.id, folder.id).catch((error) => showStatus(error.message, true));
-      });
-      button.addEventListener("keydown", event => {
-        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-        if (virtual) return;
-        event.preventDefault(); const rect = button.getBoundingClientRect();
-        if (account.isLocal) openLocalFolderMenu(folder, rect.left, rect.bottom);
-        else openImapFolderMenu(folder, account, rect.left, rect.bottom);
-      });
-      if (folder.hasChild) {
-        line.appendChild(folder.filtering ? folderTwistMark(folder.expanded !== false) : folderTwist(folder, account.id, labelText));
-      }
-      else {
-        const spacer = document.createElement("span");
-        spacer.className = "folder-twist-spacer";
-        spacer.setAttribute("aria-hidden", "true");
-        line.appendChild(spacer);
-      }
-      mirrorFolderTarget(line, button);
-      line.appendChild(button);
-      if (!virtual) line.addEventListener("contextmenu", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (account.isLocal) openLocalFolderMenu(folder, event.clientX, event.clientY);
-        else openImapFolderMenu(folder, account, event.clientX, event.clientY);
-      });
-      nav.appendChild(line);
-    }
     }
   }
   if (!shownFolder) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "No matching folders.";
-    nav.appendChild(empty);
+    domNodes.push(empty);
   }
-  applyFolderNavFocus(nav);
+  if (!sameDomSequence(nav, domNodes)) {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < domNodes.length; i += 1) frag.appendChild(domNodes[i]);
+    nav.replaceChildren(frag);
+  }
+  applyFolderNavFocus(nav, navNodes);
+}
+
+function renderAccounts() {
+  if (state.view === "templates") window.morrowMailTemplates?.refresh();
+  paintDraftRecipients();
+  observeCrossMailboxMoveContext();
+  renderSettingsAccounts();
+  if (state.view === "mail") refreshMailVacation();
+  paintSidebarFolderTree(() => connectButton());
 }
 
 function fillAccountOptions(select, rows, selected, emptyLabel = "No mailbox") {
@@ -6420,8 +6657,10 @@ function folderManagementIdentity(account) {
 
 function folderManagementRecoveryBlocked(account) {
   const view = folderManagementViews.get(account?.id);
-  return view?.identity === folderManagementIdentity(account) && view.data?.recoveryAvailable === false
-    ? view.data.recoveryError || "Durable folder recovery is unavailable. Folder changes are disabled; browsing remains available." : "";
+  if (!view || view.data?.recoveryAvailable !== false) return "";
+  return view.identity === folderManagementIdentity(account)
+    ? view.data.recoveryError || "Durable folder recovery is unavailable. Folder changes are disabled; browsing remains available."
+    : "";
 }
 
 function requireFolderManagementRecovery(account) {
@@ -6646,7 +6885,25 @@ function paintFolderManagement() {
     const error = document.createElement("p"); error.className = "folder-management-error"; error.setAttribute("role", "alert"); error.textContent = current.error; root.appendChild(error);
   }
   if (current?.data) {
-    const data = current.data, folders = folderManagementHierarchy(data);
+    const data = current.data;
+    let hierarchy = current._hierarchyCache;
+    if (!hierarchy || hierarchy.data !== data) {
+      const folders = folderManagementHierarchy(data).map((folder) => ({
+        ...folder,
+        _searchName: String(folder.name || "").toLocaleLowerCase(),
+      }));
+      const byId = new Map(folders.map((folder) => [folder.id, folder]));
+      const childrenByParent = new Map();
+      for (const folder of folders) {
+        const parentKey = folder.parentId || "";
+        const list = childrenByParent.get(parentKey);
+        if (list) list.push(folder);
+        else childrenByParent.set(parentKey, [folder]);
+      }
+      hierarchy = { data, folders, byId, childrenByParent };
+      current._hierarchyCache = hierarchy;
+    }
+    const { folders, byId, childrenByParent } = hierarchy;
     if (data.recoveryAvailable === false) {
       const recoveryError = document.createElement("p"); recoveryError.className = "folder-management-error";
       recoveryError.setAttribute("role", "alert");
@@ -6655,19 +6912,26 @@ function paintFolderManagement() {
     }
     const query = providerFilterQuery().trim().toLocaleLowerCase();
     const keep = new Set();
-    const byId = new Map(folders.map(folder => [folder.id, folder]));
-    for (const folder of folders) if (!query || folder.name.toLocaleLowerCase().includes(query)) {
-      let item = folder;
-      while (item && !keep.has(item.id)) { keep.add(item.id); item = byId.get(item.parentId); }
+    for (const folder of folders) {
+      if (!query || folder._searchName.includes(query)) {
+        let item = folder;
+        while (item && !keep.has(item.id)) { keep.add(item.id); item = byId.get(item.parentId); }
+      }
     }
     const tree = document.createElement("ul"); tree.className = "managed-folder-tree"; tree.setAttribute("aria-label", "Folders in " + (account.email || account.id));
     const visited = new Set();
     function appendRows(parent, parentId, depth) {
-      for (const folder of folders.filter(item => (item.parentId || "") === parentId && keep.has(item.id))) {
-        if (visited.has(folder.id)) continue; visited.add(folder.id);
+      const kids = childrenByParent.get(parentId) || [];
+      for (const folder of kids) {
+        if (!keep.has(folder.id) || visited.has(folder.id)) continue;
+        visited.add(folder.id);
         const item = document.createElement("li");
         const line = document.createElement("div"); line.className = "managed-folder-row";
-        const children = folders.some(child => child.parentId === folder.id && keep.has(child.id));
+        const grandKids = childrenByParent.get(folder.id) || [];
+        let children = false;
+        for (let i = 0; i < grandKids.length; i += 1) {
+          if (keep.has(grandKids[i].id)) { children = true; break; }
+        }
         const expanded = !!query || !current.collapsed.has(folder.id);
         const button = document.createElement("button"); button.type = "button"; button.className = "managed-folder-name";
         button.dataset.managedFolder = folder.id; button.dataset.parentId = folder.parentId || "";
@@ -6808,19 +7072,91 @@ function providerColumnHasChild(tree, pathPrefix, id, query) {
   return probe.columns.length > pathPrefix.length + 1;
 }
 
+let providerTreeCache = null;
+
+function providerTreeModel(account, payload) {
+  const folders = Array.isArray(payload?.folders) ? payload.folders : [];
+  const provider = folderProvider(account);
+  const accountId = account?.id || "";
+  const accountKey = account ? accountFolderKey(account) : "";
+  let sig = accountKey + "\x01" + provider + "\x01" + (payload?.accountId || "");
+  for (let i = 0; i < folders.length; i += 1) {
+    const folder = folders[i];
+    if (!folder) continue;
+    sig += "\x02" + (folder.id || "") + "\x01" + (folder.name || "") + "\x01" + (folder.parentId || "") + "\x01" + (folder.editable ? "1" : "0");
+  }
+  if (providerTreeCache && providerTreeCache.accountId === accountId && providerTreeCache.sig === sig) {
+    return providerTreeCache;
+  }
+  const tree = providerLabelTree(folders).map((folder) => ({
+    ...folder,
+    _searchLabel: String(folder.label || folder.name || folder.id).toLowerCase(),
+    _searchName: String(folder.name || "").toLowerCase(),
+    _nest: provider === "gmail" || provider === "outlook" ? folderCanNest(provider, folder) : null,
+  }));
+  const children = new Map();
+  for (let i = 0; i < tree.length; i += 1) {
+    const folder = tree[i];
+    const parent = folder.parentId ? String(folder.parentId) : "";
+    const list = children.get(parent);
+    if (list) list.push(folder);
+    else children.set(parent, [folder]);
+  }
+  providerTreeCache = { accountId, sig, tree, children };
+  return providerTreeCache;
+}
+
+function providerVisibleChildChecker(model, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return (id) => (model.children.get(String(id)) || []).length > 0;
+  const visibleMemo = new Map();
+  const visiting = new Set();
+  function matches(folder) {
+    const id = String(folder.id);
+    if (visibleMemo.has(id)) return visibleMemo.get(id);
+    if (folder._searchLabel.indexOf(q) >= 0 || folder._searchName.indexOf(q) >= 0) {
+      visibleMemo.set(id, true);
+      return true;
+    }
+    if (visiting.has(id)) return false;
+    visiting.add(id);
+    const kids = model.children.get(id) || [];
+    let ok = false;
+    for (let i = 0; i < kids.length; i += 1) {
+      if (matches(kids[i])) {
+        ok = true;
+        break;
+      }
+    }
+    visiting.delete(id);
+    visibleMemo.set(id, ok);
+    return ok;
+  }
+  return (id) => {
+    const kids = model.children.get(String(id)) || [];
+    for (let i = 0; i < kids.length; i += 1) {
+      if (matches(kids[i])) return true;
+    }
+    return false;
+  };
+}
+
 function renderProviderColumns(block) {
   const host = block && block.querySelector(".provider-columns");
   if (!host) return;
   const account = selectedAccount();
   const provider = folderProvider(account);
   const payload = providerPayloadFor(account);
-  const tree = providerLabelTree((payload && payload.folders) || []);
+  const model = providerTreeModel(account, payload);
+  const tree = model.tree;
   const query = providerFilterQuery();
   const view = providerColumns(tree, state.providerColumnPath, query);
+  const hasVisibleChild = providerVisibleChildChecker(model, query);
+  const recoveryBlocked = folderManagementRecoveryBlocked(account);
   state.providerColumnPath = view.path.slice();
   const restore = host.dataset.restoreFocus === "1";
   delete host.dataset.restoreFocus;
-  host.replaceChildren();
+  const frag = document.createDocumentFragment();
   const focusId = view.path.length ? view.path[view.path.length - 1] : "";
   view.columns.forEach((column, index) => {
     const col = document.createElement("div");
@@ -6843,12 +7179,12 @@ function renderProviderColumns(block) {
       row.setAttribute("role", "option");
       row.setAttribute("aria-haspopup", "menu");
       const selected = String(folder.id) === selectedId;
-      const hasChild = providerColumnHasChild(tree, view.path.slice(0, index), folder.id, query);
+      const hasChild = hasVisibleChild(folder.id);
       row.setAttribute("aria-selected", selected ? "true" : "false");
       row.setAttribute("aria-expanded", hasChild ? (selected ? "true" : "false") : "false");
       row.tabIndex = selected || (!selectedId && index === 0 && column[0] === folder) ? 0 : -1;
       const shown = folder.label || folder.name;
-      applyNestDrag(row, provider, folder, account.id, folder.name || shown, shown + ".");
+      applyNestDrag(row, provider, folder, account.id, folder.name || shown, shown + ".", recoveryBlocked, folder._nest);
       const name = document.createElement("span");
       name.className = "name";
       name.textContent = shown;
@@ -6872,8 +7208,9 @@ function renderProviderColumns(block) {
       });
       col.appendChild(row);
     });
-    host.appendChild(col);
+    frag.appendChild(col);
   });
+  host.replaceChildren(frag);
   paintProviderActions(block, account, provider, tree, state.providerColumnPath);
   if (host.dataset.motion !== "1") {
     host.dataset.motion = "1";
@@ -13536,8 +13873,14 @@ function currentMailListScope() {
     state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), state.hasFilesOnly]]);
 }
 
-function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly) {
+function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, skipKnownTotal = false) {
   const account = selectedAccount();
+  const liveNetwork = !state.allInbox && fromNetwork && isLive(account);
+  const sameScope = state.listScope === currentMailListScope();
+  const sameFilter = String(state.loadedListFilter ?? "") === String(listFilter ?? "");
+  const knownTotal = !skipKnownTotal && !fromNetwork && offset > 0 && sameScope && sameFilter && Number.isFinite(state.listTotal) && state.listTotal > 0
+    ? state.listTotal
+    : undefined;
   return mailListRequest({
     listFilter,
     listSort: state.listSort,
@@ -13548,7 +13891,7 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
     allInbox: state.allInbox,
     aggregateView: aggregateMailView(),
     unreadOnly: state.allInbox && state.allInboxUnreadOnly,
-    fromNetwork: !state.allInbox && fromNetwork && isLive(account),
+    fromNetwork: liveNetwork,
     accountId: account && account.id,
     folderId: state.folderId,
     accounts: state.accounts,
@@ -13556,6 +13899,7 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
     limit: LIST_PAGE_SIZE,
     offset,
     pageCursor,
+    knownTotal,
   });
 }
 
@@ -13626,13 +13970,13 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     let offset = resolvedPage || options?.restoreOffset ? requestedOffset : scopeChanged || filterChanged ? 0 : requestedOffset == null ? state.listOffset : requestedOffset;
     const pageCursor = state.listCursors.find(entry => entry.offset === offset)?.cursor;
-    const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly);
+    const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, scopeChanged || filterChanged);
     let data = resolvedPage || await call(request.channel, request.params);
     if (gen !== listGen) return null;
     // Deleting the last page or provider changes can shrink the cached list.
     if (offset > 0 && Number.isFinite(data?.total) && offset >= data.total) {
       offset = Math.max(0, Math.ceil(data.total / LIST_PAGE_SIZE) - 1) * LIST_PAGE_SIZE;
-      const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage);
+      const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, true);
       data = await call(again.channel, again.params);
       if (gen !== listGen) return null;
     }
@@ -13970,23 +14314,73 @@ function appendFolderMenuItem(menu, item, run) {
   menu.appendChild(button);
 }
 
+const strokeIconCache = new Map();
+
 function strokeIcon(shapes, size) {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("width", String(size || 16));
-  svg.setAttribute("height", String(size || 16));
-  svg.setAttribute("aria-hidden", "true");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  for (const d of shapes) {
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", d);
-    svg.appendChild(path);
+  const px = String(size || 16);
+  const key = px + "|" + shapes.join("|");
+  let template = strokeIconCache.get(key);
+  if (!template) {
+    template = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    template.setAttribute("viewBox", "0 0 24 24");
+    template.setAttribute("width", px);
+    template.setAttribute("height", px);
+    template.setAttribute("aria-hidden", "true");
+    template.setAttribute("fill", "none");
+    template.setAttribute("stroke", "currentColor");
+    template.setAttribute("stroke-width", "2");
+    template.setAttribute("stroke-linecap", "round");
+    template.setAttribute("stroke-linejoin", "round");
+    for (const d of shapes) {
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", d);
+      template.appendChild(path);
+    }
+    strokeIconCache.set(key, template);
   }
-  return svg;
+  return template.cloneNode(true);
+}
+
+function createFrameCoalescer(run) {
+  let frameId = 0;
+  let pending = false;
+  let scheduledByRaf = false;
+  function cancel() {
+    if (frameId) {
+      if (scheduledByRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frameId);
+      else clearTimeout(frameId);
+      frameId = 0;
+    }
+    pending = false;
+    scheduledByRaf = false;
+  }
+  function flush() {
+    if (!pending && !frameId) return;
+    cancel();
+    run();
+  }
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    const onFrame = () => {
+      frameId = 0;
+      pending = false;
+      scheduledByRaf = false;
+      run();
+    };
+    if (typeof requestAnimationFrame === "function") {
+      scheduledByRaf = true;
+      frameId = requestAnimationFrame(onFrame);
+    } else {
+      scheduledByRaf = false;
+      frameId = setTimeout(onFrame, 0);
+    }
+  }
+  function runNow() {
+    cancel();
+    run();
+  }
+  return { schedule, flush, cancel, runNow };
 }
 
 const MOVE_CHEVRON_RIGHT = "M9 18l6-6-6-6";
@@ -13994,6 +14388,12 @@ const MOVE_CHEVRON_DOWN = "M6 9l6 6 6-6";
 const MOVE_FOLDER = "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
 
 let moveSession = null;
+const moveFilterFrame = createFrameCoalescer(() => {
+  if (!moveSession) return;
+  const input = $("move-picker-filter");
+  moveSession.query = input ? input.value : "";
+  paintMoveTree();
+});
 
 function moveRowKey(id) {
   return id ? "id:" + id : "root";
@@ -14004,10 +14404,24 @@ function accountForMove(accountId) {
 }
 
 function openMoveSession(session) {
+  moveFilterFrame.cancel();
   const parents = new Set();
+  const hasChildIds = new Set();
   for (const node of session.nodes) {
-    if (node.parentId) parents.add(node.parentId);
+    if (node.parentId) {
+      parents.add(node.parentId);
+      hasChildIds.add(node.parentId);
+    }
   }
+  const flags = session.purpose === "message"
+    ? messageTargetFlags(session.nodes, session.sourceId)
+    : moveTargetFlags(session.nodes, session.sourceId, session.kind, session.delimiter);
+  for (const node of flags.nodes) {
+    node._searchKey = String(node.path || node.name || node.label || "").toLowerCase();
+  }
+  session.flagged = flags;
+  session.hasChildIds = hasChildIds;
+  session.rowCache = new Map();
   session.expanded = parents;
   session.query = "";
   session.activeKey = "";
@@ -14108,11 +14522,16 @@ function currentMoveDestination(session, id) {
 
 function moveRowsFor(session) {
   const filtering = !!String(session.query || "").trim();
-  const flags = session.purpose === "message"
+  const flags = session.flagged || (session.purpose === "message"
     ? messageTargetFlags(session.nodes, session.sourceId)
-    : moveTargetFlags(session.nodes, session.sourceId, session.kind, session.delimiter);
+    : moveTargetFlags(session.nodes, session.sourceId, session.kind, session.delimiter));
   const filtered = filterMoveNodes(flags.nodes, session.query);
   const visible = visibleMoveNodes(filtered, session.expanded, filtering);
+  const hasChildIds = session.hasChildIds || (() => {
+    const ids = new Set();
+    for (const node of session.nodes) if (node.parentId) ids.add(node.parentId);
+    return ids;
+  })();
   const rows = [];
   if (session.purpose !== "message" && showMoveRoot(session.query)) {
     rows.push({
@@ -14130,13 +14549,6 @@ function moveRowsFor(session) {
     });
   }
   for (const node of visible) {
-    let hasChild = false;
-    for (const other of session.nodes) {
-      if (other.parentId === node.id) {
-        hasChild = true;
-        break;
-      }
-    }
     rows.push({
       key: moveRowKey(node.id),
       isRoot: false,
@@ -14147,7 +14559,7 @@ function moveRowsFor(session) {
       depth: node.depth || 0,
       disabled: node.disabled,
       reason: node.reason,
-      hasChild: hasChild,
+      hasChild: hasChildIds.has(node.id),
       expanded: filtering || session.expanded.has(node.id),
       match: !!node.match,
     });
@@ -14170,53 +14582,43 @@ function activeMoveTarget(session) {
   return rows.find((row) => row.key === session.activeKey) || null;
 }
 
-function paintMoveTree() {
-  const session = moveSession;
-  const tree = $("move-picker-tree");
-  const preview = $("move-picker-preview");
-  const ok = $("move-picker-ok");
-  if (!session || !tree) return;
-  const rows = moveRowsFor(session);
-  const recent = recentMoveRows(session);
-  const choices = [...recent, ...rows];
-  if (!choices.some((row) => row.key === session.activeKey)) {
-    const enabled = rows.find((row) => !row.disabled);
-    session.activeKey = enabled ? enabled.key : (rows[0] ? rows[0].key : "");
-  }
-  const active = choices.find((row) => row.key === session.activeKey) || null;
-  const recentGroup = $("move-picker-recent");
-  if (recentGroup) {
-    const hadFocus = recentGroup.contains(document.activeElement);
-    const title = document.createElement("p");
-    title.textContent = "Recent destinations";
-    recentGroup.hidden = !recent.length;
-    recentGroup.replaceChildren(...(recent.length ? [title] : []));
-    for (const row of recent) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "ghost";
-      button.textContent = row.path || row.label;
-      button.setAttribute("aria-pressed", String(row.key === session.activeKey));
-      button.addEventListener("click", () => {
-        if (moveSession !== session) return;
-        session.activeKey = row.key;
-        paintMoveTree();
-      });
-      recentGroup.append(button);
-      if (hadFocus && row.key === session.activeKey) button.focus();
-    }
-  }
-  tree.replaceChildren();
-  if (!rows.length) {
-    const empty = document.createElement("p");
-    empty.className = "move-empty";
-    empty.textContent = "No matching labels or folders.";
-    tree.appendChild(empty);
-  }
-  for (const row of rows) {
+function moveRowElement(session, row) {
+  const cache = session.rowCache || (session.rowCache = new Map());
+  const selected = row.key === session.activeKey;
+  const twistState = row.hasChild ? (row.expanded ? "o" : "c") : "s";
+  let entry = cache.get(row.key);
+  if (!entry) {
     const line = document.createElement("div");
     line.className = "move-row";
     line.style.paddingLeft = (6 + row.depth * 16) + "px";
+    const twistSlot = document.createElement("span");
+    twistSlot.className = "twist-spacer";
+    twistSlot.setAttribute("aria-hidden", "true");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "move-node";
+    button.dataset.key = row.key;
+    button.setAttribute("role", "treeitem");
+    if (row.disabled) {
+      button.setAttribute("aria-disabled", "true");
+      button.title = row.reason || "";
+    }
+    button.appendChild(strokeIcon([MOVE_FOLDER], 15));
+    const text = document.createElement("span");
+    text.textContent = row.label;
+    button.appendChild(text);
+    button.addEventListener("click", () => {
+      if (!moveSession) return;
+      moveSession.activeKey = row.key;
+      paintMoveTree();
+    });
+    line.append(twistSlot, button);
+    entry = { line, button, twistNode: twistSlot, twistState: "s", selected: null, match: null };
+    cache.set(row.key, entry);
+  }
+  if (entry.twistState !== twistState) {
+    entry.twistState = twistState;
+    let nextTwist;
     if (row.hasChild) {
       const twist = document.createElement("button");
       twist.type = "button";
@@ -14232,40 +14634,90 @@ function paintMoveTree() {
         else moveSession.expanded.add(row.id);
         paintMoveTree();
       });
-      line.appendChild(twist);
+      nextTwist = twist;
     } else {
-      const spacer = document.createElement("span");
-      spacer.className = "twist-spacer";
-      spacer.setAttribute("aria-hidden", "true");
-      line.appendChild(spacer);
+      nextTwist = document.createElement("span");
+      nextTwist.className = "twist-spacer";
+      nextTwist.setAttribute("aria-hidden", "true");
     }
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "move-node";
-    if (row.match) button.classList.add("match");
-    button.dataset.key = row.key;
-    button.setAttribute("role", "treeitem");
-    button.setAttribute("aria-selected", row.key === session.activeKey ? "true" : "false");
-    if (row.disabled) {
-      button.setAttribute("aria-disabled", "true");
-      button.title = row.reason || "";
+    entry.line.replaceChild(nextTwist, entry.twistNode);
+    entry.twistNode = nextTwist;
+  }
+  if (entry.match !== !!row.match) {
+    entry.match = !!row.match;
+    entry.button.classList.toggle("match", entry.match);
+  }
+  if (entry.selected !== selected) {
+    entry.selected = selected;
+    entry.button.setAttribute("aria-selected", selected ? "true" : "false");
+  }
+  return entry;
+}
+
+function paintMoveTree() {
+  const session = moveSession;
+  const tree = $("move-picker-tree");
+  const preview = $("move-picker-preview");
+  const ok = $("move-picker-ok");
+  if (!session || !tree) return;
+  const rows = moveRowsFor(session);
+  const recent = recentMoveRows(session);
+  const choices = recent.length ? [...recent, ...rows] : rows;
+  if (!choices.some((row) => row.key === session.activeKey)) {
+    const enabled = rows.find((row) => !row.disabled);
+    session.activeKey = enabled ? enabled.key : (rows[0] ? rows[0].key : "");
+  }
+  const active = choices.find((row) => row.key === session.activeKey) || null;
+  const recentGroup = $("move-picker-recent");
+  if (recentGroup) {
+    if (!recent.length) {
+      if (!recentGroup.hidden || recentGroup.childElementCount) {
+        recentGroup.hidden = true;
+        recentGroup.replaceChildren();
+      }
+    } else {
+      const hadFocus = recentGroup.contains(document.activeElement);
+      const title = document.createElement("p");
+      title.textContent = "Recent destinations";
+      recentGroup.hidden = false;
+      recentGroup.replaceChildren(title);
+      for (const row of recent) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ghost";
+        button.textContent = row.path || row.label;
+        button.setAttribute("aria-pressed", String(row.key === session.activeKey));
+        button.addEventListener("click", () => {
+          if (moveSession !== session) return;
+          session.activeKey = row.key;
+          paintMoveTree();
+        });
+        recentGroup.append(button);
+        if (hadFocus && row.key === session.activeKey) button.focus();
+      }
     }
-    button.appendChild(strokeIcon([MOVE_FOLDER], 15));
-    const text = document.createElement("span");
-    text.textContent = row.label;
-    button.appendChild(text);
-    button.addEventListener("click", () => {
-      if (!moveSession) return;
-      moveSession.activeKey = row.key;
-      paintMoveTree();
-    });
-    line.appendChild(button);
-    tree.appendChild(line);
+  }
+  const nodes = [];
+  if (!rows.length) {
+    const empty = document.createElement("p");
+    empty.className = "move-empty";
+    empty.textContent = "No matching labels or folders.";
+    nodes.push(empty);
+  }
+  let currentButton = null;
+  for (const row of rows) {
+    const entry = moveRowElement(session, row);
+    if (entry.selected) currentButton = entry.button;
+    nodes.push(entry.line);
+  }
+  if (!sameDomSequence(tree, nodes)) {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < nodes.length; i += 1) frag.appendChild(nodes[i]);
+    tree.replaceChildren(frag);
   }
   preview.textContent = movePreviewLine(session, active);
   ok.disabled = !active || active.disabled;
-  const current = tree.querySelector('[aria-selected="true"]');
-  if (current && current.scrollIntoView) current.scrollIntoView({ block: "nearest" });
+  if (currentButton && currentButton.scrollIntoView) currentButton.scrollIntoView({ block: "nearest" });
   if (!session.animated) {
     session.animated = true;
     const motion = motionApi();
@@ -14274,8 +14726,15 @@ function paintMoveTree() {
 }
 
 let labelSession = null;
+const labelFilterFrame = createFrameCoalescer(() => {
+  if (!labelSession) return;
+  const input = $("label-picker-filter");
+  labelSession.query = input ? input.value : "";
+  paintLabelPicker();
+});
 
 function openLabelPicker(messages, bulk) {
+  labelFilterFrame.cancel();
   const requested = (Array.isArray(messages) ? messages : []).filter((email) => email && email.id);
   if (!requested.length) return;
   const accountId = requested[0].accountId;
@@ -14296,7 +14755,14 @@ function openLabelPicker(messages, bulk) {
     showStatus((listed && listed.message) || providerCopy(view.reason, "gmail"), true);
     return;
   }
-  const labels = providerLabelTree(view.folders).filter((folder) => folder.editable);
+  const labels = providerLabelTree(view.folders)
+    .filter((folder) => folder.editable)
+    .map((folder) => ({
+      ...folder,
+      _searchLabel: String(folder.label || "").toLowerCase(),
+      _searchName: String(folder.name || "").toLowerCase(),
+      _searchId: String(folder.id || "").toLowerCase(),
+    }));
   if (!labels.length) {
     showStatus("No Gmail labels to edit.", true);
     return;
@@ -14310,6 +14776,7 @@ function openLabelPicker(messages, bulk) {
     query: "",
     bulk: !!bulk,
     animated: false,
+    rowCache: new Map(),
   };
   const source = $("label-picker-source");
   if (source) {
@@ -14329,44 +14796,62 @@ function openLabelPicker(messages, bulk) {
   }, 0);
 }
 
-function paintLabelPicker() {
-  const session = labelSession;
-  const list = $("label-picker-list");
-  const empty = $("label-picker-empty");
-  if (!session || !list) return;
-  list.replaceChildren();
-  const shown = filterEditableLabels(session.labels, session.query);
-  if (empty) empty.hidden = shown.length > 0;
-  for (const folder of shown) {
-    const id = String(folder.id);
-    const mark = session.next.get(id) || "off";
+function labelPickerRowElement(session, folder) {
+  const id = String(folder.id);
+  const cache = session.rowCache || (session.rowCache = new Map());
+  let entry = cache.get(id);
+  if (!entry) {
     const row = document.createElement("label");
     row.className = "check label-row";
     row.style.paddingLeft = (8 + (folder.depth || 0) * 16) + "px";
     const box = document.createElement("input");
     box.type = "checkbox";
     box.value = id;
-    box.checked = mark === "on";
-    if (mark === "mixed") box.title = "On some selected messages";
+    const text = document.createElement("span");
+    text.textContent = folder.label || folder.name || folder.id;
+    if (folder.name && folder.label && folder.name !== folder.label) text.title = folder.name;
+    let note = null;
+    const initialMark = session.initial?.get(id) || "off";
+    if (initialMark === "mixed") {
+      box.title = "On some selected messages";
+      note = document.createElement("span");
+      note.className = "label-mixed";
+      note.textContent = "Some";
+      row.append(box, text, note);
+    } else {
+      row.append(box, text);
+    }
     box.addEventListener("change", () => {
       if (!labelSession) return;
       labelSession.next.set(id, box.checked ? "on" : "off");
       box.indeterminate = false;
-      const note = row.querySelector(".label-mixed");
       if (note) note.hidden = true;
     });
-    const text = document.createElement("span");
-    text.textContent = folder.label || folder.name || folder.id;
-    if (folder.name && folder.label && folder.name !== folder.label) text.title = folder.name;
-    row.append(box, text);
-    if (mark === "mixed") {
-      const note = document.createElement("span");
-      note.className = "label-mixed";
-      note.textContent = "Some";
-      row.appendChild(note);
-    }
-    list.appendChild(row);
-    box.indeterminate = mark === "mixed";
+    entry = { row, box, note };
+    cache.set(id, entry);
+  }
+  const mark = session.next.get(id) || "off";
+  entry.box.checked = mark === "on";
+  entry.box.indeterminate = mark === "mixed";
+  if (entry.note) entry.note.hidden = mark !== "mixed";
+  return entry.row;
+}
+
+function paintLabelPicker() {
+  const session = labelSession;
+  const list = $("label-picker-list");
+  const empty = $("label-picker-empty");
+  if (!session || !list) return;
+  const shown = filterEditableLabels(session.labels, session.query);
+  if (empty) empty.hidden = shown.length > 0;
+  const nodes = [];
+  for (const folder of shown) {
+    nodes.push(labelPickerRowElement(session, folder));
+  }
+  if (!sameDomSequence(list, nodes)) {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < nodes.length; i += 1) frag.appendChild(nodes[i]);
+    list.replaceChildren(frag);
   }
   if (!session.animated) {
     session.animated = true;
@@ -14391,6 +14876,7 @@ function stampLabelIds(email, labels, addLabelIds, removeLabelIds, labelIds) {
 }
 
 function closeLabelPicker() {
+  labelFilterFrame.cancel();
   labelSession = null;
   const dialog = $("label-picker");
   if (!dialog || !dialog.open) return Promise.resolve();
@@ -14398,6 +14884,7 @@ function closeLabelPicker() {
 }
 
 function finishLabelPick() {
+  labelFilterFrame.flush();
   const session = labelSession;
   if (!session) return;
   const snapshot = {
@@ -14450,12 +14937,14 @@ async function applyLabelPlans(snapshot) {
 }
 
 function closeMovePicker() {
+  moveFilterFrame.cancel();
   moveSession = null;
   const dialog = $("move-picker");
   if (dialog && dialog.open) dialog.close();
 }
 
 function finishMovePick() {
+  moveFilterFrame.flush();
   const session = moveSession;
   const target = activeMoveTarget(session);
   if (!session || !target || target.disabled) return;
@@ -14529,6 +15018,7 @@ function onMovePickerKey(event) {
   const dialog = $("move-picker");
   if (!dialog || !dialog.open || !moveSession) return;
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  moveFilterFrame.flush();
   const rows = moveRowsFor(moveSession);
   if (!rows.length) return;
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -32347,7 +32837,7 @@ function wire() {
     };
     const applyFolderFilter = () => {
       syncFolderFilterClear();
-      renderAccounts();
+      paintSidebarFolderTree();
     };
     folderFilter.addEventListener("input", applyFolderFilter);
     folderFilter.addEventListener("search", applyFolderFilter);
@@ -32384,28 +32874,38 @@ function wire() {
       if (!block) return;
       const account = selectedAccount();
       const payload = account ? providerPayloadFor(account) : null;
-      const tree = providerLabelTree((payload && payload.folders) || []);
+      const tree = providerTreeModel(account, payload).tree;
       const reveal = providerFilterReveal(tree, providerFilter.value);
       if (reveal) state.providerColumnPath = reveal;
       renderProviderColumns(block);
     };
-    providerFilter.addEventListener("input", applyProviderFilter);
-    providerFilter.addEventListener("search", applyProviderFilter);
+    const providerFilterFrame = createFrameCoalescer(applyProviderFilter);
+    providerFilter.addEventListener("input", () => {
+      syncProviderFilterClear();
+      providerFilterFrame.schedule();
+    });
+    providerFilter.addEventListener("search", () => providerFilterFrame.runNow());
     providerFilter.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (providerFilter.value) {
-        providerFilter.value = "";
-        applyProviderFilter();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (providerFilter.value) {
+          providerFilter.value = "";
+          providerFilterFrame.runNow();
+          return;
+        }
+        providerFilterFrame.flush();
+        providerFilter.blur();
         return;
       }
-      providerFilter.blur();
+      if (event.key === "Enter" || event.key === "ArrowDown" || event.key === "ArrowUp") {
+        providerFilterFrame.flush();
+      }
     });
     if (providerFilterClear) {
       providerFilterClear.addEventListener("click", () => {
         providerFilter.value = "";
-        applyProviderFilter();
+        providerFilterFrame.runNow();
         providerFilter.focus();
       });
     }
@@ -32487,32 +32987,50 @@ function wire() {
   $("settings-close").addEventListener("click", () => closeDialog("settings"));
   $("move-picker-form").addEventListener("submit", (event) => {
     event.preventDefault();
+    moveFilterFrame.flush();
     finishMovePick();
   });
   $("move-picker-cancel").addEventListener("click", () => closeMovePicker());
   $("move-picker-filter").addEventListener("input", () => {
     if (!moveSession) return;
-    moveSession.query = $("move-picker-filter").value;
-    paintMoveTree();
+    moveFilterFrame.schedule();
+  });
+  $("move-picker-filter").addEventListener("search", () => {
+    if (!moveSession) return;
+    moveFilterFrame.runNow();
+  });
+  $("move-picker-filter").addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === "Escape") {
+      moveFilterFrame.flush();
+    }
   });
   $("move-picker").addEventListener("keydown", onMovePickerKey);
   $("move-picker").addEventListener("close", () => {
+    moveFilterFrame.cancel();
     moveSession = null;
   });
   $("label-picker-form").addEventListener("submit", (event) => {
     event.preventDefault();
+    labelFilterFrame.flush();
     finishLabelPick();
   });
   $("label-picker-cancel").addEventListener("click", () => closeLabelPicker());
   $("label-picker-filter").addEventListener("input", () => {
     if (!labelSession) return;
-    labelSession.query = $("label-picker-filter").value;
-    paintLabelPicker();
+    labelFilterFrame.schedule();
+  });
+  $("label-picker-filter").addEventListener("search", () => {
+    if (!labelSession) return;
+    labelFilterFrame.runNow();
   });
   $("label-picker-filter").addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === "Escape") {
+      labelFilterFrame.flush();
+    }
     if (event.key === "Enter") event.preventDefault();
   });
   $("label-picker").addEventListener("close", () => {
+    labelFilterFrame.cancel();
     labelSession = null;
   });
   $("confirm-form").addEventListener("submit", (event) => {
