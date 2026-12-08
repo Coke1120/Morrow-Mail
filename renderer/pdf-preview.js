@@ -198,6 +198,20 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
     result.hidden = excerpt.hidden = true;
     previous.disabled = next.disabled = true;
   });
+  const readFlatText = entry => {
+    if (!entry || isClosed()) return Promise.resolve(null);
+    entry.flatTextPromise ??= readText(entry).then(text => {
+      if (text === null) return null;
+      return text ? text.normalize("NFC").replace(/\s+/gu, " ") : "";
+    });
+    return entry.flatTextPromise;
+  };
+  const nonAscii = /[^\x00-\x7F]/;
+  const toAsciiLower = text => (!nonAscii.test(text)
+    ? text.toLowerCase()
+    : text.replace(/[A-Z\u212a\u017f]/g, ch => (
+      ch === "\u212a" ? "k" : ch === "\u017f" ? "s" : ch.toLowerCase()
+    )));
   search.addEventListener("submit", async event => {
     event.preventDefault();
     const id = ++findId;
@@ -211,27 +225,56 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
       result.textContent = "Enter text to find in this PDF.";
       return;
     }
-    const pattern = new RegExp(value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "giu");
+    const isAsciiQuery = !nonAscii.test(value);
+    const lowerValue = isAsciiQuery ? value.toLowerCase() : "";
+    const pattern = isAsciiQuery ? null : new RegExp(value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "giu");
     const limit = 500;
+    const batchSize = 4;
     let checked = 0, empty = 0, failed = 0;
+    let sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
     result.textContent = "Checking embedded PDF text…";
-    for (let number = 1; number <= total && matches.length < limit; number++) {
-      if (number % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    for (let start = 1; start <= total && matches.length < limit; start += batchSize) {
       if (isClosed() || id !== findId) return;
-      const entry = await getEntry(number);
-      const text = await readText(entry);
+      const batchNumbers = [];
+      for (let offset = 0; offset < batchSize && start + offset <= total; offset++) {
+        batchNumbers.push(start + offset);
+      }
+      const batch = await Promise.all(batchNumbers.map(async number => {
+        const entry = await getEntry(number);
+        const flat = await readFlatText(entry);
+        return { number, entry, flat };
+      }));
       if (isClosed() || id !== findId) return;
-      checked++;
-      if (text === null) failed++;
-      else if (!text) empty++;
-      else {
-        const flat = text.normalize("NFC").replace(/\s+/gu, " ");
-        for (const match of flat.matchAll(pattern)) {
-          const start = match.index, end = start + match[0].length;
-          matches.push({ pageNumber: number, before: flat.slice(Math.max(0, start - 36), start),
-            match: match[0], after: flat.slice(end, end + 36) });
-          if (matches.length === limit) break;
+      for (const { number, entry, flat } of batch) {
+        if (matches.length >= limit) break;
+        checked++;
+        if (flat === null) failed++;
+        else if (!flat) empty++;
+        else if (isAsciiQuery) {
+          const haystack = entry.flatAsciiLower ??= toAsciiLower(flat);
+          const needleLen = lowerValue.length;
+          let pos = 0;
+          while ((pos = haystack.indexOf(lowerValue, pos)) !== -1) {
+            const end = pos + needleLen;
+            matches.push({ pageNumber: number, before: flat.slice(Math.max(0, pos - 36), pos),
+              match: flat.slice(pos, end), after: flat.slice(end, end + 36) });
+            if (matches.length === limit) break;
+            pos = end;
+          }
+        } else {
+          for (const match of flat.matchAll(pattern)) {
+            const startAt = match.index, endAt = startAt + match[0].length;
+            matches.push({ pageNumber: number, before: flat.slice(Math.max(0, startAt - 36), startAt),
+              match: match[0], after: flat.slice(endAt, endAt + 36) });
+            if (matches.length === limit) break;
+          }
         }
+      }
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - sliceStart >= 8 && start + batchSize <= total && matches.length < limit) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        if (isClosed() || id !== findId) return;
+        sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
       }
     }
     progress = "Checked " + checked + " of " + total + " pages."
