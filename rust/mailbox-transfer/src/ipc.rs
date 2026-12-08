@@ -153,7 +153,7 @@ mod tests {
     use std::{
         collections::HashMap,
         fs,
-        io::{Read, Write},
+        io::{BufRead as _, Read, Write},
         net::TcpListener,
         path::{Path, PathBuf},
         sync::{
@@ -253,15 +253,17 @@ mod tests {
     }
 
     fn spawn_transfer_mock(
-        drop_trash_response: Arc<AtomicBool>,
-    ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        drop_modify_response: Arc<AtomicBool>,
+    ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let imports = Arc::new(AtomicUsize::new(0));
         let trashes = Arc::new(AtomicUsize::new(0));
+        let modifies = Arc::new(AtomicUsize::new(0));
         let stored: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let imp_c = imports.clone();
         let tr_c = trashes.clone();
+        let mod_c = modifies.clone();
         let st_c = stored.clone();
 
         thread::spawn(move || {
@@ -295,10 +297,6 @@ mod tests {
                     let _ = stream.write_all(&reply_json("200 OK", body));
                 } else if req_line.starts_with("POST /messages/g1/trash ") {
                     tr_c.fetch_add(1, Ordering::SeqCst);
-                    if drop_trash_response.load(Ordering::SeqCst) {
-                        // Drop socket abruptly -> ambiguous failure!
-                        continue;
-                    }
                     let _ = stream.write_all(&reply_json(
                         "200 OK",
                         json!({ "providerId": "g1", "trashed": true }),
@@ -317,9 +315,19 @@ mod tests {
                         }),
                     ));
                 } else if req_line.starts_with("POST /messages/g1/modify ") {
+                    mod_c.fetch_add(1, Ordering::SeqCst);
+                    if drop_modify_response.load(Ordering::SeqCst) {
+                        // Drop socket abruptly -> ambiguous failure!
+                        continue;
+                    }
                     let _ = stream.write_all(&reply_json(
                         "200 OK",
                         json!({ "messageId": "g1", "labelIds": ["STARRED"] }),
+                    ));
+                } else if req_line.starts_with("GET /messages/g1?format=metadata ") {
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "g1", "labelIds": ["STARRED"] }),
                     ));
                 } else if req_line.starts_with("POST /messages/move ") {
                     let _ = stream.write_all(&reply_json(
@@ -334,14 +342,14 @@ mod tests {
                 }
             }
         });
-        (port, imports, trashes)
+        (port, imports, trashes, modifies)
     }
 
     #[test]
-    fn cross_mailbox_writes_destination_first_verifies_then_handles_ambiguous_trash_without_replay()
-    {
-        let drop_trash = Arc::new(AtomicBool::new(true));
-        let (port, imports, trashes) = spawn_transfer_mock(drop_trash.clone());
+    fn cross_mailbox_writes_destination_first_verifies_then_handles_ambiguous_unlabel_without_replay(
+    ) {
+        let drop_modify = Arc::new(AtomicBool::new(true));
+        let (port, imports, trashes, modifies) = spawn_transfer_mock(drop_modify.clone());
         let mut host = TestHost::new("copy-move-loopback");
         let secret = json!({
             "accessToken": "tok",
@@ -369,6 +377,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(early_move["value"]["success"], false);
+        assert_eq!(modifies.load(Ordering::SeqCst), 0);
         assert_eq!(trashes.load(Ordering::SeqCst), 0);
 
         // 2. Destination-first Copy + Readback verification -> Verified, source remains intact.
@@ -390,6 +399,11 @@ mod tests {
         .unwrap();
         assert_eq!(copy_res["value"]["data"]["status"], "copied");
         assert_eq!(copy_res["value"]["data"]["phase"], "verified");
+        assert_eq!(copy_res["value"]["data"]["destination"]["accountId"], "dst");
+        assert_eq!(
+            copy_res["value"]["data"]["destination"]["folderId"],
+            "Archive"
+        );
         assert_eq!(imports.load(Ordering::SeqCst), 1);
 
         // Calling Copy again for the exact same pair without verifyExisting MUST report Unknown/not re-upload!
@@ -402,7 +416,7 @@ mod tests {
         assert_eq!(replay_copy["value"]["data"]["status"], "unknown");
         assert_eq!(imports.load(Ordering::SeqCst), 1);
 
-        // 3. Move drops socket -> SourceUnknown; retry is blocked automatically even after server recovers!
+        // 3. Move drops socket during single-label modify -> SourceUnknown; retry is blocked and /trash is NEVER called!
         let ambig_move = dispatch(
             &mut host,
             "mail:crossMailboxMove",
@@ -410,9 +424,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ambig_move["value"]["data"]["status"], "unknown");
-        assert_eq!(trashes.load(Ordering::SeqCst), 1);
+        assert_eq!(modifies.load(Ordering::SeqCst), 1);
+        assert_eq!(trashes.load(Ordering::SeqCst), 0);
 
-        drop_trash.store(false, Ordering::SeqCst);
+        drop_modify.store(false, Ordering::SeqCst);
         let blocked_retry = dispatch(
             &mut host,
             "mail:crossMailboxMove",
@@ -420,7 +435,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blocked_retry["value"]["success"], false);
-        assert_eq!(trashes.load(Ordering::SeqCst), 1);
+        assert_eq!(modifies.load(Ordering::SeqCst), 1);
+        assert_eq!(trashes.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -491,7 +507,7 @@ mod tests {
     #[test]
     fn provider_folder_ops_and_message_label_or_move_enforce_backend_and_rfc_id() {
         let drop_trash = Arc::new(AtomicBool::new(false));
-        let (port, _, _) = spawn_transfer_mock(drop_trash);
+        let (port, _, _, _) = spawn_transfer_mock(drop_trash);
         let mut host = TestHost::new("provider-ops");
         let secret =
             json!({ "accessToken": "tok", "apiBaseUrl": format!("http://127.0.0.1:{port}") })
@@ -597,7 +613,7 @@ mod tests {
     #[test]
     fn modify_message_labels_preserves_local_uid_and_prunes_removed_label_rows() {
         let drop_trash = Arc::new(AtomicBool::new(false));
-        let (port, _, _) = spawn_transfer_mock(drop_trash);
+        let (port, _, _, _) = spawn_transfer_mock(drop_trash);
         let mut host = TestHost::new("modify-labels-prune");
         let secret = json!({
             "accessToken": "tok",
@@ -1185,5 +1201,537 @@ mod tests {
         let clients_delete_path = format!("/gmail/v1/users/me/labels/{clients_pid}");
         assert!(!recorded.iter().any(|r| r.method == "DELETE"
             && (r.path == clients_delete_path || r.path.ends_with("/Clients"))));
+    }
+
+    struct LoopbackGuard;
+    impl LoopbackGuard {
+        fn set(val: Value) -> Self {
+            crate::ops::set_test_loopback(Some(val));
+            Self
+        }
+    }
+    impl Drop for LoopbackGuard {
+        fn drop(&mut self) {
+            crate::ops::set_test_loopback(None);
+        }
+    }
+
+    #[test]
+    fn loopback_gmail_move_removes_only_source_label_preserves_all_mail_and_blocks_special_views() {
+        let raw_eml = b"From: Client <client@example.invalid>\r\nSubject: Contract\r\nMessage-ID: <c1@example.invalid>\r\nDate: Tue, 08 Dec 2026 10:00:00 +0000\r\n\r\nSigned PDF\r\n";
+        let raw_b64 = {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut i = 0;
+            while i + 3 <= raw_eml.len() {
+                let n = ((raw_eml[i] as u32) << 16)
+                    | ((raw_eml[i + 1] as u32) << 8)
+                    | (raw_eml[i + 2] as u32);
+                out.push(T[((n >> 18) & 63) as usize] as char);
+                out.push(T[((n >> 12) & 63) as usize] as char);
+                out.push(T[((n >> 6) & 63) as usize] as char);
+                out.push(T[(n & 63) as usize] as char);
+                i += 3;
+            }
+            if i + 1 == raw_eml.len() {
+                let n = (raw_eml[i] as u32) << 16;
+                out.push(T[((n >> 18) & 63) as usize] as char);
+                out.push(T[((n >> 12) & 63) as usize] as char);
+            } else if i + 2 == raw_eml.len() {
+                let n = ((raw_eml[i] as u32) << 16) | ((raw_eml[i + 1] as u32) << 8);
+                out.push(T[((n >> 18) & 63) as usize] as char);
+                out.push(T[((n >> 12) & 63) as usize] as char);
+                out.push(T[((n >> 6) & 63) as usize] as char);
+            }
+            out
+        };
+
+        let trash_calls = Arc::new(AtomicUsize::new(0));
+        let trash_c = trash_calls.clone();
+        let src_labels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![
+            "INBOX".into(),
+            "Label_Clients".into(),
+            "UNREAD".into(),
+        ]));
+        let src_labels_srv = src_labels.clone();
+        let imported_raw: Arc<Mutex<Option<(String, Vec<String>)>>> = Arc::new(Mutex::new(None));
+        let imp_srv = imported_raw.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some((method, path, body_bytes)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let body_val: Value = if body_bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
+                };
+                let reply_json = |code: &str, body: Value| -> Vec<u8> {
+                    let s = body.to_string();
+                    format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        s.len(),
+                        s
+                    )
+                    .into_bytes()
+                };
+                if path.contains("/trash") {
+                    trash_c.fetch_add(1, Ordering::SeqCst);
+                }
+                if method == "GET" && path == "/gmail/v1/users/me/messages/gm-src-1?format=raw" {
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-src-1", "raw": raw_b64 }),
+                    ));
+                } else if method == "POST" && path.starts_with("/gmail/v1/users/me/messages/import")
+                {
+                    let raw_s = body_val["raw"].as_str().unwrap_or("").to_string();
+                    let lbls: Vec<String> = body_val["labelIds"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    *imp_srv.lock().unwrap() = Some((raw_s, lbls));
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": "gm-dst-1" })));
+                } else if method == "GET"
+                    && path == "/gmail/v1/users/me/messages/gm-dst-1?format=raw"
+                {
+                    let raw_s = imp_srv
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|x| x.0.clone())
+                        .unwrap_or_default();
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-dst-1", "raw": raw_s }),
+                    ));
+                } else if method == "GET"
+                    && path == "/gmail/v1/users/me/messages/gm-dst-1?format=metadata"
+                {
+                    let lbls = imp_srv
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|x| x.1.clone())
+                        .unwrap_or_default();
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-dst-1", "labelIds": lbls }),
+                    ));
+                } else if method == "POST" && path == "/gmail/v1/users/me/messages/gm-src-1/modify"
+                {
+                    let rem: Vec<String> = body_val["removeLabelIds"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    let mut guard = src_labels_srv.lock().unwrap();
+                    guard.retain(|l| !rem.contains(l));
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-src-1", "labelIds": *guard }),
+                    ));
+                } else if method == "GET"
+                    && path == "/gmail/v1/users/me/messages/gm-src-1?format=metadata"
+                {
+                    let guard = src_labels_srv.lock().unwrap().clone();
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-src-1", "labelIds": guard }),
+                    ));
+                } else {
+                    let _ = stream.write_all(&reply_json(
+                        "404 Not Found",
+                        json!({ "error": "not found" }),
+                    ));
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(json!({ "gmailPort": port, "destGmailPort": port }));
+        let mut host = TestHost::new("gmail-unlabel-contract");
+        host.secrets.insert(
+            "g-src".into(),
+            json!({ "accessToken": "tok-s" }).to_string(),
+        );
+        host.secrets.insert(
+            "g-dst".into(),
+            json!({ "accessToken": "tok-d" }).to_string(),
+        );
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN unread INTEGER DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER DEFAULT 0;
+             INSERT INTO accounts (id, email, profile, auth_kind, mail_transport)
+               VALUES ('g-src', 'src@gmail.com', 'gmail', 'oauth2', 'gmail_api'),
+                      ('g-dst', 'dst@gmail.com', 'gmail', 'oauth2', 'gmail_api');
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total)
+               VALUES ('g-src', 'Clients', 'Clients', '', 'Label_Clients', 1, 1),
+                      ('g-src', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1),
+                      ('g-src', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__', 1, 1),
+                      ('g-src', '[Gmail]/Sent Mail', 'Sent', 'sentitems', 'SENT', 0, 0),
+                      ('g-dst', 'Archive', 'Archive', '', 'Label_Archive', 0, 0);
+             INSERT INTO gmail_messages (account_id, provider_id, labels_json)
+               VALUES ('g-src', 'gm-src-1', '[\"INBOX\",\"Label_Clients\",\"UNREAD\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, unread, starred, raw_mime)
+               VALUES ('m-clients', 'g-src', 'Clients', 10, 1, '<c1@example.invalid>', 'gm-src-1', 1, 0, NULL),
+                      ('m-all', 'g-src', '[Gmail]/All Mail', 10, 1, '<c1@example.invalid>', 'gm-src-1', 1, 0, NULL),
+                      ('m-inbox', 'g-src', 'INBOX', 10, 1, '<c1@example.invalid>', 'gm-src-1', 1, 0, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. All Mail source disables Move in capabilities and refuses Move review.
+        let all_cap = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "capabilities", "items": [{ "emailId": "m-all", "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        assert_eq!(all_cap["value"]["data"]["moveEnabled"], false);
+        let all_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "review", "items": [{ "emailId": "m-all", "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        assert_eq!(all_rev["value"]["success"], false);
+
+        // 2. Frontend contract: destinations + Copy review + copy + Move capabilities/review + unlabel move.
+        let dest = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({
+                "action": "destinations",
+                "items": [{ "emailId": "m-clients", "accountId": "g-src" }],
+                "contextOwners": [{ "emailId": "m-clients", "accountId": "g-src", "folderId": "Clients" }],
+                "destinationAccountId": "g-dst",
+                "destinationOwner": { "accountId": "g-dst" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(dest["value"]["data"]["accountId"], "g-dst");
+        assert_eq!(dest["value"]["data"]["copyEnabled"], true);
+        assert!(dest["value"]["data"]["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "Archive" && f["enabled"] == true));
+
+        let c_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({
+                "action": "review",
+                "items": [{ "emailId": "m-clients", "accountId": "g-src" }],
+                "destinationAccountId": "g-dst",
+                "folderId": "Archive"
+            }),
+        )
+        .unwrap();
+        assert_eq!(c_rev["value"]["data"]["accountId"], "g-dst");
+        assert_eq!(c_rev["value"]["data"]["folderId"], "Archive");
+        assert_eq!(c_rev["value"]["data"]["sourceCount"], 1);
+        let c_rev_id = c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let copy_res = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "copy", "reviewId": c_rev_id, "emailId": "m-clients", "accountId": "g-src" }),
+        )
+        .unwrap();
+        assert_eq!(copy_res["value"]["data"]["status"], "copied");
+        assert_eq!(copy_res["value"]["data"]["sourceRetained"], true);
+        let copy_receipt_id = copy_res["value"]["data"]["receiptId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let m_cap = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "capabilities", "items": [{ "emailId": "m-clients", "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        assert_eq!(m_cap["value"]["data"]["moveEnabled"], true);
+
+        let m_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "review", "items": [{ "emailId": "m-clients", "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        assert_eq!(
+            m_rev["value"]["data"]["entries"][0]["copyReceiptId"],
+            copy_receipt_id
+        );
+        let m_rev_id = m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let move_res = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "move", "reviewId": m_rev_id, "emailId": "m-clients", "accountId": "g-src", "confirmed": true }),
+        )
+        .unwrap();
+        assert_eq!(move_res["value"]["data"]["status"], "moved");
+        assert_eq!(move_res["value"]["data"]["sourceRemoved"], true);
+        assert_eq!(move_res["value"]["data"]["sourceTrashed"], false);
+        assert_eq!(move_res["value"]["data"]["sourceRetained"], false);
+        assert_eq!(move_res["value"]["data"]["removedLabelId"], "Label_Clients");
+        assert_eq!(trash_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *src_labels.lock().unwrap(),
+            vec!["INBOX".to_string(), "UNREAD".to_string()]
+        );
+
+        // Local mail.sqlite deleted ONLY 'm-clients', kept 'm-inbox' & 'm-all', updated labels_json & counts.
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let clients_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'm-clients'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let inbox_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'm-inbox'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let all_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'm-all'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let labels_after: String = conn
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE provider_id = 'gm-src-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (clients_total, clients_unread): (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g-src' AND path = 'Clients'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((clients_left, inbox_left, all_left), (0, 1, 1));
+        assert_eq!(labels_after, "[\"INBOX\",\"UNREAD\"]");
+        assert_eq!((clients_total, clients_unread), (0, 0));
+    }
+
+    fn spawn_imap_loopback(caps: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stored_raw: Arc<Mutex<Option<(Vec<u8>, String)>>> = Arc::new(Mutex::new(None));
+        let log_c = log.clone();
+        let raw_c = stored_raw.clone();
+
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ = stream
+                    .write_all(format!("* OK [CAPABILITY IMAP4rev1 {caps}] Ready\r\n").as_bytes());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                    log_c.lock().unwrap().push(trimmed.clone());
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("M001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ =
+                            stream.write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes());
+                    } else if upper == "CAPABILITY" {
+                        let _ = stream.write_all(format!("* CAPABILITY IMAP4rev1 {caps}\r\n{tag} OK CAPABILITY completed\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = stream.write_all(format!("* FLAGS (\\Seen \\Flagged)\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK [READ-WRITE] SELECT completed\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH 10 ") {
+                        let msg =
+                            b"From: old@example.invalid\r\nSubject: Legacy IMAP\r\n\r\nBody\r\n";
+                        let _ = stream.write_all(format!("* 1 FETCH (UID 10 RFC822.SIZE {} FLAGS (\\Flagged) BODY[] {{{}}}\r\n", msg.len(), msg.len()).as_bytes());
+                        let _ = stream.write_all(msg);
+                        let _ = stream
+                            .write_all(format!(")\r\n{tag} OK UID FETCH completed\r\n").as_bytes());
+                    } else if upper.starts_with("APPEND ") {
+                        let len = trimmed
+                            .rsplit_once('{')
+                            .and_then(|(_, r)| r.trim_end_matches('}').parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let flags = trimmed
+                            .split('(')
+                            .nth(1)
+                            .and_then(|s| s.split(')').next())
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = stream.write_all(b"+ Ready for literal data\r\n");
+                        let mut buf = vec![0u8; len];
+                        let _ = reader.read_exact(&mut buf);
+                        let mut crlf = String::new();
+                        let _ = reader.read_line(&mut crlf);
+                        *raw_c.lock().unwrap() = Some((buf, flags));
+                        let _ = stream.write_all(
+                            format!("{tag} OK [APPENDUID 77 501] APPEND completed\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH 501 ") {
+                        let (msg, flags) = raw_c.lock().unwrap().clone().unwrap_or_default();
+                        let _ = stream.write_all(format!("* 1 FETCH (UID 501 RFC822.SIZE {} FLAGS ({flags}) BODY[] {{{}}}\r\n", msg.len(), msg.len()).as_bytes());
+                        let _ = stream.write_all(&msg);
+                        let _ = stream
+                            .write_all(format!(")\r\n{tag} OK UID FETCH completed\r\n").as_bytes());
+                    } else if upper.starts_with("UID MOVE 10 ") {
+                        let _ = stream.write_all(
+                            format!("{tag} OK [COPYUID 77 10 901] UID MOVE completed\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = stream.write_all(
+                            format!("* BYE\r\n{tag} OK LOGOUT completed\r\n").as_bytes(),
+                        );
+                        break;
+                    } else {
+                        let _ = stream.write_all(format!("{tag} BAD unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+        (port, log)
+    }
+
+    #[test]
+    fn loopback_imap_copy_appenduid_readback_and_uid_move_without_expunge() {
+        let (src_port, src_log) = spawn_imap_loopback("UIDPLUS MOVE");
+        let (dst_port, dst_log) = spawn_imap_loopback("UIDPLUS MOVE");
+        let (nomove_port, _) = spawn_imap_loopback("UIDPLUS");
+
+        let _guard = LoopbackGuard::set(json!({ "imapPort": src_port, "destImapPort": dst_port }));
+        let mut host = TestHost::new("imap-copy-move");
+        host.secrets.insert("i-src".into(), "pw-src".into());
+        host.secrets.insert("i-dst".into(), "pw-dst".into());
+        host.secrets.insert("i-nomove".into(), "pw-nm".into());
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE accounts ADD COLUMN username TEXT;
+             ALTER TABLE accounts ADD COLUMN imap_host TEXT;
+             ALTER TABLE accounts ADD COLUMN imap_port INTEGER;
+             ALTER TABLE accounts ADD COLUMN imap_tls INTEGER;
+             ALTER TABLE folders ADD COLUMN unread INTEGER DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER DEFAULT 0;
+             INSERT INTO accounts (id, email, username, profile, auth_kind, mail_transport, imap_host, imap_port, imap_tls)
+               VALUES ('i-src', 's@imap.invalid', 's@imap.invalid', 'custom', 'password', 'imap', '127.0.0.1', 143, 0),
+                      ('i-dst', 'd@imap.invalid', 'd@imap.invalid', 'custom', 'password', 'imap', '127.0.0.1', 143, 0),
+                      ('i-nomove', 'n@imap.invalid', 'n@imap.invalid', 'custom', 'password', 'imap', '127.0.0.1', 143, 0);
+             INSERT INTO folders (account_id, path, name, well_known, uid_validity, unread, total)
+               VALUES ('i-src', 'Projects', 'Projects', '', 77, 1, 1),
+                      ('i-src', 'Trash', 'Trash', 'deleteditems', 77, 0, 0),
+                      ('i-dst', 'Archive', 'Archive', '', 77, 0, 0),
+                      ('i-nomove', 'INBOX', 'Inbox', 'inbox', 77, 1, 1),
+                      ('i-nomove', 'Trash', 'Trash', 'deleteditems', 77, 0, 0);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, unread, starred, raw_mime)
+               VALUES ('im-1', 'i-src', 'Projects', 10, 77, '<im1@invalid>', 1, 1, NULL),
+                      ('im-nm', 'i-nomove', 'INBOX', 10, 77, '<nm1@invalid>', 1, 0, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. IMAP source with MOVE capability succeeds in capabilities -> Copy APPENDUID + readback -> UID MOVE.
+        let cap = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "capabilities", "items": [{ "emailId": "im-1", "accountId": "i-src" }], "destinationAccountId": "i-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        assert_eq!(cap["value"]["data"]["moveEnabled"], true);
+        assert_eq!(cap["value"]["data"]["sourceBackend"], "imap");
+
+        let c_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "review", "items": [{ "emailId": "im-1", "accountId": "i-src" }], "destinationAccountId": "i-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        let c_rev_id = c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let copy_res = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "copy", "reviewId": c_rev_id, "emailId": "im-1", "accountId": "i-src" }),
+        )
+        .unwrap();
+        assert_eq!(copy_res["value"]["data"]["status"], "copied", "{copy_res}");
+        assert_eq!(copy_res["value"]["data"]["destination"]["uid"], 501);
+
+        let m_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "review", "items": [{ "emailId": "im-1", "accountId": "i-src" }], "destinationAccountId": "i-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        let m_rev_id = m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let move_res = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "move", "reviewId": m_rev_id, "emailId": "im-1", "accountId": "i-src", "confirmed": true }),
+        )
+        .unwrap();
+        assert_eq!(move_res["value"]["data"]["status"], "moved", "{move_res}");
+        assert_eq!(move_res["value"]["data"]["sourceRemoved"], true);
+        assert_eq!(move_res["value"]["data"]["sourceTrashed"], true);
+
+        let src_cmds = src_log.lock().unwrap();
+        assert!(src_cmds.iter().any(|c| c.contains("UID MOVE 10 \"Trash\"")));
+        assert!(!src_cmds.iter().any(|c| c.contains("EXPUNGE")));
+        let dst_cmds = dst_log.lock().unwrap();
+        assert!(dst_cmds.iter().any(|c| c.contains("APPEND \"Archive\"")));
+        assert!(dst_cmds.iter().any(|c| c.contains("UID FETCH 501")));
+
+        // 2. IMAP server lacking RFC 6851 MOVE disables Move without EXPUNGE fallback.
+        drop(_guard);
+        let _guard2 =
+            LoopbackGuard::set(json!({ "imapPort": nomove_port, "destImapPort": dst_port }));
+        let nm_cap = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "capabilities", "items": [{ "emailId": "im-nm", "accountId": "i-nomove" }], "destinationAccountId": "i-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        assert_eq!(nm_cap["value"]["data"]["moveEnabled"], false);
+        assert!(nm_cap["value"]["data"]["moveReason"]
+            .as_str()
+            .unwrap()
+            .contains("RFC 6851 MOVE"));
     }
 }
