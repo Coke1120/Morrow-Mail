@@ -60,6 +60,7 @@ pub(crate) struct SummaryColumns {
     pub(crate) has_starred: bool,
     pub(crate) has_is_draft: bool,
     pub(crate) has_has_attachments: bool,
+    pub(crate) has_gmail_id: bool,
 }
 
 impl SummaryColumns {
@@ -89,6 +90,7 @@ impl SummaryColumns {
                 "starred" => cols.has_starred = true,
                 "is_draft" => cols.has_is_draft = true,
                 "has_attachments" => cols.has_has_attachments = true,
+                "gmail_id" => cols.has_gmail_id = true,
                 _ => {}
             }
         }
@@ -678,6 +680,15 @@ fn has_table(db: &Connection, name: &str) -> bool {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
         [name],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1, 'main') WHERE name = ?2 COLLATE NOCASE)",
+        params![table, column],
         |row| row.get::<_, bool>(0),
     )
     .unwrap_or(false)
@@ -1645,6 +1656,9 @@ pub(crate) fn handle_list_from_cache_with_db(
 
     let mut is_drafts_scope = false;
     let count_scope: ListCountScope;
+    let has_gmail_messages = cols.has_gmail_id && has_table(&cached.conn, "gmail_messages");
+    let has_folder_provider_id =
+        has_gmail_messages && has_column(&cached.conn, "folders", "provider_id");
 
     let filter_key = format!(
         "u={};tm={};att={};lf={};er={}:{};ret={}",
@@ -1775,6 +1789,26 @@ pub(crate) fn handle_list_from_cache_with_db(
                 where_parts.push("unread = 1".to_owned());
             }
         }
+        if has_gmail_messages && has_folder_provider_id {
+            where_parts.push(
+                "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
+                    SELECT 1 FROM main.folders f
+                    JOIN main.gmail_messages gm
+                      ON gm.account_id COLLATE BINARY = messages.account_id
+                     AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                    WHERE f.account_id COLLATE BINARY = messages.account_id
+                      AND f.path COLLATE BINARY = messages.folder_path
+                      AND f.provider_id COLLATE BINARY = 'INBOX'
+                      AND json_valid(gm.labels_json)
+                      AND json_type(gm.labels_json) = 'array'
+                      AND (
+                          NOT EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value = 'INBOX')
+                          OR EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('TRASH', 'SPAM'))
+                      )
+                ))"
+                    .to_owned(),
+            );
+        }
         count_scope = ListCountScope::Primary {
             boxes_json,
             filter_key,
@@ -1818,16 +1852,21 @@ pub(crate) fn handle_list_from_cache_with_db(
                 where_parts.push("0 = 1".to_owned());
             }
         } else {
-            let well_known: Option<Option<String>> = cached
+            let folder_sql = if has_folder_provider_id {
+                "SELECT well_known, provider_id FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2 LIMIT 1"
+            } else {
+                "SELECT well_known, NULL AS provider_id FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2 LIMIT 1"
+            };
+            let folder_meta: Option<(Option<String>, Option<String>)> = cached
                 .conn
-                .prepare_cached(
-                    "SELECT well_known FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2 LIMIT 1",
-                )
+                .prepare_cached(folder_sql)
                 .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?
-                .query_row(params![account_id, folder_id], |row| row.get(0))
+                .query_row(params![account_id, folder_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()
                 .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?;
-            let Some(well_known) = well_known else {
+            let Some((well_known, provider_id)) = folder_meta else {
                 return Err(error_envelope("unknown_folder", "Unknown synthetic folder"));
             };
             is_drafts_scope = well_known
@@ -1838,6 +1877,68 @@ pub(crate) fn handle_list_from_cache_with_db(
             where_parts.push(format!(
                 "account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pf}"
             ));
+            if has_gmail_messages {
+                if let Some(pid) = provider_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let is_all_mail =
+                        well_known.as_deref() == Some("all") || pid == "__gmail_all__";
+                    if is_all_mail {
+                        where_parts.push(
+                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
+                                SELECT 1 FROM main.gmail_messages gm
+                                WHERE gm.account_id COLLATE BINARY = messages.account_id
+                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                                  AND json_valid(gm.labels_json)
+                                  AND json_type(gm.labels_json) = 'array'
+                                  AND EXISTS (
+                                      SELECT 1 FROM json_each(gm.labels_json) jl
+                                      WHERE jl.value IN ('TRASH', 'SPAM')
+                                  )
+                            ))"
+                                .to_owned(),
+                        );
+                    } else if pid == "TRASH" || pid == "SPAM" {
+                        let plid = push_param(&mut bindings, pid.to_owned().into());
+                        where_parts.push(format!(
+                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
+                                SELECT 1 FROM main.gmail_messages gm
+                                WHERE gm.account_id COLLATE BINARY = messages.account_id
+                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                                  AND json_valid(gm.labels_json)
+                                  AND json_type(gm.labels_json) = 'array'
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM json_each(gm.labels_json) jl
+                                      WHERE jl.value = {plid}
+                                  )
+                            ))"
+                        ));
+                    } else {
+                        let plid = push_param(&mut bindings, pid.to_owned().into());
+                        where_parts.push(format!(
+                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
+                                SELECT 1 FROM main.gmail_messages gm
+                                WHERE gm.account_id COLLATE BINARY = messages.account_id
+                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                                  AND json_valid(gm.labels_json)
+                                  AND json_type(gm.labels_json) = 'array'
+                                  AND (
+                                      NOT EXISTS (
+                                          SELECT 1 FROM json_each(gm.labels_json) jl
+                                          WHERE jl.value = {plid}
+                                      )
+                                      OR EXISTS (
+                                          SELECT 1 FROM json_each(gm.labels_json) jl
+                                          WHERE jl.value IN ('TRASH', 'SPAM')
+                                      )
+                                  )
+                            ))"
+                        ));
+                    }
+                }
+            }
             if filter_unread {
                 if let Some(ref rid) = retain_id {
                     let pr = push_param(&mut bindings, rid.clone().into());
@@ -2087,10 +2188,42 @@ pub(crate) fn handle_list_from_cache_with_db(
             .conn
             .prepare_cached(&row_sql)
             .map_err(|err| map_db_err(err, "mail_db", "Message list projection failed."))?;
+        let mut label_stmt = if has_gmail_messages {
+            cached
+                .conn
+                .prepare_cached(
+                    "SELECT gm.labels_json
+                     FROM main.messages m
+                     JOIN main.gmail_messages gm
+                       ON gm.account_id COLLATE BINARY = m.account_id
+                      AND gm.provider_id COLLATE BINARY = m.gmail_id
+                     WHERE m.id COLLATE BINARY = ?1
+                     LIMIT 1",
+                )
+                .ok()
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(page_ids.len());
         for id in page_ids {
             match row_stmt.query_row([&id], map_summary_row) {
-                Ok(item) => out.push(item),
+                Ok(mut item) => {
+                    if let Some(ref mut lstmt) = label_stmt {
+                        if let Ok(Some(raw_labels)) = lstmt
+                            .query_row([&id], |r| r.get::<_, Option<String>>(0))
+                            .optional()
+                        {
+                            if let Some(raw_str) = raw_labels {
+                                if let Ok(Value::Array(arr)) =
+                                    serde_json::from_str::<Value>(&raw_str)
+                                {
+                                    item["labelIds"] = Value::Array(arr);
+                                }
+                            }
+                        }
+                    }
+                    out.push(item);
+                }
                 Err(err) if recipient_index::is_interrupted(&err) => {
                     return Err(map_db_err(
                         err,

@@ -1149,4 +1149,236 @@ mod tests {
         assert_eq!(res["value"]["data"]["emails"].as_array().unwrap().len(), 25);
         server_handle.join().unwrap();
     }
+
+    #[test]
+    fn gmail_label_sync_isolates_labels_prevents_empty_label_leak_and_prunes_removed_labels() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _cleanup = EnvGuard;
+
+        let mut host = TestHost::new("gmail-label-audit");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES ('g-lbl', 'lbl@gmail.com', 'lbl@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 100, 'oauth2', 'gmail_api');
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+                ('g-lbl', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                ('g-lbl', 'Work', 'Work', NULL, ''),
+                ('g-lbl', 'Work/2026', '2026', NULL, 'Label_Work_2026'),
+                ('g-lbl', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, gmail_id) VALUES
+                ('legacy-stale-work', 'g-lbl', 'Work', 10, 1, 'th-stale', 'Stale Removed Email', '2026-01-01T00:00:00Z', 100, 'gm-stale');",
+        )
+        .unwrap();
+        drop(db);
+
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-lbl.apps.googleusercontent.com", "client_secret": "sec-lbl" } }).to_string(),
+        );
+        host.write_secret(
+            "g-lbl",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "googleClientId": "cid-lbl.apps.googleusercontent.com",
+                "accessToken": "access-lbl",
+                "refreshToken": "rt-lbl",
+                "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                "expiresAtMs": 9_999_999_999_999i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let work_removed = Arc::new(AtomicBool::new(false));
+        let work_removed_srv = Arc::clone(&work_removed);
+        let saw_empty_label_query = Arc::new(AtomicBool::new(false));
+        let saw_empty_srv = Arc::clone(&saw_empty_label_query);
+
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_srv);
+        api_srv.set_nonblocking(true).unwrap();
+
+        let server_handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = api_srv.accept() else {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                if target.contains("labelIds=&") || target.ends_with("labelIds=") {
+                    saw_empty_srv.store(true, Ordering::SeqCst);
+                }
+                let resp = if target == "/gmail/v1/users/me/labels" {
+                    json!({
+                        "labels": [
+                            { "id": "INBOX", "name": "INBOX" },
+                            { "id": "Label_Work", "name": "Work" },
+                            { "id": "Label_Work_2026", "name": "Work/2026" }
+                        ]
+                    })
+                    .to_string()
+                } else if target.starts_with("/gmail/v1/users/me/messages?labelIds=INBOX") {
+                    json!({ "messages": [{ "id": "gm-shared" }, { "id": "gm-inbox-only" }] }).to_string()
+                } else if target.starts_with("/gmail/v1/users/me/messages?labelIds=Label_Work&") {
+                    if work_removed_srv.load(Ordering::SeqCst) {
+                        json!({ "messages": [] }).to_string()
+                    } else {
+                        // Also inject an irrelevant message & a trashed message to ensure detail verification drops them.
+                        json!({
+                            "messages": [
+                                { "id": "gm-shared" },
+                                { "id": "gm-wrong-label" },
+                                { "id": "gm-trashed" }
+                            ]
+                        })
+                        .to_string()
+                    }
+                } else if target.starts_with("/gmail/v1/users/me/messages?labelIds=Label_Work_2026") {
+                    json!({ "messages": [{ "id": "gm-nested" }] }).to_string()
+                } else if target == "/gmail/v1/users/me/messages?maxResults=25" {
+                    json!({ "messages": [{ "id": "gm-shared" }, { "id": "gm-trashed" }] }).to_string()
+                } else {
+                    let gid = target
+                        .strip_prefix("/gmail/v1/users/me/messages/")
+                        .and_then(|s| s.split('?').next())
+                        .unwrap_or("");
+                    let (subj, labels): (&str, Value) = match gid {
+                        "gm-shared" => {
+                            if work_removed_srv.load(Ordering::SeqCst) {
+                                ("Shared Msg", json!(["INBOX"]))
+                            } else {
+                                ("Shared Msg", json!(["INBOX", "Label_Work"]))
+                            }
+                        }
+                        "gm-inbox-only" => ("Inbox Only", json!(["INBOX"])),
+                        "gm-wrong-label" => ("Wrong Label Msg", json!(["INBOX"])),
+                        "gm-trashed" => ("Trashed Msg", json!(["Label_Work", "TRASH"])),
+                        "gm-nested" => ("Nested 2026", json!(["Label_Work_2026"])),
+                        _ => ("Other", json!([])),
+                    };
+                    json!({
+                        "id": gid,
+                        "threadId": "th-1",
+                        "snippet": subj,
+                        "internalDate": "1700000000100",
+                        "labelIds": labels,
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": subj },
+                                { "name": "From", "value": "Sender <s@example.test>" }
+                            ]
+                        }
+                    })
+                    .to_string()
+                };
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "apiPort": api_port, "nowMs": 60_000 }).to_string(),
+        );
+
+        // 1. Sync INBOX (gm-shared + gm-inbox-only).
+        let inbox = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "g-lbl", "folderId": "INBOX" }),
+        )
+        .unwrap();
+        assert_eq!(inbox["value"]["success"], true, "{inbox}");
+        assert_eq!(inbox["value"]["data"]["total"], 2);
+
+        // 2. Sync Work (provider_id was ''): must resolve Label_Work, keep only gm-shared, drop legacy-stale-work, gm-wrong-label, gm-trashed, and NEVER overwrite INBOX's gm-shared.
+        let work = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "g-lbl", "folderId": "Work" }),
+        )
+        .unwrap();
+        assert_eq!(work["value"]["success"], true, "{work}");
+        assert!(!saw_empty_label_query.load(Ordering::SeqCst), "empty labelIds= leaked");
+        assert_eq!(work["value"]["data"]["total"], 1);
+        assert_eq!(work["value"]["data"]["emails"][0]["subject"], "Shared Msg");
+
+        // 3. Sync nested Work/2026: must stay isolated from Work.
+        let nested = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "g-lbl", "folderId": "Work/2026" }),
+        )
+        .unwrap();
+        assert_eq!(nested["value"]["success"], true, "{nested}");
+        assert_eq!(nested["value"]["data"]["total"], 1);
+        assert_eq!(nested["value"]["data"]["emails"][0]["subject"], "Nested 2026");
+
+        // 4. Sync All Mail (__gmail_all__): must exclude TRASH.
+        let all_mail = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "g-lbl", "folderId": "[Gmail]/All Mail" }),
+        )
+        .unwrap();
+        assert_eq!(all_mail["value"]["success"], true, "{all_mail}");
+        assert_eq!(all_mail["value"]["data"]["total"], 1);
+
+        // 5. Remove Label_Work remotely & re-sync Work: gm-shared must disappear from Work, while INBOX still keeps both gm-shared and gm-inbox-only.
+        work_removed.store(true, Ordering::SeqCst);
+        let work_after = dispatch(
+            &mut host,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "g-lbl", "folderId": "Work" }),
+        )
+        .unwrap();
+        assert_eq!(work_after["value"]["success"], true, "{work_after}");
+        assert_eq!(work_after["value"]["data"]["total"], 0);
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let inbox_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g-lbl' AND folder_path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox_count, 2, "INBOX copy must not be overwritten or pruned");
+
+        stop_srv.store(true, Ordering::SeqCst);
+        server_handle.join().unwrap();
+    }
 }
