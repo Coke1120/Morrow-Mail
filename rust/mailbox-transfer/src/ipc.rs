@@ -426,6 +426,7 @@ mod tests {
     #[test]
     fn interrupted_recovery_escalates_prepared_copy_to_unknown_and_folder_grace_undo_blocks_after_commit(
     ) {
+        let _lock = LOOPBACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = TestHost::new("crash-recovery");
         let secret =
             json!({ "accessToken": "tok", "apiBaseUrl": "http://127.0.0.1:9" }).to_string();
@@ -693,6 +694,56 @@ mod tests {
         body: Value,
     }
 
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() >= 64 * 1024 {
+                return None;
+            }
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let req_line = header_str.lines().next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+
+        let content_length = header_str
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+            .min(1024 * 1024);
+
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        let body_end = (body_start + content_length).min(buf.len());
+        Some((method, path, buf[body_start..body_end].to_vec()))
+    }
+
     fn spawn_gmail_crud_loopback() -> (u16, Arc<Mutex<Vec<RecordedReq>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -714,18 +765,14 @@ mod tests {
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
-                let mut buf = [0u8; 16384];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                if n == 0 {
+                let Some((method, path, body_bytes)) = read_http_request(&mut stream) else {
                     continue;
-                }
-                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-                let req_line = raw.lines().next().unwrap_or("");
-                let mut parts = req_line.split_whitespace();
-                let method = parts.next().unwrap_or("").to_string();
-                let path = parts.next().unwrap_or("").to_string();
-                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
-                let body_val: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                };
+                let body_val: Value = if body_bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
+                };
                 reqs_c.lock().unwrap().push(RecordedReq {
                     method: method.clone(),
                     path: path.clone(),
@@ -926,7 +973,7 @@ mod tests {
     fn folder_management_contract_create_grace_timer_undo_and_provider_id_delete() {
         let _lock = LOOPBACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (port, reqs) = spawn_gmail_crud_loopback();
-        let _env = EnvGuard::set(&json!({ "gmailPort": port, "folderGraceMs": 80 }).to_string());
+        let env = EnvGuard::set(&json!({ "gmailPort": port, "folderGraceMs": 80 }).to_string());
 
         let mut host = TestHost::new("fm-contract-grace");
         host.secrets.insert(
@@ -991,6 +1038,11 @@ mod tests {
         .unwrap();
         assert_eq!(fm_created["value"]["success"], true, "{fm_created}");
         assert_eq!(fm_created["value"]["data"]["path"], "Clients");
+        let clients_pid = fm_created["value"]["data"]["id"]
+            .as_str()
+            .expect("created Clients label must return provider_id")
+            .to_string();
+        assert!(!clients_pid.is_empty());
 
         // 3. delete(commitNow:true) targets DELETE /labels/Label_Projects and cleans SQLite folders, label messages, & gmail_messages
         let del_rev = dispatch(
@@ -1069,22 +1121,34 @@ mod tests {
         .unwrap();
         assert_eq!(arch_del["value"]["data"]["phase"], "pending");
 
-        thread::sleep(std::time::Duration::from_millis(160));
-        let ops_after = dispatch(
-            &mut host,
-            "mail:folderManagement",
-            &json!({ "action": "operations", "accountId": "src", "expectedEpoch": 0 }),
-        )
-        .unwrap();
-        let arch_op = ops_after["value"]["data"]["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|o| o["sourceId"] == "Label_Archive")
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut arch_phase = String::new();
+        while std::time::Instant::now() < deadline {
+            let ops_after = dispatch(
+                &mut host,
+                "mail:folderManagement",
+                &json!({ "action": "operations", "accountId": "src", "expectedEpoch": 0 }),
+            )
             .unwrap();
-        assert_eq!(arch_op["phase"], "deleted");
+            arch_phase = ops_after["value"]["data"]["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["sourceId"] == "Label_Archive")
+                .and_then(|o| o["phase"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if arch_phase == "deleted" {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert_eq!(arch_phase, "deleted");
 
-        // Undo before graceMs prevents DELETE on Clients
+        // Undo before graceMs prevents DELETE on Clients (use generous 5000ms grace to avoid timer race).
+        drop(env);
+        let _env_undo =
+            EnvGuard::set(&json!({ "gmailPort": port, "folderGraceMs": 5000 }).to_string());
         let cli_rev = dispatch(
             &mut host,
             "mail:folderManagement",
@@ -1118,8 +1182,8 @@ mod tests {
         assert!(recorded
             .iter()
             .any(|r| r.method == "DELETE" && r.path == "/gmail/v1/users/me/labels/Label_Archive"));
-        assert!(!recorded
-            .iter()
-            .any(|r| r.method == "DELETE" && r.path.ends_with("/Clients")));
+        let clients_delete_path = format!("/gmail/v1/users/me/labels/{clients_pid}");
+        assert!(!recorded.iter().any(|r| r.method == "DELETE"
+            && (r.path == clients_delete_path || r.path.ends_with("/Clients"))));
     }
 }
