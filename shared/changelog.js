@@ -7,6 +7,10 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.1.2": [
+      "Automatically keep existing macOS and Windows legacy morrow-mail profile directories in place when upgrading from v1.0.x, preserving existing mailboxes and account configurations without copying large data folders.",
+      "Safely settle unsettled MORROWJ1 mail journals and disposable live/temp sidecar files into mail.sqlite in bounded batches on startup before opening mailbox reads, failing closed on corruption without crashing the app.",
+    ],
     "2.1.1": [
       "First public 2.1.x release: speed up app startup, mail sync, and message list paging with cached database connections, pooled HTTP sessions, and parallel boot initialization.",
       "Keep macOS and Windows scrolling and interactions responsive by moving slower background, network, and AI tasks off the UI thread and loading subwindow scripts by role.",
