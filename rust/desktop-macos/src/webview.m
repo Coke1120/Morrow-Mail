@@ -61,8 +61,8 @@
 }
 @end
 
-@interface MorrowWebView : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate,
-                                      WKURLSchemeHandler, WKScriptMessageHandlerWithReply>
+@interface MorrowWebView : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation,
+                                      WKNavigationDelegate, WKURLSchemeHandler, WKScriptMessageHandlerWithReply>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSWindow *readerWindow;
@@ -165,11 +165,12 @@
         }
     }
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
     window.delegate = self;
     window.contentView = view;
+    window.initialFirstResponder = view;
     if (!hasOrigin) [window center];
     return window;
 }
@@ -191,6 +192,96 @@
     }}];
 }
 
+- (void)setupMainMenu {
+    NSMenu *menuBar = [NSMenu new];
+
+    NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"Morrow Mail" action:nil keyEquivalent:@""];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Morrow Mail"];
+    [appMenu addItemWithTitle:@"About Morrow Mail"
+                       action:@selector(orderFrontStandardAboutPanel:)
+                keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Hide Morrow Mail"
+                       action:@selector(hide:)
+                keyEquivalent:@"h"];
+    NSMenuItem *hideOthersItem = [appMenu addItemWithTitle:@"Hide Others"
+                                                    action:@selector(hideOtherApplications:)
+                                             keyEquivalent:@"h"];
+    hideOthersItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [appMenu addItemWithTitle:@"Show All"
+                       action:@selector(unhideAllApplications:)
+                keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Quit Morrow Mail"
+                       action:@selector(terminate:)
+                keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+    [menuBar addItem:appItem];
+
+    NSMenuItem *fileItem = [[NSMenuItem alloc] initWithTitle:@"File" action:nil keyEquivalent:@""];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    NSMenuItem *preview = [fileMenu addItemWithTitle:@"Preview Reader as PDF…"
+                                              action:@selector(previewReaderPdf:)
+                                       keyEquivalent:@""];
+    preview.target = self;
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"Close Window"
+                        action:@selector(performClose:)
+                 keyEquivalent:@"w"];
+    fileItem.submenu = fileMenu;
+    [menuBar addItem:fileItem];
+
+    NSMenuItem *editItem = [[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Undo"
+                        action:@selector(undo:)
+                 keyEquivalent:@"z"];
+    NSMenuItem *redoItem = [editMenu addItemWithTitle:@"Redo"
+                                               action:@selector(redo:)
+                                        keyEquivalent:@"Z"];
+    redoItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut"
+                        action:@selector(cut:)
+                 keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy"
+                        action:@selector(copy:)
+                 keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste"
+                        action:@selector(paste:)
+                 keyEquivalent:@"v"];
+    NSMenuItem *pastePlainItem = [editMenu addItemWithTitle:@"Paste and Match Style"
+                                                     action:@selector(pasteAsPlainText:)
+                                              keyEquivalent:@"V"];
+    pastePlainItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagShift;
+    [editMenu addItemWithTitle:@"Delete"
+                        action:@selector(delete:)
+                 keyEquivalent:@""];
+    [editMenu addItemWithTitle:@"Select All"
+                        action:@selector(selectAll:)
+                 keyEquivalent:@"a"];
+    editItem.submenu = editMenu;
+    [menuBar addItem:editItem];
+
+    NSMenuItem *windowItem = [[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""];
+    NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [windowMenu addItemWithTitle:@"Minimize"
+                          action:@selector(performMiniaturize:)
+                   keyEquivalent:@"m"];
+    [windowMenu addItemWithTitle:@"Zoom"
+                          action:@selector(performZoom:)
+                   keyEquivalent:@""];
+    [windowMenu addItem:[NSMenuItem separatorItem]];
+    [windowMenu addItemWithTitle:@"Bring All to Front"
+                          action:@selector(arrangeInFront:)
+                   keyEquivalent:@""];
+    windowItem.submenu = windowMenu;
+    [menuBar addItem:windowItem];
+
+    NSApp.mainMenu = menuBar;
+    NSApp.windowsMenu = windowMenu;
+}
+
 - (void)applicationDidFinishLaunching:(__unused NSNotification *)notification {
     self.entry = [NSURL URLWithString:@"morrow://local/renderer/index.html"];
     self.readerEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=reader"]];
@@ -201,14 +292,7 @@
     self.translateSmoke = [NSMutableDictionary new];
     self.pdfEntry = [NSURL URLWithString:@"morrow://local/renderer/receipt-pdf-preview.html"];
     self.aiSetupEntry = [NSURL URLWithString:@"morrow://local/renderer/ai-setup.html"];
-    NSMenu *menuBar = [NSMenu new];
-    NSMenuItem *file = [NSMenuItem new];
-    file.submenu = [[NSMenu alloc] initWithTitle:@"File"];
-    NSMenuItem *preview = [file.submenu addItemWithTitle:@"Preview Reader as PDF…"
-        action:@selector(previewReaderPdf:) keyEquivalent:@""];
-    preview.target = self;
-    [menuBar addItem:file];
-    NSApp.mainMenu = menuBar;
+    [self setupMainMenu];
     NSRect frame = NSMakeRect(0, 0, 1160, 760);
     self.webView = [self makeWebView:frame];
     self.window = [self makeWindow:frame view:self.webView kind:@"main"];
@@ -302,9 +386,12 @@
     }
 }
 
-- (BOOL)validateMenuItem:(__unused NSMenuItem *)item {
-    return self.readerWindow && NSApp.keyWindow == self.readerWindow && !self.pdfWindow
-        && !self.readerView.loading;
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(previewReaderPdf:)) {
+        return self.readerWindow && NSApp.keyWindow == self.readerWindow && !self.pdfWindow
+            && !self.readerView.loading;
+    }
+    return YES;
 }
 
 - (void)openPdfPreviewWithData:(NSData *)data {
@@ -1065,6 +1152,117 @@
                 @"coldStartLinkCount": @(self.coldStartLinkCount),
                 @"lastReaderKeepUnread": self.lastReaderKeepUnread ? @YES : @NO,
                 @"pasteboardUnchanged": ([NSPasteboard generalPasteboard].changeCount == self.initialPasteboardChangeCount) ? @YES : @NO,
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"inspectMainMenu"]) {
+            NSMutableArray *submenus = [NSMutableArray new];
+            NSMenuItem *previewItem = nil;
+            for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+                NSMenu *submenu = top.submenu;
+                if (!submenu) continue;
+                NSMutableArray *items = [NSMutableArray new];
+                for (NSMenuItem *item in submenu.itemArray) {
+                    if (item.action == @selector(previewReaderPdf:)) previewItem = item;
+                    [items addObject:@{
+                        @"title": item.title ?: @"",
+                        @"separator": @(item.isSeparatorItem),
+                        @"action": item.action ? NSStringFromSelector(item.action) : @"",
+                        @"keyEquivalent": item.keyEquivalent ?: @"",
+                        @"modifierMask": @(item.keyEquivalentModifierMask),
+                        @"hasTarget": item.target != nil ? @YES : @NO,
+                    }];
+                }
+                [submenus addObject:@{
+                    @"title": submenu.title ?: @"",
+                    @"items": items,
+                }];
+            }
+            if (previewItem) [previewItem.menu update];
+            NSMenu *windowSubmenu = NSApp.mainMenu.itemArray.lastObject.submenu;
+            reply(@{
+                @"windowsMenuTitle": NSApp.windowsMenu.title ?: NSNull.null,
+                @"windowsMenuMatches": (NSApp.windowsMenu != nil && NSApp.windowsMenu == windowSubmenu) ? @YES : @NO,
+                @"previewEnabledOnMain": (previewItem && previewItem.enabled) ? @YES : @NO,
+                @"submenus": submenus,
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"smokeMenuDispatch"]) {
+            NSString *targetKind = [payload[@"target"] isKindOfClass:NSString.class] ? payload[@"target"] : @"main";
+            NSWindow *win = self.window;
+            WKWebView *targetView = self.webView;
+            if ([targetKind isEqual:@"compose"] && [payload[@"composeId"] isKindOfClass:NSNumber.class]) {
+                ComposeWindow *compose = self.composeWindows[payload[@"composeId"]];
+                win = compose.window;
+                targetView = compose.view;
+            } else if ([targetKind isEqual:@"reader"]) {
+                win = self.readerWindow;
+                targetView = self.readerView;
+            } else if ([targetKind isEqual:@"translate"] && [payload[@"translateId"] isKindOfClass:NSNumber.class]) {
+                win = self.translateWindows[payload[@"translateId"]];
+                targetView = (WKWebView *)win.contentView;
+            }
+            if (!win || !targetView) {
+                reply(@{@"ok": @NO, @"error": @"missing target window"}, nil);
+                return;
+            }
+            if (win.firstResponder == win) [win makeFirstResponder:targetView];
+            NSString *key = [payload[@"key"] isKindOfClass:NSString.class] ? payload[@"key"] : nil;
+            if (!key.length) {
+                reply(@{@"ok": @NO, @"error": @"missing key"}, nil);
+                return;
+            }
+            BOOL shift = [payload[@"shift"] boolValue];
+            BOOL option = [payload[@"option"] boolValue];
+            NSEventModifierFlags flags = NSEventModifierFlagCommand;
+            if (shift) flags |= NSEventModifierFlagShift;
+            if (option) flags |= NSEventModifierFlagOption;
+            NSString *charsIgnoring = shift ? key.uppercaseString : key.lowercaseString;
+            NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                              location:NSZeroPoint
+                                         modifierFlags:flags
+                                             timestamp:0
+                                          windowNumber:win.windowNumber
+                                               context:nil
+                                            characters:charsIgnoring
+                           charactersIgnoringModifiers:charsIgnoring
+                                             isARepeat:NO
+                                               keyCode:0];
+            NSEventModifierFlags relevantMask = NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl;
+            NSMenuItem *matchedItem = nil;
+            for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+                for (NSMenuItem *item in top.submenu.itemArray) {
+                    if (item.isSeparatorItem || !item.keyEquivalent.length) continue;
+                    NSEventModifierFlags itemFlags = item.keyEquivalentModifierMask & relevantMask;
+                    if ([item.keyEquivalent isEqualToString:charsIgnoring] && itemFlags == flags) {
+                        matchedItem = item;
+                        break;
+                    }
+                }
+                if (matchedItem) break;
+            }
+            BOOL windowHandled = NO;
+            BOOL menuHandled = NO;
+            BOOL responderDispatched = NO;
+            if (NSApp.keyWindow == win) {
+                windowHandled = [win performKeyEquivalent:event];
+                if (!windowHandled) {
+                    menuHandled = [NSApp.mainMenu performKeyEquivalent:event];
+                }
+            } else if (matchedItem && matchedItem.action && !matchedItem.target) {
+                // Background Accessory smoke windows have NSApp.keyWindow == nil when another app is active;
+                // dispatch the matched NSApp.mainMenu action along the target window's responder chain.
+                responderDispatched = [win.firstResponder tryToPerform:matchedItem.action with:matchedItem];
+            }
+            reply(@{
+                @"ok": @YES,
+                @"matchedAction": matchedItem.action ? NSStringFromSelector(matchedItem.action) : @"",
+                @"windowHandled": windowHandled ? @YES : @NO,
+                @"menuHandled": menuHandled ? @YES : @NO,
+                @"responderDispatched": responderDispatched ? @YES : @NO,
+                @"miniaturizable": ((win.styleMask & NSWindowStyleMaskMiniaturizable) != 0) ? @YES : @NO,
+                @"firstResponder": NSStringFromClass([win.firstResponder class]) ?: @"",
             }, nil);
             return;
         }
