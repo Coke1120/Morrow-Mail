@@ -2,9 +2,11 @@
 
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const baselineDigests = require("./fixtures/rust-parity/baseline-digests.json");
 
 const root = path.join(__dirname, "..");
 const read = file => readFileSync(path.join(root, file), "utf8");
@@ -96,6 +98,12 @@ async function main() {
     api.on(channel, () => {})();
     assert.deepEqual(calls, []);
   }
+
+  const ipcDigest = createHash("sha256")
+    .update(Buffer.from(JSON.stringify({ invoke: rust.invoke, events: rust.events })))
+    .digest("hex");
+  assert.equal(ipcDigest, baselineDigests.smoke.ipc, "ipc output differs from baseline-digests.json smoke.ipc");
+  assert.equal(ipcDigest, baselineDigests.full.ipc, "ipc output differs from baseline-digests.json full.ipc");
 
   console.log(`Rust IPC ABI matches ${invokes.length} invokes, ${events.length} events and ` +
     `${morrow.length}/${aiSetup.length}/${receiptPdf.length} renderer/AI Setup/Receipt PDF methods.`);
