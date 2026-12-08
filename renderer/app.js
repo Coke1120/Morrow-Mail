@@ -18418,6 +18418,7 @@ function syncComposeRecipientRows() {
     bccBtn.setAttribute?.("aria-expanded", String(showBcc));
   }
   window.morrowComposeRecipientMove?.refresh();
+  window.morrowComposeRecipientPaste?.refresh();
 }
 
 function syncComposeActions() {
@@ -33297,6 +33298,12 @@ function wire() {
     call, notify: showStatus, formatDate: value => shownWhen(new Date(value), true),
   });
   wireRecipientSuggest();
+  window.morrowComposeRecipientPaste?.mount({
+    owner: () => $("compose").open && !composeActionsLocked() && !state.composePartialReceipt
+      ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
+    update: syncComposeRecipientRows,
+    notify: setComposeStatus,
+  });
   window.morrowComposeRecipientMove?.mount({
     owner: () => $("compose").open && !composeActionsLocked() && !state.composePartialReceipt
       ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
@@ -33398,7 +33405,7 @@ function wire() {
         else closeDialog("quit-scheduled");
         return;
       }
-      if (dialog.id === "compose-link" || dialog.id === "compose-paste-table" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
+      if (dialog.id === "compose-link" || dialog.id === "compose-paste-table" || dialog.id === "compose-recipient-paste" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
       if (dialog.id === "connect") {
         event.preventDefault();
         dismissConnect();
