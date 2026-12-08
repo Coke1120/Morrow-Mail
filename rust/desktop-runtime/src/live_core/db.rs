@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     fmt::Write as _,
     fs, io,
     path::Path,
@@ -20,12 +19,125 @@ use sha2::{Digest, Sha256};
 
 use crate::zip_directory;
 
-use super::{error_envelope, PlatformEffects, MAIL_DB, TEMPLATES_DB};
+use super::{
+    error_envelope,
+    recipient_index::{self, DbIdentity, RecipientIndex},
+    PlatformEffects, MAIL_DB, TEMPLATES_DB,
+};
 
 const READONLY_BUSY_TIMEOUT_MS: u64 = 2_500;
 const READONLY_CACHE_SIZE_KIB: i64 = -16_384;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const LIST_COUNT_CACHE_CAPACITY: usize = 16;
+pub(crate) const QUERY_INTERRUPTED_CODE: &str = "__query_interrupted__";
+
+pub(crate) fn is_query_interrupted_envelope(value: &Value) -> bool {
+    value["error"]["code"].as_str() == Some(QUERY_INTERRUPTED_CODE)
+}
+
+fn map_db_err(err: rusqlite::Error, code: &str, message: &str) -> Value {
+    if recipient_index::is_interrupted(&err) {
+        error_envelope(QUERY_INTERRUPTED_CODE, "Query interrupted")
+    } else {
+        error_envelope(code, message)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SummaryColumns {
+    pub(crate) has_from_address: bool,
+    pub(crate) has_from_display_name: bool,
+    pub(crate) has_has_body: bool,
+    pub(crate) has_to_json: bool,
+    pub(crate) has_cc_json: bool,
+    pub(crate) has_bcc_json: bool,
+    pub(crate) has_starred: bool,
+    pub(crate) has_is_draft: bool,
+    pub(crate) has_has_attachments: bool,
+}
+
+impl SummaryColumns {
+    pub(crate) fn detect(db: &Connection) -> Self {
+        let mut cols = Self::default();
+        let Ok(mut stmt) = db.prepare_cached("PRAGMA table_info(messages)") else {
+            return cols;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return cols;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(name) = row.get::<_, String>(1) else {
+                continue;
+            };
+            match name.as_str() {
+                "from_address" => cols.has_from_address = true,
+                "from_display_name" => cols.has_from_display_name = true,
+                "has_body" => cols.has_has_body = true,
+                "to_json" => cols.has_to_json = true,
+                "cc_json" => cols.has_cc_json = true,
+                "bcc_json" => cols.has_bcc_json = true,
+                "starred" => cols.has_starred = true,
+                "is_draft" => cols.has_is_draft = true,
+                "has_attachments" => cols.has_has_attachments = true,
+                _ => {}
+            }
+        }
+        cols
+    }
+
+    fn select_exprs(&self) -> String {
+        let from_address = if self.has_from_address {
+            "from_address"
+        } else {
+            "NULL AS from_address"
+        };
+        let from_display_name = if self.has_from_display_name {
+            "from_display_name"
+        } else {
+            "NULL AS from_display_name"
+        };
+        let has_body = if self.has_has_body {
+            "has_body"
+        } else {
+            "0 AS has_body"
+        };
+        let to_json = if self.has_to_json {
+            "to_json"
+        } else {
+            "'[]' AS to_json"
+        };
+        let cc_json = if self.has_cc_json {
+            "cc_json"
+        } else {
+            "'[]' AS cc_json"
+        };
+        let bcc_json = if self.has_bcc_json {
+            "bcc_json"
+        } else {
+            "'[]' AS bcc_json"
+        };
+        let starred = if self.has_starred {
+            "starred"
+        } else {
+            "0 AS starred"
+        };
+        let is_draft = if self.has_is_draft {
+            "is_draft"
+        } else {
+            "0 AS is_draft"
+        };
+        let has_attachments = if self.has_has_attachments {
+            "has_attachments"
+        } else {
+            "0 AS has_attachments"
+        };
+        format!(
+            "id, account_id, folder_path, subject, from_addr, {from_address}, {from_display_name},
+             date_iso, unread, {has_body}, thread_id, snippet, list_sort_ts,
+             {to_json}, {cc_json}, {bcc_json}, {starred}, {is_draft}, {has_attachments}"
+        )
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct FileFingerprint {
@@ -87,8 +199,10 @@ pub(crate) enum ListCountScope {
 pub(crate) struct CachedDb {
     pub(crate) conn: Connection,
     fingerprint: FileFingerprint,
-    data_version: i64,
+    pub(crate) data_version: i64,
     count_cache: Vec<(ListCountScope, i64)>,
+    pub(crate) summary_cols: SummaryColumns,
+    pub(crate) db_identity: Option<DbIdentity>,
 }
 
 impl CachedDb {
@@ -180,11 +294,21 @@ impl DbCache {
             let dv = db
                 .pragma_query_value(None, "data_version", |row| row.get(0))
                 .unwrap_or(0);
+            let (summary_cols, db_identity) = if filename == MAIL_DB {
+                (
+                    SummaryColumns::detect(&db),
+                    recipient_index::read_db_identity(&db, &directory.join(filename)),
+                )
+            } else {
+                (SummaryColumns::default(), None)
+            };
             *slot = Some(CachedDb {
                 conn: db,
                 fingerprint: fp,
                 data_version: dv,
                 count_cache: Vec::new(),
+                summary_cols,
+                db_identity,
             });
         }
         Ok(slot.as_mut().expect("cached database slot populated"))
@@ -622,8 +746,18 @@ pub fn sender_preview(raw: String, address: Option<String>, name: Option<String>
     raw
 }
 
+fn parse_json_array(raw: Option<String>) -> Value {
+    raw.as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_array)
+        .unwrap_or_else(|| json!([]))
+}
+
 fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     let from = sender_preview(row.get(4)?, row.get(5)?, row.get(6)?);
+    let to = parse_json_array(row.get::<_, Option<String>>(13)?);
+    let cc = parse_json_array(row.get::<_, Option<String>>(14)?);
+    let bcc = parse_json_array(row.get::<_, Option<String>>(15)?);
     Ok(json!({
         "id": row.get::<_, String>(0)?,
         "accountId": row.get::<_, String>(1)?,
@@ -636,6 +770,12 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "threadId": row.get::<_, Option<String>>(10)?,
         "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
         "listSortTs": row.get::<_, i64>(12)?,
+        "to": to,
+        "cc": cc,
+        "bcc": bcc,
+        "isStarred": row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
+        "isDraft": row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0,
+        "hasAttachments": row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0,
     }))
 }
 
@@ -644,15 +784,23 @@ pub fn read_full_email(
     account_id: Option<&str>,
     email_id: &str,
 ) -> Result<Option<Value>, Value> {
+    let cols = SummaryColumns::detect(db);
+    let starred_expr = if cols.has_starred {
+        "starred"
+    } else {
+        "0 AS starred"
+    };
+    let full_sql = format!(
+        "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                date_iso, unread, has_body, body_complete, body_warning, thread_id, snippet,
+                list_sort_ts, text_body, html_body, to_json, cc_json, bcc_json,
+                attachments_json, is_draft, draft_pending, rfc_message_id, in_reply_to,
+                {starred_expr}
+         FROM main.messages
+         WHERE id COLLATE BINARY = ?1 AND (?2 IS NULL OR account_id COLLATE BINARY = ?2)"
+    );
     let mut stmt = db
-        .prepare_cached(
-            "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                    date_iso, unread, has_body, body_complete, body_warning, thread_id, snippet,
-                    list_sort_ts, text_body, html_body, to_json, cc_json, bcc_json,
-                    attachments_json, is_draft, draft_pending, rfc_message_id, in_reply_to
-             FROM main.messages
-             WHERE id COLLATE BINARY = ?1 AND (?2 IS NULL OR account_id COLLATE BINARY = ?2)",
-        )
+        .prepare_cached(&full_sql)
         .map_err(|_| error_envelope("mail_db", "Message query failed."))?;
     let mut rows = stmt
         .query(params![email_id, account_id])
@@ -671,15 +819,12 @@ pub fn read_full_email(
     let html_body: Option<String> = row.get(16).unwrap_or(None);
     let attachments_json: String = row.get(20).unwrap_or_else(|_| "[]".into());
     let attachments: Value = serde_json::from_str(&attachments_json).unwrap_or_else(|_| json!([]));
-    let to: Value = serde_json::from_str(&row.get::<_, String>(17).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|_| json!([]));
-    let cc: Value = serde_json::from_str(&row.get::<_, String>(18).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|_| json!([]));
-    let bcc: Value =
-        serde_json::from_str(&row.get::<_, String>(19).unwrap_or_else(|_| "[]".into()))
-            .unwrap_or_else(|_| json!([]));
+    let to = parse_json_array(row.get::<_, Option<String>>(17).unwrap_or(None));
+    let cc = parse_json_array(row.get::<_, Option<String>>(18).unwrap_or(None));
+    let bcc = parse_json_array(row.get::<_, Option<String>>(19).unwrap_or(None));
     let is_draft = row.get::<_, i64>(21).unwrap_or(0) != 0;
     let draft_pending = row.get::<_, i64>(22).unwrap_or(0) != 0;
+    let is_starred = row.get::<_, Option<i64>>(25).unwrap_or(None).unwrap_or(0) != 0;
     let mut revision = String::with_capacity(64);
     for byte in Sha256::digest(format!(
         "{}:{}:{}",
@@ -699,6 +844,7 @@ pub fn read_full_email(
         "fromDisplayName": from_name,
         "date": row.get::<_, String>(7).unwrap_or_default(),
         "unread": row.get::<_, i64>(8).unwrap_or(0) != 0,
+        "isStarred": is_starred,
         "hasBody": row.get::<_, i64>(9).unwrap_or(0) != 0,
         "bodyComplete": row.get::<_, i64>(10).unwrap_or(0) != 0,
         "bodyWarning": row.get::<_, Option<String>>(11).unwrap_or(None).unwrap_or_default(),
@@ -726,14 +872,15 @@ pub fn read_thread(
     account_id: &str,
     thread_id: &str,
 ) -> Result<Vec<Value>, Value> {
+    let select_cols = SummaryColumns::detect(db).select_exprs();
+    let thread_sql = format!(
+        "SELECT {select_cols}
+         FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1 AND thread_id COLLATE BINARY = ?2
+         ORDER BY list_sort_ts ASC, id COLLATE BINARY ASC"
+    );
     let mut stmt = db
-        .prepare_cached(
-            "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                    date_iso, unread, has_body, thread_id, snippet, list_sort_ts
-             FROM main.messages
-             WHERE account_id COLLATE BINARY = ?1 AND thread_id COLLATE BINARY = ?2
-             ORDER BY list_sort_ts ASC, id COLLATE BINARY ASC",
-        )
+        .prepare_cached(&thread_sql)
         .map_err(|_| error_envelope("mail_db", "Thread query failed."))?;
     let rows = stmt
         .query_map(params![account_id, thread_id], map_summary_row)
@@ -1202,6 +1349,7 @@ pub fn handle_list_from_cache(
     payload: &Value,
 ) -> Result<Value, Value> {
     let db = open_mail_db(effects, directory)?;
+    let summary_cols = SummaryColumns::detect(&db);
     let mut cache = CachedDb {
         conn: db,
         fingerprint: FileFingerprint {
@@ -1216,6 +1364,8 @@ pub fn handle_list_from_cache(
         },
         data_version: 0,
         count_cache: Vec::new(),
+        summary_cols,
+        db_identity: None,
     };
     handle_list_from_cache_with_db(&mut cache, payload)
 }
@@ -1271,6 +1421,8 @@ pub(crate) fn handle_list_from_cache_with_db(
         "DESC"
     };
 
+    let select_cols = cached.summary_cols.select_exprs();
+
     if query.folder_key.as_deref() == Some("primary") {
         let pairs: Vec<(String, String)> = match query.mailboxes {
             Some(boxes) => boxes
@@ -1283,13 +1435,13 @@ pub(crate) fn handle_list_from_cache_with_db(
                 .prepare_cached(
                     "SELECT account_id, path FROM main.folders WHERE well_known = 'inbox'",
                 )
-                .map_err(|_| error_envelope("mail_db", "Folders query failed."))?
+                .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .map_err(|_| error_envelope("mail_db", "Folders query failed."))?
+                .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|_| error_envelope("mail_db", "Folders query failed."))?,
+                .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?,
         };
         if pairs.is_empty() {
             return Ok(
@@ -1318,9 +1470,9 @@ pub(crate) fn handle_list_from_cache_with_db(
                 let computed: i64 = cached
                     .conn
                     .prepare_cached(&count_sql)
-                    .map_err(|_| error_envelope("mail_db", "Message count failed."))?
+                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
                     .query_row([&boxes_json], |row| row.get(0))
-                    .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
                 cached.insert_count(scope, computed);
                 computed
             }
@@ -1329,15 +1481,14 @@ pub(crate) fn handle_list_from_cache_with_db(
             let computed: i64 = cached
                 .conn
                 .prepare_cached(&count_sql)
-                .map_err(|_| error_envelope("mail_db", "Message count failed."))?
+                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
                 .query_row([&boxes_json], |row| row.get(0))
-                .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
             cached.insert_count(scope, computed);
             computed
         };
         let list_sql = format!(
-            "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                    date_iso, unread, has_body, thread_id, snippet, list_sort_ts
+            "SELECT {select_cols}
              FROM main.messages WHERE {scope_sql}
              ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
              LIMIT ?2 OFFSET ?3"
@@ -1345,15 +1496,15 @@ pub(crate) fn handle_list_from_cache_with_db(
         let mut stmt = cached
             .conn
             .prepare_cached(&list_sql)
-            .map_err(|_| error_envelope("mail_db", "Message list query failed."))?;
+            .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
         let emails = stmt
             .query_map(
                 params![boxes_json, i64::from(query.limit), i64::from(query.offset)],
                 map_summary_row,
             )
-            .map_err(|_| error_envelope("mail_db", "Message list query failed."))?
+            .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| error_envelope("mail_db", "Message list query failed."))?;
+            .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
         let has_more = i64::from(query.offset) + (emails.len() as i64) < total;
         return Ok(json!({
             "emails": emails,
@@ -1378,9 +1529,9 @@ pub(crate) fn handle_list_from_cache_with_db(
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2)",
         )
-        .map_err(|_| error_envelope("mail_db", "Folders query failed."))?
+        .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?
         .query_row(params![account_id, folder_id], |row| row.get(0))
-        .unwrap_or(false);
+        .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?;
     if !known {
         return Err(error_envelope("unknown_folder", "Unknown synthetic folder"));
     }
@@ -1403,9 +1554,9 @@ pub(crate) fn handle_list_from_cache_with_db(
             let computed: i64 = cached
                 .conn
                 .prepare_cached(&count_sql)
-                .map_err(|_| error_envelope("mail_db", "Message count failed."))?
+                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
                 .query_row(params![account_id, folder_id], |row| row.get(0))
-                .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
             cached.insert_count(scope, computed);
             computed
         }
@@ -1417,16 +1568,15 @@ pub(crate) fn handle_list_from_cache_with_db(
         let computed: i64 = cached
             .conn
             .prepare_cached(&count_sql)
-            .map_err(|_| error_envelope("mail_db", "Message count failed."))?
+            .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
             .query_row(params![account_id, folder_id], |row| row.get(0))
-            .map_err(|_| error_envelope("mail_db", "Message count failed."))?;
+            .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
         cached.insert_count(scope, computed);
         computed
     };
 
     let list_sql = format!(
-        "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                date_iso, unread, has_body, thread_id, snippet, list_sort_ts
+        "SELECT {select_cols}
          FROM main.messages
          WHERE account_id COLLATE BINARY = ?1 AND folder_path COLLATE BINARY = ?2{unread_clause}
          ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
@@ -1435,7 +1585,7 @@ pub(crate) fn handle_list_from_cache_with_db(
     let mut stmt = cached
         .conn
         .prepare_cached(&list_sql)
-        .map_err(|_| error_envelope("mail_db", "Message list query failed."))?;
+        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
     let emails = stmt
         .query_map(
             params![
@@ -1446,9 +1596,9 @@ pub(crate) fn handle_list_from_cache_with_db(
             ],
             map_summary_row,
         )
-        .map_err(|_| error_envelope("mail_db", "Message list query failed."))?
+        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| error_envelope("mail_db", "Message list query failed."))?;
+        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
     let has_more = i64::from(query.offset) + (emails.len() as i64) < total;
     Ok(json!({
         "emails": emails,
@@ -1493,9 +1643,9 @@ pub(crate) fn handle_search_with_db(db: &Connection, payload: &Value) -> Result<
             .prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM main.accounts WHERE id COLLATE BINARY = ?1)",
             )
-            .map_err(|_| error_envelope("mail_db", "Search scope query failed."))?
+            .map_err(|err| map_db_err(err, "mail_db", "Search scope query failed."))?
             .query_row([account_id], |row| row.get(0))
-            .unwrap_or(false);
+            .map_err(|err| map_db_err(err, "mail_db", "Search scope query failed."))?;
         if !exists {
             return Err(error_envelope(
                 "search_scope",
@@ -1514,9 +1664,9 @@ pub(crate) fn handle_search_with_db(db: &Connection, payload: &Value) -> Result<
             .prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2)",
             )
-            .map_err(|_| error_envelope("mail_db", "Search scope query failed."))?
+            .map_err(|err| map_db_err(err, "mail_db", "Search scope query failed."))?
             .query_row(params![account_id, folder_id], |row| row.get(0))
-            .unwrap_or(false);
+            .map_err(|err| map_db_err(err, "mail_db", "Search scope query failed."))?;
         if !exists {
             return Err(error_envelope(
                 "search_scope",
@@ -1553,48 +1703,51 @@ pub(crate) fn handle_search_with_db(db: &Connection, payload: &Value) -> Result<
         timeline: req.timeline,
         limit: req.limit,
     };
+    let select_cols = SummaryColumns::detect(db).select_exprs();
     let tx = db
         .unchecked_transaction()
-        .map_err(|_| error_envelope("mail_db", "Search snapshot failed."))?;
+        .map_err(|err| map_db_err(err, "mail_db", "Search snapshot failed."))?;
     let count = |sql: &str, bindings: &[morrow_sqlite_fts::Value]| {
         tx.query_row(sql, params_from_iter(bindings), |row| {
             row.get::<_, i64>(0).map(|n| n as u64)
         })
     };
     let Some(planned) = build_query(&options, count)
-        .map_err(|_| error_envelope("search_index", "Search index query failed."))?
+        .map_err(|err| map_db_err(err, "search_index", "Search index query failed."))?
     else {
         return Ok(json!([]));
     };
     let ids = {
         let mut id_stmt = tx
             .prepare_cached(&planned.sql)
-            .map_err(|_| error_envelope("search_index", "Search query failed."))?;
+            .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?;
         let collected = id_stmt
             .query_map(params_from_iter(&planned.bindings), |row| {
                 row.get::<_, String>(0)
             })
-            .map_err(|_| error_envelope("search_index", "Search query failed."))?
+            .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| error_envelope("search_index", "Search query failed."))?;
+            .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?;
         collected
     };
     if ids.is_empty() {
         return Ok(json!([]));
     }
 
+    let search_row_sql =
+        format!("SELECT {select_cols} FROM main.messages WHERE id COLLATE BINARY = ?1");
     let rows = {
         let mut row_stmt = tx
-            .prepare_cached(
-                "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                        date_iso, unread, has_body, thread_id, snippet, list_sort_ts
-                 FROM main.messages WHERE id COLLATE BINARY = ?1",
-            )
-            .map_err(|_| error_envelope("mail_db", "Search projection failed."))?;
+            .prepare_cached(&search_row_sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Search projection failed."))?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Ok(item) = row_stmt.query_row([&id], map_summary_row) {
-                out.push(item);
+            match row_stmt.query_row([&id], map_summary_row) {
+                Ok(item) => out.push(item),
+                Err(err) if recipient_index::is_interrupted(&err) => {
+                    return Err(map_db_err(err, "mail_db", "Search projection failed."));
+                }
+                Err(_) => {}
             }
         }
         out
@@ -1741,36 +1894,24 @@ pub(crate) fn handle_search_sender_with_db(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("invalid_sender", "Choose a sender address."))?
         .to_lowercase();
+    let select_cols = SummaryColumns::detect(db).select_exprs();
+    let sender_sql = format!(
+        "SELECT {select_cols}
+         FROM main.messages
+         WHERE lower(COALESCE(NULLIF(from_address, ''), from_addr, '')) LIKE ?1
+         ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC
+         LIMIT 50"
+    );
     let mut stmt = db
-        .prepare_cached(
-            "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                    date_iso, unread, has_body, thread_id, snippet, list_sort_ts
-             FROM main.messages
-             WHERE lower(COALESCE(NULLIF(from_address, ''), from_addr, '')) LIKE ?1
-             ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC
-             LIMIT 50",
-        )
-        .map_err(|_| error_envelope("mail_db", "Sender history query failed."))?;
+        .prepare_cached(&sender_sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history query failed."))?;
     let pattern = format!("%{address}%");
     let rows = stmt
         .query_map([pattern], map_summary_row)
-        .map_err(|_| error_envelope("mail_db", "Sender history query failed."))?
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history query failed."))?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| error_envelope("mail_db", "Sender history query failed."))?;
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history query failed."))?;
     Ok(json!({ "rows": rows, "accounts": [], "resume": Value::Null }))
-}
-
-fn escape_like_pattern(needle: &str) -> String {
-    let mut out = String::with_capacity(needle.len() + 2);
-    out.push('%');
-    for ch in needle.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('%');
-    out
 }
 
 pub fn handle_suggest_recipients(
@@ -1786,73 +1927,25 @@ pub(crate) fn handle_suggest_recipients_with_db(
     db: &Connection,
     payload: &Value,
 ) -> Result<Value, Value> {
-    let needle = payload["query"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
-    let mut suggestions = Vec::new();
-    let mut seen = HashSet::new();
-    if needle.is_empty() {
-        let mut stmt = db
-            .prepare_cached(
-                "SELECT COALESCE(NULLIF(from_address, ''), from_addr, ''), from_display_name
-                 FROM main.messages
-                 WHERE COALESCE(NULLIF(from_address, ''), from_addr, '') <> ''
-                 ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC
-                 LIMIT 2000",
-            )
-            .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })
-            .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
-        for (addr, name) in rows.flatten() {
-            let addr_lower = addr.to_lowercase();
-            if seen.insert(addr_lower) {
-                suggestions.push(json!({
-                    "address": addr,
-                    "name": name.unwrap_or_default(),
-                }));
-            }
-            if suggestions.len() >= 20 {
-                break;
-            }
-        }
-    } else {
-        let pattern = escape_like_pattern(&needle);
-        let mut stmt = db
-            .prepare_cached(
-                "SELECT COALESCE(NULLIF(from_address, ''), from_addr, ''), from_display_name
-                 FROM main.messages
-                 WHERE COALESCE(NULLIF(from_address, ''), from_addr, '') <> ''
-                   AND (
-                     lower(COALESCE(NULLIF(from_address, ''), from_addr, '')) LIKE ?1 ESCAPE '\\'
-                     OR lower(COALESCE(from_display_name, '')) LIKE ?1 ESCAPE '\\'
-                   )
-                 ORDER BY +list_sort_ts DESC, +id COLLATE BINARY DESC
-                 LIMIT 2000",
-            )
-            .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
-        let rows = stmt
-            .query_map([&pattern], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })
-            .map_err(|_| error_envelope("mail_db", "Recipient suggestion query failed."))?;
-        for (addr, name) in rows.flatten() {
-            let addr_lower = addr.to_lowercase();
-            if seen.insert(addr_lower) {
-                suggestions.push(json!({
-                    "address": addr,
-                    "name": name.unwrap_or_default(),
-                }));
-            }
-            if suggestions.len() >= 20 {
-                break;
-            }
-        }
-    }
+    let mut index = RecipientIndex::default();
+    let dv = db
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .unwrap_or(0);
+    handle_suggest_recipients_with_index(db, None, dv, &mut index, payload)
+}
+
+pub(crate) fn handle_suggest_recipients_with_index(
+    db: &Connection,
+    db_identity: Option<DbIdentity>,
+    data_version: i64,
+    index: &mut RecipientIndex,
+    payload: &Value,
+) -> Result<Value, Value> {
+    index
+        .sync(db, db_identity, data_version)
+        .map_err(|err| map_db_err(err, "mail_db", "Recipient suggestion query failed."))?;
+    let raw_query = payload["query"].as_str().unwrap_or_default();
+    let suggestions = index.query(raw_query);
     Ok(json!({ "suggestions": suggestions }))
 }
 

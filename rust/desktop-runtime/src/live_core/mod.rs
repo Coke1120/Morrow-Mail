@@ -2,6 +2,7 @@ pub mod async_ipc;
 pub mod db;
 pub mod handlers;
 pub mod html;
+pub mod recipient_index;
 pub mod updater;
 
 use std::{
@@ -25,7 +26,7 @@ use morrow_secrets_store::{
     MemoryStore, SecretKey, SecretStore, StoreError, StoreErrorKind, VaultRecord, MEMORY_SERVICE,
 };
 use morrow_updater_policy::quiescence;
-use rusqlite::Connection;
+use rusqlite::{Connection, InterruptHandle};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -266,6 +267,78 @@ pub(crate) struct LiveState {
     pub(crate) last_link_notice: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryLane {
+    List,
+    Search,
+    SearchSender,
+    SuggestRecipients,
+}
+
+#[derive(Default)]
+struct QueryInterruptSlot {
+    generation: AtomicU64,
+    active: Mutex<Option<(u64, InterruptHandle)>>,
+}
+
+#[derive(Default)]
+pub(crate) struct QueryInterrupts {
+    list: QueryInterruptSlot,
+    search: QueryInterruptSlot,
+    search_sender: QueryInterruptSlot,
+    suggest_recipients: QueryInterruptSlot,
+}
+
+impl QueryInterrupts {
+    fn slot(&self, lane: QueryLane) -> &QueryInterruptSlot {
+        match lane {
+            QueryLane::List => &self.list,
+            QueryLane::Search => &self.search,
+            QueryLane::SearchSender => &self.search_sender,
+            QueryLane::SuggestRecipients => &self.suggest_recipients,
+        }
+    }
+
+    pub(crate) fn begin(&self, lane: QueryLane) -> u64 {
+        let slot = self.slot(lane);
+        let gen = slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let guard = match slot.active.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((active_gen, handle)) = guard.as_ref() {
+            if *active_gen < gen {
+                handle.interrupt();
+            }
+        }
+        gen
+    }
+
+    pub(crate) fn is_stale(&self, lane: QueryLane, gen: u64) -> bool {
+        self.slot(lane).generation.load(Ordering::SeqCst) != gen
+    }
+}
+
+struct ActiveQueryGuard<'a> {
+    slot: &'a QueryInterruptSlot,
+    gen: u64,
+}
+
+impl Drop for ActiveQueryGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = match self.slot.active.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard
+            .as_ref()
+            .is_some_and(|(active_gen, _)| *active_gen == self.gen)
+        {
+            *guard = None;
+        }
+    }
+}
+
 pub struct LiveCore<E: PlatformEffects> {
     pub directory: PathBuf,
     pub effects: Arc<Mutex<E>>,
@@ -273,6 +346,8 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) state: Arc<Mutex<LiveState>>,
     pub(crate) debug_lines: Arc<Mutex<Vec<Value>>>,
     pub(crate) db_cache: Arc<Mutex<db::DbCache>>,
+    pub(crate) recipient_index: Arc<Mutex<recipient_index::RecipientIndex>>,
+    pub(crate) query_interrupts: Arc<QueryInterrupts>,
     pub(crate) active_spokes: Arc<AtomicUsize>,
     pub(crate) event_wake: Arc<Mutex<Option<EventWakeFn>>>,
 }
@@ -286,6 +361,8 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             state: Arc::clone(&self.state),
             debug_lines: Arc::clone(&self.debug_lines),
             db_cache: Arc::clone(&self.db_cache),
+            recipient_index: Arc::clone(&self.recipient_index),
+            query_interrupts: Arc::clone(&self.query_interrupts),
             active_spokes: Arc::clone(&self.active_spokes),
             event_wake: Arc::clone(&self.event_wake),
         }
@@ -348,6 +425,8 @@ impl<E: PlatformEffects> LiveCore<E> {
             })),
             debug_lines: Arc::new(Mutex::new(Vec::new())),
             db_cache: Arc::new(Mutex::new(db::DbCache::default())),
+            recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
+            query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             event_wake: Arc::new(Mutex::new(None)),
         };
@@ -419,6 +498,70 @@ impl<E: PlatformEffects> LiveCore<E> {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
         cache.with_mail_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+    }
+
+    pub(crate) fn begin_cancellable_query(&self, lane: QueryLane) -> u64 {
+        self.query_interrupts.begin(lane)
+    }
+
+    pub(crate) fn with_cancellable_mail_db(
+        &self,
+        lane: QueryLane,
+        gen: u64,
+        on_interrupt: impl FnOnce() -> Value,
+        f: impl FnOnce(&mut db::CachedDb) -> Result<Value, Value>,
+    ) -> Result<Value, Value> {
+        if self.query_interrupts.is_stale(lane, gen) {
+            return Ok(on_interrupt());
+        }
+        let mut cache = match self.db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.query_interrupts.is_stale(lane, gen) {
+            return Ok(on_interrupt());
+        }
+        let open_file = |dir: &Path, name: &str| {
+            self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+        };
+        cache.with_mail_db_shared(&open_file, &self.active_spokes, &self.directory, |cached| {
+            if self.query_interrupts.is_stale(lane, gen) {
+                return Ok(on_interrupt());
+            }
+            let slot = self.query_interrupts.slot(lane);
+            let handle = cached.conn.get_interrupt_handle();
+            {
+                let mut guard = match slot.active.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *guard = Some((gen, handle));
+            }
+            let _active_guard = ActiveQueryGuard { slot, gen };
+            let res = f(cached);
+            drop(_active_guard);
+            if self.query_interrupts.is_stale(lane, gen) {
+                // Drain any late sqlite3_interrupt flag that landed after the statement stepped
+                // so the shared cached connection starts clean for the next query.
+                let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
+                return Ok(on_interrupt());
+            }
+            match res {
+                Err(err) if db::is_query_interrupted_envelope(&err) => Ok(on_interrupt()),
+                other => other,
+            }
+        })
+    }
+
+    pub(crate) fn with_recipient_index<R>(
+        &self,
+        f: impl FnOnce(&mut recipient_index::RecipientIndex) -> R,
+    ) -> R {
+        let mut guard = match self.recipient_index.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        f(&mut guard)
     }
 
     pub(crate) fn with_optional_mail_db<T>(

@@ -21,7 +21,8 @@ use crate::{mail_list_table, private_checklist, settings};
 
 use super::{
     async_ipc::ActiveSpokeGuard, db, resolve_local_link_for_dir, ClipboardOutput, LiveCore,
-    PlatformEffects, SummaryPlan, CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    PlatformEffects, QueryLane, SummaryPlan, CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE,
+    SETTINGS_FILE,
 };
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
@@ -291,9 +292,25 @@ fn reply_compose<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload:
     }
     match channel {
         "mail:suggestRecipients" => {
-            let res = core.with_mail_db(|cached| {
-                db::handle_suggest_recipients_with_db(&cached.conn, payload)
-            });
+            let gen = core.begin_cancellable_query(QueryLane::SuggestRecipients);
+            let res = core.with_cancellable_mail_db(
+                QueryLane::SuggestRecipients,
+                gen,
+                || json!({ "suggestions": [], "interrupted": true }),
+                |cached| {
+                    let db_identity = cached.db_identity.clone();
+                    let data_version = cached.data_version;
+                    core.with_recipient_index(|index| {
+                        db::handle_suggest_recipients_with_index(
+                            &cached.conn,
+                            db_identity,
+                            data_version,
+                            index,
+                            payload,
+                        )
+                    })
+                },
+            );
             core.wrap_result(res)
         }
         "compose:translateSelection" => handle_compose_translate_selection(core, payload),
@@ -446,12 +463,31 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.wrap_result(res)
         }
         "mail:listFromCache" => {
-            let res =
-                core.with_mail_db(|cached| db::handle_list_from_cache_with_db(cached, payload));
+            let gen = core.begin_cancellable_query(QueryLane::List);
+            let res = core.with_cancellable_mail_db(
+                QueryLane::List,
+                gen,
+                || {
+                    json!({
+                        "emails": [],
+                        "total": 0,
+                        "initialSyncDone": true,
+                        "hasMoreInCache": false,
+                        "interrupted": true,
+                    })
+                },
+                |cached| db::handle_list_from_cache_with_db(cached, payload),
+            );
             core.wrap_result(res)
         }
         "mail:searchLocal" | "mail:search" => {
-            let res = core.with_mail_db(|cached| db::handle_search_with_db(&cached.conn, payload));
+            let gen = core.begin_cancellable_query(QueryLane::Search);
+            let res = core.with_cancellable_mail_db(
+                QueryLane::Search,
+                gen,
+                || json!([]),
+                |cached| db::handle_search_with_db(&cached.conn, payload),
+            );
             core.wrap_result(res)
         }
         "mail:openEmail" => {
@@ -477,14 +513,35 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.wrap_result(res)
         }
         "mail:searchSender" => {
-            let res =
-                core.with_mail_db(|cached| db::handle_search_sender_with_db(&cached.conn, payload));
+            let gen = core.begin_cancellable_query(QueryLane::SearchSender);
+            let res = core.with_cancellable_mail_db(
+                QueryLane::SearchSender,
+                gen,
+                || json!({ "rows": [], "accounts": [], "resume": Value::Null, "interrupted": true }),
+                |cached| db::handle_search_sender_with_db(&cached.conn, payload),
+            );
             core.wrap_result(res)
         }
         "mail:suggestRecipients" => {
-            let res = core.with_mail_db(|cached| {
-                db::handle_suggest_recipients_with_db(&cached.conn, payload)
-            });
+            let gen = core.begin_cancellable_query(QueryLane::SuggestRecipients);
+            let res = core.with_cancellable_mail_db(
+                QueryLane::SuggestRecipients,
+                gen,
+                || json!({ "suggestions": [], "interrupted": true }),
+                |cached| {
+                    let db_identity = cached.db_identity.clone();
+                    let data_version = cached.data_version;
+                    core.with_recipient_index(|index| {
+                        db::handle_suggest_recipients_with_index(
+                            &cached.conn,
+                            db_identity,
+                            data_version,
+                            index,
+                            payload,
+                        )
+                    })
+                },
+            );
             core.wrap_result(res)
         }
         "mail:listSnoozed" => spoke_or(core, Window::Main, channel, payload, |core| {
@@ -579,6 +636,87 @@ pub(super) fn spoke_or<E: PlatformEffects>(
 
 pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
 
+fn spoke_requires_db_cache_release(channel: &str) -> bool {
+    matches!(
+        channel,
+        // mailbox_state (all write mail.sqlite)
+        "mail:markRead"
+            | "mail:markReadBatch"
+            | "mail:toggleStar"
+            | "mail:toggleStarBatch"
+            | "mail:archive"
+            | "mail:archiveBatch"
+            | "mail:threadArchive"
+            | "mail:delete"
+            | "mail:deleteBatch"
+            | "mail:threadTrash"
+            | "mail:moveToFolder"
+            | "mail:undoRemoval"
+            | "mail:snoozeThread"
+            | "mail:unsnoozeThread"
+            // mail_engine writes
+            | "mail:addAccount"
+            | "mail:connectImapSmtp"
+            | "mail:removeAccount"
+            | "mail:setAccountLabel"
+            | "mail:listFromNetwork"
+            | "mail:send"
+            | "mail:migrateGmail"
+            | "mail:importGoogleOauth"
+            | "mail:clearGoogleOauth"
+            | "mail:grantOrganize"
+            | "mail:grantRules"
+            | "mail:grantVacation"
+            // compose_reply writes
+            | "mail:upsertDraft"
+            | "mail:scheduleSend"
+            | "mail:cancelScheduled"
+            | "mail:editScheduled"
+            | "mail:restoreScheduled"
+            | "mail:dsnRedraft"
+            | "mail:saveTemplate"
+            | "mail:deleteTemplate"
+            | "mail:upsertSignature"
+            | "mail:deleteSignature"
+            | "mail:stageForwardOriginals"
+            | "mail:reviewForwardOriginals"
+            | "mail:prepareDraft"
+            | "mail:prepareForward"
+            // mailbox_transfer writes
+            | "mail:createProviderFolder"
+            | "mail:renameProviderFolder"
+            | "mail:deleteProviderFolder"
+            | "mail:moveProviderFolder"
+            | "mail:moveFolder"
+            | "mail:moveProviderMessage"
+            | "mail:modifyMessageLabels"
+            | "mail:crossMailboxCopy"
+            | "mail:crossMailboxMove"
+            | "mail:folderManagement"
+            // mbox_archive writes
+            | "mail:mboxStart"
+            | "mail:mboxCancel"
+            | "mail:mboxDiscard"
+            | "mail:manageLocalFolder"
+            | "mail:moveLocalMessage"
+            | "mail:transferToLocal"
+            // attachment_store writes
+            | "mail:uploadAttachment"
+            | "mail:downloadAttachment"
+            | "mail:fetchAttachmentBytes"
+            | "mail:downloadAttachmentsZip"
+            // mail_rules writes
+            | "mail:saveInboxRule"
+            | "mail:deleteInboxRule"
+            // mail_protocol_parse
+            | "mail:unsubscribe"
+            // timeline_ai_core writes
+            | "timeline:generate"
+            | "timeline:delete"
+            | "timeline:download"
+    )
+}
+
 fn dispatch_spoke<E: PlatformEffects>(
     core: &LiveCore<E>,
     window: Window,
@@ -586,7 +724,10 @@ fn dispatch_spoke<E: PlatformEffects>(
     payload: &Value,
 ) -> Option<Value> {
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
-    core.close_cached_db();
+    let release_cache = spoke_requires_db_cache_release(channel);
+    if release_cache {
+        core.close_cached_db();
+    }
     let mut host = CoreSpokeHost::new(core, window);
     let dispatches: [SpokeDispatch; 13] = [
         morrow_mbox_archive::ipc::dispatch,
@@ -604,7 +745,9 @@ fn dispatch_spoke<E: PlatformEffects>(
         morrow_bot_server::ipc::dispatch,
     ];
     let reply = dispatch_spoke_with(&mut host, &dispatches, channel, payload);
-    core.close_cached_db();
+    if release_cache {
+        core.close_cached_db();
+    }
     reply
 }
 
