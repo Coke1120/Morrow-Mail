@@ -38,6 +38,8 @@ const syntax = [
   "scripts/check-mail-selection.js",
   "scripts/check-mail-selection-browser.js",
   "scripts/check-folder-chips.js",
+  "shared/favorite-folders.js",
+  "scripts/check-favorite-folders.js",
   "scripts/check-send-previews.js",
   "scripts/check-send-previews-browser.js",
   "scripts/check-reply-history.js",
