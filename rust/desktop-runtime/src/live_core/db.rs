@@ -1970,7 +1970,12 @@ pub(crate) fn handle_list_from_cache_with_db(
 
     let where_sql = where_parts.join(" AND ");
     let limit_usize = query.limit as usize;
-    let has_expensive_filter = list_filter_raw.is_some() || query.exact_recipient.is_some();
+    let has_exact_recipient = query
+        .exact_recipient
+        .as_ref()
+        .and_then(|exact| exact.address.as_deref())
+        .is_some_and(|addr| !addr.trim().is_empty());
+    let has_expensive_filter = list_filter_raw.is_some() || has_exact_recipient;
     let can_reuse_total = query.offset > 0
         && (query.known_total.is_some_and(|n| n >= 0)
             || cached.lookup_count(&count_scope).is_some());
@@ -2321,7 +2326,7 @@ fn handle_search_inner(
             None
         };
         let mut out = Vec::with_capacity(ids.len());
-        for id in ids.iter().take(100) {
+        for (idx, id) in ids.iter().enumerate() {
             let item_res = row_stmt.query_row([id], |row| {
                 let mut item = map_summary_row(row)?;
                 let body_complete = row.get::<_, Option<i64>>(19)?.unwrap_or(1) != 0;
@@ -2332,21 +2337,23 @@ fn handle_search_inner(
             });
             match item_res {
                 Ok(mut item) => {
-                    if let Some(ref mut dstmt) = doc_stmt {
-                        if let Ok(Some((subj, sender, body))) = dstmt
-                            .query_row([id], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                ))
-                            })
-                            .optional()
-                        {
-                            if let Some(preview) =
-                                build_fts_doc_preview(&subj, &sender, &body, &needle_refs)
+                    if idx < 100 {
+                        if let Some(ref mut dstmt) = doc_stmt {
+                            if let Ok(Some((subj, sender, body))) = dstmt
+                                .query_row([id], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                    ))
+                                })
+                                .optional()
                             {
-                                item["searchPreview"] = preview;
+                                if let Some(preview) =
+                                    build_fts_doc_preview(&subj, &sender, &body, &needle_refs)
+                                {
+                                    item["searchPreview"] = preview;
+                                }
                             }
                         }
                     }

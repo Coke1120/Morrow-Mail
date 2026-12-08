@@ -297,24 +297,28 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 pub(crate) fn strip_html_to_text(html: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut out = String::with_capacity(html.len().min(4096));
     let mut in_tag = false;
     let mut tag_name = String::new();
     let mut collecting_tag_name = false;
     let mut skip_depth: usize = 0;
     let mut last_space = true;
+    let mut char_count: usize = 0;
 
-    let push_space = |out: &mut String, last_space: &mut bool| {
-        if !*last_space && out.chars().count() < max_chars {
+    let push_space = |out: &mut String, last_space: &mut bool, char_count: &mut usize| {
+        if !*last_space && *char_count < max_chars {
             out.push(' ');
+            *char_count += 1;
             *last_space = true;
         }
     };
 
-    let chars: Vec<char> = html.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
+    while let Some(ch) = html[i..].chars().next() {
+        let step = ch.len_utf8();
         if in_tag {
             if ch == '>' {
                 let lower = tag_name.to_ascii_lowercase();
@@ -326,7 +330,10 @@ pub(crate) fn strip_html_to_text(html: &str, max_chars: usize) -> String {
                 in_tag = false;
                 collecting_tag_name = false;
                 tag_name.clear();
-                push_space(&mut out, &mut last_space);
+                push_space(&mut out, &mut last_space, &mut char_count);
+                if char_count >= max_chars {
+                    break;
+                }
             } else if collecting_tag_name {
                 if ch.is_ascii_whitespace() {
                     collecting_tag_name = false;
@@ -334,46 +341,56 @@ pub(crate) fn strip_html_to_text(html: &str, max_chars: usize) -> String {
                     tag_name.push(ch);
                 }
             }
-            i += 1;
+            i += step;
             continue;
         }
         if ch == '<' {
             in_tag = true;
             collecting_tag_name = true;
             tag_name.clear();
-            i += 1;
+            i += step;
             continue;
         }
         if skip_depth > 0 {
-            i += 1;
+            i += step;
             continue;
         }
         if ch == '&' {
-            let rest: String = chars[i..chars.len().min(i + 10)].iter().collect();
-            if let Some((entity_len, decoded)) = decode_common_entity(&rest) {
+            if let Some((entity_bytes, decoded)) = decode_common_entity(&html[i..]) {
                 if decoded == ' ' {
-                    push_space(&mut out, &mut last_space);
+                    push_space(&mut out, &mut last_space, &mut char_count);
                 } else {
+                    if char_count >= max_chars {
+                        break;
+                    }
                     out.push(decoded);
+                    char_count += 1;
                     last_space = false;
                 }
-                i += entity_len;
-                if out.chars().count() >= max_chars {
+                i += entity_bytes;
+                if char_count >= max_chars {
                     break;
                 }
                 continue;
             }
         }
         if ch.is_whitespace() {
-            push_space(&mut out, &mut last_space);
+            push_space(&mut out, &mut last_space, &mut char_count);
+            if char_count >= max_chars {
+                break;
+            }
         } else {
+            if char_count >= max_chars {
+                break;
+            }
             out.push(ch);
+            char_count += 1;
             last_space = false;
-            if out.chars().count() >= max_chars {
+            if char_count >= max_chars {
                 break;
             }
         }
-        i += 1;
+        i += step;
     }
     out.trim().to_owned()
 }
@@ -389,7 +406,7 @@ fn decode_common_entity(rest: &str) -> Option<(usize, char)> {
         ("&apos;", '\''),
     ] {
         if rest.starts_with(pat) {
-            return Some((pat.chars().count(), ch));
+            return Some((pat.len(), ch));
         }
     }
     None

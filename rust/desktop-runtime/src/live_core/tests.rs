@@ -2742,3 +2742,184 @@ fn sf2_local_archive_read_folders_list_search_and_security_gates() {
         std::fs::remove_file(&alias).unwrap();
     }
 }
+
+#[test]
+fn sf2_strip_html_to_text_large_html_linear_and_no_text_body_catch_up() {
+    let mut big_html = String::with_capacity(140_000);
+    big_html.push_str(
+        "<style>.x{color:red}</style><script>ignored()</script><p>Start&nbsp;&amp;&nbsp;Verify</p>",
+    );
+    while big_html.len() < 120_000 {
+        big_html.push_str("<div><span>chunk</span> <b>alpha</b> &lt;tag&gt;</div>");
+    }
+    big_html.push_str("<p>HtmlOnlyNeedle</p>");
+    assert!(big_html.len() >= 100_000);
+
+    let t0 = std::time::Instant::now();
+    let stripped =
+        super::fts_sync::strip_html_to_text(&big_html, super::fts_sync::MAX_FTS_BODY_CHARS);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 200,
+        "strip_html_to_text on >=100k HTML should be O(N), took {elapsed:?}"
+    );
+    assert!(stripped.contains("Start & Verify"));
+    assert!(stripped.contains("HtmlOnlyNeedle"));
+    assert!(!stripped.contains("ignored()"));
+    assert!(!stripped.contains("color:red"));
+
+    // Verify FTS catch-up indexes a pure-HTML message (text_body = NULL) >= 100k chars cleanly.
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'sf2-html-only', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom', 'Owner');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               rfc_message_id TEXT, in_reply_to TEXT, has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (
+               id, account_id, folder_path, subject, snippet, from_addr, from_address,
+               from_display_name, date_iso, list_sort_ts, text_body, html_body
+             ) VALUES (
+               'm-html-only', 'syn-1', 'INBOX', 'HTML Only Subject', 'Snip',
+               'a@example.invalid', 'a@example.invalid', 'Alice',
+               '2026-07-10T10:00:00Z', 1780000000000, NULL, ?1
+             )",
+            [&big_html],
+        )
+        .unwrap();
+    }
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let rep = core.run_fts_catch_up_slice().unwrap();
+    assert_eq!(rep.indexed, 1);
+    let hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "query": "htmlonlyneedle", "accountId": "syn-1", "includeSearchPreview": true }
+        }),
+    );
+    let rows = hit["value"]["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "m-html-only");
+    assert_eq!(rows[0]["searchPreview"]["field"], "body");
+}
+
+#[test]
+fn sf2_search_timeline_preserves_more_than_100_rows_and_caps_preview_at_100() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'sf2-timeline', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom', 'Owner');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               rfc_message_id TEXT, in_reply_to TEXT, has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));",
+        )
+        .unwrap();
+        let mut stmt = db
+            .prepare(
+                "INSERT INTO messages (
+                   id, account_id, folder_path, subject, snippet, from_addr, from_address,
+                   from_display_name, date_iso, list_sort_ts, text_body
+                 ) VALUES (?1, 'syn-1', 'INBOX', ?2, 'Snip', 'a@example.invalid', 'a@example.invalid', 'Alice', '2026-07-10T10:00:00Z', ?3, ?4)",
+            )
+            .unwrap();
+        for i in 0..135 {
+            stmt.execute(rusqlite::params![
+                format!("m-tl-{i:03}"),
+                format!("Timeline Subject {i:03}"),
+                1_780_000_000_000i64 + i,
+                "Common timelinekw payload body",
+            ])
+            .unwrap();
+        }
+    }
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let mut drained = false;
+    for _ in 0..300 {
+        if !core.run_fts_catch_up_slice().unwrap().remaining {
+            drained = true;
+            break;
+        }
+    }
+    assert!(drained, "FTS catch-up should drain all 135 timeline rows");
+
+    let timeline_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "query": "timelinekw",
+                "accountId": "syn-1",
+                "timeline": true,
+                "includeSearchPreview": true
+            }
+        }),
+    );
+    assert_eq!(timeline_res["value"]["success"], true);
+    let rows = timeline_res["value"]["data"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        135,
+        "timeline: true must not truncate results at 100"
+    );
+    assert!(rows[0].get("searchPreview").is_some());
+    assert!(rows[99].get("searchPreview").is_some());
+    assert!(rows[100].get("searchPreview").is_none());
+    assert!(rows[134].get("searchPreview").is_none());
+
+    // Default non-timeline search still caps at 100.
+    let regular_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "query": "timelinekw",
+                "accountId": "syn-1"
+            }
+        }),
+    );
+    assert_eq!(regular_res["value"]["data"].as_array().unwrap().len(), 100);
+}
