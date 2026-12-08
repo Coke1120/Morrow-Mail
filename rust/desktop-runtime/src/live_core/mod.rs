@@ -294,7 +294,31 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
 
 impl<E: PlatformEffects> LiveCore<E> {
     pub fn new(directory: PathBuf, effects: E) -> io::Result<Self> {
+        Self::new_with_settlement(directory, effects, false)
+    }
+
+    pub fn new_with_settlement(
+        directory: PathBuf,
+        effects: E,
+        settle_legacy: bool,
+    ) -> io::Result<Self> {
         let directory = effects.validate_profile_dir(&directory)?;
+        let settlement_note = if settle_legacy {
+            match morrow_sqlite_fts::settle_legacy_checkpoint(&directory) {
+                Ok(morrow_sqlite_fts::LegacySettlement::NoOp) => None,
+                Ok(morrow_sqlite_fts::LegacySettlement::Settled {
+                    replayed_frames,
+                    removed_sidecars,
+                    sequence,
+                }) => Some(format!(
+                    "settled frames={replayed_frames} sidecars={removed_sidecars} seq={}",
+                    sequence.map_or_else(|| "none".to_owned(), |s| s.to_string())
+                )),
+                Err(err) => Some(format!("legacy settlement failed: {err}")),
+            }
+        } else {
+            None
+        };
         let scan = effects.startup_recovery(&directory);
         let diag_override = effects.startup_diagnostic_override(&scan);
         let updater = LiveUpdater::new(
@@ -306,7 +330,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         );
         let mut session = IpcSession::default();
         session.open_window(WindowKey::Main);
-        Ok(Self {
+        let core = Self {
             directory,
             effects: Arc::new(Mutex::new(effects)),
             session: Arc::new(Mutex::new(session)),
@@ -326,7 +350,11 @@ impl<E: PlatformEffects> LiveCore<E> {
             db_cache: Arc::new(Mutex::new(db::DbCache::default())),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             event_wake: Arc::new(Mutex::new(None)),
-        })
+        };
+        if let Some(note) = settlement_note {
+            core.push_debug_line("storage.replay", &note);
+        }
+        Ok(core)
     }
 
     pub fn with_effects<R>(&self, f: impl FnOnce(&mut E) -> R) -> R {
@@ -428,6 +456,14 @@ impl<E: PlatformEffects> LiveCore<E> {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.has_cached_mail()
+    }
+
+    pub fn debug_lines(&self) -> Vec<Value> {
+        let guard = match self.debug_lines.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
     }
 
     pub fn push_debug_line(&self, stage: &str, message: &str) {

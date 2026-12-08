@@ -4,7 +4,9 @@
 
 // Keep MORROWJ1 encoding, durable acknowledgements, replay and the profile
 // lock in the existing storage backend. Electron must stop before Storage::open.
-pub use morrow_mail_storage::{Command, Storage, Value};
+pub use morrow_mail_storage::{
+    settle_legacy_checkpoint, Command, LegacySettlement, Storage, Value,
+};
 
 use icu_casemap::CaseMapper;
 use icu_locid::langid;

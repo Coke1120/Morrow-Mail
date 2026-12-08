@@ -438,6 +438,42 @@ function checkWindowsLive() {
         if (fs.existsSync(defaultLink)) fs.rmSync(defaultLink, { recursive: true, force: true, maxRetries: 3 });
         fs.rmSync(defaultProfile, { recursive: true, force: true, maxRetries: 3 });
       }
+
+      // Exercise legacy morrow-mail fallback via isolated fake APPDATA over shell-only Morrow Mail (with WebView2 UDF).
+      const fakeAppData = fs.mkdtempSync(path.join(tempRoot, "morrow-fake-appdata-"));
+      try {
+        const standardDir = path.join(fakeAppData, "Morrow Mail");
+        const legacyDir = path.join(fakeAppData, "morrow-mail");
+        fs.mkdirSync(path.join(standardDir, "webview2-ebwebview"), { recursive: true });
+        fs.writeFileSync(path.join(standardDir, "window-state.json"), JSON.stringify({ width: 900, height: 600 }), "utf8");
+        fs.writeFileSync(path.join(standardDir, "morrow-instance.lock"), "999", "utf8");
+        fs.mkdirSync(legacyDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(legacyDir, "settings.json"),
+          JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
+          "utf8",
+        );
+        const legacyMailDb = path.join(legacyDir, "mail.sqlite");
+        const legacyTemplatesDb = path.join(legacyDir, "templates.sqlite");
+        seedSyntheticProfile(legacyMailDb, legacyTemplatesDb);
+        const beforeLegacyMailSha = sha256(legacyMailDb);
+        const beforeLegacyTemplatesSha = sha256(legacyTemplatesDb);
+
+        const legacyEnv = { ...env, APPDATA: fakeAppData, MORROW_MAIL_SECRETS: "memory" };
+        delete legacyEnv.MORROW_USER_DATA;
+        delete legacyEnv.MORROW_MAIL_DIR;
+        delete legacyEnv.MORROW_AI_CONFIG_DIR;
+        delete legacyEnv.PORTABLE_EXECUTABLE_DIR;
+        run(binary, [root, "--default-live-smoke"], legacyEnv, 90_000);
+
+        assert.equal(sha256(legacyMailDb), beforeLegacyMailSha, "Fake-APPDATA default live smoke must leave mail.sqlite untouched");
+        assert.equal(sha256(legacyTemplatesDb), beforeLegacyTemplatesSha, "Fake-APPDATA default live smoke must leave templates.sqlite untouched");
+        const legacySettings = JSON.parse(fs.readFileSync(path.join(legacyDir, "settings.json"), "utf8"));
+        assert.equal(legacySettings.theme, "dark", "Expected default live smoke to resolve legacy morrow-mail profile");
+        assert.ok(!fs.existsSync(path.join(standardDir, "settings.json")), "Shell-only Morrow Mail must not receive settings.json");
+      } finally {
+        fs.rmSync(fakeAppData, { recursive: true, force: true, maxRetries: 3 });
+      }
       console.log("Live non-credential Rust WebView2 check passed.");
     } else {
       console.log("WebView2 live smoke skipped: Evergreen Runtime is unavailable");
