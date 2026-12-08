@@ -1,0 +1,20 @@
+#compose-recipient-paste { width: min(560px, calc(100vw - 24px)); }
+#compose-recipient-paste-help { margin: 0 0 8px; }
+#compose-recipient-paste-text { min-height: 96px; resize: vertical; }
+#compose-recipient-paste-status { margin: 8px 0 0; }
+#compose-recipient-paste-status.error { color: var(--danger); }
+#compose-recipient-paste-preview {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--hover);
+  font-size: 13px;
+  max-height: min(220px, 32vh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#compose-recipient-paste-preview[hidden] { display: none; }
+#compose-recipient-paste-preview h3 { margin: 0 0 4px; font-size: inherit; }
+#compose-recipient-paste-preview ul { margin: 0; padding-inline-start: 20px; }
+#compose-recipient-paste-preview ul + h3 { margin-top: 8px; }
