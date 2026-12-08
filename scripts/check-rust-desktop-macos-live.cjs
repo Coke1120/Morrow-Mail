@@ -380,6 +380,38 @@ try {
     fs.rmSync(defaultProfile, { recursive: true, force: true });
   }
 
+  // Exercise legacy morrow-mail fallback via isolated fake HOME (no MORROW_* override) over shell-only Morrow Mail.
+  const fakeHome = fs.mkdtempSync(path.join(tempRoot, "morrow-fake-home-"));
+  try {
+    const appSupport = path.join(fakeHome, "Library", "Application Support");
+    const standardDir = path.join(appSupport, "Morrow Mail");
+    const legacyDir = path.join(appSupport, "morrow-mail");
+    fs.mkdirSync(standardDir, { recursive: true });
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(standardDir, "window-state.json"), JSON.stringify({ width: 900, height: 600 }), "utf8");
+    fs.writeFileSync(
+      path.join(legacyDir, "settings.json"),
+      JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
+      "utf8",
+    );
+    const legacyDb = path.join(legacyDir, "mail.sqlite");
+    seedSyntheticMailbox(legacyDb);
+    const beforeLegacySha = sha256(legacyDb);
+
+    const legacyEnv = { ...env, HOME: fakeHome, MORROW_MAIL_SECRETS: "memory" };
+    delete legacyEnv.MORROW_USER_DATA;
+    delete legacyEnv.MORROW_MAIL_DIR;
+    delete legacyEnv.MORROW_AI_CONFIG_DIR;
+    run(binary, [root, "--default-live-smoke"], legacyEnv);
+
+    assert.equal(sha256(legacyDb), beforeLegacySha, "Fake-HOME default live smoke must leave mail.sqlite untouched");
+    const legacySettings = JSON.parse(fs.readFileSync(path.join(legacyDir, "settings.json"), "utf8"));
+    assert.equal(legacySettings.theme, "dark", "Expected default live smoke to resolve legacy morrow-mail profile");
+    assert.ok(!fs.existsSync(path.join(standardDir, "settings.json")), "Shell-only Morrow Mail must not receive settings.json");
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+
   console.log("Live non-credential Rust WKWebView check passed.");
 } finally {
   if (fs.existsSync(linkProfile)) fs.unlinkSync(linkProfile);
