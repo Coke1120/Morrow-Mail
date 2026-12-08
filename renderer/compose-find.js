@@ -80,7 +80,20 @@
     const nextReplace = $("compose-find-replace-next");
     const allReplace = $("compose-find-replace-all");
     const status = $("compose-find-status");
-    let index = 0, mutating = false;
+    let index = 0, mutating = false, observing = false, pendingFrame = 0, pendingScroll = false;
+    const scheduleFrame = typeof requestAnimationFrame === "function"
+      ? fn => requestAnimationFrame(fn)
+      : fn => setTimeout(fn, 0);
+    const cancelFrame = typeof cancelAnimationFrame === "function"
+      ? id => cancelAnimationFrame(id)
+      : id => clearTimeout(id);
+
+    function cancelRefresh() {
+      if (!pendingFrame) return;
+      cancelFrame(pendingFrame);
+      pendingFrame = 0;
+      pendingScroll = false;
+    }
 
     function highlight(match, scroll) {
       CSS.highlights?.delete(highlightName);
@@ -95,6 +108,7 @@
     }
 
     function refresh(offset = 0, scroll = false, feedback = "", after = null) {
+      cancelRefresh();
       if (panel.hidden) return;
       const list = matches(editor, query.value);
       const count = Math.min(list.length, matchLimit);
@@ -109,6 +123,41 @@
       highlight(count ? list[index] : null, scroll);
     }
 
+    function scheduleRefresh(scroll = false) {
+      if (panel.hidden) return;
+      if (scroll) pendingScroll = true;
+      if (pendingFrame) return;
+      pendingFrame = scheduleFrame(() => {
+        const shouldScroll = pendingScroll;
+        pendingFrame = 0;
+        pendingScroll = false;
+        refresh(0, shouldScroll);
+      });
+    }
+
+    function flushRefresh() {
+      if (!pendingFrame) return;
+      const shouldScroll = pendingScroll;
+      cancelRefresh();
+      refresh(0, shouldScroll);
+    }
+
+    function connectObserver() {
+      if (observing) return;
+      observer.observe(editor, {
+        subtree: true, childList: true, characterData: true,
+        attributes: true, attributeFilter: ["contenteditable", "hidden"],
+      });
+      observing = true;
+    }
+
+    function disconnectObserver() {
+      if (!observing) return;
+      observer.takeRecords();
+      observer.disconnect();
+      observing = false;
+    }
+
     function open(replace) {
       if (!available()) return;
       panel.hidden = false;
@@ -116,10 +165,13 @@
       replaceRow.hidden = !replace;
       query.focus();
       query.select();
+      connectObserver();
       refresh(0, true);
     }
 
     function close(focusEditor) {
+      cancelRefresh();
+      disconnectObserver();
       panel.hidden = true;
       openButton.setAttribute("aria-expanded", "false");
       query.value = replacement.value = status.textContent = "";
@@ -130,6 +182,7 @@
 
     function replace(all) {
       if (!available() || panel.hidden || replaceRow.hidden) return;
+      flushRefresh();
       const copy = editor.cloneNode(true);
       const list = matches(copy, query.value);
       if (!list.length || all && list.length > matchLimit) { refresh(); return; }
@@ -162,17 +215,13 @@
     openButton.addEventListener("click", () => open(true));
     $("compose-find-close").addEventListener("click", () => close(true));
     query.addEventListener("input", () => { index = 0; refresh(0, true); });
-    previous.addEventListener("click", () => refresh(-1, true));
-    next.addEventListener("click", () => refresh(1, true));
+    previous.addEventListener("click", () => { flushRefresh(); refresh(-1, true); });
+    next.addEventListener("click", () => { flushRefresh(); refresh(1, true); });
     nextReplace.addEventListener("click", () => replace(false));
     allReplace.addEventListener("click", () => replace(true));
-    editor.addEventListener("input", () => { if (!mutating) refresh(); });
+    editor.addEventListener("input", () => { if (!mutating) scheduleRefresh(); });
     // Other Compose actions can repaint the editor without firing input.
-    const observer = new MutationObserver(() => refresh());
-    observer.observe(editor, {
-      subtree: true, childList: true, characterData: true,
-      attributes: true, attributeFilter: ["contenteditable", "hidden"],
-    });
+    const observer = new MutationObserver(() => { if (!mutating) scheduleRefresh(); });
     dialog.addEventListener("close", () => { if (!dialog.open) close(false); });
     dialog.addEventListener("keydown", event => {
       if (event.isComposing || !available()) return;

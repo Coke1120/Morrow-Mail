@@ -393,6 +393,104 @@ const checklistList = await morrow.invoke("reader:privateChecklist", {
 });
 assert(checklistList?.ok === true && checklistList.items?.length === 1, "reader:privateChecklist list failed");
 
+// 6e. Standard macOS AppKit mainMenu + key equivalents + live WKWebView shortcut dispatch
+const CMD = 1 << 20;
+const SHIFT = 1 << 17;
+const OPT = 1 << 19;
+const MOD_MASK = CMD | SHIFT | OPT | (1 << 18);
+const menuSnapshot = await morrow.invoke("live:smokeWindowAction", { action: "inspectMainMenu" });
+assert(menuSnapshot?.windowsMenuMatches === true && menuSnapshot?.windowsMenuTitle === "Window",
+  `NSApp.windowsMenu must be wired to Window submenu: ${JSON.stringify(menuSnapshot)}`);
+assert(menuSnapshot?.previewEnabledOnMain === false,
+  "Preview Reader as PDF must be disabled when Main window is active");
+assert(
+  JSON.stringify(menuSnapshot.submenus.map(s => s.title)) === JSON.stringify(["Morrow Mail", "File", "Edit", "Window"]),
+  "Unexpected NSApp.mainMenu top-level submenu layout",
+);
+
+const findMenuItem = (submenuTitle, itemTitle) => {
+  const submenu = menuSnapshot.submenus.find(s => s.title === submenuTitle);
+  const item = submenu?.items.find(i => !i.separator && i.title === itemTitle);
+  assert(item, `Missing menu item ${submenuTitle} -> ${itemTitle}`);
+  return item;
+};
+for (const [submenuTitle, itemTitle, action, keyEquivalent, mods, hasTarget] of [
+  ["Morrow Mail", "About Morrow Mail", "orderFrontStandardAboutPanel:", "", 0, false],
+  ["Morrow Mail", "Hide Morrow Mail", "hide:", "h", CMD, false],
+  ["Morrow Mail", "Hide Others", "hideOtherApplications:", "h", CMD | OPT, false],
+  ["Morrow Mail", "Show All", "unhideAllApplications:", "", 0, false],
+  ["Morrow Mail", "Quit Morrow Mail", "terminate:", "q", CMD, false],
+  ["File", "Preview Reader as PDF…", "previewReaderPdf:", "", 0, true],
+  ["File", "Close Window", "performClose:", "w", CMD, false],
+  ["Edit", "Undo", "undo:", "z", CMD, false],
+  ["Edit", "Redo", "redo:", "Z", CMD | SHIFT, false],
+  ["Edit", "Cut", "cut:", "x", CMD, false],
+  ["Edit", "Copy", "copy:", "c", CMD, false],
+  ["Edit", "Paste", "paste:", "v", CMD, false],
+  ["Edit", "Paste and Match Style", "pasteAsPlainText:", "V", CMD | OPT | SHIFT, false],
+  ["Edit", "Delete", "delete:", "", 0, false],
+  ["Edit", "Select All", "selectAll:", "a", CMD, false],
+  ["Window", "Minimize", "performMiniaturize:", "m", CMD, false],
+  ["Window", "Zoom", "performZoom:", "", 0, false],
+  ["Window", "Bring All to Front", "arrangeInFront:", "", 0, false],
+]) {
+  const item = findMenuItem(submenuTitle, itemTitle);
+  assert(item.action === action, `${submenuTitle} -> ${itemTitle} action mismatch: ${item.action}`);
+  assert(item.keyEquivalent === keyEquivalent, `${submenuTitle} -> ${itemTitle} keyEquivalent mismatch: ${item.keyEquivalent}`);
+  if (keyEquivalent) {
+    assert((item.modifierMask & MOD_MASK) === mods,
+      `${submenuTitle} -> ${itemTitle} modifierMask mismatch: ${item.modifierMask & MOD_MASK} !== ${mods}`);
+  }
+  assert(item.hasTarget === hasTarget, `${submenuTitle} -> ${itemTitle} target mismatch: ${item.hasTarget}`);
+}
+
+const editor = document.createElement("textarea");
+editor.id = "smoke-shortcut-editor";
+(document.querySelector("dialog[open]") ?? document.body).appendChild(editor);
+editor.focus();
+await wait(() => document.activeElement === editor,
+  `Shortcut smoke textarea did not focus (active=${document.activeElement?.tagName}#${document.activeElement?.id}, inert=${document.body.inert}, display=${getComputedStyle(editor).display}, vis=${getComputedStyle(editor).visibility})`, 40);
+document.execCommand("insertText", false, "hello");
+await new Promise(resolve => setTimeout(resolve, 60));
+document.execCommand("insertText", false, " world");
+await wait(() => editor.value === "hello world", `insertText failed: ${JSON.stringify(editor.value)}`, 40);
+
+const cmdA = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "a" });
+assert(cmdA?.matchedAction === "selectAll:" && cmdA?.miniaturizable === true &&
+  (cmdA.windowHandled || cmdA.menuHandled || cmdA.responderDispatched),
+  `Cmd+A dispatch failed: ${JSON.stringify(cmdA)}`);
+await wait(() => editor.selectionStart === 0 && editor.selectionEnd === 11,
+  `Cmd+A did not select textarea text (${editor.selectionStart}..${editor.selectionEnd}) after ${JSON.stringify(cmdA)}`, 20);
+
+const cmdZ = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "z" });
+assert(cmdZ?.matchedAction === "undo:" && (cmdZ.windowHandled || cmdZ.menuHandled || cmdZ.responderDispatched),
+  `Cmd+Z dispatch failed: ${JSON.stringify(cmdZ)}`);
+await wait(() => editor.value === "hello" || editor.value === "",
+  `Cmd+Z did not undo textarea edit (${JSON.stringify(editor.value)}) after ${JSON.stringify(cmdZ)}`, 20);
+const undoneValue = editor.value;
+
+const cmdShiftZ = await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeMenuDispatch", target: "main", key: "Z", shift: true,
+});
+assert(cmdShiftZ?.matchedAction === "redo:" && (cmdShiftZ.windowHandled || cmdShiftZ.menuHandled || cmdShiftZ.responderDispatched),
+  `Cmd+Shift+Z dispatch failed: ${JSON.stringify(cmdShiftZ)}`);
+await wait(() => editor.value === "hello world" && editor.value !== undoneValue,
+  `Cmd+Shift+Z did not redo textarea edit (${JSON.stringify(editor.value)}) after ${JSON.stringify(cmdShiftZ)}`, 20);
+editor.remove();
+
+const cmdWCompose = await morrow.openComposeWindow({ title: "CmdW Compose", subject: "Live Compose Assist", body: "Draft" });
+assert(cmdWCompose?.ok === true && Number.isSafeInteger(cmdWCompose.id), "Failed to open Cmd+W Compose window");
+await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cmdWCompose.id })) === "Live Compose Ready — Morrow Mail",
+  "Cmd+W Compose window did not become ready", 40);
+const cmdWRes = await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeMenuDispatch", target: "compose", composeId: cmdWCompose.id, key: "w",
+});
+assert(cmdWRes?.matchedAction === "performClose:" && cmdWRes?.miniaturizable === true &&
+  (cmdWRes.windowHandled || cmdWRes.menuHandled || cmdWRes.responderDispatched),
+  `Cmd+W dispatch on Compose failed: ${JSON.stringify(cmdWRes)}`);
+await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cmdWCompose.id })) === null,
+  `Cmd+W did not close Compose window via windowShouldClose after ${JSON.stringify(cmdWRes)}`, 40);
+
 const finalState = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
 assert(finalState?.pasteboardUnchanged === true, "Smoke run modified host NSPasteboard");
 
