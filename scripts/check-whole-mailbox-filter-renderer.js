@@ -565,7 +565,7 @@ test('a failed filter reports unavailable results without stale totals or a stuc
   assert.match(f.document.getElementById('list-coverage').textContent,/250 matches/);
 });
 
-test('downloadedListRequest sends knownTotal only when offset > 0 and scope/filter are unchanged', async t => {
+test('knownTotal is sent only on explicit pagination, omitted on refreshes, and recounts on shrunk empty page', async t => {
   const f = fixture(t);
   await f.run('loadList(false,0)');
   assert.equal(f.run('calls.at(-1).params.offset'), 0);
@@ -575,14 +575,48 @@ test('downloadedListRequest sends knownTotal only when offset > 0 and scope/filt
   assert.equal(f.run('calls.at(-1).params.offset'), 200);
   assert.equal(f.run('calls.at(-1).params.knownTotal'), 650);
 
-  // Changed listFilter must omit knownTotal even if offset > 0.
-  assert.equal(f.run('downloadedListRequest("needle", 200, undefined, false, true).params.knownTotal'), undefined);
-  // Changed scope must omit knownTotal even if offset > 0.
-  f.run("state.folderId='Archive'");
+  // Non-paging refreshes at offset > 0 must omit knownTotal.
+  await f.run('loadList(false)');
+  assert.equal(f.run('calls.at(-1).params.offset'), 200);
+  assert.equal(f.run('calls.at(-1).params.knownTotal'), undefined);
+  await f.run('loadList()');
+  assert.equal(f.run('calls.at(-1).params.offset'), 200);
+  assert.equal(f.run('calls.at(-1).params.knownTotal'), undefined);
+
+  // Default downloadedListRequest (useKnownTotal=false) omits knownTotal.
   assert.equal(f.run('downloadedListRequest("", 200, undefined, false, true).params.knownTotal'), undefined);
-  // Live network refresh must omit knownTotal.
+  // Changed listFilter must omit knownTotal even if useKnownTotal=true and offset > 0.
+  assert.equal(f.run('downloadedListRequest("needle", 200, undefined, false, true, true).params.knownTotal'), undefined);
+  // Changed scope must omit knownTotal even if useKnownTotal=true and offset > 0.
+  f.run("state.folderId='Archive'");
+  assert.equal(f.run('downloadedListRequest("", 200, undefined, false, true, true).params.knownTotal'), undefined);
+  // Live network refresh must omit knownTotal even if useKnownTotal=true.
   f.run("state.folderId='INBOX'");
-  assert.equal(f.run('downloadedListRequest("", 200, undefined, true, false).params.knownTotal'), undefined);
+  assert.equal(f.run('downloadedListRequest("", 200, undefined, true, false, true).params.knownTotal'), undefined);
+
+  // When knownTotal echoes a stale total for an empty page after cache shrink, recount without knownTotal and fall back.
+  f.run(`
+    const baseAnswer = answer;
+    storeRows = storeRows.slice(0, 150);
+    answer = (channel, p) => {
+      const res = baseAnswer(channel, p);
+      if (channel === 'mail:listFromCache' && p.knownTotal !== undefined) {
+        return { ...res, total: p.knownTotal };
+      }
+      return res;
+    };
+    state.listOffset = 0;
+    state.listTotal = 650;
+    calls.length = 0;
+  `);
+  await f.run('changeListPage(1)');
+  assert.deepEqual(
+    f.json('calls.map(c => [c.params.offset, c.params.knownTotal ?? null])'),
+    [[200, 650], [200, null], [0, null]],
+  );
+  assert.equal(f.run('state.listOffset'), 0);
+  assert.equal(f.run('state.listTotal'), 150);
+  assert.equal(f.run('state.emails.length'), 150);
 });
 
 test('SF-4: 500 nested folders/labels decouple #folder-filter from account side-effects and coalesce picker/provider filters with sync flush', async t => {
@@ -734,4 +768,89 @@ test('SF-4: 500 nested folders/labels decouple #folder-filter from account side-
   provClear.click();
   assert.equal(provFilter.value, '');
   assert.equal(provClear.hidden, true);
+});
+
+test('SF-4 sidebar fast-path syncs rowCache current/unread across filter cycles and initializes undefined unreadCount rows', async t => {
+  const f = fixture(t);
+  const EventCtor = f.document.defaultView.Event;
+  f.run(`
+    state.accounts = [{
+      id: 'alpha',
+      email: 'alpha@fixture.invalid',
+      folders: {
+        primary: [
+          { id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 0 },
+          { id: 'Archive', name: 'Archive', unreadCount: 0 },
+          { id: '__morrow_starred__', name: 'Starred', type: 'virtual', title: 'Starred mail', ariaLabel: 'Starred mail' },
+        ],
+        more: [],
+      },
+    }];
+    state.localAccount = {
+      id: LOCAL_ACCOUNT_ID,
+      isLocal: true,
+      name: 'Local Folders',
+      folders: {
+        primary: [{ id: 'saved', name: 'Saved', type: 'local' }],
+        more: [],
+      },
+    };
+    state.accountId = 'alpha';
+    state.folderId = 'INBOX';
+    renderAccounts();
+  `);
+
+  // 1. Local Folders & Virtual Mailboxes with unreadCount === undefined must set .count, title, and aria-label on first render.
+  const localBtn = f.document.querySelector('#folders button.folder[data-account-id="__morrow_local__"][data-folder-id="saved"]');
+  assert.ok(localBtn);
+  assert.equal(localBtn.title, 'Saved. Stored on this computer. Right-click to manage.');
+  assert.equal(localBtn.getAttribute('aria-label'), 'Saved. Local folder');
+  assert.equal(localBtn.querySelector('.count').hidden, true);
+  assert.equal(localBtn.querySelector('.count').textContent, '');
+
+  const virtualBtn = f.document.querySelector('#folders button.folder[data-account-id="alpha"][data-folder-id="__morrow_starred__"]');
+  assert.ok(virtualBtn);
+  assert.equal(virtualBtn.title, 'Starred mail');
+  assert.equal(virtualBtn.getAttribute('aria-label'), 'Starred mail');
+  assert.equal(virtualBtn.querySelector('.count').hidden, true);
+  assert.equal(virtualBtn.querySelector('.count').textContent, '');
+
+  // 2. Fast-path folder switch + unread update, followed by #folder-filter detach & clear, must not leave double aria-current or stale badge.
+  f.run(`
+    state.folderId = 'Archive';
+    state.accounts[0].folders.primary[1].unreadCount = 4;
+    paintSidebarFolderTree();
+  `);
+  const inboxBtn = f.document.querySelector('#folders button.folder[data-account-id="alpha"][data-folder-id="INBOX"]');
+  const archiveBtn = f.document.querySelector('#folders button.folder[data-account-id="alpha"][data-folder-id="Archive"]');
+  assert.equal(inboxBtn.hasAttribute('aria-current'), false);
+  assert.equal(archiveBtn.getAttribute('aria-current'), 'true');
+  assert.equal(archiveBtn.querySelector('.count').hidden, false);
+  assert.equal(archiveBtn.querySelector('.count').textContent, '4');
+
+  // Detach Archive via #folder-filter, switch back to INBOX (fast-path while Archive is detached), then clear #folder-filter.
+  const folderFilter = f.document.getElementById('folder-filter');
+  folderFilter.value = 'inbox';
+  folderFilter.dispatchEvent(new EventCtor('input', { bubbles: true }));
+  assert.equal(f.document.querySelector('#folders button.folder[data-folder-id="Archive"]'), null);
+
+  f.run(`
+    state.folderId = 'INBOX';
+    state.accounts[0].folders.primary[0].unreadCount = 2;
+    paintSidebarFolderTree();
+  `);
+
+  folderFilter.value = '';
+  folderFilter.dispatchEvent(new EventCtor('input', { bubbles: true }));
+
+  const currentButtons = [...f.document.querySelectorAll('#folders button.folder[aria-current="true"]')];
+  assert.deepEqual(currentButtons.map(btn => btn.dataset.folderId), ['INBOX']);
+  const restoredArchive = f.document.querySelector('#folders button.folder[data-account-id="alpha"][data-folder-id="Archive"]');
+  assert.equal(restoredArchive.hasAttribute('aria-current'), false);
+  assert.equal(restoredArchive.querySelector('.count').hidden, false);
+  assert.equal(restoredArchive.querySelector('.count').textContent, '4');
+  assert.match(restoredArchive.getAttribute('aria-label'), /Archive, 4 unread/);
+  const restoredInbox = f.document.querySelector('#folders button.folder[data-account-id="alpha"][data-folder-id="INBOX"]');
+  assert.equal(restoredInbox.querySelector('.count').hidden, false);
+  assert.equal(restoredInbox.querySelector('.count').textContent, '2');
 });

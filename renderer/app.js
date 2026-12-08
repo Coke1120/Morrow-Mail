@@ -6230,9 +6230,37 @@ function sameDomSequence(container, nodes) {
   return true;
 }
 
+function syncSidebarFolderRowBadges(entry, row, folder, isCurrent) {
+  if (row.isCurrent !== isCurrent) {
+    row.isCurrent = isCurrent;
+    if (isCurrent) row.button.setAttribute("aria-current", "true");
+    else row.button.removeAttribute("aria-current");
+  }
+  if (!folder) return;
+  const account = entry.account;
+  const rawUnread = Number(folder.unreadCount);
+  const unreadCount = Number.isFinite(rawUnread) && rawUnread > 0 ? rawUnread : 0;
+  if (row.unreadCount !== unreadCount) {
+    row.unreadCount = unreadCount;
+    row.count.textContent = unreadCount ? String(unreadCount) : "";
+    row.count.hidden = !unreadCount;
+    const unread = unreadCount ? `, ${unreadCount} unread` : "";
+    if (row.virtual) {
+      row.button.title = folder.title || row.folderTitle || row.labelText;
+      row.button.setAttribute("aria-label", (folder.ariaLabel || row.folderAriaLabel || row.labelText) + unread);
+    } else if (account.isLocal) {
+      row.button.title = row.baseTitle + ". Stored on this computer. Right-click to manage.";
+      row.button.setAttribute("aria-label", row.labelText + unread + ". Local folder");
+    } else {
+      const baseLabel = `${row.labelText || "Folder"}${unread}. Right-click to move.`;
+      const nest = entry.recoveryBlocked ? { ok: false, reason: entry.recoveryBlocked } : (row.nest || folder._nest || folderCanNest("imap", folder));
+      row.button.setAttribute("aria-label", nest.ok ? baseLabel + " Drag onto a folder to nest, or onto Top level to unnest." : baseLabel + (nest.reason ? " " + nest.reason : ""));
+    }
+  }
+}
+
 function sidebarFolderRowElement(entry, folder, liveFolder) {
   const account = entry.account;
-  const unreadCount = liveFolder ? liveFolder.unreadCount : folder.unreadCount;
   const isCurrent = !state.allInbox && !state.outbox && account.id === state.accountId && folder.id === state.folderId;
   const twistState = folder.hasChild
     ? (folder.filtering ? (folder.expanded !== false ? "mo" : "mc") : (folder.expanded !== false ? "to" : "tc"))
@@ -6326,13 +6354,16 @@ function sidebarFolderRowElement(entry, folder, liveFolder) {
       twistNode,
       twistNodes: { sp: twistNode },
       twistState: "sp",
-      unreadCount: undefined,
+      unreadCount: -1,
       isCurrent: null,
       filterMatch: null,
       navSig: (folder.hasChild ? "1" : "0") + (folder.expanded !== false ? "1" : "0") + (folder.filtering ? "1" : "0"),
       baseTitle,
       labelText,
       virtual,
+      folderTitle: folder.title || "",
+      folderAriaLabel: folder.ariaLabel || "",
+      nest: folder._nest || null,
     };
     if (!virtual && !account.isLocal) {
       applyNestDrag(button, "imap", folder, account.id, baseTitle, `${labelText || "Folder"}. Right-click to move.`, entry.recoveryBlocked, folder._nest);
@@ -6347,28 +6378,7 @@ function sidebarFolderRowElement(entry, folder, liveFolder) {
     row.filterMatch = !!folder.filterMatch;
     row.button.classList.toggle("is-filter-match", row.filterMatch);
   }
-  if (row.isCurrent !== isCurrent) {
-    row.isCurrent = isCurrent;
-    if (isCurrent) row.button.setAttribute("aria-current", "true");
-    else row.button.removeAttribute("aria-current");
-  }
-  if (row.unreadCount !== unreadCount) {
-    row.unreadCount = unreadCount;
-    row.count.textContent = unreadCount ? String(unreadCount) : "";
-    row.count.hidden = !unreadCount;
-    const unread = unreadCount ? `, ${unreadCount} unread` : "";
-    if (row.virtual) {
-      row.button.title = folder.title || row.labelText;
-      row.button.setAttribute("aria-label", (folder.ariaLabel || row.labelText) + unread);
-    } else if (account.isLocal) {
-      row.button.title = row.baseTitle + ". Stored on this computer. Right-click to manage.";
-      row.button.setAttribute("aria-label", row.labelText + unread + ". Local folder");
-    } else {
-      const baseLabel = `${row.labelText || "Folder"}${unread}. Right-click to move.`;
-      const nest = entry.recoveryBlocked ? { ok: false, reason: entry.recoveryBlocked } : (folder._nest || folderCanNest("imap", folder));
-      row.button.setAttribute("aria-label", nest.ok ? baseLabel + " Drag onto a folder to nest, or onto Top level to unnest." : baseLabel + (nest.reason ? " " + nest.reason : ""));
-    }
-  }
+  syncSidebarFolderRowBadges(entry, row, liveFolder || folder, isCurrent);
   if (row.twistState !== twistState) {
     row.twistState = twistState;
     let nextTwist = row.twistNodes[twistState];
@@ -6476,25 +6486,16 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     folderQuery,
   ].join("\x04");
   if (key === folderRenderKey) {
-    const foldersByAccount = new Map();
-    for (const account of accounts) {
-      const folders = new Map();
-      for (const folder of foldersOf(account)) if (!folders.has(folder.id)) folders.set(folder.id, folder);
-      if (!foldersByAccount.has(account.id)) foldersByAccount.set(account.id, folders);
-    }
-    for (const button of nav.querySelectorAll("button.folder")) {
-      const folder = foldersByAccount.get(button.dataset.accountId)?.get(button.dataset.folderId);
-      if (folder) {
-        let count = button.querySelector(".count");
-        if (folder.unreadCount && !count) { count = document.createElement("span"); count.className = "count"; button.appendChild(count); }
-        if (count) { count.textContent = String(folder.unreadCount || ""); count.hidden = !folder.unreadCount; }
-        const name = button.querySelector(".name");
-        const label = name?.textContent || folder.name;
-        button.setAttribute("aria-label", label + (folder.unreadCount ? `, ${folder.unreadCount} unread` : ""));
+    for (const entry of models) {
+      const account = entry.account;
+      const liveFolders = new Map();
+      for (const folder of foldersOf(account)) {
+        if (folder && folder.id && !liveFolders.has(folder.id)) liveFolders.set(folder.id, folder);
       }
-      const current = !state.allInbox && !state.outbox && button.dataset.accountId === state.accountId && button.dataset.folderId === state.folderId;
-      if (current) button.setAttribute("aria-current", "true");
-      else button.removeAttribute("aria-current");
+      for (const [folderId, row] of entry.rowCache) {
+        const current = !state.allInbox && !state.outbox && account.id === state.accountId && folderId === state.folderId;
+        syncSidebarFolderRowBadges(entry, row, liveFolders.get(folderId), current);
+      }
     }
     applyAllAccountMailChrome(nav);
     applyOutboxChrome(nav.querySelector(".outbox-mail"));
@@ -13787,7 +13788,7 @@ async function changeListPage(direction) {
   }
   const offset = Math.max(0, state.listOffset + direction * LIST_PAGE_SIZE);
   if (direction > 0 && offset >= state.listTotal) return;
-  const data = await loadList(false, offset);
+  const data = await loadList(false, offset, { useKnownTotal: true });
   if (data) {
     state.selectedIds = [];
     state.selectionAnchor = "";
@@ -13873,12 +13874,12 @@ function currentMailListScope() {
     state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), state.hasFilesOnly]]);
 }
 
-function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, skipKnownTotal = false) {
+function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal = false) {
   const account = selectedAccount();
   const liveNetwork = !state.allInbox && fromNetwork && isLive(account);
   const sameScope = state.listScope === currentMailListScope();
   const sameFilter = String(state.loadedListFilter ?? "") === String(listFilter ?? "");
-  const knownTotal = !skipKnownTotal && !fromNetwork && offset > 0 && sameScope && sameFilter && Number.isFinite(state.listTotal) && state.listTotal > 0
+  const knownTotal = useKnownTotal && !fromNetwork && offset > 0 && sameScope && sameFilter && Number.isFinite(state.listTotal) && state.listTotal > 0
     ? state.listTotal
     : undefined;
   return mailListRequest({
@@ -13970,13 +13971,19 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     let offset = resolvedPage || options?.restoreOffset ? requestedOffset : scopeChanged || filterChanged ? 0 : requestedOffset == null ? state.listOffset : requestedOffset;
     const pageCursor = state.listCursors.find(entry => entry.offset === offset)?.cursor;
-    const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, scopeChanged || filterChanged);
+    const useKnownTotal = !!options?.useKnownTotal && !fromNetwork && !scopeChanged && !filterChanged;
+    const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal);
     let data = resolvedPage || await call(request.channel, request.params);
     if (gen !== listGen) return null;
+    if (offset > 0 && request.params.knownTotal !== undefined && !data?.emails?.length) {
+      const recount = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
+      data = await call(recount.channel, recount.params);
+      if (gen !== listGen) return null;
+    }
     // Deleting the last page or provider changes can shrink the cached list.
     if (offset > 0 && Number.isFinite(data?.total) && offset >= data.total) {
       offset = Math.max(0, Math.ceil(data.total / LIST_PAGE_SIZE) - 1) * LIST_PAGE_SIZE;
-      const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, true);
+      const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
       data = await call(again.channel, again.params);
       if (gen !== listGen) return null;
     }
