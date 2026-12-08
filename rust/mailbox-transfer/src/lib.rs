@@ -116,6 +116,26 @@ pub fn check_move_source(
     Ok(())
 }
 
+/// Validates whether a remote source mailbox supports cross-mailbox Move (Gmail API single-label
+/// removal or IMAP RFC 6851 UID MOVE). Local Folders sources remain Copy-only for connected targets.
+pub fn check_remote_move_source(
+    local: bool,
+    profile: &str,
+    auth: &str,
+    transport: &str,
+) -> Result<&'static str, &'static str> {
+    if local {
+        return Err("move_unsupported");
+    }
+    if profile == "gmail" && auth == "oauth2" && transport == "gmail_api" {
+        return Ok("gmail_api");
+    }
+    if transport == "imap" {
+        return Ok("imap");
+    }
+    Err("move_unsupported")
+}
+
 pub fn check_folder_receipt_owner(
     operation_account: Option<&str>,
     requested_account: &str,
