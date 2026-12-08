@@ -8,6 +8,7 @@ function mailbox(run) {
   run("check-reader-table-columns.js");
   run("check-mail-selection.js");
   run("check-folder-chips.js");
+  run("check-favorite-folders.js");
   run("check-cross-mailbox-move-ui.js", 60_000);
   run("check-cross-mailbox-copy-ui.js", 60_000);
   run("check-message-context-menu.js");

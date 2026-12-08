@@ -501,6 +501,13 @@ async function loadLocalFolders() {
 
 function openLocalFolderMenu(folder, x, y) {
   const menu = ensureOrganizeMenu(); menu.replaceChildren(); menu.setAttribute("aria-label", "Local folder");
+  if (folder && !isVirtualMailbox(folder) && favoriteFoldersHelper()) {
+    const pinned = isFavoriteFolder(LOCAL_ACCOUNT_ID, folder.id, folder.providerId);
+    appendMenuAction(menu, pinned ? "Unpin from Favorites" : "Pin to Favorites", () => {
+      if (pinned) unpinFavoriteFolder(LOCAL_ACCOUNT_ID, folder.id, folder.providerId);
+      else pinFavoriteFolder(LOCAL_ACCOUNT_ID, folder.id, folder.providerId);
+    });
+  }
   appendMenuAction(menu, folder ? "New subfolder…" : "New local folder…", () => guard(() => manageLocalFolder("create", folder)));
   appendMenuAction(menu, "Import MBOX…", () => guard(() => openMboxImport(folder?.id)));
   appendMenuAction(menu, "Import EML…", () => guard(() => openMboxImport(folder?.id, "eml")));
@@ -6240,7 +6247,7 @@ function folderNavNode(target, nav) {
   return line.querySelector("[data-nav-key]");
 }
 
-function applyFolderNavFocus(nav, navNodes) {
+function applyFolderNavFocus(nav, navNodes, restoreFocus = folderNavRestore) {
   if (!nav) return;
   const nodes = Array.isArray(navNodes) ? navNodes : Array.from(nav.querySelectorAll("[data-nav-key]"));
   if (!nodes.length) return;
@@ -6251,7 +6258,7 @@ function applyFolderNavFocus(nav, navNodes) {
     const nextTab = node === current ? 0 : -1;
     if (node.tabIndex !== nextTab) node.tabIndex = nextTab;
   }
-  if (folderNavRestore && found) {
+  if (restoreFocus && found) {
     current.focus();
     if (current.scrollIntoView) current.scrollIntoView({ block: "nearest" });
   }
@@ -6282,6 +6289,10 @@ function onFolderNavKey(event) {
   }
   folderNavKey = node.dataset.navKey || "";
   folderNavRestore = true;
+  if (node.dataset.navKind === "favorites") {
+    toggleFavoritesSection();
+    return;
+  }
   if (node.dataset.navKind === "all") {
     toggleAllAccountSection().catch((error) => showStatus(error.message, true));
     return;
@@ -6618,6 +6629,304 @@ function sidebarAccountHeading(entry, expanded, filtering, provider) {
   return heading;
 }
 
+function favoriteFoldersHelper() {
+  if (typeof morrowFavoriteFolders === "object" && morrowFavoriteFolders) return morrowFavoriteFolders;
+  return null;
+}
+
+function favoriteStorage() {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function readFavoriteFolders() {
+  const helper = favoriteFoldersHelper();
+  return helper ? helper.read(favoriteStorage()) : [];
+}
+
+function writeFavoriteFolders(list) {
+  const helper = favoriteFoldersHelper();
+  return helper ? helper.write(favoriteStorage(), list) : [];
+}
+
+function readFavoriteFoldersCollapsed() {
+  const helper = favoriteFoldersHelper();
+  return helper ? helper.readCollapsed(favoriteStorage()) : false;
+}
+
+function writeFavoriteFoldersCollapsed(collapsed) {
+  const helper = favoriteFoldersHelper();
+  return helper ? helper.writeCollapsed(favoriteStorage(), collapsed) : false;
+}
+
+function isFavoriteFolder(accountId, folderId, providerId = "") {
+  const helper = favoriteFoldersHelper();
+  if (!helper) return false;
+  return helper.isPinned(readFavoriteFolders(), accountId, folderId, providerId || "");
+}
+
+function pinFavoriteFolder(accountId, folderId, providerId = "") {
+  const helper = favoriteFoldersHelper();
+  if (!helper) return;
+  const next = helper.pin(readFavoriteFolders(), { accountId, folderId, providerId: providerId || "" });
+  writeFavoriteFolders(next);
+  paintSidebarFolderTree(() => connectButton());
+  showStatus("Pinned to Favorites.");
+}
+
+function unpinFavoriteFolder(accountId, folderId, providerId = "") {
+  const helper = favoriteFoldersHelper();
+  if (!helper) return;
+  const next = helper.unpin(readFavoriteFolders(), accountId, folderId, providerId || "");
+  writeFavoriteFolders(next);
+  paintSidebarFolderTree(() => connectButton());
+  showStatus("Removed from Favorites.");
+}
+
+function moveFavoriteFolder(index, delta) {
+  const helper = favoriteFoldersHelper();
+  if (!helper) return;
+  const next = helper.move(readFavoriteFolders(), index, delta);
+  writeFavoriteFolders(next);
+  paintSidebarFolderTree(() => connectButton());
+}
+
+function toggleFavoritesSection() {
+  writeFavoriteFoldersCollapsed(!readFavoriteFoldersCollapsed());
+  paintSidebarFolderTree(() => connectButton());
+  folderNavRestore = false;
+}
+
+function favoriteMailboxLabel(account) {
+  if (!account) return "";
+  if (account.isLocal) return String(account.label || account.name || "Local Folders").trim() || "Local Folders";
+  return String(account.label || account.email || account.displayEmail || account.name || account.id || "").trim();
+}
+
+function resolvedFavoriteFolders(models, rawFavorites = readFavoriteFolders()) {
+  const helper = favoriteFoldersHelper();
+  if (!helper || !rawFavorites.length) return [];
+  const entries = models.map((entry) => {
+    const liveFolders = new Map();
+    for (const item of foldersOf(entry.account)) {
+      if (item && item.id != null && item.id !== "" && !liveFolders.has(String(item.id))) {
+        liveFolders.set(String(item.id), item);
+      }
+    }
+    const folders = entry.tree.map((folder) => {
+      const live = folder && folder.id != null && folder.id !== "" ? liveFolders.get(String(folder.id)) : null;
+      return live ? { ...folder, unreadCount: live.unreadCount } : folder;
+    });
+    return { account: entry.account, folders };
+  });
+  const resolved = helper.resolve(rawFavorites, entries, {
+    isVirtual: isVirtualMailbox,
+    labelForFolder: (folder, account) => folder._chipText || sidebarFolderLabel(folder, account),
+    mailboxNameFor: favoriteMailboxLabel,
+    fullMailboxNameFor: (account) => account.isLocal ? favoriteMailboxLabel(account) : accountLabel(account),
+  });
+  let migrated = false;
+  const updated = rawFavorites.map((item, idx) => {
+    const match = resolved[idx];
+    if (match && match.available && match.folderId !== item.folderId) {
+      migrated = true;
+      return {
+        accountId: item.accountId,
+        folderId: match.folderId,
+        ...(match.providerId ? { providerId: match.providerId } : {}),
+      };
+    }
+    return item;
+  });
+  if (migrated) writeFavoriteFolders(updated);
+  return resolved;
+}
+
+function favoriteMatchesFilter(fav, query) {
+  if (!query) return true;
+  return [fav.label, fav.rawName, fav.mailboxBadge, fav.fullMailboxLabel].some(
+    (value) => String(value || "").toLowerCase().includes(query)
+  );
+}
+
+function openFavoriteFolderMenu(fav, totalCount, x, y, origin) {
+  const menu = ensureOrganizeMenu();
+  menu.replaceChildren();
+  menu.setAttribute("aria-label", "Favorite folder");
+  appendMenuAction(menu, "Unpin from Favorites", () => {
+    unpinFavoriteFolder(fav.accountId, fav.storedFolderId || fav.folderId, fav.providerId);
+  });
+  if (totalCount > 1) {
+    appendMenuAction(
+      menu,
+      "Move up in Favorites",
+      () => moveFavoriteFolder(fav.index, -1),
+      fav.index <= 0 ? "Already at the top of Favorites." : ""
+    );
+    appendMenuAction(
+      menu,
+      "Move down in Favorites",
+      () => moveFavoriteFolder(fav.index, 1),
+      fav.index >= totalCount - 1 ? "Already at the bottom of Favorites." : ""
+    );
+  }
+  placeMenu(menu, x, y, origin);
+}
+
+function favoriteSectionHeading(open, hasChild, filtering) {
+  const heading = document.createElement("button");
+  heading.type = "button";
+  heading.className = "account favorites-section-heading";
+  heading.setAttribute("data-testid", "favorites-section");
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = "Favorites";
+  heading.append(folderTwistMark(open), name);
+  heading.title = filtering ? "Favorites" : (open ? "Collapse Favorites" : "Expand Favorites");
+  heading.setAttribute("aria-expanded", open ? "true" : "false");
+  heading.setAttribute("aria-label", filtering ? "Favorites, expanded to show matching folders" : (open ? "Collapse Favorites" : "Expand Favorites"));
+  if (filtering) heading.setAttribute("aria-disabled", "true");
+  markFolderNav(heading, {
+    key: "favorites",
+    kind: "favorites",
+    hasChild: !!hasChild,
+    expanded: !!open,
+    lock: !!filtering,
+  });
+  heading.addEventListener("click", () => {
+    folderNavKey = "favorites";
+    folderNavRestore = true;
+    if (heading.dataset.navLock === "1") { folderNavRestore = false; return; }
+    toggleFavoritesSection();
+  });
+  return heading;
+}
+
+function favoriteFolderRowElement(fav, totalCount, filtering) {
+  const line = document.createElement("div");
+  line.className = "folder-line favorite-line" + (fav.available ? "" : " is-unavailable") + (filtering && fav.filterMatch ? " is-filter-match" : "");
+  const indent = document.createElement("span");
+  indent.className = "folder-indent";
+  indent.style.width = "14px";
+  indent.setAttribute("aria-hidden", "true");
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "favorite-folder" + (fav.available ? "" : " is-unavailable") + (filtering && fav.filterMatch ? " is-filter-match" : "");
+  button.setAttribute("data-testid", "favorite-folder-item");
+  button.dataset.accountId = fav.accountId;
+  button.dataset.folderId = fav.folderId;
+  const isCurrent = fav.available && !state.allInbox && !state.outbox && fav.accountId === state.accountId && fav.folderId === state.folderId;
+  if (isCurrent) button.setAttribute("aria-current", "true");
+  if (!fav.available) button.setAttribute("aria-disabled", "true");
+
+  const label = document.createElement("span");
+  label.className = "folder-label";
+  const icon = document.createElement("span");
+  icon.className = "folder-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = fav.available ? folderIcon(fav.wellKnownName) : "⚠️";
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = fav.label;
+  label.append(icon, name);
+  if (fav.showMailbox && fav.mailboxBadge) {
+    const mailbox = document.createElement("span");
+    mailbox.className = "favorite-mailbox";
+    mailbox.textContent = fav.mailboxBadge;
+    label.appendChild(mailbox);
+  }
+  button.appendChild(label);
+
+  const count = document.createElement("span");
+  count.className = "count";
+  count.textContent = fav.available && fav.unreadCount ? String(fav.unreadCount) : "";
+  count.hidden = !(fav.available && fav.unreadCount);
+  button.appendChild(count);
+
+  const unreadCopy = fav.available && fav.unreadCount ? ", " + fav.unreadCount + " unread" : "";
+  if (fav.available) {
+    button.title = fav.label + " · " + fav.fullMailboxLabel;
+    button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
+  } else {
+    button.title = "Unavailable folder · " + fav.fullMailboxLabel + ". Unpin to remove.";
+    button.setAttribute("aria-label", "Unavailable folder, " + fav.fullMailboxLabel + ". Unpin to remove.");
+  }
+
+  markFolderNav(button, {
+    key: "fav:" + fav.accountId + ":" + fav.folderId,
+    parent: "favorites",
+    kind: "favorite",
+    accountId: fav.accountId,
+    id: fav.folderId,
+    hasChild: false,
+    expanded: false,
+  });
+
+  button.addEventListener("click", () => {
+    folderNavKey = button.dataset.navKey || "";
+    if (!fav.available) {
+      showStatus("This pinned folder is unavailable. Unpin to remove it.", true);
+      return;
+    }
+    selectFolderFromControl(fav.accountId, fav.folderId).catch((error) => showStatus(error.message, true));
+  });
+  button.addEventListener("keydown", (event) => {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    event.preventDefault();
+    const rect = button.getBoundingClientRect();
+    openFavoriteFolderMenu(fav, totalCount, rect.left, rect.bottom, button);
+  });
+  line.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openFavoriteFolderMenu(fav, totalCount, event.clientX, event.clientY, button);
+  });
+
+  const unpin = document.createElement("button");
+  unpin.type = "button";
+  unpin.className = "favorite-unpin";
+  unpin.setAttribute("data-testid", "favorite-unpin");
+  unpin.setAttribute("aria-label", "Unpin " + fav.label + " from Favorites");
+  unpin.title = "Unpin from Favorites";
+  unpin.appendChild(strokeIcon(["M18 6 6 18", "M6 6l12 12"], 12));
+  unpin.addEventListener("click", (event) => {
+    event.stopPropagation();
+    unpinFavoriteFolder(fav.accountId, fav.storedFolderId || fav.folderId, fav.providerId);
+  });
+
+  line.append(indent, button, unpin);
+  return { line, button };
+}
+
+function syncFavoriteRowsBadges(nav, models) {
+  const buttons = nav.querySelectorAll("button.favorite-folder");
+  if (!buttons.length) return;
+  const resolved = resolvedFavoriteFolders(models);
+  const byKey = new Map(resolved.map((fav) => [fav.accountId + "\0" + fav.folderId, fav]));
+  for (const button of buttons) {
+    const accountId = button.dataset.accountId || "";
+    const folderId = button.dataset.folderId || "";
+    const fav = byKey.get(accountId + "\0" + folderId);
+    const current = !!(fav && fav.available) && !state.allInbox && !state.outbox && accountId === state.accountId && folderId === state.folderId;
+    if (current) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+    const count = button.querySelector(".count");
+    if (count && fav) {
+      const n = fav.available ? fav.unreadCount : 0;
+      count.textContent = n ? String(n) : "";
+      count.hidden = !n;
+      const unreadCopy = n ? ", " + n + " unread" : "";
+      if (fav.available) {
+        button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
+      }
+    }
+  }
+}
+
 function paintSidebarFolderTree(createConnectButton = connectButton) {
   const nav = $("folders");
   if (!nav) return;
@@ -6627,10 +6936,14 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     if (!activeIds.has(cachedId)) sidebarAccountTreeCache.delete(cachedId);
   }
   const models = accounts.map((account) => sidebarAccountModel(account));
+  const rawFavorites = readFavoriteFolders();
+  const favCollapsed = readFavoriteFoldersCollapsed();
   const folderQuery = String(folderFilterQuery() || "").trim().toLowerCase();
   // Sync status and folder selection do not change the folder tree.
   const key = [
     models.map((entry) => entry.sig).join("\x03"),
+    JSON.stringify(rawFavorites),
+    favCollapsed ? "1" : "0",
     state.accountId || "",
     state.prefs.gmailOpen ? "1" : "0",
     state.prefs.outlookOpen ? "1" : "0",
@@ -6650,12 +6963,13 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         syncSidebarFolderRowBadges(entry, row, liveFolders.get(folderId), current);
       }
     }
+    syncFavoriteRowsBadges(nav, models);
     applyAllAccountMailChrome(nav);
     applyOutboxChrome(nav.querySelector(".outbox-mail"));
     return;
   }
   folderRenderKey = key;
-  if (!accounts.length) {
+  if (!accounts.length && !rawFavorites.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "No accounts.";
@@ -6666,6 +6980,38 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   const domNodes = [];
   const navNodes = [];
   const filtering = !!folderQuery;
+  let shownFolder = false;
+  const resolvedFavs = resolvedFavoriteFolders(models, rawFavorites);
+  if (resolvedFavs.length) {
+    const favMatches = filtering
+      ? resolvedFavs.filter((fav) => favoriteMatchesFilter(fav, folderQuery)).map((fav) => ({ ...fav, filterMatch: true }))
+      : resolvedFavs;
+    const favTitleMatch = !filtering || "favorites".includes(folderQuery);
+    const showFavorites = favTitleMatch || favMatches.length > 0;
+    const favOpen = filtering ? favMatches.length > 0 : !favCollapsed;
+    if (showFavorites) {
+      shownFolder = true;
+      const favHeading = favoriteSectionHeading(favOpen, favMatches.length > 0, filtering);
+      domNodes.push(favHeading);
+      navNodes.push(favHeading);
+      if (favOpen) {
+        for (const fav of favMatches) {
+          const row = favoriteFolderRowElement(fav, resolvedFavs.length, filtering);
+          domNodes.push(row.line);
+          navNodes.push(row.button);
+        }
+      }
+    }
+  }
+  if (!accounts.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "No accounts.";
+    domNodes.push(empty, createConnectButton());
+    nav.replaceChildren(...domNodes);
+    applyFolderNavFocus(nav, navNodes);
+    return;
+  }
   const inboxMatch = inboxMatches(folderQuery);
   const outboxMatch = outboxMatches(folderQuery);
   const starredMatch = !folderQuery || "starred".includes(folderQuery);
@@ -6675,7 +7021,6 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   const sectionHasChild = inboxMatch || outboxMatch || starredMatch || unreadMatch || sentMatch || draftsMatch;
   const sectionOpen = filtering ? sectionHasChild : allAccountSectionOpen();
   const showSection = allAccountMailMatches(folderQuery) || (filtering && sectionHasChild);
-  let shownFolder = false;
   if (showSection) {
     shownFolder = true;
     const allRow = allAccountMailRow(sectionOpen, sectionHasChild, filtering);
@@ -6767,12 +7112,13 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     empty.textContent = "No matching folders.";
     domNodes.push(empty);
   }
+  const restoreFocus = folderNavRestore || !!(typeof document !== "undefined" && document.activeElement && nav.contains(document.activeElement) && document.activeElement !== nav);
   if (!sameDomSequence(nav, domNodes)) {
     const frag = document.createDocumentFragment();
     for (let i = 0; i < domNodes.length; i += 1) frag.appendChild(domNodes[i]);
     nav.replaceChildren(frag);
   }
-  applyFolderNavFocus(nav, navNodes);
+  applyFolderNavFocus(nav, navNodes, restoreFocus);
 }
 
 function renderAccounts() {
@@ -15251,6 +15597,13 @@ function openImapFolderMenu(folder, account, x, y) {
   const menu = ensureOrganizeMenu();
   menu.setAttribute("aria-label", "Folder");
   menu.replaceChildren();
+  if (folder && account?.id && !isVirtualMailbox(folder) && favoriteFoldersHelper()) {
+    const pinned = isFavoriteFolder(account.id, folder.id, folder.providerId);
+    appendMenuAction(menu, pinned ? "Unpin from Favorites" : "Pin to Favorites", () => {
+      if (pinned) unpinFavoriteFolder(account.id, folder.id, folder.providerId);
+      else pinFavoriteFolder(account.id, folder.id, folder.providerId);
+    });
+  }
   appendSidebarFolderManagement(menu, account, folder);
   for (const item of model.items) {
     const blocked = folderManagementRecoveryBlocked(account);
