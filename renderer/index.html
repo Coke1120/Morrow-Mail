@@ -404,10 +404,19 @@
           <div id="calendar-agenda"></div>
         </aside>
         <div id="calendar-main">
+          <div id="calendar-search" class="calendar-search">
+            <div class="calendar-search-row">
+              <label class="sr" for="calendar-search-input">Search loaded month</label>
+              <input id="calendar-search-input" type="text" placeholder="Search titles or locations…" autocomplete="off" spellcheck="false" maxlength="200" aria-describedby="calendar-search-scope" aria-controls="calendar-search-results" />
+              <button type="button" class="ghost calendar-search-clear" id="calendar-search-clear" aria-label="Clear search" hidden>Clear</button>
+              <span id="calendar-search-scope" class="calendar-search-scope">Current mailbox · Loaded month only</span>
+            </div>
+            <div id="calendar-search-results" class="calendar-search-results" role="region" aria-label="Calendar search results" hidden></div>
+          </div>
           <div id="calendar-body"></div>
         </div>
       </div>
-      <div id="calendar-detail" hidden></div>
+      <div id="calendar-detail" hidden tabindex="-1" role="region" aria-label="Event details"></div>
     </section>
     <dialog id="calendar-date-dialog" aria-labelledby="calendar-date-title">
       <form id="calendar-date-form" novalidate>
@@ -2540,6 +2549,7 @@
     { "src": "./forward-originals.js" },
     { "src": "./compose-calendar-slots.js", "roles": ["compose"] },
     { "src": "./calendar-overlaps.js" },
+    { "src": "./calendar-search.js" },
     { "src": "./reader-table-columns.js", "roles": ["reader"] },
     { "src": "./reply-selection.js", "roles": ["reader", "compose"] },
     { "src": "./reader-local-time.js", "roles": ["reader"] },

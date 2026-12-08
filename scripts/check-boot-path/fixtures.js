@@ -50,6 +50,7 @@ function startup(run) {
   run("check-reader-calendar-selection.js");
   run("check-ui-editor-feedback.js", 15_000);
   run("check-calendar-keyboard-followup.js", 15_000);
+  run("check-calendar-search.js", 15_000);
   run("check-undo-sync-races.js", 15_000);
   run("check-unread-hold.js", 15_000);
   run("check-update-publisher.js", 0);

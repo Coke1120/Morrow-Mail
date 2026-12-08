@@ -79,6 +79,9 @@ const syntax = [
   "scripts/check-google-onboarding-startup.js",
   "scripts/fixtures/google-onboarding-startup.js",
   "scripts/check-calendar-keyboard-followup.js",
+  "renderer/calendar-search.js",
+  "scripts/check-calendar-search.js",
+  "scripts/check-calendar-search-browser.js",
   "renderer/motion-ui.js",
   "scripts/bake-google-desktop-oauth.js",
   "scripts/check-bake-google-oauth.js",
@@ -3668,7 +3671,7 @@ assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
   && readerScripts.includes("./reader-find.js")
   && readerScripts.includes("./reader-links.js"),
   "Reader role must keep reader and attachment scripts before app.js");
-for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./sent-followup.js"]) {
+for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js", "./sent-followup.js"]) {
   assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);
   assert.ok(!composeScripts.includes(mainOnly), `Compose role must skip main-only script ${mainOnly}`);
 }
