@@ -7,6 +7,11 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.1.3": [
+      "Significantly speed up local mail search, filtering, and recipient autocomplete with async SQLite query cancellation, incremental full-text search catch-up, match previews, and accelerated Sender History, Local Folders, Timeline, and Agent contact lookups.",
+      "Keep sidebar folder and label filtering, picker dialogs, mail-list paging, and Reader, Compose, and PDF text find smooth without unnecessary background refreshes.",
+      "Restore recipient names (To, Cc, Bcc) and starred states in mail list rows, and restore standard macOS App, File, Edit, and Window menu shortcuts (Cmd+C/X/V/A/Z/Shift+Z/W/M/H/Q).",
+    ],
     "2.1.2": [
       "Automatically keep existing macOS and Windows legacy morrow-mail profile directories in place when upgrading from v1.0.x, preserving existing mailboxes and account configurations without copying large data folders.",
       "Safely settle unsettled MORROWJ1 mail journals and disposable live/temp sidecar files into mail.sqlite in bounded batches on startup before opening mailbox reads, failing closed on corruption without crashing the app.",
