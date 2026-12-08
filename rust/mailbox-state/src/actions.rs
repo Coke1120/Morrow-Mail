@@ -466,8 +466,129 @@ fn assert_identity_ready(conn: &Connection, message_id: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn folder_provider_id(conn: &Connection, account_id: &str, path: &str) -> String {
+    if path.is_empty() || !column_exists(conn, "folders", "provider_id") {
+        return path.to_string();
+    }
+    conn.query_row(
+        "SELECT COALESCE(NULLIF(TRIM(provider_id), ''), path) FROM folders WHERE account_id = ?1 AND path = ?2",
+        params![account_id, path],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap_or_else(|_| path.to_string())
+}
+
+fn sync_gmail_labels_on_move(conn: &Connection, msg: &MessageRow, src_path: &str, dest_path: &str) {
+    if msg.gmail_id.is_empty()
+        || !table_exists(conn, "gmail_messages")
+        || account_exists(conn, &msg.account_id)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("gmail_api")
+    {
+        return;
+    }
+    let Ok(Some(raw_json)) = conn
+        .query_row(
+            "SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2",
+            params![msg.account_id, msg.gmail_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    else {
+        return;
+    };
+    let Ok(mut labels) = serde_json::from_str::<Vec<String>>(&raw_json) else {
+        return;
+    };
+
+    let src_label = folder_provider_id(conn, &msg.account_id, src_path);
+    let dest_label = folder_provider_id(conn, &msg.account_id, dest_path);
+    let src_well = folder_by_path(conn, &msg.account_id, src_path)
+        .map(|(_, w)| w.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !src_label.is_empty() && src_label != "__gmail_all__" && src_label != dest_label {
+        labels.retain(|l| l != &src_label);
+    }
+    if matches!(src_well.as_str(), "deleteditems" | "trash") && dest_label != "TRASH" {
+        labels.retain(|l| l != "TRASH");
+    }
+    if matches!(src_well.as_str(), "junkemail" | "spam" | "junk") && dest_label != "SPAM" {
+        labels.retain(|l| l != "SPAM");
+    }
+    if !dest_label.is_empty()
+        && dest_label != "__gmail_all__"
+        && !labels.iter().any(|l| l == &dest_label)
+    {
+        labels.push(dest_label);
+    }
+
+    if let Ok(next_json) = serde_json::to_string(&labels) {
+        let _ = conn.execute(
+            "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
+            params![next_json, msg.account_id, msg.gmail_id],
+        );
+    }
+}
+
+fn recompute_folder_counts(conn: &Connection, account_id: &str, folder_paths: &[&str]) {
+    let has_unread = column_exists(conn, "folders", "unread");
+    let has_total = column_exists(conn, "folders", "total");
+    if !has_unread && !has_total {
+        return;
+    }
+    let not_pending = if column_exists(conn, "messages", "draft_pending") {
+        "COALESCE(draft_pending, 0) = 0"
+    } else {
+        "1 = 1"
+    };
+    let mut seen = HashSet::new();
+    for &fp in folder_paths {
+        if fp.is_empty() || !seen.insert(fp) {
+            continue;
+        }
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
+             FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}"
+        );
+        if let Ok((total, unread)) = conn.query_row(&sql, params![account_id, fp], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            if has_unread && has_total {
+                let _ = conn.execute(
+                    "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
+                    params![total, unread, account_id, fp],
+                );
+            } else if has_unread {
+                let _ = conn.execute(
+                    "UPDATE folders SET unread = ?1 WHERE account_id = ?2 AND path = ?3",
+                    params![unread, account_id, fp],
+                );
+            } else {
+                let _ = conn.execute(
+                    "UPDATE folders SET total = ?1 WHERE account_id = ?2 AND path = ?3",
+                    params![total, account_id, fp],
+                );
+            }
+        }
+    }
+}
+
 fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
     let kind = intent.get("kind").and_then(Value::as_str).unwrap_or("");
+    let prev = load_message(conn, message_id).ok().flatten();
     match kind {
         "star" => {
             let val = intent.get("starred").and_then(Value::as_i64).unwrap_or(0);
@@ -482,9 +603,15 @@ fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
                 "UPDATE messages SET unread = ?1 WHERE id = ?2",
                 params![val, message_id],
             );
+            if let Some(ref p) = prev {
+                recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()]);
+            }
         }
         "remove" if intent.get("permanent").and_then(Value::as_bool) == Some(true) => {
             let _ = conn.execute("DELETE FROM messages WHERE id = ?1", [message_id]);
+            if let Some(ref p) = prev {
+                recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()]);
+            }
         }
         "remove" => {
             let dest_path = intent.get("destPath").and_then(Value::as_str).unwrap_or("");
@@ -497,6 +624,10 @@ fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
                 "UPDATE messages SET folder_path = ?1, is_draft = ?2 WHERE id = ?3",
                 params![dest_path, is_draft, message_id],
             );
+            if let Some(ref p) = prev {
+                sync_gmail_labels_on_move(conn, p, &p.folder_path, dest_path);
+                recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), dest_path]);
+            }
         }
         "undo" => {
             if let Some(restore) = intent.get("restore") {
@@ -514,6 +645,10 @@ fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
                     "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
                     params![fp, uid, uv, is_draft, message_id],
                 );
+                if let Some(ref p) = prev {
+                    sync_gmail_labels_on_move(conn, p, &p.folder_path, fp);
+                    recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), fp]);
+                }
             }
         }
         _ => {}
@@ -529,6 +664,7 @@ fn write_prior(conn: &Connection, action: &ActionRow) {
     if kind == "undo" {
         return;
     }
+    let prev = load_message(conn, &action.message_id).ok().flatten();
     if kind == "read" {
         let unread = action
             .prior
@@ -539,6 +675,9 @@ fn write_prior(conn: &Connection, action: &ActionRow) {
             "UPDATE messages SET unread = ?1 WHERE id = ?2",
             params![unread, action.message_id],
         );
+        if let Some(ref p) = prev {
+            recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()]);
+        }
         return;
     }
     if kind == "star" {
@@ -577,6 +716,10 @@ fn write_prior(conn: &Connection, action: &ActionRow) {
         "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
         params![fp, uid, uv, is_draft, action.message_id],
     );
+    if let Some(ref p) = prev {
+        sync_gmail_labels_on_move(conn, p, &p.folder_path, fp);
+        recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), fp]);
+    }
 }
 
 #[derive(Clone)]

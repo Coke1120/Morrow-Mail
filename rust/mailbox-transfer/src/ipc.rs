@@ -110,13 +110,13 @@ fn dispatch_profile(host: &mut dyn SpokeHost, channel: &str, payload: &Value) ->
                 handle_list_provider_folders(&profile_dir, payload, &read_secret)
             }
             "mail:createProviderFolder" => {
-                handle_create_provider_folder(&profile_dir, payload, &read_secret)
+                handle_create_provider_folder(&profile_dir, payload, &read_secret, &mut emit)
             }
             "mail:renameProviderFolder" => {
-                handle_rename_provider_folder(&profile_dir, payload, &read_secret)
+                handle_rename_provider_folder(&profile_dir, payload, &read_secret, &mut emit)
             }
             "mail:moveProviderFolder" => {
-                handle_move_provider_folder(&profile_dir, payload, &read_secret)
+                handle_move_provider_folder(&profile_dir, payload, &read_secret, &mut emit)
             }
             "mail:folderManagement" => {
                 handle_folder_management(&profile_dir, payload, &read_secret, &mut emit)
@@ -426,6 +426,7 @@ mod tests {
     #[test]
     fn interrupted_recovery_escalates_prepared_copy_to_unknown_and_folder_grace_undo_blocks_after_commit(
     ) {
+        let _lock = LOOPBACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = TestHost::new("crash-recovery");
         let secret =
             json!({ "accessToken": "tok", "apiBaseUrl": "http://127.0.0.1:9" }).to_string();
@@ -661,5 +662,528 @@ mod tests {
             remaining, 0,
             "stale folder rows for removed labels must be deleted"
         );
+    }
+
+    static LOOPBACK_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(val: &str) -> Self {
+            let prev = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON").ok();
+            std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", val);
+            Self { prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", v),
+                None => std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON"),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordedReq {
+        method: String,
+        path: String,
+        body: Value,
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() >= 64 * 1024 {
+                return None;
+            }
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let req_line = header_str.lines().next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+
+        let content_length = header_str
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+            .min(1024 * 1024);
+
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        let body_end = (body_start + content_length).min(buf.len());
+        Some((method, path, buf[body_start..body_end].to_vec()))
+    }
+
+    fn spawn_gmail_crud_loopback() -> (u16, Arc<Mutex<Vec<RecordedReq>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests: Arc<Mutex<Vec<RecordedReq>>> = Arc::new(Mutex::new(Vec::new()));
+        let labels: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(vec![
+            ("INBOX".into(), "INBOX".into(), "system".into()),
+            ("Label_Projects".into(), "Projects".into(), "user".into()),
+            (
+                "Label_Travel".into(),
+                "Projects/Travel".into(),
+                "user".into(),
+            ),
+            ("Label_Archive".into(), "Archive".into(), "user".into()),
+        ]));
+        let reqs_c = requests.clone();
+        let labels_c = labels.clone();
+        let seq = Arc::new(AtomicUsize::new(1));
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let Some((method, path, body_bytes)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let body_val: Value = if body_bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
+                };
+                reqs_c.lock().unwrap().push(RecordedReq {
+                    method: method.clone(),
+                    path: path.clone(),
+                    body: body_val.clone(),
+                });
+
+                let reply_json = |code: &str, body: Value| -> Vec<u8> {
+                    let s = body.to_string();
+                    format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        s.len(),
+                        s
+                    )
+                    .into_bytes()
+                };
+
+                if method == "GET" && path == "/gmail/v1/users/me/labels" {
+                    let arr: Vec<Value> = labels_c
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(id, name, kind)| json!({ "id": id, "name": name, "type": kind }))
+                        .collect();
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "labels": arr })));
+                } else if method == "POST" && path == "/gmail/v1/users/me/labels" {
+                    let name = body_val["name"].as_str().unwrap_or("NewLabel").to_string();
+                    let id = format!("Label_new_{}", seq.fetch_add(1, Ordering::SeqCst));
+                    labels_c
+                        .lock()
+                        .unwrap()
+                        .push((id.clone(), name.clone(), "user".into()));
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": id, "name": name, "type": "user" }),
+                    ));
+                } else if method == "PATCH" && path.starts_with("/gmail/v1/users/me/labels/") {
+                    let id = path.trim_start_matches("/gmail/v1/users/me/labels/");
+                    let next_name = body_val["name"].as_str().unwrap_or("").to_string();
+                    let mut guard = labels_c.lock().unwrap();
+                    if let Some(entry) = guard.iter_mut().find(|(lid, _, _)| lid == id) {
+                        entry.1 = next_name.clone();
+                        let _ = stream.write_all(&reply_json(
+                            "200 OK",
+                            json!({ "id": id, "name": next_name, "type": "user" }),
+                        ));
+                    } else {
+                        let _ = stream
+                            .write_all(&reply_json("404 Not Found", json!({ "error": "missing" })));
+                    }
+                } else if method == "DELETE" && path.starts_with("/gmail/v1/users/me/labels/") {
+                    let id = path.trim_start_matches("/gmail/v1/users/me/labels/");
+                    let mut guard = labels_c.lock().unwrap();
+                    let before = guard.len();
+                    guard.retain(|(lid, _, _)| lid != id);
+                    if guard.len() < before {
+                        let _ = stream.write_all(&reply_json("204 No Content", json!({})));
+                    } else {
+                        let _ = stream
+                            .write_all(&reply_json("404 Not Found", json!({ "error": "missing" })));
+                    }
+                } else if method == "POST" && path == "/gmail/v1/users/me/messages/g1/modify" {
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "g1", "labelIds": ["INBOX", "Label_Projects"] }),
+                    ));
+                } else {
+                    let _ = stream.write_all(&reply_json(
+                        "404 Not Found",
+                        json!({ "error": "not found" }),
+                    ));
+                }
+            }
+        });
+        (port, requests)
+    }
+
+    #[test]
+    fn gmail_default_users_me_base_url_provider_crud_move_and_add_label_projection() {
+        let _lock = LOOPBACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, reqs) = spawn_gmail_crud_loopback();
+        let _env = EnvGuard::set(&json!({ "gmailPort": port }).to_string());
+
+        let mut host = TestHost::new("gmail-crud-users-me");
+        // Omit apiBaseUrl so production default /gmail/v1/users/me routing is exercised.
+        host.secrets.insert(
+            "src".into(),
+            json!({ "accessToken": "tok-live" }).to_string(),
+        );
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN unread INTEGER DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER DEFAULT 0;
+             UPDATE folders SET provider_id = 'INBOX', unread = 1, total = 1 WHERE account_id = 'src' AND path = 'INBOX';
+             UPDATE folders SET provider_id = 'Label_Projects', unread = 0, total = 0 WHERE account_id = 'src' AND path = 'Projects';
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total)
+                VALUES ('src', 'Projects/Travel', 'Projects/Travel', '', 'Label_Travel', 1, 1),
+                       ('src', 'Archive', 'Archive', '', 'Label_Archive', 0, 0);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, unread, starred)
+                VALUES ('m_travel', 'src', 'Projects/Travel', 102, 1, '<t@example>', 'gt', 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. listProviderFolders hits /gmail/v1/users/me/labels
+        let listed = dispatch(
+            &mut host,
+            "mail:listProviderFolders",
+            &json!({ "accountId": "src" }),
+        )
+        .unwrap();
+        assert_eq!(listed["value"]["success"], true, "{listed}");
+
+        // 2. createProviderFolder nested under Label_Projects sends name="Projects/NewSub" without parentId & syncs SQLite
+        let created = dispatch(
+            &mut host,
+            "mail:createProviderFolder",
+            &json!({ "accountId": "src", "name": "NewSub", "parentId": "Label_Projects" }),
+        )
+        .unwrap();
+        assert_eq!(created["value"]["success"], true, "{created}");
+        assert_eq!(created["value"]["data"]["name"], "Projects/NewSub");
+
+        // 3. renameProviderFolder renames & updates SQLite folders
+        let renamed = dispatch(
+            &mut host,
+            "mail:renameProviderFolder",
+            &json!({ "accountId": "src", "folderId": "Label_Archive", "name": "Vault" }),
+        )
+        .unwrap();
+        assert_eq!(renamed["value"]["success"], true, "{renamed}");
+
+        // 4. moveProviderFolder moves Projects (+ child Projects/Travel) under Vault via PATCH /labels/{id}
+        let moved = dispatch(
+            &mut host,
+            "mail:moveProviderFolder",
+            &json!({ "accountId": "src", "folderId": "Label_Projects", "destinationId": "Label_Archive" }),
+        )
+        .unwrap();
+        assert_eq!(moved["value"]["success"], true, "{moved}");
+        assert_eq!(moved["value"]["data"]["name"], "Vault/Projects");
+
+        // 5. modifyMessageLabels adding Label_Projects projects message into Projects (now Vault/Projects) and updates counts
+        let labeled = dispatch(
+            &mut host,
+            "mail:modifyMessageLabels",
+            &json!({ "accountId": "src", "emailId": "m1", "addLabelIds": ["Label_Projects"] }),
+        )
+        .unwrap();
+        assert_eq!(labeled["value"]["success"], true, "{labeled}");
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let has_newsub: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'src' AND path = 'Vault/Projects/NewSub'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_newsub, 1);
+
+        let moved_child_msg: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'src' AND folder_path = 'Vault/Projects/Travel' AND id = 'm_travel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved_child_msg, 1);
+
+        let (vp_unread, vp_total): (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'src' AND path = 'Vault/Projects'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((vp_unread, vp_total), (1, 1));
+
+        let recorded = reqs.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .all(|r| r.path.starts_with("/gmail/v1/users/me/")));
+        assert!(recorded.iter().any(|r| r.method == "POST"
+            && r.path == "/gmail/v1/users/me/labels"
+            && r.body["name"] == "Projects/NewSub"
+            && r.body.get("parentId").is_none()));
+        assert!(recorded.iter().any(|r| r.method == "PATCH"
+            && r.path == "/gmail/v1/users/me/labels/Label_Projects"
+            && r.body["name"] == "Vault/Projects"));
+        assert!(recorded.iter().any(|r| r.method == "PATCH"
+            && r.path == "/gmail/v1/users/me/labels/Label_Travel"
+            && r.body["name"] == "Vault/Projects/Travel"));
+        assert!(!recorded.iter().any(|r| r.path.ends_with("/move")));
+    }
+
+    #[test]
+    fn folder_management_contract_create_grace_timer_undo_and_provider_id_delete() {
+        let _lock = LOOPBACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, reqs) = spawn_gmail_crud_loopback();
+        let env = EnvGuard::set(&json!({ "gmailPort": port, "folderGraceMs": 80 }).to_string());
+
+        let mut host = TestHost::new("fm-contract-grace");
+        host.secrets.insert(
+            "src".into(),
+            json!({ "accessToken": "tok-live" }).to_string(),
+        );
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "UPDATE folders SET provider_id = 'INBOX' WHERE account_id = 'src' AND path = 'INBOX';
+             UPDATE folders SET provider_id = 'Label_Projects' WHERE account_id = 'src' AND path = 'Projects';
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                VALUES ('src', 'Archive', 'Archive', '', 'Label_Archive');
+             INSERT INTO gmail_messages (account_id, provider_id, labels_json)
+                VALUES ('src', 'g1', '[\"INBOX\",\"Label_Projects\",\"Label_Archive\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, unread, starred)
+                VALUES ('m1-proj', 'src', 'Projects', 103, 1, '<m1@example>', 'g1', 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. list exposes backend, canCreate, recoveryAvailable, operations, and Gmail id=provider_id / deletion
+        let fm_list = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "list", "accountId": "src", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(fm_list["value"]["success"], true, "{fm_list}");
+        let list_data = &fm_list["value"]["data"];
+        assert_eq!(list_data["backend"], "gmail");
+        assert_eq!(list_data["canCreate"], true);
+        assert_eq!(list_data["recoveryAvailable"], true);
+        let proj_item = list_data["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "Label_Projects")
+            .expect("Gmail folder item must expose provider_id as id");
+        assert_eq!(proj_item["name"], "Projects");
+        assert_eq!(proj_item["deletion"]["enabled"], true);
+        assert_eq!(proj_item["deletion"]["mode"], "label-grace");
+
+        // 2. Root review for create (without folderId) succeeds with parentName="Top level" & create writes Gmail + SQLite
+        let root_rev = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "review", "accountId": "src", "intent": "create", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(root_rev["value"]["success"], true, "{root_rev}");
+        assert_eq!(root_rev["value"]["data"]["parentName"], "Top level");
+        let create_rev_id = root_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let fm_created = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "create", "accountId": "src", "reviewId": create_rev_id, "name": "Clients", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(fm_created["value"]["success"], true, "{fm_created}");
+        assert_eq!(fm_created["value"]["data"]["path"], "Clients");
+        let clients_pid = fm_created["value"]["data"]["id"]
+            .as_str()
+            .expect("created Clients label must return provider_id")
+            .to_string();
+        assert!(!clients_pid.is_empty());
+
+        // 3. delete(commitNow:true) targets DELETE /labels/Label_Projects and cleans SQLite folders, label messages, & gmail_messages
+        let del_rev = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "review", "accountId": "src", "intent": "delete", "folderId": "Label_Projects", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        let del_rev_id = del_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let del_commit = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "delete", "accountId": "src", "reviewId": del_rev_id, "confirmation": "confirm", "commitNow": true, "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(del_commit["value"]["success"], true, "{del_commit}");
+        assert_eq!(del_commit["value"]["data"]["phase"], "deleted");
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let proj_folders: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'src' AND path = 'Projects'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(proj_folders, 0);
+        let proj_msgs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'src' AND folder_path = 'Projects'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(proj_msgs, 0);
+        let inbox_msgs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'src' AND folder_path = 'INBOX' AND id = 'm1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            inbox_msgs, 1,
+            "INBOX message must stay when label is deleted"
+        );
+        let labels_after: String = conn
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'src' AND provider_id = 'g1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(labels_after, "[\"INBOX\",\"Label_Archive\"]");
+        drop(conn);
+
+        // 4. Grace timer auto-commits after graceMs when not undone, and undo cancels cleanly before graceMs
+        let arch_rev = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "review", "accountId": "src", "intent": "delete", "folderId": "Label_Archive", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        let arch_rev_id = arch_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let arch_del = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "delete", "accountId": "src", "reviewId": arch_rev_id, "confirmation": "confirm", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(arch_del["value"]["data"]["phase"], "pending");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut arch_phase = String::new();
+        while std::time::Instant::now() < deadline {
+            let ops_after = dispatch(
+                &mut host,
+                "mail:folderManagement",
+                &json!({ "action": "operations", "accountId": "src", "expectedEpoch": 0 }),
+            )
+            .unwrap();
+            arch_phase = ops_after["value"]["data"]["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["sourceId"] == "Label_Archive")
+                .and_then(|o| o["phase"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if arch_phase == "deleted" {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert_eq!(arch_phase, "deleted");
+
+        // Undo before graceMs prevents DELETE on Clients (use generous 5000ms grace to avoid timer race).
+        drop(env);
+        let _env_undo =
+            EnvGuard::set(&json!({ "gmailPort": port, "folderGraceMs": 5000 }).to_string());
+        let cli_rev = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "review", "accountId": "src", "intent": "delete", "folderId": "Clients", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        let cli_rev_id = cli_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cli_del = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "delete", "accountId": "src", "reviewId": cli_rev_id, "confirmation": "confirm", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        let cli_op_id = cli_del["value"]["data"]["id"].as_str().unwrap().to_string();
+        let undo_res = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "undo", "accountId": "src", "operationId": cli_op_id, "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(undo_res["value"]["data"]["cancelled"], true);
+        thread::sleep(std::time::Duration::from_millis(140));
+
+        let recorded = reqs.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/gmail/v1/users/me/labels/Label_Projects"));
+        assert!(recorded
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/gmail/v1/users/me/labels/Label_Archive"));
+        let clients_delete_path = format!("/gmail/v1/users/me/labels/{clients_pid}");
+        assert!(!recorded.iter().any(|r| r.method == "DELETE"
+            && (r.path == clients_delete_path || r.path.ends_with("/Clients"))));
     }
 }
