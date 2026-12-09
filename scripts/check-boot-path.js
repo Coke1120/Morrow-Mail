@@ -640,7 +640,7 @@ assert.ok(html.includes('aria-label="Settings sections"'));
 assert.ok(html.includes('id="product-name"') && html.includes('class="product-name"') && html.includes(">Morrow Mail</p>"));
 const aboutSummary = html.match(/id="about-summary">([^<]+)</);
 assert.ok(aboutSummary, "About dialog needs a product summary");
-assert.match(aboutSummary[1], /open-source Electron mail client/);
+assert.match(aboutSummary[1], /open-source desktop mail client/);
 assert.match(aboutSummary[1], /IMAP or OAuth/);
 assert.match(aboutSummary[1], /GitHub Releases/);
 assert.match(aboutSummary[1], /Apache License 2\.0/);
@@ -3564,7 +3564,7 @@ assert.strictEqual(shortcuts.shortcutPlatform("Linux x86_64"), "other");
 assert.strictEqual(shortcuts.shortcutPlatform("Win32"), "other");
 const macKeys = shortcuts.shortcutCatalog("MacIntel").map((row) => row.keys);
 const winKeys = shortcuts.shortcutCatalog("Win32").map((row) => row.keys);
-for (const key of ["⌘N", "R", "A", "F", "⌘Enter", "⌘S", "⌘F", "⌘H", "⌘F or /", "⌘,", "Delete or Backspace", "Esc"]) {
+for (const key of ["⌘N", "R", "A", "F", "⌘Enter", "⌘S", "⌘F", "⌘⌥F", "⌘F or /", "⌘,", "Delete or Backspace", "Esc"]) {
   assert.ok(macKeys.includes(key), key);
 }
 for (const key of ["Ctrl+N", "Ctrl+Enter", "Ctrl+S", "Ctrl+F", "Ctrl+H", "Ctrl+F or /", "Ctrl+,", "Ctrl+0", "Ctrl++ or Ctrl+−"]) {
@@ -3577,7 +3577,7 @@ assert.match(shortcuts.shortcutNote("MacIntel"), /⌘R stays View/);
 assert.match(shortcuts.shortcutNote("Win32"), /Ctrl\+R stays View/);
 assert.match(shortcuts.shortcutNote("Linux x86_64"), /Zoom stays on the View menu/);
 assert.strictEqual(shortcuts.shortcutCatalog("Win32").length, 19);
-for (const [platform, find, replace] of [["MacIntel", "⌘F", "⌘H"], ["Win32", "Ctrl+F", "Ctrl+H"]]) {
+for (const [platform, find, replace] of [["MacIntel", "⌘F", "⌘⌥F"], ["Win32", "Ctrl+F", "Ctrl+H"]]) {
   const rows = shortcuts.shortcutCatalog(platform);
   assert.ok(rows.some(row => row.group === "Reading" && row.keys === find && row.action === "Find text in the open email"));
   const compose = rows.filter(row => row.group === "Compose");

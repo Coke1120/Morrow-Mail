@@ -524,7 +524,7 @@ textarea:focus-visible {
 
 #prefs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px 16px;
   margin: 0;
 }
@@ -563,7 +563,7 @@ textarea:focus-visible {
 #prefs .checks {
   grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 2px 16px;
 }
 
@@ -1035,8 +1035,8 @@ button.is-syncing svg { animation: sync-spin 0.9s linear infinite; }
 }
 
 #settings .section-nav {
-  margin-left: -22px;
-  margin-right: -22px;
+  margin-left: 0;
+  margin-right: 0;
   padding-left: 22px;
   padding-right: 22px;
 }
@@ -7002,13 +7002,13 @@ html[data-window="translate"] #reader .translate-column h2 {
 .outbox-files { overflow-wrap: anywhere; }
 
 /* Mail columns share one horizontal scroll surface, including narrow windows. */
-#message-list { --mail-columns: 40px 110px minmax(130px, 1fr) minmax(130px, 1fr) minmax(180px, 1.6fr); }
-.mail-list-columns { position: sticky; top: 0; z-index: 3; min-width: var(--mail-columns-min, 804px); background: var(--paper); border-bottom: 1px solid var(--line); padding: 0 12px 0 42px; }
+#message-list { --mail-columns: 40px 80px minmax(80px, 1fr) minmax(84px, 1fr) minmax(112px, 1.6fr); }
+.mail-list-columns { position: sticky; top: 0; z-index: 3; min-width: var(--mail-columns-min, 490px); background: var(--paper); border-bottom: 1px solid var(--line); padding: 0 12px 0 42px; }
 .mail-list-columns [role="row"] { display: grid; grid-template-columns: var(--mail-columns); gap: 10px; }
 .mail-list-columns [role="columnheader"] { min-width: 0; }
 .mail-list-columns button { width: 100%; min-height: 32px; padding: 4px 0; text-align: left; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
 .mail-list-columns [aria-sort="ascending"] button, .mail-list-columns [aria-sort="descending"] button { color: var(--ink); font-weight: 600; }
-#messages #message-list .message-row { min-width: var(--mail-columns-min, 804px); }
+#messages #message-list .message-row { min-width: var(--mail-columns-min, 490px); }
 #messages #message-list button.message { padding: 6px 12px 6px 14px; position: relative; }
 #messages #message-list .avatar { display: none; }
 #messages #message-list .gutter { position: absolute; left: 0; width: 10px; }
@@ -7344,4 +7344,158 @@ html[data-window="translate"] #reader .translate-column h2 {
   .templates-layout { display: block; }
   #templates-panel.template-detail-open #templates-list { display: none; }
   #templates-back { display: inline-flex; margin-bottom: 8px; }
+}
+
+
+#settings > .dialog-body,
+#settings > form {
+  overflow-x: hidden;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+#settings .section-nav {
+  overflow-x: auto;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+#settings .settings-layout > *,
+#settings .settings-section,
+#settings .settings-section > *,
+#settings #prefs > *,
+#settings #prefs .checks > *,
+#settings .card,
+#settings .card > *,
+#settings .row > *,
+#settings label,
+#settings pre,
+#settings code,
+#settings input:not([type="checkbox"]):not([type="radio"]),
+#settings select,
+#settings textarea {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+#settings p,
+#settings label,
+#settings li,
+#settings dd,
+#settings dt {
+  overflow-wrap: break-word;
+}
+
+#settings code,
+#settings a {
+  overflow-wrap: anywhere;
+}
+
+#settings pre {
+  overflow-x: auto;
+  overflow-wrap: anywhere;
+}
+
+#compose-format #compose-translate-selection {
+  width: auto;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.compose-translate-context {
+  position: fixed;
+  z-index: 10020;
+  background: var(--paper, #fff);
+  color: var(--ink, #102822);
+  border: 1px solid var(--line, #c8d2ce);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 6px 18px rgba(16, 40, 34, 0.18);
+  cursor: pointer;
+}
+
+.compose-translate-context:hover {
+  background: var(--tint, #eef3f1);
+}
+
+.wk-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(16, 40, 34, 0.72);
+}
+
+dialog[data-wk-modal="1"] {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  z-index: var(--wk-modal-z, 10001);
+  max-width: min(calc(100vw - 32px), 100%);
+  max-height: calc(100vh - 32px);
+}
+
+.workspace:has(dialog[data-wk-modal="1"]),
+.stage:has(dialog[data-wk-modal="1"]),
+.stage-main:has(dialog[data-wk-modal="1"]) {
+  z-index: auto;
+  isolation: auto;
+}
+
+@media print {
+  .rail,
+  .workspace > header,
+  .actions,
+  #status-chip,
+  #status,
+  #undo,
+  #undo-details,
+  #undo-details-popover,
+  #undo-send,
+  #undo-schedule,
+  .side,
+  .split,
+  #messages,
+  #reader-save-list-open,
+  .reader-actions,
+  .reader-summary-actions,
+  .reader-navigation,
+  dialog,
+  .wk-dialog-backdrop {
+    display: none !important;
+  }
+
+  html,
+  body,
+  .app,
+  .workspace,
+  .stage,
+  .stage-main,
+  .shell,
+  #reader-area,
+  #reader {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #fff !important;
+    color: #000 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  #reader [hidden] {
+    display: none !important;
+  }
 }
