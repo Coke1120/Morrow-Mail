@@ -7,7 +7,7 @@ use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_ipc_dispatcher::Window;
 use serde_json::Value;
 
-/// Handles all 19 Wave 2 B2-3 IPC channels owned by `morrow-compose-reply`:
+/// Handles all 20 Wave 2 B2-3 IPC channels owned by `morrow-compose-reply`:
 /// forward originals, compose context, sent followups, draft & forward prep,
 /// DSN redraft, draft save & wording, scheduled sends, templates, and signatures.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
@@ -41,6 +41,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         "mail:cancelScheduled" => drafts_scheduled::handle_cancel_scheduled(host, payload),
         "mail:restoreScheduled" => drafts_scheduled::handle_restore_scheduled(host, payload),
         "mail:editScheduled" => drafts_scheduled::handle_edit_scheduled(host, payload),
+        "mail:listTemplates" => templates_signatures::handle_list_templates(host, payload),
         "mail:saveTemplate" => templates_signatures::handle_save_template(host, payload),
         "mail:deleteTemplate" => templates_signatures::handle_delete_template(host, payload),
         "mail:listSignatures" => templates_signatures::handle_list_signatures(host, payload),
@@ -481,7 +482,7 @@ mod tests {
 
     #[test]
     fn non_compose_windows_and_compose_template_writes_are_rejected() {
-        const CHANNELS: [&str; 19] = [
+        const CHANNELS: [&str; 20] = [
             "mail:reviewForwardOriginals",
             "mail:stageForwardOriginals",
             "mail:getComposeContext",
@@ -496,6 +497,7 @@ mod tests {
             "mail:cancelScheduled",
             "mail:restoreScheduled",
             "mail:editScheduled",
+            "mail:listTemplates",
             "mail:saveTemplate",
             "mail:deleteTemplate",
             "mail:listSignatures",
@@ -533,6 +535,12 @@ mod tests {
         assert!(dispatch(
             &mut host,
             "mail:getComposeContext",
+            &json!({ "accountId": "acct-1" })
+        )
+        .is_some());
+        assert!(dispatch(
+            &mut host,
+            "mail:listTemplates",
             &json!({ "accountId": "acct-1" })
         )
         .is_some());
@@ -861,5 +869,261 @@ mod tests {
         .unwrap();
         assert_eq!(missing_ctx["value"]["success"], false);
         assert_eq!(missing_ctx["value"]["error"]["code"], "read");
+    }
+
+    fn setup_minimal_accounts_only_profile(name: &str) -> TestHost {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-b23-{name}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        mail.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             INSERT INTO accounts (id, email) VALUES ('acct-1', 'owner@example.test');",
+        )
+        .unwrap();
+        TestHost {
+            dir,
+            events: Vec::new(),
+            window: Window::Main,
+        }
+    }
+
+    #[test]
+    fn missing_template_and_signature_tables_allow_readonly_reads_and_auto_create_on_writes() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let empty_dir = std::env::temp_dir().join(format!("morrow-b23-empty-dir-{nanos}"));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let mut empty_host = TestHost {
+            dir: empty_dir,
+            events: Vec::new(),
+            window: Window::Main,
+        };
+        let empty_tpl_res = templates_signatures::handle_list_templates(
+            &mut empty_host,
+            &json!({ "accountId": "acct-1" }),
+        );
+        assert_eq!(empty_tpl_res["value"]["success"], false);
+        assert_eq!(empty_tpl_res["value"]["error"]["code"], "mail_not_ready");
+        let empty_sig_res =
+            templates_signatures::handle_list_signatures(&mut empty_host, &json!({}));
+        assert_eq!(empty_sig_res["value"]["success"], true);
+        assert_eq!(empty_sig_res["value"]["data"]["signatures"], json!([]));
+        assert!(!empty_host.dir.join("mail.sqlite").exists());
+
+        let mut host = setup_minimal_accounts_only_profile("minimal-tpl-sig");
+        let mail_path = host.dir.join("mail.sqlite");
+        let before_sha = sha256_hex(&std::fs::read(&mail_path).unwrap());
+
+        let list_tpls = templates_signatures::handle_list_templates(
+            &mut host,
+            &json!({ "accountId": "acct-1" }),
+        );
+        assert_eq!(list_tpls["value"]["success"], true);
+        assert_eq!(list_tpls["value"]["data"], json!([]));
+
+        let list_sigs = templates_signatures::handle_list_signatures(
+            &mut host,
+            &json!({ "accountId": "acct-1" }),
+        );
+        assert_eq!(list_sigs["value"]["success"], true);
+        assert_eq!(list_sigs["value"]["data"]["signatures"], json!([]));
+        assert_eq!(
+            list_sigs["value"]["data"]["defaultSignatureId"],
+            Value::Null
+        );
+        assert_eq!(
+            list_sigs["value"]["data"]["defaultSignaturePerAccount"],
+            json!({})
+        );
+        assert_eq!(
+            list_sigs["value"]["data"]["signatureByDomainPerAccount"],
+            json!({})
+        );
+
+        let missing_sig_del = templates_signatures::handle_delete_signature(
+            &mut host,
+            &json!({ "accountId": "acct-1", "id": "sig-missing" }),
+        );
+        assert_eq!(missing_sig_del["value"]["success"], false);
+        assert_eq!(missing_sig_del["value"]["error"]["code"], "not-found");
+
+        assert_eq!(
+            sha256_hex(&std::fs::read(&mail_path).unwrap()),
+            before_sha,
+            "Read-only template/signature listing must not modify mail.sqlite"
+        );
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!host.dir.join(format!("mail.sqlite{suffix}")).exists());
+        }
+
+        // Verify deleteTemplate works on a minimal DB with no mail_templates table.
+        let mut del_first_host = setup_minimal_accounts_only_profile("del-first");
+        let del_missing_tpl = templates_signatures::handle_delete_template(
+            &mut del_first_host,
+            &json!({ "accountId": "acct-1", "id": "11111111-2222-4333-8444-555555555555" }),
+        );
+        assert_eq!(del_missing_tpl["value"]["success"], true);
+        assert_eq!(del_missing_tpl["value"]["data"], true);
+
+        // Save, list, update, and delete template on the minimal accounts-only DB.
+        let created_tpl = templates_signatures::handle_save_template(
+            &mut host,
+            &json!({
+                "accountId": "acct-1",
+                "name": "Status Update",
+                "subject": "Weekly Report",
+                "htmlBody": "<p>All green</p>"
+            }),
+        );
+        assert_eq!(created_tpl["value"]["success"], true);
+        let tpl_id = created_tpl["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let listed_after_save = dispatch(
+            &mut host,
+            "mail:listTemplates",
+            &json!({ "accountId": "acct-1" }),
+        )
+        .unwrap();
+        assert_eq!(listed_after_save["value"]["success"], true);
+        assert_eq!(
+            listed_after_save["value"]["data"],
+            json!([{
+                "id": tpl_id,
+                "name": "Status Update",
+                "subject": "Weekly Report",
+                "htmlBody": "<p>All green</p>"
+            }])
+        );
+
+        let updated_tpl = templates_signatures::handle_save_template(
+            &mut host,
+            &json!({
+                "accountId": "acct-1",
+                "id": tpl_id,
+                "name": "Status Update v2",
+                "subject": "Weekly Report v2",
+                "htmlBody": "<p>Updated</p>"
+            }),
+        );
+        assert_eq!(updated_tpl["value"]["success"], true);
+        assert_eq!(updated_tpl["value"]["data"]["id"], tpl_id);
+        assert_eq!(updated_tpl["value"]["data"]["name"], "Status Update v2");
+
+        let deleted_tpl = templates_signatures::handle_delete_template(
+            &mut host,
+            &json!({ "accountId": "acct-1", "id": tpl_id }),
+        );
+        assert_eq!(deleted_tpl["value"]["success"], true);
+        assert_eq!(deleted_tpl["value"]["data"], true);
+        let listed_after_del = templates_signatures::handle_list_templates(
+            &mut host,
+            &json!({ "accountId": "acct-1" }),
+        );
+        assert_eq!(listed_after_del["value"]["data"], json!([]));
+
+        // Save, list, update, and delete signature + signature_domains on minimal DB.
+        let created_sig = templates_signatures::handle_upsert_signature(
+            &mut host,
+            &json!({
+                "accountId": "acct-1",
+                "name": "Primary",
+                "text": "-- Owner",
+                "isDefault": true,
+                "domains": ["Work.Example"]
+            }),
+        );
+        assert_eq!(created_sig["value"]["success"], true);
+        let sig_id = created_sig["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let listed_sigs = templates_signatures::handle_list_signatures(
+            &mut host,
+            &json!({ "accountId": "acct-1" }),
+        );
+        assert_eq!(listed_sigs["value"]["success"], true);
+        assert_eq!(listed_sigs["value"]["data"]["defaultSignatureId"], sig_id);
+        assert_eq!(
+            listed_sigs["value"]["data"]["signatureByDomainPerAccount"]["acct-1"]["work.example"],
+            sig_id
+        );
+
+        let updated_sig = templates_signatures::handle_upsert_signature(
+            &mut host,
+            &json!({
+                "accountId": "acct-1",
+                "id": sig_id,
+                "name": "Primary HTML",
+                "html": "<p>-- Owner</p>",
+                "isDefault": false,
+                "domains": ["ops.example"]
+            }),
+        );
+        assert_eq!(updated_sig["value"]["success"], true);
+        assert_eq!(updated_sig["value"]["data"]["html"], "<p>-- Owner</p>");
+
+        let deleted_sig = templates_signatures::handle_delete_signature(
+            &mut host,
+            &json!({ "accountId": "acct-1", "id": sig_id }),
+        );
+        assert_eq!(deleted_sig["value"]["success"], true);
+        assert_eq!(deleted_sig["value"]["data"], true);
+        let listed_sigs_after = templates_signatures::handle_list_signatures(
+            &mut host,
+            &json!({ "accountId": "acct-1" }),
+        );
+        assert_eq!(listed_sigs_after["value"]["data"]["signatures"], json!([]));
+
+        // Verify exact legacy Electron columns and index exist.
+        let conn = Connection::open(&mail_path).unwrap();
+        assert_eq!(crate::storage::list_accounts(&conn).len(), 1);
+        let col_names = |table: &str| -> Vec<String> {
+            let mut st = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            st.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            col_names("mail_templates"),
+            vec!["account_id", "id", "name", "subject", "html_body"]
+        );
+        assert_eq!(
+            col_names("signatures"),
+            vec![
+                "id",
+                "account_id",
+                "name",
+                "body_text",
+                "body_html",
+                "is_default",
+                "created_at",
+                "updated_at"
+            ]
+        );
+        assert_eq!(
+            col_names("signature_domains"),
+            vec!["account_id", "domain", "signature_id"]
+        );
+        let idx_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'signatures_account')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(idx_exists);
     }
 }
