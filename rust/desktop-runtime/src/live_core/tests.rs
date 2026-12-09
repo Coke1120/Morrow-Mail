@@ -5217,3 +5217,651 @@ fn w1_a_live_sqlite_refuses_symlink_hardlink_and_unsafe_sidecars() {
         assert!(!real_dir.path().join(MAIL_DB).exists());
     }
 }
+
+#[test]
+fn w2_2_cjk_substrings_indexed_and_unindexed_search() {
+    use rusqlite::params;
+
+    // 1. Existing inspect_terms / index_terms output stays 100% frozen; new helper adds suffixes.
+    assert_eq!(
+        morrow_sqlite_fts::inspect_terms("東京特許許可局").tokens,
+        vec!["東京特許許可局"]
+    );
+    let expanded = morrow_sqlite_fts::index_terms_with_cjk_substrings("東京特許許可局");
+    assert!(expanded.contains(&"許可局".to_owned()), "{expanded:?}");
+
+    // 2. LiveCore search hits newly-indexed CJK suffixes, legacy FTS-indexed-without-suffixes, and unindexed rows.
+    let dir = temp_profile();
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    let new_subj = "東京特許許可局承認";
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+             VALUES ('cjk-1', 'cjk@example.invalid', 'cjk@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('cjk-1', 'INBOX', 'Inbox', 'inbox');",
+        )
+        .unwrap();
+        for (id, subj, body, ts) in [
+            ("m-cjk-new", new_subj, "承認通知", 3000i64),
+            ("m-cjk-legacy", "関西特許許可局報告", "舊索引無切詞", 2000),
+            ("m-cjk-raw", "未索引の許可局案内", "未建索引本文", 1000),
+        ] {
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, has_body, body_complete)
+                 VALUES (?1, 'cjk-1', 'INBOX', 1, 1, ?1, ?2, ?3, 'Sender <s@example.invalid>', '2026-12-09T01:00:00Z', ?4, ?3, 1, 1)",
+                params![id, subj, body, ts],
+            )
+            .unwrap();
+        }
+        // Index m-cjk-new with new CJK substring indexer.
+        db.execute(
+            "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES ('m-cjk-new', ?1, 's@example.invalid', '承認通知')",
+            [new_subj],
+        )
+        .unwrap();
+        for term in morrow_sqlite_fts::index_terms_with_cjk_substrings(new_subj) {
+            db.execute(
+                "INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?1, 'm-cjk-new', 'subject')",
+                [term],
+            )
+            .unwrap();
+        }
+        // Legacy pre-indexed doc with full-word-only token (no CJK suffix tokens).
+        db.execute(
+            "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES ('m-cjk-legacy', '関西特許許可局報告', 's@example.invalid', '舊索引無切詞')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_fts (term, message_id, field) VALUES ('関西特許許可局報告', 'm-cjk-legacy', 'subject')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let search = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "query": "許可局", "accountId": "cjk-1" } }),
+    );
+    assert_eq!(search["value"]["success"], true, "{search}");
+    let hit_ids: Vec<&str> = search["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(hit_ids, vec!["m-cjk-new", "m-cjk-legacy", "m-cjk-raw"]);
+}
+
+#[test]
+fn w2_2_unread_excludes_sent_drafts_trash_spam_snoozed_and_snoozed_folder() {
+    let dir = temp_profile();
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+             VALUES ('u-acc', 'u@example.invalid', 'u@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+             INSERT INTO folders (account_id, path, name, well_known, unread, total) VALUES
+               ('u-acc', 'INBOX', 'Inbox', 'inbox', 3, 4),
+               ('u-acc', 'Work', 'Work', '', 1, 1),
+               ('u-acc', 'Sent', 'Sent', 'sentitems', 1, 1),
+               ('u-acc', 'Drafts', 'Drafts', 'drafts', 1, 1),
+               ('u-acc', 'Trash', 'Trash', 'trash', 1, 1),
+               ('u-acc', 'Spam', 'Spam', 'spam', 1, 1);
+             INSERT INTO messages (id, account_id, folder_path, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread, is_draft) VALUES
+               ('m-in', 'u-acc', 'INBOX', 't-in', 'Inbox Unread', 's', 'a@ex', '2026-12-09T05:00:00Z', 500, 1, 0),
+               ('m-work', 'u-acc', 'Work', 't-work', 'Work Unread', 's', 'a@ex', '2026-12-09T04:00:00Z', 400, 1, 0),
+               ('m-sent', 'u-acc', 'Sent', 't-sent', 'Sent Unread', 's', 'a@ex', '2026-12-09T03:00:00Z', 300, 1, 0),
+               ('m-draft', 'u-acc', 'Drafts', 't-draft', 'Draft Unread', 's', 'a@ex', '2026-12-09T02:00:00Z', 200, 1, 1),
+               ('m-trash', 'u-acc', 'Trash', 't-trash', 'Trash Unread', 's', 'a@ex', '2026-12-09T01:30:00Z', 150, 1, 0),
+               ('m-spam', 'u-acc', 'Spam', 't-spam', 'Spam Unread', 's', 'a@ex', '2026-12-09T01:20:00Z', 120, 1, 0),
+               ('m-snoozed', 'u-acc', 'INBOX', 't-snoozed', 'Snoozed Future', 's', 'a@ex', '2026-12-09T06:00:00Z', 600, 1, 0),
+               ('m-expired', 'u-acc', 'INBOX', 't-expired', 'Snoozed Expired', 's', 'a@ex', '2026-12-09T03:30:00Z', 350, 1, 0);
+             CREATE TABLE IF NOT EXISTS snooze (account_id TEXT NOT NULL, thread_id TEXT NOT NULL, until_iso TEXT NOT NULL, PRIMARY KEY (account_id, thread_id));
+             INSERT INTO snooze (account_id, thread_id, until_iso) VALUES
+               ('u-acc', 't-snoozed', '2099-01-01T00:00:00.000Z'),
+               ('u-acc', 't-expired', '2020-01-01T00:00:00.000Z');",
+        )
+        .unwrap();
+    }
+
+    let accts = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listAccounts", "payload": {} }),
+    );
+    assert_eq!(accts["value"]["success"], true, "{accts}");
+    let acct = &accts["value"]["data"][0];
+    assert_eq!(
+        acct["unreadCount"], 2,
+        "inbox badge subtracts active snoozed unread: {acct}"
+    );
+    let primary = acct["folders"]["primary"].as_array().unwrap();
+    let unread_vf = primary
+        .iter()
+        .find(|f| f["id"] == "__morrow_unread__")
+        .unwrap();
+    let snoozed_vf = primary
+        .iter()
+        .find(|f| f["id"] == "__morrow_snoozed__")
+        .unwrap();
+    assert_eq!(unread_vf["totalCount"], 3, "{unread_vf}");
+    assert_eq!(snoozed_vf["totalCount"], 1, "{snoozed_vf}");
+
+    for payload in [
+        json!({ "accountId": "u-acc", "folderId": "__morrow_unread__", "limit": 50, "offset": 0 }),
+        json!({ "aggregateView": "unread", "limit": 50, "offset": 0 }),
+    ] {
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listFromCache", "payload": payload }),
+        );
+        let ids: Vec<&str> = res["value"]["data"]["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-in", "m-work", "m-expired"], "{res}");
+    }
+
+    for payload in [
+        json!({ "folderKey": "primary", "limit": 50, "offset": 0 }),
+        json!({ "accountId": "u-acc", "folderId": "INBOX", "limit": 50, "offset": 0 }),
+    ] {
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listFromCache", "payload": payload }),
+        );
+        let ids: Vec<&str> = res["value"]["data"]["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-in", "m-expired"], "{res}");
+    }
+
+    let snoozed_list = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "u-acc", "folderId": "__morrow_snoozed__", "limit": 50, "offset": 0 }
+        }),
+    );
+    let sn_ids: Vec<&str> = snoozed_list["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(sn_ids, vec!["m-snoozed"], "{snoozed_list}");
+}
+
+#[test]
+fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
+    use sha2::{Digest, Sha256};
+
+    let sha_hex = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect()
+    };
+
+    let dir = temp_profile();
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    let csv_bytes = b"colA,colB\n1,2\n3,4";
+    let zip_bytes = minimal_zip_bytes();
+    let eml_bytes = b"From: inner@example.invalid\r\nSubject: Inner EML\r\nDate: Mon, 09 Dec 2026 01:00:00 +0000\r\n\r\nInner EML text.\r\n";
+
+    {
+        let ldb = Connection::open(dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        ldb.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+             INSERT INTO folders VALUES ('local-folder:trash', 'Trash', NULL, 1);
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, info_sha TEXT NOT NULL,
+               body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL,
+               raw_size INTEGER NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
+               sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL
+             );
+             CREATE TABLE attachments (
+               message_id TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL, sha TEXT NOT NULL,
+               PRIMARY KEY(message_id, id)
+             );",
+        )
+        .unwrap();
+        for (idx, (id, unread, starred, atts)) in [
+            (
+                "local-message:m1",
+                1i64,
+                0i64,
+                json!([
+                    { "id": "a-csv", "filename": "table.csv", "mimeType": "text/csv", "size": csv_bytes.len() },
+                    { "id": "a-zip", "filename": "arc.zip", "mimeType": "application/zip", "size": zip_bytes.len() },
+                    { "id": "a-eml", "filename": "fwd.eml", "mimeType": "message/rfc822", "size": eml_bytes.len() },
+                ]),
+            ),
+            ("local-message:m2", 1, 0, json!([])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let info_str = json!({
+                "subject": format!("Local Item {idx}"),
+                "from": "sender@example.invalid",
+                "date": "2026-12-09T01:00:00Z",
+                "snippet": "Local snippet",
+                "to": ["owner@example.invalid"],
+                "attachments": atts,
+                "hasAttachments": !atts.as_array().unwrap().is_empty(),
+                "hasBody": true,
+                "bodyComplete": true
+            })
+            .to_string();
+            let body_str = json!({ "textBody": "Local text body", "htmlBody": "<p>Local</p>" }).to_string();
+            let raw = b"From: sender@example.invalid\r\n\r\nRaw\r\n";
+            ldb.execute(
+                "INSERT INTO messages (id, folder_id, info, info_sha, body, body_sha, raw, raw_sha, raw_size, unread, starred, sort_ts, created_at)
+                 VALUES (?1, 'local-folder:archive', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                rusqlite::params![
+                    id,
+                    &info_str,
+                    sha_hex(info_str.as_bytes()),
+                    &body_str,
+                    sha_hex(body_str.as_bytes()),
+                    raw.as_slice(),
+                    sha_hex(raw),
+                    raw.len() as i64,
+                    unread,
+                    starred,
+                    1790000000000i64 + (idx as i64),
+                ],
+            )
+            .unwrap();
+        }
+        for (att_id, data) in [
+            ("a-csv", csv_bytes.as_slice()),
+            ("a-zip", zip_bytes.as_slice()),
+            ("a-eml", eml_bytes.as_slice()),
+        ] {
+            ldb.execute(
+                "INSERT INTO attachments VALUES ('local-message:m1', ?1, ?2, ?3)",
+                rusqlite::params![att_id, data, sha_hex(data)],
+            )
+            .unwrap();
+        }
+    }
+
+    // 1. Mark read & toggle star on __morrow_local__ emit events and preserve info/info_sha integrity!
+    let _ = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:localFoldersUpdated" }),
+    );
+    let _ = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let mr = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markRead",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "isRead": true }
+        }),
+    );
+    assert_eq!(mr["value"]["success"], true, "{mr}");
+    assert!(mr["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["channel"] == "mail:localFoldersUpdated"));
+    assert!(mr["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["channel"] == "mail:emailsUpdated"));
+
+    let ts_single = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:toggleStar",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "isStarred": true }
+        }),
+    );
+    assert_eq!(ts_single["value"]["data"]["isStarred"], true, "{ts_single}");
+
+    let batch_read = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markReadBatch",
+            "payload": {
+                "isRead": true,
+                "items": [{ "accountId": "__morrow_local__", "emailId": "local-message:m2" }]
+            }
+        }),
+    );
+    assert_eq!(
+        batch_read["value"]["data"]["updatedIds"],
+        json!(["local-message:m2"])
+    );
+
+    // info and info_sha remain untouched (SHA-256 preserved) after unread/starred updates!
+    {
+        let ldb = Connection::open(dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        let (info_row, info_sha_row, unread_row, starred_row): (String, String, i64, i64) = ldb
+            .query_row(
+                "SELECT info, info_sha, unread, starred FROM messages WHERE id = 'local-message:m1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(sha_hex(info_row.as_bytes()), info_sha_row);
+        assert_eq!(unread_row, 0);
+        assert_eq!(starred_row, 1);
+    }
+
+    // 2. Non-live mode (--smoke) rejects local archive SQLite writes.
+    let ro_core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let ro_err = ro_core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markRead",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "isRead": false }
+        }),
+    );
+    assert_eq!(ro_err["value"]["success"], false, "{ro_err}");
+
+    // 3. __morrow_local__ attachments: fetchBytes, previewData (.csv & .zip), download, downloadZip, openExternally, previewAttachedMessage, prepareForward.
+    let fetched = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:fetchAttachmentBytes",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "attachmentId": "a-csv" }
+        }),
+    );
+    assert_eq!(fetched["value"]["data"]["data"], json!(csv_bytes.to_vec()));
+
+    let csv_prev = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:previewAttachmentData",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "attachmentId": "a-csv", "filename": "table.csv" }
+        }),
+    );
+    assert_eq!(csv_prev["value"]["data"]["type"], "csv", "{csv_prev}");
+    assert_eq!(
+        csv_prev["value"]["data"]["rows"][0],
+        json!(["colA", "colB"])
+    );
+
+    let zip_prev = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:previewAttachmentData",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "attachmentId": "a-zip" }
+        }),
+    );
+    assert_eq!(
+        zip_prev["value"]["data"]["entries"][0]["name"], "hello.txt",
+        "{zip_prev}"
+    );
+
+    let dl_dir = temp_profile();
+    let dl = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:downloadAttachment",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:m1",
+                "attachmentId": "a-csv",
+                "directory": dl_dir.path()
+            }
+        }),
+    );
+    assert_eq!(dl["value"]["success"], true, "{dl}");
+    assert_eq!(
+        std::fs::read(dl_dir.path().join("table.csv")).unwrap(),
+        csv_bytes
+    );
+
+    let dl_zip = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:downloadAttachmentsZip",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:m1",
+                "directory": dl_dir.path(),
+                "filename": "all.zip"
+            }
+        }),
+    );
+    assert_eq!(dl_zip["value"]["success"], true, "{dl_zip}");
+    assert!(dl_dir.path().join("all.zip").exists());
+
+    let ext = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openAttachmentExternally",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "attachmentId": "a-zip" }
+        }),
+    );
+    assert_eq!(ext["value"]["success"], true, "{ext}");
+    let ext_path = ext["value"]["data"]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(ext_path).unwrap(), zip_bytes);
+    let _ = std::fs::remove_file(ext_path);
+
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "__morrow_local__", "messageId": "local-message:m1" } }),
+    );
+    let eml_prev = core.reply(
+        Window::Reader,
+        &json!({
+            "channel": "mail:previewAttachedMessage",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "attachmentId": "a-eml" }
+        }),
+    );
+    assert_eq!(
+        eml_prev["value"]["data"]["subject"], "Inner EML",
+        "{eml_prev}"
+    );
+
+    let wrong_reader = core.reply(
+        Window::Reader,
+        &json!({
+            "channel": "mail:fetchAttachmentBytes",
+            "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m2", "attachmentId": "a-csv" }
+        }),
+    );
+    assert_eq!(wrong_reader["value"]["success"], false, "{wrong_reader}");
+
+    {
+        let mdb = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        mdb.execute_batch(
+            "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+    }
+
+    let fwd = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:prepareForward",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:m1",
+                "attachmentIds": ["a-csv", "a-zip", "a-eml"]
+            }
+        }),
+    );
+    assert_eq!(fwd["value"]["success"], true, "{fwd}");
+    assert_eq!(
+        fwd["value"]["data"]["attachments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn w2_2_read_full_email_projects_headers_dsn_unsub_and_secondary_windows() {
+    let dir = temp_profile();
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    let csv_bytes = b"k,v\nalpha,1";
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+             VALUES ('sec-1', 'sec@example.invalid', 'sec@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('sec-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject, snippet, from_addr, from_address,
+               date_iso, list_sort_ts, text_body, html_body, has_body, body_complete,
+               recipient_headers_json, dsn_redraft_json, list_unsubscribe_json, attachments_json, has_attachments
+             ) VALUES (
+               'm-1', 'sec-1', 'INBOX', 'thr-1', 'Bounce & Unsub', 'Snip', 'Mailer <b@example.com>', 'b@example.com',
+               '2026-12-09T01:00:00Z', 1000, 'Body', '<p>Body</p>', 1, 1,
+               '{\"replyTo\":[{\"address\":\"rt@example.com\",\"name\":\"RT\"}],\"references\":[\"<r1@ex>\"]}',
+               '{\"kind\":\"report\",\"id\":\"<orig@ex>\",\"failed\":\"bad@ex\"}',
+               '{\"urls\":[\"https://unsub.example.com/optout?tok=secret123\",\"mailto:leave@example.com\"],\"oneClick\":true}',
+               '[{\"id\":\"b-csv\",\"filename\":\"data.csv\",\"mimeType\":\"text/csv\",\"storageUrl\":\"local:blob-csv\"}]',
+               1
+             ), (
+               'm-2', 'sec-1', 'INBOX', 'thr-1', 'Re: Bounce & Unsub', 'Snip2', 'Alice <a@example.com>', 'a@example.com',
+               '2026-12-09T02:00:00Z', 2000, 'Followup', '<p>Followup</p>', 1, 1,
+               '{\"replyTo\":[]}', NULL, NULL, '[]', 0
+             );
+             CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+             INSERT INTO blobs (id, filename, mime, data) VALUES ('blob-csv', 'data.csv', 'text/csv', X'');",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE blobs SET data = ?1 WHERE id = 'blob-csv'",
+            [csv_bytes.as_slice()],
+        )
+        .unwrap();
+    }
+
+    // 1. Projected read_full_email fields & no full HTTPS URL leak in unsubscribe projection.
+    let opened = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:openEmail", "payload": { "accountId": "sec-1", "emailId": "m-1", "cacheOnly": true } }),
+    );
+    let em = &opened["value"]["data"]["email"];
+    assert_eq!(em["replyTo"][0]["address"], "rt@example.com");
+    assert_eq!(em["references"], json!(["<r1@ex>"]));
+    assert_eq!(em["dsnRedraftAvailable"], true);
+    assert_eq!(em["unsubscribeChecked"], true);
+    assert_eq!(em["unsubscribe"]["kind"], "oneclick");
+    assert_eq!(em["unsubscribe"]["destination"], "unsub.example.com");
+    assert!(!em["unsubscribe"]["destination"]
+        .as_str()
+        .unwrap()
+        .contains("secret123"));
+
+    // 2. window_boot_read allows SnoozeEffective & ConversationViewEnabled across Main/Compose/Reader.
+    for win in [Window::Main, Window::Compose, Window::Reader] {
+        if win == Window::Reader {
+            core.with_state(|s| {
+                s.reader_seed = Some(json!({ "accountId": "sec-1", "messageId": "m-1" }));
+            });
+        }
+        assert!(core.reply(
+            win,
+            &json!({ "channel": "morrow:configGetSnoozeEffective" })
+        )["value"]
+            .is_boolean());
+        assert!(core.reply(
+            win,
+            &json!({ "channel": "morrow:configGetConversationViewEnabled" })
+        )["value"]
+            .is_boolean());
+    }
+
+    // 3. Window::Compose supports thread messages, readCachedBody, openEmail, and previewAttachmentData from blobs!
+    let c_thread = core.reply(
+        Window::Compose,
+        &json!({ "channel": "mail:listThreadMessages", "payload": { "accountId": "sec-1", "threadId": "thr-1" } }),
+    );
+    assert_eq!(c_thread["value"]["data"].as_array().unwrap().len(), 2);
+    let c_cached = core.reply(
+        Window::Compose,
+        &json!({ "channel": "mail:readCachedBody", "payload": { "accountId": "sec-1", "emailId": "m-1", "bodyEpoch": 0 } }),
+    );
+    assert_eq!(c_cached["value"]["success"], true);
+    let c_open = core.reply(
+        Window::Compose,
+        &json!({ "channel": "mail:openEmail", "payload": { "accountId": "sec-1", "emailId": "m-1", "cacheOnly": true } }),
+    );
+    assert_eq!(c_open["value"]["data"]["isThread"], true);
+    let c_csv = core.reply(
+        Window::Compose,
+        &json!({ "channel": "mail:previewAttachmentData", "payload": { "accountId": "sec-1", "emailId": "m-1", "attachmentId": "b-csv" } }),
+    );
+    assert_eq!(c_csv["value"]["data"]["type"], "csv", "{c_csv}");
+
+    // 4. Window::Reader isolates omitted includeThread (live-smoke invariant), expands when includeThread=true,
+    // supports searchSender, and admits reader:open only without link!
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "sec-1", "messageId": "m-1" }));
+    });
+    let r_single = core.reply(
+        Window::Reader,
+        &json!({ "channel": "mail:openEmail", "payload": { "accountId": "sec-1", "emailId": "m-1", "cacheOnly": true } }),
+    );
+    assert_eq!(r_single["value"]["data"]["isThread"], false, "{r_single}");
+    assert_eq!(
+        r_single["value"]["data"]["threadMessages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let r_open = core.reply(
+        Window::Reader,
+        &json!({ "channel": "mail:openEmail", "payload": { "accountId": "sec-1", "emailId": "m-1", "cacheOnly": true, "includeThread": true } }),
+    );
+    assert_eq!(r_open["value"]["data"]["isThread"], true, "{r_open}");
+    assert_eq!(
+        r_open["value"]["data"]["threadMessages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let r_sender = core.reply(
+        Window::Reader,
+        &json!({ "channel": "mail:searchSender", "payload": { "address": "a@example.com" } }),
+    );
+    assert_eq!(r_sender["value"]["success"], true);
+    assert_eq!(r_sender["value"]["data"]["rows"][0]["id"], "m-2");
+
+    let r_link_rejected = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "link": "morrow-message://open/v1/abc" } }),
+    );
+    assert_eq!(
+        r_link_rejected["error"], "Unsupported channel",
+        "{r_link_rejected}"
+    );
+
+    let r_nav = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "sec-1", "messageId": "m-2" } }),
+    );
+    assert_eq!(r_nav["openReader"], true, "{r_nav}");
+    assert_eq!(r_nav["readerTarget"]["messageId"], "m-2");
+}

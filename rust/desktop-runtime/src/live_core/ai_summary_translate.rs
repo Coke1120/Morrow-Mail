@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -907,9 +907,65 @@ pub(crate) fn handle_cancel_summary<E: PlatformEffects>(
 }
 
 #[derive(Clone)]
-struct OwnedNode {
+pub(crate) struct OwnedNode {
     node_id: String,
     text: String,
+}
+
+#[derive(Clone)]
+struct TranslateSourceState {
+    subject: String,
+    nodes: Vec<OwnedNode>,
+    origin_window_key: WindowKey,
+    from_reader: bool,
+}
+
+static TRANSLATE_SOURCES: OnceLock<Mutex<HashMap<(usize, String), TranslateSourceState>>> =
+    OnceLock::new();
+
+fn translate_sources_map() -> &'static Mutex<HashMap<(usize, String), TranslateSourceState>> {
+    TRANSLATE_SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn core_scope_id<E: PlatformEffects>(core: &LiveCore<E>) -> usize {
+    Arc::as_ptr(&core.state) as usize
+}
+
+fn take_or_clone_translate_source<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    req_id: &str,
+) -> Option<TranslateSourceState> {
+    let key = (core_scope_id(core), req_id.to_owned());
+    let guard = match translate_sources_map().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.get(&key).cloned()
+}
+
+fn store_translate_source<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    req_id: &str,
+    src: TranslateSourceState,
+) {
+    let scope = core_scope_id(core);
+    let key = (scope, req_id.to_owned());
+    let mut guard = match translate_sources_map().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let scoped_count = guard.keys().filter(|(s, _)| *s == scope).count();
+    if scoped_count >= 16 && !guard.contains_key(&key) {
+        if let Some(evict) = guard.keys().find(|(s, _)| *s == scope).cloned() {
+            guard.remove(&evict);
+        }
+    }
+    if guard.len() >= 128 && !guard.contains_key(&key) {
+        if let Some(evict) = guard.keys().next().cloned() {
+            guard.remove(&evict);
+        }
+    }
+    guard.insert(key, src);
 }
 
 #[derive(Clone)]
@@ -924,7 +980,7 @@ struct TranslateFinalizeGuard<'a, E: PlatformEffects> {
     origin_window_key: WindowKey,
     req_id: String,
     subject: String,
-    language_label: String,
+    target_lang: Language,
     original: String,
     translated: String,
     current: usize,
@@ -955,7 +1011,7 @@ impl<E: PlatformEffects> Drop for TranslateFinalizeGuard<'_, E> {
                 self.core,
                 &self.req_id,
                 &self.subject,
-                &self.language_label,
+                self.target_lang,
                 &self.original,
                 &self.translated,
                 msg,
@@ -985,29 +1041,47 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
         Err(msg) => return json!({ "value": super::error_envelope("translate-language", msg) }),
     };
 
-    let raw_nodes = payload["nodes"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let owned_nodes: Vec<OwnedNode> = raw_nodes
-        .iter()
-        .filter_map(|item| {
-            let id = item["node_id"].as_str()?;
-            let text = item["text"].as_str().unwrap_or_default();
-            (!id.is_empty() && !text.is_empty()).then(|| OwnedNode {
-                node_id: id.to_owned(),
-                text: text.to_owned(),
-            })
-        })
-        .collect();
+    let stored_source = if payload.get("nodes").is_none() {
+        take_or_clone_translate_source(core, req_id)
+    } else {
+        None
+    };
+    let (owned_nodes, stored_subject, effective_origin_key, effective_from_reader) =
+        if payload.get("nodes").is_some() {
+            let raw_nodes = payload["nodes"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let parsed: Vec<OwnedNode> = raw_nodes
+                .iter()
+                .filter_map(|item| {
+                    let id = item["node_id"].as_str()?;
+                    let text = item["text"].as_str().unwrap_or_default();
+                    (!id.is_empty() && !text.is_empty()).then(|| OwnedNode {
+                        node_id: id.to_owned(),
+                        text: text.to_owned(),
+                    })
+                })
+                .collect();
+            (parsed, None, origin_window_key, from_reader)
+        } else if let Some(stored) = stored_source {
+            (
+                stored.nodes,
+                Some(stored.subject),
+                stored.origin_window_key,
+                stored.from_reader,
+            )
+        } else {
+            (Vec::new(), None, origin_window_key, from_reader)
+        };
 
     if owned_nodes.is_empty() {
         if core.live_draft_worker_enabled() {
             publish_translate_snapshot(
                 core,
                 req_id,
-                "",
-                target_lang.label(),
+                stored_subject.as_deref().unwrap_or(""),
+                target_lang,
                 "",
                 "",
                 "",
@@ -1048,11 +1122,11 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let handle = ActiveTranslateHandle {
-        origin_window_key,
-        from_reader,
+        origin_window_key: effective_origin_key,
+        from_reader: effective_from_reader,
         cancelled: Arc::clone(&cancelled),
     };
-    let reader_subject = if from_reader {
+    let reader_subject = if effective_from_reader {
         core.with_state(|state| {
             state
                 .reader_seed
@@ -1069,8 +1143,19 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+        .or(stored_subject)
         .unwrap_or(reader_subject);
 
+    store_translate_source(
+        core,
+        req_id,
+        TranslateSourceState {
+            subject: subject.clone(),
+            nodes: owned_nodes.clone(),
+            origin_window_key: effective_origin_key,
+            from_reader: effective_from_reader,
+        },
+    );
     core.with_state(|state| {
         if let Some(prev) = state.active_translations.insert(req_id.to_owned(), handle) {
             prev.cancelled.store(true, Ordering::Release);
@@ -1081,7 +1166,13 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
         return json!({
             "value": {
                 "success": true,
-                "data": { "reqId": req_id, "batches": batch_count, "pieces": pieces }
+                "data": {
+                    "reqId": req_id,
+                    "batches": batch_count,
+                    "pieces": pieces,
+                    "targetLanguage": target_lang.code(),
+                    "language": target_lang.label(),
+                }
             },
             "mailTranslateEvent": {
                 "reqId": req_id,
@@ -1101,12 +1192,11 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
             .join("\n\n"),
         TRANSLATE_BODY_CAP_UTF16,
     );
-    let language_label = target_lang.label().to_owned();
     publish_translate_snapshot(
         core,
         req_id,
         &subject,
-        &language_label,
+        target_lang,
         &original,
         "",
         "",
@@ -1124,11 +1214,10 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_live_translate(
                     &worker_core,
-                    origin_window_key,
+                    effective_origin_key,
                     &req_id_owned,
                     target_lang,
                     subject,
-                    language_label,
                     original,
                     owned_nodes,
                     owned_batches,
@@ -1148,7 +1237,13 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
     json!({
         "value": {
             "success": true,
-            "data": { "reqId": req_id, "batches": batch_count, "pieces": pieces }
+            "data": {
+                "reqId": req_id,
+                "batches": batch_count,
+                "pieces": pieces,
+                "targetLanguage": target_lang.code(),
+                "language": target_lang.label(),
+            }
         },
         "mailTranslateEvent": {
             "reqId": req_id,
@@ -1241,7 +1336,6 @@ fn run_live_translate<E: PlatformEffects>(
     req_id: &str,
     target_lang: Language,
     subject: String,
-    language_label: String,
     original: String,
     nodes: Vec<OwnedNode>,
     batches: Vec<Vec<OwnedPiece>>,
@@ -1253,7 +1347,7 @@ fn run_live_translate<E: PlatformEffects>(
         origin_window_key,
         req_id: req_id.to_owned(),
         subject,
-        language_label,
+        target_lang,
         original,
         translated: String::new(),
         current: 0,
@@ -1376,7 +1470,7 @@ fn run_live_translate<E: PlatformEffects>(
                             core,
                             req_id,
                             &guard.subject,
-                            &guard.language_label,
+                            guard.target_lang,
                             &guard.original,
                             &guard.translated,
                             "",
@@ -1413,7 +1507,7 @@ fn run_live_translate<E: PlatformEffects>(
             core,
             req_id,
             &guard.subject,
-            &guard.language_label,
+            guard.target_lang,
             &guard.original,
             &final_translated,
             "",
@@ -1562,7 +1656,7 @@ fn translate_batch_recursive<E: PlatformEffects>(
                         guard.core,
                         &guard.req_id,
                         &guard.subject,
-                        &guard.language_label,
+                        guard.target_lang,
                         &guard.original,
                         &guard.translated,
                         "",
@@ -1696,7 +1790,7 @@ fn recover_translate_batch<E: PlatformEffects>(
                             guard.core,
                             &guard.req_id,
                             &guard.subject,
-                            &guard.language_label,
+                            guard.target_lang,
                             &guard.original,
                             &guard.translated,
                             "",
@@ -1770,7 +1864,7 @@ fn fail_translate_with_guard<E: PlatformEffects>(
             guard.core,
             &guard.req_id,
             &guard.subject,
-            &guard.language_label,
+            guard.target_lang,
             &guard.original,
             &guard.translated,
             message,
@@ -1804,7 +1898,7 @@ fn publish_translate_snapshot<E: PlatformEffects>(
     core: &LiveCore<E>,
     req_id: &str,
     subject: &str,
-    language: &str,
+    target_lang: Language,
     original: &str,
     translated: &str,
     error: &str,
@@ -1818,7 +1912,8 @@ fn publish_translate_snapshot<E: PlatformEffects>(
             "seq": state.next_translate_seq,
             "reqId": req_id,
             "subject": subject,
-            "language": language,
+            "language": target_lang.label(),
+            "targetLanguage": target_lang.code(),
             "original": original,
             "translated": translated,
             "error": error,
@@ -3462,5 +3557,118 @@ mod tests {
             matches!(listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
             "smoke mode must never touch outbound AI HTTP"
         );
+    }
+
+    #[test]
+    fn translate_target_switch_in_window_translate_cancels_and_retranslates_with_stored_source() {
+        let dir = temp_profile();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let (_hdr, req_body) = read_http_request(&mut stream);
+                let parsed: Value = serde_json::from_str(&req_body).unwrap_or(Value::Null);
+                let req_nodes: Vec<Value> = parsed["messages"][1]["content"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let lang_tag = if req_body.contains("Japanese") {
+                    "JA"
+                } else {
+                    "EN"
+                };
+                let rows: Vec<Value> = if req_nodes.is_empty() {
+                    vec![json!({ "node_id": "n1", "text": format!("{lang_tag}:Hello") })]
+                } else {
+                    req_nodes
+                        .iter()
+                        .map(|n| json!({ "node_id": n["node_id"], "text": format!("{lang_tag}:Hello") }))
+                        .collect()
+                };
+                let reply_json = json!({ "translations": rows });
+                let payload = json!({
+                    "choices": [{
+                        "message": { "content": reply_json.to_string() },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let core = LiveCore::new(dir.path().to_owned(), AiTestEffects::default()).unwrap();
+        core.enable_live_draft_worker();
+        let base_url = format!("http://{addr}/v1");
+        write_api_key_config(&core, &base_url, "test-model");
+        let translate_key = WindowKey::Translate(31);
+        let _ = core.reply_for_key(
+            translate_key,
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+        assert!(core.reply_for_key(
+            translate_key,
+            &json!({ "channel": "morrow:configGetTranslateTargetLanguage" }),
+        )["value"]
+            .is_string());
+
+        let first = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-sw-1",
+                    "subject": "Switch Test",
+                    "targetLanguage": "en",
+                    "nodes": [{ "node_id": "n1", "text": "Bonjour" }]
+                }
+            }),
+        );
+        assert_eq!(first["value"]["success"], true, "{first}");
+        let en_evs = collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+            evs.iter()
+                .any(|e| e["payload"]["reqId"] == "tr-sw-1" && e["payload"]["pending"] == false)
+        });
+        let en_final = &en_evs.last().unwrap()["payload"];
+        assert_eq!(en_final["translated"], "EN:Hello", "{en_evs:?}");
+        assert_eq!(en_final["targetLanguage"], "en");
+
+        // Switch target language from Window::Translate without re-sending nodes!
+        let switched = core.reply_for_key(
+            translate_key,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "tr-sw-1", "targetLanguage": "ja" }
+            }),
+        );
+        assert_eq!(switched["value"]["success"], true, "{switched}");
+        assert_eq!(switched["value"]["data"]["targetLanguage"], "ja");
+        let ja_evs = collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+            evs.iter().any(|e| {
+                e["payload"]["reqId"] == "tr-sw-1"
+                    && e["payload"]["targetLanguage"] == "ja"
+                    && e["payload"]["pending"] == false
+            })
+        });
+        let ja_final = &ja_evs.last().unwrap()["payload"];
+        assert_eq!(ja_final["translated"], "JA:Hello", "{ja_final}");
+        assert_eq!(ja_final["language"], "Japanese");
+        assert_eq!(ja_final["subject"], "Switch Test");
+
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
     }
 }
