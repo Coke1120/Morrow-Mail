@@ -60,6 +60,7 @@ pub(crate) struct SummaryColumns {
     pub(crate) has_starred: bool,
     pub(crate) has_is_draft: bool,
     pub(crate) has_has_attachments: bool,
+    pub(crate) has_disposition_json: bool,
     pub(crate) has_gmail_id: bool,
 }
 
@@ -90,6 +91,7 @@ impl SummaryColumns {
                 "starred" => cols.has_starred = true,
                 "is_draft" => cols.has_is_draft = true,
                 "has_attachments" => cols.has_has_attachments = true,
+                "disposition_json" => cols.has_disposition_json = true,
                 "gmail_id" => cols.has_gmail_id = true,
                 _ => {}
             }
@@ -959,12 +961,17 @@ pub fn read_full_email(
     } else {
         "0 AS starred"
     };
+    let disposition_expr = if cols.has_disposition_json {
+        "disposition_json"
+    } else {
+        "NULL AS disposition_json"
+    };
     let full_sql = format!(
         "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
                 date_iso, unread, has_body, body_complete, body_warning, thread_id, snippet,
                 list_sort_ts, text_body, html_body, to_json, cc_json, bcc_json,
                 attachments_json, is_draft, draft_pending, rfc_message_id, in_reply_to,
-                {starred_expr}
+                {starred_expr}, {disposition_expr}
          FROM main.messages
          WHERE id COLLATE BINARY = ?1 AND (?2 IS NULL OR account_id COLLATE BINARY = ?2)"
     );
@@ -980,44 +987,95 @@ pub fn read_full_email(
     else {
         return Ok(None);
     };
+    let row_id: String = row.get(0).unwrap_or_default();
+    let row_account_id: String = row.get(1).unwrap_or_default();
+    let row_folder_path: String = row.get(2).unwrap_or_default();
     let subject: String = row.get(3).unwrap_or_default();
     let from_raw: String = row.get(4).unwrap_or_default();
     let from_addr: Option<String> = row.get(5).unwrap_or(None);
     let from_name: Option<String> = row.get(6).unwrap_or(None);
+    let date_iso: String = row.get(7).unwrap_or_default();
+    let thread_id: Option<String> = row.get(12).unwrap_or(None);
     let text_body: Option<String> = row.get(15).unwrap_or(None);
     let html_body: Option<String> = row.get(16).unwrap_or(None);
-    let attachments_json: String = row.get(20).unwrap_or_else(|_| "[]".into());
+    let to_json_raw = row
+        .get::<_, Option<String>>(17)
+        .unwrap_or(None)
+        .unwrap_or_else(|| "[]".into());
+    let cc_json_raw = row
+        .get::<_, Option<String>>(18)
+        .unwrap_or(None)
+        .unwrap_or_else(|| "[]".into());
+    let bcc_json_raw = row
+        .get::<_, Option<String>>(19)
+        .unwrap_or(None)
+        .unwrap_or_else(|| "[]".into());
+    let attachments_json: String = row
+        .get::<_, Option<String>>(20)
+        .unwrap_or(None)
+        .unwrap_or_else(|| "[]".into());
     let attachments: Value = serde_json::from_str(&attachments_json).unwrap_or_else(|_| json!([]));
-    let to = parse_json_array(row.get::<_, Option<String>>(17).unwrap_or(None));
-    let cc = parse_json_array(row.get::<_, Option<String>>(18).unwrap_or(None));
-    let bcc = parse_json_array(row.get::<_, Option<String>>(19).unwrap_or(None));
+    let to = parse_json_array(Some(to_json_raw.clone()));
+    let cc = parse_json_array(Some(cc_json_raw.clone()));
+    let bcc = parse_json_array(Some(bcc_json_raw.clone()));
     let is_draft = row.get::<_, i64>(21).unwrap_or(0) != 0;
     let draft_pending = row.get::<_, i64>(22).unwrap_or(0) != 0;
+    let rfc_message_id: Option<String> = row.get(23).unwrap_or(None);
+    let in_reply_to: Option<String> = row.get(24).unwrap_or(None);
     let is_starred = row.get::<_, Option<i64>>(25).unwrap_or(None).unwrap_or(0) != 0;
-    let mut revision = String::with_capacity(64);
-    for byte in Sha256::digest(format!(
-        "{}:{}:{}",
-        email_id,
-        subject,
-        text_body.as_deref().unwrap_or_default()
-    )) {
-        let _ = write!(revision, "{byte:02x}");
-    }
+    let disposition_json: Option<String> = row.get(26).unwrap_or(None);
+    let revision = if is_draft {
+        let draft_row = morrow_compose_reply::storage::MessageRow {
+            id: row_id.clone(),
+            account_id: row_account_id.clone(),
+            folder_path: row_folder_path.clone(),
+            uid: 0,
+            uid_validity: 0,
+            thread_id: thread_id.clone().unwrap_or_default(),
+            rfc_message_id: rfc_message_id.clone(),
+            in_reply_to: in_reply_to.clone(),
+            subject: subject.clone(),
+            from_addr: from_raw.clone(),
+            from_address: from_addr
+                .clone()
+                .unwrap_or_else(|| morrow_compose_reply::address(&from_raw)),
+            from_display_name: from_name.clone().unwrap_or_default(),
+            to_json: to_json_raw,
+            cc_json: cc_json_raw,
+            bcc_json: bcc_json_raw,
+            date_iso: date_iso.clone(),
+            date_source: None,
+            is_draft: 1,
+            has_attachments: 0,
+            html_body: html_body.clone(),
+            text_body: text_body.clone(),
+            attachments_json,
+            body_complete: 1,
+            body_warning: None,
+            recipient_headers_json: None,
+            dsn_redraft_json: None,
+            disposition_json,
+            gmail_id: None,
+        };
+        morrow_compose_reply::storage::draft_revision(&draft_row)
+    } else {
+        String::new()
+    };
     Ok(Some(json!({
-        "id": row.get::<_, String>(0).unwrap_or_default(),
-        "accountId": row.get::<_, String>(1).unwrap_or_default(),
-        "folderId": row.get::<_, String>(2).unwrap_or_default(),
+        "id": row_id,
+        "accountId": row_account_id,
+        "folderId": row_folder_path,
         "subject": subject,
         "from": sender_preview(from_raw, from_addr.clone(), from_name.clone()),
         "fromAddress": from_addr,
         "fromDisplayName": from_name,
-        "date": row.get::<_, String>(7).unwrap_or_default(),
+        "date": date_iso,
         "unread": row.get::<_, i64>(8).unwrap_or(0) != 0,
         "isStarred": is_starred,
         "hasBody": row.get::<_, i64>(9).unwrap_or(0) != 0,
         "bodyComplete": row.get::<_, i64>(10).unwrap_or(0) != 0,
         "bodyWarning": row.get::<_, Option<String>>(11).unwrap_or(None).unwrap_or_default(),
-        "threadId": row.get::<_, Option<String>>(12).unwrap_or(None),
+        "threadId": thread_id,
         "snippet": row.get::<_, Option<String>>(13).unwrap_or(None).unwrap_or_default(),
         "listSortTs": row.get::<_, i64>(14).unwrap_or(0),
         "textBody": text_body,
@@ -1030,8 +1088,8 @@ pub fn read_full_email(
         "isDraft": is_draft,
         "draftPending": draft_pending,
         "draftRevision": revision,
-        "messageId": row.get::<_, Option<String>>(23).unwrap_or(None),
-        "inReplyTo": row.get::<_, Option<String>>(24).unwrap_or(None),
+        "messageId": rfc_message_id,
+        "inReplyTo": in_reply_to,
         "bodyEpoch": 0,
     })))
 }

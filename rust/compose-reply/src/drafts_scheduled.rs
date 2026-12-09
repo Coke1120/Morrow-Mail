@@ -43,12 +43,62 @@ fn address_strings(input: Option<&Value>) -> Vec<String> {
     Vec::new()
 }
 
-fn address_list_from_input(input: Option<&Value>) -> Vec<String> {
-    let raw = address_strings(input);
-    if raw.is_empty() {
-        return Vec::new();
+fn draft_recipient_list(input: Option<&Value>) -> Result<Vec<String>, Value> {
+    let Some(val) = input else {
+        return Ok(Vec::new());
+    };
+    let items: Vec<&Value> = if let Some(arr) = val.as_array() {
+        arr.iter().collect()
+    } else if !val.is_null() {
+        vec![val]
+    } else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(s) = item.as_str() {
+            if s.contains(['\r', '\n', '\0']) {
+                return Err(fail(
+                    "invalid",
+                    "Recipients cannot contain control characters.",
+                ));
+            }
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_addr = obj
+            .get("address")
+            .or_else(|| obj.get("email"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+        if raw_addr.contains(['\r', '\n', '\0']) || raw_name.contains(['\r', '\n', '\0']) {
+            return Err(fail(
+                "invalid",
+                "Recipients cannot contain control characters.",
+            ));
+        }
+        let addr = raw_addr.trim();
+        if addr.is_empty() {
+            continue;
+        }
+        let name = raw_name.trim();
+        let quoted;
+        let label = if name.contains(['"', '<', '>', ',', ';']) {
+            quoted = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+            &quoted
+        } else {
+            name
+        };
+        out.push(crate::sender_preview(addr, label));
     }
-    crate::addresses(&json!(raw))
+    Ok(out)
 }
 
 fn has_any_recipient(to: &Value, cc: &Value, bcc: &Value) -> bool {
@@ -285,10 +335,11 @@ pub fn handle_get_compose_context(host: &mut dyn SpokeHost, payload: &Value) -> 
     if let Some(msg) = message {
         resolved["replyTo"] = msg["replyTo"].clone();
         if matches!(kind, "reply" | "all" | "forward") {
-            let seed = reply::seed(&msg, kind, &resolved);
+            let seed = reply::seed(&msg, kind, &resolved["selfAddresses"]);
             resolved["seed"] = seed;
         }
     }
+    resolved["settings"] = settings;
     ok(resolved)
 }
 
@@ -400,9 +451,18 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         .to_owned();
     let text = strip_html_plain(&html);
     let snippet: String = text.chars().take(180).collect();
-    let to_list = address_list_from_input(payload.get("to"));
-    let cc_list = address_list_from_input(payload.get("cc"));
-    let bcc_list = address_list_from_input(payload.get("bcc"));
+    let to_list = match draft_recipient_list(payload.get("to")) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let cc_list = match draft_recipient_list(payload.get("cc")) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let bcc_list = match draft_recipient_list(payload.get("bcc")) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
     let date_iso = now_iso();
     let sort_ts = now_ms();
     let message_id = rfc_message_id(&account.email);
@@ -1296,9 +1356,18 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         .unwrap_or("");
     let date_iso = now_iso();
     let sort_ts = now_ms();
-    let to_list = address_list_from_input(parsed_payload.get("to"));
-    let cc_list = address_list_from_input(parsed_payload.get("cc"));
-    let bcc_list = address_list_from_input(parsed_payload.get("bcc"));
+    let to_list = match draft_recipient_list(parsed_payload.get("to")) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let cc_list = match draft_recipient_list(parsed_payload.get("cc")) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let bcc_list = match draft_recipient_list(parsed_payload.get("bcc")) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
     let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".to_owned());
 
     let tx = match conn.transaction() {

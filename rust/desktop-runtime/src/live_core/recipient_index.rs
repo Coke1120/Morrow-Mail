@@ -475,18 +475,48 @@ fn trim_js(text: &str) -> &str {
     text.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}')
 }
 
+fn last_angled(text: &str) -> Option<&str> {
+    let mut last = None;
+    let mut angle_start: Option<usize> = None;
+    let mut chars = text.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '"' && angle_start.is_none() {
+            let mut snapshot = chars.clone();
+            let mut closed = false;
+            while let Some((_, qch)) = snapshot.next() {
+                if qch == '\\' {
+                    snapshot.next();
+                    continue;
+                }
+                if qch == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed {
+                chars = snapshot;
+                continue;
+            }
+        }
+        match ch {
+            '<' => angle_start = Some(i + 1),
+            '>' => {
+                if let Some(start) = angle_start.take().filter(|&start| start < i) {
+                    last = Some(&text[start..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
 fn recipient_address(text: &str) -> Option<String> {
     let text = trim_js(text);
     if text.contains(['\r', '\n', '\0']) {
         return None;
     }
-    let bare = trim_js(
-        text.split('<')
-            .skip(1)
-            .filter_map(|piece| piece.split_once('>').map(|(addr, _)| addr))
-            .find(|addr| !addr.is_empty())
-            .unwrap_or(text),
-    );
+    let bare = trim_js(last_angled(text).unwrap_or(text));
     let (local, domain) = bare.split_once('@')?;
     if local.is_empty()
         || !domain

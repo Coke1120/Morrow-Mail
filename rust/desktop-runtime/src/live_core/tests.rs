@@ -2740,7 +2740,10 @@ fn sf2_local_archive_read_folders_list_search_and_security_gates() {
             "payload": { "accountId": "__morrow_local__", "emailId": "loc-1" }
         }),
     );
-    assert_eq!(opened["value"]["success"], true);
+    assert_eq!(
+        opened["value"]["success"], true,
+        "mail:openEmail failed: {opened:?}"
+    );
     assert_eq!(opened["value"]["data"]["email"]["id"], "loc-1");
     assert!(opened["value"]["data"]["email"]["textBody"]
         .as_str()
@@ -3481,4 +3484,186 @@ fn live_core_list_accounts_supports_minimal_four_column_fixture_and_missing_tabl
     );
     assert_eq!(err_reply["value"]["success"], false);
     assert_eq!(err_reply["value"]["error"]["code"], "mail_db");
+}
+
+#[test]
+fn bug04_draft_revision_matches_across_desktop_runtime_compose_reply_and_mail_engine() {
+    let dir = temp_profile();
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap');
+         CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, PRIMARY KEY (account_id, path));
+         CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_body INTEGER NOT NULL DEFAULT 1, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT, disposition_json TEXT, gmail_id TEXT);
+         CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+         INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name, send_as_json)
+         VALUES ('syn-1', 'owner@example.invalid', 'owner@example.invalid', 'custom', 'imap.example.invalid', 993, 1, 'smtp.example.invalid', 587, 1, 1000, 'Owner Name', '{\"email\":\"owner@example.invalid\",\"identities\":[{\"email\":\"owner@example.invalid\",\"name\":\"Owner Name\",\"verified\":true}]}');
+         INSERT INTO folders (account_id, path, name, well_known) VALUES ('syn-1', 'Drafts', 'Drafts', 'drafts');
+         INSERT INTO blobs (id, filename, mime, data) VALUES ('blob-1', 'note.txt', 'text/plain', X'6869');"
+    )
+    .unwrap();
+    drop(db);
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let saved = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:upsertDraft",
+            "payload": {
+                "accountId": "syn-1",
+                "fromAddress": "owner@example.invalid",
+                "fromDisplayName": "Custom Alias Name",
+                "to": ["Alice <alice@example.invalid>"],
+                "cc": ["cc@example.invalid"],
+                "bcc": ["bcc@example.invalid"],
+                "subject": "Draft with attachment",
+                "body": "<p>Hello <b>draft</b></p>",
+                "inReplyTo": "<parent@example.invalid>",
+                "threadId": "thr-draft",
+                "attachments": [{
+                    "id": "blob-1",
+                    "filename": "note.txt",
+                    "mimeType": "text/plain",
+                    "size": 2,
+                    "storageUrl": "local:blob-1"
+                }]
+            }
+        }),
+    );
+    assert_eq!(saved["value"]["success"], true);
+    let draft_id = saved["value"]["data"]["draftId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let upsert_rev = saved["value"]["data"]["draftRevision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Inject disposition_json to cover the optional 16th revision element too.
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "UPDATE messages SET disposition_json = ?1 WHERE id = ?2",
+            rusqlite::params![r#"{"kind":"reply"}"#, &draft_id],
+        )
+        .unwrap();
+    }
+
+    let opened = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": &draft_id }
+        }),
+    );
+    assert_eq!(
+        opened["value"]["success"], true,
+        "mail:openEmail failed: {opened:?}"
+    );
+    let open_rev = opened["value"]["data"]["email"]["draftRevision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        open_rev, upsert_rev,
+        "disposition_json change must update revision"
+    );
+
+    let prepared = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:prepareDraft",
+            "payload": { "emailId": &draft_id, "draftRevision": &open_rev }
+        }),
+    );
+    assert_eq!(
+        prepared["value"]["success"], true,
+        "mail:prepareDraft must accept revision from mail:openEmail: {prepared:?}"
+    );
+
+    let resaved = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:upsertDraft",
+            "payload": {
+                "accountId": "syn-1",
+                "emailId": &draft_id,
+                "draftRevision": &open_rev,
+                "fromAddress": "owner@example.invalid",
+                "to": ["Alice <alice@example.invalid>"],
+                "subject": "Draft with attachment v2",
+                "body": "<p>Updated wording</p>"
+            }
+        }),
+    );
+    assert_eq!(
+        resaved["value"]["success"], true,
+        "mail:upsertDraft must accept revision from mail:openEmail: {resaved:?}"
+    );
+    let final_rev = resaved["value"]["data"]["draftRevision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    assert!(
+        morrow_mail_engine::storage::cleanup_submitted_draft(
+            &db,
+            "syn-1",
+            Some(&draft_id),
+            Some(&final_rev),
+        ),
+        "mail-engine cleanup_submitted_draft must accept compose-reply draftRevision"
+    );
+    let remaining: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE id = ?1",
+            [&draft_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[test]
+fn bug07_recipient_index_resolves_terminal_angle_address() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO messages (
+                id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                date_iso, date_source, list_sort_ts, unread, has_body, body_complete, body_warning,
+                thread_id, snippet, text_body, html_body, to_json, cc_json, bcc_json, attachments_json,
+                is_draft, draft_pending, rfc_message_id, in_reply_to
+            ) VALUES (
+                'm-angle', 'syn-1', 'INBOX', 'Angles',
+                'Team <Ops> <ops@example.invalid>', '', '',
+                '2026-12-09T00:00:00Z', 'header', 1_800_000_000_000, 1, 1, 1, '',
+                'thr-angle', 'Hi', 'Hi', '<p>Hi</p>',
+                '[\"\\\"Lead <wrong@example.invalid>\\\" <lead@example.invalid>\"]', '[]', '[]', '[]',
+                0, 0, '<angle@example.invalid>', NULL
+            )",
+            [],
+        )
+        .unwrap();
+    }
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let ops = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "ops@" } }),
+    );
+    let ops_rows = ops["value"]["data"]["suggestions"].as_array().unwrap();
+    assert_eq!(ops_rows.len(), 1);
+    assert_eq!(ops_rows[0]["email"], "ops@example.invalid");
+
+    let lead = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "lead@" } }),
+    );
+    let lead_rows = lead["value"]["data"]["suggestions"].as_array().unwrap();
+    assert_eq!(lead_rows.len(), 1);
+    assert_eq!(lead_rows[0]["email"], "lead@example.invalid");
 }
