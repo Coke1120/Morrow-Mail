@@ -9,7 +9,6 @@ use morrow_attachment_store::body_progress::{Account as BodyAccount, SnapshotInp
 use morrow_calendar_dates::dates::local_timezone;
 
 use morrow_compose_assist::{
-    draft::{draft_block_reason, draft_request},
     summary_input,
     translate::{language, plan_translate, validate_selection, Node},
     validate_summary, Mail, Summary,
@@ -366,7 +365,7 @@ pub fn reply_with_key<E: PlatformEffects>(
     let mut reply = match window {
         Window::Main => reply_main(core, channel, payload),
         Window::Reader => reply_reader(core, channel, payload),
-        Window::Compose => reply_compose(core, channel, payload),
+        Window::Compose => reply_compose(core, window_key, channel, payload),
         Window::Translate => reply_translate_boot(core, channel),
         Window::AiSetup => reply_ai_setup(core, channel, payload),
         Window::ReceiptPdf => core.reply_receipt_pdf(channel),
@@ -415,7 +414,12 @@ fn reply_ai_setup<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload
     json!({ "error": "Unsupported channel" })
 }
 
-fn reply_compose<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
+fn reply_compose<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    channel: &str,
+    payload: &Value,
+) -> Value {
     if window_boot_read(channel) {
         return reply_setting_or_boot(core, channel);
     }
@@ -459,8 +463,8 @@ fn reply_compose<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload:
                 core.with_mail_db(|cached| db::handle_list_from_cache_with_db(cached, payload)),
             )
         }
-        "aiDraftWrite:start" => handle_draft_write_start(core, payload),
-        "aiDraftWrite:cancel" => handle_draft_write_cancel(core, payload),
+        "aiDraftWrite:start" => handle_draft_write_start(core, window_key, payload),
+        "aiDraftWrite:cancel" => handle_draft_write_cancel(core, window_key, payload),
         _ => dispatch_spoke(core, Window::Compose, channel, payload)
             .unwrap_or_else(|| json!({ "error": "Unsupported channel" })),
     }
@@ -870,8 +874,8 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         "mail:cancelSummary" => handle_cancel_summary(core, payload, false),
         "mail:translateStart" => handle_translate_start(core, payload, false),
         "mail:translateCancel" => handle_translate_cancel(core, payload, false),
-        "aiDraftWrite:start" => handle_draft_write_start(core, payload),
-        "aiDraftWrite:cancel" => handle_draft_write_cancel(core, payload),
+        "aiDraftWrite:start" => handle_draft_write_start(core, WindowKey::Main, payload),
+        "aiDraftWrite:cancel" => handle_draft_write_cancel(core, WindowKey::Main, payload),
         "reader:copyLocalMessageLink" => handle_copy_local_link(core, payload),
         "reader:clearLocalMessageLink" => {
             core.with_state(|state| state.live_reads += 1);
@@ -2600,57 +2604,20 @@ fn handle_private_checklist<E: PlatformEffects>(
     json!({ "value": { "ok": true, "items": updated } })
 }
 
-fn handle_draft_write_start<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let Some(req_id) = payload["reqId"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-    else {
-        return json!({ "value": super::error_envelope("invalid-draft-request", "Missing reqId") });
-    };
-    let body = payload.get("body").unwrap_or(&Value::Null);
-    match draft_block_reason(body) {
-        Ok(Some(reason)) => {
-            return json!({ "value": super::error_envelope("invalid-draft-body", reason) });
-        }
-        Err(code) => {
-            return json!({ "value": super::error_envelope(code, "Invalid draft request body.") });
-        }
-        Ok(None) => {}
-    }
-    match draft_request(req_id, body, "") {
-        Ok(req) => {
-            core.with_state(|state| state.active_drafts.insert(req_id.to_owned()));
-            json!({
-                "value": {
-                    "success": true,
-                    "data": {
-                        "reqId": req_id,
-                        "system": req.system,
-                        "userUnits": req.user.len(),
-                    }
-                }
-            })
-        }
-        Err(err) => json!({ "value": super::error_envelope("invalid-draft-body", err) }),
-    }
+fn handle_draft_write_start<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    payload: &Value,
+) -> Value {
+    super::ai_draft_write::handle_start(core, window_key, payload)
 }
 
-fn handle_draft_write_cancel<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let Some(req_id) = payload["reqId"].as_str().filter(|s| !s.is_empty()) else {
-        return json!({ "value": { "success": true, "data": false } });
-    };
-    let cancelled = core.with_state(|state| state.active_drafts.remove(req_id));
-    let mut reply = json!({ "value": { "success": true, "data": true, "cancelled": cancelled } });
-    if cancelled {
-        reply["aiDraftWriteEvent"] = json!({
-            "reqId": req_id,
-            "type": "error",
-            "message": "Draft write cancelled.",
-        });
-    }
-    reply
+fn handle_draft_write_cancel<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    payload: &Value,
+) -> Value {
+    super::ai_draft_write::handle_cancel(core, window_key, payload)
 }
 
 fn handle_compose_translate_selection<E: PlatformEffects>(

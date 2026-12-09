@@ -1,3 +1,4 @@
+pub(crate) mod ai_draft_write;
 pub mod async_ipc;
 pub mod db;
 pub mod fts_sync;
@@ -8,7 +9,7 @@ pub mod recipient_index;
 pub mod updater;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -490,7 +491,7 @@ impl SyncCoordinator {
 pub(crate) struct LiveState {
     pub(crate) reader_seed: Option<Value>,
     pub(crate) receipts: ReceiptState,
-    pub(crate) active_drafts: HashSet<String>,
+    pub(crate) active_drafts: HashMap<String, ai_draft_write::ActiveDraftHandle>,
     pub(crate) active_translations: HashMap<(bool, String), usize>,
     pub(crate) summary_plans: HashMap<String, SummaryPlan>,
     pub(crate) next_plan_id: u64,
@@ -606,6 +607,8 @@ pub struct LiveCore<E: PlatformEffects> {
     idle_thread: Arc<Option<ImapIdleThreadGuard>>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
+    #[cfg(test)]
+    pub(crate) live_draft_worker_override: Arc<AtomicBool>,
 }
 
 impl<E: PlatformEffects> Clone for LiveCore<E> {
@@ -635,6 +638,8 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             idle_thread: Arc::clone(&self.idle_thread),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
+            #[cfg(test)]
+            live_draft_worker_override: Arc::clone(&self.live_draft_worker_override),
         }
     }
 }
@@ -708,7 +713,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             state: Arc::new(Mutex::new(LiveState {
                 reader_seed: None,
                 receipts: ReceiptState::default(),
-                active_drafts: HashSet::new(),
+                active_drafts: HashMap::new(),
                 active_translations: HashMap::new(),
                 summary_plans: HashMap::new(),
                 next_plan_id: 0,
@@ -746,6 +751,8 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_thread: Arc::new(None),
             sidecar_mode,
             live_sqlite,
+            #[cfg(test)]
+            live_draft_worker_override: Arc::new(AtomicBool::new(false)),
         };
         if let Some(note) = settlement_note {
             core.push_debug_line("storage.replay", &note);
@@ -796,7 +803,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         Ok(core)
     }
 
-    fn clone_without_scheduler(&self) -> Self {
+    pub(crate) fn clone_without_scheduler(&self) -> Self {
         Self {
             directory: self.directory.clone(),
             effects: Arc::clone(&self.effects),
@@ -822,7 +829,23 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_thread: Arc::new(None),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
+            #[cfg(test)]
+            live_draft_worker_override: Arc::clone(&self.live_draft_worker_override),
         }
+    }
+
+    pub(crate) fn live_draft_worker_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.live_draft_worker_override.load(Ordering::Acquire) {
+            return true;
+        }
+        self.live_sqlite
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_live_draft_worker(&self) {
+        self.live_draft_worker_override
+            .store(true, Ordering::Release);
     }
 
     pub(crate) fn notify_scheduled_wake(&self) {
@@ -888,6 +911,7 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn close_window(&self, key: WindowKey) -> bool {
+        ai_draft_write::cancel_window_drafts(self, key);
         self.with_session(|session| session.close_window(key))
     }
 
