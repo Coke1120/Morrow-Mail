@@ -1,4 +1,4 @@
-.compact-trigger { white-space: nowrap; }
+.compact-trigger { white-space: nowrap; height: 28px; padding: 0 7px; font-size: 12px; gap: 4px; }
 .compact-menu {
   position: fixed;
   inset: auto;
@@ -41,9 +41,33 @@
   overflow-wrap: anywhere;
   text-align: start;
 }
-#list-head:has(#compact-search-open) .list-filter { flex-wrap: wrap; gap: 4px; }
-#list-head:has(#compact-search-open) .list-filter > input { min-width: 78px; }
+#list-head:has(#compact-search-open) .list-filter { flex-wrap: nowrap; gap: 4px; }
+#list-head:has(#compact-search-open) .list-filter > input { min-width: 52px; }
 
+@container (max-width: 440px) {
+  .list-tools .list-title { max-width: 96px; }
+  .list-tools .compact-btn-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .list-tools :is(#compact-filters-open, #compact-search-open, #mail-view-open) {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+  }
+}
+
+@container (max-width: 280px) {
+  #list-head:has(#compact-search-open) .list-filter { flex-wrap: wrap; }
+}
+
+.compact-reader > .reader-history-nav { flex: none; }
 #reader .compact-reader { flex-wrap: nowrap; gap: 4px; }
 #reader .compact-reader-wrap { flex-wrap: wrap; }
 .compact-reader > button, .compact-reader-secondary > button { flex: none; white-space: nowrap; }

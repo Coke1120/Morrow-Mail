@@ -113,17 +113,9 @@
       </button>
       </div>
     </nav>
-    <div class="workspace">
+    <div class="workspace" data-view="mail">
     <header>
       <h1 class="sr">Morrow Mail</h1>
-      <div class="leading">
-        <button type="button" class="primary" id="compose-open" aria-keyshortcuts="Control+N Meta+N">
-          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-            <path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" />
-          </svg>
-          New Mail
-        </button>
-      </div>
       <div class="actions">
         <div id="page-refresh-slot"><div class="sync-slot" id="sync-control">
         <button type="button" class="ghost icon-label" id="refresh" aria-label="Sync mail" aria-busy="false" aria-describedby="body-sync-label">
@@ -146,22 +138,6 @@
           </div>
         </div>
         </div>
-        </div>
-        <form id="search-form" role="search">
-          <label class="sr" for="search-query">Search downloaded mail</label>
-          <input id="search-query" type="search" placeholder="Search downloaded mail" title="Press Enter to search. Clear the search field to return to the message list. Matches all typed word prefixes in downloaded subject, sender, and available message text. Gmail query operators are not supported." autocomplete="off" spellcheck="false" />
-        </form>
-        <div id="mail-view-control" class="mail-view-control">
-          <button type="button" class="ghost icon-label" id="mail-view-open" aria-haspopup="menu" aria-expanded="false" aria-controls="mail-view-menu" title="Reading layout: Right preview">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M12 3v18"></path></svg>
-            View
-          </button>
-          <div id="mail-view-menu" class="mail-view-menu" role="menu" aria-label="Reading layout" aria-describedby="mail-view-help" hidden>
-            <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-mail-view="right">Right preview</button>
-            <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="bottom">Bottom preview</button>
-            <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="window">Separate window</button>
-          </div>
-          <p id="mail-view-help" class="sr">Separate window: single-click to select, double-click or press Enter to open. Delete and Backspace review the selected messages for Trash. The main reader Delete button uses the same selection. Outbox keeps a bottom preview. Small windows stack previews below the list.</p>
         </div>
       </div>
     </header>
@@ -192,6 +168,14 @@
     <div class="shell" id="shell">
       <div class="side">
         <div id="side-mail" class="side-pane">
+          <div class="sidebar-compose">
+            <button type="button" class="primary" id="compose-open" aria-keyshortcuts="Control+N Meta+N">
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                <path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" />
+              </svg>
+              New Mail
+            </button>
+          </div>
           <div class="sidebar-mail-actions">
             <button type="button" class="ghost icon-label" id="scheduled-open" aria-haspopup="dialog" aria-controls="scheduled-dialog"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></svg><span class="sidebar-mail-action-label">Scheduled<span id="scheduled-review-count" hidden></span></span></button>
             <button type="button" class="ghost icon-label" id="mail-ooo-open" aria-haspopup="dialog" aria-controls="mail-ooo-dialog"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="14" rx="2"></rect><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg><span class="sidebar-mail-action-label">Out of Office</span></button>
@@ -219,7 +203,31 @@
             <h2 class="list-title" id="list-title">Messages</h2>
             <div id="list-chips" class="chips" role="group" aria-label="Mail views" hidden></div>
             <div id="list-refresh-slot"></div>
+            <div class="list-filter">
+              <label class="page-select" title="Select messages shown on this page"><input type="checkbox" id="select-visible" aria-label="Select messages shown on this page" /></label>
+              <label class="sr" for="list-filter">Filter downloaded view</label>
+              <input id="list-filter" data-testid="list-filter" type="search" aria-describedby="list-filter-help" placeholder="Filter downloaded view" autocomplete="off" spellcheck="false" />
+              <button type="button" id="list-to-me" class="chip" data-filter="to-me" aria-pressed="false" aria-controls="message-list" aria-describedby="to-me-help" title="To includes this message's mailbox address. Cc, Bcc and aliases do not match." hidden>To Me</button>
+              <button type="button" id="list-has-files" class="chip" aria-pressed="false" aria-controls="message-list" hidden>Has files</button>
+              <p class="sr" id="list-filter-help">Matches a case-insensitive literal phrase in sender, subject, and preview text across all downloaded messages in the selected folder or view, including Local Folders, before paging. In a local folder with zero matches, choose Search all Local Folders for this text to include saved plain-text bodies. Choose Back to filtered folder or clear the toolbar search to restore the folder filter. In an account’s Drafts folder, it also matches any saved To name or address, even when Recipient is hidden. Search and Outbox filter only their returned or loaded rows. Does not search the server or download older mail; Settings → Mail &amp; Sync controls sync history.</p>
+            </div>
+            <div id="mail-view-control" class="mail-view-control">
+              <button type="button" class="ghost icon-label" id="mail-view-open" aria-label="View" aria-haspopup="menu" aria-expanded="false" aria-controls="mail-view-menu" title="Reading layout: Right preview">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M12 3v18"></path></svg>
+                <span class="compact-btn-label">View</span>
+              </button>
+              <div id="mail-view-menu" class="mail-view-menu" role="menu" aria-label="Reading layout" aria-describedby="mail-view-help" hidden>
+                <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-mail-view="right">Right preview</button>
+                <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="bottom">Bottom preview</button>
+                <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="window">Separate window</button>
+              </div>
+              <p id="mail-view-help" class="sr">Separate window: single-click to select, double-click or press Enter to open. Delete and Backspace review the selected messages for Trash. The main reader Delete button uses the same selection. Outbox keeps a bottom preview. Small windows stack previews below the list.</p>
+            </div>
           </div>
+          <form id="search-form" role="search">
+            <label class="sr" for="search-query">Search downloaded mail</label>
+            <input id="search-query" type="search" placeholder="Search downloaded mail" title="Press Enter to search. Clear the search field to return to the message list. Matches all typed word prefixes in downloaded subject, sender, and available message text. Gmail query operators are not supported." autocomplete="off" spellcheck="false" />
+          </form>
           <p class="sr" id="to-me-help">To Me shows downloaded messages whose To field includes the primary email address of that message's mailbox. Cc, Bcc, aliases and delivery headers do not match. It keeps the current folder, other filters and sort. It also applies to search before its 100-result limit. Sent mail to yourself can match. Outbox is excluded.</p>
           <p id="list-coverage" class="list-filter-note" role="status"></p>
           <label class="list-filter-note" id="search-match-control" hidden><input id="search-match-previews" type="checkbox" aria-controls="message-list" checked /> Show match previews</label>
@@ -264,14 +272,6 @@
           <div id="selection-bar" class="selection-bar" hidden>
             <p id="selection-count">0 selected</p>
             <div id="selection-actions" class="selection-actions" role="toolbar" aria-label="Selected messages"></div>
-          </div>
-          <div class="list-filter">
-            <label class="page-select" title="Select messages shown on this page"><input type="checkbox" id="select-visible" aria-label="Select messages shown on this page" /></label>
-            <label class="sr" for="list-filter">Filter downloaded view</label>
-            <input id="list-filter" data-testid="list-filter" type="search" aria-describedby="list-filter-help" placeholder="Filter downloaded view" autocomplete="off" spellcheck="false" />
-            <button type="button" id="list-to-me" class="chip" data-filter="to-me" aria-pressed="false" aria-controls="message-list" aria-describedby="to-me-help" title="To includes this message's mailbox address. Cc, Bcc and aliases do not match." hidden>To Me</button>
-            <button type="button" id="list-has-files" class="chip" aria-pressed="false" aria-controls="message-list" hidden>Has files</button>
-            <p class="sr" id="list-filter-help">Matches a case-insensitive literal phrase in sender, subject, and preview text across all downloaded messages in the selected folder or view, including Local Folders, before paging. In a local folder with zero matches, choose Search all Local Folders for this text to include saved plain-text bodies. Choose Back to filtered folder or clear the toolbar search to restore the folder filter. In an account’s Drafts folder, it also matches any saved To name or address, even when Recipient is hidden. Search and Outbox filter only their returned or loaded rows. Does not search the server or download older mail; Settings → Mail &amp; Sync controls sync history.</p>
           </div>
           <details id="recipient-filter" hidden>
             <summary id="recipient-filter-summary">Filter by recipient</summary>
