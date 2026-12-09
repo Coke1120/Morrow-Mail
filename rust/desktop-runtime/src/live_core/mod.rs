@@ -18,6 +18,7 @@ use std::{
     },
 };
 
+use morrow_attachment_store::body_progress::BodyProgress;
 use morrow_ipc_dispatcher::{
     domain,
     session::{IpcSession, WindowKey},
@@ -268,6 +269,9 @@ pub(crate) struct LiveState {
     pub(crate) live_reads: usize,
     pub(crate) updater: LiveUpdater,
     pub(crate) last_link_notice: Option<String>,
+    pub(crate) sync_states: HashMap<(String, String), Value>,
+    pub(crate) last_sync_key: Option<(String, String)>,
+    pub(crate) body_progress: BodyProgress,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -355,6 +359,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) event_wake: Arc<Mutex<Option<EventWakeFn>>>,
     pub(crate) fts_sync_gate: Arc<Mutex<()>>,
     pub(crate) fts_catch_up_clean: Arc<AtomicBool>,
+    pub(crate) sidecar_mode: db::SidecarMode,
 }
 
 impl<E: PlatformEffects> Clone for LiveCore<E> {
@@ -372,19 +377,29 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             event_wake: Arc::clone(&self.event_wake),
             fts_sync_gate: Arc::clone(&self.fts_sync_gate),
             fts_catch_up_clean: Arc::clone(&self.fts_catch_up_clean),
+            sidecar_mode: self.sidecar_mode,
         }
     }
 }
 
 impl<E: PlatformEffects> LiveCore<E> {
     pub fn new(directory: PathBuf, effects: E) -> io::Result<Self> {
-        Self::new_with_settlement(directory, effects, false)
+        Self::new_with_options(directory, effects, false, false)
     }
 
     pub fn new_with_settlement(
         directory: PathBuf,
         effects: E,
         settle_legacy: bool,
+    ) -> io::Result<Self> {
+        Self::new_with_options(directory, effects, settle_legacy, settle_legacy)
+    }
+
+    pub fn new_with_options(
+        directory: PathBuf,
+        effects: E,
+        settle_legacy: bool,
+        live_sqlite: bool,
     ) -> io::Result<Self> {
         let directory = effects.validate_profile_dir(&directory)?;
         let settlement_note = if settle_legacy {
@@ -403,6 +418,16 @@ impl<E: PlatformEffects> LiveCore<E> {
         } else {
             None
         };
+        let sidecar_mode = if live_sqlite {
+            db::SidecarMode::LiveSqlite
+        } else {
+            db::SidecarMode::StrictSynthetic
+        };
+        let norm_notes = if live_sqlite {
+            db::normalize_live_sqlite_dbs(&effects, &directory)
+        } else {
+            Vec::new()
+        };
         let scan = effects.startup_recovery(&directory);
         let diag_override = effects.startup_diagnostic_override(&scan);
         let updater = LiveUpdater::new(
@@ -414,6 +439,10 @@ impl<E: PlatformEffects> LiveCore<E> {
         );
         let mut session = IpcSession::default();
         session.open_window(WindowKey::Main);
+        let mut db_cache = db::DbCache::default();
+        db_cache.set_sidecar_mode(sidecar_mode);
+        let body_session = morrow_mail_engine::storage::random_hex(16);
+        let body_started_at = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
         let core = Self {
             directory,
             effects: Arc::new(Mutex::new(effects)),
@@ -429,18 +458,25 @@ impl<E: PlatformEffects> LiveCore<E> {
                 live_reads: 0,
                 updater,
                 last_link_notice: None,
+                sync_states: HashMap::new(),
+                last_sync_key: None,
+                body_progress: BodyProgress::new(body_session, body_started_at),
             })),
             debug_lines: Arc::new(Mutex::new(Vec::new())),
-            db_cache: Arc::new(Mutex::new(db::DbCache::default())),
+            db_cache: Arc::new(Mutex::new(db_cache)),
             recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             event_wake: Arc::new(Mutex::new(None)),
             fts_sync_gate: Arc::new(Mutex::new(())),
             fts_catch_up_clean: Arc::new(AtomicBool::new(false)),
+            sidecar_mode,
         };
         if let Some(note) = settlement_note {
             core.push_debug_line("storage.replay", &note);
+        }
+        for note in norm_notes {
+            core.push_debug_line("storage.normalize", &note);
         }
         Ok(core)
     }
@@ -667,12 +703,14 @@ impl<E: PlatformEffects> LiveCore<E> {
                 remaining: true,
             });
         };
+        let _active_guard = async_ipc::ActiveSpokeGuard::enter(&self.active_spokes);
         let report = self.with_effects(|effects| {
-            fts_sync::catch_up_slice(
+            fts_sync::catch_up_slice_with_mode(
                 effects,
                 &self.directory,
                 fts_sync::CATCH_UP_BATCH_LIMIT,
                 fts_sync::CATCH_UP_SLICE_BUDGET,
+                self.sidecar_mode,
             )
         })?;
         self.fts_catch_up_clean

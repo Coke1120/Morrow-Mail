@@ -3667,3 +3667,126 @@ fn bug07_recipient_index_resolves_terminal_angle_address() {
     assert_eq!(lead_rows.len(), 1);
     assert_eq!(lead_rows[0]["email"], "lead@example.invalid");
 }
+
+#[test]
+fn w1_hf1_get_sync_status_and_body_sync_status_return_real_account_and_body_progress() {
+    let dir = temp_profile();
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+         INSERT INTO morrow_storage VALUES (1, 'gen-status-real', 1);
+         CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT);
+         INSERT INTO accounts VALUES ('acct-real', 'real@example.test', 'Work', 'custom', NULL, 1000, 'Real User');
+         CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, synced_at INTEGER);
+         INSERT INTO folders VALUES ('acct-real', 'INBOX', 'Inbox', 'inbox', 1750000000000);",
+    )
+    .unwrap();
+    drop(db);
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let sync_reply = core.reply(Window::Main, &json!({ "channel": "mail:getSyncStatus" }));
+    assert_eq!(sync_reply["value"]["success"], true, "{sync_reply}");
+    assert_eq!(sync_reply["value"]["data"]["accountId"], "acct-real");
+    assert_eq!(sync_reply["value"]["data"]["folderId"], "INBOX");
+    assert_eq!(sync_reply["value"]["data"]["state"], "done");
+    assert_eq!(
+        sync_reply["value"]["data"]["lastSuccessAt"],
+        1_750_000_000_000i64
+    );
+    let has_fake_synthetic_event = sync_reply["events"].as_array().is_some_and(|evs| {
+        evs.iter()
+            .any(|ev| ev["payload"]["accountId"] == "synthetic")
+    });
+    assert!(!has_fake_synthetic_event, "{sync_reply}");
+
+    let body_reply = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:getBodySyncStatus" }),
+    );
+    assert_eq!(body_reply["value"]["success"], true, "{body_reply}");
+    let body_data = &body_reply["value"]["data"];
+    assert!(
+        body_data["session"].as_str().is_some_and(|s| s.len() == 32),
+        "{body_reply}"
+    );
+    assert!(body_data["sequence"].is_u64(), "{body_reply}");
+    let accts = body_data["accounts"].as_array().expect("body accounts");
+    assert_eq!(accts.len(), 1, "{body_reply}");
+    assert_eq!(accts[0]["accountId"], "acct-real");
+    assert_eq!(accts[0]["state"], "idle");
+
+    let empty_dir = temp_profile();
+    let empty_core = LiveCore::new(empty_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let empty_sync = empty_core.reply(Window::Main, &json!({ "channel": "mail:getSyncStatus" }));
+    assert_eq!(empty_sync["value"]["success"], true);
+    assert!(empty_sync["value"]["data"].is_null());
+    assert!(empty_sync.get("events").is_none());
+    let empty_body = empty_core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:getBodySyncStatus" }),
+    );
+    assert_eq!(empty_body["value"]["success"], true);
+    assert_eq!(empty_body["value"]["data"]["accounts"], json!([]));
+}
+
+#[test]
+fn w1_hf1_live_sqlite_normalizes_wal_and_allows_regular_sidecar_while_rejecting_unsafe() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    {
+        let rw = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        rw.pragma_update(None, "journal_mode", "WAL").unwrap();
+        rw.execute("UPDATE accounts SET label = 'WalEdited'", [])
+            .unwrap();
+        assert!(dir.path().join("mail.sqlite-wal").exists());
+    }
+
+    // LiveSqlite mode normalizes WAL -> DELETE at startup and removes -wal/-shm.
+    let live =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    assert!(!dir.path().join("mail.sqlite-wal").exists());
+    assert!(!dir.path().join("mail.sqlite-shm").exists());
+
+    // Real concurrent SQLite RW transaction creating an active regular -journal is allowed in LiveSqlite mode.
+    let (tx_ready_tx, tx_ready_rx) = std::sync::mpsc::channel();
+    let db_path = dir.path().join(MAIL_DB);
+    let writer = std::thread::spawn(move || {
+        let mut rw = Connection::open(&db_path).unwrap();
+        rw.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        let tx = rw.transaction().unwrap();
+        tx.execute("UPDATE accounts SET label = 'ConcurrentTx'", [])
+            .unwrap();
+        tx_ready_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        tx.commit().unwrap();
+    });
+    tx_ready_rx.recv().unwrap();
+    assert!(dir.path().join("mail.sqlite-journal").exists());
+    let accts_during_tx = live.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
+    writer.join().unwrap();
+    assert_eq!(
+        accts_during_tx["value"]["success"], true,
+        "{accts_during_tx}"
+    );
+    let accts_after_tx = live.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
+    assert_eq!(accts_after_tx["value"]["success"], true, "{accts_after_tx}");
+    assert_eq!(accts_after_tx["value"]["data"][0]["label"], "ConcurrentTx");
+
+    // .live sidecar must still fail closed with mail_sidecar.
+    std::fs::write(dir.path().join("mail.sqlite.live"), b"live").unwrap();
+    let blocked_live = live.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
+    assert_eq!(blocked_live["value"]["error"]["code"], "mail_sidecar");
+    std::fs::remove_file(dir.path().join("mail.sqlite.live")).unwrap();
+
+    // Symlink -wal must fail closed in LiveSqlite mode as well.
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("wal-target");
+        std::fs::write(&target, b"wal").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("mail.sqlite-wal")).unwrap();
+        let blocked_sym = live.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
+        assert_eq!(blocked_sym["value"]["error"]["code"], "mail_sidecar");
+        std::fs::remove_file(dir.path().join("mail.sqlite-wal")).unwrap();
+        std::fs::remove_file(&target).unwrap();
+    }
+}

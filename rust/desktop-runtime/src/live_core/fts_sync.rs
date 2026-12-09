@@ -15,7 +15,8 @@ pub const CATCH_UP_BATCH_LIMIT: usize = 64;
 pub const CATCH_UP_SLICE_BUDGET: Duration = Duration::from_millis(8);
 pub const MAX_FTS_BODY_CHARS: usize = 200_000;
 const MAX_FTS_HEADER_CHARS: usize = 16_384;
-const RW_BUSY_TIMEOUT_MS: u64 = 2_500;
+const RW_BUSY_TIMEOUT_MS: u64 = 5_000;
+const FTS_TRANSIENT_SIDECAR_WAIT: Duration = Duration::from_millis(5_000);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CatchUpReport {
@@ -62,6 +63,8 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
     let mut conn = match open_mail_db_rw_for_fts(
         &*core.effects.lock().unwrap_or_else(|p| p.into_inner()),
         &core.directory,
+        core.sidecar_mode,
+        true,
     ) {
         Ok(Some(conn)) => conn,
         _ => return,
@@ -130,13 +133,30 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
     }
 }
 
+#[allow(dead_code)]
 pub fn catch_up_slice(
     effects: &dyn PlatformEffects,
     directory: &Path,
     max_messages: usize,
     budget: Duration,
 ) -> Result<CatchUpReport, Value> {
-    let Some(mut conn) = open_mail_db_rw_for_fts(effects, directory)? else {
+    catch_up_slice_with_mode(
+        effects,
+        directory,
+        max_messages,
+        budget,
+        db::SidecarMode::StrictSynthetic,
+    )
+}
+
+pub fn catch_up_slice_with_mode(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    max_messages: usize,
+    budget: Duration,
+    mode: db::SidecarMode,
+) -> Result<CatchUpReport, Value> {
+    let Some(mut conn) = open_mail_db_rw_for_fts(effects, directory, mode, false)? else {
         return Ok(CatchUpReport::default());
     };
     if !has_fts_tables(&conn) {
@@ -171,9 +191,23 @@ fn collect_payload_ids(payload: &Value, out: &mut Vec<String>) {
 fn open_mail_db_rw_for_fts(
     effects: &dyn PlatformEffects,
     directory: &Path,
+    mode: db::SidecarMode,
+    active_writer: bool,
 ) -> Result<Option<Connection>, Value> {
-    if db::check_db_sidecars(effects, directory, MAIL_DB).is_err() {
-        return Ok(None);
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match db::check_db_sidecars_with_mode(effects, directory, MAIL_DB, mode) {
+            Ok(()) => break,
+            Err((_, true))
+                if (active_writer || mode == db::SidecarMode::LiveSqlite)
+                    && start.elapsed() < FTS_TRANSIENT_SIDECAR_WAIT =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            Err(_) => return Ok(None),
+        }
     }
     let db_path = directory.join(MAIL_DB);
     let meta = match fs::symlink_metadata(&db_path) {
@@ -221,9 +255,8 @@ fn open_mail_db_rw_for_fts(
         .map_err(|_| super::error_envelope("mail_db", "Mailbox security policy failed."))?;
     conn.pragma_update(None, "journal_mode", "DELETE")
         .map_err(|_| super::error_envelope("mail_db", "Mailbox journal policy failed."))?;
-    conn.pragma_update(None, "synchronous", "EXTRA")
+    conn.pragma_update(None, "synchronous", "FULL")
         .map_err(|_| super::error_envelope("mail_db", "Mailbox sync policy failed."))?;
-    let _ = conn.pragma_update(None, "fullfsync", "ON");
     Ok(Some(conn))
 }
 
