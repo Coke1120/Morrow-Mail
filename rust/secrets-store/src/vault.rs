@@ -1577,6 +1577,7 @@ mod tests {
         let conc_store =
             MasterKeyVaultStore::with_backend(&conc_secrets_dir, SERVICE, conc_backend.clone());
         let k_del = SecretKey::new("acct-del".into()).unwrap();
+        let k_conc_write = SecretKey::new("unlisted-write".into()).unwrap();
         let barrier = std::sync::Barrier::new(6);
         std::thread::scope(|scope| {
             for _ in 0..3 {
@@ -1600,7 +1601,7 @@ mod tests {
             {
                 let s = conc_store.clone();
                 let b = &barrier;
-                let key = &k_unlisted;
+                let key = &k_conc_write;
                 scope.spawn(move || {
                     b.wait();
                     s.set(key, &VaultRecord::from_storage("conc-u".into()))
@@ -1617,6 +1618,10 @@ mod tests {
                 });
             }
         });
+        assert_eq!(
+            conc_store.get(&k_conc_write).unwrap().unwrap().as_storage(),
+            "conc-u"
+        );
         {
             let guard = conc_backend.inner.lock().unwrap();
             assert_eq!(guard.list_legacy_calls, 1);
