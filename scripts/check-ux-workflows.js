@@ -18,7 +18,228 @@ function renderer(extra = {}) {
   vm.runInContext(source, context);
   return { context, run: (code) => vm.runInContext(code, context) };
 }
+function createSanitizerDomFixture() {
+  function parseAttrs(raw) {
+    const attrs = new Map();
+    const re = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+    let m;
+    while ((m = re.exec(raw))) attrs.set(m[1].toLowerCase(), m[2] ?? m[3] ?? m[4] ?? "");
+    return attrs;
+  }
+  class MiniStyle {
+    constructor(el) { this._el = el; this._map = new Map(); }
+    setProperty(prop, value) { this._map.set(String(prop).toLowerCase(), String(value)); }
+    getPropertyValue(prop) { return this._map.get(String(prop).toLowerCase()) || ""; }
+  }
+  class MiniClassList {
+    constructor(el) { this._el = el; }
+    _tokens() { return String(this._el.getAttribute("class") || "").split(/\s+/).filter(Boolean); }
+    contains(name) { return this._tokens().includes(name); }
+  }
+  class MiniNode {
+    constructor(nodeType, localName = "") {
+      this.nodeType = nodeType;
+      this.localName = localName;
+      this.tagName = localName.toUpperCase();
+      this.childNodes = [];
+      this.parentNode = null;
+      this._attrs = new Map();
+      this.style = nodeType === 1 ? new MiniStyle(this) : null;
+      this.classList = nodeType === 1 ? new MiniClassList(this) : null;
+      this.textContent = "";
+    }
+    setAttribute(k, v) { this._attrs.set(String(k).toLowerCase(), String(v)); }
+    getAttribute(k) { const key = String(k).toLowerCase(); return this._attrs.has(key) ? this._attrs.get(key) : null; }
+    hasAttribute(k) { return this._attrs.has(String(k).toLowerCase()); }
+    get className() { return this.getAttribute("class") || ""; }
+    set className(v) { this.setAttribute("class", v); }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; }
+    matches(selector) {
+      return selector.split(",").some((group) => matchChain(this, group.trim()));
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const groups = selector.split(",").map((s) => s.trim()).filter(Boolean);
+      const walk = (node) => {
+        for (const child of node.childNodes) {
+          if (child.nodeType === 1) {
+            if (groups.some((g) => matchChain(child, g, this))) out.push(child);
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  function matchSimple(el, simple) {
+    if (!el || el.nodeType !== 1) return false;
+    let rest = simple.trim();
+    if (!rest) return false;
+    if (rest === "*") return true;
+    const tagMatch = rest.match(/^([a-z][\w-]*)/i);
+    if (tagMatch) {
+      if (el.localName !== tagMatch[1].toLowerCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
+    while (rest.length) {
+      if (rest.startsWith("[data-mail-body]")) {
+        if (!el.hasAttribute("data-mail-body")) return false;
+        rest = rest.slice("[data-mail-body]".length);
+      } else if (rest[0] === ".") {
+        const m = rest.match(/^\.([^\s>+~.#\[]+)/);
+        if (!m || !el.classList.contains(m[1])) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === "#") {
+        const m = rest.match(/^#([^\s>+~.#\[]+)/);
+        if (!m || el.getAttribute("id") !== m[1]) return false;
+        rest = rest.slice(m[0].length);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+  function matchChain(el, group, scopeRoot = null) {
+    const parts = group.split(/(\s*>\s*|\s+)/).filter(Boolean);
+    if (!parts.length) return false;
+    let idx = parts.length - 1;
+    if (!matchSimple(el, parts[idx])) return false;
+    let cur = el;
+    idx -= 1;
+    while (idx >= 1) {
+      const comb = parts[idx].trim();
+      const target = parts[idx - 1];
+      if (comb === ">") {
+        cur = cur.parentNode;
+        if (!cur || !matchSimple(cur, target)) return false;
+      } else {
+        let p = cur.parentNode;
+        while (p && !matchSimple(p, target)) p = p === scopeRoot ? null : p.parentNode;
+        if (!p) return false;
+        cur = p;
+      }
+      idx -= 2;
+    }
+    return true;
+  }
+  function parseHtmlIntoFragment(html) {
+    const frag = new MiniNode(11, "");
+    const stack = [frag];
+    const re = /(<style\b[^>]*>[\s\S]*?<\/style>|<\/?[a-zA-Z][\w:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^>"'])*)?>)/gi;
+    let pos = 0;
+    let m;
+    while ((m = re.exec(html))) {
+      if (m.index > pos) {
+        const t = new MiniNode(3);
+        t.textContent = html.slice(pos, m.index);
+        stack[stack.length - 1].appendChild(t);
+      }
+      const token = m[0];
+      if (/^<style\b/i.test(token)) {
+        const endOpen = token.indexOf(">");
+        const el = new MiniNode(1, "style");
+        const txt = new MiniNode(3);
+        txt.textContent = token.slice(endOpen + 1, token.toLowerCase().lastIndexOf("</style"));
+        el.textContent = txt.textContent;
+        el.appendChild(txt);
+        stack[stack.length - 1].appendChild(el);
+      } else if (token.startsWith("</")) {
+        const tag = token.slice(2, -1).trim().toLowerCase();
+        // Simulate HTML5 <template> ignoring <html>/<head>/<body> tags.
+        if (!/^(?:html|head|body)$/.test(tag) && stack.length > 1) stack.pop();
+      } else {
+        const tagMatch = token.match(/^<([a-zA-Z][\w:-]*)/);
+        const tag = tagMatch[1].toLowerCase();
+        // Simulate HTML5 <template> fragment parser stripping <html>/<head>/<body> tags.
+        if (!/^(?:html|head|body)$/.test(tag)) {
+          const el = new MiniNode(1, tag);
+          el._attrs = parseAttrs(token.slice(tagMatch[0].length, token.endsWith("/>") ? -2 : -1));
+          stack[stack.length - 1].appendChild(el);
+          if (!token.endsWith("/>") && !/^(?:br|hr|img)$/.test(tag)) stack.push(el);
+        }
+      }
+      pos = re.lastIndex;
+    }
+    if (pos < html.length) {
+      const t = new MiniNode(3);
+      t.textContent = html.slice(pos);
+      stack[stack.length - 1].appendChild(t);
+    }
+    return frag;
+  }
+  const document = {
+    createElement(tag) {
+      const el = new MiniNode(1, String(tag).toLowerCase());
+      if (el.localName === "template") {
+        Object.defineProperty(el, "innerHTML", {
+          set(val) { el.content = parseHtmlIntoFragment(String(val || "")); },
+        });
+        el.content = new MiniNode(11, "");
+      }
+      return el;
+    },
+    createTextNode(text) {
+      const t = new MiniNode(3);
+      t.textContent = String(text ?? "");
+      return t;
+    },
+  };
+  const ctx = vm.createContext({ window: {}, document, console, Set, Map });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../renderer/mail-html-sanitizer.js"), "utf8"), ctx);
+  return { document, sanitizer: ctx.window.morrowMailSanitizer };
+}
+
+function runMailHtmlSanitizerChecks() {
+  const { document, sanitizer } = createSanitizerDomFixture();
+  const bodyEmailHtml =
+    '<style><!-- body { font-family: Georgia, serif; color: #223344; } html body .card { border-radius: 4px; } .card { padding: 12px; background-color: #ffffff; } tbody td { padding: 4px; } .body { opacity: 0.9; } --></style>' +
+    '<body bgcolor="#f4f6f8" text="#111111" style="margin: 8px;"><div class="card"><div class="body">Hi</div><table><tbody><tr><td>Cell</td></tr></tbody></table></div></body>';
+  const parked = sanitizer.parkStyles(bodyEmailHtml);
+  assert.match(parked, /<div data-mail-body=""[^>]*bgcolor="#f4f6f8"[^>]*text="#111111"[^>]*data-mail-style="margin: 8px;"/);
+  assert.doesNotMatch(parked, /<\/?body\b/i);
+
+  const wrap = document.createElement("div");
+  wrap.className = "body is-html";
+  sanitizer.append(wrap, bodyEmailHtml, "received");
+  assert.equal(wrap.querySelectorAll("style").length, 0);
+  const mailBody = wrap.querySelector("[data-mail-body]");
+  assert.ok(mailBody, "<body> must survive <template> parsing as <div data-mail-body>");
+  assert.equal(mailBody.getAttribute("style"), null, "CSP style-src 'self' keeps inline style out of HTML attributes");
+  assert.equal(mailBody.style.getPropertyValue("background-color"), "#f4f6f8");
+  assert.equal(mailBody.style.getPropertyValue("font-family"), "Georgia, serif");
+  assert.equal(mailBody.style.getPropertyValue("color"), "#223344");
+  assert.equal(mailBody.style.getPropertyValue("margin"), "8px");
+  const card = wrap.querySelector(".mmail-card");
+  assert.ok(card);
+  assert.equal(card.style.getPropertyValue("padding"), "12px");
+  assert.equal(card.style.getPropertyValue("background-color"), "#ffffff");
+  assert.equal(card.style.getPropertyValue("border-radius"), "4px");
+  const innerBody = wrap.querySelector(".mmail-body");
+  assert.ok(innerBody);
+  assert.equal(innerBody.style.getPropertyValue("opacity"), "0.9");
+  assert.equal(innerBody.style.getPropertyValue("color"), "", ".body class must not be rewritten to body tag selector");
+  const td = wrap.querySelector("tbody td");
+  assert.equal(td.style.getPropertyValue("padding"), "4px");
+
+  // Fragment without <body> tag falls back to .body.is-html root only, never a plain container.
+  const fragmentHtml = '<style><!-- body { color: #334455; background-color: #fafafa; } body p { font-size: 15px; } --></style><p>Fragment</p>';
+  const htmlRoot = document.createElement("div");
+  htmlRoot.className = "body is-html";
+  sanitizer.append(htmlRoot, fragmentHtml, "received");
+  assert.equal(htmlRoot.style.getPropertyValue("color"), "#334455");
+  assert.equal(htmlRoot.style.getPropertyValue("background-color"), "#fafafa");
+  assert.equal(htmlRoot.querySelector("p").style.getPropertyValue("font-size"), "15px");
+
+  const plainRoot = document.createElement("div");
+  sanitizer.append(plainRoot, fragmentHtml, "received");
+  assert.equal(plainRoot.style.getPropertyValue("color"), "");
+  assert.equal(plainRoot.style.getPropertyValue("background-color"), "");
+}
+
 async function run() {
+  runMailHtmlSanitizerChecks();
   const ui = renderer();
   ui.run(`
     state.accounts = [{id:'alpha',email:'me@alpha.test'}, {id:'beta',email:'me@beta.test'}];

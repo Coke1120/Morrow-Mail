@@ -715,7 +715,8 @@ pub fn message_detail(row: &MessageRow) -> Value {
     let recipient_headers: Value = row
         .recipient_headers_json
         .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object)
         .unwrap_or_else(|| json!({ "replyTo": [] }));
     json!({
         "id": row.id,
@@ -732,6 +733,7 @@ pub fn message_detail(row: &MessageRow) -> Value {
         "cc": json_string_array(&row.cc_json),
         "bcc": json_string_array(&row.bcc_json),
         "replyTo": recipient_headers["replyTo"],
+        "recipientHeaders": recipient_headers,
         "date": row.date_iso,
         "isDraft": row.is_draft != 0,
         "hasAttachments": outgoing_has_file_attachments(&attachments),

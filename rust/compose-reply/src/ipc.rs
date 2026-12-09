@@ -789,4 +789,77 @@ mod tests {
         assert_eq!(arr[0]["id"], sched_id);
         assert_eq!(arr[0]["htmlBody"], "<p>Scheduled body</p>");
     }
+
+    #[test]
+    fn get_compose_context_resolves_alias_from_recipient_headers_and_allows_empty_reply_to() {
+        let mut host = setup_fixture_profile("alias-reply-headers");
+        std::fs::write(
+            host.dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "accounts": {
+                    "acct-1": {
+                        "aliases": [
+                            { "address": "support@alias.example.test", "domain": "" },
+                            { "address": "billing@alias.example.test", "domain": "" }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
+             VALUES
+             ('msg-delivered-alias', 'acct-1', 'INBOX', 1, 1, 'thr-1', '<m1@sender.test>', 'Support ticket', 'Customer <cust@sender.test>', '[\"list@external.test\"]', '[]', '2026-12-09T00:00:00Z', 1000, '{\"originalTo\":[],\"deliveredTo\":[\"support@alias.example.test\"],\"envelopeTo\":[],\"replyTo\":[]}'),
+             ('msg-original-alias', 'acct-1', 'INBOX', 2, 1, 'thr-2', '<m2@sender.test>', 'Billing ticket', 'Vendor <vendor@sender.test>', '[\"list@external.test\"]', '[]', '2026-12-09T00:01:00Z', 2000, '{\"originalTo\":[\"billing@alias.example.test\"],\"deliveredTo\":[],\"envelopeTo\":[],\"replyTo\":[]}'),
+             ('msg-missing-headers', 'acct-1', 'INBOX', 3, 1, 'thr-3', '<m3@sender.test>', 'No headers', 'Peer <peer@sender.test>', '[\"owner@example.test\"]', '[]', '2026-12-09T00:02:00Z', 3000, NULL)",
+            [],
+        )
+        .unwrap();
+
+        let delivered_ctx = dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1", "sourceMessageId": "msg-delivered-alias", "kind": "reply" }),
+        )
+        .unwrap();
+        assert_eq!(delivered_ctx["value"]["success"], true);
+        assert_eq!(
+            delivered_ctx["value"]["data"]["fromAddress"],
+            "support@alias.example.test"
+        );
+        assert_eq!(delivered_ctx["value"]["data"]["replyTo"], json!([]));
+        assert_eq!(
+            delivered_ctx["value"]["data"]["seed"]["to"],
+            "Customer <cust@sender.test>"
+        );
+
+        let original_ctx = dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1", "sourceMessageId": "msg-original-alias", "kind": "all" }),
+        )
+        .unwrap();
+        assert_eq!(original_ctx["value"]["success"], true);
+        assert_eq!(
+            original_ctx["value"]["data"]["fromAddress"],
+            "billing@alias.example.test"
+        );
+        assert_eq!(
+            original_ctx["value"]["data"]["seed"]["to"],
+            "Vendor <vendor@sender.test>"
+        );
+
+        let missing_ctx = dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1", "sourceMessageId": "msg-missing-headers", "kind": "reply" }),
+        )
+        .unwrap();
+        assert_eq!(missing_ctx["value"]["success"], false);
+        assert_eq!(missing_ctx["value"]["error"]["code"], "read");
+    }
 }
