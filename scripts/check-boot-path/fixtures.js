@@ -12,6 +12,7 @@ function mailbox(run) {
   run("check-cross-mailbox-move-ui.js", 60_000);
   run("check-cross-mailbox-copy-ui.js", 60_000);
   run("check-message-context-menu.js");
+  run("check-spam-block-ui.js");
   run("check-mail-shortcut-target.js");
   run("check-mail-delete-selection.js", 60_000);
   run("check-bot-send-confirm-ui.js");
