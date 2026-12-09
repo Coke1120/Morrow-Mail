@@ -621,7 +621,67 @@ mod tests {
             email["to"],
             json!(["Alice Smith <alice@example.test>", "bob@"])
         );
-        assert_eq!(email["cc"], json!(["Ops, Team <ops@example.test>"]));
+        assert_eq!(email["cc"], json!(["\"Ops, Team\" <ops@example.test>"]));
         assert_eq!(email["bcc"], json!(["Carol <carol@example.test>"]));
+
+        // Control characters (\r/\n/\0) in draft recipients must be rejected.
+        let crlf_draft = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["Bad\r\nUser <bad@example.test>"],
+                "subject": "Bad",
+                "body": "<p>Body</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(crlf_draft["value"]["success"], false);
+        assert_eq!(crlf_draft["value"]["error"]["code"], "invalid");
+
+        // editScheduled -> draft recovery must also preserve display names.
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 180_000;
+        let sched = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["Sched Display <sched@example.test>"],
+                "cc": ["CC Name <cc@example.test>"],
+                "subject": "Scheduled",
+                "body": "<p>Later</p>",
+                "sendAt": future
+            }),
+        )
+        .unwrap();
+        assert_eq!(sched["value"]["success"], true);
+        let sched_id = sched["value"]["data"]["id"].as_str().unwrap();
+        let recovered =
+            dispatch(&mut host, "mail:editScheduled", &json!({ "id": sched_id })).unwrap();
+        assert_eq!(recovered["value"]["success"], true);
+        let recovered_id = recovered["value"]["data"]["emailId"].as_str().unwrap();
+        let recovered_row = crate::storage::get_message(&conn, recovered_id).unwrap();
+        let recovered_rev = crate::storage::draft_revision(&recovered_row);
+        let recovered_open = dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "emailId": recovered_id, "draftRevision": recovered_rev }),
+        )
+        .unwrap();
+        assert_eq!(recovered_open["value"]["success"], true);
+        assert_eq!(
+            recovered_open["value"]["data"]["email"]["to"],
+            json!(["Sched Display <sched@example.test>"])
+        );
+        assert_eq!(
+            recovered_open["value"]["data"]["email"]["cc"],
+            json!(["CC Name <cc@example.test>"])
+        );
     }
 }

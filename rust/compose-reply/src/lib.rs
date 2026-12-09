@@ -60,54 +60,20 @@ fn rows(value: &Value) -> &[Value] {
         .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
 }
 
-fn paired_angles(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    let mut angle_start: Option<usize> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' && angle_start.is_none() {
-            let mut j = i + 1;
-            let mut closed = false;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' {
-                    j = (j + 2).min(bytes.len());
-                    continue;
-                }
-                if bytes[j] == b'"' {
-                    closed = true;
-                    break;
-                }
-                j += 1;
-            }
-            if closed {
-                i = j + 1;
-                continue;
-            }
-        }
-        match b {
-            b'<' => angle_start = Some(i + 1),
-            b'>' => {
-                if let Some(start) = angle_start.take().filter(|&start| start < i) {
-                    out.push(&text[start..i]);
+fn angled(text: &str) -> Option<&str> {
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' => start = Some(index + 1),
+            '>' => {
+                if let Some(start) = start.take().filter(|&start| start < index) {
+                    return Some(&text[start..index]);
                 }
             }
             _ => {}
         }
-        i += 1;
     }
-    out
-}
-
-fn angled(text: &str) -> Option<&str> {
-    paired_angles(text)
-        .into_iter()
-        .find(|part| part.contains('@'))
-}
-
-pub fn last_angled(text: &str) -> Option<&str> {
-    paired_angles(text).into_iter().next_back()
+    None
 }
 
 pub fn address(value: &str) -> String {
