@@ -125,7 +125,23 @@ async function main() {
   ]) {
     assert.ok(ipcSource.includes(`"${ch}"`), `mail-engine ipc.rs missing channel ${ch}`);
   }
-  console.log(`rust-mail-engine parity ok (${requests.length} fixtures + SEC-07 127.0.0.1:0 loopback + 19 mail-engine IPC channels)`);
+  const storageSource = readFileSync(path.join(__dirname, "../rust/mail-engine/src/storage.rs"), "utf8");
+  assert.ok(storageSource.includes("ON CONFLICT(id) DO UPDATE SET"), "storage.rs must use ON CONFLICT(id) DO UPDATE SET instead of INSERT OR REPLACE");
+  assert.ok(!storageSource.includes("INSERT OR REPLACE INTO messages"), "storage.rs must not use destructive INSERT OR REPLACE INTO messages");
+  for (const idx of [
+    "idx_messages_account_folder_sort",
+    "idx_messages_folder_nocase_sort",
+    "idx_messages_global_sort",
+    "idx_messages_account_unread_sort",
+    "idx_messages_account_gmail",
+    "idx_messages_account_folder_uid",
+  ]) {
+    assert.ok(storageSource.includes(idx), `storage.rs missing composite index ${idx}`);
+  }
+  const transportProd = readFileSync(path.join(__dirname, "../rust/mail-engine/src/transport.rs"), "utf8").split("\nmod tests {")[0];
+  assert.ok(transportProd.includes("COALESCE(draft_pending, 0) = 0"), "transport.rs must gate remote body persist on draft_pending = 0");
+  assert.ok(!transportProd.includes("image/svg+xml"), "transport.rs production code must never whitelist image/svg+xml");
+  console.log(`rust-mail-engine parity ok (${requests.length} fixtures + SEC-07 127.0.0.1:0 loopback + 19 mail-engine IPC channels + RF-S2 invariants)`);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

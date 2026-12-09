@@ -1228,6 +1228,83 @@ impl GmailFolderSyncState {
     }
 }
 
+pub fn ensure_messages_sync_columns(db: &Connection) {
+    if !table_exists(db, "messages") {
+        return;
+    }
+    let mut cols = table_columns(db, "messages");
+    for (col, def) in [
+        ("cc_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("in_reply_to", "TEXT"),
+        ("recipient_headers_json", "TEXT"),
+        ("is_draft", "INTEGER NOT NULL DEFAULT 0"),
+        ("draft_pending", "INTEGER NOT NULL DEFAULT 0"),
+        ("html_body", "TEXT"),
+        ("body_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("gmail_id", "TEXT"),
+    ] {
+        if !cols.contains(col)
+            && db
+                .execute(&format!("ALTER TABLE messages ADD COLUMN {col} {def}"), [])
+                .is_ok()
+        {
+            cols.insert(col.to_owned());
+        }
+    }
+
+    // One-time idempotent self-heal for v2.1.4 metadata-only poisoned cache rows.
+    if cols.contains("body_complete")
+        && cols.contains("html_body")
+        && cols.contains("recipient_headers_json")
+    {
+        let pending_guard = if cols.contains("draft_pending") {
+            "COALESCE(draft_pending, 0) = 0"
+        } else {
+            "1 = 1"
+        };
+        let heal_sql = format!(
+            "UPDATE messages SET body_complete = 0
+             WHERE {pending_guard}
+               AND COALESCE(body_complete, 0) = 1
+               AND html_body IS NULL
+               AND recipient_headers_json IS NULL"
+        );
+        let _ = db.execute(&heal_sql, []);
+    }
+
+    let index_defs: [(&[&str], &str); 6] = [
+        (
+            &["account_id", "folder_path", "list_sort_ts", "id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_sort ON messages(account_id, folder_path, list_sort_ts DESC, id DESC)",
+        ),
+        (
+            &["account_id", "folder_path", "list_sort_ts", "id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_folder_nocase_sort ON messages(account_id, folder_path COLLATE NOCASE, list_sort_ts DESC, id DESC)",
+        ),
+        (
+            &["list_sort_ts", "id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_global_sort ON messages(list_sort_ts DESC, id DESC)",
+        ),
+        (
+            &["account_id", "unread", "list_sort_ts", "id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_unread_sort ON messages(account_id, unread, list_sort_ts DESC, id DESC)",
+        ),
+        (
+            &["account_id", "gmail_id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_gmail ON messages(account_id, gmail_id)",
+        ),
+        (
+            &["account_id", "folder_path", "uid", "uid_validity"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_uid ON messages(account_id, folder_path, uid, uid_validity)",
+        ),
+    ];
+    for (needed_cols, sql) in index_defs {
+        if needed_cols.iter().all(|c| cols.contains(*c)) {
+            let _ = db.execute(sql, []);
+        }
+    }
+}
+
 pub fn ensure_folder_sync_columns(db: &Connection) {
     if !table_exists(db, "folders") {
         return;
@@ -1390,21 +1467,34 @@ pub struct SyncedMessage<'a> {
     pub uid_validity: i64,
     pub thread_id: &'a str,
     pub rfc_message_id: Option<&'a str>,
+    pub in_reply_to: Option<&'a str>,
     pub subject: &'a str,
     pub snippet: &'a str,
     pub from_addr: &'a str,
     pub from_address: &'a str,
     pub from_display_name: &'a str,
     pub to_json: &'a str,
+    pub cc_json: &'a str,
+    pub recipient_headers_json: &'a str,
     pub date_iso: &'a str,
     pub list_sort_ts: i64,
     pub unread: bool,
+    pub is_draft: bool,
     pub text_body: Option<&'a str>,
     pub html_body: Option<&'a str>,
     pub has_attachments: bool,
     pub attachments_json: Option<&'a str>,
     pub body_complete: bool,
     pub gmail_id: Option<&'a str>,
+}
+
+fn normalized_recipient_headers_json(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "{\"replyTo\":[]}"
+    } else {
+        trimmed
+    }
 }
 
 fn prepare_and_run_upsert<'a>(
@@ -1414,6 +1504,12 @@ fn prepare_and_run_upsert<'a>(
     mcols: &HashSet<String>,
 ) -> rusqlite::Result<usize> {
     let att_json = msg.attachments_json.unwrap_or("[]");
+    let cc_json = if msg.cc_json.trim().is_empty() {
+        "[]"
+    } else {
+        msg.cc_json
+    };
+    let rh_json = normalized_recipient_headers_json(msg.recipient_headers_json);
     let has_body = i64::from(
         msg.text_body.is_some_and(|s| !s.is_empty())
             || msg.html_body.is_some_and(|s| !s.is_empty()),
@@ -1440,6 +1536,18 @@ fn prepare_and_run_upsert<'a>(
     }
     if mcols.contains("from_display_name") {
         values.push(msg.from_display_name.to_owned().into());
+    }
+    if mcols.contains("cc_json") {
+        values.push(cc_json.to_owned().into());
+    }
+    if mcols.contains("in_reply_to") {
+        values.push(msg.in_reply_to.map(str::to_owned).into());
+    }
+    if mcols.contains("recipient_headers_json") {
+        values.push(rh_json.to_owned().into());
+    }
+    if mcols.contains("is_draft") {
+        values.push(i64::from(msg.is_draft).into());
     }
     if mcols.contains("html_body") {
         values.push(msg.html_body.map(str::to_owned).into());
@@ -1484,6 +1592,10 @@ fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
     for opt in [
         "from_address",
         "from_display_name",
+        "cc_json",
+        "in_reply_to",
+        "recipient_headers_json",
+        "is_draft",
         "html_body",
         "has_attachments",
         "attachments_json",
@@ -1496,10 +1608,90 @@ fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
         }
     }
     let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+    let has_complete = mcols.contains("body_complete");
+    let mut updates = vec![
+        "account_id = excluded.account_id".to_owned(),
+        "folder_path = excluded.folder_path".to_owned(),
+        "uid = excluded.uid".to_owned(),
+        "uid_validity = excluded.uid_validity".to_owned(),
+        "thread_id = excluded.thread_id".to_owned(),
+        "rfc_message_id = COALESCE(excluded.rfc_message_id, messages.rfc_message_id)".to_owned(),
+        "subject = excluded.subject".to_owned(),
+        "snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE messages.snippet END"
+            .to_owned(),
+        "from_addr = excluded.from_addr".to_owned(),
+        "to_json = excluded.to_json".to_owned(),
+        "date_iso = excluded.date_iso".to_owned(),
+        "list_sort_ts = excluded.list_sort_ts".to_owned(),
+        "unread = excluded.unread".to_owned(),
+        if has_complete {
+            "text_body = CASE WHEN COALESCE(messages.body_complete, 0) = 1 AND COALESCE(messages.text_body, '') != '' THEN messages.text_body ELSE COALESCE(NULLIF(excluded.text_body, ''), messages.text_body) END".to_owned()
+        } else {
+            "text_body = COALESCE(NULLIF(excluded.text_body, ''), messages.text_body)".to_owned()
+        },
+    ];
+    if mcols.contains("from_address") {
+        updates.push("from_address = excluded.from_address".to_owned());
+    }
+    if mcols.contains("from_display_name") {
+        updates.push("from_display_name = excluded.from_display_name".to_owned());
+    }
+    if mcols.contains("cc_json") {
+        updates.push("cc_json = excluded.cc_json".to_owned());
+    }
+    if mcols.contains("in_reply_to") {
+        updates
+            .push("in_reply_to = COALESCE(excluded.in_reply_to, messages.in_reply_to)".to_owned());
+    }
+    if mcols.contains("recipient_headers_json") {
+        updates.push(
+            "recipient_headers_json = COALESCE(NULLIF(excluded.recipient_headers_json, ''), messages.recipient_headers_json)".to_owned(),
+        );
+    }
+    if mcols.contains("is_draft") {
+        updates.push("is_draft = excluded.is_draft".to_owned());
+    }
+    if mcols.contains("html_body") {
+        updates.push(if has_complete {
+            "html_body = CASE WHEN COALESCE(messages.body_complete, 0) = 1 AND COALESCE(messages.html_body, '') != '' THEN messages.html_body ELSE COALESCE(excluded.html_body, messages.html_body) END".to_owned()
+        } else {
+            "html_body = COALESCE(excluded.html_body, messages.html_body)".to_owned()
+        });
+    }
+    if mcols.contains("has_attachments") {
+        updates.push(
+            "has_attachments = CASE WHEN excluded.has_attachments != 0 THEN 1 ELSE COALESCE(messages.has_attachments, 0) END".to_owned(),
+        );
+    }
+    if mcols.contains("attachments_json") {
+        updates.push(
+            "attachments_json = CASE WHEN excluded.attachments_json != '[]' AND excluded.attachments_json != '' THEN excluded.attachments_json ELSE COALESCE(messages.attachments_json, '[]') END".to_owned(),
+        );
+    }
+    if has_complete {
+        updates.push(
+            "body_complete = CASE WHEN COALESCE(messages.body_complete, 0) = 1 THEN 1 ELSE excluded.body_complete END".to_owned(),
+        );
+    }
+    if mcols.contains("has_body") {
+        updates.push(
+            "has_body = CASE WHEN COALESCE(messages.has_body, 0) != 0 THEN 1 ELSE excluded.has_body END".to_owned(),
+        );
+    }
+    if mcols.contains("gmail_id") {
+        updates.push("gmail_id = COALESCE(excluded.gmail_id, messages.gmail_id)".to_owned());
+    }
+    let pending_guard = if mcols.contains("draft_pending") {
+        " WHERE COALESCE(messages.draft_pending, 0) = 0"
+    } else {
+        ""
+    };
     format!(
-        "INSERT OR REPLACE INTO messages ({}) VALUES ({})",
+        "INSERT INTO messages ({}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {}{}",
         cols.join(", "),
-        placeholders.join(", ")
+        placeholders.join(", "),
+        updates.join(", "),
+        pending_guard,
     )
 }
 
@@ -1688,6 +1880,7 @@ pub fn reconcile_gmail_folder_sync(
     if !table_exists(db, "messages") {
         return Ok(());
     }
+    ensure_messages_sync_columns(db);
     let mcols = table_columns(db, "messages");
     let has_gmail_id = mcols.contains("gmail_id");
     let has_pending = mcols.contains("draft_pending");
@@ -1819,6 +2012,35 @@ pub fn reconcile_gmail_folder_sync(
                         kept_id.to_owned().into(),
                         i64::from(keep_unread).into(),
                     ];
+                    if mcols.contains("cc_json") {
+                        let p = vals.len() + 1;
+                        sets.push(format!("cc_json = ?{p}"));
+                        let cc_val = if msg.cc_json.trim().is_empty() {
+                            "[]"
+                        } else {
+                            msg.cc_json
+                        };
+                        vals.push(cc_val.to_owned().into());
+                    }
+                    if mcols.contains("in_reply_to") {
+                        let p = vals.len() + 1;
+                        sets.push(format!("in_reply_to = COALESCE(?{p}, in_reply_to)"));
+                        vals.push(msg.in_reply_to.map(str::to_owned).into());
+                    }
+                    if mcols.contains("recipient_headers_json") {
+                        let p = vals.len() + 1;
+                        sets.push(format!("recipient_headers_json = ?{p}"));
+                        vals.push(
+                            normalized_recipient_headers_json(msg.recipient_headers_json)
+                                .to_owned()
+                                .into(),
+                        );
+                    }
+                    if mcols.contains("is_draft") {
+                        let p = vals.len() + 1;
+                        sets.push(format!("is_draft = ?{p}"));
+                        vals.push(i64::from(msg.is_draft).into());
+                    }
                     if mcols.contains("html_body") {
                         let p = vals.len() + 1;
                         sets.push(format!(
@@ -2030,11 +2252,19 @@ pub fn reconcile_gmail_folder_sync(
     if table_exists(&tx, "folders") {
         let fcols = table_columns(&tx, "folders");
         let has_is_draft = mcols.contains("is_draft");
-        let not_pending = match (has_pending, has_is_draft) {
-            (true, true) => "COALESCE(draft_pending, 0) = 0 AND COALESCE(is_draft, 0) = 0",
-            (true, false) => "COALESCE(draft_pending, 0) = 0",
-            (false, true) => "COALESCE(is_draft, 0) = 0",
-            (false, false) => "1 = 1",
+        let not_pending = if label_id == "DRAFT" {
+            if has_pending {
+                "COALESCE(draft_pending, 0) = 0"
+            } else {
+                "1 = 1"
+            }
+        } else {
+            match (has_pending, has_is_draft) {
+                (true, true) => "COALESCE(draft_pending, 0) = 0 AND COALESCE(is_draft, 0) = 0",
+                (true, false) => "COALESCE(draft_pending, 0) = 0",
+                (false, true) => "COALESCE(is_draft, 0) = 0",
+                (false, false) => "1 = 1",
+            }
         };
         let count_sql = format!(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
@@ -2480,15 +2710,19 @@ pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -
         uid_validity: 0,
         thread_id: effective_thread,
         rfc_message_id: Some(info.rfc_message_id),
+        in_reply_to: info.in_reply_to,
         subject: info.subject,
         snippet: &snippet,
         from_addr: &from_full,
         from_address: info.from_addr,
         from_display_name: info.from_display_name,
         to_json: &to_json,
+        cc_json: &cc_json,
+        recipient_headers_json: "{\"replyTo\":[]}",
         date_iso: &date_iso,
         list_sort_ts: now,
         unread: false,
+        is_draft: false,
         text_body: Some(stored_text),
         html_body: (!info.html_body.is_empty()).then_some(info.html_body),
         has_attachments: info.has_attachments,
@@ -2666,15 +2900,19 @@ mod tests {
                 uid_validity: 1,
                 thread_id: gid,
                 rfc_message_id: None,
+                in_reply_to: None,
                 subject: subj,
                 snippet: "snippet",
                 from_addr: "Sender <sender@example.test>",
                 from_address: "sender@example.test",
                 from_display_name: "",
                 to_json: "[]",
+                cc_json: "[]",
+                recipient_headers_json: "{\"replyTo\":[]}",
                 date_iso: "2026-12-07T00:00:00.000Z",
                 list_sort_ts: *ts,
                 unread: true,
+                is_draft: false,
                 text_body: Some("snippet"),
                 html_body: None,
                 has_attachments: false,
@@ -2738,5 +2976,224 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn ensure_messages_sync_columns_creates_indexes_and_heals_v214_cache_idempotently() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0,
+                uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '',
+                rfc_message_id TEXT,
+                subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                to_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0,
+                text_body TEXT,
+                html_body TEXT,
+                body_complete INTEGER NOT NULL DEFAULT 1,
+                gmail_id TEXT
+            );
+            INSERT INTO messages (id, account_id, folder_path, list_sort_ts, text_body, html_body, body_complete, gmail_id)
+            VALUES
+                ('poisoned-v214', 'acct-1', 'INBOX', 100, 'snippet only', NULL, 1, 'gm-p'),
+                ('already-html', 'acct-1', 'INBOX', 101, 'full text', '<p>full</p>', 1, 'gm-h');",
+        )
+        .unwrap();
+
+        ensure_messages_sync_columns(&db);
+        // Mark a local pending draft and a plain-text message that already has recipient_headers_json
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, list_sort_ts, text_body, html_body, body_complete, draft_pending, is_draft, recipient_headers_json)
+             VALUES
+                ('local-draft', 'acct-1', 'Drafts', 102, 'draft', NULL, 1, 1, 1, NULL),
+                ('plain-with-rh', 'acct-1', 'INBOX', 103, 'plain', NULL, 1, 0, 0, '{\"replyTo\":[]}')",
+            [],
+        )
+        .unwrap();
+
+        // Re-run idempotently
+        ensure_messages_sync_columns(&db);
+
+        let poisoned_complete: i64 = db
+            .query_row(
+                "SELECT body_complete FROM messages WHERE id = 'poisoned-v214'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let html_complete: i64 = db
+            .query_row(
+                "SELECT body_complete FROM messages WHERE id = 'already-html'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let draft_complete: i64 = db
+            .query_row(
+                "SELECT body_complete FROM messages WHERE id = 'local-draft'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let plain_complete: i64 = db
+            .query_row(
+                "SELECT body_complete FROM messages WHERE id = 'plain-with-rh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(poisoned_complete, 0, "v2.1.4 poisoned row must reset to 0");
+        assert_eq!(html_complete, 1);
+        assert_eq!(draft_complete, 1, "draft_pending=1 must not be touched");
+        assert_eq!(
+            plain_complete, 1,
+            "row with recipient_headers_json must not be reset"
+        );
+
+        let indexes: HashSet<String> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages'",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        };
+        for expected in [
+            "idx_messages_account_folder_sort",
+            "idx_messages_folder_nocase_sort",
+            "idx_messages_global_sort",
+            "idx_messages_account_unread_sort",
+            "idx_messages_account_gmail",
+            "idx_messages_account_folder_uid",
+        ] {
+            assert!(
+                indexes.contains(expected),
+                "missing index {expected}: {indexes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upsert_synced_message_on_conflict_preserves_starred_draft_pending_and_complete_body() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0,
+                uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '',
+                rfc_message_id TEXT,
+                in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT,
+                from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]',
+                recipient_headers_json TEXT,
+                date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0,
+                starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0,
+                draft_pending INTEGER NOT NULL DEFAULT 0,
+                html_body TEXT,
+                text_body TEXT,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                body_complete INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER,
+                gmail_id TEXT
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, unread, starred, html_body, text_body, body_complete, has_body, gmail_id)
+             VALUES ('m-1', 'acct-1', 'INBOX', 1, 1, 't1', 'Orig', 'snip', 'a@ex', '[]', '2026-12-09T00:00:00Z', 100, 0, 1, '<p>Full HTML</p>', 'Full text', 1, 1, 'gm-1'),
+                    ('d-pend', 'acct-1', 'Drafts', 2, 1, 't2', 'Local Edited Draft', 'local', 'a@ex', '[]', '2026-12-09T00:00:00Z', 200, 0, 0, '<p>Local Edit</p>', 'Local Edit', 1, 1, 'gm-d')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE messages SET is_draft = 1, draft_pending = 1 WHERE id = 'd-pend'",
+            [],
+        )
+        .unwrap();
+
+        let msg_update = SyncedMessage {
+            id: "m-1",
+            account_id: "acct-1",
+            folder_path: "INBOX",
+            uid: 1,
+            uid_validity: 1,
+            thread_id: "t1",
+            rfc_message_id: Some("<m1@ex>"),
+            in_reply_to: Some("<parent@ex>"),
+            subject: "Updated Subj",
+            snippet: "snip",
+            from_addr: "a@ex",
+            from_address: "a@ex",
+            from_display_name: "",
+            to_json: "[\"to@ex\"]",
+            cc_json: "[\"cc@ex\"]",
+            recipient_headers_json: "{\"replyTo\":[{\"address\":\"rt@ex\",\"name\":\"\"}]}",
+            date_iso: "2026-12-09T00:00:00Z",
+            list_sort_ts: 100,
+            unread: false,
+            is_draft: false,
+            text_body: Some("snip"),
+            html_body: None,
+            has_attachments: false,
+            attachments_json: None,
+            body_complete: false,
+            gmail_id: Some("gm-1"),
+        };
+        upsert_synced_message(&db, &msg_update).unwrap();
+
+        let (starred, html, rh, cc, irt): (i64, Option<String>, Option<String>, String, Option<String>) = db
+            .query_row(
+                "SELECT starred, html_body, recipient_headers_json, cc_json, in_reply_to FROM messages WHERE id = 'm-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(starred, 1, "ON CONFLICT DO UPDATE must preserve starred");
+        assert_eq!(html.as_deref(), Some("<p>Full HTML</p>"));
+        assert!(rh.unwrap().contains("rt@ex"));
+        assert_eq!(cc, "[\"cc@ex\"]");
+        assert_eq!(irt.as_deref(), Some("<parent@ex>"));
+
+        let draft_overwrite = SyncedMessage {
+            id: "d-pend",
+            subject: "Remote Stale Draft",
+            text_body: Some("Remote"),
+            is_draft: true,
+            ..msg_update
+        };
+        upsert_synced_message(&db, &draft_overwrite).unwrap();
+        let (d_subj, d_html): (String, Option<String>) = db
+            .query_row(
+                "SELECT subject, html_body FROM messages WHERE id = 'd-pend'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(d_subj, "Local Edited Draft");
+        assert_eq!(d_html.as_deref(), Some("<p>Local Edit</p>"));
     }
 }
