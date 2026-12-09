@@ -36,7 +36,7 @@ const MAX_PROVIDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const REVIEW_TTL_SECS: u64 = 120;
 const LABEL_GRACE_MS: i64 = 30_000;
 const GMAIL_DEFAULT_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
-const GRAPH_DEFAULT_API_BASE: &str = "https://graph.microsoft.com/v1.0";
+const GRAPH_DEFAULT_API_BASE: &str = "https://graph.microsoft.com/v1.0/me";
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -309,9 +309,11 @@ fn open_rw_sqlite(path: &Path) -> Result<Connection, OpError> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| OpError::new("mail_db", "Synthetic database could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(2500))
+    conn.busy_timeout(Duration::from_millis(5_000))
         .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
         .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
     Ok(conn)
 }
@@ -411,9 +413,11 @@ fn load_account(conn: &Connection, account_id: &str) -> Result<Option<AccountRow
 
 fn load_folders(conn: &Connection, account_id: &str) -> Result<Vec<FolderRow>, OpError> {
     let has_pid = column_exists(conn, "folders", "provider_id");
+    let has_uv = column_exists(conn, "folders", "uid_validity");
     let sql = format!(
-        "SELECT path, name, COALESCE(well_known, ''), {}, COALESCE(uid_validity, 0) FROM folders WHERE account_id = ?1 ORDER BY path",
-        if has_pid { "COALESCE(provider_id, '')" } else { "''" }
+        "SELECT path, name, COALESCE(well_known, ''), {}, {} FROM folders WHERE account_id = ?1 ORDER BY path",
+        if has_pid { "COALESCE(provider_id, '')" } else { "''" },
+        if has_uv { "COALESCE(uid_validity, 0)" } else { "0" }
     );
     let mut stmt = conn
         .prepare(&sql)
@@ -493,12 +497,23 @@ fn provider_of(account: &AccountRow) -> &'static str {
 fn read_provider_secret(
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     account_id: &str,
+    provider: &str,
 ) -> Result<ProviderSecret, OpError> {
-    for key in [
-        format!("{account_id}:organize"),
-        format!("{account_id}:bundle"),
-        account_id.to_string(),
-    ] {
+    let keys: Vec<String> = if provider == "microsoft" {
+        // Microsoft Graph requires an organize/bundle Graph-audience token; never fall back to the
+        // primary IMAP/SMTP secret at `account_id`.
+        vec![
+            format!("{account_id}:organize"),
+            format!("{account_id}:bundle"),
+        ]
+    } else {
+        vec![
+            format!("{account_id}:organize"),
+            format!("{account_id}:bundle"),
+            account_id.to_string(),
+        ]
+    };
+    for key in keys {
         if let Ok(Some(raw)) = read_secret(&key) {
             if let Ok(parsed) = serde_json::from_str::<ProviderSecret>(&raw) {
                 if parsed
@@ -655,6 +670,9 @@ fn resolve_provider_base(provider: &str, secret: &ProviderSecret) -> Result<Stri
         if provider == "google" && base == "https://gmail.googleapis.com/gmail/v1" {
             return Ok(GMAIL_DEFAULT_API_BASE.to_string());
         }
+        if provider == "microsoft" && base == "https://graph.microsoft.com/v1.0" {
+            return Ok(GRAPH_DEFAULT_API_BASE.to_string());
+        }
         return Ok(base.to_string());
     }
     let overrides = active_loopback_overrides();
@@ -665,7 +683,7 @@ fn resolve_provider_base(provider: &str, secret: &ProviderSecret) -> Result<Stri
         return Ok(GMAIL_DEFAULT_API_BASE.to_string());
     }
     if let Some(port) = overrides.graph_port.or(overrides.api_port) {
-        return Ok(format!("http://127.0.0.1:{port}/v1.0"));
+        return Ok(format!("http://127.0.0.1:{port}/v1.0/me"));
     }
     Ok(GRAPH_DEFAULT_API_BASE.to_string())
 }
@@ -679,10 +697,78 @@ fn extract_folders_array(body: Option<&Value>) -> Option<&Vec<Value>> {
     .and_then(Value::as_array)
 }
 
+fn provider_folder_name(folder: &Value) -> Option<&str> {
+    folder
+        .get("displayName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            folder
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn is_microsoft_system_folder_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "inbox"
+            | "drafts"
+            | "sent items"
+            | "deleted items"
+            | "junk email"
+            | "outbox"
+            | "archive"
+            | "conversation history"
+            | "sync issues"
+    )
+}
+
+fn normalize_provider_folder(mut folder: Value, provider: &str) -> Value {
+    if provider != "microsoft" {
+        return folder;
+    }
+    let editable = is_editable_provider_folder(&folder, provider);
+    let display_name = provider_folder_name(&folder).map(str::to_owned);
+    let parent_folder_id = folder
+        .get("parentFolderId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let well_known_name = folder
+        .get("wellKnownName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(obj) = folder.as_object_mut() {
+        if let Some(name) = display_name {
+            let needs_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.is_empty());
+            if needs_name {
+                obj.insert("name".to_string(), Value::String(name));
+            }
+        }
+        if let Some(pid) = parent_folder_id {
+            obj.entry("parentId").or_insert_with(|| Value::String(pid));
+        }
+        if let Some(wk) = well_known_name {
+            obj.entry("wellKnown").or_insert_with(|| Value::String(wk));
+        }
+        obj.entry("editable").or_insert(Value::Bool(editable));
+        obj.entry("type")
+            .or_insert_with(|| Value::String(if editable { "user" } else { "system" }.to_string()));
+    }
+    folder
+}
+
 fn is_editable_provider_folder(folder: &Value, provider: &str) -> bool {
     let is_system = folder.get("type").and_then(Value::as_str) == Some("system");
     let has_well = folder
         .get("wellKnown")
+        .or_else(|| folder.get("wellKnownName"))
         .and_then(Value::as_str)
         .is_some_and(|w| !w.is_empty());
     let editable = folder.get("editable").and_then(Value::as_bool);
@@ -692,7 +778,14 @@ fn is_editable_provider_folder(folder: &Value, provider: &str) -> bool {
     if provider == "google" {
         editable == Some(true) || folder.get("type").and_then(Value::as_str) == Some("user")
     } else {
-        editable == Some(true)
+        if editable == Some(true) || folder.get("type").and_then(Value::as_str) == Some("user") {
+            return true;
+        }
+        if folder.get("isHidden").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        let name = provider_folder_name(folder).unwrap_or("");
+        !name.is_empty() && !is_microsoft_system_folder_name(name)
     }
 }
 
@@ -851,7 +944,7 @@ fn require_account_and_secret(
             "These permissions need a Google or Microsoft account.",
         ));
     }
-    let secret = read_provider_secret(read_secret, &account.id)?;
+    let secret = read_provider_secret(read_secret, &account.id, provider)?;
     let base = resolve_provider_base(provider, &secret)?;
     Ok((conn, account, provider, secret, base))
 }
@@ -895,7 +988,7 @@ pub fn handle_list_provider_folders(
             "source": "imap"
         }));
     }
-    let Ok(secret) = read_provider_secret(read_secret, &account.id) else {
+    let Ok(secret) = read_provider_secret(read_secret, &account.id, provider) else {
         return Ok(json!({
             "api": false,
             "reason": "oauth_missing",
@@ -927,7 +1020,12 @@ pub fn handle_list_provider_folders(
     };
     let _ = status;
     let folders = extract_folders_array(res.body.as_ref())
-        .cloned()
+        .map(|arr| {
+            arr.iter()
+                .cloned()
+                .map(|f| normalize_provider_folder(f, provider))
+                .collect::<Vec<_>>()
+        })
         .map(Value::Array)
         .unwrap_or_else(|| Value::Array(Vec::new()));
     Ok(json!({
@@ -1022,15 +1120,41 @@ pub fn handle_create_provider_folder(
             full_name,
         )
     } else {
-        (
-            format!("{base}/mailFolders"),
-            json!({
-                "name": raw_name,
-                "parentId": payload.get("parentId").cloned().unwrap_or(Value::Null),
-            }),
-            raw_name.to_string(),
-            raw_name.to_string(),
-        )
+        let delimiter = if acc.delimiter.is_empty() {
+            "/"
+        } else {
+            acc.delimiter.as_str()
+        };
+        if let Some(pid) = parent_id {
+            let local_parent = load_folders(&conn, &acc.id)?
+                .into_iter()
+                .find(|f| (!f.provider_id.is_empty() && f.provider_id == pid) || f.path == pid);
+            let graph_parent_id = local_parent
+                .as_ref()
+                .filter(|p| !p.provider_id.is_empty())
+                .map(|p| p.provider_id.as_str())
+                .unwrap_or(pid);
+            let full_path = local_parent
+                .as_ref()
+                .map(|p| format!("{}{delimiter}{raw_name}", p.path))
+                .unwrap_or_else(|| raw_name.to_string());
+            (
+                format!(
+                    "{base}/mailFolders/{}/childFolders",
+                    percent_encode_segment(graph_parent_id)
+                ),
+                json!({ "displayName": raw_name }),
+                full_path,
+                raw_name.to_string(),
+            )
+        } else {
+            (
+                format!("{base}/mailFolders"),
+                json!({ "displayName": raw_name }),
+                raw_name.to_string(),
+                raw_name.to_string(),
+            )
+        }
     };
     drop(conn);
 
@@ -1041,20 +1165,42 @@ pub fn handle_create_provider_folder(
             "Could not create provider folder.",
         ));
     }
-    let out = res.body.unwrap_or_else(|| json!({ "name": target_path }));
-    let created_pid = out.get("id").and_then(Value::as_str).unwrap_or("");
-    let created_path = out
-        .get("name")
+    let out_raw = res.body.unwrap_or_else(|| {
+        if provider == "google" {
+            json!({ "name": target_path })
+        } else {
+            json!({ "displayName": display_name })
+        }
+    });
+    let created_pid = out_raw
+        .get("id")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&target_path);
-    let created_name = if provider == "google" {
-        created_path
+        .unwrap_or("")
+        .to_string();
+    let returned_name = provider_folder_name(&out_raw)
+        .unwrap_or(if provider == "google" {
+            target_path.as_str()
+        } else {
+            display_name.as_str()
+        })
+        .to_string();
+    let (created_path, created_name) = if provider == "google" {
+        (returned_name.clone(), returned_name)
+    } else if parent_id.is_some() {
+        (target_path, returned_name)
     } else {
-        &display_name
+        (returned_name.clone(), returned_name)
     };
+    let out = normalize_provider_folder(out_raw, provider);
     let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
-    upsert_folder_row(&conn, &acc.id, created_path, created_name, "", created_pid)?;
+    upsert_folder_row(
+        &conn,
+        &acc.id,
+        &created_path,
+        &created_name,
+        "",
+        &created_pid,
+    )?;
     emit("mail:accountsUpdated", json!({ "source": "server" }));
     emit(
         "mail:folderManagementChanged",
@@ -1099,19 +1245,40 @@ pub fn handle_rename_provider_folder(
     let listed = http_json("GET", &list_url, token, None);
     let folders = extract_folders_array(listed.body.as_ref())
         .ok_or_else(|| OpError::new("PROVIDER_ERROR", "Could not verify folder listing."))?;
+    let mut fetched_child: Option<Value> = None;
     let source = folders
         .iter()
         .find(|f| f.get("id").and_then(Value::as_str) == Some(folder_id))
         .or_else(|| {
             folders
                 .iter()
-                .find(|f| f.get("name").and_then(Value::as_str) == Some(folder_id))
+                .find(|f| provider_folder_name(f) == Some(folder_id))
         });
-    let Some(source) = source else {
-        return Err(OpError::new(
-            "unsupported",
-            "Choose an existing editable user folder or label in this mailbox. System folders are protected.",
-        ));
+    let source = match source {
+        Some(found) => found,
+        None if provider == "microsoft" => {
+            let direct = http_json(
+                "GET",
+                &format!("{base}/mailFolders/{}", percent_encode_segment(folder_id)),
+                token,
+                None,
+            );
+            if direct.status.is_some_and(|s| (200..300).contains(&s)) {
+                fetched_child = direct.body.filter(|b| b.get("id").is_some());
+            }
+            fetched_child.as_ref().ok_or_else(|| {
+                OpError::new(
+                    "unsupported",
+                    "Choose an existing editable user folder or label in this mailbox. System folders are protected.",
+                )
+            })?
+        }
+        None => {
+            return Err(OpError::new(
+                "unsupported",
+                "Choose an existing editable user folder or label in this mailbox. System folders are protected.",
+            ));
+        }
     };
     if !is_editable_provider_folder(source, provider) {
         return Err(OpError::new(
@@ -1123,37 +1290,56 @@ pub fn handle_rename_provider_folder(
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or(folder_id);
-    let old_name = source
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or(folder_id);
-    let patch_url = if provider == "google" {
-        format!("{base}/labels/{actual_id}")
+    let old_name = provider_folder_name(source).unwrap_or(folder_id);
+    let (patch_url, patch_body) = if provider == "google" {
+        (
+            format!("{base}/labels/{actual_id}"),
+            json!({ "name": name }),
+        )
     } else {
-        format!("{base}/mailFolders/{actual_id}")
+        (
+            format!("{base}/mailFolders/{}", percent_encode_segment(actual_id)),
+            json!({ "displayName": name }),
+        )
     };
-    let res = http_json("PATCH", &patch_url, token, Some(&json!({ "name": name })));
+    let res = http_json("PATCH", &patch_url, token, Some(&patch_body));
     if !res.status.is_some_and(|s| (200..300).contains(&s)) {
         return Err(OpError::new(
             "PROVIDER_ERROR",
             "Could not rename provider folder.",
         ));
     }
-    let out = res
-        .body
-        .unwrap_or_else(|| json!({ "id": actual_id, "name": name }));
-    let new_path = out
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(name);
+    let out_raw = res.body.unwrap_or_else(|| {
+        if provider == "google" {
+            json!({ "id": actual_id, "name": name })
+        } else {
+            json!({ "id": actual_id, "displayName": name })
+        }
+    });
+    let new_display = provider_folder_name(&out_raw).unwrap_or(name).to_string();
     let old_path = local_rows
         .iter()
         .find(|r| (!r.provider_id.is_empty() && r.provider_id == actual_id) || r.path == old_name)
         .map(|r| r.path.as_str())
         .unwrap_or(old_name);
+    let delimiter = if acc.delimiter.is_empty() {
+        "/"
+    } else {
+        acc.delimiter.as_str()
+    };
+    let (new_path, new_name) = if provider == "google" {
+        (new_display.clone(), new_display)
+    } else if let Some((parent_prefix, _)) = old_path.rsplit_once(delimiter) {
+        (
+            format!("{parent_prefix}{delimiter}{new_display}"),
+            new_display,
+        )
+    } else {
+        (new_display.clone(), new_display)
+    };
+    let out = normalize_provider_folder(out_raw, provider);
     let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
-    rename_folder_sqlite(&conn, &acc.id, old_path, new_path, new_path, actual_id)?;
+    rename_folder_sqlite(&conn, &acc.id, old_path, &new_path, &new_name, actual_id)?;
     emit("mail:accountsUpdated", json!({ "source": "server" }));
     emit(
         "mail:folderManagementChanged",
@@ -1367,12 +1553,20 @@ pub fn handle_move_provider_folder(
     }
 
     drop(conn);
-    let url = format!("{base}/mailFolders/{folder_id}/move");
+    let url = format!(
+        "{base}/mailFolders/{}/move",
+        percent_encode_segment(folder_id)
+    );
+    let target_dest = if destination_id.is_empty() {
+        "msgfolderroot"
+    } else {
+        destination_id
+    };
     let res = http_json(
         "POST",
         &url,
         token,
-        Some(&json!({ "destinationId": destination_id })),
+        Some(&json!({ "destinationId": target_dest })),
     );
     if res.status.is_some_and(|s| (200..300).contains(&s)) {
         emit("mail:accountsUpdated", json!({ "source": "server" }));
@@ -1380,9 +1574,10 @@ pub fn handle_move_provider_folder(
             "mail:folderManagementChanged",
             json!({ "accountId": acc.id }),
         );
-        return Ok(res
+        let out = res
             .body
-            .unwrap_or_else(|| json!({ "id": folder_id, "destinationId": destination_id })));
+            .unwrap_or_else(|| json!({ "id": folder_id, "destinationId": target_dest }));
+        return Ok(normalize_provider_folder(out, provider));
     }
     Err(OpError::new(
         "PROVIDER_ERROR",
@@ -1420,12 +1615,12 @@ pub fn handle_move_folder(
     let records = load_folders(&conn, &account.id)?;
     let plan = plan_imap_path_move(&records, source_id, dest_parent, delimiter)?;
 
-    let secret = read_provider_secret(read_secret, &account.id)?;
+    let secret = read_provider_secret(read_secret, &account.id, "")?;
     let base = allowed_api_origin(
         secret
             .api_base_url
             .as_deref()
-            .unwrap_or("https://graph.microsoft.com/v1.0"),
+            .unwrap_or("https://graph.microsoft.com/v1.0/me"),
     )?;
     let token = secret.access_token.as_deref().unwrap_or("");
     let rename_res = http_json(
@@ -1644,7 +1839,7 @@ pub fn handle_modify_message_labels(
             "Outlook moves the message instead of editing Gmail labels.",
         ));
     }
-    let secret = read_provider_secret(read_secret, &account.id)?;
+    let secret = read_provider_secret(read_secret, &account.id, "google")?;
     let base = resolve_provider_base("google", &secret)?;
     let provider_id = if msg.gmail_id.is_empty() {
         msg.id.clone()
@@ -1714,6 +1909,16 @@ pub fn handle_modify_message_labels(
         }
     }
 
+    let spam_added = add_labels
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("SPAM")))
+        || result_labels
+            .as_ref()
+            .is_some_and(|arr| arr.iter().any(|l| l == "SPAM"));
+    if spam_added {
+        ensure_gmail_spam_folder(&conn, &account.id);
+    }
+
     let mut affected_folders: Vec<String> = vec![msg.folder_path.clone()];
     project_added_gmail_labels(
         &conn,
@@ -1742,13 +1947,12 @@ pub fn handle_modify_message_labels(
         for f in &folders {
             by_path.insert(f.path.clone(), f);
             let pid = f.provider_id.trim();
-            if (!pid.is_empty() && new_labels.contains(pid))
+            if ((!pid.is_empty() && new_labels.contains(pid))
                 || requested_remove.contains(pid)
-                || requested_remove.contains(&f.path)
+                || requested_remove.contains(&f.path))
+                && !affected_folders.contains(&f.path)
             {
-                if !affected_folders.contains(&f.path) {
-                    affected_folders.push(f.path.clone());
-                }
+                affected_folders.push(f.path.clone());
             }
         }
         let has_gmail_col = column_exists(&conn, "messages", "gmail_id");
@@ -1883,16 +2087,23 @@ fn project_added_gmail_labels(
         );
     }
 
-    if !effective_add.is_empty() {
+    if !effective_add.is_empty() || rem_set.contains("SPAM") || rem_set.contains("TRASH") {
         let folders = load_folders(conn, account_id).unwrap_or_default();
         let cols = table_column_names(conn, "messages");
         if !cols.is_empty() {
             for f in folders {
                 let pid = f.provider_id.trim();
-                if pid == "__gmail_all__" {
+                let is_all = f.well_known.eq_ignore_ascii_case("all") || pid == "__gmail_all__";
+                let restore_all = is_all
+                    && (rem_set.contains("SPAM") || rem_set.contains("TRASH"))
+                    && !result_set
+                        .as_ref()
+                        .is_some_and(|rs| rs.contains("SPAM") || rs.contains("TRASH"));
+                if pid == "__gmail_all__" && !restore_all {
                     continue;
                 }
-                let matched = (!pid.is_empty() && effective_add.contains(pid))
+                let matched = restore_all
+                    || (!pid.is_empty() && effective_add.contains(pid))
                     || effective_add.contains(f.path.as_str());
                 if !matched {
                     continue;
@@ -1941,6 +2152,53 @@ fn project_added_gmail_labels(
     }
 }
 
+fn ensure_gmail_spam_folder(conn: &Connection, account_id: &str) {
+    if !table_exists(conn, "folders") {
+        return;
+    }
+    let folders = load_folders(conn, account_id).unwrap_or_default();
+    if let Some(existing) = folders.iter().find(|f| {
+        f.provider_id.trim() == "SPAM"
+            || f.path == "SPAM"
+            || f.well_known.eq_ignore_ascii_case("junkemail")
+            || f.well_known.eq_ignore_ascii_case("spam")
+    }) {
+        if existing.provider_id.trim().is_empty() || existing.well_known.trim().is_empty() {
+            let fcols: HashSet<String> = table_column_names(conn, "folders").into_iter().collect();
+            if fcols.contains("provider_id") && fcols.contains("well_known") {
+                let _ = conn.execute(
+                    "UPDATE folders
+                     SET provider_id = CASE WHEN COALESCE(TRIM(provider_id), '') = '' THEN 'SPAM' ELSE provider_id END,
+                         well_known = CASE WHEN COALESCE(TRIM(well_known), '') = '' THEN 'junkemail' ELSE well_known END
+                     WHERE account_id = ?1 AND path = ?2",
+                    params![account_id, existing.path],
+                );
+            }
+        }
+        return;
+    }
+    let fcols: HashSet<String> = table_column_names(conn, "folders").into_iter().collect();
+    if fcols.contains("provider_id") && fcols.contains("well_known") && fcols.contains("name") {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES (?1, 'SPAM', 'Spam', 'junkemail', 'SPAM')",
+            [account_id],
+        );
+    } else if fcols.contains("well_known") && fcols.contains("name") {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO folders (account_id, path, name, well_known)
+             VALUES (?1, 'SPAM', 'Spam', 'junkemail')",
+            [account_id],
+        );
+    } else {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO folders (account_id, path, well_known)
+             VALUES (?1, 'SPAM', 'junkemail')",
+            [account_id],
+        );
+    }
+}
+
 fn table_column_names(conn: &Connection, table: &str) -> Vec<String> {
     let sql = format!("PRAGMA table_info({table})");
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -1981,7 +2239,7 @@ pub fn handle_move_provider_message(
             "Gmail changes labels instead of moving an Outlook folder.",
         ));
     }
-    if msg.rfc_message_id.is_empty() {
+    if msg.rfc_message_id.is_empty() || msg.rfc_message_id.contains(['\r', '\n', '\0']) {
         return Err(OpError::new(
             "invalid",
             "This message has no RFC Message-ID, so Outlook cannot move it.",
@@ -1992,23 +2250,64 @@ pub fn handle_move_provider_message(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| OpError::new("invalid", "Choose a destination folder."))?;
-    let secret = read_provider_secret(read_secret, &account.id)?;
-    let base = allowed_api_origin(
-        secret
-            .api_base_url
-            .as_deref()
-            .unwrap_or("https://graph.microsoft.com/v1.0"),
-    )?;
+    let secret = read_provider_secret(read_secret, &account.id, "microsoft")?;
+    let base = resolve_provider_base("microsoft", &secret)?;
+    let token = secret.access_token.as_deref().unwrap_or("");
+    drop(conn);
+
+    let odata_escaped_rfc_id = msg.rfc_message_id.replace('\'', "''");
+    let filter_expr = format!("internetMessageId eq '{odata_escaped_rfc_id}'");
+    let lookup_url = format!(
+        "{base}/messages?$filter={}&$select=id,parentFolderId",
+        percent_encode_segment(&filter_expr)
+    );
+    let lookup_res = http_json("GET", &lookup_url, token, None);
+    if !lookup_res.status.is_some_and(|s| (200..300).contains(&s)) {
+        return Err(OpError::new(
+            "PROVIDER_ERROR",
+            "Could not look up provider message.",
+        ));
+    }
+    let matches = lookup_res
+        .body
+        .as_ref()
+        .and_then(|b| b.get("value"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            OpError::new(
+                "PROVIDER_ERROR",
+                "Outlook returned an invalid lookup response.",
+            )
+        })?;
+    if matches.is_empty() {
+        return Err(OpError::new(
+            "not-found",
+            "That message was not found on Outlook.",
+        ));
+    }
+    if matches.len() > 1 {
+        return Err(OpError::new(
+            "conflict",
+            "Multiple Outlook messages match that Message-ID, so this move was not started.",
+        ));
+    }
+    let graph_id = matches[0]
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            OpError::new(
+                "PROVIDER_ERROR",
+                "Outlook did not return a valid message ID.",
+            )
+        })?;
+
+    let move_url = format!("{base}/messages/{}/move", percent_encode_segment(graph_id));
     let res = http_json(
         "POST",
-        &format!("{base}/messages/move"),
-        secret.access_token.as_deref().unwrap_or(""),
-        Some(&json!({
-            "emailId": msg.id,
-            "rfcMessageId": msg.rfc_message_id,
-            "sourceFolderPath": msg.folder_path,
-            "destinationId": destination_id,
-        })),
+        &move_url,
+        token,
+        Some(&json!({ "destinationId": destination_id })),
     );
     if !res.status.is_some_and(|s| (200..300).contains(&s)) {
         return Err(OpError::new(
@@ -2016,17 +2315,36 @@ pub fn handle_move_provider_message(
             "Could not move provider message.",
         ));
     }
+
+    let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+    let folders = load_folders(&conn, &account.id)?;
+    let dest_folder_path = folders
+        .iter()
+        .find(|f| !f.provider_id.is_empty() && f.provider_id == destination_id)
+        .or_else(|| folders.iter().find(|f| f.path == destination_id))
+        .map(|f| f.path.clone())
+        .unwrap_or_else(|| destination_id.to_string());
     let _ = conn.execute(
-        "UPDATE messages SET folder_path = ?1 WHERE id = ?2",
-        params![destination_id, msg.id],
+        "UPDATE messages SET folder_path = ?1, uid = 0, uid_validity = 0 WHERE id = ?2 AND account_id = ?3",
+        params![dest_folder_path, msg.id, account.id],
     );
+    recompute_folder_counts(&conn, &account.id, &[&msg.folder_path, &dest_folder_path]);
     emit(
         "mail:emailsUpdated",
-        json!({ "accountId": account.id, "folderId": destination_id }),
+        json!({
+            "accountId": account.id,
+            "folderId": dest_folder_path,
+            "folderIds": [msg.folder_path, dest_folder_path],
+        }),
     );
-    Ok(res
-        .body
-        .unwrap_or_else(|| json!({ "id": msg.id, "destinationId": destination_id })))
+    let mut out = res.body.unwrap_or_else(|| json!({ "id": msg.id }));
+    if let Some(obj) = out.as_object_mut() {
+        obj.entry("id").or_insert_with(|| json!(msg.id));
+        obj.entry("destinationId")
+            .or_insert_with(|| json!(destination_id));
+        obj.insert("folderPath".to_string(), json!(dest_folder_path));
+    }
+    Ok(out)
 }
 
 fn open_folder_journal(file: &Path) -> Result<Connection, OpError> {
@@ -2447,7 +2765,7 @@ fn process_due_folder_deletions(
     drop(journal);
 
     if !due_ids.is_empty() {
-        if let Ok(secret) = read_provider_secret(read_secret, account_id) {
+        if let Ok(secret) = read_provider_secret(read_secret, account_id, "google") {
             for op_id in due_ids {
                 match commit_pending_folder_delete(
                     profile_dir,
@@ -2907,7 +3225,7 @@ pub fn handle_folder_management(
             drop(mail_db);
 
             if commit_now {
-                let secret = read_provider_secret(read_secret, &account.id)?;
+                let secret = read_provider_secret(read_secret, &account.id, "google")?;
                 match commit_pending_folder_delete(
                     profile_dir,
                     &account.id,
@@ -2933,7 +3251,7 @@ pub fn handle_folder_management(
                         return Err(err);
                     }
                 }
-            } else if let Ok(secret) = read_provider_secret(read_secret, &account.id) {
+            } else if let Ok(secret) = read_provider_secret(read_secret, &account.id, "google") {
                 let bg_dir = profile_dir.to_path_buf();
                 let bg_acc = account.id.clone();
                 let bg_op = op_id.clone();
@@ -3093,7 +3411,7 @@ pub fn handle_folder_management(
             drop(mail_db);
 
             if backend == Backend::Gmail {
-                let secret = read_provider_secret(read_secret, &account.id)?;
+                let secret = read_provider_secret(read_secret, &account.id, "google")?;
                 let base = resolve_provider_base("google", &secret)?;
                 let res = http_json(
                     "POST",
@@ -3802,7 +4120,7 @@ fn read_imap_credential(
     account: &AccountRow,
 ) -> Result<String, OpError> {
     if account.auth_kind == "oauth2" {
-        let sec = read_provider_secret(read_secret, &account.id)?;
+        let sec = read_provider_secret(read_secret, &account.id, "")?;
         return Ok(sec.access_token.unwrap_or_default());
     }
     for key in [account.id.clone(), format!("{}:imap", account.id)] {
@@ -3912,14 +4230,14 @@ fn extract_imap_appenduid(line: &str) -> Option<(i64, i64)> {
     }
 }
 
-fn parse_imap_fetch_tokens(
-    header_line: &str,
-) -> (
+type ImapFetchTokens = (
     Option<i64>,
     Option<usize>,
     Option<usize>,
     Option<(bool, bool)>,
-) {
+);
+
+fn parse_imap_fetch_tokens(header_line: &str) -> ImapFetchTokens {
     let upper = header_line.to_ascii_uppercase();
     let uid = upper.find("UID ").and_then(|idx| {
         let rest = &upper[idx + 4..];
@@ -4628,7 +4946,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                     copy_enabled = false;
                     copy_reason = "Source and destination cannot be the same mailbox.".to_string();
                 } else if dest_acc.mail_transport == "gmail_api" {
-                    match read_provider_secret(read_secret, &dest_acc.id) {
+                    match read_provider_secret(read_secret, &dest_acc.id, "google") {
                         Ok(sec) => {
                             if let Err(e) = check_google_secret_binding(profile_dir, &sec) {
                                 copy_enabled = false;
@@ -4646,7 +4964,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         }
                     }
                 } else if dest_acc.mail_transport == "imap" {
-                    let has_mock_url = read_provider_secret(read_secret, &dest_acc.id)
+                    let has_mock_url = read_provider_secret(read_secret, &dest_acc.id, "")
                         .ok()
                         .and_then(|s| s.api_base_url)
                         .is_some();
@@ -4665,7 +4983,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                             }
                         }
                     }
-                } else if read_provider_secret(read_secret, &dest_acc.id).is_err() {
+                } else if read_provider_secret(read_secret, &dest_acc.id, "").is_err() {
                     copy_enabled = false;
                     copy_reason = "Destination mailbox credentials are unavailable.".to_string();
                 }
@@ -4966,7 +5284,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                             "Gmail message identifier is missing; sync the folder first.",
                         ));
                     }
-                    let src_secret = read_provider_secret(read_secret, &src_acc.id)?;
+                    let src_secret = read_provider_secret(read_secret, &src_acc.id, "google")?;
                     check_google_secret_binding(profile_dir, &src_secret)?;
                     let src_base = resolve_transfer_gmail_base(&src_secret, false, &overrides)?;
                     let res = http_json(
@@ -5136,7 +5454,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
 
             let mut use_mock_http = false;
             if dest_acc.mail_transport == "imap" {
-                if let Ok(sec) = read_provider_secret(read_secret, &dest_acc.id) {
+                if let Ok(sec) = read_provider_secret(read_secret, &dest_acc.id, "") {
                     if sec.api_base_url.is_some() {
                         use_mock_http = true;
                     }
@@ -5144,7 +5462,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
             }
 
             if dest_acc.mail_transport == "gmail_api" {
-                let dest_secret = read_provider_secret(read_secret, &dest_acc.id)?;
+                let dest_secret = read_provider_secret(read_secret, &dest_acc.id, "google")?;
                 check_google_secret_binding(profile_dir, &dest_secret)?;
                 let dest_base = resolve_transfer_gmail_base(&dest_secret, true, &overrides)?;
                 let dest_token = dest_secret.access_token.as_deref().unwrap_or("");
@@ -5355,7 +5673,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
             }
 
             if use_mock_http {
-                let dest_secret = read_provider_secret(read_secret, &dest_acc.id)?;
+                let dest_secret = read_provider_secret(read_secret, &dest_acc.id, "")?;
                 let dest_base = allowed_api_origin(
                     dest_secret
                         .api_base_url
@@ -5562,7 +5880,7 @@ fn readback_and_verify_copy(
             return mark_unknown(&detail);
         }
     } else if dest_acc.mail_transport == "gmail_api" {
-        let dest_secret = read_provider_secret(read_secret, &dest_acc.id)?;
+        let dest_secret = read_provider_secret(read_secret, &dest_acc.id, "google")?;
         check_google_secret_binding(profile_dir, &dest_secret)?;
         let dest_base = resolve_transfer_gmail_base(&dest_secret, true, &overrides)?;
         let dest_token = dest_secret.access_token.as_deref().unwrap_or("");
@@ -5649,7 +5967,7 @@ fn readback_and_verify_copy(
             return mark_unknown("Gmail destination labels or read/star flags did not match.");
         }
     } else {
-        let dest_secret = read_provider_secret(read_secret, &dest_acc.id)?;
+        let dest_secret = read_provider_secret(read_secret, &dest_acc.id, "")?;
         let dest_base = allowed_api_origin(
             dest_secret
                 .api_base_url
@@ -5955,7 +6273,7 @@ fn evaluate_move_capabilities(
                     "moveReason": "This Gmail view has no single removable label (All Mail / Sent / Drafts / Trash / Spam). Open a specific label or Inbox to move, or choose Copy.",
                 });
             }
-            if let Err(e) = read_provider_secret(read_secret, &check.src_acc.id)
+            if let Err(e) = read_provider_secret(read_secret, &check.src_acc.id, "google")
                 .and_then(|sec| check_google_secret_binding(profile_dir, &sec))
             {
                 return json!({
@@ -6091,7 +6409,7 @@ fn update_mail_sqlite_after_imap_move(
     };
     if tx
         .execute(
-            "UPDATE messages SET folder_path = ?1 WHERE id = ?2 AND account_id = ?3 AND folder_path = ?4",
+            "UPDATE messages SET folder_path = ?1, uid = 0, uid_validity = 0 WHERE id = ?2 AND account_id = ?3 AND folder_path = ?4",
             params![trash_folder, email_id, account_id, source_folder],
         )
         .is_err()
@@ -6536,7 +6854,7 @@ pub fn handle_cross_mailbox_move_with_transport(
             })?;
 
             if kind == "gmail_api" {
-                let src_secret = read_provider_secret(read_secret, &src_acc.id)?;
+                let src_secret = read_provider_secret(read_secret, &src_acc.id, "google")?;
                 check_google_secret_binding(profile_dir, &src_secret)?;
                 let src_base = resolve_transfer_gmail_base(&src_secret, false, &overrides)?;
                 let src_token = src_secret.access_token.as_deref().unwrap_or("");
@@ -7069,5 +7387,189 @@ mod tests {
         assert!(outcome.issued);
         assert!(outcome.status.is_none());
         assert!(outcome.body.is_none());
+    }
+
+    #[test]
+    fn gmail_modify_labels_spam_creates_spam_folder_and_not_spam_restores_all_mail() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-spam-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('g1', 'u@gmail.com', 'u@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total) VALUES
+               ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1),
+               ('g1', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__', 1, 1);
+             INSERT INTO gmail_messages VALUES ('g1', 'gm-s1', '[\"INBOX\",\"UNREAD\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, gmail_id, subject, unread) VALUES
+               ('g1:INBOX:gm-s1', 'g1', 'INBOX', 10, 1, 'th-1', 'gm-s1', 'Cold pitch', 1),
+               ('g1:all:gm-s1', 'g1', '[Gmail]/All Mail', 10, 1, 'th-1', 'gm-s1', 'Cold pitch', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let mut in_spam = false;
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let body_val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if body_val["addLabelIds"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "SPAM"))
+                {
+                    in_spam = true;
+                } else if body_val["removeLabelIds"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "SPAM"))
+                {
+                    in_spam = false;
+                }
+                let resp = json!({
+                    "id": "gm-s1",
+                    "labelIds": if in_spam { json!(["SPAM", "UNREAD"]) } else { json!(["INBOX", "UNREAD"]) }
+                })
+                .to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let secret = json!({
+            "accessToken": "tok-spam",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+        let mut events = Vec::new();
+
+        // 1. Mark as Spam: auto-creates SPAM folder, moves out of INBOX & All Mail.
+        let res1 = handle_modify_message_labels(
+            &dir,
+            &json!({
+                "accountId": "g1",
+                "emailId": "g1:INBOX:gm-s1",
+                "addLabelIds": ["SPAM"],
+                "removeLabelIds": ["INBOX"]
+            }),
+            &read_secret,
+            &mut |ch, pl| events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(res1["labelIds"], json!(["SPAM", "UNREAD"]));
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let spam_folder: (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT well_known, provider_id, total, unread FROM folders WHERE account_id = 'g1' AND path = 'SPAM'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(spam_folder, ("junkemail".into(), "SPAM".into(), 1, 1));
+        let inbox_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_counts, (0, 0));
+        let all_mail_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g1' AND folder_path = '[Gmail]/All Mail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(all_mail_rows, 0);
+        drop(conn);
+
+        // 2. Not Spam: removes SPAM, restores INBOX AND [Gmail]/All Mail.
+        let res2 = handle_modify_message_labels(
+            &dir,
+            &json!({
+                "accountId": "g1",
+                "emailId": "g1:SPAM:gm-s1",
+                "addLabelIds": ["INBOX"],
+                "removeLabelIds": ["SPAM"]
+            }),
+            &read_secret,
+            &mut |ch, pl| events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(res2["labelIds"], json!(["INBOX", "UNREAD"]));
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let inbox_after: (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_after, (1, 1));
+        let all_after: (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = '[Gmail]/All Mail'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(all_after, (1, 1));
+        let spam_after: (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'SPAM'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(spam_after, (0, 0));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

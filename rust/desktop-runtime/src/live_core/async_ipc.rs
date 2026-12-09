@@ -36,7 +36,8 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             }
             !matches!(
                 channel,
-                "compose:translateSelection"
+                "mail:listFromCache"
+                    | "compose:translateSelection"
                     | "aiDraftWrite:start"
                     | "aiDraftWrite:cancel"
                     | "compose:open"
@@ -49,12 +50,14 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             if window_boot_read(channel) {
                 return false;
             }
+            if channel == "mail:openEmail" {
+                return body.pointer("/payload/cacheOnly").and_then(Value::as_bool) != Some(true);
+            }
             !matches!(
                 channel,
                 "reader:pullSeed"
                     | "reader:arrangePair"
                     | "reader:privateChecklist"
-                    | "mail:openEmail"
                     | "mail:readCachedBody"
                     | "mail:previewAttachmentData"
                     | "mail:prepareSummary"
@@ -73,9 +76,13 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             {
                 return false;
             }
+            if channel == "mail:openEmail" {
+                return body.pointer("/payload/cacheOnly").and_then(Value::as_bool) != Some(true);
+            }
             !matches!(
                 channel,
-                "reader:open"
+                "mail:listFromCache"
+                    | "reader:open"
                     | "reader:arrangePair"
                     | "app:getVersion"
                     | "host:getDebugLog"
@@ -83,7 +90,6 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail:listImapSmtpPresets"
                     | "mail:listAccounts"
                     | "mail:listTemplates"
-                    | "mail:openEmail"
                     | "mail:readCachedBody"
                     | "mail:previewAttachmentData"
                     | "mail:listThreadMessages"

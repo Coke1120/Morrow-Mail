@@ -13,16 +13,18 @@ function fixture(t) {
   window.HTMLDialogElement.prototype.close = function () { this.removeAttribute("open"); this.dispatchEvent(new window.Event("close")); };
   window.HTMLElement.prototype.scrollIntoView = function () {};
   window.morrow = {};
+  const vm = require("node:vm");
   const ui = renderer({ window, document: window.document, localStorage: window.localStorage, Event: window.Event, Node: window.Node });
+  vm.runInContext(fs.readFileSync(require.resolve("../renderer/spam-block.js"), "utf8"), ui.context);
   ui.run(`
     state.accounts=['a','b'].map(id=>({id,email:id+'@fixture.invalid',platform:'imap',imapSmtpProfile:'custom',
       imapUsername:id+'@fixture.invalid',authKind:'password',mailTransport:'imap',bodyEpoch:1,bodyVersion:0,
       imapSmtpCustom:{imap:{host:'imap.fixture.invalid',port:993,tls:true},smtp:{host:'smtp.fixture.invalid',port:465,tls:true}},
       folders:{primary:[{id:'INBOX',name:'Inbox',wellKnownName:'inbox'},{id:'Archive',name:'Archive',wellKnownName:'archive'},{id:'Trash',name:'Trash',wellKnownName:'deleteditems'}],more:[]}}));
     state.localAccount={id:LOCAL_ACCOUNT_ID,folders:{primary:[{id:'local-folder:archive',name:'Archive'}],more:[]}};
-    state.emails=[{id:'clicked',accountId:'a',folderId:'INBOX',subject:'Synthetic clicked row',unread:true},
-      {id:'selected',accountId:'b',folderId:'INBOX',subject:'Synthetic preview',unread:false,isStarred:true},
-      {id:'second',accountId:'b',folderId:'INBOX',subject:'Synthetic second selection',unread:true}];
+    state.emails=[{id:'clicked',accountId:'a',folderId:'INBOX',from:'Sender <sender@fixture.invalid>',fromAddress:'sender@fixture.invalid',subject:'Synthetic clicked row',unread:true},
+      {id:'selected',accountId:'b',folderId:'INBOX',from:'Preview <preview@fixture.invalid>',fromAddress:'preview@fixture.invalid',subject:'Synthetic preview',unread:false,isStarred:true},
+      {id:'second',accountId:'b',folderId:'INBOX',from:'Second <second@fixture.invalid>',fromAddress:'second@fixture.invalid',subject:'Synthetic second selection',unread:true}];
     state.email=state.emails[1]; state.accountId='b'; state.folderId='INBOX'; state.selectedIds=['selected'];
     globalThis.hits=[]; showStatus=(text,error)=>hits.push({status:text,error});
     bulkSetRead=async(isRead,rows)=>hits.push({action:'read',isRead,items:rows.map(row=>[row.id,row.accountId])});
@@ -30,6 +32,12 @@ function fixture(t) {
     queueBulkRemoval=(label,calls,rows)=>hits.push({action:'remove',label,calls,ids:rows.map(row=>row.id)});
     askConfirm=async()=>({ok:true});
     loadLocalFolders=async()=>{};
+    window.morrowSpamBlock?.wire?.({
+      call, state, foldersOf, canonicalFolderRole, accountLabel, isLocalMail, isReaderWindow,
+      contextAccountProof, openDialog, closeDialog, openBrain, showBrainPane, showStatus, loadList,
+      beginRemovalRequest, finishRemoval, renderReader, invalidateReaderOpen, stampLabelIds,
+      providerPayloadFor, providerLabelTree, showGmailSpamUndo: () => {},
+    });
     wireOrganize();
   `);
   for (const [id, accountId] of [["clicked", "a"], ["selected", "b"], ["second", "b"]]) {
@@ -46,7 +54,7 @@ function fixture(t) {
 test("row menu captures the clicked account/message, has ordered capabilities and restores keyboard focus", async t => {
   const f = fixture(t); f.open(); await tick();
   assert.deepEqual([...f.document.querySelectorAll('#organize-menu [role="menuitem"]')].map(node => node.textContent),
-    ['Move to folder…','Move / Copy to other mailbox…','Labels…','Mark as read','Star','Move to trash','Archive']);
+    ['Move to folder…','Move / Copy to other mailbox…','Labels…','Mark as read','Star','Move to trash','Archive','Mark as spam…','Block sender…']);
   assert.equal(f.action('Labels…').disabled, true);
   assert.match(f.action('Labels…').title, /uses folders/);
   assert.deepEqual(Array.from(f.ui.run('state.selectedIds')), ['selected']);
@@ -56,7 +64,7 @@ test("row menu captures the clicked account/message, has ordered capabilities an
   f.document.activeElement.dispatchEvent(new f.window.KeyboardEvent('keydown', {key:'ArrowDown',bubbles:true}));
   assert.equal(f.document.activeElement, f.action('Mark as read'), 'disabled labels is skipped');
   f.document.activeElement.dispatchEvent(new f.window.KeyboardEvent('keydown', {key:'End',bubbles:true}));
-  assert.equal(f.document.activeElement, f.action('Archive'));
+  assert.equal(f.document.activeElement, f.action('Block sender…'));
   f.document.activeElement.dispatchEvent(new f.window.KeyboardEvent('keydown', {key:'Home',bubbles:true}));
   assert.equal(f.document.activeElement, f.action('Move to folder…'));
   f.document.activeElement.dispatchEvent(new f.window.KeyboardEvent('keydown', {key:'Escape',bubbles:true}));

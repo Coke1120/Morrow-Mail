@@ -13,6 +13,12 @@ const vm = require("node:vm");
 const { performance } = require("node:perf_hooks");
 
 const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
+const {
+  resolveTargetDir,
+  parseExecutableArtifacts,
+  createStagingDir,
+  stageExecutable,
+} = require("./lib/cargo-target-dir");
 const Database = require("./fixtures/rust-parity/sqlite-db");
 const { Persistence } = require("./fixtures/rust-parity/morrowj1");
 const {
@@ -28,8 +34,11 @@ const baselineDigests = require("./fixtures/rust-parity/baseline-digests.json");
 const root = path.resolve(__dirname, "..");
 const isWindows = process.platform === "win32";
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
-const binary = (crate, name = "morrow-" + crate) =>
-  path.join(root, "rust", crate, "target/release", name + (isWindows ? ".exe" : ""));
+const binary = (crate, name = "morrow-" + crate, stage) => {
+  const key = `${crate}:${name}`;
+  if (stage?.bins.has(key)) return stage.bins.get(key);
+  return path.join(resolveTargetDir(root, path.join("rust", crate)), "release", name + (isWindows ? ".exe" : ""));
+};
 const json = data => Buffer.from(JSON.stringify(data));
 const u32 = value => {
   const bytes = Buffer.alloc(4);
@@ -151,10 +160,24 @@ async function rustCliWork(name, dir) {
   assert.equal(res.stdout.toString("utf8"), "EML1:1\n", "EML fixture rejected by morrow-eml-header");
   return json(digest(raw));
 }
-function build(crate, example) {
-  const target = path.join(root, "rust", crate);
-  run(crate + " build", "cargo", ["build", "--locked", "--release", "--manifest-path", path.join(target, "Cargo.toml"),
-    "--target-dir", path.join(target, "target"), ...(example ? ["--example", example] : ["--bins"])]);
+function build(crate, example, stage) {
+  const crateRel = path.join("rust", crate);
+  const targetDir = resolveTargetDir(root, crateRel);
+  const res = run(crate + " build", process.env.CARGO || "cargo", [
+    "build", "--locked", "--release", "--manifest-path", path.join(root, crateRel, "Cargo.toml"),
+    "--target-dir", targetDir, ...(example ? ["--example", example] : ["--bins"]), "--message-format=json",
+  ]);
+  if (stage) {
+    const baseDir = path.join(stage.dir, crate);
+    for (const ev of parseExecutableArtifacts(res.stdout)) {
+      const name = ev.target?.name;
+      if (!name) continue;
+      const isExample = Array.isArray(ev.target?.kind) && ev.target.kind.includes("example");
+      const logicalName = isExample ? `examples/${name}` : name;
+      const stagedPath = stageExecutable(ev.executable, isExample ? path.join(baseDir, "examples") : baseDir, path.basename(ev.executable));
+      stage.bins.set(`${crate}:${logicalName}`, stagedPath);
+    }
+  }
 }
 
 function readMacProcessTreeBytes(rootPid) {
@@ -653,8 +676,47 @@ Add-Type -TypeDefinition $code -ReferencedAssemblies System.Web.Extensions
   };
 }
 
+function sampleLinux(label, command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const start = performance.now();
+    const child = spawn(command, args, {
+      cwd: root, stdio: ["pipe", "pipe", "pipe"], env: options.env,
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    child.stdout.on("data", chunk => stdoutChunks.push(chunk));
+    child.stderr.on("data", chunk => stderrChunks.push(chunk));
+    const timeout = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`${label} timed out`));
+    }, 300_000);
+    child.once("error", error => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(timeout);
+      const elapsedMs = Math.round((performance.now() - start) * 10) / 10;
+      if (code !== 0) {
+        reject(new Error(`${label} failed (${signal || code})`));
+        return;
+      }
+      resolve({
+        elapsedMs,
+        rssBytes: 0,
+        processTreeRssBytes: 0,
+        stdout: Buffer.concat(stdoutChunks),
+        diagnostics: Buffer.concat(stderrChunks).toString(),
+      });
+    });
+    if (options.input !== undefined) child.stdin.write(options.input);
+    child.stdin.end();
+  });
+}
+
 function createSampler(dir) {
-  if (!isWindows) return { sample: sampleMac, close() {} };
+  if (process.platform === "darwin") return { sample: sampleMac, close() {} };
+  if (process.platform === "linux") return { sample: sampleLinux, close() {} };
   return createWindowsRunner(dir);
 }
 
@@ -670,13 +732,13 @@ function hasWebView2() {
   });
 }
 
-async function desktop(dir, env, sampler) {
+async function desktop(dir, env, sampler, stage) {
   if (isWindows && !hasWebView2()) {
     return { native: { skipped: "WebView2 Evergreen Runtime unavailable" } };
   }
 
   const desktopCrate = isWindows ? "desktop-windows" : "desktop-macos";
-  build(desktopCrate);
+  build(desktopCrate, undefined, stage);
   const staged = path.join(dir, "native");
   for (const file of ["renderer", "rust/desktop-fixture", `rust/${desktopCrate}/src/preload.js`]) {
     const destination = path.join(staged, file);
@@ -696,7 +758,7 @@ async function desktop(dir, env, sampler) {
   let nativeResult;
   try {
     const { elapsedMs, rssBytes, processTreeRssBytes, peakJobCommitBytes, diagnostics, stdout } =
-      await sampler.sample("Native WebView smoke", binary(desktopCrate), [staged, "--smoke"], { env });
+      await sampler.sample("Native WebView smoke", binary(desktopCrate, undefined, stage), [staged, "--smoke"], { env });
     const combined = diagnostics + "\n" + stdout.toString();
     const metrics = JSON.parse(combined.match(/^(?:WKWebView|WebView2) BENCH (\{[^\n]+?\}); Saved theme applied/m)?.[1] || "null");
     assert.match(combined, /Rust Templates replies=4/);
@@ -782,7 +844,7 @@ function collectHostInfo(rustSqlite) {
     rustSqlite,
     rustc: run("Rust version", "rustc", ["--version"]).stdout.toString().trim(),
   };
-  if (isWindows) {
+  if (isWindows || process.platform === "linux") {
     return { ...base, os: os.release(), osVersion: os.version() };
   }
   return {
@@ -792,10 +854,130 @@ function collectHostInfo(rustSqlite) {
   };
 }
 
+const EXPECTED_KERNELS = [
+  "mbox-scan", "mbox-archive", "mbox-frame", "eml", "mime", "mime-header",
+  "zip-crc32", "sqlite-fts", "sqlite-search", "morrowj1-replay", "timeline", "ipc",
+];
+
+function buildSearchBenchPayloads(indexSampleCount) {
+  const searchCases = [
+    { query: '東京* "Café"' },
+    { query: "한글" },
+    { query: "common", accountId: SEARCH_ACCOUNT, dateFrom: "2026-07-01", dateThrough: "2026-07-31", limit: 100 },
+    { query: "common rare", accountId: "large", folderId: "INBOX", limit: 40 },
+    { query: "common", sortBy: "invalid", sortDirection: "asc", timeline: true },
+    ...["date", "subject", "sender", "recipient"].map(sortBy => ({ query: "cafe", sortBy, sortDirection: "asc", limit: 25 })),
+  ];
+  const indexSample = Array.from({ length: indexSampleCount }, (_, i) => `郵件${i}`).join(" ");
+  const searchNodePayload = json({
+    searches: searchCases, terms: SEARCH_FORMS, phrases: SEARCH_PHRASES, documents: SEARCH_DOCS, index_sample: indexSample,
+  });
+  const searchRustPayload = json({
+    searches: searchCases.map(caseOptions => {
+      const { from, before } = dateBounds(caseOptions);
+      return { ...caseOptions, dateFrom: from, dateBefore: before };
+    }),
+    terms: SEARCH_FORMS, phrases: SEARCH_PHRASES, documents: SEARCH_DOCS, index_sample: indexSample,
+  });
+  return { searchCases, searchNodePayload, searchRustPayload };
+}
+
+function normalizeKernelOutput(name, stdout) {
+  if (name === "ipc") {
+    const { invoke, events } = JSON.parse(stdout);
+    return json({ invoke, events });
+  }
+  if (name === "mbox-archive") {
+    const result = JSON.parse(stdout);
+    assert.equal(result.error, null, "Rust archive fixture did not parse");
+    return json(result.entries.map(entry => {
+      assert.ok(entry.raw && !entry.failure, "Rust archive entry did not parse");
+      return [entry.start, entry.end, digest(Buffer.from(entry.raw))];
+    }));
+  }
+  if (name === "sqlite-search") {
+    const { results, terms, fts: phraseResults, index: indexed } = JSON.parse(stdout);
+    return json({
+      results,
+      terms: terms.map(({ tokens, overlong }) => ({ tokens, overlong })),
+      fts: phraseResults.map(entry => (entry ? { phrase: entry.phrase, ids: entry.ids } : null)),
+      index: indexed,
+    });
+  }
+  if (name === "morrowj1-replay") {
+    const { sequence, rows } = JSON.parse(stdout);
+    return json({ sequence, rows });
+  }
+  return stdout;
+}
+
+function validateBaselineDigestsSchema() {
+  for (const modeName of ["smoke", "full", "100k"]) {
+    const modeMap = baselineDigests[modeName];
+    assert.ok(modeMap && typeof modeMap === "object", `Missing baseline-digests.json mode: ${modeName}`);
+    for (const kernel of EXPECTED_KERNELS) {
+      assert.match(
+        String(modeMap[kernel] || ""),
+        /^[0-9a-f]{64}$/,
+        `Invalid or missing SHA-256 digest in baseline-digests.json for ${modeName}/${kernel}`,
+      );
+    }
+  }
+}
+
+async function checkDigestsFast() {
+  validateBaselineDigestsSchema();
+  const stage = { dir: createStagingDir("morrow-bench-bin-"), bins: new Map() };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-digests-fast-"));
+  const env = buildBenchEnv(dir);
+  try {
+    build("sqlite-fts", "parity", stage);
+    const parityBin = binary("sqlite-fts", "examples/parity", stage);
+    const smokeDir = path.join(dir, "smoke");
+    fs.mkdirSync(smokeDir, { recursive: true });
+    const smokeSearchDb = path.join(smokeDir, "mail-search.sqlite");
+    await seedMailSearchFixture(smokeSearchDb, 10);
+    const { rustJournal } = await seedMorrowJ1Fixture(smokeDir, 2, 5);
+    const smokePayload = buildSearchBenchPayloads(16).searchRustPayload;
+
+    const smokeSearchOut = run("smoke sqlite-search", parityBin, ["search", smokeSearchDb], { input: smokePayload, env }).stdout;
+    assert.equal(
+      digest(normalizeKernelOutput("sqlite-search", smokeSearchOut)),
+      baselineDigests.smoke["sqlite-search"],
+      "smoke sqlite-search output differs from baseline-digests.json",
+    );
+
+    const replayOut = run("smoke morrowj1-replay", parityBin, ["replay", rustJournal], { env }).stdout;
+    assert.equal(
+      digest(normalizeKernelOutput("morrowj1-replay", replayOut)),
+      baselineDigests.smoke["morrowj1-replay"],
+      "smoke morrowj1-replay output differs from baseline-digests.json",
+    );
+
+    const fullDir = path.join(dir, "full");
+    fs.mkdirSync(fullDir, { recursive: true });
+    const fullSearchDb = path.join(fullDir, "mail-search.sqlite");
+    await seedMailSearchFixture(fullSearchDb, 10_000);
+    const fullPayload = buildSearchBenchPayloads(4001).searchRustPayload;
+    const fullSearchOut = run("full sqlite-search", parityBin, ["search", fullSearchDb], { input: fullPayload, env }).stdout;
+    assert.equal(
+      digest(normalizeKernelOutput("sqlite-search", fullSearchOut)),
+      baselineDigests.full["sqlite-search"],
+      "full sqlite-search output differs from baseline-digests.json",
+    );
+    console.log("baseline-digests-ok: 36 schema digests + sqlite-search (smoke/full) & morrowj1-replay (smoke) matched.");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(stage.dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
 async function bench(mode) {
   const platformKey = `${process.platform}/${process.arch}`;
-  assert.ok(platformKey === "darwin/arm64" || platformKey === "win32/x64",
-    "Requires macOS arm64 or Windows x64 for comparable RSS");
+  const linuxSmoke = mode === "smoke" && (platformKey === "linux/x64" || platformKey === "linux/arm64");
+  assert.ok(platformKey === "darwin/arm64" || platformKey === "win32/x64" || linuxSmoke,
+    "Requires macOS arm64 or Windows x64 for comparable RSS (or Linux x64/arm64 for --smoke)");
+  const stage = { dir: createStagingDir("morrow-bench-bin-"), bins: new Map() };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-rust-bench-"));
   const env = buildBenchEnv(dir);
   const sampler = createSampler(dir);
@@ -852,25 +1034,7 @@ async function bench(mode) {
       process.execPath, [__filename, "--seed", dir, String(count), String(scale.replayFrames), String(scale.replayBatch)],
       { env }).stdout.toString());
 
-    const searchCases = [
-      { query: '東京* "Café"' },
-      { query: "한글" },
-      { query: "common", accountId: SEARCH_ACCOUNT, dateFrom: "2026-07-01", dateThrough: "2026-07-31", limit: 100 },
-      { query: "common rare", accountId: "large", folderId: "INBOX", limit: 40 },
-      { query: "common", sortBy: "invalid", sortDirection: "asc", timeline: true },
-      ...["date", "subject", "sender", "recipient"].map(sortBy => ({ query: "cafe", sortBy, sortDirection: "asc", limit: 25 })),
-    ];
-    const indexSample = Array.from({ length: mode === "smoke" ? 16 : 4001 }, (_, i) => `郵件${i}`).join(" ");
-    const searchNodePayload = json({
-      searches: searchCases, terms: SEARCH_FORMS, phrases: SEARCH_PHRASES, documents: SEARCH_DOCS, index_sample: indexSample,
-    });
-    const searchRustPayload = json({
-      searches: searchCases.map(caseOptions => {
-        const { from, before } = dateBounds(caseOptions);
-        return { ...caseOptions, dateFrom: from, dateBefore: before };
-      }),
-      terms: SEARCH_FORMS, phrases: SEARCH_PHRASES, documents: SEARCH_DOCS, index_sample: indexSample,
-    });
+    const { searchCases, searchNodePayload, searchRustPayload } = buildSearchBenchPayloads(mode === "smoke" ? 16 : 4001);
 
     const source = {
       "mbox-scan": mbox, "mbox-frame": frame, eml, mime, "mime-header": mimeHeader,
@@ -878,28 +1042,28 @@ async function bench(mode) {
     };
     for (const [name, bytes] of Object.entries(source)) fs.writeFileSync(path.join(dir, name), bytes);
 
-    for (const crate of ["mbox-scan", "mboxrd-frame", "eml-header", "mime-decode", "zip-crc32", "cached-mail-page"]) build(crate);
-    build("mbox-archive", "parity");
-    build("sqlite-fts", "parity");
-    build("timeline-ai-core", "parity");
-    build("ipc-bridge", "inventory");
+    for (const crate of ["mbox-scan", "mboxrd-frame", "eml-header", "mime-decode", "zip-crc32", "cached-mail-page"]) build(crate, undefined, stage);
+    build("mbox-archive", "parity", stage);
+    build("sqlite-fts", "parity", stage);
+    build("timeline-ai-core", "parity", stage);
+    build("ipc-bridge", "inventory", stage);
     const asNode = (name, arg = "") => [process.execPath, [__filename, "--worker", name, dir, arg]];
     const cases = [
-      ["mbox-scan", asNode("mbox-scan"), { MORROW_MBOX_SCAN: binary("mbox-scan") }],
-      ["mbox-archive", [binary("mbox-archive", "examples/parity"), [binary("mboxrd-frame"), binary("eml-header")], archive]],
-      ["mbox-frame", [binary("mboxrd-frame"), [], frame]],
-      ["eml", asNode("eml"), { MORROW_RUST_EML_HEADER: binary("eml-header") }],
-      ["mime", [binary("mime-decode"), ["body", "windows-1252"], mime]],
-      ["mime-header", [binary("mime-decode"), ["header"], mimeHeader]],
-      ["zip-crc32", [binary("zip-crc32"), [], Buffer.concat([u32(zipCount),
+      ["mbox-scan", asNode("mbox-scan"), { MORROW_MBOX_SCAN: binary("mbox-scan", undefined, stage) }],
+      ["mbox-archive", [binary("mbox-archive", "examples/parity", stage), [binary("mboxrd-frame", undefined, stage), binary("eml-header", undefined, stage)], archive]],
+      ["mbox-frame", [binary("mboxrd-frame", undefined, stage), [], frame]],
+      ["eml", asNode("eml"), { MORROW_RUST_EML_HEADER: binary("eml-header", undefined, stage) }],
+      ["mime", [binary("mime-decode", undefined, stage), ["body", "windows-1252"], mime]],
+      ["mime-header", [binary("mime-decode", undefined, stage), ["header"], mimeHeader]],
+      ["zip-crc32", [binary("zip-crc32", undefined, stage), [], Buffer.concat([u32(zipCount),
         ...Array.from({ length: zipCount }, (_, i) => Buffer.concat([u32(zipSize), zip.subarray(i * zipSize, (i + 1) * zipSize)]))])]],
-      ["sqlite-fts", [binary("cached-mail-page"), [dbFile], fts]],
-      ["sqlite-search", [binary("sqlite-fts", "examples/parity"), ["search", searchDbFile], searchRustPayload]],
-      ["morrowj1-replay", [binary("sqlite-fts", "examples/parity"), ["replay", rustJournal]]],
-      ["timeline", [binary("timeline-ai-core", "examples/parity"), [], timeline]],
-      ["ipc", [binary("ipc-bridge", "examples/inventory"), []]],
+      ["sqlite-fts", [binary("cached-mail-page", undefined, stage), [dbFile], fts]],
+      ["sqlite-search", [binary("sqlite-fts", "examples/parity", stage), ["search", searchDbFile], searchRustPayload]],
+      ["morrowj1-replay", [binary("sqlite-fts", "examples/parity", stage), ["replay", rustJournal]]],
+      ["timeline", [binary("timeline-ai-core", "examples/parity", stage), [], timeline]],
+      ["ipc", [binary("ipc-bridge", "examples/inventory", stage), []]],
     ];
-    const [[rustSqlite]] = JSON.parse(run("Rust SQLite version", binary("cached-mail-page"), [dbFile],
+    const [[rustSqlite]] = JSON.parse(run("Rust SQLite version", binary("cached-mail-page", undefined, stage), [dbFile],
       { input: json({ sql: "SELECT sqlite_version()", bindings: [] }), env }).stdout);
     console.log(JSON.stringify({ mode, revision: run("Git revision", "git", ["rev-parse", "HEAD"]).stdout.toString().trim(),
       host: collectHostInfo(rustSqlite),
@@ -915,32 +1079,7 @@ async function bench(mode) {
       let hash = modeDigests[name];
       for (let index = 0; index < scale.iterations; index++) {
         const right = await sampler.sample(name + " Rust", exe, args, { input, env: { ...env, ...extraEnv } });
-        let comparable = right.stdout;
-        if (name === "ipc") {
-          const { invoke, events } = JSON.parse(right.stdout);
-          comparable = json({ invoke, events });
-        }
-        if (name === "mbox-archive") {
-          const result = JSON.parse(right.stdout);
-          assert.equal(result.error, null, "Rust archive fixture did not parse");
-          comparable = json(result.entries.map(entry => {
-            assert.ok(entry.raw && !entry.failure, "Rust archive entry did not parse");
-            return [entry.start, entry.end, digest(Buffer.from(entry.raw))];
-          }));
-        }
-        if (name === "sqlite-search") {
-          const { results, terms, fts: phraseResults, index: indexed } = JSON.parse(right.stdout);
-          comparable = json({
-            results,
-            terms: terms.map(({ tokens, overlong }) => ({ tokens, overlong })),
-            fts: phraseResults.map(entry => (entry ? { phrase: entry.phrase, ids: entry.ids } : null)),
-            index: indexed,
-          });
-        }
-        if (name === "morrowj1-replay") {
-          const { sequence, rows } = JSON.parse(right.stdout);
-          comparable = json({ sequence, rows });
-        }
+        const comparable = normalizeKernelOutput(name, right.stdout);
         assert.ok(hash, `Missing golden digest for ${mode}/${name}`);
         assert.equal(digest(comparable), hash, `${name} Rust output differs from golden digest`);
         rust.push([right.elapsedMs, right.rssBytes]);
@@ -948,19 +1087,21 @@ async function bench(mode) {
       }
       console.log(JSON.stringify({ name, sha256: hash, rust, rustTreeRss }));
     }
-    if (mode === "full") console.log(JSON.stringify({ desktop: await desktop(dir, env, sampler) }));
+    if (mode === "full") console.log(JSON.stringify({ desktop: await desktop(dir, env, sampler, stage) }));
   } finally {
     sampler.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(stage.dir, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
 function parseMode(argv) {
   if (!argv.length) return "full";
   if (argv.length === 1 && argv[0] === "--smoke") return "smoke";
+  if (argv.length === 1 && argv[0] === "--check-digests") return "check-digests";
   if (argv.length === 1 && argv[0] === "--scale=100k") return "100k";
   if (argv.length === 2 && argv[0] === "--scale" && argv[1] === "100k") return "100k";
-  throw new Error("Usage: node scripts/bench-rust-baseline.cjs [--smoke | --scale 100k]");
+  throw new Error("Usage: node scripts/bench-rust-baseline.cjs [--smoke | --scale 100k | --check-digests]");
 }
 
 async function main() {
@@ -972,7 +1113,9 @@ async function main() {
     await seedMailSearchFixture(path.join(dir, "mail-search.sqlite"), Number(countRaw));
     process.stdout.write(JSON.stringify(await seedMorrowJ1Fixture(dir, Number(framesRaw), Number(batchRaw))));
   } else {
-    await bench(parseMode(process.argv.slice(2)));
+    const mode = parseMode(process.argv.slice(2));
+    if (mode === "check-digests") await checkDigestsFast();
+    else await bench(mode);
   }
 }
 

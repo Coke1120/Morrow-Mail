@@ -96,7 +96,22 @@ enum HostRequest {
     },
     SmokeClipboard,
     SmokeExternalUrls,
+    SmokeNotifications,
     SmokeSecretsService,
+    #[serde(rename_all = "camelCase")]
+    NotificationSupport {
+        supported: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    NotificationDeliveryResult {
+        ok: bool,
+        #[serde(default)]
+        unsupported: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    NotificationClicked {
+        id: String,
+    },
 }
 
 fn dispatch_subscription(
@@ -468,10 +483,33 @@ fn serve_loop(
                 BackendRef::Live(live) => json!({ "value": live.smoke_external_urls() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
             },
+            Some(HostRequest::SmokeNotifications) if smoke => match backend {
+                BackendRef::Live(live) => json!({ "value": live.smoke_mail_notifications() }),
+                BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
+            },
             Some(HostRequest::SmokeSecretsService) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.secrets_service() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
             },
+            Some(HostRequest::NotificationSupport { supported }) => {
+                if let BackendRef::Live(live) = backend {
+                    live.set_notifications_supported(supported);
+                }
+                json!({ "value": true })
+            }
+            Some(HostRequest::NotificationDeliveryResult { ok, unsupported }) => {
+                if let BackendRef::Live(live) = backend {
+                    live.record_notification_delivery_result(ok, unsupported);
+                }
+                json!({ "value": true })
+            }
+            Some(HostRequest::NotificationClicked { id }) => {
+                let matched = match backend {
+                    BackendRef::Live(live) => live.activate_notification(&id),
+                    BackendRef::Fixture(_) => false,
+                };
+                json!({ "value": matched })
+            }
             Some(HostRequest::TranslateClosed(id)) => {
                 translate.remove(id);
                 if let BackendRef::Live(live) = backend {
@@ -566,6 +604,52 @@ fn split_url_scheme(arg: &str) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
     valid_scheme.then_some(scheme)
+}
+
+trait GuardedChild {
+    type Status;
+    fn kill_child(&mut self) -> io::Result<()>;
+    fn wait_child(&mut self) -> io::Result<Self::Status>;
+}
+
+impl GuardedChild for std::process::Child {
+    type Status = std::process::ExitStatus;
+
+    fn kill_child(&mut self) -> io::Result<()> {
+        self.kill()
+    }
+
+    fn wait_child(&mut self) -> io::Result<Self::Status> {
+        self.wait()
+    }
+}
+
+struct ChildGuard<T: GuardedChild>(Option<T>);
+
+impl<T: GuardedChild> ChildGuard<T> {
+    fn new(child: T) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill_child();
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<T::Status> {
+        let mut child = self.0.take().expect("child already waited");
+        child.wait_child()
+    }
+}
+
+impl<T: GuardedChild> Drop for ChildGuard<T> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill_child();
+            let _ = child.wait_child();
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -692,14 +776,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if startup_links.len() > 1 {
         host.arg("morrow-message://invalid-multiple");
     }
-    let mut host = host.spawn()?;
+    let mut child = host.spawn()?;
     if writer {
         println!("Synthetic writer snapshot ready");
     }
-    let requests = BufReader::new(host.stdout.take().expect("piped host stdout"));
+    let requests = BufReader::new(child.stdout.take().expect("piped host stdout"));
     let replies: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(
-        host.stdin.take().expect("piped host stdin"),
+        child.stdin.take().expect("piped host stdin"),
     )));
+    let mut host = ChildGuard::new(child);
     let served = {
         let mut compose = ComposeWindows::default();
         let mut translate = TranslateWindows::default();
@@ -748,7 +833,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     };
     if served.is_err() {
-        let _ = host.kill();
+        host.kill();
     }
     let status = host.wait()?;
     served?;
@@ -981,5 +1066,46 @@ mod tests {
         assert_eq!(fast_reply["value"]["success"], true);
         assert_eq!(fast_reply["value"]["data"][0]["id"], "syn-1");
         assert_eq!(slow_reply["value"]["success"], false);
+    }
+
+    #[test]
+    fn child_guard_kills_and_reaps_unwaited_child_on_drop_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeChild {
+            kills: Arc<AtomicUsize>,
+            waits: Arc<AtomicUsize>,
+        }
+        impl GuardedChild for FakeChild {
+            type Status = ();
+            fn kill_child(&mut self) -> io::Result<()> {
+                self.kills.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn wait_child(&mut self) -> io::Result<()> {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let kills = Arc::new(AtomicUsize::new(0));
+        let waits = Arc::new(AtomicUsize::new(0));
+        {
+            let _guard = ChildGuard::new(FakeChild {
+                kills: Arc::clone(&kills),
+                waits: Arc::clone(&waits),
+            });
+        }
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert_eq!(waits.load(Ordering::SeqCst), 1);
+
+        let mut waited_guard = ChildGuard::new(FakeChild {
+            kills: Arc::clone(&kills),
+            waits: Arc::clone(&waits),
+        });
+        waited_guard.wait().unwrap();
+        drop(waited_guard);
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert_eq!(waits.load(Ordering::SeqCst), 2);
     }
 }

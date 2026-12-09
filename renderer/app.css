@@ -305,15 +305,9 @@ html[data-nav="collapsed"] #rail-about .update-attention {
   flex-direction: column;
 }
 
-.workspace[data-view="agent"] .leading,
-.workspace[data-view="calendar"] .leading,
-.workspace[data-view="brain"] .leading,
-.workspace[data-view="folders"] .leading,
-.workspace[data-view="features"] .leading,
-.workspace[data-view="templates"] .leading,
-.workspace[data-view="log"] .leading {
-  flex-basis: auto;
-  width: auto;
+.workspace:not([data-view]) > header,
+.workspace[data-view="mail"] > header {
+  display: none;
 }
 
 .workspace[data-view="agent"] #search-form,
@@ -333,24 +327,16 @@ header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px 8px;
-  min-height: 56px;
-  padding: 0 12px 0 0;
+  min-height: 44px;
+  padding: 0 12px;
   background: var(--canvas);
 }
 
-.leading {
-  flex: 0 0 var(--folders, 260px);
-  width: var(--folders, 260px);
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  padding-left: 12px;
-}
-
 .actions {
-  flex: 1 1 auto;
-  margin-left: 8px;
+  flex: 0 0 auto;
+  margin-left: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -375,26 +361,6 @@ button.ghost {
   background: var(--paper);
   color: var(--ink);
 }
-
-header button.primary {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 16px 0 14px;
-  border-radius: 30px;
-  background: #fff;
-  color: var(--plum);
-  font-size: 13px;
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 4px 12px rgba(0, 0, 0, 0.1);
-}
-
-header button.primary svg { display: block; }
-
-header button.primary:hover { background: color-mix(in srgb, var(--accent) 8%, #fff); }
-
-header button.primary:active { transform: scale(0.98); }
 
 header button.ghost {
   height: 32px;
@@ -3775,10 +3741,12 @@ button.chip[aria-pressed="true"] {
 }
 
 .list-title {
-  flex: 1;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 150px;
   margin: 0;
   padding: 0;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
   letter-spacing: -0.01em;
   overflow: hidden;
@@ -3854,11 +3822,12 @@ button.chip[aria-pressed="true"] {
   stroke: currentColor;
 }
 
-.list-filter { margin-top: 6px; }
+.list-filter { margin-top: 0; }
 
 .list-filter input {
-  height: 32px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
 }
 
 .list-filter-note {
@@ -4689,10 +4658,32 @@ button.attachment-name:hover { text-decoration: underline; }
   flex-wrap: wrap;
   align-items: center;
   gap: 2px;
-  margin: 8px 12px 0;
-  padding: 0 0 8px;
+  margin: 0;
+  padding: 10px 12px 8px;
   border-bottom: 1px solid var(--line);
 }
+
+.reader-history-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  margin-right: 4px;
+  padding-right: 6px;
+  border-right: 1px solid var(--line);
+}
+
+#reader .reader-history-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+}
+
+#reader .reader-history-btn svg { display: block; flex: none; }
 
 .reader-actions .icon-btn {
   display: inline-flex;
@@ -6303,8 +6294,7 @@ textarea { min-height: 140px; resize: vertical; }
   }
   .stage { flex-direction: column; }
   .primary-space { margin: 0 8px 8px; }
-  .leading { width: auto; flex-basis: auto; }
-  .actions { margin-left: 0; }
+  .actions { margin-left: auto; }
   .shell {
     grid-template-columns: 1fr;
     grid-template-rows: 180px 220px minmax(240px, 1fr);
@@ -6435,6 +6425,29 @@ textarea { min-height: 140px; resize: vertical; }
 
 #scheduled-dialog #scheduled { max-height: none; overflow: visible; padding-left: 0; }
 /* Keep labels with their controls: wrap whole buttons before wrapping text. */
+.sidebar-compose {
+  flex: 0 0 auto;
+  margin: 0 8px 6px;
+}
+#side-mail #compose-open {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: #fff;
+  color: var(--plum);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+#side-mail #compose-open svg { display: block; flex: none; }
+#side-mail #compose-open:hover { background: color-mix(in srgb, var(--accent) 8%, #fff); }
+#side-mail #compose-open:active { transform: scale(0.98); }
+#side-mail #compose-open:focus-visible { outline: 2px solid #b9d5ad; outline-offset: 2px; }
 .sidebar-mail-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 8px; }
 .sidebar-mail-actions > button.ghost {
   flex: 1 0 max-content;
@@ -6459,6 +6472,8 @@ textarea { min-height: 140px; resize: vertical; }
 #mail-ooo-dialog .mail-ooo-identity { color: var(--muted); }
 .settings-account-context { margin-top: 14px; padding: 12px; background: var(--hover); border-radius: 10px; }
 @media (forced-colors: active) {
+  #side-mail #compose-open { background: ButtonFace; color: ButtonText; border: 1px solid ButtonText; }
+  #side-mail #compose-open:focus-visible { outline-color: Highlight; }
   .sidebar-mail-actions > button.ghost { color: ButtonText; border-color: ButtonText; }
   .sidebar-mail-actions > button:focus-visible { outline-color: Highlight; }
 }
@@ -6476,23 +6491,39 @@ textarea { min-height: 140px; resize: vertical; }
 /* Fixed list chrome leaves one scroll surface for message rows. */
 #messages { display: flex; flex-direction: column; overflow: visible; }
 #message-list { flex: 1 1 auto; min-height: 64px; overflow: auto; }
-.list-head { position: relative; z-index: 4; flex: 0 0 auto; padding: 10px 10px 8px; border-bottom: 1px solid var(--line); border-radius: 16px 16px 0 0; }
+.list-head { position: relative; z-index: 4; flex: 0 0 auto; container-type: inline-size; padding: 10px 10px 8px; border-bottom: 1px solid var(--line); border-radius: 16px 16px 0 0; }
 /* Clip the scrolling surface at the card's bottom, keeping Sync's popover free. */
 #message-list { border-radius: 0 0 16px 16px; }
 #messages:has(#list-paging:not([hidden])) #message-list { border-radius: 0; }
 .list-tools { gap: 4px; flex-wrap: wrap; }
 /* A visible folder title must not consume the chip row's leading space. */
-.list-tools:has(#list-chips:not([hidden])) .list-title:not(.sr) { flex: 1 1 100%; }
-.list-tools .chips { padding: 0; gap: 2px; flex: 1; flex-wrap: wrap; }
+.list-tools:has(#list-chips:not([hidden])) .list-title:not(.sr) { flex: 1 1 100%; max-width: none; }
+.list-tools:has(#list-chips:not([hidden])) .chips { flex: 1 1 calc(100% - 40px); padding: 0; gap: 2px; flex-wrap: wrap; }
 .list-tools button.chip { padding: 0 8px; }
-#list-refresh-slot { margin-left: auto; }
+#list-refresh-slot { flex: 0 0 auto; margin-left: 0; }
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot { margin-left: auto; }
 #list-refresh-slot .sync-slot { max-width: none; }
-#list-refresh-slot #refresh { padding: 0 6px; height: 28px; font-size: 11px; color: var(--ink-mid); }
-#list-refresh-slot .sync-detail { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.list-filter { display: flex; align-items: center; gap: 8px; }
-.list-filter > input { min-width: 0; flex: 1; }
-.page-select { display: flex; align-items: center; justify-content: center; width: 28px; height: 32px; margin: 0; cursor: pointer; }
+#list-refresh-slot #refresh { width: 28px; height: 28px; padding: 0; justify-content: center; gap: 0; font-size: 11px; color: var(--ink-mid); }
+#list-refresh-slot #sync-label,
+#list-refresh-slot .sync-detail { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#list-refresh-slot .sync-slot:hover > .body-sync:not([hidden]),
+#list-refresh-slot #refresh:focus-visible ~ .body-sync:not([hidden]),
+#list-refresh-slot .body-sync:not([hidden]):focus-within {
+  left: 0;
+  right: auto;
+}
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:hover > .body-sync:not([hidden]),
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot #refresh:focus-visible ~ .body-sync:not([hidden]),
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .body-sync:not([hidden]):focus-within {
+  left: auto;
+  right: 0;
+}
+.list-filter { display: flex; align-items: center; gap: 4px; flex: 1 1 120px; min-width: 0; }
+.list-filter > input { min-width: 52px; flex: 1 1 60px; }
+.page-select { display: flex; align-items: center; justify-content: center; width: 22px; height: 28px; flex: 0 0 auto; margin: 0; cursor: pointer; }
 .page-select input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent-ink); }
+.list-tools + #search-form { margin: 6px 0 0; }
+.list-tools + #search-form #search-query { width: 100%; height: 28px; }
 .list-paging { flex: 0 0 auto; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin: 0; padding: 6px 10px; border-top: 1px solid var(--line); }
 .list-paging[hidden] { display: none; }
 #list-page-status { flex: 1; margin: 0; font-variant-numeric: tabular-nums; }
@@ -6864,13 +6895,16 @@ html[data-window="translate"] #reader .translate-column h2 {
 #messages #message-list .outbox-row { padding-left: 28px; }
 
 /* The menu belongs to Mail's toolbar and stays above both preview panes. */
+.workspace:has(.mail-view-menu:not([hidden])) { z-index: 8; }
 .mail-view-control { position: relative; flex: 0 0 auto; z-index: 10; }
+#mail-view-open { height: 28px; padding: 0 7px; font-size: 12px; gap: 4px; }
 .workspace[data-view]:not([data-view="mail"]) #mail-view-control { display: none; }
 .mail-view-menu {
   position: absolute; top: calc(100% + 6px); right: 0; width: 208px;
   padding: 6px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--paper); color: var(--ink); box-shadow: var(--shadow-card);
 }
+.mail-view-menu.mail-view-menu--align-left { left: 0; right: auto; }
 .mail-view-menu[hidden] { display: none; }
 .mail-view-menu button {
   display: block; width: 100%; min-height: 36px; padding: 6px 10px 6px 30px;
@@ -6906,7 +6940,6 @@ html[data-window="translate"] #reader .translate-column h2 {
   }
   #shell[data-mail-layout] > .side, #shell[data-mail-layout] > #messages, #shell[data-mail-layout] > #reader-area { grid-column: 1; grid-row: auto; }
   #shell[data-mail-layout="window"] { grid-template-rows: 120px minmax(var(--mail-list-min-height, 200px), 1fr); }
-  #mail-view-control { margin-left: 4px; }
 }
 
 /* First-use guide shares the shell's native dialog, theme, and motion. */
@@ -6926,15 +6959,11 @@ html[data-window="translate"] #reader .translate-column h2 {
 
 .mail-list-columns .mail-column-drop { box-shadow: inset 0 -3px var(--accent); background: var(--paper-soft); }
 .mail-list-columns button[draggable="true"] { cursor: grab; }
-#mail-columns-order { padding: 0; list-style: none; }
-#mail-columns-order li { display: flex; align-items: center; gap: 8px; padding: 8px 0; }
-#mail-columns-order li > label { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0; }
-#mail-columns-order input { flex: 0 0 auto; width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--accent-ink); }
-#mail-columns-open { flex: 0 0 auto; }
 .mail-reply-forward { display: inline-flex; flex: 0 0 auto; align-self: center; align-items: center; gap: 4px; color: var(--ink-mid); font-size: 12px; }
 .mail-reply-forward svg { flex: 0 0 auto; }
 .mail-column-menu { position: fixed; z-index: 60; min-width: 224px; max-height: calc(100dvh - 16px); overflow: auto; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); color: var(--ink); box-shadow: var(--shadow-card); }
 .mail-column-menu[hidden] { display: none; }
+.mail-column-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
 .mail-column-menu button { display: block; width: 100%; min-height: 36px; padding: 6px 10px 6px 30px; position: relative; border: 0; border-radius: 6px; background: transparent; color: var(--ink); text-align: left; font-size: 13px; }
 .mail-column-menu button:hover, .mail-column-menu button:focus-visible { background: var(--hover); }
 .mail-column-menu [aria-checked="true"]::before { content: ""; position: absolute; left: 11px; top: 15px; width: 8px; height: 4px; border-left: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); }

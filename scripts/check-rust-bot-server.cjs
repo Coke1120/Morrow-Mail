@@ -10,12 +10,13 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn, execFile, execFileSync } = require("node:child_process");
 const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 const run = require("node:util").promisify(execFile);
 
 const root = path.resolve(__dirname, "..");
 const rust = path.join(root, "rust/bot-server");
-const target = path.join(rust, "target");
+const target = resolveTargetDir(root, "rust/bot-server");
 const { ERRORS } = require("./fixtures/rust-parity/bot/constants");
 const catalog = require("./fixtures/rust-parity/bot/catalog");
 const contract = require("../rust/bot-server/contract.json");

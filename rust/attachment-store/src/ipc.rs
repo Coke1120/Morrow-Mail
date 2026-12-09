@@ -70,6 +70,24 @@ mod tests {
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
+            if let Ok(entries) = fs::read_dir(&self.0) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                perms.set_mode(0o600);
+                            }
+                            #[cfg(windows)]
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&path, perms);
+                        }
+                    }
+                }
+            }
             let _ = fs::remove_dir_all(&self.0);
         }
     }
@@ -636,6 +654,33 @@ mod tests {
         assert_eq!(
             prod_dir,
             std::env::temp_dir().join("morrow-mail-attachments")
+        );
+    }
+
+    #[test]
+    fn reader_can_fetch_from_readonly_mail_sqlite() {
+        let dir = TempDirGuard::new("readonly-mail-db");
+        seed_test_db(dir.path(), b"From: a@b\r\nSubject: Hi\r\n\r\nBody");
+        let db_path = dir.path().join("mail.sqlite");
+        let mut perms = fs::metadata(&db_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&db_path, perms).unwrap();
+
+        let mut reader = StubHost::new(
+            dir.path().to_path_buf(),
+            Window::Reader,
+            Some(json!({ "accountId": "acct-1", "messageId": "msg-1" })),
+        );
+        let fetched = dispatch(
+            &mut reader,
+            "mail:fetchAttachmentBytes",
+            &json!({ "accountId": "acct-1", "emailId": "msg-1", "attachmentId": "att-1" }),
+        )
+        .unwrap();
+        assert_eq!(fetched["value"]["success"], true);
+        assert_eq!(
+            fetched["value"]["data"]["data"].as_array().unwrap().len(),
+            11
         );
     }
 }

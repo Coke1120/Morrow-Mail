@@ -1,15 +1,51 @@
-use crate::{angled, rows, string, trim, truthy, SPACE};
+use crate::{rows, string, trim, truthy, SPACE};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::LazyLock;
+
+fn last_angled(text: &str) -> Option<&str> {
+    let mut last = None;
+    let mut angle_start: Option<usize> = None;
+    let mut chars = text.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '"' && angle_start.is_none() {
+            let mut snapshot = chars.clone();
+            let mut closed = false;
+            while let Some((_, qch)) = snapshot.next() {
+                if qch == '\\' {
+                    snapshot.next();
+                    continue;
+                }
+                if qch == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed {
+                chars = snapshot;
+                continue;
+            }
+        }
+        match ch {
+            '<' => angle_start = Some(i + 1),
+            '>' => {
+                if let Some(start) = angle_start.take().filter(|&start| start < i) {
+                    last = Some(&text[start..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    last
+}
 
 fn address_rows(value: &Value) -> impl Iterator<Item = (String, String)> + '_ {
     rows(value).iter().filter_map(|item| {
         let structured = string(&item["address"]);
         let (address, text) = if structured.is_empty() {
             let text = trim(string(item));
-            (angled(text).unwrap_or(text), text.to_owned())
+            (last_angled(text).unwrap_or(text), text.to_owned())
         } else {
             let text = if truthy(&item["name"]) {
                 format!("{} <{structured}>", item["name"])

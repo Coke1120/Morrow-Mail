@@ -109,9 +109,19 @@ pub fn read_token(path: &Path) -> Result<String, BridgeError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut handle = options.open(path).map_err(|_| unavailable())?;
     let stat = handle.metadata().map_err(|_| unavailable())?;
-    if !stat.is_file() || stat.len() < 1 || stat.len() > MAX_AUTH_HEADER as u64 {
+    if !stat.is_file()
+        || stat.file_type().is_symlink()
+        || stat.len() < 1
+        || stat.len() > MAX_AUTH_HEADER as u64
+    {
         return Err(unavailable());
     }
 
@@ -123,6 +133,17 @@ pub fn read_token(path: &Path) -> Result<String, BridgeError> {
         }
         if (stat.mode() & 0o077) != 0 || stat.uid() != rustix::process::getuid().as_raw() {
             return Err(error_for_code("PRIVATE_TOKEN_FILE_REQUIRED", false));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (stat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || stat.creation_time() != before.creation_time()
+            || stat.file_size() != before.file_size()
+        {
+            return Err(unavailable());
         }
     }
 

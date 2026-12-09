@@ -37,9 +37,43 @@ fn text_of(value: &Value) -> String {
     raw
 }
 
+fn first_non_empty(values: &[&Value]) -> String {
+    for val in values {
+        let s = text_of(val);
+        if !s.trim().is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn extract_bare_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = trimmed
+        .strip_suffix('>')
+        .and_then(|head| head.rsplit_once('<'))
+        .map_or(trimmed, |(_, addr)| addr.trim());
+    if candidate.is_empty()
+        || candidate.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '\0'..='\u{1f}' | '\u{7f}' | '<' | '>' | '"' | ',')
+        })
+    {
+        return None;
+    }
+    let (local, domain) = candidate.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
+        return None;
+    }
+    Some(candidate.to_ascii_lowercase())
+}
+
 struct Message<'a> {
     row: &'a Value,
     fields: [std::cell::OnceCell<String>; 4],
+    bare_from: std::cell::OnceCell<Option<String>>,
     attachment: bool,
 }
 
@@ -48,10 +82,25 @@ impl<'a> Message<'a> {
         Self {
             row,
             fields: Default::default(),
+            bare_from: std::cell::OnceCell::new(),
             attachment: row["hasAttachments"].as_bool() == Some(true)
                 || is_one(&row["hasAttachments"])
                 || is_one(&row["has_attachments"]),
         }
+    }
+
+    fn bare_from(&self) -> Option<&str> {
+        self.bare_from
+            .get_or_init(|| {
+                let raw = first_non_empty(&[
+                    &self.row["fromAddress"],
+                    &self.row["from_address"],
+                    &self.row["from"],
+                    &self.row["from_addr"],
+                ]);
+                extract_bare_email(&raw)
+            })
+            .as_deref()
     }
 
     fn field(&self, index: usize) -> &str {
@@ -100,27 +149,54 @@ fn is_one(value: &Value) -> bool {
 
 struct Conditions {
     needles: [String; 4],
+    block_sender_addr: Option<String>,
     attachment: Option<bool>,
 }
 
 impl Conditions {
     fn new(rule: &Value) -> Self {
         let criteria = &rule["match"];
+        let block_sender_addr = if rule["kind"].as_str() == Some("block_sender") {
+            Some(extract_bare_email(&js::string_or_empty(&criteria["from"])).unwrap_or_default())
+        } else {
+            None
+        };
         Self {
             needles: ["from", "to", "subject", "text"]
                 .map(|key| js::string_or_empty(&criteria[key]).to_lowercase()),
+            block_sender_addr,
             attachment: criteria["hasAttachment"].as_bool(),
         }
     }
 
     fn matches(&self, message: &Message<'_>) -> bool {
-        self.attachment
+        if !self
+            .attachment
             .is_none_or(|expected| expected == message.attachment)
-            && self
-                .needles
+        {
+            return false;
+        }
+        if let Some(ref target) = self.block_sender_addr {
+            if target.is_empty() {
+                return false;
+            }
+            let Some(msg_addr) = message.bare_from() else {
+                return false;
+            };
+            if !msg_addr.eq_ignore_ascii_case(target) {
+                return false;
+            }
+            return self.needles[1..]
                 .iter()
                 .enumerate()
-                .all(|(index, needle)| needle.is_empty() || message.field(index).contains(needle))
+                .all(|(offset, needle)| {
+                    needle.is_empty() || message.field(offset + 1).contains(needle)
+                });
+        }
+        self.needles
+            .iter()
+            .enumerate()
+            .all(|(index, needle)| needle.is_empty() || message.field(index).contains(needle))
     }
 }
 
@@ -185,4 +261,83 @@ pub fn plan_imap<'a>(rules: &'a Value, messages: &Value) -> Vec<Step<'a>> {
         }
     }
     steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn block_sender_matches_exact_bare_email_and_ignores_substring_collisions() {
+        let rules = json!([
+            {
+                "id": "blk-hr",
+                "kind": "block_sender",
+                "enabled": true,
+                "position": 1,
+                "sinceUid": 10,
+                "match": { "from": "hr@example.com" },
+                "actions": { "markRead": true, "moveToId": "Junk", "stopProcessing": true }
+            },
+            {
+                "id": "gen-hr",
+                "kind": "general",
+                "enabled": true,
+                "position": 2,
+                "sinceUid": 10,
+                "match": { "from": "hr@example.com" },
+                "actions": { "markRead": false, "moveToId": "Review", "stopProcessing": true }
+            }
+        ]);
+        let messages = json!([
+            { "uid": 11, "from": "HR Dept <HR@example.com>" },
+            { "uid": 12, "from": "Recruiting <no-hr@example.com>" },
+            { "uid": 13, "from": "HR <hr@example.com.evil.test>" },
+            { "uid": 14, "from": "Display Only", "fromAddress": "HR@Example.COM" }
+        ]);
+
+        let steps = plan_imap(&rules, &messages);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].uid, 11.0);
+        assert_eq!(steps[0].rule_id.and_then(Value::as_str), Some("blk-hr"));
+        assert_eq!(steps[0].move_to_id, json!("Junk"));
+        assert_eq!(steps[1].uid, 12.0);
+        assert_eq!(steps[1].rule_id.and_then(Value::as_str), Some("gen-hr"));
+        assert_eq!(steps[1].move_to_id, json!("Review"));
+        assert_eq!(steps[2].uid, 13.0);
+        assert_eq!(steps[2].rule_id.and_then(Value::as_str), Some("gen-hr"));
+        assert_eq!(steps[2].move_to_id, json!("Review"));
+        assert_eq!(steps[3].uid, 14.0);
+        assert_eq!(steps[3].rule_id.and_then(Value::as_str), Some("blk-hr"));
+        assert_eq!(steps[3].move_to_id, json!("Junk"));
+    }
+
+    #[test]
+    fn malformed_block_sender_rule_never_matches_all_messages() {
+        let rules = json!([
+            {
+                "id": "blk-empty",
+                "kind": "block_sender",
+                "enabled": true,
+                "position": 1,
+                "sinceUid": 0,
+                "match": { "from": "" },
+                "actions": { "trash": true }
+            },
+            {
+                "id": "blk-bad",
+                "kind": "block_sender",
+                "enabled": true,
+                "position": 2,
+                "sinceUid": 0,
+                "match": { "from": "not-an-email" },
+                "actions": { "trash": true }
+            }
+        ]);
+        let messages = json!([
+            { "uid": 1, "from": "anyone@example.com" }
+        ]);
+        assert!(plan_imap(&rules, &messages).is_empty());
+    }
 }

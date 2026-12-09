@@ -5,17 +5,46 @@
   const available = element => element && !element.closest("[hidden]") && element.getClientRects().length > 0;
   let inbox, readerObserver;
 
-  function button(label, id) {
+  function iconSvg(shapes, size = 14) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [tag, attrs] of shapes) {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      svg.appendChild(el);
+    }
+    return svg;
+  }
+
+  function button(label, id, shapes = null) {
     const node = document.createElement("button");
     node.type = "button";
     node.className = "ghost compact-trigger";
-    node.textContent = label;
+    if (shapes) {
+      node.classList.add("icon-label");
+      node.setAttribute("aria-label", label);
+      node.title = label;
+      const span = document.createElement("span");
+      span.className = "compact-btn-label";
+      span.textContent = label;
+      node.append(iconSvg(shapes), span);
+    } else {
+      node.textContent = label;
+    }
     if (id) node.id = id;
     return node;
   }
 
-  function panel(id, label, actionKeys = false) {
-    const trigger = button(label, id + "-open");
+  function panel(id, label, actionKeys = false, shapes = null) {
+    const trigger = button(label, id + "-open", shapes);
     const popup = document.createElement("div");
     popup.id = id;
     popup.className = "compact-menu";
@@ -91,8 +120,8 @@
     const form = get("search-form");
     if (!row || !form) return;
 
-    const filters = panel("compact-filters", "Filters");
-    const search = panel("compact-search", "Search mail");
+    const filters = panel("compact-filters", "Filters", false, [["polygon", { points: "22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" }]]);
+    const search = panel("compact-search", "Search mail", false, [["circle", { cx: "11", cy: "11", r: "8" }], ["path", { d: "m21 21-4.3-4.3" }]]);
     const searchInput = get("search-query");
     searchInput.setAttribute("autofocus", "");
     const recipient = get("recipient-filter");
@@ -126,9 +155,8 @@
     });
     chip.addEventListener("click", () => quick.focus());
     conditions.append(chip, ...active);
-    get("list-refresh-slot").before(get("mail-columns-open"));
     row.append(filters.trigger, search.trigger);
-    row.after(conditions, filters.popup, search.popup);
+    (row.closest(".list-tools") || row).after(conditions, filters.popup, search.popup);
 
     let submitted = false;
     document.addEventListener("submit", event => {
@@ -182,6 +210,7 @@
     const bar = pane.querySelector(":scope > .reader-actions");
     if (!bar || bar.classList.contains("compact-reader")) return;
     const find = action => bar.querySelector('[data-action="' + action + '"]');
+    const historyNav = bar.querySelector(".reader-history-nav");
     const reply = find("reply"), replyAll = find("reply-all"), forward = find("forward");
     const archive = find("archive"), move = find("move"), trash = find("trash"), close = find("close-reader");
     const summary = bar.querySelector(".reader-summary-actions");
@@ -194,7 +223,7 @@
     for (const node of [find("timeline"), find("open-in-new-window"), find("reader-conversation-files")]) {
       if (node) view.popup.append(node);
     }
-    for (const node of [reply, replyAll, forward, archive, move, trash, close]) node?.remove();
+    for (const node of [historyNav, reply, replyAll, forward, archive, move, trash, close]) node?.remove();
     const actions = [...bar.children];
     more.popup.append(...actions);
     if (trash) {
@@ -210,6 +239,7 @@
     const overflow = document.createElement("div");
     overflow.className = "compact-reader-secondary";
     more.popup.prepend(overflow);
+    if (historyNav) bar.append(historyNav);
     if (reply) bar.append(reply);
     if (replyAll) bar.append(replyAll);
     bar.append(secondary, space, view.trigger, view.popup, more.trigger, more.popup);

@@ -19,6 +19,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { createLocalMessageLinks } = require("./fixtures/rust-parity/local-message-link");
 const { createGate } = require("./fixtures/rust-parity/update-quiescence");
 const { macZipName } = require("./lib/update-manifest");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 const ROOT = path.resolve(__dirname, "..");
 const ALL_GATES = ["A", "B", "C", "D", "E", "F"];
@@ -1281,12 +1282,13 @@ async function verifyInstalledMcpLoopback(mcpExe, scratch, env) {
   const tokenB = `mmb_v1_wininst02.${"b".repeat(48)}`;
   const verifierHex = (tok) => crypto.createHash("sha256").update(`morrow-bot-v1\0${tok}`).digest("hex");
 
+  const bridgeTargetDir = resolveTargetDir(ROOT, "rust/bot-mcp-parity");
   execFileSync(
     process.env.CARGO || "cargo",
-    ["build", "--locked", "--offline", "--manifest-path", path.join(ROOT, "rust/bot-mcp-parity/Cargo.toml"), "--example", "clean_host_bridge"],
+    ["build", "--locked", "--offline", "--manifest-path", path.join(ROOT, "rust/bot-mcp-parity/Cargo.toml"), "--target-dir", bridgeTargetDir, "--example", "clean_host_bridge"],
     { cwd: ROOT, stdio: "inherit" },
   );
-  const bridgeExe = path.join(ROOT, "rust/bot-mcp-parity/target/debug/examples/clean_host_bridge.exe");
+  const bridgeExe = path.join(bridgeTargetDir, "debug/examples/clean_host_bridge.exe");
 
   const mcpDir = path.join(scratch, "installed-mcp");
   fs.mkdirSync(mcpDir, { recursive: true });
@@ -2018,13 +2020,14 @@ async function runGateC(targetPlatform, opts) {
 
 function buildLegacyCutoverBinary() {
   const manifest = path.join(ROOT, "rust/startup-upgrade-fixture/Cargo.toml");
+  const targetDir = resolveTargetDir(ROOT, "rust/startup-upgrade-fixture");
   execFileSync(
     process.env.CARGO || "cargo",
-    ["build", "--locked", "--offline", "--manifest-path", manifest, "--example", "legacy_cutover"],
+    ["build", "--locked", "--offline", "--manifest-path", manifest, "--target-dir", targetDir, "--example", "legacy_cutover"],
     { cwd: ROOT, stdio: "inherit" },
   );
   const suffix = process.platform === "win32" ? ".exe" : "";
-  return path.join(ROOT, "rust/startup-upgrade-fixture/target/debug/examples", `legacy_cutover${suffix}`);
+  return path.join(targetDir, "debug/examples", `legacy_cutover${suffix}`);
 }
 
 function seedAndUpgradeSyntheticProfile(legacyBin, profileDir) {

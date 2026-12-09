@@ -159,7 +159,7 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:getComposeContext", payload: { accountId: "a", kind: "new" } },
     { channel: "mail:getComposeContext", payload: { accountId: "a", kind: "new", fromAddress: "spoof@evil.invalid" } },
     { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: "spoof@evil.invalid", to: ["x@y.invalid"], subject: "S", body: "<p>B</p>" } },
-    { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: owner, to: ["x@y.invalid"], subject: "Draft 1", body: "<p>Wording</p>" } },
+    { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: owner, to: ["Display <x@y.invalid>", "pending@"], subject: "Draft 1", body: "<p>Wording</p>" } },
     { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: ["x@y.invalid"], subject: "Sched", body: "<p>Later</p>", sendAt: future } },
     { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Xss", subject: "S", htmlBody: "<p onclick=\"alert(1)\">bad</p>" } },
     { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Good", subject: "Greeting", htmlBody: "<p>Hi</p>" } },
@@ -171,6 +171,7 @@ function checkB23Ipc(b23Dir) {
 
   assert.equal(phase1[0].value.success, true);
   assert.equal(phase1[1].value.success, true);
+  assert.ok(phase1[1].value.data.settings && typeof phase1[1].value.data.settings === "object");
   assert.equal(phase1[2].value.error.code, "invalid_from");
   assert.equal(phase1[3].value.error.code, "invalid_from");
   assert.equal(phase1[4].value.success, true);
@@ -194,6 +195,7 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:stageForwardOriginals", payload: { accountId: b23Local.accountId, sources: b23Sources, proof: forwardProof } },
     { channel: "mail:prepareDraft", payload: { emailId: draftId, draftRevision: draftRev } },
     { channel: "mail:readDraftWording", payload: { accountId: "a", emailId: draftId, bodyEpoch: 0, purpose: "reuse" } },
+    { channel: "mail:listScheduled", payload: { summary: true, outbox: false, includeRows: true, offset: 0, limit: 200 } },
     { channel: "mail:cancelScheduled", payload: { id: schedId } },
     { channel: "mail:dsnRedraft", payload: { action: "save", accountId: "a", emailId: "dsn-rep", bodyEpoch: 0, review: dsnReview, to: "fixed@good.invalid", confirmed: true } },
     { channel: "mail:sentFollowups", payload: { action: "overview" } },
@@ -201,27 +203,155 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:deleteSignature", payload: { accountId: "a", id: sigId } },
   ]);
   assert.equal(phase2[0].value.success, true);
+  assert.equal(phase2[3].value.success, true);
+  assert.equal(phase2[3].value.data.rows.length, 1);
+  assert.equal(phase2[3].value.data.rows[0].id, schedId);
   const stagedAtt = phase2[0].value.data.attachments[0];
   mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, attachments_json, body_complete)
     VALUES ('fwd-src', 'a', 'INBOX', 12, 1, 'fwd-src', 'Src', '2026-01-02T00:00:00Z', 2500, ?, 1)`).run(JSON.stringify([stagedAtt]));
 
   const phase3 = invokeB23(b23Dir, [
     { channel: "mail:prepareForward", payload: { emailId: "fwd-src", attachmentIds: [stagedAtt.id] } },
-    { channel: "mail:restoreScheduled", payload: { snapshot: phase2[3].value.data.snapshot } },
+    { channel: "mail:restoreScheduled", payload: { snapshot: phase2[4].value.data.snapshot } },
     { channel: "mail:editScheduled", payload: { id: schedId } },
   ]);
   assert.equal(phase2[1].value.data.email.id, draftId);
+  assert.deepEqual(phase2[1].value.data.email.to, ["Display <x@y.invalid>", "pending@"]);
   assert.equal(phase2[2].value.data.revision, draftRev);
-  assert.equal(phase2[4].value.success, true);
-  assert.equal(phase2[5].value.data.sent.length, 1);
-  assert.equal(phase2[6].value.data, true);
+  assert.equal(phase2[5].value.success, true);
+  assert.equal(phase2[6].value.data.sent.length, 1);
   assert.equal(phase2[7].value.data, true);
+  assert.equal(phase2[8].value.data, true);
   assert.equal(phase3[0].value.success, true);
   assert.equal(phase3[1].value.success, true);
   assert.equal(phase3[2].value.success, true);
 
+  const crypto = require("node:crypto");
+  const inboxBytes = Buffer.from("fixture");
+  mailDb.prepare("INSERT INTO blobs (id, filename, mime, data) VALUES ('inbox-blob-1', 'quote.pdf', 'application/pdf', ?)").run(inboxBytes);
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, attachments_json, body_complete)
+    VALUES ('inbox-src-1', 'a', 'INBOX', 20, 0, 'inbox-src-1', 'Quote', 'Source <source@example.invalid>', '2026-01-03T00:00:00Z', 3000, ?, 1)`)
+    .run(JSON.stringify([{ id: "2", filename: "Inbox quote.pdf", size: inboxBytes.length, mimeType: "application/pdf", storageUrl: "local:inbox-blob-1" }]));
+  const blobMeta = mailDb.prepare("SELECT rowid, length(data) AS len, filename, mime FROM blobs WHERE id = 'inbox-blob-1'").get();
+  const inboxReview = {
+    id: "11111111-2222-4333-8444-555555555555",
+    draftId,
+    accountId: "a",
+    bodyEpoch: 0,
+    draftRevision: draftRev,
+    recipients: ["Display <x@y.invalid>, pending@", "", ""],
+  };
+  const inboxProof = crypto.createHash("sha256").update(JSON.stringify([
+    "morrow-inbox-attachment-proof-v1",
+    [inboxReview.id, inboxReview.draftId, inboxReview.accountId, inboxReview.bodyEpoch, inboxReview.draftRevision, inboxReview.recipients],
+    [1000, "password", "imap", null, owner, "imap.example.invalid", 993, 1],
+    ["inbox-src-1", "INBOX", 20, 0, null, null, "Source <source@example.invalid>", "", "Quote", "2026-01-03T00:00:00Z", JSON.stringify([{ id: "2", filename: "Inbox quote.pdf", size: inboxBytes.length, mimeType: "application/pdf", storageUrl: "local:inbox-blob-1" }])],
+    ["2", "local:inbox-blob-1", blobMeta.rowid, blobMeta.len, blobMeta.filename, blobMeta.mime],
+  ])).digest("hex");
+
+  const pinPhase = invokeB23(b23Dir, [
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        pinSelection: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-pin-1",
+        existingBytes: 0,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof }],
+      },
+    },
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        pinSelection: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-pin-bad",
+        existingBytes: 0,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: `${inboxProof[0] === "0" ? "1" : "0"}${inboxProof.slice(1)}` }],
+      },
+    },
+  ]);
+  assert.equal(pinPhase[0].value.success, true, JSON.stringify(pinPhase[0]));
+  assert.equal(pinPhase[1].value.success, false);
+  const contentProof = pinPhase[0].value.data.attachments[0].contentProof;
+  assert.match(contentProof, /^[a-f0-9]{64}$/);
+
+  const confirmPhase = invokeB23(b23Dir, [
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-confirm-1",
+        existingBytes: 0,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof, contentProof }],
+      },
+    },
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-confirm-bad-cp",
+        existingBytes: 0,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof, contentProof: `${contentProof[0] === "0" ? "1" : "0"}${contentProof.slice(1)}` }],
+      },
+    },
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-confirm-oversize",
+        existingBytes: 25 * 1024 * 1024,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof, contentProof }],
+      },
+    },
+  ]);
+  assert.equal(confirmPhase[0].value.success, true);
+  assert.equal(confirmPhase[0].value.data.attachments[0].filename, "Inbox quote.pdf");
+  assert.equal(confirmPhase[0].value.data.attachments[0].mimeType, "application/pdf");
+  assert.equal(confirmPhase[0].value.data.attachments[0].size, inboxBytes.length);
+  assert.equal(Buffer.from(confirmPhase[0].value.data.attachments[0].bytes.data).toString(), "fixture");
+  assert.equal(confirmPhase[1].value.success, false);
+  assert.equal(confirmPhase[2].value.success, false);
+
   const journal = fs.readFileSync(path.join(b23Dir, "mail-writes.morrowj1"));
   assert.equal(journal.subarray(0, 8).toString("utf8"), "MORROWJ1");
+
+  fs.writeFileSync(path.join(b23Dir, "settings.json"), JSON.stringify({
+    accounts: {
+      a: {
+        aliases: [
+          { address: "support@alias.example.invalid", domain: "" },
+          { address: "billing@alias.example.invalid", domain: "" },
+        ],
+      },
+    },
+  }));
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
+    VALUES ('alias-delivered', 'a', 'INBOX', 30, 1, 'thr-alias-1', '<alias1@sender.invalid>', 'Alias delivered', 'Sender <sender@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:00:00Z', 4000, '{"originalTo":[],"deliveredTo":["support@alias.example.invalid"],"envelopeTo":[],"replyTo":[]}'),
+           ('alias-original', 'a', 'INBOX', 31, 1, 'thr-alias-2', '<alias2@sender.invalid>', 'Alias original', 'Vendor <vendor@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:01:00Z', 4100, '{"originalTo":["billing@alias.example.invalid"],"deliveredTo":[],"envelopeTo":[],"replyTo":[]}'),
+           ('missing-rh', 'a', 'INBOX', 32, 1, 'thr-missing', '<missing@sender.invalid>', 'Missing headers', 'Peer <peer@example.invalid>', ?, '[]', '2026-12-09T00:02:00Z', 4200, NULL)`)
+    .run(JSON.stringify([owner]));
+
+  const aliasPhase = invokeB23(b23Dir, [
+    { channel: "mail:getComposeContext", payload: { accountId: "a", sourceMessageId: "alias-delivered", kind: "reply" } },
+    { channel: "mail:getComposeContext", payload: { accountId: "a", sourceMessageId: "alias-original", kind: "all" } },
+    { channel: "mail:getComposeContext", payload: { accountId: "a", sourceMessageId: "missing-rh", kind: "reply" } },
+  ]);
+  assert.equal(aliasPhase[0].value.success, true);
+  assert.equal(aliasPhase[0].value.data.fromAddress, "support@alias.example.invalid");
+  assert.deepEqual(aliasPhase[0].value.data.replyTo, []);
+  assert.equal(aliasPhase[0].value.data.seed.to, "Sender <sender@example.invalid>");
+  assert.equal(aliasPhase[1].value.success, true);
+  assert.equal(aliasPhase[1].value.data.fromAddress, "billing@alias.example.invalid");
+  assert.equal(aliasPhase[1].value.data.seed.to, "Vendor <vendor@example.invalid>");
+  assert.equal(aliasPhase[2].value.success, false);
+  assert.equal(aliasPhase[2].value.error.code, "read");
+
   mailDb.close();
 }
 
@@ -248,7 +378,7 @@ async function main() {
       checkB23Ipc(b23Dir);
       b23Ran = true;
     }
-    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 18 B2-3 IPC channels + MORROWJ1" : ""}).`);
+    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 19 B2-3 IPC channels + MORROWJ1" : ""}).`);
   } finally {
     if (directory) fs.rmSync(directory, { recursive: true, force: true });
   }

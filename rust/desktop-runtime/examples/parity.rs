@@ -1,14 +1,142 @@
 #![forbid(unsafe_code)]
 
-use std::io;
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
 
 use jiff::Timestamp;
 use morrow_desktop_runtime::{
-    compose_window, cron, diagnostics, mail_list_table, paths, private_checklist, quit,
-    reader_window, settings, translate_window, windows,
+    compose_window, cron, diagnostics,
+    live_core::{
+        is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
+        MemorySandboxSecrets, PlatformEffects,
+    },
+    mail_list_table, paths, private_checklist, quit, reader_window, settings, translate_window,
+    windows,
 };
+use morrow_ipc_dispatcher::Window;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+#[derive(Default)]
+struct ParityEffects {
+    secrets: MemorySandboxSecrets,
+}
+
+impl PlatformEffects for ParityEffects {
+    fn platform_tag(&self) -> &'static str {
+        std::env::consts::OS
+    }
+
+    fn update_nonce_prefix(&self) -> &'static str {
+        "parity-upd"
+    }
+
+    fn manual_update_message(&self) -> &'static str {
+        "Manual update in parity fixture."
+    }
+
+    fn write_clipboard(&mut self, _text: &str) -> Result<ClipboardOutput, String> {
+        Ok(ClipboardOutput::InMemory)
+    }
+
+    fn smoke_clipboard_text(&self) -> Option<&str> {
+        None
+    }
+
+    fn open_external_url(&mut self, _url: &str) -> Result<ExternalUrlOutput, String> {
+        Ok(ExternalUrlOutput::Recorded)
+    }
+
+    fn smoke_external_urls(&self) -> &[String] {
+        &[]
+    }
+
+    fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+        let meta = fs::symlink_metadata(directory)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Profile directory must be a non-symlink directory",
+            ));
+        }
+        fs::canonicalize(directory)
+    }
+
+    fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+        if !is_allowed_readable_file(filename) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid profile file",
+            ));
+        }
+        let path = directory.join(filename);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Profile file must be a regular non-symlink file",
+            ));
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0x0100);
+        }
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0o400000);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0o100000);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Profile file must not have extra hard links",
+                ));
+            }
+        }
+        opts.open(path)
+    }
+
+    fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+        self.secrets.get_raw(account)
+    }
+
+    fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+        self.secrets.set_raw(account, secret_json)
+    }
+
+    fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+        self.secrets.delete_raw(account)
+    }
+
+    fn secrets_service(&self) -> &str {
+        "memory"
+    }
+
+    fn secrets_status(&self) -> Value {
+        json!({ "mode": "memory", "sandboxed": true })
+    }
+}
 
 fn read<'a, T: Deserialize<'a>>(value: &'a Value) -> T {
     T::deserialize(value).expect("valid fixture shape")
@@ -277,6 +405,22 @@ fn quit_steps(row: &Value) -> Value {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref().and_then(|s| s.to_str()) == Some("--smoke-readonly") {
+        let profile_dir = PathBuf::from(
+            args.next()
+                .ok_or("Usage: parity --smoke-readonly <profile_dir>")?,
+        );
+        let core = LiveCore::new(profile_dir, ParityEffects::default())?;
+        let requests: Vec<Value> = serde_json::from_reader(io::stdin().lock())?;
+        let replies: Vec<Value> = requests
+            .iter()
+            .map(|req| core.reply(Window::Main, req))
+            .collect();
+        serde_json::to_writer(io::stdout().lock(), &replies)?;
+        return Ok(());
+    }
+
     let rows: Vec<Value> = serde_json::from_reader(io::stdin().lock())?;
     serde_json::to_writer(
         io::stdout().lock(),

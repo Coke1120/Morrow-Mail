@@ -52,7 +52,7 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('node:os').tmpd
         call = async (channel, params) => { fixtureCalls.push({ channel, params }); return channel === 'mail:listFromCache' ? { emails: state.emails, total: state.emails.length, initialSyncDone: true } : []; };
         offerChangelog = async () => {};
         refreshMailVacation = async () => {};
-        await loadMailColumnOrder(); wireMailColumnEditor(); renderAccounts(); renderList();
+        await loadMailColumnOrder(); wireMailColumns(); renderAccounts(); renderList();
         document.getElementById('mail-ooo').hidden = true;
       });
     }

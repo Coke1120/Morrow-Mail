@@ -12,13 +12,16 @@ const { API_VERSION, CALL_PATH, ERRORS, HOST, PORT } = require("./fixtures/rust-
 const { PROTOCOLS, MAX_INPUT } = require("./fixtures/rust-parity/bot/mcp-client");
 const { toolsFor, uuid } = require("./fixtures/rust-parity/bot/mcp-catalog");
 const fixtures = require("../rust/mcp-initialize/stdio/src/fixtures.json");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 const launcher = path.join(__dirname, "morrow-mcp.js");
-const binary = path.resolve(process.argv[2] || path.join(__dirname, "../rust/mcp-initialize/stdio/target/release",
+const root = path.resolve(__dirname, "..");
+const targetDir = resolveTargetDir(root, "rust/mcp-initialize/stdio");
+const binary = path.resolve(process.argv[2] || path.join(targetDir, "release",
   "morrow-mcp-synthetic" + (process.platform === "win32" ? ".exe" : "")));
 if (!process.argv[2] && !fs.existsSync(binary)) {
   execFileSync("cargo", ["build", "--release", "--locked", "--manifest-path",
-    path.join(__dirname, "../rust/mcp-initialize/stdio/Cargo.toml")], { stdio: "inherit" });
+    path.join(root, "rust/mcp-initialize/stdio/Cargo.toml"), "--target-dir", targetDir], { stdio: "inherit" });
 }
 const { requestId, installationId } = fixtures.describe;
 const { accountId } = fixtures.health.data;

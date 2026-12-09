@@ -4,10 +4,11 @@ use crate::confirmed_writes;
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -720,6 +721,29 @@ pub fn api_json(
     check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
 ) -> Result<Value, ApiError> {
     let overrides = TestLoopbackEndpoints::from_env();
+    api_json_with_overrides(
+        host,
+        account,
+        purpose,
+        url,
+        method,
+        body,
+        &overrides,
+        check_current,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn api_json_with_overrides(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    purpose: &str,
+    url: &str,
+    method: &str,
+    body: Option<&Value>,
+    overrides: &TestLoopbackEndpoints,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
+) -> Result<Value, ApiError> {
     let provider = account.provider();
     let google_client = if provider == "google" {
         load_google_client(host.profile_dir())?
@@ -758,7 +782,7 @@ pub fn api_json(
     let mut refreshed_401 = false;
     loop {
         check_current(host)?;
-        let now = now_ms(&overrides);
+        let now = now_ms(overrides);
         if grant.needs_refresh(now) {
             grant = refresh_and_save(
                 host,
@@ -766,8 +790,9 @@ pub fn api_json(
                 purpose,
                 &key,
                 &grant,
+                None,
                 google_client.as_ref(),
-                &overrides,
+                overrides,
                 &check_current,
             )?;
         }
@@ -789,18 +814,25 @@ pub fn api_json(
                 purpose,
                 &key,
                 &grant,
+                Some(&grant.access_token),
                 google_client.as_ref(),
-                &overrides,
+                overrides,
                 &check_current,
             )?;
             continue;
         }
-        if resp.status == 401 || resp.status == 403 {
+        if resp.status == 401 {
+            return Err(
+                ApiError::new("needs_auth", "Sign in again to reconnect this feature.")
+                    .with_status(401),
+            );
+        }
+        if resp.status == 403 {
             return Err(ApiError::new(
                 "scope_missing",
                 "This feature does not have the required provider permissions.",
             )
-            .with_status(resp.status));
+            .with_status(403));
         }
         if resp.status == 404 {
             return Err(ApiError::new("not-found", "Provider resource not found.").with_status(404));
@@ -830,6 +862,21 @@ pub fn api_json(
     }
 }
 
+type OAuthRefreshLockMap = Mutex<HashMap<(String, String), Arc<Mutex<()>>>>;
+
+static OAUTH_REFRESH_LOCKS: LazyLock<OAuthRefreshLockMap> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn acquire_oauth_refresh_lock(account_id: &str, secret_key: &str) -> Arc<Mutex<()>> {
+    let mut map = OAUTH_REFRESH_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        map.entry((account_id.to_owned(), secret_key.to_owned()))
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refresh_and_save(
     host: &mut dyn SpokeHost,
@@ -837,10 +884,37 @@ fn refresh_and_save(
     purpose: &str,
     key: &str,
     grant: &StoredGrant,
+    failed_access_token: Option<&str>,
     google_client: Option<&(String, String)>,
     overrides: &TestLoopbackEndpoints,
     check_current: &impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
 ) -> Result<StoredGrant, ApiError> {
+    let lock = acquire_oauth_refresh_lock(&account.id, key);
+    let _refresh_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = now_ms(overrides);
+    let active_grant = match host.read_secret(key) {
+        Ok(Some(raw)) => match serde_json::from_str::<StoredGrant>(&raw) {
+            Ok(latest) => {
+                let already_fresh = match failed_access_token {
+                    Some(stale) => latest.access_token != stale && !latest.access_token.is_empty(),
+                    None => !latest.needs_refresh(now) && !latest.access_token.is_empty(),
+                };
+                if already_fresh {
+                    return Ok(latest);
+                }
+                latest
+            }
+            Err(_) => grant.clone(),
+        },
+        _ => grant.clone(),
+    };
+    if active_grant.refresh_token.is_empty() {
+        return Err(ApiError::new(
+            "needs_auth",
+            "Sign in again to reconnect this feature.",
+        ));
+    }
+
     let provider = account.provider();
     let token_url = if let Some(port) = overrides.token_port {
         format!("http://127.0.0.1:{port}/token")
@@ -852,7 +926,7 @@ fn refresh_and_save(
 
     let mut form_pairs: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
-        ("refresh_token", &grant.refresh_token),
+        ("refresh_token", &active_grant.refresh_token),
     ];
     if let Some((cid, csec)) = google_client {
         form_pairs.push(("client_id", cid));
@@ -861,8 +935,8 @@ fn refresh_and_save(
         }
     } else if provider == "microsoft" {
         form_pairs.push(("client_id", MICROSOFT_CLIENT_ID));
-        if !grant.granted_scopes.is_empty() {
-            form_pairs.push(("scope", &grant.granted_scopes));
+        if !active_grant.granted_scopes.is_empty() {
+            form_pairs.push(("scope", &active_grant.granted_scopes));
         }
     }
     let body = form_encode(&form_pairs);
@@ -888,7 +962,7 @@ fn refresh_and_save(
         return Err(
             ApiError::new("oauth", "Could not refresh OAuth access token.")
                 .with_status(resp.status)
-                .retryable(resp.status >= 500 || resp.status == 429),
+                .retryable(resp.status >= 500 || resp.status == 429 || resp.status == 408),
         );
     }
     let new_access = parsed["access_token"].as_str().unwrap_or("").to_owned();
@@ -901,29 +975,28 @@ fn refresh_and_save(
     let new_refresh = parsed["refresh_token"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .map_or_else(|| grant.refresh_token.clone(), ToOwned::to_owned);
+        .map_or_else(|| active_grant.refresh_token.clone(), ToOwned::to_owned);
     let expires_in = parsed["expires_in"].as_i64().unwrap_or(3600).max(1);
     let granted_scopes = parsed["scope"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .map_or_else(|| grant.granted_scopes.clone(), ToOwned::to_owned);
+        .map_or_else(|| active_grant.granted_scopes.clone(), ToOwned::to_owned);
     if !has_purpose_scopes(&granted_scopes, provider, purpose) {
         return Err(ApiError::new(
             "scope_missing",
             "The refreshed token is missing permissions. Enable this feature again.",
         ));
     }
-    let now = now_ms(overrides);
     let updated = StoredGrant {
         provider: provider.to_owned(),
-        purpose: grant.purpose.clone(),
+        purpose: active_grant.purpose.clone(),
         access_token: new_access,
         refresh_token: new_refresh,
         expires_at: now.saturating_add(expires_in.saturating_mul(1000)),
         expires_at_ms: now.saturating_add(expires_in.saturating_mul(1000)),
         granted_scopes,
-        requested_scopes: grant.requested_scopes.clone(),
-        google_client_id: grant.google_client_id.clone(),
+        requested_scopes: active_grant.requested_scopes.clone(),
+        google_client_id: active_grant.google_client_id.clone(),
     };
     let serialized = serde_json::to_string(&updated)
         .map_err(|_| ApiError::new("keychain", "Could not serialize refreshed OAuth grant."))?;
@@ -1010,6 +1083,46 @@ fn encode_base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    struct LocalRulesHost {
+        dir: std::path::PathBuf,
+        secrets: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    impl morrow_ipc_dispatcher::spoke::SpokeHost for LocalRulesHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> morrow_ipc_dispatcher::Window {
+            morrow_ipc_dispatcher::Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.secrets.lock().unwrap().get(account).cloned())
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets
+                .lock()
+                .unwrap()
+                .insert(account.to_owned(), secret_json.to_owned());
+            Ok(())
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            Ok(self.secrets.lock().unwrap().remove(account).is_some())
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn list_accounts(&self) -> Result<Value, String> {
+            Ok(Value::Array(Vec::new()))
+        }
+        fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn chunked_utf8_split_and_nofollow_oauth_file_guards() {
@@ -1038,5 +1151,220 @@ mod tests {
             assert!(load_google_client(Some(&dir)).is_err());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn api_json_distinguishes_401_needs_auth_from_403_scope_missing_and_single_flights_refresh() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-w2s1-rules-net-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api_mode = Arc::new(AtomicUsize::new(0)); // 0 => 401 always, 1 => 403, 2 => 200
+        let token_hits = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let api_mode_srv = Arc::clone(&api_mode);
+        let hits_srv = Arc::clone(&token_hits);
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut hdr_end = 0usize;
+                while let Ok(n) = tcp.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        hdr_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..hdr_end]);
+                let clen = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < hdr_end + clen {
+                    let Ok(n) = tcp.read(&mut tmp) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let req = String::from_utf8_lossy(&raw);
+                if req.starts_with("POST /token") {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    let body = r#"{"access_token":"ms-at-refreshed","refresh_token":"ms-rt-rotated","expires_in":3600,"scope":"MailboxSettings.ReadWrite Mail.Read offline_access"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tcp.write_all(resp.as_bytes());
+                } else {
+                    let (status, reason, body) = match api_mode_srv.load(Ordering::SeqCst) {
+                        0 => (401, "Unauthorized", r#"{"error":"unauthorized"}"#),
+                        1 => (403, "Forbidden", r#"{"error":"insufficientPermissions"}"#),
+                        _ => (200, "OK", r#"{"ok":true}"#),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tcp.write_all(resp.as_bytes());
+                }
+                let _ = tcp.flush();
+                let _ = tcp.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let account = AccountRow {
+            id: "acct-rules-net".to_owned(),
+            email: "u@contoso.test".to_owned(),
+            username: "u@contoso.test".to_owned(),
+            profile: "outlook".to_owned(),
+            auth_kind: "oauth2".to_owned(),
+            mail_transport: "imap".to_owned(),
+            imap_host: "127.0.0.1".to_owned(),
+            imap_port: 993,
+            imap_tls: true,
+            created_at: 1000,
+            gmail_generation: None,
+        };
+        let secrets = Arc::new(Mutex::new(HashMap::new()));
+        let key = "acct-rules-net:rules".to_owned();
+        let grant = StoredGrant {
+            provider: "microsoft".to_owned(),
+            purpose: "rules".to_owned(),
+            access_token: "ms-at-init".to_owned(),
+            refresh_token: "ms-rt-init".to_owned(),
+            expires_at: 9_999_999_999_999,
+            expires_at_ms: 9_999_999_999_999,
+            granted_scopes: "MailboxSettings.ReadWrite Mail.Read offline_access".to_owned(),
+            requested_scopes: "MailboxSettings.ReadWrite Mail.Read offline_access".to_owned(),
+            google_client_id: None,
+        };
+        secrets
+            .lock()
+            .unwrap()
+            .insert(key.clone(), serde_json::to_string(&grant).unwrap());
+        let mut host = LocalRulesHost {
+            dir: dir.clone(),
+            secrets: Arc::clone(&secrets),
+        };
+        let url = format!("http://127.0.0.1:{port}/v1.0/me/mailFolders");
+
+        let overrides = TestLoopbackEndpoints {
+            token_port: Some(port),
+            now_ms: Some(1_000_000),
+            ..Default::default()
+        };
+
+        // 1. 401 -> needs_auth (both POST and GET after 1x refresh retry)
+        api_mode.store(0, Ordering::SeqCst);
+        let err_post_401 = api_json_with_overrides(
+            &mut host,
+            &account,
+            "rules",
+            &url,
+            "POST",
+            Some(&Value::Null),
+            &overrides,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err_post_401.code, "needs_auth");
+        assert_eq!(err_post_401.status, 401);
+
+        let err_get_401 = api_json_with_overrides(
+            &mut host,
+            &account,
+            "rules",
+            &url,
+            "GET",
+            None,
+            &overrides,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err_get_401.code, "needs_auth");
+        assert_eq!(err_get_401.status, 401);
+
+        // 2. 403 -> scope_missing
+        api_mode.store(1, Ordering::SeqCst);
+        let err_403 = api_json_with_overrides(
+            &mut host,
+            &account,
+            "rules",
+            &url,
+            "GET",
+            None,
+            &overrides,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err_403.code, "scope_missing");
+        assert_eq!(err_403.status, 403);
+
+        // 3. 4 concurrent refresh_and_save calls single-flight through /token once
+        token_hits.store(0, Ordering::SeqCst);
+        let stale = StoredGrant {
+            access_token: "stale".to_owned(),
+            refresh_token: "ms-rt-init".to_owned(),
+            expires_at: 1,
+            expires_at_ms: 1,
+            ..grant.clone()
+        };
+        secrets
+            .lock()
+            .unwrap()
+            .insert(key.clone(), serde_json::to_string(&stale).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let d = dir.clone();
+            let s = Arc::clone(&secrets);
+            let k = key.clone();
+            let a = account.clone();
+            let g = stale.clone();
+            let ov = overrides.clone();
+            let br = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let mut h = LocalRulesHost { dir: d, secrets: s };
+                br.wait();
+                refresh_and_save(&mut h, &a, "rules", &k, &g, None, None, &ov, &|_| Ok(()))
+                    .unwrap()
+                    .access_token
+            }));
+        }
+        for t in threads {
+            assert_eq!(t.join().unwrap(), "ms-at-refreshed");
+        }
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

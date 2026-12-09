@@ -262,10 +262,12 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(2500))
+    conn.busy_timeout(Duration::from_millis(5_000))
         .map_err(|_| fail("mail_db", "Mailbox database busy policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(|_| fail("mail_db", "Mailbox database journal policy failed."))?;
     Ok(conn)
 }
 
@@ -472,6 +474,9 @@ pub struct FolderRecord {
     pub unread: i64,
     pub total: i64,
     pub uid_validity: i64,
+    pub uid_cursor: i64,
+    pub synced_at: Option<i64>,
+    pub initial_sync_done: bool,
 }
 
 pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRecord> {
@@ -487,13 +492,16 @@ pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRecord> {
         }
     };
     let sql = format!(
-        "SELECT path, {}, {}, {}, {}, {}, {} FROM folders WHERE account_id = ?1 ORDER BY path ASC",
+        "SELECT path, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM folders WHERE account_id = ?1 ORDER BY path ASC",
         col("name", "path"),
         col("well_known", "NULL"),
         col("provider_id", "NULL"),
         col("unread", "0"),
         col("total", "0"),
         col("uid_validity", "0"),
+        col("uid_cursor", "0"),
+        col("synced_at", "NULL"),
+        col("initial_sync_done", "1"),
     );
     let Ok(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
@@ -507,6 +515,9 @@ pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRecord> {
             unread: row.get::<_, i64>(4).unwrap_or(0),
             total: row.get::<_, i64>(5).unwrap_or(0),
             uid_validity: row.get::<_, i64>(6).unwrap_or(0),
+            uid_cursor: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+            synced_at: row.get::<_, Option<i64>>(8)?,
+            initial_sync_done: row.get::<_, Option<i64>>(9)?.unwrap_or(1) != 0,
         })
     })
     .ok()
@@ -832,6 +843,89 @@ pub fn upsert_account_and_folders(
     Ok(detached_drafts)
 }
 
+/// Reconciles the local `folders` table for an IMAP account against a live `LIST "" "*"`
+/// response, preserving cached `unread`/`total`/`uid_validity`/`synced_at`/`uid_cursor`
+/// on surviving folders while adding new folders and pruning deleted ones.
+pub fn reconcile_imap_folder_list(
+    db: &mut Connection,
+    account_id: &str,
+    delimiter: &str,
+    folders: &[FolderSpec],
+) -> Result<(), Value> {
+    if folders.is_empty() || !table_exists(db, "folders") {
+        return Ok(());
+    }
+    let mut deduped: Vec<&FolderSpec> = Vec::with_capacity(folders.len());
+    let mut server_paths: HashSet<&str> = HashSet::with_capacity(folders.len());
+    for spec in folders {
+        if !spec.0.is_empty() && server_paths.insert(spec.0.as_str()) {
+            deduped.push(spec);
+        }
+    }
+    if deduped.is_empty() {
+        return Ok(());
+    }
+    let acols = table_columns(db, "accounts");
+    let fcols = table_columns(db, "folders");
+    let tx = db.transaction().map_err(|_| {
+        fail(
+            "storage",
+            "Could not start folder reconciliation transaction.",
+        )
+    })?;
+    if !delimiter.is_empty() && acols.contains("delimiter") {
+        let _ = tx.execute(
+            "UPDATE accounts SET delimiter = ?1 WHERE id = ?2",
+            params![delimiter, account_id],
+        );
+    }
+    let existing_paths: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT path FROM folders WHERE account_id = ?1")
+            .map_err(|_| fail("storage", "Could not inspect existing folders."))?;
+        let rows: Vec<String> = stmt
+            .query_map([account_id], |r| r.get(0))
+            .map_err(|_| fail("storage", "Could not inspect existing folders."))?
+            .filter_map(Result::ok)
+            .collect();
+        rows
+    };
+    let existing_set: HashSet<String> = existing_paths.iter().cloned().collect();
+    for path in &existing_paths {
+        if !server_paths.contains(path.as_str()) {
+            let _ = tx.execute(
+                "DELETE FROM folders WHERE account_id = ?1 AND path = ?2",
+                params![account_id, path],
+            );
+        }
+    }
+    for (path, name, well_known, provider_id) in deduped {
+        if existing_set.contains(path.as_str()) {
+            let _ = tx.execute(
+                "UPDATE folders SET name = ?1, well_known = ?2 WHERE account_id = ?3 AND path = ?4",
+                params![name, well_known, account_id, path],
+            );
+        } else if fcols.contains("provider_id") {
+            tx.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![account_id, path, name, well_known, provider_id],
+            )
+            .map_err(|_| fail("storage", "Could not save reconciled folder."))?;
+        } else {
+            tx.execute(
+                "INSERT INTO folders (account_id, path, name, well_known)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![account_id, path, name, well_known],
+            )
+            .map_err(|_| fail("storage", "Could not save reconciled folder."))?;
+        }
+    }
+    tx.commit()
+        .map_err(|_| fail("storage", "Could not commit folder reconciliation."))?;
+    Ok(())
+}
+
 pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
     let mut blockers = 0i64;
     if table_exists(db, "mail_actions") {
@@ -929,8 +1023,7 @@ pub fn list_from_cache(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let is_all_mail = folder.as_ref().is_some_and(|f| {
-        f.well_known.as_deref() == Some("all")
-            || f.provider_id.as_deref() == Some("__gmail_all__")
+        f.well_known.as_deref() == Some("all") || f.provider_id.as_deref() == Some("__gmail_all__")
     });
 
     let mut extra_where = String::new();
@@ -990,11 +1083,14 @@ pub fn list_from_cache(
         }
     }
 
-    let count_sql =
-        format!("SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2{extra_where}");
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2{extra_where}"
+    );
     let total: i64 = if let Some(ref pid) = filter_label_param {
-        db.query_row(&count_sql, params![account_id, folder_id, pid], |r| r.get(0))
-            .unwrap_or(0)
+        db.query_row(&count_sql, params![account_id, folder_id, pid], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0)
     } else {
         db.query_row(&count_sql, params![account_id, folder_id], |r| r.get(0))
             .unwrap_or(0)
@@ -1004,6 +1100,16 @@ pub fn list_from_cache(
     } else {
         "NULL AS gmail_id"
     };
+    let has_att_expr = if mcols.contains("has_attachments") {
+        "COALESCE(has_attachments, 0)"
+    } else {
+        "0"
+    };
+    let att_json_expr = if mcols.contains("attachments_json") {
+        "COALESCE(attachments_json, '[]')"
+    } else {
+        "'[]'"
+    };
     let (limit_ph, offset_ph) = if filter_label_param.is_some() {
         ("?4", "?5")
     } else {
@@ -1011,7 +1117,8 @@ pub fn list_from_cache(
     };
     let sql = format!(
         "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                date_iso, unread, {has_body_expr}, thread_id, snippet, list_sort_ts, {gmail_id_expr}
+                date_iso, unread, {has_body_expr}, thread_id, snippet, list_sort_ts, {gmail_id_expr},
+                {has_att_expr}, {att_json_expr}
          FROM messages
          WHERE account_id = ?1 AND folder_path = ?2{extra_where}
          ORDER BY list_sort_ts DESC, id DESC
@@ -1035,6 +1142,11 @@ pub fn list_from_cache(
                 _ => from_raw,
             };
             let gid: Option<String> = row.get(13)?;
+            let has_att = row.get::<_, Option<i64>>(14)?.unwrap_or(0) != 0;
+            let att_raw = row
+                .get::<_, Option<String>>(15)?
+                .unwrap_or_else(|| "[]".to_owned());
+            let att_val: Value = serde_json::from_str(&att_raw).unwrap_or_else(|_| json!([]));
             Ok((
                 json!({
                     "id": row.get::<_, String>(0)?,
@@ -1045,6 +1157,8 @@ pub fn list_from_cache(
                     "date": row.get::<_, Option<String>>(7)?.unwrap_or_default(),
                     "unread": row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
                     "hasBody": row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
+                    "hasAttachments": has_att,
+                    "attachments": att_val,
                     "threadId": row.get::<_, Option<String>>(10)?,
                     "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
                     "listSortTs": row.get::<_, Option<i64>>(12)?.unwrap_or(0),
@@ -1071,14 +1185,12 @@ pub fn list_from_cache(
             if let (Some(ref mut lstmt), Some(gid)) =
                 (&mut label_stmt, gid_opt.filter(|s| !s.is_empty()))
             {
-                if let Ok(Some(raw)) = lstmt
+                if let Ok(Some(Some(raw_str))) = lstmt
                     .query_row(params![account_id, gid], |r| r.get::<_, Option<String>>(0))
                     .optional()
                 {
-                    if let Some(raw_str) = raw {
-                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_str) {
-                            item["labelIds"] = Value::Array(arr);
-                        }
+                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_str) {
+                        item["labelIds"] = Value::Array(arr);
                     }
                 }
             }
@@ -1086,12 +1198,264 @@ pub fn list_from_cache(
         }
     }
     let has_more = offset + (emails.len() as i64) < total;
+    let initial_sync_done = is_folder_initial_sync_done(db, account_id, folder_id);
     json!({
         "emails": emails,
         "total": total,
-        "initialSyncDone": true,
+        "initialSyncDone": initial_sync_done,
         "hasMoreInCache": has_more,
     })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailFolderSyncState {
+    #[serde(default)]
+    pub history_id: String,
+    #[serde(default)]
+    pub page_token: String,
+    #[serde(default)]
+    pub initial_sync_done: bool,
+    #[serde(default)]
+    pub horizon_days: Option<u32>,
+    #[serde(default)]
+    pub has_stored_horizon: bool,
+}
+
+impl GmailFolderSyncState {
+    pub fn stored_horizon(&self) -> Option<Option<u32>> {
+        self.has_stored_horizon.then_some(self.horizon_days)
+    }
+}
+
+pub fn ensure_messages_sync_columns(db: &Connection) {
+    if !table_exists(db, "messages") {
+        return;
+    }
+    let mut cols = table_columns(db, "messages");
+    for (col, def) in [
+        ("cc_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("in_reply_to", "TEXT"),
+        ("recipient_headers_json", "TEXT"),
+        ("is_draft", "INTEGER NOT NULL DEFAULT 0"),
+        ("draft_pending", "INTEGER NOT NULL DEFAULT 0"),
+        ("html_body", "TEXT"),
+        ("body_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("gmail_id", "TEXT"),
+    ] {
+        if !cols.contains(col)
+            && db
+                .execute(&format!("ALTER TABLE messages ADD COLUMN {col} {def}"), [])
+                .is_ok()
+        {
+            cols.insert(col.to_owned());
+        }
+    }
+
+    // One-time idempotent self-heal for v2.1.4 metadata-only poisoned cache rows.
+    if cols.contains("body_complete")
+        && cols.contains("html_body")
+        && cols.contains("recipient_headers_json")
+    {
+        let pending_guard = if cols.contains("draft_pending") {
+            "COALESCE(draft_pending, 0) = 0"
+        } else {
+            "1 = 1"
+        };
+        let heal_sql = format!(
+            "UPDATE messages SET body_complete = 0
+             WHERE {pending_guard}
+               AND COALESCE(body_complete, 0) = 1
+               AND html_body IS NULL
+               AND recipient_headers_json IS NULL"
+        );
+        let _ = db.execute(&heal_sql, []);
+    }
+
+    let index_defs: [(&[&str], &str); 6] = [
+        (
+            &["account_id", "folder_path", "list_sort_ts", "id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_sort ON messages(account_id, folder_path, list_sort_ts DESC, id DESC)",
+        ),
+        (
+            &["account_id", "folder_path", "list_sort_ts", "id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_folder_nocase_sort ON messages(account_id, folder_path COLLATE NOCASE, list_sort_ts DESC, id DESC)",
+        ),
+        (
+            &["list_sort_ts", "id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_global_sort ON messages(list_sort_ts DESC, id DESC)",
+        ),
+        (
+            &["account_id", "unread", "list_sort_ts", "id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_unread_sort ON messages(account_id, unread, list_sort_ts DESC, id DESC)",
+        ),
+        (
+            &["account_id", "gmail_id"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_gmail ON messages(account_id, gmail_id)",
+        ),
+        (
+            &["account_id", "folder_path", "uid", "uid_validity"],
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_uid ON messages(account_id, folder_path, uid, uid_validity)",
+        ),
+    ];
+    for (needed_cols, sql) in index_defs {
+        if needed_cols.iter().all(|c| cols.contains(*c)) {
+            let _ = db.execute(sql, []);
+        }
+    }
+}
+
+pub fn ensure_folder_sync_columns(db: &Connection) {
+    if !table_exists(db, "folders") {
+        return;
+    }
+    let cols = table_columns(db, "folders");
+    if !cols.contains("uid_cursor") {
+        let _ = db.execute(
+            "ALTER TABLE folders ADD COLUMN uid_cursor INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+    }
+    if !cols.contains("synced_at") {
+        let _ = db.execute("ALTER TABLE folders ADD COLUMN synced_at INTEGER", []);
+    }
+    if !cols.contains("initial_sync_done") {
+        let _ = db.execute(
+            "ALTER TABLE folders ADD COLUMN initial_sync_done INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+    }
+}
+
+pub fn ensure_gmail_sync_table(db: &Connection) {
+    let _ = db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gmail_sync (
+            account_id TEXT NOT NULL,
+            folder_path TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (account_id, folder_path)
+        )",
+    );
+}
+
+pub fn load_gmail_folder_sync_state(
+    db: &Connection,
+    account_id: &str,
+    folder_path: &str,
+) -> GmailFolderSyncState {
+    if !table_exists(db, "gmail_sync") {
+        return GmailFolderSyncState::default();
+    }
+    let cols = table_columns(db, "gmail_sync");
+    if cols.contains("folder_path") && cols.contains("state_json") {
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT state_json FROM gmail_sync WHERE account_id = ?1 AND folder_path = ?2 LIMIT 1",
+                params![account_id, folder_path],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(txt) = raw {
+            if let Ok(state) = serde_json::from_str::<GmailFolderSyncState>(&txt) {
+                return state;
+            }
+        }
+    } else if cols.contains("state_json") {
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT state_json FROM gmail_sync WHERE account_id = ?1 LIMIT 1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(txt) = raw {
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, GmailFolderSyncState>>(&txt) {
+                if let Some(state) = map.get(folder_path) {
+                    return state.clone();
+                }
+            }
+        }
+    }
+    GmailFolderSyncState::default()
+}
+
+pub fn save_gmail_folder_sync_state(
+    db: &Connection,
+    account_id: &str,
+    folder_path: &str,
+    state: &GmailFolderSyncState,
+    now: i64,
+) {
+    ensure_gmail_sync_table(db);
+    let cols = table_columns(db, "gmail_sync");
+    if cols.contains("folder_path") && cols.contains("state_json") {
+        let encoded = serde_json::to_string(state).unwrap_or_else(|_| "{}".into());
+        let _ = db.execute(
+            "INSERT INTO gmail_sync (account_id, folder_path, state_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, folder_path) DO UPDATE SET
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at",
+            params![account_id, folder_path, encoded, now],
+        );
+    } else if cols.contains("state_json") {
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT state_json FROM gmail_sync WHERE account_id = ?1 LIMIT 1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let mut map: BTreeMap<String, GmailFolderSyncState> = existing
+            .as_deref()
+            .and_then(|txt| serde_json::from_str(txt).ok())
+            .unwrap_or_default();
+        map.insert(folder_path.to_owned(), state.clone());
+        let encoded = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
+        let _ = db.execute(
+            "INSERT OR REPLACE INTO gmail_sync (account_id, state_json) VALUES (?1, ?2)",
+            params![account_id, encoded],
+        );
+    }
+}
+
+pub fn is_folder_initial_sync_done(db: &Connection, account_id: &str, folder_path: &str) -> bool {
+    if account_id.is_empty() || folder_path.is_empty() {
+        return true;
+    }
+    let is_gmail = account_by_id(db, account_id).is_some_and(|a| a.mail_transport == "gmail_api");
+    if is_gmail {
+        if table_exists(db, "gmail_sync") {
+            let st = load_gmail_folder_sync_state(db, account_id, folder_path);
+            if st.has_stored_horizon && !st.initial_sync_done {
+                return false;
+            }
+        }
+        return true;
+    }
+    if table_exists(db, "folders") {
+        let fcols = table_columns(db, "folders");
+        if fcols.contains("initial_sync_done") {
+            if let Ok(Some(done)) = db
+                .query_row(
+                    "SELECT COALESCE(initial_sync_done, 1) FROM folders WHERE account_id = ?1 AND path = ?2 LIMIT 1",
+                    params![account_id, folder_path],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            {
+                return done != 0;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -1103,75 +1467,232 @@ pub struct SyncedMessage<'a> {
     pub uid_validity: i64,
     pub thread_id: &'a str,
     pub rfc_message_id: Option<&'a str>,
+    pub in_reply_to: Option<&'a str>,
     pub subject: &'a str,
     pub snippet: &'a str,
     pub from_addr: &'a str,
     pub from_address: &'a str,
     pub from_display_name: &'a str,
     pub to_json: &'a str,
+    pub cc_json: &'a str,
+    pub recipient_headers_json: &'a str,
     pub date_iso: &'a str,
     pub list_sort_ts: i64,
     pub unread: bool,
+    pub is_draft: bool,
     pub text_body: Option<&'a str>,
+    pub html_body: Option<&'a str>,
+    pub has_attachments: bool,
+    pub attachments_json: Option<&'a str>,
+    pub body_complete: bool,
     pub gmail_id: Option<&'a str>,
 }
 
-const UPSERT_SYNCED_EXTENDED_SQL: &str = "INSERT OR REPLACE INTO messages (
-    id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
-    subject, snippet, from_addr, from_address, from_display_name, to_json,
-    date_iso, list_sort_ts, unread, text_body, body_complete, gmail_id
- ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18)";
-
-const UPSERT_SYNCED_LEGACY_SQL: &str = "INSERT OR REPLACE INTO messages (
-    id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
-    subject, snippet, from_addr, to_json, date_iso, list_sort_ts, unread, text_body
- ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
-
-fn execute_upsert_synced_stmt(
-    stmt: &mut rusqlite::Statement<'_>,
-    msg: &SyncedMessage<'_>,
-    extended: bool,
-) -> rusqlite::Result<usize> {
-    if extended {
-        stmt.execute(params![
-            msg.id,
-            msg.account_id,
-            msg.folder_path,
-            msg.uid,
-            msg.uid_validity,
-            msg.thread_id,
-            msg.rfc_message_id,
-            msg.subject,
-            msg.snippet,
-            msg.from_addr,
-            msg.from_address,
-            msg.from_display_name,
-            msg.to_json,
-            msg.date_iso,
-            msg.list_sort_ts,
-            i64::from(msg.unread),
-            msg.text_body,
-            msg.gmail_id,
-        ])
+fn normalized_recipient_headers_json(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "{\"replyTo\":[]}"
     } else {
-        stmt.execute(params![
-            msg.id,
-            msg.account_id,
-            msg.folder_path,
-            msg.uid,
-            msg.uid_validity,
-            msg.thread_id,
-            msg.rfc_message_id,
-            msg.subject,
-            msg.snippet,
-            msg.from_addr,
-            msg.to_json,
-            msg.date_iso,
-            msg.list_sort_ts,
-            i64::from(msg.unread),
-            msg.text_body,
-        ])
+        trimmed
     }
+}
+
+fn prepare_and_run_upsert<'a>(
+    conn: &Connection,
+    sql: &str,
+    msg: &SyncedMessage<'a>,
+    mcols: &HashSet<String>,
+) -> rusqlite::Result<usize> {
+    let att_json = msg.attachments_json.unwrap_or("[]");
+    let cc_json = if msg.cc_json.trim().is_empty() {
+        "[]"
+    } else {
+        msg.cc_json
+    };
+    let rh_json = normalized_recipient_headers_json(msg.recipient_headers_json);
+    let has_body = i64::from(
+        msg.text_body.is_some_and(|s| !s.is_empty())
+            || msg.html_body.is_some_and(|s| !s.is_empty()),
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        msg.id.to_owned().into(),
+        msg.account_id.to_owned().into(),
+        msg.folder_path.to_owned().into(),
+        msg.uid.into(),
+        msg.uid_validity.into(),
+        msg.thread_id.to_owned().into(),
+        msg.rfc_message_id.map(str::to_owned).into(),
+        msg.subject.to_owned().into(),
+        msg.snippet.to_owned().into(),
+        msg.from_addr.to_owned().into(),
+        msg.to_json.to_owned().into(),
+        msg.date_iso.to_owned().into(),
+        msg.list_sort_ts.into(),
+        i64::from(msg.unread).into(),
+        msg.text_body.map(str::to_owned).into(),
+    ];
+    if mcols.contains("from_address") {
+        values.push(msg.from_address.to_owned().into());
+    }
+    if mcols.contains("from_display_name") {
+        values.push(msg.from_display_name.to_owned().into());
+    }
+    if mcols.contains("cc_json") {
+        values.push(cc_json.to_owned().into());
+    }
+    if mcols.contains("in_reply_to") {
+        values.push(msg.in_reply_to.map(str::to_owned).into());
+    }
+    if mcols.contains("recipient_headers_json") {
+        values.push(rh_json.to_owned().into());
+    }
+    if mcols.contains("is_draft") {
+        values.push(i64::from(msg.is_draft).into());
+    }
+    if mcols.contains("html_body") {
+        values.push(msg.html_body.map(str::to_owned).into());
+    }
+    if mcols.contains("has_attachments") {
+        values.push(i64::from(msg.has_attachments).into());
+    }
+    if mcols.contains("attachments_json") {
+        values.push(att_json.to_owned().into());
+    }
+    if mcols.contains("body_complete") {
+        values.push(i64::from(msg.body_complete).into());
+    }
+    if mcols.contains("has_body") {
+        values.push(has_body.into());
+    }
+    if mcols.contains("gmail_id") {
+        values.push(msg.gmail_id.map(str::to_owned).into());
+    }
+    let mut stmt = conn.prepare_cached(sql)?;
+    stmt.execute(rusqlite::params_from_iter(values))
+}
+
+fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
+    let mut cols = vec![
+        "id",
+        "account_id",
+        "folder_path",
+        "uid",
+        "uid_validity",
+        "thread_id",
+        "rfc_message_id",
+        "subject",
+        "snippet",
+        "from_addr",
+        "to_json",
+        "date_iso",
+        "list_sort_ts",
+        "unread",
+        "text_body",
+    ];
+    for opt in [
+        "from_address",
+        "from_display_name",
+        "cc_json",
+        "in_reply_to",
+        "recipient_headers_json",
+        "is_draft",
+        "html_body",
+        "has_attachments",
+        "attachments_json",
+        "body_complete",
+        "has_body",
+        "gmail_id",
+    ] {
+        if mcols.contains(opt) {
+            cols.push(opt);
+        }
+    }
+    let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+    let has_complete = mcols.contains("body_complete");
+    let mut updates = vec![
+        "account_id = excluded.account_id".to_owned(),
+        "folder_path = excluded.folder_path".to_owned(),
+        "uid = excluded.uid".to_owned(),
+        "uid_validity = excluded.uid_validity".to_owned(),
+        "thread_id = excluded.thread_id".to_owned(),
+        "rfc_message_id = COALESCE(excluded.rfc_message_id, messages.rfc_message_id)".to_owned(),
+        "subject = excluded.subject".to_owned(),
+        "snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE messages.snippet END"
+            .to_owned(),
+        "from_addr = excluded.from_addr".to_owned(),
+        "to_json = excluded.to_json".to_owned(),
+        "date_iso = excluded.date_iso".to_owned(),
+        "list_sort_ts = excluded.list_sort_ts".to_owned(),
+        "unread = excluded.unread".to_owned(),
+        if has_complete {
+            "text_body = CASE WHEN COALESCE(messages.body_complete, 0) = 1 AND COALESCE(messages.text_body, '') != '' THEN messages.text_body ELSE COALESCE(NULLIF(excluded.text_body, ''), messages.text_body) END".to_owned()
+        } else {
+            "text_body = COALESCE(NULLIF(excluded.text_body, ''), messages.text_body)".to_owned()
+        },
+    ];
+    if mcols.contains("from_address") {
+        updates.push("from_address = excluded.from_address".to_owned());
+    }
+    if mcols.contains("from_display_name") {
+        updates.push("from_display_name = excluded.from_display_name".to_owned());
+    }
+    if mcols.contains("cc_json") {
+        updates.push("cc_json = excluded.cc_json".to_owned());
+    }
+    if mcols.contains("in_reply_to") {
+        updates
+            .push("in_reply_to = COALESCE(excluded.in_reply_to, messages.in_reply_to)".to_owned());
+    }
+    if mcols.contains("recipient_headers_json") {
+        updates.push(
+            "recipient_headers_json = COALESCE(NULLIF(excluded.recipient_headers_json, ''), messages.recipient_headers_json)".to_owned(),
+        );
+    }
+    if mcols.contains("is_draft") {
+        updates.push("is_draft = excluded.is_draft".to_owned());
+    }
+    if mcols.contains("html_body") {
+        updates.push(if has_complete {
+            "html_body = CASE WHEN COALESCE(messages.body_complete, 0) = 1 AND COALESCE(messages.html_body, '') != '' THEN messages.html_body ELSE COALESCE(excluded.html_body, messages.html_body) END".to_owned()
+        } else {
+            "html_body = COALESCE(excluded.html_body, messages.html_body)".to_owned()
+        });
+    }
+    if mcols.contains("has_attachments") {
+        updates.push(
+            "has_attachments = CASE WHEN excluded.has_attachments != 0 THEN 1 ELSE COALESCE(messages.has_attachments, 0) END".to_owned(),
+        );
+    }
+    if mcols.contains("attachments_json") {
+        updates.push(
+            "attachments_json = CASE WHEN excluded.attachments_json != '[]' AND excluded.attachments_json != '' THEN excluded.attachments_json ELSE COALESCE(messages.attachments_json, '[]') END".to_owned(),
+        );
+    }
+    if has_complete {
+        updates.push(
+            "body_complete = CASE WHEN COALESCE(messages.body_complete, 0) = 1 THEN 1 ELSE excluded.body_complete END".to_owned(),
+        );
+    }
+    if mcols.contains("has_body") {
+        updates.push(
+            "has_body = CASE WHEN COALESCE(messages.has_body, 0) != 0 THEN 1 ELSE excluded.has_body END".to_owned(),
+        );
+    }
+    if mcols.contains("gmail_id") {
+        updates.push("gmail_id = COALESCE(excluded.gmail_id, messages.gmail_id)".to_owned());
+    }
+    let pending_guard = if mcols.contains("draft_pending") {
+        " WHERE COALESCE(messages.draft_pending, 0) = 0"
+    } else {
+        ""
+    };
+    format!(
+        "INSERT INTO messages ({}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {}{}",
+        cols.join(", "),
+        placeholders.join(", "),
+        updates.join(", "),
+        pending_guard,
+    )
 }
 
 pub fn upsert_synced_message(db: &Connection, msg: &SyncedMessage<'_>) -> Result<(), Value> {
@@ -1179,16 +1700,8 @@ pub fn upsert_synced_message(db: &Connection, msg: &SyncedMessage<'_>) -> Result
         return Ok(());
     }
     let mcols = table_columns(db, "messages");
-    let extended = mcols.contains("gmail_id") && mcols.contains("body_complete");
-    let sql = if extended {
-        UPSERT_SYNCED_EXTENDED_SQL
-    } else {
-        UPSERT_SYNCED_LEGACY_SQL
-    };
-    let mut stmt = db
-        .prepare_cached(sql)
-        .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
-    execute_upsert_synced_stmt(&mut stmt, msg, extended)
+    let sql = build_compact_upsert_synced_sql(&mcols);
+    prepare_and_run_upsert(db, &sql, msg, &mcols)
         .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
     Ok(())
 }
@@ -1203,30 +1716,25 @@ pub fn upsert_synced_messages_batch(
         return Ok(0);
     }
     let mcols = table_columns(db, "messages");
-    let extended = mcols.contains("gmail_id") && mcols.contains("body_complete");
-    let sql = if extended {
-        UPSERT_SYNCED_EXTENDED_SQL
-    } else {
-        UPSERT_SYNCED_LEGACY_SQL
-    };
+    let sql = build_compact_upsert_synced_sql(&mcols);
     let tx = db
         .transaction()
         .map_err(|_| fail("mail_db", "Could not start sync transaction."))?;
-    {
-        let mut stmt = tx
-            .prepare_cached(sql)
-            .map_err(|_| fail("mail_db", "Could not prepare synced message upsert."))?;
-        for msg in msgs {
-            execute_upsert_synced_stmt(&mut stmt, msg, extended)
-                .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
-        }
+    for msg in msgs {
+        prepare_and_run_upsert(&tx, &sql, msg, &mcols)
+            .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
     }
     tx.commit()
         .map_err(|_| fail("mail_db", "Could not commit sync transaction."))?;
     Ok(msgs.len())
 }
 
-pub fn set_folder_provider_id(db: &Connection, account_id: &str, folder_path: &str, provider_id: &str) {
+pub fn set_folder_provider_id(
+    db: &Connection,
+    account_id: &str,
+    folder_path: &str,
+    provider_id: &str,
+) {
     if provider_id.trim().is_empty() || !table_exists(db, "folders") {
         return;
     }
@@ -1238,6 +1746,122 @@ pub fn set_folder_provider_id(db: &Connection, account_id: &str, folder_path: &s
         "UPDATE folders SET provider_id = ?1 WHERE account_id = ?2 AND path = ?3 AND (provider_id IS NULL OR trim(provider_id) = '')",
         params![provider_id, account_id, folder_path],
     );
+}
+
+#[derive(Debug, Default)]
+pub struct PendingMailActionGuards {
+    pub protected_read_ids: HashSet<String>,
+    pub protected_star_ids: HashSet<String>,
+    pub protected_move_ids: HashSet<String>,
+    pub protected_label_gmail_ids: HashSet<String>,
+    pub protected_move_gmail_ids: HashSet<String>,
+    pub suppressed_source_gids: HashSet<String>,
+    pub suppressed_source_uids: HashSet<(i64, i64)>,
+}
+
+impl PendingMailActionGuards {
+    pub fn is_suppressed_imap_source(&self, uid: i64, uid_validity: i64) -> bool {
+        if uid <= 0 {
+            return false;
+        }
+        self.suppressed_source_uids.contains(&(uid, uid_validity))
+            || self.suppressed_source_uids.contains(&(uid, 0))
+    }
+}
+
+pub fn load_pending_action_guards(
+    db: &Connection,
+    account_id: &str,
+    folder_id: &str,
+) -> PendingMailActionGuards {
+    let mut guards = PendingMailActionGuards::default();
+    if !table_exists(db, "mail_actions") {
+        return guards;
+    }
+    let has_gmail_id =
+        table_exists(db, "messages") && table_columns(db, "messages").contains("gmail_id");
+    let sql = if has_gmail_id {
+        "SELECT ma.message_id, ma.intent_json, ma.source_json, COALESCE(m.gmail_id, '')
+         FROM mail_actions ma
+         LEFT JOIN messages m ON m.id = ma.message_id
+         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing')"
+    } else {
+        "SELECT ma.message_id, ma.intent_json, ma.source_json, ''
+         FROM mail_actions ma
+         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing')"
+    };
+    let Ok(mut stmt) = db.prepare(sql) else {
+        return guards;
+    };
+    let Ok(rows) = stmt.query_map([account_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) else {
+        return guards;
+    };
+    for (msg_id, intent_raw, source_raw, gmail_id) in rows.flatten() {
+        let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
+        let source: Value = serde_json::from_str(&source_raw).unwrap_or(Value::Null);
+        let kind = intent.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !gmail_id.is_empty() {
+            guards.protected_label_gmail_ids.insert(gmail_id.clone());
+        }
+        match kind {
+            "read" => {
+                guards.protected_read_ids.insert(msg_id);
+            }
+            "star" => {
+                guards.protected_star_ids.insert(msg_id);
+            }
+            "remove" | "undo" => {
+                guards.protected_move_ids.insert(msg_id);
+                if !gmail_id.is_empty() {
+                    guards.protected_move_gmail_ids.insert(gmail_id.clone());
+                }
+                if source.get("folderPath").and_then(Value::as_str) == Some(folder_id) {
+                    let uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+                    let uv = source
+                        .get("uidValidity")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    if uid > 0 {
+                        guards.suppressed_source_uids.insert((uid, uv));
+                    }
+                    if !gmail_id.is_empty() {
+                        guards.suppressed_source_gids.insert(gmail_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    guards
+}
+
+pub(crate) fn delete_matching_ids_unless_protected(
+    tx: &Connection,
+    select_sql: &str,
+    params_slice: &[&dyn rusqlite::ToSql],
+    protected_ids: &HashSet<String>,
+) {
+    let Ok(mut stmt) = tx.prepare(select_sql) else {
+        return;
+    };
+    let ids: Vec<String> = stmt
+        .query_map(params_slice, |r| r.get::<_, String>(0))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|id| !protected_ids.contains(id))
+        .collect();
+    for id in ids {
+        let _ = tx.execute("DELETE FROM messages WHERE id = ?1", [id]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1256,6 +1880,7 @@ pub fn reconcile_gmail_folder_sync(
     if !table_exists(db, "messages") {
         return Ok(());
     }
+    ensure_messages_sync_columns(db);
     let mcols = table_columns(db, "messages");
     let has_gmail_id = mcols.contains("gmail_id");
     let has_pending = mcols.contains("draft_pending");
@@ -1270,10 +1895,14 @@ pub fn reconcile_gmail_folder_sync(
     let tx = db
         .transaction()
         .map_err(|_| fail("mail_db", "Could not start Gmail sync transaction."))?;
+    let guards = load_pending_action_guards(&tx, account_id, folder_id);
 
     if has_gmail_messages && !label_updates.is_empty() {
         let has_local_uid = gcols.contains("local_uid");
         for (gid, labels_json) in label_updates {
+            if guards.protected_label_gmail_ids.contains(gid) {
+                continue;
+            }
             let updated = tx
                 .execute(
                     "UPDATE gmail_messages SET labels_json = ?3 WHERE account_id = ?1 AND provider_id = ?2",
@@ -1303,37 +1932,13 @@ pub fn reconcile_gmail_folder_sync(
         }
     }
 
-    let sql = if extended {
-        UPSERT_SYNCED_EXTENDED_SQL
-    } else {
-        UPSERT_SYNCED_LEGACY_SQL
-    };
+    let insert_sql = build_compact_upsert_synced_sql(&mcols);
     {
-        let mut insert_stmt = tx
-            .prepare_cached(sql)
-            .map_err(|_| fail("mail_db", "Could not prepare synced message upsert."))?;
-        let mut update_stmt = if extended {
-            Some(
-                tx.prepare_cached(
-                    "UPDATE messages
-                     SET uid = ?1, uid_validity = ?2, thread_id = ?3,
-                         rfc_message_id = COALESCE(?4, rfc_message_id),
-                         subject = ?5, snippet = ?6, from_addr = ?7,
-                         from_address = ?8, from_display_name = ?9,
-                         to_json = ?10, date_iso = ?11, list_sort_ts = ?12,
-                         unread = ?13,
-                         text_body = COALESCE(NULLIF(text_body, ''), ?14),
-                         gmail_id = ?15
-                     WHERE id = ?16",
-                )
-                .map_err(|_| fail("mail_db", "Could not prepare synced message update."))?,
-            )
-        } else {
-            None
-        };
-
         for msg in msgs {
             let gid = msg.gmail_id.unwrap_or(msg.id);
+            if guards.suppressed_source_gids.contains(gid) {
+                continue;
+            }
             let existing_rows: Vec<(String, i64)> = if has_gmail_id {
                 let pending_expr = if has_pending {
                     "COALESCE(draft_pending, 0)"
@@ -1362,40 +1967,131 @@ pub fn reconcile_gmail_folder_sync(
 
             if let Some((kept_id, pending)) = existing_rows.first() {
                 for (dup_id, dup_pending) in existing_rows.iter().skip(1) {
-                    if *dup_pending == 0 {
+                    if *dup_pending == 0 && !guards.protected_move_ids.contains(dup_id) {
                         let _ = tx.execute("DELETE FROM messages WHERE id = ?1", [dup_id]);
                     }
                 }
                 if *pending != 0 {
                     continue;
                 }
-                if let Some(ref mut ustmt) = update_stmt {
-                    ustmt
-                        .execute(params![
-                            msg.uid,
-                            msg.uid_validity,
-                            msg.thread_id,
-                            msg.rfc_message_id,
-                            msg.subject,
-                            msg.snippet,
-                            msg.from_addr,
-                            msg.from_address,
-                            msg.from_display_name,
-                            msg.to_json,
-                            msg.date_iso,
-                            msg.list_sort_ts,
-                            i64::from(msg.unread),
-                            msg.text_body,
-                            msg.gmail_id,
-                            kept_id,
-                        ])
+                let keep_unread = guards.protected_read_ids.contains(kept_id);
+                if extended {
+                    let mut sets = vec![
+                        "uid = ?1".to_owned(),
+                        "uid_validity = ?2".to_owned(),
+                        "thread_id = ?3".to_owned(),
+                        "rfc_message_id = COALESCE(?4, rfc_message_id)".to_owned(),
+                        "subject = ?5".to_owned(),
+                        "snippet = ?6".to_owned(),
+                        "from_addr = ?7".to_owned(),
+                        "from_address = ?8".to_owned(),
+                        "from_display_name = ?9".to_owned(),
+                        "to_json = ?10".to_owned(),
+                        "date_iso = ?11".to_owned(),
+                        "list_sort_ts = ?12".to_owned(),
+                        "unread = CASE WHEN ?17 != 0 THEN unread ELSE ?13 END".to_owned(),
+                        "text_body = CASE WHEN COALESCE(body_complete, 0) = 1 AND COALESCE(text_body, '') != '' THEN text_body ELSE COALESCE(NULLIF(text_body, ''), ?14) END".to_owned(),
+                        "gmail_id = ?15".to_owned(),
+                    ];
+                    let mut vals: Vec<rusqlite::types::Value> = vec![
+                        msg.uid.into(),
+                        msg.uid_validity.into(),
+                        msg.thread_id.to_owned().into(),
+                        msg.rfc_message_id.map(str::to_owned).into(),
+                        msg.subject.to_owned().into(),
+                        msg.snippet.to_owned().into(),
+                        msg.from_addr.to_owned().into(),
+                        msg.from_address.to_owned().into(),
+                        msg.from_display_name.to_owned().into(),
+                        msg.to_json.to_owned().into(),
+                        msg.date_iso.to_owned().into(),
+                        msg.list_sort_ts.into(),
+                        i64::from(msg.unread).into(),
+                        msg.text_body.map(str::to_owned).into(),
+                        msg.gmail_id.map(str::to_owned).into(),
+                        kept_id.to_owned().into(),
+                        i64::from(keep_unread).into(),
+                    ];
+                    if mcols.contains("cc_json") {
+                        let p = vals.len() + 1;
+                        sets.push(format!("cc_json = ?{p}"));
+                        let cc_val = if msg.cc_json.trim().is_empty() {
+                            "[]"
+                        } else {
+                            msg.cc_json
+                        };
+                        vals.push(cc_val.to_owned().into());
+                    }
+                    if mcols.contains("in_reply_to") {
+                        let p = vals.len() + 1;
+                        sets.push(format!("in_reply_to = COALESCE(?{p}, in_reply_to)"));
+                        vals.push(msg.in_reply_to.map(str::to_owned).into());
+                    }
+                    if mcols.contains("recipient_headers_json") {
+                        let p = vals.len() + 1;
+                        sets.push(format!("recipient_headers_json = ?{p}"));
+                        vals.push(
+                            normalized_recipient_headers_json(msg.recipient_headers_json)
+                                .to_owned()
+                                .into(),
+                        );
+                    }
+                    if mcols.contains("is_draft") {
+                        let p = vals.len() + 1;
+                        sets.push(format!("is_draft = ?{p}"));
+                        vals.push(i64::from(msg.is_draft).into());
+                    }
+                    if mcols.contains("html_body") {
+                        let p = vals.len() + 1;
+                        sets.push(format!(
+                            "html_body = CASE WHEN COALESCE(body_complete, 0) = 1 AND COALESCE(html_body, '') != '' THEN html_body ELSE COALESCE(?{p}, html_body) END"
+                        ));
+                        vals.push(msg.html_body.map(str::to_owned).into());
+                    }
+                    if mcols.contains("body_complete") {
+                        let p = vals.len() + 1;
+                        sets.push(format!(
+                            "body_complete = CASE WHEN COALESCE(body_complete, 0) = 1 THEN 1 ELSE ?{p} END"
+                        ));
+                        vals.push(i64::from(msg.body_complete).into());
+                    }
+                    if mcols.contains("has_attachments") {
+                        let p = vals.len() + 1;
+                        sets.push(format!(
+                            "has_attachments = CASE WHEN ?{p} != 0 THEN 1 ELSE COALESCE(has_attachments, 0) END"
+                        ));
+                        vals.push(i64::from(msg.has_attachments).into());
+                    }
+                    if mcols.contains("attachments_json") {
+                        let p = vals.len() + 1;
+                        sets.push(format!(
+                            "attachments_json = CASE WHEN ?{p} != '[]' AND ?{p} != '' THEN ?{p} ELSE COALESCE(attachments_json, '[]') END"
+                        ));
+                        vals.push(msg.attachments_json.unwrap_or("[]").to_owned().into());
+                    }
+                    let update_sql =
+                        format!("UPDATE messages SET {} WHERE id = ?16", sets.join(", "));
+                    tx.execute(&update_sql, rusqlite::params_from_iter(vals))
                         .map_err(|_| fail("mail_db", "Could not update synced message."))?;
                 } else {
                     let mut owned_msg = msg.clone();
                     owned_msg.id = kept_id;
-                    execute_upsert_synced_stmt(&mut insert_stmt, &owned_msg, false)
+                    if keep_unread {
+                        if let Ok(cur_unread) = tx.query_row(
+                            "SELECT unread FROM messages WHERE id = ?1",
+                            [kept_id],
+                            |r| r.get::<_, i64>(0),
+                        ) {
+                            owned_msg.unread = cur_unread != 0;
+                        }
+                    }
+                    prepare_and_run_upsert(&tx, &insert_sql, &owned_msg, &mcols)
                         .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
                 }
+                continue;
+            }
+
+            if guards.protected_move_gmail_ids.contains(gid) {
                 continue;
             }
 
@@ -1421,7 +2117,7 @@ pub fn reconcile_gmail_folder_sync(
             }
             let mut owned_msg = msg.clone();
             owned_msg.id = &chosen_id;
-            execute_upsert_synced_stmt(&mut insert_stmt, &owned_msg, extended)
+            prepare_and_run_upsert(&tx, &insert_sql, &owned_msg, &mcols)
                 .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
         }
     }
@@ -1433,10 +2129,18 @@ pub fn reconcile_gmail_folder_sync(
             "1 = 1"
         };
         for gid in excluded_gids {
-            let del_sql = format!(
-                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND gmail_id = ?3 AND {not_pending}"
+            if guards.protected_move_gmail_ids.contains(gid) {
+                continue;
+            }
+            let sel_sql = format!(
+                "SELECT id FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND gmail_id = ?3 AND {not_pending}"
             );
-            let _ = tx.execute(&del_sql, params![account_id, folder_id, gid]);
+            delete_matching_ids_unless_protected(
+                &tx,
+                &sel_sql,
+                params![account_id, folder_id, gid],
+                &guards.protected_move_ids,
+            );
         }
         if complete_list {
             let stale_sql = format!(
@@ -1454,7 +2158,9 @@ pub fn reconcile_gmail_folder_sync(
                     })
                     .map_err(|_| fail("mail_db", "Could not scan stale synced rows."))?
                     .filter_map(Result::ok)
-                    .filter(|(_, gid)| !listed_gids.contains(gid))
+                    .filter(|(id, gid)| {
+                        !listed_gids.contains(gid) && !guards.protected_move_ids.contains(id)
+                    })
                     .map(|(id, _)| id)
                     .collect();
                 collected
@@ -1466,7 +2172,7 @@ pub fn reconcile_gmail_folder_sync(
         if has_gmail_messages {
             if is_all_mail {
                 let prune_sql = format!(
-                    "DELETE FROM messages
+                    "SELECT id FROM messages
                      WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
                        AND gmail_id IS NOT NULL AND gmail_id != ''
                        AND EXISTS (
@@ -1481,10 +2187,15 @@ pub fn reconcile_gmail_folder_sync(
                              )
                        )"
                 );
-                let _ = tx.execute(&prune_sql, params![account_id, folder_id]);
+                delete_matching_ids_unless_protected(
+                    &tx,
+                    &prune_sql,
+                    params![account_id, folder_id],
+                    &guards.protected_move_ids,
+                );
             } else if label_id == "TRASH" || label_id == "SPAM" {
                 let prune_sql = format!(
-                    "DELETE FROM messages
+                    "SELECT id FROM messages
                      WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
                        AND gmail_id IS NOT NULL AND gmail_id != ''
                        AND EXISTS (
@@ -1499,10 +2210,15 @@ pub fn reconcile_gmail_folder_sync(
                              )
                        )"
                 );
-                let _ = tx.execute(&prune_sql, params![account_id, folder_id, label_id]);
+                delete_matching_ids_unless_protected(
+                    &tx,
+                    &prune_sql,
+                    params![account_id, folder_id, label_id],
+                    &guards.protected_move_ids,
+                );
             } else {
                 let prune_sql = format!(
-                    "DELETE FROM messages
+                    "SELECT id FROM messages
                      WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
                        AND gmail_id IS NOT NULL AND gmail_id != ''
                        AND EXISTS (
@@ -1523,8 +2239,66 @@ pub fn reconcile_gmail_folder_sync(
                              )
                        )"
                 );
-                let _ = tx.execute(&prune_sql, params![account_id, folder_id, label_id]);
+                delete_matching_ids_unless_protected(
+                    &tx,
+                    &prune_sql,
+                    params![account_id, folder_id, label_id],
+                    &guards.protected_move_ids,
+                );
             }
+        }
+    }
+
+    if table_exists(&tx, "folders") {
+        let fcols = table_columns(&tx, "folders");
+        let has_is_draft = mcols.contains("is_draft");
+        let not_pending = if label_id == "DRAFT" {
+            if has_pending {
+                "COALESCE(draft_pending, 0) = 0"
+            } else {
+                "1 = 1"
+            }
+        } else {
+            match (has_pending, has_is_draft) {
+                (true, true) => "COALESCE(draft_pending, 0) = 0 AND COALESCE(is_draft, 0) = 0",
+                (true, false) => "COALESCE(draft_pending, 0) = 0",
+                (false, true) => "COALESCE(is_draft, 0) = 0",
+                (false, false) => "1 = 1",
+            }
+        };
+        let count_sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
+             FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}"
+        );
+        let (db_total, db_unread) = tx
+            .query_row(&count_sql, params![account_id, folder_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap_or((0, 0));
+        let mut fsets = Vec::new();
+        let mut fvals: Vec<rusqlite::types::Value> = Vec::new();
+        if fcols.contains("total") {
+            fvals.push(db_total.into());
+            fsets.push(format!("total = ?{}", fvals.len()));
+        }
+        if fcols.contains("unread") {
+            fvals.push(db_unread.into());
+            fsets.push(format!("unread = ?{}", fvals.len()));
+        }
+        if fcols.contains("synced_at") {
+            fvals.push(now_ms().into());
+            fsets.push(format!("synced_at = ?{}", fvals.len()));
+        }
+        if !fsets.is_empty() {
+            fvals.push(account_id.to_owned().into());
+            let acct_p = fvals.len();
+            fvals.push(folder_id.to_owned().into());
+            let fld_p = fvals.len();
+            let fsql = format!(
+                "UPDATE folders SET {} WHERE account_id = ?{acct_p} AND path = ?{fld_p}",
+                fsets.join(", ")
+            );
+            let _ = tx.execute(&fsql, rusqlite::params_from_iter(fvals));
         }
     }
 
@@ -1792,28 +2566,73 @@ pub fn cleanup_submitted_draft(
     if !table_exists(db, "messages") {
         return false;
     }
+    let cols = table_columns(db, "messages");
+    let col_or_null = |col: &str| {
+        if cols.contains(col) {
+            col.to_owned()
+        } else {
+            format!("NULL AS {col}")
+        }
+    };
+    let sql = format!(
+        "SELECT id, account_id, COALESCE(folder_path, ''), rfc_message_id,
+                COALESCE(thread_id, ''), in_reply_to, COALESCE(subject, ''),
+                COALESCE(from_addr, ''), {from_address}, {from_display_name},
+                COALESCE(to_json, '[]'), COALESCE(cc_json, '[]'), COALESCE(bcc_json, '[]'),
+                html_body, text_body, COALESCE(attachments_json, '[]'),
+                COALESCE(date_iso, ''), {disposition_json}
+         FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
+        from_address = col_or_null("from_address"),
+        from_display_name = col_or_null("from_display_name"),
+        disposition_json = col_or_null("disposition_json"),
+    );
     let row = db
-        .query_row(
-            "SELECT subject, COALESCE(html_body, ''), COALESCE(to_json, '[]'), COALESCE(cc_json, '[]'), COALESCE(bcc_json, '[]')
-             FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
-            params![did, account_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        )
+        .query_row(&sql, params![did, account_id], |r| {
+            let from_addr: String = r.get(7)?;
+            let from_address = r
+                .get::<_, Option<String>>(8)?
+                .unwrap_or_else(|| bare_address(&from_addr));
+            let from_display_name = r.get::<_, Option<String>>(9)?.unwrap_or_default();
+            let disposition_json = r.get::<_, Option<String>>(17)?;
+            let mut parts = vec![
+                json!(r.get::<_, String>(0)?),
+                json!(r.get::<_, String>(1)?),
+                json!(r.get::<_, String>(2)?),
+                json!(r.get::<_, Option<String>>(3)?),
+                json!(r.get::<_, String>(4)?),
+                json!(r.get::<_, Option<String>>(5)?),
+                json!(r.get::<_, String>(6)?),
+                json!(from_addr.clone()),
+                json!(r.get::<_, String>(10)?),
+                json!(r.get::<_, String>(11)?),
+                json!(r.get::<_, String>(12)?),
+                json!(r.get::<_, Option<String>>(13)?),
+                json!(r.get::<_, Option<String>>(14)?),
+                json!(r.get::<_, String>(15)?),
+                json!(r.get::<_, String>(16)?),
+            ];
+            if let Some(disp) = disposition_json.filter(|s| !s.is_empty()) {
+                parts.push(json!(disp));
+            }
+            if !from_display_name.is_empty() {
+                let addr = bare_address(&from_address);
+                let matches_cached = !addr.is_empty()
+                    && from_addr
+                        .strip_prefix(&from_display_name)
+                        .is_some_and(|tail| tail.to_lowercase() == format!(" <{addr}>"));
+                if !matches_cached {
+                    parts.push(json!(from_display_name));
+                }
+            }
+            Ok(parts)
+        })
         .optional()
         .ok()
         .flatten();
-    let Some((subj, html, to_j, cc_j, bcc_j)) = row else {
+    let Some(parts) = row else {
         return true;
     };
-    let candidate = sha256_hex(format!("{subj}\n{html}\n{to_j}\n{cc_j}\n{bcc_j}").as_bytes());
+    let candidate = sha256_hex(&serde_json::to_vec(&parts).unwrap_or_default());
     if candidate != rev && rev != sha256_hex(did.as_bytes()) {
         return false;
     }
@@ -1828,10 +2647,17 @@ pub struct SentMessageLocal<'a> {
     pub account_id: &'a str,
     pub rfc_message_id: &'a str,
     pub from_addr: &'a str,
+    pub from_display_name: &'a str,
     pub to_list: &'a [String],
+    pub cc_list: &'a [String],
+    pub bcc_list: &'a [String],
+    pub in_reply_to: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
     pub subject: &'a str,
     pub html_body: &'a str,
     pub text_body: &'a str,
+    pub has_attachments: bool,
+    pub attachments_json: &'a str,
     pub gmail_id: Option<&'a str>,
 }
 
@@ -1853,36 +2679,114 @@ pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -
     let now = now_ms();
     let date_iso = now_iso_utc(now);
     let to_json = serde_json::to_string(info.to_list).unwrap_or_else(|_| "[]".into());
-    let snippet: String = info.text_body.chars().take(160).collect();
+    let cc_json = serde_json::to_string(info.cc_list).unwrap_or_else(|_| "[]".into());
+    let bcc_json = serde_json::to_string(info.bcc_list).unwrap_or_else(|_| "[]".into());
+    let from_full = if info.from_display_name.is_empty() {
+        info.from_addr.to_owned()
+    } else {
+        format!("{} <{}>", info.from_display_name, info.from_addr)
+    };
+    let effective_thread = info
+        .thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&email_id);
+    let snippet_src = if info.text_body.trim().is_empty() {
+        info.html_body
+    } else {
+        info.text_body
+    };
+    let snippet: String = snippet_src.chars().take(160).collect();
+    let stored_text = if info.text_body.is_empty() {
+        info.html_body
+    } else {
+        info.text_body
+    };
     let msg = SyncedMessage {
         id: &email_id,
         account_id: info.account_id,
         folder_path: &sent_path,
         uid: 0,
         uid_validity: 0,
-        thread_id: &email_id,
+        thread_id: effective_thread,
         rfc_message_id: Some(info.rfc_message_id),
+        in_reply_to: info.in_reply_to,
         subject: info.subject,
         snippet: &snippet,
-        from_addr: info.from_addr,
+        from_addr: &from_full,
         from_address: info.from_addr,
-        from_display_name: "",
+        from_display_name: info.from_display_name,
         to_json: &to_json,
+        cc_json: &cc_json,
+        recipient_headers_json: "{\"replyTo\":[]}",
         date_iso: &date_iso,
         list_sort_ts: now,
         unread: false,
-        text_body: Some(if info.text_body.is_empty() {
-            info.html_body
+        is_draft: false,
+        text_body: Some(stored_text),
+        html_body: (!info.html_body.is_empty()).then_some(info.html_body),
+        has_attachments: info.has_attachments,
+        attachments_json: Some(if info.attachments_json.is_empty() {
+            "[]"
         } else {
-            info.text_body
+            info.attachments_json
         }),
+        body_complete: true,
         gmail_id: info.gmail_id,
     };
-    if upsert_synced_message(db, &msg).is_ok() {
-        Some(email_id)
-    } else {
-        None
+    if upsert_synced_message(db, &msg).is_err() {
+        return None;
     }
+    let mcols = table_columns(db, "messages");
+    if mcols.contains("html_body") {
+        let html_val = (!info.html_body.is_empty()).then_some(info.html_body);
+        let _ = db.execute(
+            "UPDATE messages SET html_body = ?1 WHERE id = ?2",
+            params![html_val, email_id],
+        );
+    }
+    if mcols.contains("has_attachments") {
+        let _ = db.execute(
+            "UPDATE messages SET has_attachments = ?1 WHERE id = ?2",
+            params![i64::from(info.has_attachments), email_id],
+        );
+    }
+    if mcols.contains("attachments_json") {
+        let att_json = if info.attachments_json.is_empty() {
+            "[]"
+        } else {
+            info.attachments_json
+        };
+        let _ = db.execute(
+            "UPDATE messages SET attachments_json = ?1 WHERE id = ?2",
+            params![att_json, email_id],
+        );
+    }
+    if mcols.contains("cc_json") {
+        let _ = db.execute(
+            "UPDATE messages SET cc_json = ?1 WHERE id = ?2",
+            params![cc_json, email_id],
+        );
+    }
+    if mcols.contains("bcc_json") {
+        let _ = db.execute(
+            "UPDATE messages SET bcc_json = ?1 WHERE id = ?2",
+            params![bcc_json, email_id],
+        );
+    }
+    if mcols.contains("in_reply_to") && info.in_reply_to.is_some() {
+        let _ = db.execute(
+            "UPDATE messages SET in_reply_to = ?1 WHERE id = ?2",
+            params![info.in_reply_to, email_id],
+        );
+    }
+    if mcols.contains("has_body") {
+        let _ = db.execute(
+            "UPDATE messages SET has_body = 1 WHERE id = ?1",
+            [&email_id],
+        );
+    }
+    Some(email_id)
 }
 
 #[cfg(test)]
@@ -1968,7 +2872,11 @@ mod tests {
         let timeout_ms: i64 = db
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(timeout_ms, 2500);
+        assert_eq!(timeout_ms, 5_000);
+        let journal_mode: String = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert!(journal_mode.eq_ignore_ascii_case("delete"));
 
         assert_eq!(upsert_synced_messages_batch(&mut db, &[]).unwrap(), 0);
 
@@ -1992,16 +2900,24 @@ mod tests {
                 uid_validity: 1,
                 thread_id: gid,
                 rfc_message_id: None,
+                in_reply_to: None,
                 subject: subj,
                 snippet: "snippet",
                 from_addr: "Sender <sender@example.test>",
                 from_address: "sender@example.test",
                 from_display_name: "",
                 to_json: "[]",
+                cc_json: "[]",
+                recipient_headers_json: "{\"replyTo\":[]}",
                 date_iso: "2026-12-07T00:00:00.000Z",
                 list_sort_ts: *ts,
                 unread: true,
+                is_draft: false,
                 text_body: Some("snippet"),
+                html_body: None,
+                has_attachments: false,
+                attachments_json: None,
+                body_complete: true,
                 gmail_id: Some(gid),
             })
             .collect();
@@ -2013,5 +2929,271 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_submitted_draft_matches_15_field_revision_and_legacy_fallback() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                rfc_message_id TEXT, thread_id TEXT NOT NULL, in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                bcc_json TEXT NOT NULL DEFAULT '[]', html_body TEXT, text_body TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                disposition_json TEXT, is_draft INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES (
+                'd-1', 'acct-1', 'Drafts', '<msg@example.test>', 'thr-1', '<parent@example.test>',
+                'Subj', 'owner@example.test', 'owner@example.test', 'Alias Name',
+                '[\"to@example.test\"]', '[]', '[]', '<p>Body</p>', 'Body',
+                '[{\"id\":\"b1\"}]', '2026-12-09T00:00:00Z', '{\"kind\":\"reply\"}', 1
+            )",
+            [],
+        )
+        .unwrap();
+
+        let wrong_rev = "0".repeat(64);
+        assert!(!cleanup_submitted_draft(
+            &db,
+            "acct-1",
+            Some("d-1"),
+            Some(&wrong_rev)
+        ));
+        let legacy_rev = sha256_hex(b"d-1");
+        assert!(cleanup_submitted_draft(
+            &db,
+            "acct-1",
+            Some("d-1"),
+            Some(&legacy_rev)
+        ));
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn ensure_messages_sync_columns_creates_indexes_and_heals_v214_cache_idempotently() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0,
+                uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '',
+                rfc_message_id TEXT,
+                subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                to_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0,
+                text_body TEXT,
+                html_body TEXT,
+                body_complete INTEGER NOT NULL DEFAULT 1,
+                gmail_id TEXT
+            );
+            INSERT INTO messages (id, account_id, folder_path, list_sort_ts, text_body, html_body, body_complete, gmail_id)
+            VALUES
+                ('poisoned-v214', 'acct-1', 'INBOX', 100, 'snippet only', NULL, 1, 'gm-p'),
+                ('already-html', 'acct-1', 'INBOX', 101, 'full text', '<p>full</p>', 1, 'gm-h');",
+        )
+        .unwrap();
+
+        ensure_messages_sync_columns(&db);
+        // Mark a local pending draft and a plain-text message that already has recipient_headers_json
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, list_sort_ts, text_body, html_body, body_complete, draft_pending, is_draft, recipient_headers_json)
+             VALUES
+                ('local-draft', 'acct-1', 'Drafts', 102, 'draft', NULL, 1, 1, 1, NULL),
+                ('plain-with-rh', 'acct-1', 'INBOX', 103, 'plain', NULL, 1, 0, 0, '{\"replyTo\":[]}')",
+            [],
+        )
+        .unwrap();
+
+        // Re-run idempotently
+        ensure_messages_sync_columns(&db);
+
+        let poisoned_complete: i64 = db
+            .query_row(
+                "SELECT body_complete FROM messages WHERE id = 'poisoned-v214'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let html_complete: i64 = db
+            .query_row(
+                "SELECT body_complete FROM messages WHERE id = 'already-html'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let draft_complete: i64 = db
+            .query_row(
+                "SELECT body_complete FROM messages WHERE id = 'local-draft'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let plain_complete: i64 = db
+            .query_row(
+                "SELECT body_complete FROM messages WHERE id = 'plain-with-rh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(poisoned_complete, 0, "v2.1.4 poisoned row must reset to 0");
+        assert_eq!(html_complete, 1);
+        assert_eq!(draft_complete, 1, "draft_pending=1 must not be touched");
+        assert_eq!(
+            plain_complete, 1,
+            "row with recipient_headers_json must not be reset"
+        );
+
+        let indexes: HashSet<String> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages'",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        };
+        for expected in [
+            "idx_messages_account_folder_sort",
+            "idx_messages_folder_nocase_sort",
+            "idx_messages_global_sort",
+            "idx_messages_account_unread_sort",
+            "idx_messages_account_gmail",
+            "idx_messages_account_folder_uid",
+        ] {
+            assert!(
+                indexes.contains(expected),
+                "missing index {expected}: {indexes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upsert_synced_message_on_conflict_preserves_starred_draft_pending_and_complete_body() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0,
+                uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '',
+                rfc_message_id TEXT,
+                in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT,
+                from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]',
+                recipient_headers_json TEXT,
+                date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0,
+                starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0,
+                draft_pending INTEGER NOT NULL DEFAULT 0,
+                html_body TEXT,
+                text_body TEXT,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                body_complete INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER,
+                gmail_id TEXT
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, unread, starred, html_body, text_body, body_complete, has_body, gmail_id)
+             VALUES ('m-1', 'acct-1', 'INBOX', 1, 1, 't1', 'Orig', 'snip', 'a@ex', '[]', '2026-12-09T00:00:00Z', 100, 0, 1, '<p>Full HTML</p>', 'Full text', 1, 1, 'gm-1'),
+                    ('d-pend', 'acct-1', 'Drafts', 2, 1, 't2', 'Local Edited Draft', 'local', 'a@ex', '[]', '2026-12-09T00:00:00Z', 200, 0, 0, '<p>Local Edit</p>', 'Local Edit', 1, 1, 'gm-d')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE messages SET is_draft = 1, draft_pending = 1 WHERE id = 'd-pend'",
+            [],
+        )
+        .unwrap();
+
+        let msg_update = SyncedMessage {
+            id: "m-1",
+            account_id: "acct-1",
+            folder_path: "INBOX",
+            uid: 1,
+            uid_validity: 1,
+            thread_id: "t1",
+            rfc_message_id: Some("<m1@ex>"),
+            in_reply_to: Some("<parent@ex>"),
+            subject: "Updated Subj",
+            snippet: "snip",
+            from_addr: "a@ex",
+            from_address: "a@ex",
+            from_display_name: "",
+            to_json: "[\"to@ex\"]",
+            cc_json: "[\"cc@ex\"]",
+            recipient_headers_json: "{\"replyTo\":[{\"address\":\"rt@ex\",\"name\":\"\"}]}",
+            date_iso: "2026-12-09T00:00:00Z",
+            list_sort_ts: 100,
+            unread: false,
+            is_draft: false,
+            text_body: Some("snip"),
+            html_body: None,
+            has_attachments: false,
+            attachments_json: None,
+            body_complete: false,
+            gmail_id: Some("gm-1"),
+        };
+        upsert_synced_message(&db, &msg_update).unwrap();
+
+        let (starred, html, rh, cc, irt): (i64, Option<String>, Option<String>, String, Option<String>) = db
+            .query_row(
+                "SELECT starred, html_body, recipient_headers_json, cc_json, in_reply_to FROM messages WHERE id = 'm-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(starred, 1, "ON CONFLICT DO UPDATE must preserve starred");
+        assert_eq!(html.as_deref(), Some("<p>Full HTML</p>"));
+        assert!(rh.unwrap().contains("rt@ex"));
+        assert_eq!(cc, "[\"cc@ex\"]");
+        assert_eq!(irt.as_deref(), Some("<parent@ex>"));
+
+        let draft_overwrite = SyncedMessage {
+            id: "d-pend",
+            subject: "Remote Stale Draft",
+            text_body: Some("Remote"),
+            is_draft: true,
+            ..msg_update
+        };
+        upsert_synced_message(&db, &draft_overwrite).unwrap();
+        let (d_subj, d_html): (String, Option<String>) = db
+            .query_row(
+                "SELECT subject, html_body FROM messages WHERE id = 'd-pend'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(d_subj, "Local Edited Draft");
+        assert_eq!(d_html.as_deref(), Some("<p>Local Edit</p>"));
     }
 }

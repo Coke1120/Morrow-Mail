@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -55,15 +56,17 @@ function exeSuffix() {
 }
 
 function buildArtifacts() {
-  const cargo = process.env.CARGO || "cargo";
   const specs = [
-    ["rust/morrow-mcp-native/Cargo.toml", ["--release"]],
-    ["rust/bot-mcp-parity/Cargo.toml", ["--example", "clean_host_bridge"]],
-    ["rust/startup-upgrade-fixture/Cargo.toml", ["--example", "legacy_cutover"]],
-    ["rust/updater-policy/Cargo.toml", ["--example", "execution_e2e"]],
+    ["rust/morrow-mcp-native", ["--release"]],
+    ["rust/bot-mcp-parity", ["--example", "clean_host_bridge"]],
+    ["rust/startup-upgrade-fixture", ["--example", "legacy_cutover"]],
+    ["rust/updater-policy", ["--example", "execution_e2e"]],
   ];
-  for (const [manifestRel, extra] of specs) {
-    const res = spawnCargo(["build", "--locked", "--manifest-path", path.join(root, manifestRel), ...extra], {
+  const targetDirs = {};
+  for (const [crateRel, extra] of specs) {
+    const targetDir = resolveTargetDir(root, crateRel);
+    targetDirs[crateRel] = targetDir;
+    const res = spawnCargo(["build", "--locked", "--manifest-path", path.join(root, crateRel, "Cargo.toml"), "--target-dir", targetDir, ...extra], {
       cwd: root,
       stdio: "inherit",
     });
@@ -72,10 +75,10 @@ function buildArtifacts() {
   }
   const suffix = exeSuffix();
   return {
-    mcpNative: path.join(root, "rust/morrow-mcp-native/target/release", `morrow-mcp-native${suffix}`),
-    bridge: path.join(root, "rust/bot-mcp-parity/target/debug/examples", `clean_host_bridge${suffix}`),
-    legacyCutover: path.join(root, "rust/startup-upgrade-fixture/target/debug/examples", `legacy_cutover${suffix}`),
-    updaterExec: path.join(root, "rust/updater-policy/target/debug/examples", `execution_e2e${suffix}`),
+    mcpNative: path.join(targetDirs["rust/morrow-mcp-native"], "release", `morrow-mcp-native${suffix}`),
+    bridge: path.join(targetDirs["rust/bot-mcp-parity"], "debug/examples", `clean_host_bridge${suffix}`),
+    legacyCutover: path.join(targetDirs["rust/startup-upgrade-fixture"], "debug/examples", `legacy_cutover${suffix}`),
+    updaterExec: path.join(targetDirs["rust/updater-policy"], "debug/examples", `execution_e2e${suffix}`),
   };
 }
 
