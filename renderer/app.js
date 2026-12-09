@@ -4656,8 +4656,17 @@ function wireMailView() {
   control.dataset.wired = "1";
   const items = [...menu.querySelectorAll("[data-mail-view]")];
   const open = (last = false) => {
+    menu.classList.remove("mail-view-menu--align-left");
     menu.hidden = false;
     opener.setAttribute("aria-expanded", "true");
+    if (typeof opener.getBoundingClientRect === "function" && typeof menu.getBoundingClientRect === "function") {
+      const openerRect = opener.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const railRight = document.querySelector(".rail")?.getBoundingClientRect().right || 0;
+      if (openerRect.right - menuRect.width < Math.max(8, railRight + 8)) {
+        menu.classList.add("mail-view-menu--align-left");
+      }
+    }
     (last ? items[items.length - 1] : items.find(item => item.getAttribute("aria-checked") === "true") || items[0]).focus();
   };
   opener.addEventListener("click", () => { if (menu.hidden) open(); else closeMailViewMenu(); });
@@ -11414,10 +11423,13 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   window.morrowReaderLinks?.clear();
   pane.replaceChildren();
   syncAttachmentPreview(email);
-  if (readerHistory && !isReaderWindow() && !state.outbox) {
-    window.morrowReaderNavigation.renderHistory(pane, readerHistory, navigateReaderHistory);
-  }
+  const paintReaderHistory = () => {
+    if (readerHistory && !isReaderWindow() && !state.outbox) {
+      window.morrowReaderNavigation.renderHistory(pane, readerHistory, navigateReaderHistory);
+    }
+  };
   if (!email) {
+    paintReaderHistory();
     resetThreadStrip();
     const wrap = document.createElement("div");
     wrap.className = "empty-read";
@@ -11450,6 +11462,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     return;
   }
   if (email.bodyError) {
+    paintReaderHistory();
     const heading = document.createElement("h2");
     heading.textContent = email.subject || "(no subject)";
     const error = document.createElement("p");
@@ -11470,6 +11483,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     return;
   }
   renderActions(pane, email);
+  paintReaderHistory();
   renderSuggestions(pane, email);
   renderMessageSummary(pane, email);
   appendReaderClose(pane);

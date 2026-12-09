@@ -1778,6 +1778,33 @@ assert.ok(html.indexOf('id="rail-brain"') < html.indexOf('id="settings-open"'));
 assert.ok(registered.has("host:getDebugLog") && registered.has("mail:getSyncStatus"));
 assert.ok(appJs.includes("host:getDebugLog") && appJs.includes("mail:getSyncStatus"));
 assert.ok(css.includes('html[data-nav="collapsed"]') && css.includes(".sync-detail"));
+assert.ok(html.indexOf('id="side-mail"') < html.indexOf('id="compose-open"') && html.indexOf('id="compose-open"') < html.indexOf('id="scheduled-open"'));
+assert.ok(html.indexOf('id="list-head"') < html.indexOf('id="mail-view-control"') && html.indexOf('id="mail-view-control"') < html.indexOf('id="message-list"'));
+assert.ok(css.includes('.workspace[data-view="mail"] > header'));
+assert.ok(!fs.readFileSync(path.join(root, "renderer/compact-mail.js"), "utf8").includes("innerHTML"));
+assert.ok(!fs.readFileSync(path.join(root, "renderer/reader-navigation.js"), "utf8").includes("innerHTML"));
+{
+  const navDom = new (require("jsdom").JSDOM)('<article id="reader"><div class="reader-actions"><button type="button" data-action="reply">Reply</button></div></article>');
+  const navCtx = { window: navDom.window, document: navDom.window.document, module: { exports: {} } };
+  require("node:vm").runInNewContext(fs.readFileSync(path.join(root, "renderer/reader-navigation.js"), "utf8"), navCtx);
+  const navApi = navCtx.module.exports;
+  const hist = navApi.history();
+  hist.record({ accountId: "a", id: "1" });
+  hist.record({ accountId: "a", id: "2" });
+  const pane = navDom.window.document.getElementById("reader");
+  navApi.renderHistory(pane, hist, () => {});
+  const bar = pane.querySelector(":scope > .reader-actions");
+  assert.strictEqual(pane.querySelector(":scope > .reader-navigation"), null);
+  assert.strictEqual(bar.firstElementChild.className, "reader-history-nav");
+  const backBtn = bar.querySelector('[data-action="reader-back"]');
+  const fwdBtn = bar.querySelector('[data-action="reader-forward"]');
+  assert.strictEqual(backBtn.getAttribute("aria-label"), "Back");
+  assert.strictEqual(backBtn.title, "Back");
+  assert.strictEqual(backBtn.disabled, false);
+  assert.strictEqual(fwdBtn.getAttribute("aria-label"), "Forward");
+  assert.strictEqual(fwdBtn.title, "Forward");
+  assert.strictEqual(fwdBtn.disabled, true);
+}
 assert.ok(parityDoc.includes("host:getDebugLog") && independentDoc.includes("mail:getSyncStatus"));
 for (const name of ["mail:deleteScheduled", "mail:unschedule", "mail:cancelScheduleSend"]) {
   assert.ok(!appJs.includes(name), `renderer calls ${name}`);

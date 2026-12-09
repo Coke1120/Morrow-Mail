@@ -70,18 +70,43 @@
     return node;
   }
 
+  function historyIcon(direction) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "14");
+    svg.setAttribute("height", "14");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    line.setAttribute("d", direction < 0 ? "M19 12H5" : "M5 12h14");
+    const arrow = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    arrow.setAttribute("points", direction < 0 ? "12 19 5 12 12 5" : "12 5 19 12 12 19");
+    svg.append(line, arrow);
+    return svg;
+  }
+
   function renderHistory(pane, history, go) {
     if (!history.target(-1) && !history.target(1)) return;
+    const bar = pane.querySelector(":scope > .reader-actions");
     const nav = document.createElement("div");
-    nav.className = "reader-navigation";
+    nav.className = bar ? "reader-history-nav" : "reader-navigation";
     nav.setAttribute("role", "navigation");
     nav.setAttribute("aria-label", "Message history");
     for (const [direction, action, label] of [[-1, "reader-back", "Back"], [1, "reader-forward", "Forward"]]) {
-      const control = button(action, label, () => go(direction));
+      const control = button(action, "", () => go(direction));
+      control.classList.add("reader-history-btn");
+      control.setAttribute("aria-label", label);
+      control.title = label;
+      control.appendChild(historyIcon(direction));
       control.disabled = !history.target(direction);
       nav.appendChild(control);
     }
-    pane.appendChild(nav);
+    if (bar) bar.prepend(nav);
+    else pane.appendChild(nav);
   }
 
   function renderConversation(pane, { email, rows, lookup, jump, current, returning, shownDate }) {
