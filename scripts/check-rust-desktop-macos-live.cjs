@@ -189,6 +189,21 @@ async function checkMacOsPreload() {
   assert.equal(legacySetupDoc.window.aiSetup, undefined);
   assert.equal(legacySetupDoc.window.morrow, undefined);
   assert.equal(legacySetupDoc.window.receiptPdf, undefined);
+
+  // Verify secondary window.close() override applies strictly to ?role=reader and ?role=translate.
+  for (const role of ["reader", "translate"]) {
+    const secDoc = loadMacOsPreload(`morrow://local/renderer/index.html?role=${role}`);
+    assert.equal(typeof secDoc.window.close, "function", `Expected window.close override on ?role=${role}`);
+    secDoc.window.close();
+    await Promise.resolve();
+    assert.ok(
+      secDoc.calls.some(c => c.operation === "invoke" && c.channel === "host:closeSecondaryWindow"),
+      `?role=${role} window.close() did not invoke host:closeSecondaryWindow`,
+    );
+  }
+  const composeDoc = loadMacOsPreload("morrow://local/renderer/index.html?role=compose");
+  assert.equal(composeDoc.window.close, undefined, "?role=compose must not install secondary window.close override");
+  assert.equal(window.close, undefined, "Main window must not install secondary window.close override");
 }
 
 async function main() {
@@ -239,13 +254,32 @@ try {
   assert.equal(shellState.width, 860);
   assert.equal(shellState.height, 560);
 
-  // Verify Z2-03: killing morrow-desktop-macos (SIGTERM -> stdin EOF) exits morrow-webview with zero orphan GUI process.
+  // Verify Z2-03 + W1-B single-instance lock & persistent WKWebsiteDataStore in isolated HOME:
+  // killing morrow-desktop-macos (SIGTERM -> stdin EOF) exits morrow-webview with zero orphan GUI process.
   const z203Profile = fs.mkdtempSync(path.join(tempRoot, "morrow-dev-profile-z203-"));
+  const z203Home = fs.mkdtempSync(path.join(tempRoot, "morrow-z203-home-"));
+  const canonicalZ203 = fs.realpathSync.native(z203Profile);
+  const storeDigest = createHash("sha256")
+    .update("morrow-mail-wkwebsitedatastore-v1:")
+    .update(canonicalZ203)
+    .digest();
+  storeDigest[6] = (storeDigest[6] & 0x0f) | 0x50;
+  storeDigest[8] = (storeDigest[8] & 0x3f) | 0x80;
+  const expectedStoreHex = storeDigest.subarray(0, 16).toString("hex");
+  const expectedStoreUuid = [
+    expectedStoreHex.slice(0, 8),
+    expectedStoreHex.slice(8, 12),
+    expectedStoreHex.slice(12, 16),
+    expectedStoreHex.slice(16, 20),
+    expectedStoreHex.slice(20, 32),
+  ].join("-");
   try {
+    const z203Env = { ...env, HOME: z203Home, MORROW_MAIL_SECRETS: "memory" };
+    let prevHandoffText = "";
     await new Promise((resolve, reject) => {
       const proc = spawn(binary, [root, "--live-profile", z203Profile], {
         cwd: root,
-        env: { ...env, MORROW_MAIL_SECRETS: "memory" },
+        env: z203Env,
         stdio: ["ignore", "pipe", "pipe"],
       });
       let settled = false;
@@ -258,13 +292,15 @@ try {
       };
       const timer = setTimeout(() => {
         try { proc.kill("SIGKILL"); } catch {}
-        finish(new Error("Timed out waiting for Z2-03 SIGTERM orphan check"));
-      }, 8000);
+        finish(new Error("Timed out waiting for Z2-03 / single-instance check"));
+      }, 12000);
       setTimeout(() => {
         let webviewPid = null;
         try {
           const out = execFileSync("pgrep", ["-P", String(proc.pid)], { encoding: "utf8" }).trim();
-          webviewPid = Number(out.split(/\s+/)[0]);
+          const pids = out.split(/\s+/).filter(Boolean);
+          assert.equal(pids.length, 1, `Expected 1 morrow-webview child, got ${pids.length}`);
+          webviewPid = Number(pids[0]);
         } catch (err) {
           try { proc.kill("SIGKILL"); } catch {}
           finish(new Error(`Failed to locate morrow-webview child of ${proc.pid}: ${err.message}`));
@@ -275,8 +311,35 @@ try {
           finish(new Error(`Invalid morrow-webview pid: ${webviewPid}`));
           return;
         }
+        try {
+          const lockStat = fs.lstatSync(path.join(z203Profile, "morrow-instance.lock"));
+          const handoffPath = path.join(z203Profile, "morrow-instance.handoff");
+          const handoffStat = fs.lstatSync(handoffPath);
+          assert.equal(lockStat.mode & 0o777, 0o600, "Expected 0o600 morrow-instance.lock");
+          assert.equal(handoffStat.mode & 0o777, 0o600, "Expected 0o600 morrow-instance.handoff");
+          prevHandoffText = fs.readFileSync(handoffPath, "utf8");
+
+          // Second instance against same --live-profile must forward and exit 0 without opening a 2nd window.
+          const second = spawnSync(binary, [root, "--live-profile", z203Profile], {
+            cwd: root,
+            env: z203Env,
+            encoding: "utf8",
+            timeout: 5000,
+          });
+          assert.equal(second.status, 0, `Second instance failed: ${second.stderr}`);
+          const afterPids = execFileSync("pgrep", ["-P", String(proc.pid)], { encoding: "utf8" })
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean);
+          assert.equal(afterPids.length, 1, "Second instance spawned an extra morrow-webview child");
+        } catch (err) {
+          try { proc.kill("SIGKILL"); } catch {}
+          finish(err);
+          return;
+        }
+
         try { proc.kill("SIGTERM"); } catch {}
-        const deadline = Date.now() + 2500;
+        const deadline = Date.now() + 3000;
         const poll = () => {
           let alive = false;
           try { process.kill(webviewPid, 0); alive = true; } catch {}
@@ -292,10 +355,126 @@ try {
           setTimeout(poll, 50);
         };
         setTimeout(poll, 100);
-      }, 1200);
+      }, 1500);
     });
+    // Stale crash recovery + Drop cleanup: after primary SIGTERM leaves stale handoff with released flock,
+    // a fresh primary acquires the lock cleanly, overwrites handoff, and cleans handoff when main() returns.
+    await new Promise((resolve, reject) => {
+      const proc2 = spawn(binary, [root, "--live-profile", z203Profile], {
+        cwd: root,
+        env: z203Env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let settled = false;
+      const finish2 = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer2);
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer2 = setTimeout(() => {
+        try { proc2.kill("SIGKILL"); } catch {}
+        finish2(new Error("Timed out waiting for stale handoff recovery primary"));
+      }, 12000);
+      proc2.on("exit", () => finish2());
+      setTimeout(() => {
+        try {
+          const children = execFileSync("pgrep", ["-P", String(proc2.pid)], { encoding: "utf8" })
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean);
+          assert.equal(children.length, 1, `Expected 1 morrow-webview child on recovery launch, got ${children.length}`);
+          const handoffText = fs.readFileSync(path.join(z203Profile, "morrow-instance.handoff"), "utf8");
+          const parsedHandoff = JSON.parse(handoffText);
+          assert.ok(
+            handoffText !== prevHandoffText
+              && Number.isInteger(parsedHandoff.port)
+              && parsedHandoff.port > 0
+              && typeof parsedHandoff.token === "string"
+              && parsedHandoff.token.length === 64,
+            "Recovery launch did not overwrite stale handoff with fresh port+token",
+          );
+          process.kill(Number(children[0]), "SIGTERM");
+        } catch (err) {
+          try { proc2.kill("SIGKILL"); } catch {}
+          finish2(err);
+        }
+      }, 1500);
+    });
+    assert.ok(
+      !fs.existsSync(path.join(z203Profile, "morrow-instance.handoff")),
+      "Primary normal return / child exit must clean morrow-instance.handoff via Drop",
+    );
+    const webkitRoots = [
+      path.join(z203Home, "Library", "WebKit"),
+      path.join(os.homedir(), "Library", "WebKit", "morrow-webview"),
+    ];
+    const hasUuidStore = (dir) => {
+      if (!fs.existsSync(dir)) return false;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name.toLowerCase() === expectedStoreUuid) return true;
+        if (entry.isDirectory() && hasUuidStore(path.join(dir, entry.name))) return true;
+      }
+      return false;
+    };
+    assert.ok(
+      webkitRoots.some(hasUuidStore),
+      `Expected persistent WKWebsiteDataStore folder ${expectedStoreUuid} under ${webkitRoots.join(" or ")}`,
+    );
   } finally {
+    const storeParent = path.join(os.homedir(), "Library", "WebKit", "morrow-webview", "WebsiteDataStore");
+    if (fs.existsSync(storeParent)) {
+      for (const entry of fs.readdirSync(storeParent, { withFileTypes: true })) {
+        if (entry.name.toLowerCase() === expectedStoreUuid) {
+          fs.rmSync(path.join(storeParent, entry.name), { recursive: true, force: true });
+        }
+      }
+    }
     fs.rmSync(z203Profile, { recursive: true, force: true });
+    fs.rmSync(z203Home, { recursive: true, force: true });
+  }
+
+  // Verify Quit guard intercepts pending scheduled_sends (#quit-scheduled Stay open -> Quit anyway)
+  // without mutating synthetic mail.sqlite.
+  const schedProfile = fs.mkdtempSync(path.join(tempRoot, "morrow-dev-profile-sched-"));
+  try {
+    fs.writeFileSync(
+      path.join(schedProfile, "settings.json"),
+      JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
+      "utf8",
+    );
+    const schedDb = path.join(schedProfile, "mail.sqlite");
+    seedSyntheticMailbox(schedDb);
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        `import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("""CREATE TABLE scheduled_sends (
+  id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload_json TEXT NOT NULL,
+  send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+  error TEXT, message_id TEXT, receipt_json TEXT, created_at INTEGER NOT NULL
+)""")
+db.execute("""INSERT INTO scheduled_sends VALUES (
+  'sched-smoke-1', 'syn-live', '{"subject":"Pending Smoke"}', 1893456000000, 'pending', NULL, NULL, NULL, 1700000000000
+)""")
+db.commit()
+db.close()`,
+        schedDb,
+      ],
+      { stdio: "inherit" },
+    );
+    const beforeSchedSha = sha256(schedDb);
+    const schedRun = runCaptured(binary, [root, "--live-profile", schedProfile, "--smoke"]);
+    assert.ok(
+      schedRun.stderr.includes("WKWebView Live pending scheduled quit guard passed"),
+      `Scheduled quit guard smoke output missing:\n${schedRun.stderr}`,
+    );
+    assert.equal(sha256(schedDb), beforeSchedSha, "Scheduled quit guard check modified mail.sqlite");
+  } finally {
+    fs.rmSync(schedProfile, { recursive: true, force: true });
   }
 
   const readerState = JSON.parse(fs.readFileSync(path.join(profile, "reader-window-state.json"), "utf8"));
