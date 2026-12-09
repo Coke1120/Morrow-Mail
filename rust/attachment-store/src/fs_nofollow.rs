@@ -12,6 +12,8 @@ use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 #[cfg(windows)]
+const GENERIC_READ: u32 = 0x8000_0000;
+#[cfg(windows)]
 const GENERIC_WRITE: u32 = 0x4000_0000;
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -185,8 +187,9 @@ fn windows_file_identity(
 fn file_identity_from_open_file(file: &File, meta: &fs::Metadata) -> Result<FileIdentity, Error> {
     #[cfg(windows)]
     {
-        let info = winapi_util::file::information(file)
-            .map_err(|_| Error::new("write-failed", "Saved file metadata could not be verified."))?;
+        let info = winapi_util::file::information(file).map_err(|_| {
+            Error::new("write-failed", "Saved file metadata could not be verified.")
+        })?;
         Ok(windows_file_identity(meta, &info))
     }
     #[cfg(not(windows))]
@@ -244,8 +247,8 @@ pub fn inspect_regular_dir(dir: &Path) -> Result<(PathBuf, EntryIdentity), Error
     }
     #[cfg(windows)]
     {
-        let handle = open_nofollow_attributes_handle(&real, true)
-            .map_err(|err| map_dir_io_err(&err))?;
+        let handle =
+            open_nofollow_attributes_handle(&real, true).map_err(|err| map_dir_io_err(&err))?;
         let info = winapi_util::file::information(&handle).map_err(|err| map_dir_io_err(&err))?;
         if (info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             || (info.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) == 0
@@ -373,7 +376,7 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), E
     }
     #[cfg(windows)]
     {
-        opts.access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES);
+        opts.access_mode(GENERIC_READ | FILE_READ_ATTRIBUTES);
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts
@@ -539,4 +542,132 @@ pub fn remove_matching_regular_file(path: &Path, created: &FileIdentity) -> Resu
         ));
     }
     fs::remove_file(path).map_err(|_| Error::new("write-failed", "Failed to remove partial file."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-fs-nofollow-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let canonical = fs::canonicalize(&dir).unwrap_or(dir);
+            Self(canonical)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Ok(entries) = fs::read_dir(&self.0) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                perms.set_mode(0o600);
+                            }
+                            #[cfg(windows)]
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&path, perms);
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn open_and_read_regular_file_nofollow_supports_writable_and_readonly_files() {
+        let dir = TempDirGuard::new("read-write");
+        let payload = b"hello-nofollow-payload";
+        let (written_path, written_id) =
+            write_file_nofollow(dir.path(), "payload.bin", payload, true).unwrap();
+        assert_eq!(written_id.size, payload.len() as u64);
+
+        let bounded = read_regular_file_bounded(&written_path, 64).unwrap();
+        assert_eq!(bounded, payload);
+
+        let (mut file, opened_id) = open_regular_file_nofollow(&written_path).unwrap();
+        assert_eq!(opened_id.entry, written_id.entry);
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, payload);
+        assert!(file.write_all(b"mutate").is_err());
+        drop(file);
+
+        let mut perms = fs::metadata(&written_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&written_path, perms).unwrap();
+
+        let (mut ro_file, _) = open_regular_file_nofollow(&written_path).unwrap();
+        let mut ro_buf = Vec::new();
+        ro_file.read_to_end(&mut ro_buf).unwrap();
+        assert_eq!(ro_buf, payload);
+        drop(ro_file);
+        assert_eq!(
+            read_regular_file_bounded(&written_path, 64).unwrap(),
+            payload
+        );
+    }
+
+    #[test]
+    fn read_regular_file_bounded_enforces_size_limit_and_rejects_hardlinks() {
+        let dir = TempDirGuard::new("limits-hardlinks");
+        let (file_path, _) = write_file_nofollow(dir.path(), "data.bin", b"12345", true).unwrap();
+
+        let too_large = read_regular_file_bounded(&file_path, 4).unwrap_err();
+        assert_eq!(too_large.code, "too-large");
+
+        let hardlink_path = dir.path().join("alias.bin");
+        fs::hard_link(&file_path, &hardlink_path).unwrap();
+        assert!(open_regular_file_nofollow(&file_path).is_err());
+        assert!(open_regular_file_nofollow(&hardlink_path).is_err());
+        assert!(read_regular_file_bounded(&hardlink_path, 64).is_err());
+    }
+
+    #[test]
+    fn open_regular_file_nofollow_rejects_symlinks_and_non_regular_paths() {
+        let dir = TempDirGuard::new("symlinks");
+        let (real_file, _) = write_file_nofollow(dir.path(), "real.txt", b"secret", true).unwrap();
+        assert!(open_regular_file_nofollow(dir.path()).is_err());
+        assert!(open_regular_file_nofollow(Path::new("relative.txt")).is_err());
+
+        let link_file = dir.path().join("link.txt");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+            assert!(open_regular_file_nofollow(&link_file).is_err());
+            assert!(read_regular_file_bounded(&link_file, 64).is_err());
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(&real_file, &link_file) {
+                Ok(()) => {
+                    assert!(open_regular_file_nofollow(&link_file).is_err());
+                    assert!(read_regular_file_bounded(&link_file, 64).is_err());
+                }
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(err) => panic!("unexpected symlink_file error: {err}"),
+            }
+        }
+    }
 }
