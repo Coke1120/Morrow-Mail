@@ -114,9 +114,19 @@
   }
 
   function mailScopeSelector(selector) {
-    return selector.split(",").map((group) => group.trim()
-      .replace(/\.(-?[_a-zA-Z][\w-]*)/g, (_, name) => ".mmail-" + name.slice(0, 80))
-      .replace(/#(-?[_a-zA-Z][\w-]*)/g, (_, name) => "#mmail-" + name.slice(0, 80))).join(", ");
+    return selector.split(",").map((group) => {
+      const scoped = group.trim().split(/(\s*[>+~]\s*|\s+)/).map((part) => {
+        if (!part || /^[\s>+~]+$/.test(part)) return part;
+        const match = part.match(/^([a-z][\w-]*)(.*)$/i);
+        const mapped = match && /^(?:body|html)$/i.test(match[1])
+          ? "[data-mail-body]" + match[2]
+          : part;
+        return mapped
+          .replace(/\.(-?[_a-zA-Z][\w-]*)/g, (_, name) => ".mmail-" + name.slice(0, 80))
+          .replace(/#(-?[_a-zA-Z][\w-]*)/g, (_, name) => "#mmail-" + name.slice(0, 80));
+      }).join("");
+      return scoped.replace(/^\[data-mail-body\](?:[.#][^\s>+~]*)*\s*(?:>\s*|\s+)\[data-mail-body\]/i, "[data-mail-body]");
+    }).join(", ");
   }
 
   function mailSplitDecls(css) {
@@ -196,7 +206,12 @@
   }
 
   function mailStyleRules(css) {
-    const text = String(css || "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/@import[^;]*;?/gi, "").replace(/@charset[^;]*;?/gi, "").slice(0, 100000);
+    const text = String(css || "")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/<!--|-->/g, "")
+      .replace(/@import[^;]*;?/gi, "")
+      .replace(/@charset[^;]*;?/gi, "")
+      .slice(0, 100000);
     const rules = [];
     function walk(body) {
       let i = 0;
@@ -299,7 +314,8 @@
       if (src.charCodeAt(lt + 1) === 47) {
         const end = src.indexOf(">", lt + 2);
         const stop = end < 0 ? len : end + 1;
-        out.push(src.slice(lt, stop));
+        const rawClose = src.slice(lt, stop);
+        out.push(/^<\/body(?:\s[^>]*)?>$/i.test(rawClose) ? "</div>" : rawClose);
         i = stop;
         continue;
       }
@@ -313,7 +329,8 @@
       }
       if (j === nameStart) { out.push("<"); i = lt + 1; continue; }
       const tag = src.slice(nameStart, j);
-      out.push(src.slice(lt, j));
+      const isBodyTag = /^body$/i.test(tag);
+      out.push(isBodyTag ? '<div data-mail-body=""' : src.slice(lt, j));
       let closed = false;
       while (j < len && !closed) {
         const c = src.charCodeAt(j);
@@ -461,6 +478,17 @@
       }
       if (alt) target.appendChild(document.createTextNode(alt));
     }
+    function applyBodyAttributes(dest, source) {
+      if (!dest || !dest.style || typeof dest.style.setProperty !== "function") return;
+      const bg = mailColor(source.getAttribute("bgcolor"));
+      if (bg) dest.style.setProperty("background-color", bg);
+      const text = mailColor(source.getAttribute("text"));
+      if (text) dest.style.setProperty("color", text);
+      if (imagesOn) {
+        const bgUrl = mailRemoteUrl(source.getAttribute("background"));
+        if (bgUrl) dest.style.setProperty("background-image", 'url("' + bgUrl.replace(/"/g, "") + '")');
+      }
+    }
     function copy(source, target) {
       if (!source) return;
       if (source.nodeType === 3) { target.appendChild(document.createTextNode(source.textContent)); return; }
@@ -474,16 +502,7 @@
         return;
       }
       if (tag === "html" || tag === "body" || tag === "form") {
-        if (tag === "body" && target.style && target.style.setProperty) {
-          const bg = mailColor(source.getAttribute("bgcolor"));
-          if (bg) target.style.setProperty("background-color", bg);
-          const text = mailColor(source.getAttribute("text"));
-          if (text) target.style.setProperty("color", text);
-          if (imagesOn) {
-            const bgUrl = mailRemoteUrl(source.getAttribute("background"));
-            if (bgUrl) target.style.setProperty("background-image", 'url("' + bgUrl.replace(/"/g, "") + '")');
-          }
-        }
+        if (tag === "body") applyBodyAttributes(target, source);
         for (const child of source.childNodes) copy(child, target);
         return;
       }
@@ -506,18 +525,45 @@
       }
       const keep = allowed.has(tag);
       const dest = keep ? document.createElement(tag) : document.createElement("span");
+      if (tag === "div" && source.getAttribute("data-mail-body") != null) {
+        dest.setAttribute("data-mail-body", "");
+        applyBodyAttributes(dest, source);
+      }
       decorate(dest, keep ? tag : "span", source);
       for (const child of source.childNodes) copy(child, dest);
       target.appendChild(dest);
     }
     for (const child of fragment.childNodes) copy(child, parent);
     const rules = styles.flatMap(mailStyleRules);
+    const hasMailBody = typeof parent.querySelector === "function" && Boolean(parent.querySelector("[data-mail-body]"));
+    const isHtmlRoot = !hasMailBody && (
+      typeof parent.matches === "function"
+        ? parent.matches(".body.is-html")
+        : Boolean(parent.classList && parent.classList.contains("body") && parent.classList.contains("is-html"))
+    );
     const applySheet = (important) => {
       if (typeof parent.querySelectorAll !== "function") return;
       for (const rule of rules) {
-        let nodes = [];
-        try { nodes = parent.querySelectorAll(rule.selector); } catch { continue; }
-        for (const node of nodes) applyCss(node, rule.body, important);
+        if (!isHtmlRoot || !rule.selector.includes("[data-mail-body]")) {
+          let nodes = [];
+          try { nodes = parent.querySelectorAll(rule.selector); } catch { continue; }
+          for (const node of nodes) applyCss(node, rule.body, important);
+          continue;
+        }
+        const matched = new Set();
+        for (const group of rule.selector.split(",").map((s) => s.trim()).filter(Boolean)) {
+          if (group === "[data-mail-body]") {
+            matched.add(parent);
+            continue;
+          }
+          const scopedGroup = group.includes("[data-mail-body]")
+            ? group.replace(/\[data-mail-body\]/g, ".body.is-html")
+            : group;
+          let nodes = [];
+          try { nodes = parent.querySelectorAll(scopedGroup); } catch { continue; }
+          for (const node of nodes) matched.add(node);
+        }
+        for (const node of matched) applyCss(node, rule.body, important);
       }
     };
     applySheet(false);

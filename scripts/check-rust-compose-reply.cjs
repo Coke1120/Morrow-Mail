@@ -320,6 +320,38 @@ function checkB23Ipc(b23Dir) {
 
   const journal = fs.readFileSync(path.join(b23Dir, "mail-writes.morrowj1"));
   assert.equal(journal.subarray(0, 8).toString("utf8"), "MORROWJ1");
+
+  fs.writeFileSync(path.join(b23Dir, "settings.json"), JSON.stringify({
+    accounts: {
+      a: {
+        aliases: [
+          { address: "support@alias.example.invalid", domain: "" },
+          { address: "billing@alias.example.invalid", domain: "" },
+        ],
+      },
+    },
+  }));
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
+    VALUES ('alias-delivered', 'a', 'INBOX', 30, 1, 'thr-alias-1', '<alias1@sender.invalid>', 'Alias delivered', 'Sender <sender@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:00:00Z', 4000, '{"originalTo":[],"deliveredTo":["support@alias.example.invalid"],"envelopeTo":[],"replyTo":[]}'),
+           ('alias-original', 'a', 'INBOX', 31, 1, 'thr-alias-2', '<alias2@sender.invalid>', 'Alias original', 'Vendor <vendor@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:01:00Z', 4100, '{"originalTo":["billing@alias.example.invalid"],"deliveredTo":[],"envelopeTo":[],"replyTo":[]}'),
+           ('missing-rh', 'a', 'INBOX', 32, 1, 'thr-missing', '<missing@sender.invalid>', 'Missing headers', 'Peer <peer@example.invalid>', ?, '[]', '2026-12-09T00:02:00Z', 4200, NULL)`)
+    .run(JSON.stringify([owner]));
+
+  const aliasPhase = invokeB23(b23Dir, [
+    { channel: "mail:getComposeContext", payload: { accountId: "a", sourceMessageId: "alias-delivered", kind: "reply" } },
+    { channel: "mail:getComposeContext", payload: { accountId: "a", sourceMessageId: "alias-original", kind: "all" } },
+    { channel: "mail:getComposeContext", payload: { accountId: "a", sourceMessageId: "missing-rh", kind: "reply" } },
+  ]);
+  assert.equal(aliasPhase[0].value.success, true);
+  assert.equal(aliasPhase[0].value.data.fromAddress, "support@alias.example.invalid");
+  assert.deepEqual(aliasPhase[0].value.data.replyTo, []);
+  assert.equal(aliasPhase[0].value.data.seed.to, "Sender <sender@example.invalid>");
+  assert.equal(aliasPhase[1].value.success, true);
+  assert.equal(aliasPhase[1].value.data.fromAddress, "billing@alias.example.invalid");
+  assert.equal(aliasPhase[1].value.data.seed.to, "Vendor <vendor@example.invalid>");
+  assert.equal(aliasPhase[2].value.success, false);
+  assert.equal(aliasPhase[2].value.error.code, "read");
+
   mailDb.close();
 }
 
