@@ -963,9 +963,23 @@ fn map_att_err(err: morrow_attachment_store::Error) -> Value {
     error_envelope(err.code, err.message)
 }
 
-fn collect_local_batch_items(payload: &Value) -> Vec<(Option<String>, String)> {
+fn collect_local_batch_items(is_single: bool, payload: &Value) -> Vec<(Option<String>, String)> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
+    if is_single {
+        if let Some(id) = payload
+            .get("emailId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let acc = payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            items.push((acc, id.to_owned()));
+        }
+        return items;
+    }
     if let Some(arr) = payload.get("items").and_then(Value::as_array) {
         for item in arr {
             let acc = item
@@ -983,19 +997,6 @@ fn collect_local_batch_items(payload: &Value) -> Vec<(Option<String>, String)> {
                     items.push((acc, id.to_owned()));
                 }
             }
-        }
-    }
-    if let Some(id) = payload
-        .get("emailId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        if seen.insert(id.to_owned()) {
-            let acc = payload
-                .get("accountId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            items.push((acc, id.to_owned()));
         }
     }
     items
@@ -1037,7 +1038,7 @@ pub(crate) fn handle_local_mark_read(
         i64::from(!is_read)
     };
 
-    let targets = collect_local_batch_items(payload);
+    let targets = collect_local_batch_items(is_single, payload);
     if is_single && targets.is_empty() {
         return Err(error_envelope(
             "email-gone",
@@ -1152,7 +1153,7 @@ pub(crate) fn handle_local_toggle_star(
         return Err(error_envelope("flags", "Star needs a true or false value."));
     }
 
-    let targets = collect_local_batch_items(payload);
+    let targets = collect_local_batch_items(is_single, payload);
     if is_single && targets.is_empty() {
         return Err(error_envelope(
             "email-gone",

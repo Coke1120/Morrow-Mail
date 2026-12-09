@@ -6668,7 +6668,7 @@ fn convert_imap_fetched_row(
         .html_body
         .as_deref()
         .is_some_and(|h| html_has_unresolved_cid(h, &mime.skipped_cid_keys));
-    let body_truncated = (!fetched_full
+    let body_truncated = !fetched_full
         && (body_bytes.len() >= MAX_IMAP_BODY_SNIPPET_BYTES
             || mime.unclosed_multipart
             || (rfc822_size > 0
@@ -6677,8 +6677,8 @@ fn convert_imap_fetched_row(
                         .len()
                         .saturating_add(body_bytes.len())
                         .saturating_add(32))
-            || (has_attachments && mime.html_body.is_none() && mime.text_body.is_empty())))
-        || unresolved_cid;
+            || (has_attachments && mime.html_body.is_none() && mime.text_body.is_empty())
+            || unresolved_cid);
     let body_complete = !body_truncated;
 
     let decoded_attachments = if !body_truncated {
@@ -9663,8 +9663,13 @@ pub fn sync_saved_draft_remote(
         };
         let encoded = URL_SAFE_NO_PAD.encode(raw_rfc5322.as_bytes());
         let mut msg_obj = json!({ "raw": encoded });
-        if !row.thread_id.trim().is_empty() {
-            msg_obj["threadId"] = json!(row.thread_id);
+        let tid = row.thread_id.trim();
+        if !tid.is_empty()
+            && tid != email_id
+            && !tid.starts_with("m-draft-")
+            && tid.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            msg_obj["threadId"] = json!(tid);
         }
         let body_str = json!({ "message": msg_obj }).to_string();
         let url = format!("{base}/drafts");
@@ -19733,7 +19738,8 @@ mod tests {
                  ('g-w22', 'Drafts', 'Drafts', 'drafts', 1, 'DRAFT');
                  INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, is_draft, draft_pending, text_body, html_body)
                  VALUES ('draft-im-1', 'im-w22', 'Drafts', 0, 0, 'td1', '<dim1@ex.test>', 'IMAP Local Draft', 'hi', 'owner@ex.test', '[\"dest@ex.test\"]', '2026-12-09T10:00:00Z', 1000, 1, 1, 'hello', '<p>hello</p>'),
-                        ('draft-gm-1', 'g-w22', 'Drafts', 0, 0, 'tg1', '<dgm1@ex.test>', 'Gmail Local Draft', 'hi', 'g@ex.test', '[\"dest@ex.test\"]', '2026-12-09T10:00:00Z', 1000, 1, 1, 'hello gm', '<p>hello gm</p>');"
+                        ('draft-gm-1', 'g-w22', 'Drafts', 0, 0, '195a0b1c2d3e4f50', '<dgm1@ex.test>', 'Gmail Local Draft', 'hi', 'g@ex.test', '[\"dest@ex.test\"]', '2026-12-09T10:00:00Z', 1000, 1, 1, 'hello gm', '<p>hello gm</p>'),
+                        ('m-draft-001122334455667788', 'g-w22', 'Drafts', 0, 0, 'm-draft-001122334455667788', '<dgm2@ex.test>', 'Gmail New Standalone Draft', 'hi', 'g@ex.test', '[\"dest@ex.test\"]', '2026-12-09T10:01:00Z', 1001, 1, 1, 'standalone gm', '<p>standalone gm</p>');"
             )).unwrap();
         }
 
@@ -20067,8 +20073,19 @@ mod tests {
 
         sync_saved_draft_remote(&mut host, "im-w22", "draft-im-1").unwrap();
         sync_saved_draft_remote(&mut host, "g-w22", "draft-gm-1").unwrap();
+        sync_saved_draft_remote(&mut host, "g-w22", "m-draft-001122334455667788").unwrap();
         assert!(!appended_payload.lock().unwrap().is_empty());
-        assert!(!gmail_draft_calls.lock().unwrap().is_empty());
+        {
+            let calls = gmail_draft_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            let reply_req: Value = serde_json::from_str(&calls[0]).unwrap();
+            assert_eq!(reply_req["message"]["threadId"], "195a0b1c2d3e4f50");
+            let standalone_req: Value = serde_json::from_str(&calls[1]).unwrap();
+            assert!(
+                standalone_req["message"].get("threadId").is_none(),
+                "new standalone m-draft-* must omit threadId: {standalone_req}"
+            );
+        }
         {
             let db = open_mail_db(Some(&dir)).unwrap();
             let (im_pend, im_uid, im_uv): (i64, i64, i64) = db
@@ -20079,15 +20096,17 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!((im_pend, im_uid, im_uv), (0, 555, 71));
-            let (gm_pend, gm_gid): (i64, Option<String>) = db
-                .query_row(
-                    "SELECT draft_pending, gmail_id FROM messages WHERE id = 'draft-gm-1'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(gm_pend, 0);
-            assert_eq!(gm_gid.as_deref(), Some("gm-saved-1"));
+            for id in ["draft-gm-1", "m-draft-001122334455667788"] {
+                let (gm_pend, gm_gid): (i64, Option<String>) = db
+                    .query_row(
+                        "SELECT draft_pending, gmail_id FROM messages WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(gm_pend, 0);
+                assert_eq!(gm_gid.as_deref(), Some("gm-saved-1"));
+            }
         }
 
         stop.store(true, Ordering::SeqCst);
@@ -20095,5 +20114,57 @@ mod tests {
         gm_srv.join().unwrap();
         tok_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_2_imap_fetched_full_with_dangling_cid_keeps_body_complete_and_attachments() {
+        let csv_bytes = b"col,val\nok,1\n";
+        let csv_b64 = BASE64_STD.encode(csv_bytes);
+        let raw_mime = format!(
+            "From: Sender <s@example.com>\r\n\
+             Subject: Dangling CID Full Fetch\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"mix-cid\"\r\n\
+             \r\n\
+             --mix-cid\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             \r\n\
+             <p>Hello</p><img src=\"cid:missing@example.com\">\r\n\
+             --mix-cid\r\n\
+             Content-Type: text/csv; name=\"report.csv\"\r\n\
+             Content-Disposition: attachment; filename=\"report.csv\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {csv_b64}\r\n\
+             --mix-cid--\r\n"
+        );
+        let make_raw = |fetched_full: bool| ImapFetchedRaw {
+            uid: 201,
+            flags: vec!["\\Seen".to_owned()],
+            internal_date_ms: Some(1_765_200_050_000),
+            rfc822_size: raw_mime.len(),
+            bodystructure: None,
+            header_bytes: Vec::new(),
+            body_bytes: Vec::new(),
+            full_bytes: raw_mime.as_bytes().to_vec(),
+            fetched_full,
+            sections: HashMap::new(),
+        };
+
+        let partial = convert_imap_fetched_row("im-cid", "INBOX", 10, 0, make_raw(false));
+        assert!(
+            !partial.body_complete,
+            "partial fetch with unresolved cid: must remain incomplete"
+        );
+        assert!(partial.decoded_attachments.is_empty());
+
+        let full = convert_imap_fetched_row("im-cid", "INBOX", 10, 0, make_raw(true));
+        assert!(
+            full.body_complete,
+            "full fetch with dangling cid: must be body_complete=true"
+        );
+        assert_eq!(full.decoded_attachments.len(), 1);
+        assert_eq!(full.decoded_attachments[0].filename, "report.csv");
+        assert_eq!(full.decoded_attachments[0].data, csv_bytes);
     }
 }

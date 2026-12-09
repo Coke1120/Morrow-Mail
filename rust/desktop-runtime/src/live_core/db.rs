@@ -1963,14 +1963,15 @@ pub(crate) fn handle_preview_attachment_data_with_db(
                     query.email_id,
                     query.attachment_id,
                     query.filename,
-                    max_bytes
+                    zip_directory::MAX_BYTES
                 ],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
             )
             .optional()
             .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?
         {
-            let bytes = opt_bytes.ok_or_else(|| error_envelope("too-large", too_large_msg))?;
+            let bytes =
+                opt_bytes.ok_or_else(|| error_envelope("too-large", zip_directory::TOO_LARGE))?;
             return preview_attachment_bytes(
                 query.filename.unwrap_or(&zip_name),
                 meta_mime,

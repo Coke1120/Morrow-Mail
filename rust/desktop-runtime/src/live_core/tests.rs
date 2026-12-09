@@ -108,9 +108,7 @@ fn temp_profile() -> tempfile::TempDir {
         .unwrap()
 }
 
-fn minimal_zip_bytes() -> Vec<u8> {
-    let name = b"hello.txt";
-    let body = b"hello";
+fn zip_bytes_with_entry(name: &[u8], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
     out.extend_from_slice(&20u16.to_le_bytes());
@@ -154,6 +152,10 @@ fn minimal_zip_bytes() -> Vec<u8> {
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out
+}
+
+fn minimal_zip_bytes() -> Vec<u8> {
+    zip_bytes_with_entry(b"hello.txt", b"hello")
 }
 
 fn seed_synthetic_db(dir: &Path) {
@@ -5864,4 +5866,184 @@ fn w2_2_read_full_email_projects_headers_dsn_unsub_and_secondary_windows() {
     );
     assert_eq!(r_nav["openReader"], true, "{r_nav}");
     assert_eq!(r_nav["readerTarget"]["messageId"], "m-2");
+}
+
+#[test]
+fn w2_2_reader_local_scope_and_zip_over_1mib_preview() {
+    use sha2::{Digest, Sha256};
+
+    let sha_hex = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect()
+    };
+
+    // 1. Window::Reader local-archive scope gate blocks top-level/empty-items bypasses,
+    //    and collect_local_batch_items isolates single vs batch channels.
+    let dir = temp_profile();
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    {
+        let ldb = Connection::open(dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        ldb.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, info_sha TEXT NOT NULL,
+               body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL,
+               raw_size INTEGER NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
+               sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (idx, id) in ["local-message:m1", "local-message:m2"]
+            .into_iter()
+            .enumerate()
+        {
+            let info_str = json!({
+                "subject": format!("Item {idx}"),
+                "from": "sender@example.invalid",
+                "date": "2026-12-09T01:00:00Z",
+                "snippet": "s",
+                "to": ["owner@example.invalid"],
+                "attachments": [],
+                "hasAttachments": false,
+                "hasBody": true,
+                "bodyComplete": true
+            })
+            .to_string();
+            let body_str = json!({ "textBody": "body", "htmlBody": "<p>body</p>" }).to_string();
+            let raw = b"From: sender@example.invalid\r\n\r\nRaw\r\n";
+            ldb.execute(
+                "INSERT INTO messages (id, folder_id, info, info_sha, body, body_sha, raw, raw_sha, raw_size, unread, starred, sort_ts, created_at)
+                 VALUES (?1, 'local-folder:archive', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 0, ?9, ?9)",
+                rusqlite::params![
+                    id,
+                    &info_str,
+                    sha_hex(info_str.as_bytes()),
+                    &body_str,
+                    sha_hex(body_str.as_bytes()),
+                    raw.as_slice(),
+                    sha_hex(raw),
+                    raw.len() as i64,
+                    1790000000000i64 + (idx as i64),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    core.with_state(|s| {
+        s.reader_seed =
+            Some(json!({ "accountId": "__morrow_local__", "messageId": "local-message:m1" }));
+    });
+    for req in [
+        json!({ "channel": "mail:markRead", "payload": { "accountId": "__morrow_local__", "items": [], "emailId": "local-message:m2", "isRead": true } }),
+        json!({ "channel": "mail:markReadBatch", "payload": { "accountId": "__morrow_local__", "items": [{ "accountId": "__morrow_local__", "emailId": "local-message:m1" }], "emailId": "local-message:m2", "isRead": true } }),
+        json!({ "channel": "mail:toggleStarBatch", "payload": { "accountId": "__morrow_local__", "items": [], "emailId": "local-message:m2", "isStarred": true } }),
+        json!({ "channel": "mail:markReadBatch", "payload": { "accountId": "__morrow_local__", "items": [], "isRead": true } }),
+        json!({ "channel": "mail:markRead", "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "items": [{ "emailId": "local-message:m2" }], "isRead": true } }),
+    ] {
+        let res = core.reply(Window::Reader, &req);
+        assert_eq!(
+            res["value"]["success"], false,
+            "expected reader rejection for {req}: {res}"
+        );
+    }
+    {
+        let ldb = Connection::open(dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        for id in ["local-message:m1", "local-message:m2"] {
+            let state: (i64, i64) = ldb
+                .query_row(
+                    "SELECT unread, starred FROM messages WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                state,
+                (1, 0),
+                "{id} must stay unmodified after rejected reader writes"
+            );
+        }
+    }
+
+    // Channel isolation on Main window: single ignores items; batch ignores top-level emailId.
+    let single_only = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markRead",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:m1",
+                "items": [{ "accountId": "__morrow_local__", "emailId": "local-message:m2" }],
+                "isRead": true
+            }
+        }),
+    );
+    assert_eq!(single_only["value"]["success"], true, "{single_only}");
+    assert_eq!(
+        single_only["value"]["data"]["updatedIds"],
+        json!(["local-message:m1"])
+    );
+
+    let batch_only = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:toggleStarBatch",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "items": [{ "accountId": "__morrow_local__", "emailId": "local-message:m1" }],
+                "emailId": "local-message:m2",
+                "isStarred": true
+            }
+        }),
+    );
+    assert_eq!(batch_only["value"]["success"], true, "{batch_only}");
+    assert_eq!(
+        batch_only["value"]["data"]["updatedIds"],
+        json!(["local-message:m1"])
+    );
+
+    {
+        let ldb = Connection::open(dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        let m2: (i64, i64) = ldb
+            .query_row(
+                "SELECT unread, starred FROM messages WHERE id = 'local-message:m2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            m2,
+            (1, 0),
+            "local-message:m2 must not be mutated via smuggled field"
+        );
+    }
+
+    // 2. zip_attachments > 1 MiB preview succeeds even when filename is omitted from request & messages.attachments_json.
+    let zip_dir = temp_profile();
+    seed_synthetic_db(zip_dir.path());
+    let big_zip = zip_bytes_with_entry(b"large.txt", &vec![b'x'; 1_100_000]);
+    assert!(big_zip.len() > 1_048_576);
+    {
+        let db = Connection::open(zip_dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO zip_attachments VALUES ('syn-1', 'm-1', 'att-zip-big', 'large.zip', ?1)",
+            [big_zip],
+        )
+        .unwrap();
+    }
+    let zip_core = LiveCore::new(zip_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let prev = zip_core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:previewAttachmentData",
+            "payload": { "accountId": "syn-1", "emailId": "m-1", "attachmentId": "att-zip-big" }
+        }),
+    );
+    assert_eq!(prev["value"]["success"], true, "{prev}");
+    assert_eq!(prev["value"]["data"]["entries"][0]["name"], "large.txt");
 }

@@ -2068,27 +2068,50 @@ fn check_reader_batch_or_single_scope(host: &dyn SpokeHost, payload: &Value) -> 
             "Reader window is not bound.",
         ))));
     }
-    if let Some(items) = payload.get("items").and_then(Value::as_array) {
+    let scope_err = || {
+        Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Action does not belong to this reader.",
+        ))))
+    };
+    if let Some(req_acc) = payload.get("accountId").filter(|v| !v.is_null()) {
+        if req_acc.as_str() != Some(seed_acc) {
+            return scope_err();
+        }
+    }
+    let has_valid_top_email = match payload.get("emailId").filter(|v| !v.is_null()) {
+        Some(req_msg) => {
+            if req_msg.as_str() != Some(seed_msg) {
+                return scope_err();
+            }
+            true
+        }
+        None => false,
+    };
+    if let Some(items_val) = payload.get("items").filter(|v| !v.is_null()) {
+        let Some(items) = items_val.as_array() else {
+            return scope_err();
+        };
         for item in items {
             let item_msg = item
                 .get("emailId")
                 .or_else(|| item.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let item_acc = item
-                .get("accountId")
-                .or_else(|| payload.get("accountId"))
-                .and_then(Value::as_str);
-            if item_msg != seed_msg || item_acc.is_some_and(|a| a != seed_acc) {
-                return Some(domain::wrap_live_result(Err(domain::error_envelope(
-                    "invalid",
-                    "Action does not belong to this reader.",
-                ))));
+            let item_acc = item.get("accountId").filter(|v| !v.is_null());
+            if item_msg != seed_msg || item_acc.is_some_and(|v| v.as_str() != Some(seed_acc)) {
+                return scope_err();
             }
+        }
+        if items.is_empty() && !has_valid_top_email {
+            return scope_err();
         }
         return None;
     }
-    check_reader_email_scope(host, payload)
+    if !has_valid_top_email {
+        return scope_err();
+    }
+    None
 }
 
 fn dispatch_local_state_live<E: PlatformEffects>(
