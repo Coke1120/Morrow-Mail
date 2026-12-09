@@ -1147,25 +1147,35 @@
             <select id="compose-from" aria-describedby="compose-from-note"></select>
           </div>
           <p id="compose-from-note" class="hint" role="status"></p>
-          <div class="field-row field-row-to">
-            <label for="compose-to">To</label>
-            <input id="compose-to" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+          <div class="field-row field-row-to" id="compose-to-row">
+            <label for="compose-to-entry">To</label>
+            <div class="recipient-chip-box" id="compose-to-box" data-recipient-field="to">
+              <div class="recipient-chips" id="compose-to-chips" role="list" aria-label="To recipients"></div>
+              <input id="compose-to-entry" class="recipient-chip-entry" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            </div>
+            <input id="compose-to" class="recipient-canonical-source" type="text" autocomplete="off" spellcheck="false" tabindex="-1" aria-hidden="true" />
             <div class="field-row-toggles">
               <button type="button" class="ghost field-toggle" id="compose-show-cc" aria-controls="compose-cc-row" aria-expanded="false">Cc</button>
               <button type="button" class="ghost field-toggle" id="compose-show-bcc" aria-controls="compose-bcc-row" aria-expanded="false">Bcc</button>
             </div>
           </div>
           <div class="field-row" id="compose-cc-row" hidden>
-            <label for="compose-cc">Cc</label>
-            <input id="compose-cc" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            <label for="compose-cc-entry">Cc</label>
+            <div class="recipient-chip-box" id="compose-cc-box" data-recipient-field="cc">
+              <div class="recipient-chips" id="compose-cc-chips" role="list" aria-label="Cc recipients"></div>
+              <input id="compose-cc-entry" class="recipient-chip-entry" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            </div>
+            <input id="compose-cc" class="recipient-canonical-source" type="text" autocomplete="off" spellcheck="false" tabindex="-1" aria-hidden="true" />
           </div>
           <div class="field-row" id="compose-bcc-row" hidden>
-            <label for="compose-bcc">Bcc</label>
-            <input id="compose-bcc" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            <label for="compose-bcc-entry">Bcc</label>
+            <div class="recipient-chip-box" id="compose-bcc-box" data-recipient-field="bcc">
+              <div class="recipient-chips" id="compose-bcc-chips" role="list" aria-label="Bcc recipients"></div>
+              <input id="compose-bcc-entry" class="recipient-chip-entry" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            </div>
+            <input id="compose-bcc" class="recipient-canonical-source" type="text" autocomplete="off" spellcheck="false" tabindex="-1" aria-hidden="true" />
           </div>
-          <div class="row">
-            <button type="button" class="ghost field-toggle" id="compose-recipient-paste-open" aria-haspopup="dialog" aria-controls="compose-recipient-paste">Paste recipients…</button>
-            <button type="button" class="ghost field-toggle" id="compose-recipient-move-open" aria-haspopup="dialog" aria-controls="compose-recipient-move">Move recipient…</button>
+          <div class="row compose-recipient-undo-row" id="compose-recipient-undo-row" hidden>
             <button type="button" class="ghost field-toggle" id="compose-recipient-move-undo" hidden>Undo recipient move</button>
           </div>
           <div class="field-row">
@@ -1355,22 +1365,6 @@
         <div class="row">
           <button type="button" class="ghost" id="compose-recipient-paste-cancel">Cancel</button>
           <button type="submit" class="primary" id="compose-recipient-paste-confirm" disabled>Add recipients</button>
-        </div>
-      </form>
-    </dialog>
-    <dialog id="compose-recipient-move" aria-labelledby="compose-recipient-move-title">
-      <form id="compose-recipient-move-form">
-        <h2 id="compose-recipient-move-title">Move recipient</h2>
-        <label for="compose-recipient-move-source">Source field</label>
-        <select id="compose-recipient-move-source" autofocus></select>
-        <label for="compose-recipient-move-address">Recipient</label>
-        <select id="compose-recipient-move-address" disabled></select>
-        <label for="compose-recipient-move-destination">Destination field</label>
-        <select id="compose-recipient-move-destination" disabled></select>
-        <p id="compose-recipient-move-status" class="hint" role="status"></p>
-        <div class="row">
-          <button type="button" class="ghost" id="compose-recipient-move-cancel">Cancel</button>
-          <button type="submit" class="primary" id="compose-recipient-move-confirm" disabled>Move recipient</button>
         </div>
       </form>
     </dialog>

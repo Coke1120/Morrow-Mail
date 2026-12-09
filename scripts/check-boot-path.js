@@ -61,6 +61,7 @@ const syntax = [
   "renderer/mail-html-sanitizer.js",
   "renderer/compose-format.js",
   "renderer/compose-recipient-paste.js",
+  "renderer/compose-recipient-move.js",
   "renderer/mail-templates.js",
   "renderer/compose-selection-format.js",
   "renderer/pdf-preview.js",
@@ -2089,7 +2090,8 @@ assert.ok(functionSource(appJs, "requestReplySuggestions").includes("loadSuggest
 assert.ok(functionSource(appJs, "loadSuggestions").includes("aiDraftWrite:replySuggestions"));
 assert.ok(appJs.includes("No reply suggestions."));
 assert.ok(appJs.includes("Load remote content") && appJs.includes("remote-gate"));
-assert.ok(html.includes('id="compose-cc"') && html.includes('id="compose-bcc"') && html.includes('class="compose-fields"'));
+assert.ok(html.includes('id="compose-cc"') && html.includes('id="compose-bcc"') && html.includes('id="compose-to-entry"') && html.includes('class="compose-fields"'));
+assert.ok(!html.includes('id="compose-recipient-paste-open"') && !html.includes('id="compose-recipient-move-open"') && !html.includes('id="compose-recipient-move"'));
 assert.ok(css.includes(".icon-btn") && css.includes(".remote-gate") && css.includes(".compose-fields") && css.includes(".field-row"));
 assert.ok(appJs.includes("inReplyTo") && appJs.includes("threadId"));
 for (const channel of ["mail:reply", "mail:forward"]) {
@@ -3700,6 +3702,7 @@ assert.ok(composeScripts.includes("./mail-html-sanitizer.js")
   && composeScripts.indexOf("./compose-format.js") < composeScripts.indexOf("./app.js")
   && composeScripts.includes("./compose-attachments.js")
   && composeScripts.includes("./compose-recipient-paste.js")
+  && composeScripts.includes("./compose-recipient-move.js")
   && composeScripts.includes("./compose-translation.js"),
   "Compose role must keep compose and sanitizer scripts before app.js");
 assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
@@ -3709,8 +3712,10 @@ assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
   && readerScripts.includes("./spam-block.js"),
   "Reader role must keep reader, attachment, and spam-block scripts before app.js");
 assert.ok(!readerScripts.includes("./compose-recipient-paste.js"), "Reader role must skip compose-only ./compose-recipient-paste.js");
+assert.ok(!readerScripts.includes("./compose-recipient-move.js"), "Reader role must skip compose-only ./compose-recipient-move.js");
 assert.ok(!composeScripts.includes("./spam-block.js"), "Compose role must skip ./spam-block.js");
 assert.ok(!translateScripts.includes("./compose-recipient-paste.js"), "Translate role must skip compose-only ./compose-recipient-paste.js");
+assert.ok(!translateScripts.includes("./compose-recipient-move.js"), "Translate role must skip compose-only ./compose-recipient-move.js");
 for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js", "./sent-followup.js"]) {
   assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);
   assert.ok(!composeScripts.includes(mainOnly), `Compose role must skip main-only script ${mainOnly}`);

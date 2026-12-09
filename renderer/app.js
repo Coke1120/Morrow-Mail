@@ -33313,7 +33313,16 @@ async function loadRecipientSuggest(input, snapshot, query) {
     return;
   }
   const used = recipientSuggestApi().usedAddresses(snapshot.value, snapshot.range);
-  const rows = ((result && result.suggestions) || []).filter((row) => row && row.email && !used.has(row.email));
+  const chipEmails = window.morrowComposeRecipientMove?.chipEmails?.(input);
+  if (chipEmails) {
+    for (const email of chipEmails) used.add(email);
+  }
+  const pasteKey = window.morrowComposeRecipientPaste?.mailboxKey;
+  const rows = ((result && result.suggestions) || []).filter((row) => {
+    if (!row || !row.email || used.has(row.email)) return false;
+    const normalized = typeof pasteKey === "function" ? pasteKey(row.email) : "";
+    return !normalized || !used.has(normalized);
+  });
   if (!rows.length) {
     hideRecipientSuggest();
     return;
@@ -33343,7 +33352,7 @@ function paintRecipientSuggest(input, rows, snapshot = { value: input.value, ran
   recipientSuggestSnapshot = snapshot;
   recipientSuggestIndex = -1;
   for (const id of ["compose-to", "compose-cc", "compose-bcc"]) {
-    const node = document.getElementById(id);
+    const node = document.getElementById(id + "-entry") || document.getElementById(id);
     if (!node || node === input || typeof node.setAttribute !== "function") continue;
     node.setAttribute("aria-expanded", "false");
     if (typeof node.removeAttribute === "function") node.removeAttribute("aria-activedescendant");
@@ -33408,7 +33417,13 @@ function chooseRecipientSuggest(email) {
     hideRecipientSuggest();
     return;
   }
-  const { value, range } = recipientSuggestSnapshot;
+  const snapshot = recipientSuggestSnapshot;
+  if (window.morrowComposeRecipientMove?.acceptSuggest?.(input, choice, snapshot)) {
+    hideRecipientSuggest();
+    if (typeof input.focus === "function") input.focus();
+    return;
+  }
+  const { value, range } = snapshot;
   const next = api.applyChoice(value, choice, range);
   const end = range.end === value.length
     ? next.length
@@ -33467,7 +33482,7 @@ function takeRecipientSuggestEscape() {
 
 function wireRecipientSuggest() {
   for (const id of ["compose-to", "compose-cc", "compose-bcc"]) {
-    const input = $(id);
+    const input = $(id + "-entry") || $(id);
     if (!input || typeof input.addEventListener !== "function") continue;
     input.addEventListener("input", (event) => {
       if (event !== recipientSuggestChoiceEvent && !event.isComposing) scheduleRecipientSuggest(input);
@@ -33512,6 +33527,11 @@ function wire() {
       ? JSON.stringify([state.composeSession, state.composeMeta?.accountId]) : "",
     update: syncComposeRecipientRows,
     notify: setComposeStatus,
+    reveal: field => {
+      if (field === "cc") state.composeShowCc = true;
+      else if (field === "bcc") state.composeShowBcc = true;
+      syncComposeRecipientRows();
+    },
   });
   wireComposeFormat();
   window.morrowMailTemplates?.wireCompose();
