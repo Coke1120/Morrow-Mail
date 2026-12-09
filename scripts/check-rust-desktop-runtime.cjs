@@ -203,14 +203,20 @@ async function main() {
     if (!smokeReadOnlyOnly) {
       const listed = spawnCargo([
         "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
-        "--", "live_core::ai_draft_write::tests::", "--list",
+        "--", "live_core::ai_", "--list",
       ], { encoding: "utf8", timeout: 120_000 });
       if (listed.error) throw listed.error;
       assert.equal(listed.status, 0, listed.stderr);
-      const draftTests = listed.stdout
-        .split(/\r?\n/)
-        .filter(line => /^live_core::ai_draft_write::tests::.*: test$/.test(line.trim()));
+      const testLines = listed.stdout.split(/\r?\n/).map(line => line.trim());
+      const draftTests = testLines
+        .filter(line => /^live_core::ai_draft_write::tests::.*: test$/.test(line));
       assert.ok(draftTests.length >= 4, `Expected >=4 ai_draft_write unit tests, found ${draftTests.length}`);
+      const summaryTranslateTests = testLines
+        .filter(line => /^live_core::ai_summary_translate::tests::.*: test$/.test(line));
+      assert.ok(
+        summaryTranslateTests.length >= 4,
+        `Expected >=4 ai_summary_translate unit tests, found ${summaryTranslateTests.length}`,
+      );
 
       const unit = spawnCargo([
         "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),

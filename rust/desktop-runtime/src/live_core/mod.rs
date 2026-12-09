@@ -1,4 +1,5 @@
 pub(crate) mod ai_draft_write;
+pub(crate) mod ai_summary_translate;
 pub mod async_ipc;
 pub mod db;
 pub mod fts_sync;
@@ -301,15 +302,21 @@ impl ReceiptState {
     }
 }
 
+#[derive(Clone)]
 pub struct SummaryPlan {
     pub req_id: String,
     pub from_reader: bool,
+    pub window_key: WindowKey,
     pub account_id: String,
     pub email_id: String,
     pub body_epoch: i64,
     pub full_available: bool,
     pub full_reason: String,
     pub needs_review: bool,
+    pub created_at_ms: u64,
+    pub source_hash: String,
+    pub backend_fingerprint: Option<String>,
+    pub destination: String,
 }
 
 type EventWakeFn = Arc<dyn Fn() + Send + Sync>;
@@ -492,8 +499,13 @@ pub(crate) struct LiveState {
     pub(crate) reader_seed: Option<Value>,
     pub(crate) receipts: ReceiptState,
     pub(crate) active_drafts: HashMap<String, ai_draft_write::ActiveDraftHandle>,
-    pub(crate) active_translations: HashMap<(bool, String), usize>,
+    pub(crate) active_translations: HashMap<String, ai_summary_translate::ActiveTranslateHandle>,
+    pub(crate) latest_translate_snapshot: Option<ai_summary_translate::TranslateSnapState>,
+    pub(crate) next_translate_seq: u64,
     pub(crate) summary_plans: HashMap<String, SummaryPlan>,
+    pub(crate) active_summaries: HashMap<String, ai_summary_translate::ActiveSummaryHandle>,
+    pub(crate) compose_selection_reviews: HashMap<WindowKey, ai_summary_translate::SelectionReview>,
+    pub(crate) compose_promise_reviews: HashMap<WindowKey, ai_summary_translate::PromiseReview>,
     pub(crate) next_plan_id: u64,
     pub(crate) live_reads: usize,
     pub(crate) updater: LiveUpdater,
@@ -715,7 +727,12 @@ impl<E: PlatformEffects> LiveCore<E> {
                 receipts: ReceiptState::default(),
                 active_drafts: HashMap::new(),
                 active_translations: HashMap::new(),
+                latest_translate_snapshot: None,
+                next_translate_seq: 1,
                 summary_plans: HashMap::new(),
+                active_summaries: HashMap::new(),
+                compose_selection_reviews: HashMap::new(),
+                compose_promise_reviews: HashMap::new(),
                 next_plan_id: 0,
                 live_reads: 0,
                 updater,
@@ -912,6 +929,7 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub fn close_window(&self, key: WindowKey) -> bool {
         ai_draft_write::cancel_window_drafts(self, key);
+        ai_summary_translate::cancel_window_tasks(self, key);
         self.with_session(|session| session.close_window(key))
     }
 
@@ -1165,11 +1183,8 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.with_state(|state| {
             state.reader_seed = None;
             state.receipts.cancel();
-            state
-                .active_translations
-                .retain(|(from_reader, _), _| !*from_reader);
-            state.summary_plans.retain(|_, plan| !plan.from_reader);
         });
+        ai_summary_translate::cancel_reader_tasks(self);
         self.with_effects(|effects| effects.on_reader_close());
     }
 
