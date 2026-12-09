@@ -296,6 +296,8 @@ pub struct MacOsEffects {
     external_urls: LiveExternalUrl,
     notifications: LiveNotifications,
     secrets: MacOsSecrets,
+    window_pipe: Option<Arc<Mutex<Box<dyn io::Write + Send>>>>,
+    reader_open: bool,
 }
 
 impl MacOsEffects {
@@ -332,6 +334,8 @@ impl MacOsEffects {
             } else {
                 MacOsSecrets::Keychain(KeychainStore::default_store())
             },
+            window_pipe: None,
+            reader_open: false,
         }
     }
 
@@ -339,7 +343,12 @@ impl MacOsEffects {
         Self::new_with_options_and_memory(profile_mode, smoke, env_secrets_is_memory())
     }
 
+    fn attach_window_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.window_pipe = Some(pipe);
+    }
+
     fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.attach_window_pipe(Arc::clone(&pipe));
         if let LiveExternalUrl::Pipe(sink) = &mut self.external_urls {
             sink.attach_pipe(Arc::clone(&pipe));
         }
@@ -401,6 +410,46 @@ impl PlatformEffects for MacOsEffects {
 
     fn smoke_mail_notifications(&self) -> &[MailNotificationRequest] {
         self.notifications.read_smoke_notifications()
+    }
+
+    fn on_reader_open(&mut self, _seed: &Value) {
+        self.reader_open = true;
+    }
+
+    fn on_reader_close(&mut self) {
+        self.reader_open = false;
+    }
+
+    fn arrange_reader_pair(&mut self) -> Value {
+        if !self.reader_open {
+            return json!({
+                "ok": false,
+                "message": "Could not place the reader windows side by side."
+            });
+        }
+        let Some(pipe) = self.window_pipe.as_ref() else {
+            return json!({
+                "ok": false,
+                "message": "Could not place the reader windows side by side."
+            });
+        };
+        let frame = json!({ "hostAction": "arrangeReaderPair" }).to_string();
+        let sent = pipe
+            .lock()
+            .ok()
+            .and_then(|mut guard| {
+                writeln!(guard, "{frame}").ok()?;
+                guard.flush().ok()
+            })
+            .is_some();
+        if sent {
+            json!({ "ok": true })
+        } else {
+            json!({
+                "ok": false,
+                "message": "Could not place the reader windows side by side."
+            })
+        }
     }
 
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
@@ -712,6 +761,11 @@ impl LiveProfile {
                 MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false),
             )?,
         })
+    }
+
+    pub fn attach_window_pipe(&self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.core
+            .with_effects(|effects| effects.attach_window_pipe(pipe));
     }
 
     pub fn attach_host_pipe(&self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
@@ -1319,5 +1373,69 @@ mod tests {
             parts[3].chars().next(),
             Some('8' | '9' | 'a' | 'b')
         ));
+    }
+
+    #[test]
+    fn macos_arrange_reader_pair_gates_on_open_reader_and_streams_host_action() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter(mpsc::Sender<String>);
+        impl io::Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let text = String::from_utf8_lossy(buf).into_owned();
+                self.0
+                    .send(text)
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_profile();
+        seed_db(dir.path());
+        let (tx, rx) = mpsc::channel::<String>();
+        let pipe: Arc<Mutex<Box<dyn io::Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(ChannelWriter(tx))));
+        let live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
+        live.attach_window_pipe(pipe);
+
+        let closed = live.reply(Window::Main, &json!({ "channel": "reader:arrangePair" }));
+        assert_eq!(closed["value"]["ok"], false);
+        assert!(rx.try_recv().is_err());
+
+        let opened = live.reply(
+            Window::Main,
+            &json!({
+                "channel": "reader:open",
+                "payload": { "accountId": "syn-1", "messageId": "m-1" }
+            }),
+        );
+        assert_eq!(opened["value"]["ok"], true);
+
+        let arranged = live.reply(Window::Main, &json!({ "channel": "reader:arrangePair" }));
+        assert_eq!(arranged["value"]["ok"], true);
+        let frame: Value = serde_json::from_str(rx.recv().unwrap().trim()).unwrap();
+        assert_eq!(frame, json!({ "hostAction": "arrangeReaderPair" }));
+
+        live.close_reader();
+        let after_close = live.reply(Window::Main, &json!({ "channel": "reader:arrangePair" }));
+        assert_eq!(after_close["value"]["ok"], false);
+    }
+
+    #[test]
+    fn macos_prepare_receipt_pdf_supports_html_and_plain_presentations() {
+        let dir = temp_profile();
+        seed_db(dir.path());
+        let live = LiveProfile::new_with_mode(dir.path().to_owned(), true).unwrap();
+
+        let html_res = live.prepare_receipt_pdf("syn-1", "m-1", "html");
+        let html_doc = html_res["value"]["html"].as_str().unwrap();
+        assert!(html_doc.contains("<p>Plain</p>"));
+
+        let plain_res = live.prepare_receipt_pdf("syn-1", "m-1", "plain");
+        let plain_doc = plain_res["value"]["html"].as_str().unwrap();
+        assert!(plain_doc.contains("<div class=\"plain\""));
     }
 }
