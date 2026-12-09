@@ -1759,6 +1759,20 @@ fn dispatch_spoke<E: PlatformEffects>(
     payload: &Value,
 ) -> Option<Value> {
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    if core.live_sqlite && !core.directory.join(super::MAIL_DB).exists() {
+        core.close_cached_db();
+        let outcome = core.with_effects(|effects| {
+            super::mail_schema::ensure_live_mail_db(effects, &core.directory)
+        });
+        match outcome {
+            Ok(notes) => {
+                for note in notes {
+                    core.push_debug_line("storage.normalize", &note);
+                }
+            }
+            Err(err) => core.push_debug_line("storage.normalize", &err),
+        }
+    }
     let route_folder_mgmt_to_engine = window == Window::Main
         && channel == "mail:folderManagement"
         && should_route_folder_management_to_mail_engine(core, payload);

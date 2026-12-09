@@ -4732,3 +4732,488 @@ fn compose_settings_get_and_save_return_contract_envelope_and_handle_window_gate
     );
     assert_eq!(after["value"], saved["value"]);
 }
+
+#[test]
+fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_empty_accounts() {
+    use rusqlite::OpenFlags;
+    use std::collections::HashMap;
+
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    assert!(!db_path.exists());
+
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    assert!(
+        db_path.exists(),
+        "live mode startup must create mail.sqlite"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&db_path).unwrap();
+        assert!(!meta.file_type().is_symlink() && meta.is_file());
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(meta.mode() & 0o777, 0o600);
+    }
+
+    for sidecar in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
+        assert!(!dir.path().join(sidecar).exists(), "unexpected {sidecar}");
+    }
+
+    let check_schema = |path: &Path| {
+        let ro = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let tables: Vec<String> = ro
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for expected in [
+            "accounts",
+            "attachment_bytes",
+            "folders",
+            "gmail_aliases",
+            "gmail_messages",
+            "imap_dispositions",
+            "message_fts",
+            "message_fts_doc",
+            "messages",
+            "morrow_storage",
+            "personal_followups",
+            "recipient_changes",
+            "recipient_revision",
+            "scheduled_sends",
+            "sent_followup_history",
+            "sent_followups",
+            "zip_attachments",
+        ] {
+            assert!(
+                tables.iter().any(|t| t == expected),
+                "missing core table {expected} in {tables:?}"
+            );
+        }
+
+        let (gen, seq): (String, i64) = ro
+            .query_row(
+                "SELECT generation, sequence FROM morrow_storage WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(gen.len(), 32);
+        assert!(gen.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(seq, 0);
+
+        let rev: i64 = ro
+            .query_row(
+                "SELECT value FROM recipient_revision WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev, 0);
+
+        let triggers: Vec<String> = ro
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(triggers.contains(&"recipient_headers_insert".to_owned()));
+        assert!(triggers.contains(&"recipient_headers_update".to_owned()));
+
+        let indexes: Vec<String> = ro
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for idx in [
+            "idx_messages_account_folder_sort",
+            "idx_messages_account_folder_uid",
+            "idx_messages_account_gmail",
+            "idx_messages_account_unread_sort",
+            "idx_messages_folder_nocase_sort",
+            "idx_messages_global_sort",
+            "message_fts_message",
+            "recipient_changes_revision",
+            "recipient_headers_page",
+        ] {
+            assert!(indexes.contains(&idx.to_owned()), "missing index {idx}");
+        }
+
+        let col_pos: HashMap<String, i64> = ro
+            .prepare("SELECT cid, name FROM pragma_table_info('messages', 'main')")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(0)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(col_pos["to_json"] < 20);
+        assert!(col_pos["cc_json"] < 20);
+        assert!(col_pos["bcc_json"] < 20);
+        assert!(col_pos["list_sort_ts"] < 20);
+        assert!(col_pos["gmail_id"] < 31);
+        assert!(col_pos["attachments_json"] >= 31);
+        assert!(col_pos["text_body"] >= 31);
+        assert!(col_pos["html_body"] >= 31);
+    };
+
+    check_schema(&db_path);
+
+    let accts = core.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
+    assert_eq!(accts["value"]["success"], true, "{accts}");
+    assert_eq!(accts["value"]["data"], json!([]));
+
+    let sched = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listScheduled", "payload": { "summary": true } }),
+    );
+    assert_eq!(sched["value"]["success"], true, "{sched}");
+
+    let suggest = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "" } }),
+    );
+    assert_eq!(suggest["value"]["success"], true, "{suggest}");
+    assert_eq!(suggest["value"]["data"]["suggestions"], json!([]));
+
+    // Runtime self-heal in dispatch_spoke recreates mail.sqlite if deleted while running.
+    core.close_cached_db();
+    std::fs::remove_file(&db_path).unwrap();
+    assert!(!db_path.exists());
+
+    let connect = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:connectImapSmtp", "payload": {} }),
+    );
+    assert_ne!(
+        connect["value"]["error"]["code"], "mail_not_ready",
+        "{connect}"
+    );
+    assert!(
+        db_path.exists(),
+        "dispatch_spoke must self-heal mail.sqlite"
+    );
+    check_schema(&db_path);
+
+    let accts_after = core.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
+    assert_eq!(accts_after["value"]["success"], true, "{accts_after}");
+    assert_eq!(accts_after["value"]["data"], json!([]));
+}
+
+#[test]
+fn w1_a_strict_synthetic_and_smoke_never_create_or_mutate_mail_db() {
+    use sha2::{Digest, Sha256};
+
+    // 1. Empty directory under live_sqlite == false (smoke / readonly) creates zero files.
+    let empty_dir = temp_profile();
+    let empty_core = LiveCore::new(empty_dir.path().to_owned(), TestEffects::default()).unwrap();
+    for req in [
+        json!({ "channel": "mail:listAccounts" }),
+        json!({ "channel": "mail:connectImapSmtp", "payload": {} }),
+        json!({ "channel": "mail:addAccount", "payload": {} }),
+        json!({ "channel": "mail:listScheduled", "payload": { "summary": true } }),
+        json!({ "channel": "mail:suggestRecipients", "payload": { "query": "a" } }),
+    ] {
+        let _ = empty_core.reply(Window::Main, &req);
+    }
+    assert!(!empty_dir.path().join(MAIL_DB).exists());
+    assert_eq!(std::fs::read_dir(empty_dir.path()).unwrap().count(), 0);
+
+    // 2. Existing synthetic DB keeps exact SHA-256 across all smoke/read/connect calls.
+    let syn_dir = temp_profile();
+    seed_synthetic_db(syn_dir.path());
+    let db_path = syn_dir.path().join(MAIL_DB);
+    let sha_before: Vec<u8> = Sha256::digest(std::fs::read(&db_path).unwrap()).to_vec();
+
+    let syn_core = LiveCore::new(syn_dir.path().to_owned(), TestEffects::default()).unwrap();
+    for req in [
+        json!({ "channel": "mail:listAccounts" }),
+        json!({ "channel": "mail:listFromCache", "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 20, "offset": 0 } }),
+        json!({ "channel": "mail:connectImapSmtp", "payload": {} }),
+        json!({ "channel": "mail:addAccount", "payload": {} }),
+        json!({ "channel": "mail:suggestRecipients", "payload": { "query": "alice" } }),
+    ] {
+        let _ = syn_core.reply(Window::Main, &req);
+    }
+    let sha_after: Vec<u8> = Sha256::digest(std::fs::read(&db_path).unwrap()).to_vec();
+    assert_eq!(sha_after, sha_before, "StrictSynthetic mutated mail.sqlite");
+    for sidecar in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
+        assert!(!syn_dir.path().join(sidecar).exists(), "created {sidecar}");
+    }
+}
+
+#[test]
+fn w1_a_live_sqlite_backfills_legacy_electron_columns_and_recipient_triggers_work() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL
+             );
+             INSERT INTO accounts VALUES ('leg-1', 'legacy@example.invalid');
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                PRIMARY KEY (account_id, path)
+             );
+             INSERT INTO folders VALUES ('leg-1', 'INBOX', 'Inbox');
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                date_iso TEXT NOT NULL,
+                list_sort_ts INTEGER NOT NULL,
+                body_complete INTEGER NOT NULL DEFAULT 1,
+                text_body TEXT,
+                html_body TEXT
+             );
+             INSERT INTO messages VALUES
+                ('m-poisoned', 'leg-1', 'INBOX', 'Poisoned', 'Initial <init@example.invalid>', '2026-01-01T00:00:00Z', 1000, 1, NULL, NULL),
+                ('m-text', 'leg-1', 'INBOX', 'Text', 'Text <text@example.invalid>', '2026-01-01T00:01:00Z', 2000, 1, 'Hello text', NULL),
+                ('m-html', 'leg-1', 'INBOX', 'Html', 'Html <html@example.invalid>', '2026-01-01T00:02:00Z', 3000, 1, NULL, '<p>Hello html</p>');
+             CREATE TABLE scheduled_sends (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                send_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+    }
+
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+
+    // Verify backfilled columns + v2.1.4 body_complete / has_body self-heal.
+    {
+        let rw = Connection::open(&db_path).unwrap();
+        rw.pragma_update(None, "trusted_schema", false).unwrap();
+
+        for (table, expected_cols) in [
+            (
+                "accounts",
+                [
+                    "username",
+                    "profile",
+                    "display_name",
+                    "label",
+                    "auth_kind",
+                    "mail_transport",
+                    "gmail_generation",
+                    "send_as_json",
+                ]
+                .as_slice(),
+            ),
+            (
+                "folders",
+                [
+                    "well_known",
+                    "provider_id",
+                    "unread",
+                    "total",
+                    "uid_validity",
+                    "uid_cursor",
+                    "synced_at",
+                    "initial_sync_done",
+                ]
+                .as_slice(),
+            ),
+            (
+                "messages",
+                [
+                    "from_address",
+                    "from_display_name",
+                    "to_json",
+                    "cc_json",
+                    "bcc_json",
+                    "has_body",
+                    "body_retry_blocked",
+                    "replied",
+                    "forwarded",
+                    "recipient_headers_json",
+                    "dsn_redraft_json",
+                    "disposition_json",
+                    "list_unsubscribe_json",
+                ]
+                .as_slice(),
+            ),
+            (
+                "scheduled_sends",
+                ["error", "message_id", "receipt_json", "summary_json"].as_slice(),
+            ),
+        ] {
+            for col in expected_cols {
+                assert!(
+                    super::db::has_column(&rw, table, col),
+                    "missing backfilled column {table}.{col}"
+                );
+            }
+        }
+
+        let (p_comp, p_has): (i64, i64) = rw
+            .query_row(
+                "SELECT body_complete, has_body FROM messages WHERE id = 'm-poisoned'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((p_comp, p_has), (0, 0));
+
+        let t_has: i64 = rw
+            .query_row(
+                "SELECT has_body FROM messages WHERE id = 'm-text'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let h_has: i64 = rw
+            .query_row(
+                "SELECT has_body FROM messages WHERE id = 'm-html'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((t_has, h_has), (1, 1));
+    }
+
+    // Warm RecipientIndex from legacy rows, then insert/update via SQL under trusted_schema=OFF.
+    let initial = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "init@" } }),
+    );
+    assert_eq!(
+        initial["value"]["data"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    {
+        let rw = Connection::open(&db_path).unwrap();
+        rw.pragma_update(None, "trusted_schema", false).unwrap();
+        rw.execute(
+            "INSERT INTO messages (id, account_id, folder_path, from_addr, to_json, date_iso, list_sort_ts, is_draft)
+             VALUES ('m-new', 'leg-1', 'INBOX', 'New Sender <new-sender@example.invalid>', '[\"New Rcpt <new-rcpt@example.invalid>\"]', '2026-01-02T00:00:00Z', 4000, 0)",
+            [],
+        )
+        .unwrap();
+        let rev_after_insert: i64 = rw
+            .query_row(
+                "SELECT value FROM recipient_revision WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev_after_insert, 1);
+
+        let change_rev: i64 = rw
+            .query_row(
+                "SELECT revision FROM recipient_changes WHERE id = 'm-new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(change_rev, 1);
+
+        // Draft insert must NOT trigger recipient_revision increment.
+        rw.execute(
+            "INSERT INTO messages (id, account_id, folder_path, from_addr, to_json, date_iso, list_sort_ts, is_draft)
+             VALUES ('m-draft', 'leg-1', 'Drafts', 'Draft <draft@example.invalid>', '[\"Draft Rcpt <draft-rcpt@example.invalid>\"]', '2026-01-02T00:01:00Z', 4100, 1)",
+            [],
+        )
+        .unwrap();
+        let rev_after_draft: i64 = rw
+            .query_row(
+                "SELECT value FROM recipient_revision WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev_after_draft, 1);
+
+        // Updating recipient columns on non-draft must increment recipient_revision.
+        rw.execute(
+            "UPDATE messages SET to_json = '[\"Updated Rcpt <updated-rcpt@example.invalid>\"]' WHERE id = 'm-new'",
+            [],
+        )
+        .unwrap();
+        let rev_after_update: i64 = rw
+            .query_row(
+                "SELECT value FROM recipient_revision WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev_after_update, 2);
+    }
+
+    let updated = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "updated-rcpt@" } }),
+    );
+    assert_eq!(updated["value"]["success"], true, "{updated}");
+    assert_eq!(
+        updated["value"]["data"]["suggestions"][0]["email"],
+        "updated-rcpt@example.invalid"
+    );
+
+    let draft_suggest = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "draft-rcpt@" } }),
+    );
+    assert_eq!(draft_suggest["value"]["data"]["suggestions"], json!([]));
+}
+
+#[test]
+fn w1_a_live_sqlite_refuses_symlink_hardlink_and_unsafe_sidecars() {
+    let effects = TestEffects::default();
+
+    // .live sidecar must abort before creating mail.sqlite.
+    let live_sidecar_dir = temp_profile();
+    std::fs::write(live_sidecar_dir.path().join("mail.sqlite.live"), b"stale").unwrap();
+    let err =
+        super::mail_schema::ensure_live_mail_db(&effects, live_sidecar_dir.path()).unwrap_err();
+    assert!(!err.is_empty());
+    assert!(!live_sidecar_dir.path().join(MAIL_DB).exists());
+
+    #[cfg(unix)]
+    {
+        // Symlink mail.sqlite must be refused.
+        let sym_dir = temp_profile();
+        let target = sym_dir.path().join("outside.sqlite");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.path().join(MAIL_DB)).unwrap();
+        assert!(super::mail_schema::ensure_live_mail_db(&effects, sym_dir.path()).is_err());
+
+        // Multi-hardlink mail.sqlite (nlink > 1) must be refused.
+        let hl_dir = temp_profile();
+        let orig = hl_dir.path().join("orig.sqlite");
+        std::fs::write(&orig, b"").unwrap();
+        std::fs::hard_link(&orig, hl_dir.path().join(MAIL_DB)).unwrap();
+        assert!(super::mail_schema::ensure_live_mail_db(&effects, hl_dir.path()).is_err());
+
+        // Symlink profile directory must be refused.
+        let real_dir = temp_profile();
+        let parent_dir = temp_profile();
+        let sym_profile = parent_dir.path().join("sym-profile");
+        std::os::unix::fs::symlink(real_dir.path(), &sym_profile).unwrap();
+        assert!(super::mail_schema::ensure_live_mail_db(&effects, &sym_profile).is_err());
+        assert!(!real_dir.path().join(MAIL_DB).exists());
+    }
+}
