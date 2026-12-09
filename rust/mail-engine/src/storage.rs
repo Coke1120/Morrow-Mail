@@ -1792,28 +1792,73 @@ pub fn cleanup_submitted_draft(
     if !table_exists(db, "messages") {
         return false;
     }
+    let cols = table_columns(db, "messages");
+    let col_or_null = |col: &str| {
+        if cols.contains(col) {
+            col.to_owned()
+        } else {
+            format!("NULL AS {col}")
+        }
+    };
+    let sql = format!(
+        "SELECT id, account_id, COALESCE(folder_path, ''), rfc_message_id,
+                COALESCE(thread_id, ''), in_reply_to, COALESCE(subject, ''),
+                COALESCE(from_addr, ''), {from_address}, {from_display_name},
+                COALESCE(to_json, '[]'), COALESCE(cc_json, '[]'), COALESCE(bcc_json, '[]'),
+                html_body, text_body, COALESCE(attachments_json, '[]'),
+                COALESCE(date_iso, ''), {disposition_json}
+         FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
+        from_address = col_or_null("from_address"),
+        from_display_name = col_or_null("from_display_name"),
+        disposition_json = col_or_null("disposition_json"),
+    );
     let row = db
-        .query_row(
-            "SELECT subject, COALESCE(html_body, ''), COALESCE(to_json, '[]'), COALESCE(cc_json, '[]'), COALESCE(bcc_json, '[]')
-             FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
-            params![did, account_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        )
+        .query_row(&sql, params![did, account_id], |r| {
+            let from_addr: String = r.get(7)?;
+            let from_address = r
+                .get::<_, Option<String>>(8)?
+                .unwrap_or_else(|| bare_address(&from_addr));
+            let from_display_name = r.get::<_, Option<String>>(9)?.unwrap_or_default();
+            let disposition_json = r.get::<_, Option<String>>(17)?;
+            let mut parts = vec![
+                json!(r.get::<_, String>(0)?),
+                json!(r.get::<_, String>(1)?),
+                json!(r.get::<_, String>(2)?),
+                json!(r.get::<_, Option<String>>(3)?),
+                json!(r.get::<_, String>(4)?),
+                json!(r.get::<_, Option<String>>(5)?),
+                json!(r.get::<_, String>(6)?),
+                json!(from_addr.clone()),
+                json!(r.get::<_, String>(10)?),
+                json!(r.get::<_, String>(11)?),
+                json!(r.get::<_, String>(12)?),
+                json!(r.get::<_, Option<String>>(13)?),
+                json!(r.get::<_, Option<String>>(14)?),
+                json!(r.get::<_, String>(15)?),
+                json!(r.get::<_, String>(16)?),
+            ];
+            if let Some(disp) = disposition_json.filter(|s| !s.is_empty()) {
+                parts.push(json!(disp));
+            }
+            if !from_display_name.is_empty() {
+                let addr = bare_address(&from_address);
+                let matches_cached = !addr.is_empty()
+                    && from_addr
+                        .strip_prefix(&from_display_name)
+                        .is_some_and(|tail| tail.to_lowercase() == format!(" <{addr}>"));
+                if !matches_cached {
+                    parts.push(json!(from_display_name));
+                }
+            }
+            Ok(parts)
+        })
         .optional()
         .ok()
         .flatten();
-    let Some((subj, html, to_j, cc_j, bcc_j)) = row else {
+    let Some(parts) = row else {
         return true;
     };
-    let candidate = sha256_hex(format!("{subj}\n{html}\n{to_j}\n{cc_j}\n{bcc_j}").as_bytes());
+    let candidate = sha256_hex(&serde_json::to_vec(&parts).unwrap_or_default());
     if candidate != rev && rev != sha256_hex(did.as_bytes()) {
         return false;
     }
@@ -2013,5 +2058,52 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_submitted_draft_matches_15_field_revision_and_legacy_fallback() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                rfc_message_id TEXT, thread_id TEXT NOT NULL, in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                bcc_json TEXT NOT NULL DEFAULT '[]', html_body TEXT, text_body TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                disposition_json TEXT, is_draft INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES (
+                'd-1', 'acct-1', 'Drafts', '<msg@example.test>', 'thr-1', '<parent@example.test>',
+                'Subj', 'owner@example.test', 'owner@example.test', 'Alias Name',
+                '[\"to@example.test\"]', '[]', '[]', '<p>Body</p>', 'Body',
+                '[{\"id\":\"b1\"}]', '2026-12-09T00:00:00Z', '{\"kind\":\"reply\"}', 1
+            )",
+            [],
+        )
+        .unwrap();
+
+        let wrong_rev = "0".repeat(64);
+        assert!(!cleanup_submitted_draft(
+            &db,
+            "acct-1",
+            Some("d-1"),
+            Some(&wrong_rev)
+        ));
+        let legacy_rev = sha256_hex(b"d-1");
+        assert!(cleanup_submitted_draft(
+            &db,
+            "acct-1",
+            Some("d-1"),
+            Some(&legacy_rev)
+        ));
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

@@ -159,7 +159,7 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:getComposeContext", payload: { accountId: "a", kind: "new" } },
     { channel: "mail:getComposeContext", payload: { accountId: "a", kind: "new", fromAddress: "spoof@evil.invalid" } },
     { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: "spoof@evil.invalid", to: ["x@y.invalid"], subject: "S", body: "<p>B</p>" } },
-    { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: owner, to: ["x@y.invalid"], subject: "Draft 1", body: "<p>Wording</p>" } },
+    { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: owner, to: ["Display <x@y.invalid>", "pending@"], subject: "Draft 1", body: "<p>Wording</p>" } },
     { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: ["x@y.invalid"], subject: "Sched", body: "<p>Later</p>", sendAt: future } },
     { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Xss", subject: "S", htmlBody: "<p onclick=\"alert(1)\">bad</p>" } },
     { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Good", subject: "Greeting", htmlBody: "<p>Hi</p>" } },
@@ -171,6 +171,7 @@ function checkB23Ipc(b23Dir) {
 
   assert.equal(phase1[0].value.success, true);
   assert.equal(phase1[1].value.success, true);
+  assert.ok(phase1[1].value.data.settings && typeof phase1[1].value.data.settings === "object");
   assert.equal(phase1[2].value.error.code, "invalid_from");
   assert.equal(phase1[3].value.error.code, "invalid_from");
   assert.equal(phase1[4].value.success, true);
@@ -211,6 +212,7 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:editScheduled", payload: { id: schedId } },
   ]);
   assert.equal(phase2[1].value.data.email.id, draftId);
+  assert.deepEqual(phase2[1].value.data.email.to, ["Display <x@y.invalid>", "pending@"]);
   assert.equal(phase2[2].value.data.revision, draftRev);
   assert.equal(phase2[4].value.success, true);
   assert.equal(phase2[5].value.data.sent.length, 1);
