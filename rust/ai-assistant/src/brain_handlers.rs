@@ -98,7 +98,12 @@ fn recent_mail_rows(profile_dir: Option<&Path>) -> Vec<Value> {
         .collect()
 }
 
-pub fn persona_from(store: &BrainStore, cfg: &AiConfig, profile_dir: Option<&Path>) -> Value {
+pub fn persona_from(
+    host: &dyn SpokeHost,
+    store: &BrainStore,
+    cfg: &AiConfig,
+    profile_dir: Option<&Path>,
+) -> Value {
     let generated = store.generated.as_ref();
     let mut writing_rows: Vec<Value> = store
         .user_rules
@@ -178,7 +183,7 @@ pub fn persona_from(store: &BrainStore, cfg: &AiConfig, profile_dir: Option<&Pat
         }));
     }
 
-    if !cfg.has_key() {
+    if !cfg.is_configured(host) {
         sections.push(json!({
             "id": "ai-setup",
             "title": "AI endpoint",
@@ -186,7 +191,7 @@ pub fn persona_from(store: &BrainStore, cfg: &AiConfig, profile_dir: Option<&Pat
             "rows": [{
                 "id": "ai-setup:0",
                 "label": "Not configured",
-                "value": "Open Morrow Mail -> AI Setup and choose ChatGPT or an OpenAI-compatible base URL, API key, and model id.",
+                "value": "Open Settings -> AI and choose ChatGPT or an OpenAI-compatible base URL, API key, and model id.",
                 "source": "auto",
             }],
         }));
@@ -228,10 +233,15 @@ pub fn persona_from(store: &BrainStore, cfg: &AiConfig, profile_dir: Option<&Pat
     })
 }
 
-pub fn snapshot(ai_dir: &Path, cfg: &AiConfig, profile_dir: Option<&Path>) -> Value {
+pub fn snapshot(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    cfg: &AiConfig,
+    profile_dir: Option<&Path>,
+) -> Value {
     let store = BrainStore::load(ai_dir);
     json!({
-        "persona": persona_from(&store, cfg, profile_dir),
+        "persona": persona_from(host, &store, cfg, profile_dir),
         "fetchedAt": now_iso(),
     })
 }
@@ -283,7 +293,7 @@ pub fn refresh_or_rebuild(
     mode: &str,
 ) -> Value {
     let is_refresh = mode == "refresh";
-    if !cfg.has_key() {
+    if !cfg.is_configured(host) {
         if is_refresh {
             host.emit_event(
                 "emailBrain:refreshState",
@@ -410,7 +420,7 @@ pub fn refresh_or_rebuild(
         }),
     ];
 
-    let parsed = match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    let parsed = match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
         Ok(v) => v,
         Err(msg) => {
             emit_job_failure(host, is_refresh, &msg);
@@ -508,7 +518,7 @@ pub fn add_writing_rule(
         return fail("ai-error", &e);
     }
     host.emit_event("emailBrain:updated", json!({}));
-    ok(snapshot(ai_dir, cfg, Some(profile_dir)))
+    ok(snapshot(host, ai_dir, cfg, Some(profile_dir)))
 }
 
 pub fn set_writing_rule(
@@ -560,7 +570,7 @@ pub fn set_writing_rule(
         return fail("ai-error", &e);
     }
     host.emit_event("emailBrain:updated", json!({}));
-    ok(snapshot(ai_dir, cfg, Some(profile_dir)))
+    ok(snapshot(host, ai_dir, cfg, Some(profile_dir)))
 }
 
 pub fn forget_or_delete_rule(
@@ -671,7 +681,7 @@ pub fn save_categories(ai_dir: &Path, incoming: &Value) -> Value {
     ok(json!(store.categories))
 }
 
-pub fn add_category_via_prompt(cfg: &AiConfig, params: &Value) -> Value {
+pub fn add_category_via_prompt(host: &dyn SpokeHost, cfg: &AiConfig, params: &Value) -> Value {
     let prompt = vec![
         json!({
             "role": "system",
@@ -682,7 +692,7 @@ pub fn add_category_via_prompt(cfg: &AiConfig, params: &Value) -> Value {
             "content": params["prompt"].as_str().unwrap_or("")
         }),
     ];
-    match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
         Ok(parsed) => ok(json!({
             "command": {
                 "kind": "add_category",
@@ -695,7 +705,7 @@ pub fn add_category_via_prompt(cfg: &AiConfig, params: &Value) -> Value {
     }
 }
 
-pub fn fix_category(cfg: &AiConfig, params: &Value) -> Value {
+pub fn fix_category(host: &dyn SpokeHost, cfg: &AiConfig, params: &Value) -> Value {
     let item_id = params.get("itemId").cloned().unwrap_or(Value::Null);
     let prompt = vec![
         json!({
@@ -710,7 +720,7 @@ pub fn fix_category(cfg: &AiConfig, params: &Value) -> Value {
             })).unwrap_or_default()
         }),
     ];
-    match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
         Ok(parsed) => ok(json!({
             "category": {
                 "id": item_id,
@@ -738,7 +748,7 @@ pub fn fix_item(
         );
     }
     let initial = BrainStore::load(ai_dir);
-    let persona = persona_from(&initial, cfg, Some(profile_dir));
+    let persona = persona_from(host, &initial, cfg, Some(profile_dir));
     let selected = persona["profile"]["sections"]
         .as_array()
         .into_iter()
@@ -771,7 +781,7 @@ pub fn fix_item(
             "content": serde_json::to_string(params).unwrap_or_default()
         }),
     ];
-    let text = match chat_completions(cfg, prompt, 0.2) {
+    let text = match chat_completions(host, cfg, prompt, 0.2) {
         Ok(t) => t.trim().to_owned(),
         Err(e) => return fail("ai-error", &e),
     };
@@ -1243,6 +1253,25 @@ pub fn execute_skill(
     let run_mode = if scheduled { "scheduled" } else { "on_demand" };
     let schedule_state = if scheduled { "fired" } else { "disabled" };
 
+    if !cfg.is_configured(host) {
+        return Ok(json!({
+            "accepted": false,
+            "skillId": skill_id,
+            "runMode": run_mode,
+            "schedule": schedule_state,
+            "error": "Choose ChatGPT or add an API key in Settings -> AI.",
+        }));
+    }
+    if !mailbox::has_accounts(profile_dir) {
+        return Ok(json!({
+            "accepted": false,
+            "skillId": skill_id,
+            "runMode": run_mode,
+            "schedule": schedule_state,
+            "error": "Connect a mailbox. Sample mail is not used.",
+        }));
+    }
+
     if scheduled {
         if let Err(err) = verify_automatic_consent(host, ai_dir, cfg) {
             return Ok(json!({
@@ -1255,25 +1284,6 @@ pub fn execute_skill(
                 "error": err,
             }));
         }
-    }
-
-    if !cfg.has_key() {
-        return Ok(json!({
-            "accepted": false,
-            "skillId": skill_id,
-            "runMode": run_mode,
-            "schedule": schedule_state,
-            "error": "Choose ChatGPT or add an API key in Morrow Mail -> AI Setup.",
-        }));
-    }
-    if !mailbox::has_accounts(profile_dir) {
-        return Ok(json!({
-            "accepted": false,
-            "skillId": skill_id,
-            "runMode": run_mode,
-            "schedule": schedule_state,
-            "error": "Connect a mailbox. Sample mail is not used.",
-        }));
     }
 
     let selected = params
@@ -1371,6 +1381,7 @@ pub fn execute_skill(
     .unwrap_or_default();
 
     let model_res = chat_completions(
+        host,
         cfg,
         vec![
             json!({ "role": "system", "content": system_prompt }),
@@ -1503,74 +1514,330 @@ pub fn run_skill(
     }
 }
 
-pub fn confirm_proposal(ai_dir: &Path, profile_dir: &Path, params: &Value) -> Value {
-    let proposal_id = params["proposalId"].as_str().unwrap_or("").trim();
-    let store = AgentStore::load(ai_dir);
-    let pending = || -> Vec<Value> {
-        store
-            .proposals
+pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
+    let mut store = AgentStore::load(ai_dir);
+    let has_pending = store
+        .proposals
+        .iter()
+        .any(|p| p.get("filing").and_then(|f| f["status"].as_str()) == Some("pending"));
+    if !has_pending {
+        return;
+    }
+    let mut dirty = false;
+    for proposal in &mut store.proposals {
+        let filing_status = proposal
+            .get("filing")
+            .and_then(|f| f["status"].as_str())
+            .unwrap_or("");
+        if filing_status != "pending" {
+            continue;
+        }
+        let action_id = proposal
+            .get("filing")
+            .and_then(|f| f["actionId"].as_str())
+            .unwrap_or("");
+        let Some((status, error_msg)) = mailbox::lookup_mail_action(profile_dir, action_id) else {
+            continue;
+        };
+        let now = now_iso();
+        match status.as_str() {
+            "completed" => {
+                proposal["status"] = json!("confirmed");
+                proposal["confirmedAt"] = json!(now.clone());
+                proposal["filing"]["status"] = json!("completed");
+                proposal["filing"]["at"] = json!(now);
+                if let Some(map) = proposal["filing"].as_object_mut() {
+                    map.remove("error");
+                }
+                dirty = true;
+            }
+            "superseded" => {
+                proposal["filing"]["status"] = json!("unknown");
+                proposal["filing"]["error"] = json!(error_msg.unwrap_or_else(|| {
+                    "A newer mailbox action superseded this move. Check the mailbox before retrying.".to_owned()
+                }));
+                proposal["filing"]["at"] = json!(now);
+                dirty = true;
+            }
+            "failed" => {
+                proposal["filing"]["status"] = json!("failed");
+                proposal["filing"]["error"] = json!(error_msg
+                    .unwrap_or_else(|| "The mailbox did not complete this filing.".to_owned()));
+                proposal["filing"]["at"] = json!(now);
+                dirty = true;
+            }
+            _ => {}
+        }
+    }
+    if dirty {
+        let _ = store.save(ai_dir);
+    }
+}
+
+pub fn confirm_proposal(
+    host: &mut dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    params: &Value,
+) -> Value {
+    reconcile_filing_store(ai_dir, profile_dir);
+    let proposal_id = params["proposalId"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let mut store = AgentStore::load(ai_dir);
+    let pending = |s: &AgentStore| -> Vec<Value> {
+        s.proposals
             .iter()
             .filter(|p| p["status"].as_str() == Some("pending"))
             .cloned()
             .collect()
     };
-    let Some(proposal) = store
-        .proposals
-        .iter()
-        .find(|p| p["id"].as_str() == Some(proposal_id) && p["status"].as_str() == Some("pending"))
-    else {
+    let Some(pos) = store.proposals.iter().position(|p| {
+        p["id"].as_str() == Some(&proposal_id) && p["status"].as_str() == Some("pending")
+    }) else {
         return fail("ai-error", "That proposal is not waiting for confirmation.");
     };
 
     if matches!(
-        proposal.get("filing").and_then(|f| f["status"].as_str()),
+        store.proposals[pos]
+            .get("filing")
+            .and_then(|f| f["status"].as_str()),
         Some("pending" | "unknown")
     ) {
         return ok(json!({
             "accepted": false,
-            "pending": proposal["filing"]["status"].as_str() != Some("unknown"),
+            "pending": store.proposals[pos]["filing"]["status"].as_str() != Some("unknown"),
             "proposalId": proposal_id,
             "error": "This filing is waiting for mailbox confirmation or is uncertain. Check the mailbox before retrying.",
-            "proposals": pending(),
+            "proposals": pending(&store),
         }));
     }
 
-    let message_id = proposal["messageId"].as_str().unwrap_or("");
-    let Some(message) = mailbox::message_by_id(profile_dir, message_id) else {
+    let message_id = store.proposals[pos]["messageId"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let Some(message) = mailbox::message_by_id(profile_dir, &message_id) else {
         return ok(json!({
             "accepted": false,
             "proposalId": proposal_id,
             "error": "That message is not in the local mailbox. Nothing was moved.",
-            "proposals": pending(),
+            "proposals": pending(&store),
         }));
     };
 
-    let label_name = clip_str(proposal["labelName"].as_str().unwrap_or(""), 80);
+    let label_name = clip_str(store.proposals[pos]["labelName"].as_str().unwrap_or(""), 80);
     if label_name.is_empty() {
         return ok(json!({
             "accepted": false,
             "proposalId": proposal_id,
             "error": "That proposal has no folder name. Nothing was moved.",
-            "proposals": pending(),
+            "proposals": pending(&store),
         }));
     }
 
-    let folder_ok =
-        mailbox::has_folder(profile_dir, &message.account_id, &label_name).unwrap_or(false);
-    if !folder_ok {
+    let phase = params["phase"].as_str().unwrap_or("");
+    let target_folder = mailbox::find_folder(profile_dir, &message.account_id, &label_name);
+    if phase == "prepare" {
+        return ok(json!({
+            "accepted": true,
+            "ready": true,
+            "proposalId": proposal_id,
+            "messageId": message.id,
+            "accountId": message.account_id,
+            "sourceFolderPath": message.folder_path,
+            "labelName": label_name,
+            "targetFolderPath": target_folder,
+            "proposals": pending(&store),
+        }));
+    }
+
+    if let Some(filing_obj) = params.get("filing").and_then(Value::as_object) {
+        let req_msg = params["messageId"].as_str().unwrap_or("").trim();
+        let req_acct = params["accountId"].as_str().unwrap_or("").trim();
+        let req_label = params["labelName"].as_str().unwrap_or("").trim();
+        if (!req_msg.is_empty() && req_msg != message.id)
+            || (!req_acct.is_empty() && req_acct != message.account_id)
+            || (!req_label.is_empty() && req_label != label_name)
+        {
+            return fail(
+                "ai-error",
+                "Filing confirmation did not match the pending proposal.",
+            );
+        }
+
+        let status = filing_obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let action_id = clip_str(
+            filing_obj
+                .get("actionId")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            120,
+        );
+        let now = now_iso();
+        return match status {
+            "completed" => {
+                let detail = clip_str(
+                    filing_obj
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&format!("Moved to “{label_name}”.")),
+                    200,
+                );
+                store.proposals[pos]["status"] = json!("confirmed");
+                store.proposals[pos]["confirmedAt"] = json!(now.clone());
+                store.proposals[pos]["filing"] = json!({
+                    "status": "completed",
+                    "actionId": action_id,
+                    "at": now,
+                });
+                if let Err(e) = store.save(ai_dir) {
+                    return fail("ai-error", &e);
+                }
+                let cfg = crate::consent_client::load_ai_config(host, ai_dir);
+                let home =
+                    crate::agent_handlers::home_payload(host, ai_dir, profile_dir, &cfg, None);
+                host.emit_event("nativeAgent:homeUpdated", home);
+                ok(json!({
+                    "accepted": true,
+                    "pending": false,
+                    "proposalId": proposal_id,
+                    "detail": detail,
+                    "proposals": pending(&store),
+                }))
+            }
+            "pending" => {
+                let err_msg = clip_str(
+                    filing_obj.get("error").and_then(Value::as_str).unwrap_or(
+                        "Waiting for mailbox confirmation. Nothing will be retried automatically.",
+                    ),
+                    240,
+                );
+                store.proposals[pos]["filing"] = json!({
+                    "status": "pending",
+                    "actionId": action_id,
+                    "at": now,
+                });
+                if let Err(e) = store.save(ai_dir) {
+                    return fail("ai-error", &e);
+                }
+                ok(json!({
+                    "accepted": false,
+                    "pending": true,
+                    "proposalId": proposal_id,
+                    "error": err_msg,
+                    "proposals": pending(&store),
+                }))
+            }
+            "unknown" => {
+                let err_msg = clip_str(
+                    filing_obj
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The mailbox outcome could not be confirmed. Check the mailbox before retrying."),
+                    240,
+                );
+                store.proposals[pos]["filing"] = json!({
+                    "status": "unknown",
+                    "actionId": action_id,
+                    "error": err_msg,
+                    "at": now,
+                });
+                if let Err(e) = store.save(ai_dir) {
+                    return fail("ai-error", &e);
+                }
+                ok(json!({
+                    "accepted": false,
+                    "pending": false,
+                    "proposalId": proposal_id,
+                    "error": err_msg,
+                    "proposals": pending(&store),
+                }))
+            }
+            _ => {
+                let err_msg = clip_str(
+                    filing_obj
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The mailbox did not confirm this filing. Check the mailbox before retrying."),
+                    240,
+                );
+                store.proposals[pos]["filing"] = json!({
+                    "status": "failed",
+                    "actionId": action_id,
+                    "error": err_msg,
+                    "at": now,
+                });
+                if let Err(e) = store.save(ai_dir) {
+                    return fail("ai-error", &e);
+                }
+                ok(json!({
+                    "accepted": false,
+                    "pending": false,
+                    "proposalId": proposal_id,
+                    "error": err_msg,
+                    "proposals": pending(&store),
+                }))
+            }
+        };
+    }
+
+    let Some(resolved_folder) = target_folder else {
         return ok(json!({
             "accepted": false,
             "proposalId": proposal_id,
             "error": format!("No folder named \"{label_name}\" is available. Grant organize access or create that folder, then confirm again. Nothing was moved."),
-            "proposals": pending(),
+            "proposals": pending(&store),
+        }));
+    };
+
+    let now = now_iso();
+    if let Err(err_msg) = mailbox::move_message_local(
+        profile_dir,
+        &message.id,
+        &message.account_id,
+        &resolved_folder,
+    ) {
+        store.proposals[pos]["filing"] = json!({
+            "status": "failed",
+            "error": err_msg,
+            "at": now,
+        });
+        let _ = store.save(ai_dir);
+        return ok(json!({
+            "accepted": false,
+            "pending": false,
+            "proposalId": proposal_id,
+            "error": err_msg,
+            "proposals": pending(&store),
         }));
     }
 
+    store.proposals[pos]["status"] = json!("confirmed");
+    store.proposals[pos]["confirmedAt"] = json!(now.clone());
+    store.proposals[pos]["filing"] = json!({
+        "status": "completed",
+        "targetFolderPath": resolved_folder,
+        "at": now,
+    });
+    if let Err(e) = store.save(ai_dir) {
+        return fail("ai-error", &e);
+    }
+    let cfg = crate::consent_client::load_ai_config(host, ai_dir);
+    let home = crate::agent_handlers::home_payload(host, ai_dir, profile_dir, &cfg, None);
+    host.emit_event("nativeAgent:homeUpdated", home);
+
     ok(json!({
-        "accepted": false,
+        "accepted": true,
+        "pending": false,
         "proposalId": proposal_id,
-        "error": "The mailbox did not confirm this filing. Check the mailbox before retrying.",
-        "proposals": pending(),
+        "detail": format!("Moved to “{label_name}”."),
+        "proposals": pending(&store),
     }))
 }
 

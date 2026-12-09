@@ -103,7 +103,7 @@ fn check_db_sidecars(profile_dir: &Path) -> Option<()> {
     Some(())
 }
 
-fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
+fn open_validated_mail_db(profile_dir: &Path, read_write: bool) -> Option<Connection> {
     let dir_meta = fs::symlink_metadata(profile_dir).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return None;
@@ -121,18 +121,29 @@ fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
     let file = open_regular_file_with_retry(&db_path).ok()?;
     drop(file);
     let canon_db = strip_windows_verbatim(fs::canonicalize(&db_path).ok()?);
+    let mode_flag = if read_write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
     let db = Connection::open_with_flags(
         &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .ok()?;
     db.busy_timeout(Duration::from_millis(5_000)).ok()?;
     db.pragma_update(None, "temp_store", "MEMORY").ok()?;
     db.pragma_update(None, "trusted_schema", false).ok()?;
-    let _ = db.pragma_update(None, "cache_size", -16_384_i64);
+    if read_write {
+        let _ = db.pragma_update(None, "journal_mode", "DELETE");
+    } else {
+        let _ = db.pragma_update(None, "cache_size", -16_384_i64);
+    }
     Some(db)
+}
+
+fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
+    open_validated_mail_db(profile_dir, false)
 }
 
 pub fn has_accounts(profile_dir: &Path) -> bool {
@@ -276,32 +287,78 @@ pub fn profile_sample(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
     .unwrap_or_default()
 }
 
-pub fn has_folder(
-    profile_dir: &Path,
-    account_id: &str,
-    label_name: &str,
-) -> Result<bool, io::Error> {
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return Ok(false);
-    };
+pub fn find_folder(profile_dir: &Path, account_id: &str, label_name: &str) -> Option<String> {
+    let db = open_readonly_mail_db(profile_dir)?;
     let wanted = label_name.trim().to_ascii_lowercase();
-    let Ok(mut stmt) = db.prepare(
-        "SELECT COALESCE(path, ''), COALESCE(name, '') FROM main.folders WHERE account_id COLLATE BINARY = ?1",
-    ) else {
-        return Ok(false);
-    };
-    let found = stmt
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut stmt = db
+        .prepare(
+            "SELECT COALESCE(path, ''), COALESCE(name, '') FROM main.folders WHERE account_id COLLATE BINARY = ?1",
+        )
+        .ok()?;
+    let rows = stmt
         .query_map(params![account_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
-        .ok()
-        .map(|rows| {
-            rows.filter_map(Result::ok).any(|(p, n)| {
-                p.trim().to_ascii_lowercase() == wanted || n.trim().to_ascii_lowercase() == wanted
-            })
-        })
-        .unwrap_or(false);
-    Ok(found)
+        .ok()?;
+    for (p, n) in rows.filter_map(Result::ok) {
+        if p.trim().to_ascii_lowercase() == wanted || n.trim().to_ascii_lowercase() == wanted {
+            let resolved = if !p.trim().is_empty() { p } else { n };
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+pub fn lookup_mail_action(profile_dir: &Path, action_id: &str) -> Option<(String, Option<String>)> {
+    let id = action_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let db = open_readonly_mail_db(profile_dir)?;
+    if !table_exists(&db, "mail_actions") {
+        return None;
+    }
+    let cols = table_cols(&db, "mail_actions");
+    if !cols.contains("id") || !cols.contains("status") {
+        return None;
+    }
+    let err_expr = if cols.contains("error_message") {
+        "error_message"
+    } else {
+        "NULL"
+    };
+    let sql = format!(
+        "SELECT COALESCE(status, ''), {err_expr} FROM main.mail_actions WHERE id COLLATE BINARY = ?1"
+    );
+    db.query_row(&sql, params![id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })
+    .ok()
+}
+
+pub fn move_message_local(
+    profile_dir: &Path,
+    message_id: &str,
+    account_id: &str,
+    target_folder_path: &str,
+) -> Result<(), String> {
+    let mut db = open_validated_mail_db(profile_dir, true)
+        .ok_or_else(|| "The mailbox database is unavailable.".to_owned())?;
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let changed = tx
+        .execute(
+            "UPDATE main.messages SET folder_path = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3",
+            params![target_folder_path, message_id, account_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("The target email is no longer in this mailbox.".into());
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn table_cols(db: &Connection, table: &str) -> HashSet<String> {

@@ -1667,7 +1667,7 @@ assert.ok(!html.includes('id="updates"') && !html.includes('id="update-check"'))
 assert.ok(html.includes('id="rail-about"') && html.includes('id="about-update-install"') && html.includes('id="update-attention"'));
 assert.ok(html.includes('id="rail-folders"') && html.includes('id="provider-panel"'));
 assert.ok(html.includes("Check for updates") && html.includes("Restart and install"));
-assert.ok(html.includes('id="settings"') && html.includes('id="prefs"') && html.includes("AI Setup"));
+assert.ok(html.includes('id="settings"') && html.includes('id="prefs"') && html.includes("Settings → AI"));
 assert.ok(css.includes("#about-version") && css.includes("#prefs") && css.includes("#settings-status") && css.includes(".update-attention"));
 
 const timing = loadFunctions(appJs, ["snoozeUntil", "scheduleAt"]);
@@ -2311,7 +2311,7 @@ assert.strictEqual(brainUi.brainRowText({ label: "Tone", value: "Warm" }), "Tone
 assert.strictEqual(brainUi.brainRowText({ value: "Short" }), "Short");
 assert.strictEqual(brainUi.brainRowText(null), "");
 assert.strictEqual(brainUi.brainMessage(null).text, "");
-assert.strictEqual(brainUi.brainMessage({ accepted: false }).text, "Needs an AI key. Open Morrow Mail → AI Setup.");
+assert.strictEqual(brainUi.brainMessage({ accepted: false }).text, "Needs an AI key. Open Settings → AI.");
 assert.strictEqual(brainUi.brainMessage({ accepted: false }).error, true);
 assert.strictEqual(brainUi.brainMessage({ fixing: true }).text, "Fixing…");
 assert.deepStrictEqual(brainUi.brainProfileMeta(null), []);

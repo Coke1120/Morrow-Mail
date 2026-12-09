@@ -1882,22 +1882,48 @@ async fn call_model_with_retry<T>(
         usage.calls += 1;
         usage.input_bytes += input_bytes;
 
-        let req_body = serde_json::to_vec(&json!({
-            "model": ai_cfg.model,
-            "messages": messages,
-            "temperature": 0.4,
-            "stream": false,
-            "max_tokens": output_limit,
-        }))
-        .unwrap_or_default();
+        let is_chatgpt = ai_cfg.auth_mode == "chatgpt";
+        let req_body = if is_chatgpt {
+            let input: Vec<Value> = messages
+                .iter()
+                .map(|m| {
+                    let role = match m.get("role").and_then(Value::as_str).unwrap_or("user") {
+                        "system" => "developer",
+                        other => other,
+                    };
+                    json!({
+                        "role": role,
+                        "content": m.get("content").cloned().unwrap_or_else(|| json!("")),
+                    })
+                })
+                .collect();
+            serde_json::to_vec(&json!({
+                "model": ai_cfg.model,
+                "store": false,
+                "stream": true,
+                "input": input,
+            }))
+            .unwrap_or_default()
+        } else {
+            serde_json::to_vec(&json!({
+                "model": ai_cfg.model,
+                "messages": messages,
+                "temperature": 0.4,
+                "stream": false,
+                "max_tokens": output_limit,
+            }))
+            .unwrap_or_default()
+        };
         let req_timeout = Duration::from_millis(REQUEST_MS.min(JOB_MS.saturating_sub(elapsed_ms)));
-        let req_fut = client
+        let mut req_builder = client
             .post(&ai_cfg.base_url)
             .bearer_auth(&ai_cfg.api_key)
             .header("content-type", "application/json")
-            .timeout(req_timeout)
-            .body(req_body)
-            .send();
+            .timeout(req_timeout);
+        if is_chatgpt {
+            req_builder = req_builder.header("accept", "text/event-stream, application/json");
+        }
+        let req_fut = req_builder.body(req_body).send();
 
         let resp = tokio::select! {
             _ = notify.notified() => {
@@ -1921,16 +1947,43 @@ async fn call_model_with_retry<T>(
             }
             res = resp.bytes() => res.map_err(|_| TimelineError::new("timeline-failed", "AI response read failed."))?,
         };
-        if body_bytes.len() > 160 * 1024 {
+        let max_wire_bytes = if is_chatgpt {
+            2 * 1024 * 1024
+        } else {
+            160 * 1024
+        };
+        if body_bytes.len() > max_wire_bytes {
             return Err(TimelineError::new(
                 "timeline-failed",
                 "AI response exceeds output limit.",
             ));
         }
-        let payload: Value = serde_json::from_slice(&body_bytes)
-            .map_err(|_| TimelineError::new("timeline-validation", "Invalid provider JSON."))?;
-        let prompt_toks = payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
-        let comp_toks = payload["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
+
+        let (text_owned, finish_reason, prompt_toks, comp_toks) = if is_chatgpt {
+            parse_chatgpt_responses_body(&body_bytes)?
+        } else {
+            let payload: Value = serde_json::from_slice(&body_bytes)
+                .map_err(|_| TimelineError::new("timeline-validation", "Invalid provider JSON."))?;
+            let prompt_toks = payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
+            let comp_toks = payload["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
+            let choice = &payload["choices"][0];
+            let finish_reason = match choice["finish_reason"].as_str() {
+                Some("stop") => "stop",
+                Some("completed") => "completed",
+                _ => "unknown",
+            };
+            let text = choice["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            (text, finish_reason, prompt_toks, comp_toks)
+        };
+        if text_owned.len() > 160 * 1024 {
+            return Err(TimelineError::new(
+                "timeline-failed",
+                "AI response exceeds output limit.",
+            ));
+        }
         if comp_toks > output_limit {
             return Err(TimelineError::budget(
                 "output-tokens",
@@ -1960,14 +2013,10 @@ async fn call_model_with_retry<T>(
             ));
         }
 
-        let choice = &payload["choices"][0];
-        let finish_reason = choice["finish_reason"].as_str().unwrap_or("unknown");
-        let text = choice["message"]["content"].as_str().unwrap_or("");
-
         let err_cat = if !matches!(finish_reason, "stop" | "completed") {
             Some("incomplete")
         } else {
-            match parse_model_json(text) {
+            match parse_model_json(&text_owned) {
                 Ok(parsed) => match validate_fn(parsed) {
                     Ok(valid) => return Ok(valid),
                     Err(c) => Some(c),
@@ -1984,6 +2033,114 @@ async fn call_model_with_retry<T>(
         }
     }
     unreachable!("loop always returns within 2 attempts")
+}
+
+fn extract_responses_output_text(resp: &Value) -> String {
+    if let Some(text) = resp.get("output_text").and_then(Value::as_str) {
+        if !text.is_empty() {
+            return text.to_string();
+        }
+    }
+    let mut out = String::new();
+    if let Some(items) = resp.get("output").and_then(Value::as_array) {
+        for item in items {
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(kind, "output_text" | "text" | "") {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
+fn parse_chatgpt_responses_body(
+    body_bytes: &[u8],
+) -> Result<(String, &'static str, usize, usize), TimelineError> {
+    let raw = std::str::from_utf8(body_bytes)
+        .map_err(|_| TimelineError::new("timeline-validation", "Invalid UTF-8 AI response."))?;
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        let payload: Value = serde_json::from_str(trimmed)
+            .map_err(|_| TimelineError::new("timeline-validation", "Invalid provider JSON."))?;
+        let status = payload.get("status").and_then(Value::as_str);
+        let has_error = payload.get("error").is_some_and(|v| !v.is_null());
+        let text = extract_responses_output_text(&payload);
+        let prompt_toks = payload["usage"]["input_tokens"].as_u64().unwrap_or(0) as usize;
+        let comp_toks = payload["usage"]["output_tokens"].as_u64().unwrap_or(0) as usize;
+        let finish_reason = if !has_error
+            && (status == Some("completed") || (status.is_none() && !text.is_empty()))
+        {
+            "completed"
+        } else {
+            "incomplete"
+        };
+        return Ok((text, finish_reason, prompt_toks, comp_toks));
+    }
+
+    let mut delta_text = String::new();
+    let mut completed_text = String::new();
+    let mut seen_completed = false;
+    let mut failed = false;
+    let mut prompt_toks = 0usize;
+    let mut comp_toks = 0usize;
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = rest.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+            "response.output_text.delta" => {
+                if let Some(d) = ev.get("delta").and_then(Value::as_str) {
+                    delta_text.push_str(d);
+                }
+            }
+            "response.completed" => {
+                let resp_obj = &ev["response"];
+                if resp_obj.get("status").and_then(Value::as_str) == Some("completed")
+                    && !resp_obj.get("error").is_some_and(|v| !v.is_null())
+                {
+                    seen_completed = true;
+                    prompt_toks = resp_obj["usage"]["input_tokens"].as_u64().unwrap_or(0) as usize;
+                    comp_toks = resp_obj["usage"]["output_tokens"].as_u64().unwrap_or(0) as usize;
+                    completed_text = extract_responses_output_text(resp_obj);
+                } else {
+                    failed = true;
+                }
+            }
+            "response.incomplete" | "response.failed" | "response.refusal.delta" | "error" => {
+                failed = true;
+            }
+            _ => {}
+        }
+    }
+
+    let text = if !delta_text.is_empty() {
+        delta_text
+    } else {
+        completed_text
+    };
+    let finish_reason = if seen_completed && !failed {
+        "completed"
+    } else {
+        "incomplete"
+    };
+    Ok((text, finish_reason, prompt_toks, comp_toks))
 }
 
 pub fn handle_cancel(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
@@ -2368,5 +2525,294 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Full archived body for zenith milestone 5000."));
+    }
+
+    struct SecretMapHost {
+        profile: PathBuf,
+        secrets: HashMap<String, String>,
+        events: Vec<(String, Value)>,
+    }
+    impl SpokeHost for SecretMapHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            self.events.push((channel.to_string(), payload));
+        }
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.secrets.get(account).cloned())
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn parse_chatgpt_responses_body_handles_sse_and_fails_closed() {
+        let sse_ok = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"events\\\":[\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"]}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":8}}}\n\n"
+        );
+        let (txt, reason, in_tok, out_tok) =
+            parse_chatgpt_responses_body(sse_ok.as_bytes()).unwrap();
+        assert_eq!(txt, "{\"events\":[]}");
+        assert_eq!(reason, "completed");
+        assert_eq!(in_tok, 12);
+        assert_eq!(out_tok, 8);
+
+        let sse_truncated = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+        let (_, reason_trunc, _, _) =
+            parse_chatgpt_responses_body(sse_truncated.as_bytes()).unwrap();
+        assert_eq!(reason_trunc, "incomplete");
+
+        let sse_refusal = concat!(
+            "data: {\"type\":\"response.refusal.delta\",\"delta\":\"no\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        let (_, reason_refusal, _, _) =
+            parse_chatgpt_responses_body(sse_refusal.as_bytes()).unwrap();
+        assert_eq!(reason_refusal, "incomplete");
+    }
+
+    #[test]
+    fn chatgpt_oauth_timeline_prepare_and_generate_uses_responses_sse_and_bearer_token() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_req, rx_req) = std::sync::mpsc::channel::<(String, Value)>();
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut filled = 0usize;
+                let mut body_start = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut buf[filled..]).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                    if body_start.is_none() {
+                        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdrs.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            body_start = Some(pos + 4);
+                        }
+                    }
+                    if let Some(bs) = body_start {
+                        if filled >= bs + content_len {
+                            break;
+                        }
+                    }
+                }
+                let bs = body_start.unwrap_or(filled);
+                let head = String::from_utf8_lossy(&buf[..bs]).to_string();
+                let req_json: Value =
+                    serde_json::from_slice(&buf[bs..bs + content_len]).unwrap_or(json!({}));
+                let _ = tx_req.send((head, req_json.clone()));
+
+                let content_str = req_json["input"]
+                    .as_array()
+                    .and_then(|arr| arr.last())
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut source_tok = String::new();
+                if let Some(idx) = content_str.find("\"source_token\"") {
+                    let rest = &content_str[idx + "\"source_token\"".len()..];
+                    if let Some(q1) = rest.find('"') {
+                        let after = &rest[q1 + 1..];
+                        if let Some(q2) = after.find('"') {
+                            source_tok = after[..q2].to_string();
+                        }
+                    }
+                }
+                if source_tok.is_empty() {
+                    source_tok = "m-oauth-1".into();
+                }
+                let model_json = json!({
+                    "events": [{
+                        "source_token": source_tok,
+                        "summary": "Confirmed schedule update via ChatGPT OAuth SSE stream.",
+                        "open_actions": [],
+                        "unclear": []
+                    }]
+                })
+                .to_string();
+                let delta_event = json!({
+                    "type": "response.output_text.delta",
+                    "delta": model_json
+                })
+                .to_string();
+                let completed_event = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "usage": { "input_tokens": 30, "output_tokens": 25 }
+                    }
+                })
+                .to_string();
+                let sse_body = format!(
+                    "event: response.output_text.delta\ndata: {delta_event}\n\nevent: response.completed\ndata: {completed_event}\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let profile = TestProfile::new();
+        std::fs::write(
+            profile.0.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "chatgpt",
+                "chatgptModel": "gpt-5.4",
+                "chatgptEndpoint": format!("http://{addr}/v1/responses")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let db_path = profile.0.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+                 from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete,
+                 date_source, from_display_name, from_address
+             ) VALUES (
+                 'm-oauth-1', 'acct-1', 'INBOX', 1, 1, 'th-oauth-1', 'OAuth Timeline Check',
+                 'Check timeline SSE.', 'Alice <alice@example.invalid>', '[\"owner@example.invalid\"]',
+                 '[]', '2026-06-01T10:00:00Z', 1780308000000,
+                 'Confirmed schedule update for June 5, 2026.', 1, 'header', 'Alice', 'alice@example.invalid'
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "ai:chatgpt_credentials".to_string(),
+            json!({
+                "version": 1,
+                "activeId": "reg-1",
+                "registrations": [{
+                    "id": "reg-1",
+                    "email": "leo@example.invalid",
+                    "connected": true,
+                    "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                    "accessToken": "synthetic-chatgpt-bearer",
+                    "expiresAt": "2099-01-01T00:00:00Z"
+                }]
+            })
+            .to_string(),
+        );
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+
+        let prep = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-oauth-1" }], "expandThreads": false },
+                "options": { "title": "OAuth Timeline", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(prep["allowed"], true);
+        assert_eq!(prep["model"], "gpt-5.4");
+        assert!(prep["provider"].as_str().unwrap_or("").contains("ChatGPT"));
+
+        let gen = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep["manifestToken"],
+                "optionsDigest": prep["optionsDigest"],
+                "acceptPartial": true,
+                "reviewed": true,
+            }),
+        )
+        .unwrap();
+        let job_id = gen["jobId"].as_str().unwrap().to_string();
+        let mut final_job = Value::Null;
+        for _ in 0..100 {
+            let _ = handle_list(&mut host, &json!({})).unwrap();
+            if let Some((_, ev)) = host.events.iter().rev().find(|(ch, ev)| {
+                ch == "timeline:progress"
+                    && ev.get("jobId").and_then(Value::as_str) == Some(job_id.as_str())
+                    && matches!(
+                        ev.get("phase").and_then(Value::as_str),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+            }) {
+                final_job = ev.clone();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(final_job["phase"], "completed", "job={final_job}");
+
+        let (head, body) = rx_req.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(head.starts_with("POST /v1/responses "));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("authorization: bearer synthetic-chatgpt-bearer"));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("accept: text/event-stream"));
+        assert_eq!(body["model"], "gpt-5.4");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert!(body.get("messages").is_none());
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["input"][0]["role"], "developer");
+
+        let _ = server.join();
     }
 }

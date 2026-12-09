@@ -10694,7 +10694,7 @@ function messageSummaryError(view, error) {
   if (messageSummary !== view || !summaryMatches(state.email, view)) return;
   view.error = error instanceof Error ? error.message : String(error);
   view.settings = ["ai-unconfigured", "ai-consent-required"].includes(error.code)
-    || /AI Setup|AI connection|API key|ChatGPT/i.test(view.error);
+    || /Settings\s*[→>-]+\s*AI|AI Setup|AI connection|API key|ChatGPT/i.test(view.error);
 }
 
 function finishMessageSummary(view) {
@@ -13701,7 +13701,12 @@ function applyActionSettlement(batch) {
     return;
   }
   applyRemovalSettlement(batch, receipt, bad);
-  if (moved) loadList(false).catch(() => {});
+  if (moved) {
+    loadList(false).catch(() => {});
+    if (typeof $ === "function" && $("agent-panel") && !$("agent-panel").hidden && typeof loadAgent === "function") {
+      loadAgent({ quiet: true }).catch(() => {});
+    }
+  }
 }
 
 async function toggleStar(email, focus = true) {
@@ -24812,6 +24817,9 @@ async function saveAiSettings() {
   if (aiSaveBusy) return;
   const input = aiSettingsDraft();
   const payload = window.morrowChatgptSettings?.connectionSaveInput(input, aiBaseline) ?? input;
+  const prevAuthMode = aiBaseline?.authMode || payload.authMode;
+  const keepBackground = $("ai-automatic-processing")?.value === "automatic";
+  const sameAuthMode = !prevAuthMode || payload.authMode === prevAuthMode;
   const operation = ++aiOperation;
   const view = aiViewRevision;
   aiSaveBusy = true;
@@ -24839,9 +24847,48 @@ async function saveAiSettings() {
     $("ai-key").placeholder = savedKeyPlaceholder;
     updateAiBaseline = JSON.stringify([saved.baseUrl, saved.model]);
     aiBaseline = saved;
-    chatgptSettings?.refreshConsent();
+
+    let statusNote = "";
+    let statusError = false;
+    if (keepBackground && sameAuthMode) {
+      try {
+        const consent = await api.invoke("host:aiConsentStatus");
+        if (view !== aiViewRevision) return;
+        if (consent?.background) {
+          statusNote = "Saved. Automatic processing remains Run background AI.";
+        } else if (consent?.ready && consent?.token) {
+          const granted = await api.invoke("host:aiConsentGrant", { token: consent.token, background: true });
+          if (view !== aiViewRevision) return;
+          if (granted?.background) {
+            statusNote = "Saved. Automatic processing remains Run background AI.";
+          } else {
+            statusNote = "Saved. Automatic processing switched to Only when requested.";
+            statusError = true;
+          }
+        } else {
+          statusNote = consent?.blocker
+            ? `Saved. Automatic processing is off: ${consent.blocker}`
+            : "Saved. Automatic processing switched to Only when requested.";
+          statusError = true;
+        }
+      } catch (consentErr) {
+        statusNote = "Saved. Automatic processing could not stay on: " + (consentErr instanceof Error ? consentErr.message : String(consentErr));
+        statusError = true;
+      }
+    } else if (keepBackground && !sameAuthMode) {
+      statusNote = "Saved. Provider changed, so Automatic processing switched to Only when requested.";
+    }
+
+    await chatgptSettings?.refreshConsent();
+    if (view !== aiViewRevision) return;
     paintAiDirty(true);
-    if (operation === aiOperation) setAiStatus(aiDirty() ? "Earlier settings saved. Your newer changes are not saved." : "Saved.", false);
+    if (operation === aiOperation) {
+      if (aiDirty()) {
+        setAiStatus(statusError ? `${statusNote} Your newer changes are not saved.` : "Earlier settings saved. Your newer changes are not saved.", statusError);
+      } else {
+        setAiStatus(statusNote || "Saved.", statusError);
+      }
+    }
   } catch (error) {
     if (operation === aiOperation && view === aiViewRevision) setAiStatus(error instanceof Error ? error.message : String(error), true);
   } finally {
@@ -25976,7 +26023,7 @@ function brainMessage(view) {
     const label = state.rebuilding ? "Rebuilding" : "Refreshing";
     return { text: label + pct + "…", error: false };
   }
-  if (state.accepted === false) return { text: "Needs an AI key. Open Morrow Mail → AI Setup.", error: true };
+  if (state.accepted === false) return { text: "Needs an AI key. Open Settings → AI.", error: true };
   return { text: "", error: false };
 }
 
@@ -27257,7 +27304,7 @@ function agentItemLine(item) {
 function agentStatusCopy(payload) {
   const data = payload && typeof payload === "object" ? payload : {};
   if (data.reason === "needs_key") {
-    return { text: String(data.error || "Add an API key in Morrow Mail → AI Setup."), error: true };
+    return { text: String(data.error || "Add an API key or sign in with ChatGPT in Settings → AI."), error: true };
   }
   if (data.reason === "needs_mailbox") {
     return { text: String(data.error || "Connect a mailbox. Sample mail is not used."), error: true };
@@ -27843,7 +27890,7 @@ async function refreshAiSetupState() {
     const box = $(space + "-setup");
     if (!box) continue;
     box.hidden = configured === true && state.accounts.length > 0;
-    $(space + "-setup-copy").textContent = !state.accounts.length ? "Connect a mailbox to use mail context. Cached profile and preferences remain available." : configured === false ? "Set up AI to ask questions and run skills. Cached content and local editing remain available." : "AI setup status is unknown. Open AI settings to check configuration.";
+    $(space + "-setup-copy").textContent = !state.accounts.length ? "Connect a mailbox to use mail context. Cached profile and preferences remain available." : configured === false ? "Set up AI to ask questions and run skills. Cached content and local editing remain available." : "AI connection status is unknown. Open Settings → AI to check configuration.";
     $(space + "-setup-ai").hidden = configured === true;
     $(space + "-setup-connect").hidden = state.accounts.length > 0;
   }
@@ -28981,11 +29028,123 @@ async function removeBrainSkill(row) {
 async function confirmProposal(proposal) {
   const answer = await askConfirm({ title: "Confirm provider filing", body: proposalContext(proposal, "filing") + "\nThis changes mail on your server. It is separate from marking a local todo done.", confirm: "Apply filing", cancel: "Cancel" });
   if (!answer?.ok) return null;
-  const data = await call("emailBrain:confirmProposal", { proposalId: proposal && proposal.id });
+
+  const prep = await call("emailBrain:confirmProposal", { proposalId: proposal && proposal.id, phase: "prepare" });
+  paintProposals($("agent-proposals"), prep && prep.proposals);
+  if (prep && prep.accepted === false) throw new Error(prep.error || "That move was not applied.");
+
+  const accountId = String(prep?.accountId || proposal?.accountId || "").trim();
+  const messageId = String(prep?.messageId || proposal?.messageId || "").trim();
+  const labelName = String(prep?.labelName || proposal?.labelName || "").trim();
+  const sourceFolderPath = String(prep?.sourceFolderPath || "");
+  const account = (state.accounts || []).find((a) => a && a.id === accountId) || null;
+  const providerKind = account ? folderProvider(account) : "";
+  const wanted = labelName.toLowerCase();
+
+  let filing;
+  try {
+    let handledProvider = false;
+    if (providerKind === "gmail" || providerKind === "outlook") {
+      try {
+        const listed = await call("mail:listProviderFolders", { accountId });
+        const folders = listed?.api === true && Array.isArray(listed.folders) ? listed.folders : [];
+        const match = folders.find((f) =>
+          String(f?.name || "").trim().toLowerCase() === wanted
+          || String(f?.id || "").trim().toLowerCase() === wanted
+        );
+        if (match?.id) {
+          if (providerKind === "gmail" || listed?.provider === "google" || listed?.provider === "gmail") {
+            await call("mail:modifyMessageLabels", {
+              emailId: messageId,
+              accountId,
+              addLabelIds: [match.id],
+              removeLabelIds: [],
+            });
+            filing = { status: "completed", detail: `Labeled “${labelName}”.` };
+            handledProvider = true;
+          } else {
+            await call("mail:moveProviderMessage", {
+              emailId: messageId,
+              accountId,
+              destinationId: match.id,
+            });
+            filing = { status: "completed", detail: `Moved to “${labelName}”.` };
+            handledProvider = true;
+          }
+        } else if (listed?.api === true) {
+          filing = {
+            status: "failed",
+            error: `No folder or label named “${labelName}” is available. Grant organize access or create that folder, then confirm again. Nothing was moved.`,
+          };
+          handledProvider = true;
+        }
+      } catch (providerErr) {
+        if (!prep?.targetFolderPath) throw providerErr;
+      }
+    }
+
+    if (!handledProvider) {
+      const localMatch = (account ? foldersOf(account) : []).find((f) =>
+        String(f?.id || "").trim().toLowerCase() === wanted
+        || String(f?.name || "").trim().toLowerCase() === wanted
+        || String(f?.path || "").trim().toLowerCase() === wanted
+      );
+      const targetFolderId = String(localMatch?.id || prep?.targetFolderPath || "");
+      if (!targetFolderId) {
+        filing = {
+          status: "failed",
+          error: `No folder named “${labelName}” is available. Grant organize access or create that folder, then confirm again. Nothing was moved.`,
+        };
+      } else {
+        const moveRes = await call("mail:moveToFolder", {
+          emailId: messageId,
+          accountId,
+          targetFolderId,
+          folderId: sourceFolderPath || undefined,
+        });
+        if (typeof rememberActionGeneration === "function") {
+          rememberActionGeneration(moveRes && moveRes.pending);
+          rememberActionGeneration(moveRes && moveRes.outcomes);
+        }
+        const outcomes = Array.isArray(moveRes?.outcomes) ? moveRes.outcomes : [];
+        const pendingRows = Array.isArray(moveRes?.pending) ? moveRes.pending : [];
+        const outcome = outcomes.find((row) => String(row?.id || "") === messageId) || outcomes[0] || null;
+        const pendingRow = pendingRows.find((row) => String(row?.id || "") === messageId) || pendingRows[0] || null;
+        if (outcome?.status === "completed") {
+          filing = { status: "completed", actionId: outcome.actionId || "", detail: `Moved to “${labelName}”.` };
+        } else if (pendingRow || (outcomes.length === 0 && moveRes?.pending)) {
+          filing = {
+            status: "pending",
+            actionId: pendingRow?.actionId || "",
+            error: "Waiting for mailbox confirmation. Nothing will be retried automatically.",
+          };
+        } else {
+          filing = {
+            status: outcome?.status === "superseded" ? "unknown" : (outcome?.status || "unknown"),
+            actionId: outcome?.actionId || "",
+            error: outcome?.error || "The mailbox did not confirm this filing. Check the mailbox before retrying.",
+          };
+        }
+      }
+    }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const kind = /pending|waiting|queued/i.test(errMsg) ? "pending" : /uncertain|unknown|timed out|superseded/i.test(errMsg) ? "unknown" : "failed";
+    filing = { status: kind, error: errMsg };
+  }
+
+  const data = await call("emailBrain:confirmProposal", {
+    proposalId: proposal && proposal.id,
+    messageId,
+    accountId,
+    labelName,
+    filing,
+  });
   paintProposals($("agent-proposals"), data && data.proposals);
   if (data && data.accepted === false && !data.pending) throw new Error(data.error || "That move was not applied.");
   if (proposal && data?.accepted === true) proposal.status = "confirmed";
   showStatus(data?.pending ? data.error || "Waiting for mailbox confirmation." : (data && data.detail) || "Move confirmed.", false);
+  if (data?.accepted === true && typeof settleOpenView === "function") await settleOpenView().catch(() => {});
   if ($("agent-panel") && !$("agent-panel").hidden) await loadAgent();
   return data;
 }

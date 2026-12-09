@@ -43,7 +43,13 @@ async function run() {
     if (channel === "host:aiConsentGrant") { permission = { ...permission, ...input, token: permission.token + "1" }; return { ...permission }; }
     if (channel === "host:aiConsentRevoke") { permission = { ...permission, manual: false, background: false, token: permission.token + "1" }; return { ...permission }; }
     if (channel === "host:aiGetConfig") return { ...config };
-    if (channel === "host:aiSaveConfig") { config = { ...config, ...input }; delete config.apiKey; return { ...config }; }
+    if (channel === "host:aiSaveConfig") {
+      const targetChanged = input.authMode !== config.authMode || input.baseUrl !== config.baseUrl || input.model !== config.model || !!input.apiKey;
+      if (targetChanged) permission = { ...permission, manual: false, background: false, token: permission.token + "1" };
+      config = { ...config, ...input };
+      delete config.apiKey;
+      return { ...config };
+    }
     if (channel === "host:aiListModels") return { ok: true, models: ["synthetic-sol"], choices: [{ id: "synthetic-sol", name: "Synthetic Sol" }] };
     if (channel === "host:aiTest") return { ok: true, preview: "Synthetic response" };
     if (channel === "host:chatgptStart") snapshot = { ...snapshot, pending: true, phase: "waiting", message: "Waiting in browser" };
@@ -132,6 +138,22 @@ async function run() {
   assert.equal($("ai-api-key-field").hidden, false);
   assert.equal(config.model, "original-model");
   assert.equal(config.authMode, "api_key");
+  // Editing Model / URL / Key while Run background AI is active must keep Automatic processing on Run background AI.
+  $("ai-automatic-processing").value = "automatic";
+  await $("ai-automatic-processing").fire("change");
+  assert.equal($("ai-automatic-processing").value, "automatic");
+  $("ai-model").value = "grok-updated";
+  $("ai-base").value = "https://custom.invalid/v1";
+  $("ai-key").value = "updated-key-1";
+  await ui.run("saveAiSettings()");
+  assert.equal(config.model, "grok-updated");
+  assert.equal(config.baseUrl, "https://custom.invalid/v1");
+  assert.equal(permission.background, true, "Save AI must re-grant Run background AI when Model/URL/Key change on the same auth mode");
+  assert.equal($("ai-automatic-processing").value, "automatic");
+  assert.match($("ai-status").textContent, /Run background AI/);
+  $("ai-automatic-processing").value = "manual";
+  await $("ai-automatic-processing").fire("change");
+  assert.equal($("ai-automatic-processing").value, "manual");
   const feature = require("../renderer/features-catalog").items.find(row => row.id === "ai-connection");
   assert.ok(feature);
   for (const claim of ["Sign in with ChatGPT", "Run background AI", "Timeline and Case", "one-time callback"]) assert.ok(feature.blurb.includes(claim), claim);
