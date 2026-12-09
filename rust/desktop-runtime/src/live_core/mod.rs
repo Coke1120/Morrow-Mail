@@ -14,8 +14,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
+    thread::{self, JoinHandle},
 };
 
 use morrow_attachment_store::body_progress::BodyProgress;
@@ -139,7 +140,7 @@ pub enum ExternalUrlOutput {
     Launched,
 }
 
-pub trait PlatformEffects {
+pub trait PlatformEffects: Send + 'static {
     fn platform_tag(&self) -> &'static str;
     fn update_nonce_prefix(&self) -> &'static str;
     fn manual_update_message(&self) -> &'static str;
@@ -258,6 +259,54 @@ pub struct SummaryPlan {
 
 type EventWakeFn = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Default)]
+pub(crate) struct ScheduledWakeState {
+    pub(crate) dirty: bool,
+    pub(crate) stop: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ScheduledWake {
+    pub(crate) state: Mutex<ScheduledWakeState>,
+    pub(crate) cv: Condvar,
+}
+
+impl ScheduledWake {
+    pub(crate) fn notify(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.dirty = true;
+        self.cv.notify_all();
+    }
+}
+
+struct ScheduledThreadGuard {
+    wake: Arc<ScheduledWake>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ScheduledThreadGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = match self.wake.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.stop = true;
+            self.wake.cv.notify_all();
+        }
+        let handle = match self.handle.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub(crate) struct LiveState {
     pub(crate) reader_seed: Option<Value>,
     pub(crate) receipts: ReceiptState,
@@ -265,7 +314,6 @@ pub(crate) struct LiveState {
     pub(crate) active_translations: HashMap<(bool, String), usize>,
     pub(crate) summary_plans: HashMap<String, SummaryPlan>,
     pub(crate) next_plan_id: u64,
-    pub(crate) next_checklist_seq: u64,
     pub(crate) live_reads: usize,
     pub(crate) updater: LiveUpdater,
     pub(crate) last_link_notice: Option<String>,
@@ -359,6 +407,10 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) event_wake: Arc<Mutex<Option<EventWakeFn>>>,
     pub(crate) fts_sync_gate: Arc<Mutex<()>>,
     pub(crate) fts_catch_up_clean: Arc<AtomicBool>,
+    pub(crate) fts_resync_needed: Arc<AtomicBool>,
+    pub(crate) scheduled_wake: Arc<ScheduledWake>,
+    pub(crate) scheduled_send_gate: Arc<Mutex<()>>,
+    scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) sidecar_mode: db::SidecarMode,
 }
 
@@ -377,6 +429,10 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             event_wake: Arc::clone(&self.event_wake),
             fts_sync_gate: Arc::clone(&self.fts_sync_gate),
             fts_catch_up_clean: Arc::clone(&self.fts_catch_up_clean),
+            fts_resync_needed: Arc::clone(&self.fts_resync_needed),
+            scheduled_wake: Arc::clone(&self.scheduled_wake),
+            scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
+            scheduled_thread: Arc::clone(&self.scheduled_thread),
             sidecar_mode: self.sidecar_mode,
         }
     }
@@ -443,7 +499,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         db_cache.set_sidecar_mode(sidecar_mode);
         let body_session = morrow_mail_engine::storage::random_hex(16);
         let body_started_at = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
-        let core = Self {
+        let mut core = Self {
             directory,
             effects: Arc::new(Mutex::new(effects)),
             session: Arc::new(Mutex::new(session)),
@@ -454,7 +510,6 @@ impl<E: PlatformEffects> LiveCore<E> {
                 active_translations: HashMap::new(),
                 summary_plans: HashMap::new(),
                 next_plan_id: 0,
-                next_checklist_seq: 0,
                 live_reads: 0,
                 updater,
                 last_link_notice: None,
@@ -470,6 +525,10 @@ impl<E: PlatformEffects> LiveCore<E> {
             event_wake: Arc::new(Mutex::new(None)),
             fts_sync_gate: Arc::new(Mutex::new(())),
             fts_catch_up_clean: Arc::new(AtomicBool::new(false)),
+            fts_resync_needed: Arc::new(AtomicBool::new(false)),
+            scheduled_wake: Arc::new(ScheduledWake::default()),
+            scheduled_send_gate: Arc::new(Mutex::new(())),
+            scheduled_thread: Arc::new(None),
             sidecar_mode,
         };
         if let Some(note) = settlement_note {
@@ -478,7 +537,47 @@ impl<E: PlatformEffects> LiveCore<E> {
         for note in norm_notes {
             core.push_debug_line("storage.normalize", &note);
         }
+        if live_sqlite {
+            handlers::recover_interrupted_scheduled_sends(&core);
+            let worker_core = core.clone_without_scheduler();
+            let wake_ref = Arc::clone(&core.scheduled_wake);
+            if let Ok(handle) = thread::Builder::new()
+                .name("morrow-scheduled-send".to_owned())
+                .spawn(move || handlers::scheduled_executor_loop(worker_core))
+            {
+                core.scheduled_thread = Arc::new(Some(ScheduledThreadGuard {
+                    wake: wake_ref,
+                    handle: Mutex::new(Some(handle)),
+                }));
+            }
+        }
         Ok(core)
+    }
+
+    fn clone_without_scheduler(&self) -> Self {
+        Self {
+            directory: self.directory.clone(),
+            effects: Arc::clone(&self.effects),
+            session: Arc::clone(&self.session),
+            state: Arc::clone(&self.state),
+            debug_lines: Arc::clone(&self.debug_lines),
+            db_cache: Arc::clone(&self.db_cache),
+            recipient_index: Arc::clone(&self.recipient_index),
+            query_interrupts: Arc::clone(&self.query_interrupts),
+            active_spokes: Arc::clone(&self.active_spokes),
+            event_wake: Arc::clone(&self.event_wake),
+            fts_sync_gate: Arc::clone(&self.fts_sync_gate),
+            fts_catch_up_clean: Arc::clone(&self.fts_catch_up_clean),
+            fts_resync_needed: Arc::clone(&self.fts_resync_needed),
+            scheduled_wake: Arc::clone(&self.scheduled_wake),
+            scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
+            scheduled_thread: Arc::new(None),
+            sidecar_mode: self.sidecar_mode,
+        }
+    }
+
+    pub(crate) fn notify_scheduled_wake(&self) {
+        self.scheduled_wake.notify();
     }
 
     pub fn with_effects<R>(&self, f: impl FnOnce(&mut E) -> R) -> R {
@@ -697,6 +796,8 @@ impl<E: PlatformEffects> LiveCore<E> {
             return Ok(fts_sync::CatchUpReport::default());
         }
         let Ok(_gate) = self.fts_sync_gate.try_lock() else {
+            self.fts_resync_needed.store(true, Ordering::SeqCst);
+            self.fts_catch_up_clean.store(false, Ordering::SeqCst);
             return Ok(fts_sync::CatchUpReport {
                 indexed: 0,
                 pruned: 0,
@@ -704,7 +805,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             });
         };
         let _active_guard = async_ipc::ActiveSpokeGuard::enter(&self.active_spokes);
-        let report = self.with_effects(|effects| {
+        let mut report = self.with_effects(|effects| {
             fts_sync::catch_up_slice_with_mode(
                 effects,
                 &self.directory,
@@ -715,6 +816,22 @@ impl<E: PlatformEffects> LiveCore<E> {
         })?;
         self.fts_catch_up_clean
             .store(!report.remaining, Ordering::SeqCst);
+        while self.fts_resync_needed.swap(false, Ordering::SeqCst) {
+            let extra = self.with_effects(|effects| {
+                fts_sync::catch_up_slice_with_mode(
+                    effects,
+                    &self.directory,
+                    fts_sync::CATCH_UP_BATCH_LIMIT,
+                    fts_sync::CATCH_UP_SLICE_BUDGET,
+                    self.sidecar_mode,
+                )
+            })?;
+            report.indexed += extra.indexed;
+            report.pruned += extra.pruned;
+            report.remaining = extra.remaining;
+            self.fts_catch_up_clean
+                .store(!report.remaining, Ordering::SeqCst);
+        }
         Ok(report)
     }
 

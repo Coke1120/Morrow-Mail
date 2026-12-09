@@ -610,7 +610,6 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
     );
 
     for channel in [
-        "mail:listScheduled",
         "mail:localFolders",
         "mail:listSnoozed",
         "mail:getSyncStatus",
@@ -2369,6 +2368,7 @@ fn drain_fts_catch_up_slices(
     total_indexed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_fts_sync_after_write(
     core: &LiveCore<TestEffects>,
     db_path: &Path,
@@ -3789,4 +3789,348 @@ fn w1_hf1_live_sqlite_normalizes_wal_and_allows_regular_sidecar_while_rejecting_
         std::fs::remove_file(dir.path().join("mail.sqlite-wal")).unwrap();
         std::fs::remove_file(&target).unwrap();
     }
+}
+
+#[test]
+fn w2_s2_list_scheduled_routes_through_compose_reply_and_executor_handles_send_recovery() {
+    use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
+    use std::net::TcpListener;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let dir = temp_profile();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let smtp_port = listener.local_addr().unwrap().port();
+    let smtp_server = std::thread::spawn(move || {
+        // 1st connection: 250 OK; 2nd connection: 451 after DATA dot -> unknown
+        for accept_idx in 0..2 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = StdBufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let _ = writer.write_all(b"220 loopback ESMTP\r\n");
+            let mut line = String::new();
+            let mut in_data = false;
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if in_data {
+                    if line == ".\r\n" {
+                        if accept_idx == 0 {
+                            let _ = writer.write_all(b"250 2.0.0 Ok: queued\r\n");
+                        } else {
+                            let _ = writer.write_all(b"451 4.3.0 Temporary error\r\n");
+                        }
+                        in_data = false;
+                    }
+                } else {
+                    let upper = line.to_ascii_uppercase();
+                    if upper.starts_with("EHLO") {
+                        let _ = writer.write_all(b"250-loopback\r\n250 AUTH PLAIN\r\n");
+                    } else if upper.starts_with("AUTH ") {
+                        let _ = writer.write_all(b"235 2.7.0 Authentication successful\r\n");
+                    } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                        let _ = writer.write_all(b"250 2.1.5 Ok\r\n");
+                    } else if upper.starts_with("DATA") {
+                        let _ = writer.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n");
+                        in_data = true;
+                    } else if upper.starts_with("QUIT") {
+                        let _ = writer.write_all(b"221 Bye\r\n");
+                        break;
+                    }
+                }
+                line.clear();
+            }
+        }
+    });
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-w2-s2-sched', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap', auth_kind TEXT NOT NULL DEFAULT 'password');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT, disposition_json TEXT, gmail_id TEXT);
+             CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload_json TEXT NOT NULL, send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT, message_id TEXT, receipt_json TEXT, summary_json TEXT, created_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name, send_as_json)
+             VALUES ('acct-1', 'owner@example.test', 'owner@example.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', ?1, 0, 1000, 'Owner', '{\"email\":\"owner@example.test\",\"identities\":[{\"email\":\"owner@example.test\",\"name\":\"Owner\",\"verified\":true}]}')",
+            [i64::from(smtp_port)],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox'), ('acct-1', 'Sent', 'Sent', 'sentitems');",
+        )
+        .unwrap();
+        // Leftover 'sending' row from prior crash must become 'unknown' on LiveSqlite startup.
+        db.execute(
+            "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+             VALUES ('sched-stale', 'acct-1', '{\"to\":[\"a@example.test\"],\"subject\":\"Stale\",\"body\":\"<p>S</p>\"}', ?1, 'sending', ?1)",
+            [now_ms - 5_000],
+        )
+        .unwrap();
+        // Future pending row should remain pending and be returned by mail:listScheduled.
+        db.execute(
+            "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+             VALUES ('sched-future', 'acct-1', '{\"to\":[\"b@example.test\"],\"subject\":\"Future\",\"body\":\"<p>F</p>\"}', ?1, 'pending', ?2)",
+            rusqlite::params![now_ms + 300_000, now_ms],
+        )
+        .unwrap();
+    }
+
+    let mut effects = TestEffects::default();
+    effects.write_secret("acct-1", "test-pass").unwrap();
+    let core = LiveCore::new_with_settlement(dir.path().to_owned(), effects, true).unwrap();
+    let sub = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    assert!(sub["value"]["subscriptionId"].is_u64(), "{sub}");
+
+    // 1. Startup settled 'sending' -> 'unknown'; mail:listScheduled returns real rows (no null stub).
+    let list = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listScheduled", "payload": { "summary": true, "outbox": false, "includeRows": true } }),
+    );
+    assert_eq!(list["value"]["success"], true, "{list}");
+    assert_eq!(list["value"]["data"]["reviewCount"], 1, "{list}");
+    let rows = list["value"]["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{list}");
+    assert_eq!(rows[0]["id"], "sched-stale");
+    assert_eq!(rows[0]["status"], "unknown");
+    assert_eq!(rows[1]["id"], "sched-future");
+    assert_eq!(rows[1]["status"], "pending");
+
+    // 2. Schedule a near-immediate outbox send (`sendAt = now + 80ms`) -> Condvar wait_timeout wakes & sends it!
+    let immediate_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 80;
+    let scheduled = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:scheduleSend",
+            "payload": {
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["rcpt@example.test"],
+                "subject": "Undo Immediate",
+                "body": "<p>Sent via executor</p>",
+                "outbox": true,
+                "sendAt": immediate_ms
+            }
+        }),
+    );
+    assert_eq!(scheduled["value"]["success"], true, "{scheduled}");
+    let outbox_id = scheduled["value"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut sent_ok = false;
+    let mut saw_emails_updated = false;
+    let has_scheduled_email_event = |ev: &serde_json::Value| {
+        ev["channel"] == "mail:emailsUpdated" && ev["payload"]["scheduledUpdated"] == true
+    };
+    for _ in 0..50 {
+        for (_, evs) in core.drain_all_events() {
+            if evs.iter().any(&has_scheduled_email_event) {
+                saw_emails_updated = true;
+            }
+        }
+        let check = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listScheduled", "payload": { "id": outbox_id } }),
+        );
+        if check["events"]
+            .as_array()
+            .is_some_and(|evs| evs.iter().any(&has_scheduled_email_event))
+        {
+            saw_emails_updated = true;
+        }
+        if check["value"]["data"]
+            .as_array()
+            .is_some_and(|a| a.is_empty())
+        {
+            sent_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(sent_ok, "Condvar executor did not complete due outbox send");
+    assert!(
+        saw_emails_updated,
+        "executor must emit mail:emailsUpdated {{ scheduledUpdated: true }}"
+    );
+
+    // 3. Uncertain SMTP response (451 after DATA dot) -> 'unknown'; missing account -> 'failed'.
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+             VALUES ('sched-451', 'acct-1', '{\"fromAddress\":\"owner@example.test\",\"to\":[\"c@example.test\"],\"subject\":\"Uncertain\",\"body\":\"<p>U</p>\"}', ?1, 'pending', ?1),
+                    ('sched-bad-acct', 'missing-acct', '{\"fromAddress\":\"x@example.test\",\"to\":[\"d@example.test\"],\"subject\":\"Missing\",\"body\":\"<p>M</p>\"}', ?2, 'pending', ?2)",
+            rusqlite::params![now_ms - 2_000, now_ms - 1_000],
+        )
+        .unwrap();
+    }
+    core.notify_scheduled_wake();
+    let mut both_settled = false;
+    for _ in 0..50 {
+        let check = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listScheduled", "payload": { "summary": true, "outbox": false, "includeRows": true } }),
+        );
+        let items = check["value"]["data"]["rows"].as_array().unwrap();
+        let s451 = items.iter().find(|r| r["id"] == "sched-451");
+        let sbad = items.iter().find(|r| r["id"] == "sched-bad-acct");
+        if s451.is_some_and(|r| r["status"] == "unknown")
+            && sbad.is_some_and(|r| r["status"] == "failed")
+        {
+            both_settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        both_settled,
+        "451 -> unknown and missing account -> failed must both settle"
+    );
+    let _ = smtp_server.join();
+}
+
+#[test]
+fn w2_s2_private_checklist_uses_csprng_uuidv4() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let mut ids = Vec::new();
+    for text in ["Verify header", "Follow up"] {
+        let reply = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "reader:privateChecklist",
+                "payload": {
+                    "accountId": "syn-1",
+                    "messageId": "m-1",
+                    "bodyEpoch": 0,
+                    "action": "add",
+                    "text": text
+                }
+            }),
+        );
+        assert_eq!(reply["value"]["ok"], true, "{reply}");
+        let items = reply["value"]["items"].as_array().unwrap();
+        ids.push(items.last().unwrap()["id"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(ids[0], ids[1]);
+    let uuidv4_re =
+        regex::Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+            .unwrap();
+    for id in &ids {
+        assert!(uuidv4_re.is_match(id), "expected RFC 4122 UUIDv4, got {id}");
+        assert!(
+            !id.starts_with("00000000-0000-4000-8000-"),
+            "sequential dummy UUID still used: {id}"
+        );
+    }
+}
+
+#[test]
+fn w2_s2_fts_sync_covers_new_channels_resync_flag_and_merged_search_sort() {
+    for ch in [
+        "mail:removeAccount",
+        "mail:archive",
+        "mail:archiveBatch",
+        "mail:threadArchive",
+        "mail:moveProviderMessage",
+        "mail:crossMailboxMove",
+        "mail:folderManagement",
+    ] {
+        assert!(
+            super::fts_sync::should_sync_after_spoke(ch),
+            "should_sync_after_spoke missing {ch}"
+        );
+    }
+
+    let dir = temp_profile();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-z1-09', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Syn', 'custom', 'Owner');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               rfc_message_id TEXT, in_reply_to TEXT, has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO messages (
+               id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, text_body
+             ) VALUES
+               ('m-fts-old-1', 'syn-1', 'INBOX', 'Alpha report 1', 'Snip', 'a@example.invalid', '2026-07-01T10:00:00Z', 1000, 'alpha'),
+               ('m-fts-old-2', 'syn-1', 'INBOX', 'Alpha report 2', 'Snip', 'a@example.invalid', '2026-07-02T10:00:00Z', 2000, 'alpha'),
+               ('m-new-unindexed', 'syn-1', 'INBOX', 'Alpha report newest', 'Snip', 'a@example.invalid', '2026-07-05T10:00:00Z', 5000, 'alpha');
+             INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES
+               ('m-fts-old-1', 'Alpha report 1', 'a@example.invalid', 'alpha'),
+               ('m-fts-old-2', 'Alpha report 2', 'a@example.invalid', 'alpha');
+             INSERT INTO message_fts (term, message_id, field) VALUES
+               ('alpha', 'm-fts-old-1', 'subject'),
+               ('alpha', 'm-fts-old-2', 'subject');",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. !fts_complete search with limit=2 must merge FTS + like_fallback_ids sorted by list_sort_ts DESC before truncation.
+    let res = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "query": "alpha", "accountId": "syn-1", "limit": 2 } }),
+    );
+    assert_eq!(res["value"]["success"], true, "{res}");
+    let hits = res["value"]["data"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{res}");
+    assert_eq!(hits[0]["id"], "m-new-unindexed");
+    assert_eq!(hits[1]["id"], "m-fts-old-2");
+
+    // 2. try_lock() contention sets fts_resync_needed, and run_fts_catch_up_slice drains it.
+    {
+        let _held = core.fts_sync_gate.lock().unwrap();
+        super::fts_sync::sync_after_write(
+            &core,
+            "mail:archive",
+            &json!({ "emailId": "m-fts-old-1" }),
+            &json!({ "value": { "success": true } }),
+        );
+        assert!(core
+            .fts_resync_needed
+            .load(std::sync::atomic::Ordering::SeqCst));
+    }
+    let report = core.run_fts_catch_up_slice().unwrap();
+    assert_eq!(report.indexed, 1);
+    assert!(!core
+        .fts_resync_needed
+        .load(std::sync::atomic::Ordering::SeqCst));
 }

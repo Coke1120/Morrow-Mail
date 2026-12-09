@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ATTACHMENT_CAP: u64 = 25 * 1024 * 1024;
 pub const LOCAL_ACCOUNT_ID: &str = "__morrow_local__";
@@ -20,6 +20,7 @@ const TEMPLATES_DB: &str = "templates.sqlite";
 const LOCAL_FOLDERS_DB: &str = "local-folders.sqlite";
 const SETTINGS_FILE: &str = "settings.json";
 const JOURNAL_FILE: &str = "mail-writes.morrowj1";
+const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -223,11 +224,46 @@ fn ensure_safe_regular_file(path: &Path, allow_missing: bool) -> Result<bool, Va
     }
 }
 
+#[cfg(windows)]
+fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{stripped}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    path
+}
+
+fn check_db_and_sidecars(
+    profile: &Path,
+    db_name: &str,
+    allow_missing: bool,
+) -> Result<Option<std::path::PathBuf>, Value> {
+    let db_path = profile.join(db_name);
+    if !ensure_safe_regular_file(&db_path, allow_missing)? {
+        return Ok(None);
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = profile.join(format!("{db_name}{suffix}"));
+        ensure_safe_regular_file(&sidecar, true)?;
+    }
+    let canon_dir = fs::canonicalize(profile)
+        .map(strip_windows_verbatim)
+        .map_err(|_| fail("unsafe_path", "Database directory could not be resolved."))?;
+    Ok(Some(canon_dir.join(db_name)))
+}
+
 pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
-    let db_path = profile.join(MAIL_DB);
-    match ensure_safe_regular_file(&db_path, true) {
-        Ok(true) => {}
-        Ok(false) => {
+    let canon_db = match check_db_and_sidecars(profile, MAIL_DB, true) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
             return Err(fail(
                 "mail_not_ready",
                 "Local mail is still opening. Try again when the mailbox is ready.",
@@ -236,44 +272,73 @@ pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
         Err(_) => {
             return Err(fail("mail_db", "Local mail database path is unsafe."));
         }
-    }
+    };
     let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let _ = conn.pragma_update(None, "foreign_keys", false);
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
     let _ = conn.pragma_update(None, "trusted_schema", false);
+    let _ = conn.pragma_update(None, "journal_mode", "DELETE");
     Ok(conn)
 }
 
-pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
-    let path = profile.join(TEMPLATES_DB);
-    if !matches!(ensure_safe_regular_file(&path, true), Ok(true)) {
-        return None;
-    }
+pub fn open_mail_ro_if_present(profile: &Path) -> Result<Option<Connection>, Value> {
+    let canon_db = match check_db_and_sidecars(profile, MAIL_DB, true) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(None),
+        Err(_) => {
+            return Err(fail("mail_db", "Local mail database path is unsafe."));
+        }
+    };
     let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .ok()?;
+    .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
     let _ = conn.pragma_update(None, "trusted_schema", false);
+    Ok(Some(conn))
+}
+
+pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
+    let Ok(Some(canon_db)) = check_db_and_sidecars(profile, TEMPLATES_DB, true) else {
+        return None;
+    };
+    let conn = Connection::open_with_flags(
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "trusted_schema", false);
+    let _ = conn.pragma_update(None, "journal_mode", "DELETE");
     Some(conn)
 }
 
 pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
-    let db_path = profile.join(LOCAL_FOLDERS_DB);
-    if !matches!(ensure_safe_regular_file(&db_path, false), Ok(true)) {
+    let Ok(Some(canon_db)) = check_db_and_sidecars(profile, LOCAL_FOLDERS_DB, false) else {
         return Err(fail(
             "local_archive",
             "Local Folders database is unavailable.",
         ));
-    }
+    };
     let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| {
         fail(
@@ -281,6 +346,7 @@ pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
             "Local Folders database could not be opened.",
         )
     })?;
+    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
     let _ = conn.pragma_update(None, "trusted_schema", false);
     Ok(conn)
@@ -826,6 +892,7 @@ mod tests {
         symlink(&real_db, dir.join(JOURNAL_FILE)).unwrap();
 
         assert!(open_mail_rw(&dir).is_err());
+        assert!(open_mail_ro_if_present(&dir).is_err());
         assert!(open_templates_rw_if_present(&dir).is_none());
         assert!(open_local_ro(&dir).is_err());
         assert!(append_morrowj1_record(
