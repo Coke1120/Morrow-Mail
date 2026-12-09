@@ -10,13 +10,14 @@ use crate::oauth_google::{
 use crate::storage::{
     account_by_email, account_by_id, account_view, account_views, bare_address,
     check_regular_file_metadata, cleanup_submitted_draft, ensure_folder_sync_columns,
-    ensure_gmail_sync_table, fail, fail_redacted, fail_send, fail_with, file_sent_message_locally,
-    folders_for, gmail_migration_blockers, list_from_cache, load_gmail_folder_sync_state,
-    now_iso_utc, now_ms, ok, open_mail_db, random_hex, read_bounded_regular_file,
-    reconcile_gmail_folder_sync, reconcile_imap_folder_list, record_unknown_delivery_recovery,
-    save_gmail_folder_sync_state, set_auth_error, set_folder_provider_id, sha256_hex,
-    table_columns, table_exists, upsert_account_and_folders, validate_outgoing_from, AccountRecord,
-    FolderSpec, OutboxJournal, OutboxState, SentMessageLocal, SyncedMessage, UpsertAccountInput,
+    ensure_gmail_sync_table, ensure_messages_sync_columns, fail, fail_redacted, fail_send,
+    fail_with, file_sent_message_locally, folders_for, gmail_migration_blockers, list_from_cache,
+    load_gmail_folder_sync_state, now_iso_utc, now_ms, ok, open_mail_db, random_hex,
+    read_bounded_regular_file, reconcile_gmail_folder_sync, reconcile_imap_folder_list,
+    record_unknown_delivery_recovery, save_gmail_folder_sync_state, set_auth_error,
+    set_folder_provider_id, sha256_hex, table_columns, table_exists, upsert_account_and_folders,
+    validate_outgoing_from, AccountRecord, FolderSpec, OutboxJournal, OutboxState,
+    SentMessageLocal, SyncedMessage, UpsertAccountInput,
 };
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -2945,17 +2946,332 @@ struct OwnedSyncedRow {
     uid_validity: i64,
     thread_id: String,
     rfc_id: Option<String>,
+    in_reply_to: Option<String>,
     subject: String,
     snippet: String,
     from_addr: String,
     bare_from: String,
     from_display_name: String,
     to_json: String,
+    cc_json: String,
+    recipient_headers_json: String,
     date_iso: String,
     list_sort_ts: i64,
     unread: bool,
+    is_draft: bool,
     has_attachments: bool,
     attachments_json: String,
+}
+
+const MAX_INLINE_CID_IMAGE_BYTES: usize = 1_048_576;
+const MAX_INLINE_CID_TOTAL_BYTES: usize = 2_097_152;
+const MAX_INLINE_CID_COUNT: usize = 64;
+
+fn normalize_inline_raster_mime(mime: &str) -> Option<&'static str> {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct InlineCidCollector {
+    total_bytes: usize,
+    images: HashMap<String, String>,
+    pending_gmail: Vec<(String, &'static str, String)>,
+}
+
+impl InlineCidCollector {
+    fn try_insert_bytes(&mut self, cid_raw: &str, mime: &'static str, bytes: &[u8]) {
+        if bytes.is_empty()
+            || bytes.len() > MAX_INLINE_CID_IMAGE_BYTES
+            || self.images.len() >= MAX_INLINE_CID_COUNT
+            || self.total_bytes.saturating_add(bytes.len()) > MAX_INLINE_CID_TOTAL_BYTES
+        {
+            return;
+        }
+        let key = cid_raw.trim().trim_matches(['<', '>']).to_ascii_lowercase();
+        if key.is_empty() || self.images.contains_key(&key) {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        let data_uri = format!("data:{mime};base64,{}", BASE64_STD.encode(bytes));
+        self.images.insert(key, data_uri);
+    }
+}
+
+fn decode_mime_part_raw_bytes(raw_body: &[u8], cte: &str) -> Option<Vec<u8>> {
+    if cte.eq_ignore_ascii_case("base64") {
+        let compact: Vec<u8> = raw_body
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .take(1_450_001)
+            .collect();
+        if compact.is_empty() || compact.len() > 1_450_000 {
+            return None;
+        }
+        let decoded = BASE64_STD.decode(&compact).ok()?;
+        (decoded.len() <= MAX_INLINE_CID_IMAGE_BYTES).then_some(decoded)
+    } else if cte.eq_ignore_ascii_case("quoted-printable") {
+        if raw_body.len() > MAX_INLINE_CID_TOTAL_BYTES {
+            return None;
+        }
+        let decoded = decode_quoted_printable(raw_body);
+        (decoded.len() <= MAX_INLINE_CID_IMAGE_BYTES).then_some(decoded)
+    } else {
+        (raw_body.len() <= MAX_INLINE_CID_IMAGE_BYTES).then(|| raw_body.to_vec())
+    }
+}
+
+fn percent_decode_cid(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn lookup_cid_data_uri<'a>(images: &'a HashMap<String, String>, token: &str) -> Option<&'a String> {
+    let exact = token.trim().trim_matches(['<', '>']).to_ascii_lowercase();
+    if let Some(uri) = images.get(&exact) {
+        return Some(uri);
+    }
+    if token.contains('%') {
+        let decoded = percent_decode_cid(token)
+            .trim()
+            .trim_matches(['<', '>'])
+            .to_ascii_lowercase();
+        return images.get(&decoded);
+    }
+    None
+}
+
+fn html_references_cid(html: &str, cid_lower: &str) -> bool {
+    let lower_html = html.to_ascii_lowercase();
+    lower_html.contains(&format!("cid:{cid_lower}"))
+        || (cid_lower.contains('@')
+            && lower_html.contains(&format!("cid:{}", cid_lower.replace('@', "%40"))))
+}
+
+fn replace_cid_images_in_html(html: &str, images: &HashMap<String, String>) -> String {
+    if images.is_empty() || html.is_empty() {
+        return html.to_owned();
+    }
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"cid:") {
+            let valid_prefix = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b'"' | b'\'' | b'=' | b'(' | b' ' | b'\t' | b'\r' | b'\n'
+                );
+            if valid_prefix {
+                let tok_start = i + 4;
+                let mut tok_end = tok_start;
+                while tok_end < bytes.len()
+                    && !matches!(
+                        bytes[tok_end],
+                        b'"' | b'\'' | b'>' | b')' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                {
+                    tok_end += 1;
+                }
+                if tok_end > tok_start {
+                    let token = &html[tok_start..tok_end];
+                    if let Some(data_uri) = lookup_cid_data_uri(images, token) {
+                        out.push_str(&html[last_copied..i]);
+                        out.push_str(data_uri);
+                        last_copied = tok_end;
+                        i = tok_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_len = html[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    if last_copied == 0 {
+        html.to_owned()
+    } else {
+        out.push_str(&html[last_copied..]);
+        out
+    }
+}
+
+fn extract_received_for_addresses(raw: &str) -> Vec<String> {
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        if bytes[i..i + 3] == *b"for"
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && bytes[i + 3].is_ascii_whitespace()
+        {
+            let rest = raw[i + 4..].trim_start();
+            let candidate = rest
+                .split([';', '\r', '\n'])
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim();
+            let email = bare_address(candidate);
+            if !email.is_empty() {
+                out.push(email);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn dedup_capped_strings(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .take(100)
+        .collect()
+}
+
+fn build_recipient_headers_json<'a, I>(headers: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut original_to = Vec::new();
+    let mut delivered_to = Vec::new();
+    let mut envelope_to = Vec::new();
+    let mut list_post = Vec::new();
+    let mut followup_to = Vec::new();
+    let mut reply_to: Vec<Value> = Vec::new();
+    let mut reply_seen = HashSet::new();
+
+    for (raw_name, val) in headers {
+        let name = raw_name.trim();
+        if name.eq_ignore_ascii_case("x-original-to") {
+            for item in split_recipients(val) {
+                let email = bare_address(&item);
+                if !email.is_empty() {
+                    original_to.push(email);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("delivered-to") {
+            for item in split_recipients(val) {
+                let email = bare_address(&item);
+                if !email.is_empty() {
+                    delivered_to.push(email);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("envelope-to")
+            || name.eq_ignore_ascii_case("x-envelope-to")
+        {
+            for item in split_recipients(val) {
+                let email = bare_address(&item);
+                if !email.is_empty() {
+                    envelope_to.push(email);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("received") {
+            envelope_to.extend(extract_received_for_addresses(val));
+        } else if name.eq_ignore_ascii_case("list-post") {
+            for part in val.split(',') {
+                let trimmed = part.trim().trim_matches(['<', '>']).trim();
+                let addr_part = trimmed
+                    .strip_prefix("mailto:")
+                    .or_else(|| trimmed.strip_prefix("MAILTO:"))
+                    .unwrap_or(trimmed);
+                let without_query = addr_part.split('?').next().unwrap_or(addr_part).trim();
+                let email = bare_address(without_query);
+                if !email.is_empty() {
+                    list_post.push(email);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("followup-to")
+            || name.eq_ignore_ascii_case("mail-followup-to")
+        {
+            for item in split_recipients(val) {
+                let email = bare_address(&item);
+                if !email.is_empty() {
+                    followup_to.push(email);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("reply-to") {
+            for item in split_recipients(val) {
+                if reply_to.len() >= 100 {
+                    break;
+                }
+                let email = bare_address(&item);
+                if !email.is_empty() && reply_seen.insert(email.clone()) {
+                    let clean_name = extract_display_name(&item)
+                        .replace(|ch: char| ch <= '\u{1f}' || ch == '\x7f', " ")
+                        .trim()
+                        .to_owned();
+                    reply_to.push(json!({ "address": email, "name": clean_name }));
+                }
+            }
+        }
+    }
+
+    json!({
+        "originalTo": dedup_capped_strings(original_to),
+        "deliveredTo": dedup_capped_strings(delivered_to),
+        "envelopeTo": dedup_capped_strings(envelope_to),
+        "replyTo": reply_to,
+        "listPost": dedup_capped_strings(list_post),
+        "followupTo": dedup_capped_strings(followup_to),
+    })
+    .to_string()
+}
+
+fn extract_cc_json<'a, I>(headers: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut cc_list = Vec::new();
+    for (raw_name, val) in headers {
+        if raw_name.trim().eq_ignore_ascii_case("cc") {
+            cc_list.extend(split_recipients(val));
+        }
+    }
+    serde_json::to_string(&cc_list).unwrap_or_else(|_| "[]".into())
+}
+
+fn extract_in_reply_to<'a, I>(headers: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    headers
+        .into_iter()
+        .find(|(k, v)| k.trim().eq_ignore_ascii_case("in-reply-to") && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_owned())
 }
 
 fn read_sync_horizon_days(host: &dyn SpokeHost, payload: &Value) -> Option<u32> {
@@ -3026,6 +3342,26 @@ fn extract_gmail_mime_parts(
     html_out: &mut String,
     attachments_out: &mut Vec<Value>,
 ) {
+    extract_gmail_mime_parts_with_cid(
+        part,
+        decode_bodies,
+        depth,
+        text_out,
+        html_out,
+        attachments_out,
+        None,
+    );
+}
+
+fn extract_gmail_mime_parts_with_cid(
+    part: &Value,
+    decode_bodies: bool,
+    depth: usize,
+    text_out: &mut String,
+    html_out: &mut String,
+    attachments_out: &mut Vec<Value>,
+    mut inline_cid: Option<&mut InlineCidCollector>,
+) {
     if depth > 16 || !part.is_object() {
         return;
     }
@@ -3034,13 +3370,14 @@ fn extract_gmail_mime_parts(
     if mime_lower.starts_with("multipart/") {
         if let Some(children) = part["parts"].as_array() {
             for child in children {
-                extract_gmail_mime_parts(
+                extract_gmail_mime_parts_with_cid(
                     child,
                     decode_bodies,
                     depth + 1,
                     text_out,
                     html_out,
                     attachments_out,
+                    inline_cid.as_deref_mut(),
                 );
             }
         }
@@ -3050,6 +3387,7 @@ fn extract_gmail_mime_parts(
     let ct_header = gmail_part_header(part, "Content-Type");
     let cd_header = gmail_part_header(part, "Content-Disposition");
     let cid_header = gmail_part_header(part, "Content-ID");
+    let cid_clean = cid_header.trim().trim_matches(['<', '>']);
     let disp_type = cd_header
         .split(';')
         .next()
@@ -3071,6 +3409,27 @@ fn extract_gmail_mime_parts(
         .unwrap_or("");
     let part_id = part["partId"].as_str().map(str::trim).unwrap_or("");
     let body_size = part["body"]["size"].as_i64().unwrap_or(0).max(0);
+
+    if decode_bodies && !cid_clean.is_empty() {
+        if let Some(norm_mime) = normalize_inline_raster_mime(&mime_lower) {
+            if let Some(ref mut collector) = inline_cid {
+                if let Some(encoded) = part["body"]["data"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(raw_bytes) = decode_gmail_base64url(encoded) {
+                        collector.try_insert_bytes(cid_clean, norm_mime, &raw_bytes);
+                    }
+                } else if !attachment_id.is_empty()
+                    && usize::try_from(body_size).unwrap_or(usize::MAX)
+                        <= MAX_INLINE_CID_IMAGE_BYTES
+                {
+                    collector.pending_gmail.push((
+                        cid_clean.to_ascii_lowercase(),
+                        norm_mime,
+                        attachment_id.to_owned(),
+                    ));
+                }
+            }
+        }
+    }
 
     let is_attachment = disp_type == "attachment"
         || !attachment_id.is_empty()
@@ -3101,7 +3460,6 @@ fn extract_gmail_mime_parts(
         if !attachment_id.is_empty() {
             att["attachmentId"] = json!(attachment_id);
         }
-        let cid_clean = cid_header.trim().trim_matches(['<', '>']);
         if !cid_clean.is_empty() {
             att["contentId"] = json!(cid_clean);
         }
@@ -3129,13 +3487,14 @@ fn extract_gmail_mime_parts(
 
     if let Some(children) = part["parts"].as_array() {
         for child in children {
-            extract_gmail_mime_parts(
+            extract_gmail_mime_parts_with_cid(
                 child,
                 decode_bodies,
                 depth + 1,
                 text_out,
                 html_out,
                 attachments_out,
+                inline_cid.as_deref_mut(),
             );
         }
     }
@@ -3427,24 +3786,28 @@ fn persist_gmail_details_batch(
                 continue;
             }
         }
-        let headers = detail["payload"]["headers"].as_array();
+        let headers_arr = detail["payload"]["headers"].as_array();
+        let header_pairs: Vec<(&str, &str)> = headers_arr
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| Some((h["name"].as_str()?, h["value"].as_str()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let header = |name: &str| -> String {
-            headers
-                .and_then(|arr| {
-                    arr.iter().find(|h| {
-                        h["name"]
-                            .as_str()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                    })
-                })
-                .and_then(|h| h["value"].as_str())
-                .unwrap_or("")
+            header_pairs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map_or("", |(_, v)| *v)
                 .to_owned()
         };
         let subject = decode_header_value(&header("Subject"));
         let from_addr = decode_header_value(&header("From"));
         let to_addr = decode_header_value(&header("To"));
         let rfc_id = header("Message-ID");
+        let in_reply_to = extract_in_reply_to(header_pairs.iter().copied());
+        let cc_json = extract_cc_json(header_pairs.iter().copied());
+        let recipient_headers_json = build_recipient_headers_json(header_pairs.iter().copied());
         let snippet = detail["snippet"].as_str().unwrap_or("").to_owned();
         let thread_id = detail["threadId"].as_str().unwrap_or(&gid).to_owned();
         let ts = detail["internalDate"]
@@ -3454,6 +3817,10 @@ fn persist_gmail_details_batch(
         let unread = detail_labels
             .as_ref()
             .is_some_and(|arr| arr.iter().any(|l| l == "UNREAD"));
+        let is_draft = detail_labels
+            .as_ref()
+            .is_some_and(|arr| arr.iter().any(|l| l == "DRAFT"))
+            || label_id == "DRAFT";
         let bare_from = bare_address(&from_addr);
         let from_display_name = extract_display_name(&from_addr);
         let to_json = serde_json::to_string(&if to_addr.is_empty() {
@@ -3487,15 +3854,19 @@ fn persist_gmail_details_batch(
             uid_validity,
             thread_id,
             rfc_id: (!rfc_id.is_empty()).then_some(rfc_id),
+            in_reply_to,
             subject,
             snippet,
             from_addr,
             bare_from,
             from_display_name,
             to_json,
+            cc_json,
+            recipient_headers_json,
             date_iso,
             list_sort_ts: ts,
             unread,
+            is_draft,
             has_attachments,
             attachments_json,
         });
@@ -3511,15 +3882,19 @@ fn persist_gmail_details_batch(
             uid_validity: row.uid_validity,
             thread_id: &row.thread_id,
             rfc_message_id: row.rfc_id.as_deref(),
+            in_reply_to: row.in_reply_to.as_deref(),
             subject: &row.subject,
             snippet: &row.snippet,
             from_addr: &row.from_addr,
             from_address: &row.bare_from,
             from_display_name: &row.from_display_name,
             to_json: &row.to_json,
+            cc_json: &row.cc_json,
+            recipient_headers_json: &row.recipient_headers_json,
             date_iso: &row.date_iso,
             list_sort_ts: row.list_sort_ts,
             unread: row.unread,
+            is_draft: row.is_draft,
             text_body: Some(&row.snippet),
             html_body: None,
             has_attachments: row.has_attachments,
@@ -3553,6 +3928,7 @@ fn sync_gmail_folder(
     payload: &Value,
 ) -> Result<FolderSyncOutcome, SyncError> {
     ensure_folder_sync_columns(db);
+    ensure_messages_sync_columns(db);
     let overrides = TestLoopbackEndpoints::from_env();
     let cfg = load_google_client(host.profile_dir());
     let cid = cfg.as_ref().map(|c| c.client_id.as_str());
@@ -5265,6 +5641,7 @@ struct ExtractedMimeParts {
     text_body: String,
     html_body: Option<String>,
     attachments: Vec<Value>,
+    inline_cid: InlineCidCollector,
     unclosed_multipart: bool,
 }
 
@@ -5273,6 +5650,7 @@ fn extract_imap_mime_recursive(
     raw_body: &[u8],
     section_prefix: &str,
     depth: usize,
+    collect_inline_cid: bool,
     out: &mut ExtractedMimeParts,
 ) {
     if depth > 16 || raw_body.is_empty() {
@@ -5332,7 +5710,14 @@ fn extract_imap_mime_recursive(
                 } else {
                     format!("{section_prefix}.{}", i + 1)
                 };
-                extract_imap_mime_recursive(&p_headers, p_body_bytes, &child_sec, depth + 1, out);
+                extract_imap_mime_recursive(
+                    &p_headers,
+                    p_body_bytes,
+                    &child_sec,
+                    depth + 1,
+                    collect_inline_cid,
+                    out,
+                );
             }
             if !saw_closing {
                 out.unclosed_multipart = true;
@@ -5351,6 +5736,16 @@ fn extract_imap_mime_recursive(
         .or_else(|| extract_header_param(ct, "name"))
         .map(|s| decode_header_value(&s))
         .unwrap_or_default();
+    let cid_clean = cid.trim().trim_matches(['<', '>']);
+    if collect_inline_cid && !cid_clean.is_empty() {
+        if let Some(norm_mime) = normalize_inline_raster_mime(&mime_base) {
+            if let Some(img_bytes) = decode_mime_part_raw_bytes(raw_body, cte) {
+                out.inline_cid
+                    .try_insert_bytes(cid_clean, norm_mime, &img_bytes);
+            }
+        }
+    }
+
     let is_attachment = disp_type == "attachment"
         || (!filename.is_empty() && (disp_type != "inline" || !mime_base.starts_with("text/")));
 
@@ -5368,7 +5763,6 @@ fn extract_imap_mime_recursive(
             "size": raw_body.len(),
             "disposition": if disp_type.is_empty() { "attachment" } else { &disp_type },
         });
-        let cid_clean = cid.trim().trim_matches(['<', '>']);
         if !cid_clean.is_empty() {
             att["contentId"] = json!(cid_clean);
         }
@@ -5390,13 +5784,14 @@ fn extract_imap_mime_recursive(
     }
 }
 
-fn extract_imap_mime_parts(
+fn extract_imap_mime_parts_with_cid(
     headers: &[(String, String)],
     raw_body: &[u8],
     body_cap: usize,
+    collect_inline_cid: bool,
 ) -> ExtractedMimeParts {
     let mut out = ExtractedMimeParts::default();
-    extract_imap_mime_recursive(headers, raw_body, "", 0, &mut out);
+    extract_imap_mime_recursive(headers, raw_body, "", 0, collect_inline_cid, &mut out);
     if out.text_body.is_empty() {
         if let Some(ref html) = out.html_body {
             out.text_body = strip_html_tags(html);
@@ -5408,6 +5803,11 @@ fn extract_imap_mime_parts(
             if html.chars().count() > body_cap {
                 out.html_body = Some(html.chars().take(body_cap).collect());
             }
+        }
+    }
+    if collect_inline_cid && !out.inline_cid.images.is_empty() {
+        if let Some(ref html) = out.html_body {
+            out.html_body = Some(replace_cid_images_in_html(html, &out.inline_cid.images));
         }
     }
     out
@@ -5455,16 +5855,20 @@ struct OwnedImapRow {
     uid_validity: i64,
     thread_id: String,
     rfc_id: Option<String>,
+    in_reply_to: Option<String>,
     subject: String,
     snippet: String,
     from_addr: String,
     bare_from: String,
     from_display_name: String,
     to_json: String,
+    cc_json: String,
+    recipient_headers_json: String,
     date_iso: String,
     list_sort_ts: i64,
     unread: bool,
     starred: bool,
+    is_draft: bool,
     text_body: String,
     html_body: Option<String>,
     has_attachments: bool,
@@ -5493,6 +5897,10 @@ fn convert_imap_fetched_row(
             .find(|(k, _)| k == name)
             .map_or("", |(_, v)| v.as_str())
     };
+    let header_pairs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
 
     let subject = decode_header_value(header_get("subject"));
     let from_addr = decode_header_value(header_get("from"));
@@ -5500,6 +5908,8 @@ fn convert_imap_fetched_row(
     let from_display_name = extract_display_name(&from_addr);
     let to_list = split_recipients(header_get("to"));
     let to_json = serde_json::to_string(&to_list).unwrap_or_else(|_| "[]".into());
+    let cc_json = extract_cc_json(header_pairs.iter().copied());
+    let recipient_headers_json = build_recipient_headers_json(header_pairs.iter().copied());
     let rfc_raw = header_get("message-id").trim();
     let rfc_id = (!rfc_raw.is_empty()).then(|| rfc_raw.to_owned());
     let refs_first = header_get("references")
@@ -5507,8 +5917,9 @@ fn convert_imap_fetched_row(
         .next()
         .filter(|s| !s.is_empty());
     let in_reply = header_get("in-reply-to").trim();
+    let in_reply_to = (!in_reply.is_empty()).then(|| in_reply.to_owned());
     let thread_id = refs_first
-        .or((!in_reply.is_empty()).then_some(in_reply))
+        .or(in_reply_to.as_deref())
         .or(rfc_id.as_deref())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{account_id}:imap:{folder_id}:{}", raw.uid));
@@ -5521,6 +5932,7 @@ fn convert_imap_fetched_row(
         .flags
         .iter()
         .any(|f| f.eq_ignore_ascii_case("\\Flagged"));
+    let is_draft = raw.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Draft"));
 
     let bs_attachments = raw
         .bodystructure
@@ -5532,7 +5944,7 @@ fn convert_imap_fetched_row(
     } else {
         MAX_IMAP_BODY_SNIPPET_BYTES
     };
-    let mime = extract_imap_mime_parts(&headers, body_bytes, mime_cap);
+    let mime = extract_imap_mime_parts_with_cid(&headers, body_bytes, mime_cap, fetched_full);
     let attachments = if !bs_attachments.is_empty() {
         bs_attachments
     } else {
@@ -5566,16 +5978,20 @@ fn convert_imap_fetched_row(
         uid_validity,
         thread_id,
         rfc_id,
+        in_reply_to,
         subject,
         snippet,
         from_addr,
         bare_from,
         from_display_name,
         to_json,
+        cc_json,
+        recipient_headers_json,
         date_iso,
         list_sort_ts: ts,
         unread,
         starred,
+        is_draft,
         text_body: mime.text_body,
         html_body: mime.html_body,
         has_attachments,
@@ -5633,10 +6049,23 @@ fn reconcile_imap_folder_sync_detailed(
     initial_sync_done_opt: Option<bool>,
     synced_at_ms: i64,
 ) -> Result<(), String> {
+    ensure_messages_sync_columns(db);
     let tx = db
         .transaction()
         .map_err(|_| "Could not start IMAP sync transaction.".to_owned())?;
     let guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
+    let folder_is_drafts = table_exists(&tx, "folders")
+        && tx
+            .query_row(
+                "SELECT well_known FROM folders WHERE account_id = ?1 AND path = ?2 LIMIT 1",
+                params![account_id, folder_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some_and(|w| w.trim().eq_ignore_ascii_case("drafts"));
 
     if table_exists(&tx, "messages") {
         let mcols = table_columns(&tx, "messages");
@@ -5648,11 +6077,18 @@ fn reconcile_imap_folder_sync_detailed(
         let has_att_json = mcols.contains("attachments_json");
         let has_body_complete = mcols.contains("body_complete");
         let has_has_body = mcols.contains("has_body");
-        let not_pending = match (has_pending, has_is_draft) {
-            (true, true) => "COALESCE(draft_pending, 0) = 0 AND COALESCE(is_draft, 0) = 0",
-            (true, false) => "COALESCE(draft_pending, 0) = 0",
-            (false, true) => "COALESCE(is_draft, 0) = 0",
-            (false, false) => "1 = 1",
+        let has_cc = mcols.contains("cc_json");
+        let has_in_reply_to = mcols.contains("in_reply_to");
+        let has_rh = mcols.contains("recipient_headers_json");
+        // All UID-based reconciliation queries filter on `uid > 0` (or matched `row.uid`),
+        // so server drafts (`is_draft = 1, draft_pending = 0`) sync cleanly while local
+        // unsent/edited drafts (`draft_pending = 1` or `uid = 0`) remain untouched.
+        let not_pending = if has_pending {
+            "COALESCE(draft_pending, 0) = 0"
+        } else if has_is_draft {
+            "COALESCE(is_draft, 0) = 0"
+        } else {
+            "1 = 1"
         };
 
         if prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv {
@@ -5774,6 +6210,17 @@ fn reconcile_imap_folder_sync_detailed(
             if guards.is_suppressed_imap_source(row.uid, row.uid_validity) {
                 continue;
             }
+            let eff_is_draft = row.is_draft || folder_is_drafts;
+            let eff_rh = if row.recipient_headers_json.trim().is_empty() {
+                "{\"replyTo\":[]}"
+            } else {
+                row.recipient_headers_json.as_str()
+            };
+            let eff_cc = if row.cc_json.trim().is_empty() {
+                "[]"
+            } else {
+                row.cc_json.as_str()
+            };
             let starred_expr = if has_starred {
                 "COALESCE(starred, 0)"
             } else {
@@ -5789,33 +6236,64 @@ fn reconcile_imap_folder_sync_detailed(
             } else {
                 "0"
             };
-            let existing: Option<(String, i64, i64, i64, i64, String, String)> = tx
+            let pending_expr = if has_pending {
+                "COALESCE(draft_pending, 0)"
+            } else {
+                "0"
+            };
+            let draft_expr = if has_is_draft {
+                "COALESCE(is_draft, 0)"
+            } else {
+                "0"
+            };
+            let rh_missing_expr = if has_rh {
+                "CASE WHEN recipient_headers_json IS NULL THEN 1 ELSE 0 END"
+            } else {
+                "0"
+            };
+            struct ExistingImapSyncRow {
+                kept_id: String,
+                local_unread_i: i64,
+                local_starred_i: i64,
+                local_complete_i: i64,
+                local_att_i: i64,
+                local_subj: String,
+                local_text: String,
+                local_pending_i: i64,
+                local_draft_i: i64,
+                local_rh_missing_i: i64,
+            }
+            let existing: Option<ExistingImapSyncRow> = tx
                 .query_row(
                     &format!(
                         "SELECT id, COALESCE(unread, 0), {starred_expr}, {complete_expr}, {att_expr},
-                                COALESCE(subject, ''), COALESCE(text_body, '')
+                                COALESCE(subject, ''), COALESCE(text_body, ''),
+                                {pending_expr}, {draft_expr}, {rh_missing_expr}
                          FROM messages
-                         WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4 AND {not_pending}
+                         WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4
                          ORDER BY rowid ASC LIMIT 1"
                     ),
                     params![account_id, folder_id, row.uid, row.uid_validity],
                     |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
+                        Ok(ExistingImapSyncRow {
+                            kept_id: r.get(0)?,
+                            local_unread_i: r.get(1)?,
+                            local_starred_i: r.get(2)?,
+                            local_complete_i: r.get(3)?,
+                            local_att_i: r.get(4)?,
+                            local_subj: r.get(5)?,
+                            local_text: r.get(6)?,
+                            local_pending_i: r.get(7)?,
+                            local_draft_i: r.get(8)?,
+                            local_rh_missing_i: r.get(9)?,
+                        })
                     },
                 )
                 .optional()
                 .ok()
                 .flatten();
 
-            if let Some((
+            if let Some(ExistingImapSyncRow {
                 kept_id,
                 local_unread_i,
                 local_starred_i,
@@ -5823,8 +6301,14 @@ fn reconcile_imap_folder_sync_detailed(
                 local_att_i,
                 local_subj,
                 local_text,
-            )) = existing
+                local_pending_i,
+                local_draft_i,
+                local_rh_missing_i,
+            }) = existing
             {
+                if local_pending_i != 0 {
+                    continue;
+                }
                 let keep_unread = guards.protected_read_ids.contains(&kept_id);
                 let eff_unread = if keep_unread {
                     local_unread_i != 0
@@ -5843,11 +6327,15 @@ fn reconcile_imap_folder_sync_detailed(
                     || (local_text.is_empty() && !row.text_body.is_empty());
                 let att_changed = has_has_att && row.has_attachments && local_att_i == 0;
                 let subj_changed = local_subj != row.subject;
+                let headers_missing = local_rh_missing_i != 0;
+                let draft_changed = has_is_draft && (local_draft_i != i64::from(eff_is_draft));
                 if !unread_changed
                     && !starred_changed
                     && !body_improves
                     && !att_changed
                     && !subj_changed
+                    && !headers_missing
+                    && !draft_changed
                 {
                     continue;
                 }
@@ -5884,6 +6372,23 @@ fn reconcile_imap_folder_sync_detailed(
                 if mcols.contains("from_display_name") {
                     vals.push(row.from_display_name.clone().into());
                     sets.push(format!("from_display_name = ?{}", vals.len()));
+                }
+                if has_cc {
+                    vals.push(eff_cc.to_owned().into());
+                    sets.push(format!("cc_json = ?{}", vals.len()));
+                }
+                if has_in_reply_to {
+                    vals.push(row.in_reply_to.clone().into());
+                    let p = vals.len();
+                    sets.push(format!("in_reply_to = COALESCE(?{p}, in_reply_to)"));
+                }
+                if has_rh {
+                    vals.push(eff_rh.to_owned().into());
+                    sets.push(format!("recipient_headers_json = ?{}", vals.len()));
+                }
+                if has_is_draft {
+                    vals.push(i64::from(eff_is_draft).into());
+                    sets.push(format!("is_draft = ?{}", vals.len()));
                 }
                 if has_starred {
                     vals.push(i64::from(eff_starred).into());
@@ -5981,6 +6486,22 @@ fn reconcile_imap_folder_sync_detailed(
                     cols.push("from_display_name");
                     vals.push(row.from_display_name.clone().into());
                 }
+                if has_cc {
+                    cols.push("cc_json");
+                    vals.push(eff_cc.to_owned().into());
+                }
+                if has_in_reply_to {
+                    cols.push("in_reply_to");
+                    vals.push(row.in_reply_to.clone().into());
+                }
+                if has_rh {
+                    cols.push("recipient_headers_json");
+                    vals.push(eff_rh.to_owned().into());
+                }
+                if has_is_draft {
+                    cols.push("is_draft");
+                    vals.push(i64::from(eff_is_draft).into());
+                }
                 if has_starred {
                     cols.push("starred");
                     vals.push(i64::from(row.starred).into());
@@ -6014,10 +6535,47 @@ fn reconcile_imap_folder_sync_detailed(
                     vals.push(rusqlite::types::Value::Null);
                 }
                 let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+                let mut conflict_updates = vec![
+                    "account_id = excluded.account_id",
+                    "folder_path = excluded.folder_path",
+                    "uid = excluded.uid",
+                    "uid_validity = excluded.uid_validity",
+                    "thread_id = excluded.thread_id",
+                    "rfc_message_id = COALESCE(excluded.rfc_message_id, messages.rfc_message_id)",
+                    "subject = excluded.subject",
+                    "snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE messages.snippet END",
+                    "from_addr = excluded.from_addr",
+                    "to_json = excluded.to_json",
+                    "date_iso = excluded.date_iso",
+                    "list_sort_ts = excluded.list_sort_ts",
+                    "unread = excluded.unread",
+                ];
+                if has_cc {
+                    conflict_updates.push("cc_json = excluded.cc_json");
+                }
+                if has_in_reply_to {
+                    conflict_updates
+                        .push("in_reply_to = COALESCE(excluded.in_reply_to, messages.in_reply_to)");
+                }
+                if has_rh {
+                    conflict_updates.push(
+                        "recipient_headers_json = COALESCE(NULLIF(excluded.recipient_headers_json, ''), messages.recipient_headers_json)",
+                    );
+                }
+                if has_is_draft {
+                    conflict_updates.push("is_draft = excluded.is_draft");
+                }
+                let pending_guard = if has_pending {
+                    " WHERE COALESCE(messages.draft_pending, 0) = 0"
+                } else {
+                    ""
+                };
                 let insert_sql = format!(
-                    "INSERT OR REPLACE INTO messages ({}) VALUES ({})",
+                    "INSERT INTO messages ({}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {}{}",
                     cols.join(", "),
-                    placeholders.join(", ")
+                    placeholders.join(", "),
+                    conflict_updates.join(", "),
+                    pending_guard,
                 );
                 tx.execute(&insert_sql, rusqlite::params_from_iter(vals))
                     .map_err(|_| "Could not persist synced IMAP message.".to_owned())?;
@@ -6026,9 +6584,23 @@ fn reconcile_imap_folder_sync_detailed(
 
         if table_exists(&tx, "folders") {
             let fcols = table_columns(&tx, "folders");
+            let count_not_pending = if folder_is_drafts {
+                if has_pending {
+                    "COALESCE(draft_pending, 0) = 0"
+                } else {
+                    "1 = 1"
+                }
+            } else {
+                match (has_pending, has_is_draft) {
+                    (true, true) => "COALESCE(draft_pending, 0) = 0 AND COALESCE(is_draft, 0) = 0",
+                    (true, false) => "COALESCE(draft_pending, 0) = 0",
+                    (false, true) => "COALESCE(is_draft, 0) = 0",
+                    (false, false) => "1 = 1",
+                }
+            };
             let count_sql = format!(
                 "SELECT COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
-                 FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}"
+                 FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {count_not_pending}"
             );
             let (db_total, db_unread) = tx
                 .query_row(&count_sql, params![account_id, folder_id], |r| {
@@ -6141,12 +6713,17 @@ fn sync_imap_folder(
         return Err(SyncError::sync("Invalid IMAP folder path."));
     }
     ensure_folder_sync_columns(db);
+    ensure_messages_sync_columns(db);
     let overrides = TestLoopbackEndpoints::from_env();
     let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let folder_meta = folders_for(db, &account.id)
         .into_iter()
         .find(|f| f.path == folder_id);
+    let folder_is_drafts = folder_meta
+        .as_ref()
+        .and_then(|f| f.well_known.as_deref())
+        .is_some_and(|w| w.trim().eq_ignore_ascii_case("drafts"));
     let prev_uv = folder_meta.as_ref().map_or(0, |f| f.uid_validity);
     let prev_cursor = folder_meta.as_ref().map_or(0, |f| f.uid_cursor);
     let prev_synced_at = folder_meta.as_ref().and_then(|f| f.synced_at);
@@ -6154,11 +6731,12 @@ fn sync_imap_folder(
 
     let cached_window_uids: Vec<i64> = if table_exists(db, "messages") && prev_cursor > 0 {
         let mcols = table_columns(db, "messages");
-        let not_pending = match (mcols.contains("draft_pending"), mcols.contains("is_draft")) {
-            (true, true) => "COALESCE(draft_pending, 0) = 0 AND COALESCE(is_draft, 0) = 0",
-            (true, false) => "COALESCE(draft_pending, 0) = 0",
-            (false, true) => "COALESCE(is_draft, 0) = 0",
-            (false, false) => "1 = 1",
+        let not_pending = if mcols.contains("draft_pending") {
+            "COALESCE(draft_pending, 0) = 0"
+        } else if mcols.contains("is_draft") {
+            "COALESCE(is_draft, 0) = 0"
+        } else {
+            "1 = 1"
         };
         let mut stmt = db
             .prepare(&format!(
@@ -6591,7 +7169,14 @@ fn sync_imap_folder(
                 };
                 let rows: Vec<OwnedImapRow> = fetched
                     .into_iter()
-                    .map(|raw| convert_imap_fetched_row(&account.id, folder_id, eff_uv, now, raw))
+                    .map(|raw| {
+                        let mut row =
+                            convert_imap_fetched_row(&account.id, folder_id, eff_uv, now, raw);
+                        if folder_is_drafts {
+                            row.is_draft = true;
+                        }
+                        row
+                    })
                     .collect();
                 let known_other_folder_rfcs: HashSet<String> = if is_inbox_warm
                     && !uid_internaldate.is_empty()
@@ -6740,7 +7325,7 @@ pub fn fetch_full_email_body(
     let cfg = load_google_client(host.profile_dir());
     let cid = cfg.as_ref().map(|c| c.client_id.as_str());
 
-    let (account, folder_path, uid, uid_validity, gmail_id_opt, is_draft, draft_pending) = {
+    let (account, folder_path, uid, uid_validity, gmail_id_opt, _is_draft, draft_pending) = {
         let db = open_mail_db(host.profile_dir())?;
         let Some(account) = account_by_id(&db, account_id) else {
             return Err(fail("not-found", "Mailbox account is unavailable."));
@@ -6798,7 +7383,7 @@ pub fn fetch_full_email_body(
         (account, row.0, row.1, row.2, row.3, row.4, row.5)
     };
 
-    if is_draft || draft_pending {
+    if draft_pending {
         return Err(fail("invalid", "Draft messages are edited locally."));
     }
 
@@ -6807,6 +7392,9 @@ pub fn fetch_full_email_body(
         html_body: Option<String>,
         has_attachments: bool,
         attachments_json: String,
+        cc_json: String,
+        in_reply_to: Option<String>,
+        recipient_headers_json: String,
     }
 
     let fetched = if account.mail_transport == "gmail_api" {
@@ -6868,22 +7456,79 @@ pub fn fetch_full_email_body(
         };
         let detail = detail_opt
             .ok_or_else(|| fail("email-gone", "That message is no longer on the server."))?;
+        let header_pairs: Vec<(&str, &str)> = detail["payload"]["headers"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| Some((h["name"].as_str()?, h["value"].as_str()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cc_json = extract_cc_json(header_pairs.iter().copied());
+        let in_reply_to = extract_in_reply_to(header_pairs.iter().copied());
+        let recipient_headers_json = build_recipient_headers_json(header_pairs.iter().copied());
         let mut text_body = String::new();
         let mut html_body = String::new();
         let mut attachments = Vec::new();
-        extract_gmail_mime_parts(
+        let mut inline_cid = InlineCidCollector::default();
+        extract_gmail_mime_parts_with_cid(
             &detail["payload"],
             true,
             0,
             &mut text_body,
             &mut html_body,
             &mut attachments,
+            Some(&mut inline_cid),
         );
         if text_body.len() > cap || html_body.len() > cap {
             return Err(fail(
                 "source-limit",
                 "Message body exceeded the 3 MiB download limit.",
             ));
+        }
+        if !html_body.is_empty() && !inline_cid.pending_gmail.is_empty() {
+            let pending = std::mem::take(&mut inline_cid.pending_gmail);
+            for (cid_key, norm_mime, att_id) in pending {
+                if inline_cid.total_bytes >= MAX_INLINE_CID_TOTAL_BYTES {
+                    break;
+                }
+                if !html_references_cid(&html_body, &cid_key) {
+                    continue;
+                }
+                if let Ok(mut att_url) = url::Url::parse(&format!("{base}/messages")) {
+                    if let Ok(mut segs) = att_url.path_segments_mut() {
+                        segs.push(&gid);
+                        segs.push("attachments");
+                        segs.push(&att_id);
+                    }
+                    let att_url_str = att_url.to_string();
+                    if let Ok(db) = open_mail_db(host.profile_dir()) {
+                        if let Ok((_, Some(att_json))) = fetch_gmail_json_with_auth_retry(
+                            host,
+                            &db,
+                            &account,
+                            &key,
+                            &mut blob,
+                            &overrides,
+                            &session,
+                            &mut refreshed_401,
+                            &att_url_str,
+                            "Gmail inline attachment",
+                        ) {
+                            if let Some(encoded) =
+                                att_json["data"].as_str().filter(|s| !s.is_empty())
+                            {
+                                if let Some(raw_bytes) = decode_gmail_base64url(encoded) {
+                                    inline_cid.try_insert_bytes(&cid_key, norm_mime, &raw_bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !html_body.is_empty() && !inline_cid.images.is_empty() {
+            html_body = replace_cid_images_in_html(&html_body, &inline_cid.images);
         }
         if text_body.is_empty() && !html_body.is_empty() {
             text_body = strip_html_tags(&html_body);
@@ -6899,6 +7544,9 @@ pub fn fetch_full_email_body(
             html_body: (!html_body.is_empty()).then_some(html_body),
             has_attachments,
             attachments_json,
+            cc_json,
+            in_reply_to,
+            recipient_headers_json,
         }
     } else {
         if uid <= 0 || folder_path.trim().is_empty() || has_imap_control_chars(&folder_path) {
@@ -7020,6 +7668,9 @@ pub fn fetch_full_email_body(
                         html_body: converted.html_body,
                         has_attachments: converted.has_attachments,
                         attachments_json: converted.attachments_json,
+                        cc_json: converted.cc_json,
+                        in_reply_to: converted.in_reply_to,
+                        recipient_headers_json: converted.recipient_headers_json,
                     };
                 }
                 Err(FullBodyImapErr::Auth(_)) if retry.on_login_rejected(can_renew) => {
@@ -7042,6 +7693,7 @@ pub fn fetch_full_email_body(
 
     // Persist downloaded full body cleanly in a brief RW transaction.
     let db = open_mail_db(host.profile_dir())?;
+    ensure_messages_sync_columns(&db);
     let mcols = table_columns(&db, "messages");
     let has_body = i64::from(
         !fetched.text_body.is_empty() || fetched.html_body.as_ref().is_some_and(|h| !h.is_empty()),
@@ -7064,6 +7716,19 @@ pub fn fetch_full_email_body(
         vals.push("".to_owned().into());
         sets.push(format!("body_warning = ?{}", vals.len()));
     }
+    if mcols.contains("cc_json") {
+        vals.push(fetched.cc_json.into());
+        sets.push(format!("cc_json = ?{}", vals.len()));
+    }
+    if mcols.contains("in_reply_to") {
+        vals.push(fetched.in_reply_to.into());
+        let p = vals.len();
+        sets.push(format!("in_reply_to = COALESCE(?{p}, in_reply_to)"));
+    }
+    if mcols.contains("recipient_headers_json") {
+        vals.push(fetched.recipient_headers_json.into());
+        sets.push(format!("recipient_headers_json = ?{}", vals.len()));
+    }
     if mcols.contains("has_attachments") {
         vals.push(i64::from(fetched.has_attachments).into());
         let p = vals.len();
@@ -7082,8 +7747,13 @@ pub fn fetch_full_email_body(
     let id_p = vals.len();
     vals.push(account_id.to_owned().into());
     let acct_p = vals.len();
+    let pending_guard = if mcols.contains("draft_pending") {
+        "AND COALESCE(draft_pending, 0) = 0"
+    } else {
+        ""
+    };
     let update_sql = format!(
-        "UPDATE messages SET {} WHERE id = ?{id_p} AND account_id = ?{acct_p} AND COALESCE(is_draft, 0) = 0",
+        "UPDATE messages SET {} WHERE id = ?{id_p} AND account_id = ?{acct_p} {pending_guard}",
         sets.join(", ")
     );
     db.execute(&update_sql, rusqlite::params_from_iter(vals))
@@ -13350,16 +14020,20 @@ mod tests {
                 uid_validity: 1,
                 thread_id: "t1".into(),
                 rfc_id: None,
+                in_reply_to: None,
                 subject: "Keep Unread".into(),
                 snippet: String::new(),
                 from_addr: "a@x".into(),
                 bare_from: "a@x".into(),
                 from_display_name: String::new(),
                 to_json: "[]".into(),
+                cc_json: "[]".into(),
+                recipient_headers_json: "{\"replyTo\":[]}".into(),
                 date_iso: "2026-12-09T00:00:00Z".into(),
                 list_sort_ts: 1,
                 unread: true, // server still says unread!
                 starred: false,
+                is_draft: false,
                 text_body: String::new(),
                 html_body: None,
                 has_attachments: false,
@@ -13372,16 +14046,20 @@ mod tests {
                 uid_validity: 1,
                 thread_id: "t2".into(),
                 rfc_id: None,
+                in_reply_to: None,
                 subject: "Moved Offline".into(),
                 snippet: String::new(),
                 from_addr: "a@x".into(),
                 bare_from: "a@x".into(),
                 from_display_name: String::new(),
                 to_json: "[]".into(),
+                cc_json: "[]".into(),
+                recipient_headers_json: "{\"replyTo\":[]}".into(),
                 date_iso: "2026-12-09T00:00:00Z".into(),
                 list_sort_ts: 2,
                 unread: true,
                 starred: false,
+                is_draft: false,
                 text_body: String::new(),
                 html_body: None,
                 has_attachments: false,
@@ -13456,15 +14134,19 @@ mod tests {
                 uid_validity: 1,
                 thread_id: "tg1",
                 rfc_message_id: None,
+                in_reply_to: None,
                 subject: "Gmail Read",
                 snippet: "",
                 from_addr: "a@x",
                 from_address: "a@x",
                 from_display_name: "",
                 to_json: "[]",
+                cc_json: "[]",
+                recipient_headers_json: "{\"replyTo\":[]}",
                 date_iso: "2026-12-09T00:00:00Z",
                 list_sort_ts: 1,
                 unread: true, // stale server UNREAD
+                is_draft: false,
                 text_body: None,
                 html_body: None,
                 has_attachments: false,
@@ -13480,15 +14162,19 @@ mod tests {
                 uid_validity: 1,
                 thread_id: "tg2",
                 rfc_message_id: None,
+                in_reply_to: None,
                 subject: "Gmail Trash",
                 snippet: "",
                 from_addr: "a@x",
                 from_address: "a@x",
                 from_display_name: "",
                 to_json: "[]",
+                cc_json: "[]",
+                recipient_headers_json: "{\"replyTo\":[]}",
                 date_iso: "2026-12-09T00:00:00Z",
                 list_sort_ts: 2,
                 unread: true,
+                is_draft: false,
                 text_body: None,
                 html_body: None,
                 has_attachments: false,
@@ -14613,7 +15299,7 @@ mod tests {
             "content-type".to_owned(),
             format!("multipart/mixed; boundary=\"{boundary}\""),
         )];
-        let parsed = extract_imap_mime_parts(&hdrs, &raw_mime, 1024 * 1024);
+        let parsed = extract_imap_mime_parts_with_cid(&hdrs, &raw_mime, 1024 * 1024, false);
         assert!(
             parsed.text_body.contains("Caf\u{00e9}"),
             "{:?}",
@@ -14945,16 +15631,20 @@ mod tests {
                 uid_validity: 88,
                 thread_id: "t46".into(),
                 rfc_id: None,
+                in_reply_to: None,
                 subject: "Spam 46".into(),
                 snippet: "s".into(),
                 from_addr: "spam@x".into(),
                 bare_from: "spam@x".into(),
                 from_display_name: String::new(),
                 to_json: "[]".into(),
+                cc_json: "[]".into(),
+                recipient_headers_json: "{\"replyTo\":[]}".into(),
                 date_iso: "2026-12-08T15:00:00Z".into(),
                 list_sort_ts: 1,
                 unread: true,
                 starred: false,
+                is_draft: false,
                 text_body: "Preview".into(),
                 html_body: None,
                 has_attachments: false,
@@ -15413,16 +16103,20 @@ mod tests {
                 uid_validity: 88,
                 thread_id: "t5".into(),
                 rfc_id: None,
+                in_reply_to: None,
                 subject: "Msg 5 Updated".into(),
                 snippet: "s".into(),
                 from_addr: "a@ex".into(),
                 bare_from: "a@ex".into(),
                 from_display_name: String::new(),
                 to_json: "[]".into(),
+                cc_json: "[]".into(),
+                recipient_headers_json: "{\"replyTo\":[]}".into(),
                 date_iso: "2026-12-08T10:00:00Z".into(),
                 list_sort_ts: 1005,
                 unread: false,
                 starred: false,
+                is_draft: false,
                 text_body: "Updated".into(),
                 html_body: None,
                 has_attachments: false,
@@ -15958,6 +16652,643 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(cnt2, 2);
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rf_s2_gmail_sync_headers_drafts_and_cid_inline_images() {
+        use std::io::Write as _;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-rfs2-gmail-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"test-cid.apps.googleusercontent.com","client_secret":"test-sec","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token"}}"#,
+        )
+        .unwrap();
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, auth_kind, mail_transport, created_at, gmail_generation)
+                 VALUES ('g-rfs2', 'owner@ex.test', 'owner@ex.test', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 'oauth2', 'gmail_api', 100, 1);
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+                 ('g-rfs2', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                 ('g-rfs2', 'Drafts', 'Drafts', 'drafts', 'DRAFT');",
+            )
+            .unwrap();
+        }
+
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nPNGDATA";
+        let svg_bytes: &[u8] = b"<svg><script>alert(1)</script></svg>";
+        let huge_bytes = vec![0x41u8; MAX_INLINE_CID_IMAGE_BYTES + 16];
+        let png_b64url = URL_SAFE_NO_PAD.encode(png_bytes);
+        let svg_b64url = URL_SAFE_NO_PAD.encode(svg_bytes);
+        let huge_b64url = URL_SAFE_NO_PAD.encode(&huge_bytes);
+        let jpg_bytes: &[u8] = b"\xff\xd8\xff\xe0JPGDATA";
+        let jpg_b64url = URL_SAFE_NO_PAD.encode(jpg_bytes);
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (req_line, _) = read_http_req_raw(&mut s);
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let body = if target.contains("labelIds=INBOX") {
+                    json!({ "messages": [{ "id": "gm-reply" }, { "id": "gm-plain" }] }).to_string()
+                } else if target.contains("labelIds=DRAFT") {
+                    json!({ "messages": [{ "id": "gm-draft" }, { "id": "gm-pending" }] })
+                        .to_string()
+                } else if target.contains("/messages/gm-reply") {
+                    json!({
+                        "id": "gm-reply",
+                        "threadId": "thr-1",
+                        "historyId": "10",
+                        "labelIds": ["INBOX", "UNREAD"],
+                        "snippet": "Hello reply",
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": "Re: Budget" },
+                                { "name": "From", "value": "Alice <alice@ex.test>" },
+                                { "name": "To", "value": "owner+alias@ex.test" },
+                                { "name": "Cc", "value": "Bob <bob@ex.test>, carol@ex.test" },
+                                { "name": "Reply-To", "value": "Support Team <support@ex.test>" },
+                                { "name": "In-Reply-To", "value": "<root@ex.test>" },
+                                { "name": "Delivered-To", "value": "owner+alias@ex.test" },
+                                { "name": "X-Original-To", "value": "orig@ex.test" },
+                                { "name": "Envelope-To", "value": "env@ex.test" },
+                                { "name": "List-Post", "value": "<mailto:list@ex.test>" },
+                                { "name": "Followup-To", "value": "followup@ex.test" },
+                                { "name": "Date", "value": "Wed, 09 Dec 2026 06:00:00 +0000" }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if target.contains("/messages/gm-plain") {
+                    json!({
+                        "id": "gm-plain",
+                        "threadId": "thr-2",
+                        "historyId": "10",
+                        "labelIds": ["INBOX"],
+                        "snippet": "No reply-to",
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": "Plain" },
+                                { "name": "From", "value": "bob@ex.test" },
+                                { "name": "To", "value": "owner@ex.test" }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if target.contains("/messages/gm-draft/attachments/att-jpg") {
+                    json!({ "data": jpg_b64url, "size": jpg_bytes.len() }).to_string()
+                } else if target.contains("/messages/gm-draft") {
+                    let html = "<p>Draft</p><img src=\"cid:logo@ex.test\"><img src=\"cid:attimg@ex.test\"><img src=\"cid:badsvg@ex.test\"><img src=\"cid:huge@ex.test\">";
+                    json!({
+                        "id": "gm-draft",
+                        "threadId": "thr-d",
+                        "historyId": "10",
+                        "labelIds": ["DRAFT"],
+                        "snippet": "Draft snippet",
+                        "payload": {
+                            "mimeType": "multipart/related",
+                            "headers": [
+                                { "name": "Subject", "value": "Server Draft" },
+                                { "name": "From", "value": "owner@ex.test" },
+                                { "name": "To", "value": "dest@ex.test" },
+                                { "name": "Cc", "value": "ccdraft@ex.test" },
+                                { "name": "In-Reply-To", "value": "<dparent@ex.test>" }
+                            ],
+                            "parts": [
+                                {
+                                    "partId": "0",
+                                    "mimeType": "text/html",
+                                    "body": { "data": URL_SAFE_NO_PAD.encode(html.as_bytes()), "size": html.len() }
+                                },
+                                {
+                                    "partId": "1",
+                                    "mimeType": "image/png",
+                                    "headers": [{ "name": "Content-ID", "value": "<logo@ex.test>" }],
+                                    "body": { "data": png_b64url, "size": png_bytes.len() }
+                                },
+                                {
+                                    "partId": "2",
+                                    "mimeType": "image/jpeg",
+                                    "headers": [
+                                        { "name": "Content-ID", "value": "<attimg@ex.test>" },
+                                        { "name": "Content-Disposition", "value": "inline" }
+                                    ],
+                                    "body": { "attachmentId": "att-jpg", "size": jpg_bytes.len() }
+                                },
+                                {
+                                    "partId": "3",
+                                    "mimeType": "image/svg+xml",
+                                    "headers": [{ "name": "Content-ID", "value": "<badsvg@ex.test>" }],
+                                    "body": { "data": svg_b64url, "size": svg_bytes.len() }
+                                },
+                                {
+                                    "partId": "4",
+                                    "mimeType": "image/png",
+                                    "headers": [{ "name": "Content-ID", "value": "<huge@ex.test>" }],
+                                    "body": { "data": huge_b64url, "size": huge_bytes.len() }
+                                }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if target.contains("/messages/gm-pending") {
+                    json!({
+                        "id": "gm-pending",
+                        "threadId": "thr-p",
+                        "historyId": "10",
+                        "labelIds": ["DRAFT"],
+                        "snippet": "Remote stale",
+                        "payload": {
+                            "headers": [{ "name": "Subject", "value": "Remote Stale" }]
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({ "messages": [] }).to_string()
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        // Pre-seed a local pending draft that must NOT be overwritten by Gmail sync
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, is_draft, draft_pending, gmail_id)
+                 VALUES ('g-rfs2:Drafts:gm-pending', 'g-rfs2', 'Drafts', 1, 1, 'thr-p', 'Local Pending Draft', 'local', 'owner@ex.test', '[]', '2026-12-09T00:00:00Z', 100, 1, 1, 'gm-pending')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "g-rfs2".to_owned(),
+            json!({
+                "provider": "google",
+                "purpose": "imap",
+                "accessToken": "at-rfs2",
+                "refreshToken": "rt-rfs2",
+                "expiresAtMs": 9_999_999_999_999_i64,
+                "googleClientId": "test-cid.apps.googleusercontent.com",
+                "grantedScopes": "https://www.googleapis.com/auth/gmail.modify"
+            })
+            .to_string(),
+        );
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+        let cfg = json!({ "gmailPort": port, "nowMs": 1_765_200_020_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+
+        let r_inbox = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-rfs2", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(r_inbox["value"]["success"], true, "{r_inbox}");
+        let r_drafts = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-rfs2", "folderId": "Drafts", "limit": 50 }),
+        );
+        assert_eq!(r_drafts["value"]["success"], true, "{r_drafts}");
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let (rh_raw, cc_raw, irt, is_draft): (Option<String>, String, Option<String>, i64) = db
+                .query_row(
+                    "SELECT recipient_headers_json, cc_json, in_reply_to, is_draft FROM messages WHERE gmail_id = 'gm-reply'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            let rh: Value =
+                serde_json::from_str(&rh_raw.expect("recipient_headers_json must be set")).unwrap();
+            assert_eq!(rh["replyTo"][0]["address"], "support@ex.test");
+            assert_eq!(rh["replyTo"][0]["name"], "Support Team");
+            assert_eq!(rh["deliveredTo"], json!(["owner+alias@ex.test"]));
+            assert_eq!(rh["originalTo"], json!(["orig@ex.test"]));
+            assert_eq!(rh["envelopeTo"], json!(["env@ex.test"]));
+            assert_eq!(rh["listPost"], json!(["list@ex.test"]));
+            assert_eq!(rh["followupTo"], json!(["followup@ex.test"]));
+            assert_eq!(cc_raw, "[\"Bob <bob@ex.test>\",\"carol@ex.test\"]");
+            assert_eq!(irt.as_deref(), Some("<root@ex.test>"));
+            assert_eq!(is_draft, 0);
+
+            let plain_rh_raw: Option<String> = db
+                .query_row(
+                    "SELECT recipient_headers_json FROM messages WHERE gmail_id = 'gm-plain'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let plain_rh: Value = serde_json::from_str(&plain_rh_raw.unwrap()).unwrap();
+            assert_eq!(plain_rh["replyTo"], json!([]));
+
+            let (d_draft, d_pend): (i64, i64) = db
+                .query_row(
+                    "SELECT is_draft, draft_pending FROM messages WHERE gmail_id = 'gm-draft'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((d_draft, d_pend), (1, 0));
+
+            let pend_subj: String = db
+                .query_row(
+                    "SELECT subject FROM messages WHERE gmail_id = 'gm-pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pend_subj, "Local Pending Draft");
+        }
+
+        // fetch_full_email_body on server draft (is_draft=1, draft_pending=0) MUST succeed and inline PNG/JPG cid: while blocking SVG & >1MiB
+        let draft_id = "g-rfs2:Drafts:gm-draft";
+        fetch_full_email_body(&mut host, "g-rfs2", draft_id, MAX_ON_DEMAND_BODY_BYTES).unwrap();
+        let pending_err = fetch_full_email_body(
+            &mut host,
+            "g-rfs2",
+            "g-rfs2:Drafts:gm-pending",
+            MAX_ON_DEMAND_BODY_BYTES,
+        );
+        assert!(pending_err.is_err(), "draft_pending=1 must remain blocked");
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let (html_opt, cc_raw, irt, comp): (Option<String>, String, Option<String>, i64) = db
+                .query_row(
+                    "SELECT html_body, cc_json, in_reply_to, body_complete FROM messages WHERE id = ?1",
+                    [draft_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            let html = html_opt.expect("server draft HTML must be fetched");
+            let expected_png = format!("data:image/png;base64,{}", BASE64_STD.encode(png_bytes));
+            let expected_jpg = format!("data:image/jpeg;base64,{}", BASE64_STD.encode(jpg_bytes));
+            assert!(
+                html.contains(&expected_png),
+                "PNG cid must be inlined: {html}"
+            );
+            assert!(
+                html.contains(&expected_jpg),
+                "JPG attachmentId cid must be inlined: {html}"
+            );
+            assert!(
+                !html.contains("data:image/svg+xml"),
+                "SVG must never be inlined: {html}"
+            );
+            assert!(
+                html.contains("cid:badsvg@ex.test"),
+                "SVG cid stays unreplaced"
+            );
+            assert!(
+                html.contains("cid:huge@ex.test"),
+                ">1 MiB image stays unreplaced"
+            );
+            assert_eq!(cc_raw, "[\"ccdraft@ex.test\"]");
+            assert_eq!(irt.as_deref(), Some("<dparent@ex.test>"));
+            assert_eq!(comp, 1);
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rf_s2_imap_sync_headers_drafts_v214_selfheal_and_cid_fetch() {
+        use std::io::{BufRead as _, Write as _};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-rfs2-imap-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(&format!(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, auth_kind, mail_transport, created_at)
+                 VALUES ('im-rfs2', 'owner@ex.test', 'owner@ex.test', 'custom', '127.0.0.1', {port}, 0, '127.0.0.1', 587, 0, 'password', 'imap', 100);
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+                 ('im-rfs2', 'INBOX', 'Inbox', 'inbox', 50),
+                 ('im-rfs2', 'Drafts', 'Drafts', 'drafts', 60);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, date_iso, list_sort_ts, text_body, html_body, body_complete, draft_pending)
+                 VALUES ('im-rfs2:imap:50:10', 'im-rfs2', 'INBOX', 10, 50, 't10', 'Old v214', 'snip', '2026-12-09T06:10:00Z', 1765260600000, 'snip', NULL, 1, 0);"
+            ))
+            .unwrap();
+        }
+
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nIMAPPNG";
+        let png_b64 = BASE64_STD.encode(png_bytes);
+        let svg_b64 = BASE64_STD.encode(b"<svg/>");
+        let full_inbox_mime = format!(
+            "From: Sender <sender@ex.test>\r\n\
+             To: owner@ex.test\r\n\
+             Cc: cc1@ex.test\r\n\
+             Reply-To: Replies <reply@ex.test>\r\n\
+             In-Reply-To: <parent10@ex.test>\r\n\
+             Delivered-To: alias@ex.test\r\n\
+             Subject: Old v214\r\n\
+             Date: Wed, 09 Dec 2026 06:10:00 +0000\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"b10\"\r\n\
+             \r\n\
+             --b10\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             \r\n\
+             <p>Healed</p><img src=\"cid:imlogo@ex.test\"><img src=\"cid:imsvg@ex.test\">\r\n\
+             --b10\r\n\
+             Content-Type: image/png\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-ID: <imlogo@ex.test>\r\n\
+             \r\n\
+             {png_b64}\r\n\
+             --b10\r\n\
+             Content-Type: image/svg+xml\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-ID: <imsvg@ex.test>\r\n\
+             \r\n\
+             {svg_b64}\r\n\
+             --b10--\r\n"
+        );
+        let draft_hdrs = "From: owner@ex.test\r\nTo: dest@ex.test\r\nCc: cc-draft@ex.test\r\nSubject: IMAP Draft\r\nDate: Wed, 09 Dec 2026 06:12:00 +0000\r\n\r\n";
+        let draft_body_snip = "Draft snippet";
+        let full_draft_mime = "From: owner@ex.test\r\nTo: dest@ex.test\r\nCc: cc-draft@ex.test\r\nSubject: IMAP Draft\r\nDate: Wed, 09 Dec 2026 06:12:00 +0000\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Full IMAP Draft</p>\r\n";
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let mut selected = String::new();
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim();
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT") {
+                        if rest.contains("Drafts") {
+                            selected = "Drafts".to_owned();
+                            let _ = s.write_all(
+                                format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 60] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                    .as_bytes(),
+                            );
+                        } else {
+                            selected = "INBOX".to_owned();
+                            let _ = s.write_all(
+                                format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 50] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                    .as_bytes(),
+                            );
+                        }
+                    } else if upper.starts_with("UID SEARCH") {
+                        if selected == "Drafts" {
+                            let _ = s.write_all(
+                                format!("* SEARCH 20\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                            );
+                        } else {
+                            let _ = s.write_all(
+                                format!("* SEARCH 10\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                            );
+                        }
+                    } else if upper.starts_with("UID FETCH") && upper.contains("BODY.PEEK[]") {
+                        if selected == "Drafts" {
+                            let _ = s.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 20 FLAGS (\\Seen \\Draft) RFC822.SIZE {} BODY[] {{{}}}\r\n{full_draft_mime})\r\n{tag} OK FETCH\r\n",
+                                    full_draft_mime.len(),
+                                    full_draft_mime.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else {
+                            let _ = s.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 10 FLAGS (\\Seen) RFC822.SIZE {} BODY[] {{{}}}\r\n{full_inbox_mime})\r\n{tag} OK FETCH\r\n",
+                                    full_inbox_mime.len(),
+                                    full_inbox_mime.len()
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                    } else if upper.starts_with("UID FETCH") && upper.contains("BODY.PEEK[HEADER]")
+                    {
+                        if selected == "Drafts" {
+                            let _ = s.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 20 FLAGS (\\Seen \\Draft) RFC822.SIZE 500 BODY[HEADER] {{{}}}\r\n{draft_hdrs} BODY[TEXT]<0> {{{}}}\r\n{draft_body_snip})\r\n{tag} OK FETCH\r\n",
+                                    draft_hdrs.len(),
+                                    draft_body_snip.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else {
+                            let hdr = "From: Sender <sender@ex.test>\r\nSubject: Old v214\r\n\r\n";
+                            let txt = "snip";
+                            let _ = s.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 10 FLAGS (\\Seen) RFC822.SIZE 500 BODY[HEADER] {{{}}}\r\n{hdr} BODY[TEXT]<0> {{{}}}\r\n{txt})\r\n{tag} OK FETCH\r\n",
+                                    hdr.len(),
+                                    txt.len()
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                    } else if upper.starts_with("UID FETCH") && upper.contains("FLAGS") {
+                        if selected == "Drafts" {
+                            let _ = s.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 20 FLAGS (\\Seen \\Draft))\r\n{tag} OK FETCH\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else {
+                            let _ = s.write_all(
+                                format!("* 1 FETCH (UID 10 FLAGS (\\Seen))\r\n{tag} OK FETCH\r\n")
+                                    .as_bytes(),
+                            );
+                        }
+                    } else if upper.starts_with("LIST") {
+                        let _ = s.write_all(
+                            format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren \\Drafts) \"/\" \"Drafts\"\r\n{tag} OK LIST\r\n").as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "im-rfs2".to_owned(),
+            json!({ "provider": "imap", "password": "pw" }).to_string(),
+        );
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+        let cfg = json!({ "imapPort": port, "nowMs": 1_765_200_030_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+
+        // 1. Sync INBOX: v2.1.4 poisoned row resets body_complete=0 (while sync updates headers too)
+        // First verify ensure_messages_sync_columns via sync resets body_complete=0 before full fetch
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            ensure_messages_sync_columns(&db);
+            let comp_after_heal: i64 = db
+                .query_row(
+                    "SELECT body_complete FROM messages WHERE id = 'im-rfs2:imap:50:10'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                comp_after_heal, 0,
+                "v2.1.4 IMAP row must reset to body_complete=0"
+            );
+        }
+        let r_drafts1 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-rfs2", "folderId": "Drafts", "limit": 50 }),
+        );
+        assert_eq!(r_drafts1["value"]["success"], true, "{r_drafts1}");
+        assert_eq!(
+            r_drafts1["value"]["data"]["sync"]["state"], "done",
+            "{r_drafts1}"
+        );
+        // Re-sync Drafts to verify server draft (`is_draft = 1, draft_pending = 0`) is NOT duplicated!
+        let r_drafts2 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-rfs2", "folderId": "Drafts", "limit": 50 }),
+        );
+        assert_eq!(r_drafts2["value"]["success"], true, "{r_drafts2}");
+        assert_eq!(
+            r_drafts2["value"]["data"]["sync"]["state"], "done",
+            "{r_drafts2}"
+        );
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let (draft_cnt, is_draft_val): (i64, i64) = db
+                .query_row(
+                    "SELECT COUNT(*), MAX(is_draft) FROM messages WHERE account_id = 'im-rfs2' AND folder_path = 'Drafts'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                draft_cnt, 1,
+                "re-syncing IMAP Drafts must not duplicate rows"
+            );
+            assert_eq!(is_draft_val, 1);
+        }
+
+        // 2. fetch_full_email_body heals the v2.1.4 INBOX row with HTML, cid: PNG (no SVG), Reply-To, Cc, In-Reply-To
+        fetch_full_email_body(
+            &mut host,
+            "im-rfs2",
+            "im-rfs2:imap:50:10",
+            MAX_ON_DEMAND_BODY_BYTES,
+        )
+        .unwrap();
+        // Also fetch full HTML for the IMAP server draft (`is_draft = 1, draft_pending = 0`)
+        fetch_full_email_body(
+            &mut host,
+            "im-rfs2",
+            "im-rfs2:imap:Drafts:60:20",
+            MAX_ON_DEMAND_BODY_BYTES,
+        )
+        .unwrap();
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let (html_opt, cc_raw, irt, rh_raw, comp): (Option<String>, String, Option<String>, Option<String>, i64) = db
+                .query_row(
+                    "SELECT html_body, cc_json, in_reply_to, recipient_headers_json, body_complete FROM messages WHERE id = 'im-rfs2:imap:50:10'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            let html = html_opt.unwrap();
+            let expected_png = format!("data:image/png;base64,{}", BASE64_STD.encode(png_bytes));
+            assert!(
+                html.contains(&expected_png),
+                "IMAP cid: PNG must inline: {html}"
+            );
+            assert!(
+                !html.contains("data:image/svg+xml"),
+                "IMAP cid: SVG must be skipped"
+            );
+            assert_eq!(cc_raw, "[\"cc1@ex.test\"]");
+            assert_eq!(irt.as_deref(), Some("<parent10@ex.test>"));
+            let rh: Value = serde_json::from_str(&rh_raw.unwrap()).unwrap();
+            assert_eq!(rh["replyTo"][0]["address"], "reply@ex.test");
+            assert_eq!(rh["deliveredTo"], json!(["alias@ex.test"]));
+            assert_eq!(comp, 1);
+
+            let (draft_html, draft_comp): (Option<String>, i64) = db
+                .query_row(
+                    "SELECT html_body, body_complete FROM messages WHERE id = 'im-rfs2:imap:Drafts:60:20'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                draft_html.as_deref().map(str::trim),
+                Some("<p>Full IMAP Draft</p>")
+            );
+            assert_eq!(draft_comp, 1);
         }
 
         stop.store(true, Ordering::SeqCst);
