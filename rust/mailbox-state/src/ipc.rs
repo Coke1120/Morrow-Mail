@@ -582,4 +582,167 @@ mod tests {
         }
         fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
     }
+
+    #[test]
+    fn move_to_folder_missing_junk_and_settle_imap_move_completed_and_rollback() {
+        let mut host = TestHost::new("imap-settle-junk");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER NOT NULL DEFAULT 0;
+             UPDATE folders SET unread = 1, total = 1 WHERE account_id = 'a1' AND path = 'INBOX';",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Missing Junk folder returns exact non-destructive error and leaves m_uid5 untouched.
+        let missing_junk = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "emailId": "m_uid5", "targetFolderId": "Junk" }),
+        )
+        .unwrap();
+        assert_eq!(missing_junk["value"]["success"], false);
+        assert_eq!(missing_junk["value"]["error"]["code"], "no_junk_folder");
+        assert!(missing_junk["value"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Create a “Junk” folder"));
+
+        // 2. Add Junk folder; move m_uid5 -> pending accepted; settle Failed rolls back projection & closes action.
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO folders (account_id, path, well_known, unread, total) VALUES ('a1', 'Junk', 'junkemail', 0, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let accepted = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "emailId": "m_uid5", "targetFolderId": "Junk" }),
+        )
+        .unwrap();
+        assert_eq!(accepted["value"]["success"], true, "{accepted}");
+        let action_id = accepted["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let info = crate::actions::read_accepted_imap_move_info(&host.dir, &action_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.src_folder, "INBOX");
+        assert_eq!(info.dest_folder, "Junk");
+        assert_eq!(info.uid, 5);
+
+        let mut settled_events = Vec::new();
+        let fail_outcome = crate::actions::settle_imap_move_action(
+            &host.dir,
+            &action_id,
+            crate::actions::ImapMoveSettlementKind::Failed {
+                error: "Server lacks MOVE/UIDPLUS".into(),
+            },
+            &mut |ch, pl| settled_events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(fail_outcome["status"], "failed");
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (fp, uid): (String, i64) = conn
+            .query_row(
+                "SELECT folder_path, uid FROM messages WHERE id = 'm_uid5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((fp.as_str(), uid), ("INBOX", 5));
+        let pending_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE account_id = 'a1' AND phase IN ('accepted', 'publishing')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_count, 0);
+        drop(conn);
+
+        // 3. Retry move and settle Completed with [COPYUID] (uv=77, uid=901) -> creates opId for undoRemoval.
+        let accepted2 = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "emailId": "m_uid5", "targetFolderId": "Junk" }),
+        )
+        .unwrap();
+        let action_id2 = accepted2["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ok_outcome = crate::actions::settle_imap_move_action(
+            &host.dir,
+            &action_id2,
+            crate::actions::ImapMoveSettlementKind::Completed {
+                new_uid: 901,
+                new_uid_validity: 77,
+            },
+            &mut |ch, pl| settled_events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(ok_outcome["status"], "completed");
+        let op_id = ok_outcome["opId"].as_str().unwrap().to_owned();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (fp2, uid2, uv2): (String, i64, i64) = conn
+            .query_row(
+                "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'm_uid5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((fp2.as_str(), uid2, uv2), ("Junk", 901, 77));
+        let junk_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'a1' AND path = 'Junk'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(junk_counts, (1, 1));
+        drop(conn);
+
+        // 4. undoRemoval creates accepted undo action pointing Junk (uid=901) -> INBOX.
+        let undo_acc =
+            dispatch(&mut host, "mail:undoRemoval", &json!({ "opIds": [op_id] })).unwrap();
+        let undo_action_id = undo_acc["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let undo_info = crate::actions::read_accepted_imap_move_info(&host.dir, &undo_action_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(undo_info.kind, "undo");
+        assert_eq!(undo_info.src_folder, "Junk");
+        assert_eq!(undo_info.dest_folder, "INBOX");
+        assert_eq!(undo_info.uid, 901);
+        let undo_ok = crate::actions::settle_imap_move_action(
+            &host.dir,
+            &undo_action_id,
+            crate::actions::ImapMoveSettlementKind::Completed {
+                new_uid: 902,
+                new_uid_validity: 1,
+            },
+            &mut |ch, pl| settled_events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(undo_ok["status"], "completed");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (fp3, uid3): (String, i64) = conn
+            .query_row(
+                "SELECT folder_path, uid FROM messages WHERE id = 'm_uid5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((fp3.as_str(), uid3), ("INBOX", 902));
+    }
 }
