@@ -242,6 +242,80 @@ pub(crate) fn open_existing_regular_nofollow(
 }
 
 impl LocalStore {
+    pub fn open_readonly(profile_dir: &Path) -> Result<Option<Self>, StoreError> {
+        ensure_safe_path_shape(profile_dir)?;
+        match fs::symlink_metadata(profile_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(StoreError::new(
+                    "local_archive",
+                    "The local archive directory cannot be a symbolic link.",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
+        }
+        check_dir_no_symlink(profile_dir)?;
+        let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
+        let db_path = safe_dir.join("local-folders.sqlite");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = safe_dir.join(format!("local-folders.sqlite{suffix}"));
+            match fs::symlink_metadata(&sidecar) {
+                Ok(meta) => check_regular_single_link(&meta)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
+            }
+        }
+        match fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                check_regular_single_link(&meta)?;
+                if meta.len() == 0 {
+                    return Err(StoreError::new(
+                        "local_archive",
+                        "The local archive file is incomplete. Its file was retained; restore a backup before continuing.",
+                    ));
+                }
+                let _ = open_existing_regular_nofollow(&db_path)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
+        }
+
+        let conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        register_functions(&conn)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > 1 {
+            return Err(StoreError::new(
+                "local_archive",
+                "This local archive needs a newer version of Morrow Mail. Its files were retained.",
+            ));
+        }
+        if version != 1 {
+            return Err(StoreError::new(
+                "local_archive",
+                "This local archive format could not be recognized. Its files were retained; restore a backup before continuing.",
+            ));
+        }
+        let table_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('folders','messages','attachments','transfers')",
+            [],
+            |row| row.get(0),
+        )?;
+        if table_count != 4 {
+            return Err(StoreError::new(
+                "local_archive",
+                "The local archive schema is incomplete. Its files were retained; restore a backup before continuing.",
+            ));
+        }
+        Ok(Some(Self { conn }))
+    }
+
     pub fn open(profile_dir: &Path) -> Result<Self, StoreError> {
         ensure_safe_path_shape(profile_dir)?;
         match fs::symlink_metadata(profile_dir) {

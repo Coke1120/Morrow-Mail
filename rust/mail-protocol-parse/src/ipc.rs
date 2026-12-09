@@ -5,11 +5,33 @@ use morrow_ipc_dispatcher::{
 };
 use serde_json::{json, Value};
 
-use crate::unsubscribe::{execute_unsubscribe, UnsubscribeError};
+use crate::unsubscribe::{execute_unsubscribe_with_live, SourceRecord, UnsubscribeError};
 
 /// Handles IPC channels owned by `morrow-mail-protocol-parse`.
 /// Returns `None` when the channel belongs elsewhere or comes from a non-mail window.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    dispatch_with_live(
+        host,
+        channel,
+        payload,
+        false,
+        &mut |_, _| {
+            Err(UnsubscribeError::Unavailable(
+                "This message has no supported unsubscribe option.",
+            ))
+        },
+        &mut |_| None,
+    )
+}
+
+pub fn dispatch_with_live(
+    host: &mut dyn SpokeHost,
+    channel: &str,
+    payload: &Value,
+    allow_loopback_url: bool,
+    load_fallback: &mut dyn FnMut(&str, &str) -> Result<SourceRecord, UnsubscribeError>,
+    fetch_raw_fallback: &mut dyn FnMut(&SourceRecord) -> Option<Vec<u8>>,
+) -> Option<Value> {
     if channel != "mail:unsubscribe" {
         return None;
     }
@@ -38,13 +60,40 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             ))));
         }
     }
-    Some(handle_unsubscribe(host, payload, false))
+    Some(handle_unsubscribe_with_live(
+        host,
+        payload,
+        allow_loopback_url,
+        load_fallback,
+        fetch_raw_fallback,
+    ))
 }
 
+#[allow(dead_code)]
 pub(crate) fn handle_unsubscribe(
     host: &mut dyn SpokeHost,
     payload: &Value,
     allow_loopback_url: bool,
+) -> Value {
+    handle_unsubscribe_with_live(
+        host,
+        payload,
+        allow_loopback_url,
+        &mut |_, _| {
+            Err(UnsubscribeError::Unavailable(
+                "This message has no supported unsubscribe option.",
+            ))
+        },
+        &mut |_| None,
+    )
+}
+
+fn handle_unsubscribe_with_live(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+    allow_loopback_url: bool,
+    load_fallback: &mut dyn FnMut(&str, &str) -> Result<SourceRecord, UnsubscribeError>,
+    fetch_raw_fallback: &mut dyn FnMut(&SourceRecord) -> Option<Vec<u8>>,
 ) -> Value {
     let Some(map) = payload.as_object() else {
         return wrap_live_result(Ok(json!({
@@ -84,12 +133,14 @@ pub(crate) fn handle_unsubscribe(
             "The unsubscribe action could not be prepared. No automatic retry was made.",
         )));
     };
-    match execute_unsubscribe(
+    match execute_unsubscribe_with_live(
         &profile_dir,
         account_id,
         email_id,
         confirmed,
         allow_loopback_url,
+        load_fallback,
+        fetch_raw_fallback,
         &mut |url| host.open_external_url(url),
     ) {
         Ok(outcome) => wrap_live_result(Ok(outcome)),
@@ -567,5 +618,80 @@ mod tests {
             .unwrap();
             assert_eq!(sym_reply["value"]["data"]["status"], "unavailable");
         }
+    }
+
+    #[test]
+    fn live_fallback_supports_confirmed_false_mailto_and_oneclick_and_projects_host_only() {
+        let mut host = TestHost::new("live-fallback");
+        let meta = crate::list::parse_headers_with_loopback(
+            b"From: News <news@example.com>\r\nList-Unsubscribe: <https://unsubscribe.example.com/tok?id=secret>, <mailto:leave@example.com?subject=Bye>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n",
+            false,
+        );
+        let projected = crate::list::project_action(&meta.urls, meta.one_click, false).unwrap();
+        assert_eq!(projected.0, "oneclick");
+        assert_eq!(projected.1, "unsubscribe.example.com");
+
+        let mut fetched = false;
+        let cancelled = dispatch_with_live(
+            &mut host,
+            "mail:unsubscribe",
+            &json!({ "accountId": "acc-live", "emailId": "m-live", "confirmed": false }),
+            false,
+            &mut |acc, id| {
+                Ok(SourceRecord {
+                    account_id: acc.to_owned(),
+                    email_id: id.to_owned(),
+                    account_email: "me@example.com".to_owned(),
+                    sender: "news@example.com".to_owned(),
+                    identity: "INBOX:10:1:".to_owned(),
+                    raw_message: None,
+                    raw_path: None,
+                    dkim_verify_endpoint: None,
+                    now_epoch_secs: None,
+                    metadata: Some(crate::unsubscribe::StoredMetadata {
+                        version: meta.version,
+                        urls: meta.urls.clone(),
+                        one_click: meta.one_click,
+                    }),
+                })
+            },
+            &mut |_| {
+                fetched = true;
+                None
+            },
+        )
+        .unwrap();
+        assert_eq!(cancelled["value"]["data"]["status"], "cancelled");
+        assert!(!fetched, "confirmed=false must not fetch raw MIME");
+
+        // Confirmed with no DKIM proof -> fail-closed falls back to mailto draft without POST.
+        let draft = dispatch_with_live(
+            &mut host,
+            "mail:unsubscribe",
+            &json!({ "accountId": "acc-live", "emailId": "m-live" }),
+            false,
+            &mut |acc, id| {
+                Ok(SourceRecord {
+                    account_id: acc.to_owned(),
+                    email_id: id.to_owned(),
+                    account_email: "me@example.com".to_owned(),
+                    sender: "news@example.com".to_owned(),
+                    identity: "INBOX:10:1:".to_owned(),
+                    raw_message: None,
+                    raw_path: None,
+                    dkim_verify_endpoint: None,
+                    now_epoch_secs: None,
+                    metadata: Some(crate::unsubscribe::StoredMetadata {
+                        version: meta.version,
+                        urls: meta.urls.clone(),
+                        one_click: meta.one_click,
+                    }),
+                })
+            },
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(draft["value"]["data"]["status"], "draft");
+        assert_eq!(draft["value"]["data"]["draft"]["to"], "leave@example.com");
     }
 }

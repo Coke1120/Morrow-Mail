@@ -14,6 +14,7 @@ use crate::{
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use serde_json::{json, Map, Value};
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
@@ -140,11 +141,15 @@ fn triage_is_stale(snapshot: Option<&Value>) -> bool {
     now_ms().saturating_sub(at) > STALE_MS
 }
 
-fn gate(cfg: &AiConfig, profile_dir: &Path) -> Option<(&'static str, &'static str)> {
-    if !cfg.has_key() {
+fn gate(
+    host: &dyn SpokeHost,
+    cfg: &AiConfig,
+    profile_dir: &Path,
+) -> Option<(&'static str, &'static str)> {
+    if !cfg.is_configured(host) {
         return Some((
             "needs_key",
-            "Choose ChatGPT or add an API key in Morrow Mail -> AI Setup.",
+            "Choose ChatGPT or add an API key in Settings -> AI.",
         ));
     }
     if !mailbox::has_accounts(profile_dir) {
@@ -157,14 +162,16 @@ fn gate(cfg: &AiConfig, profile_dir: &Path) -> Option<(&'static str, &'static st
 }
 
 pub fn home_payload(
+    host: &dyn SpokeHost,
     ai_dir: &Path,
     profile_dir: &Path,
     cfg: &AiConfig,
     extra: Option<Map<String, Value>>,
 ) -> Value {
+    crate::brain_handlers::reconcile_filing_store(ai_dir, profile_dir);
     let brain = BrainStore::load(ai_dir);
     let store = AgentStore::load(ai_dir);
-    let blocked = gate(cfg, profile_dir);
+    let blocked = gate(host, cfg, profile_dir);
     let snapshot = if blocked.is_none() {
         store.triage.as_ref()
     } else {
@@ -230,7 +237,12 @@ pub fn home_library_skills(ai_dir: &Path) -> Value {
     ok(Value::Array(list_library_skills(ai_dir, &store)))
 }
 
-pub fn refresh_taxonomy(ai_dir: &Path, profile_dir: &Path, cfg: &AiConfig) -> Value {
+pub fn refresh_taxonomy(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+) -> Value {
     let mut store = AgentStore::load(ai_dir);
     if let Some(triage) = store.triage.as_mut().and_then(Value::as_object_mut) {
         triage.insert("stale".into(), json!(true));
@@ -238,7 +250,7 @@ pub fn refresh_taxonomy(ai_dir: &Path, profile_dir: &Path, cfg: &AiConfig) -> Va
             return fail("ai-error", &e);
         }
     }
-    ok(home_payload(ai_dir, profile_dir, cfg, None))
+    ok(home_payload(host, ai_dir, profile_dir, cfg, None))
 }
 
 pub fn todo_update(
@@ -260,7 +272,7 @@ pub fn todo_update(
         if mark_read_completes_agent_todos(profile_dir) {
             "done"
         } else {
-            return ok(home_payload(ai_dir, profile_dir, cfg, None));
+            return ok(home_payload(host, ai_dir, profile_dir, cfg, None));
         }
     } else {
         return fail("ai-error", "That todo needs a message and a status.");
@@ -279,7 +291,7 @@ pub fn todo_update(
             {
                 let item_acc = clip_str(existing["accountId"].as_str().unwrap_or(""), 120);
                 if !item_acc.is_empty() && item_acc != account_id {
-                    return ok(home_payload(ai_dir, profile_dir, cfg, None));
+                    return ok(home_payload(host, ai_dir, profile_dir, cfg, None));
                 }
             }
         }
@@ -296,7 +308,7 @@ pub fn todo_update(
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
     }
-    let payload = home_payload(ai_dir, profile_dir, cfg, None);
+    let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
     host.emit_event("nativeAgent:homeUpdated", payload.clone());
     ok(payload)
 }
@@ -423,7 +435,7 @@ pub fn move_category(
         return fail("ai-error", "Move between Needs You, FYI, and Other.");
     };
     if !account_id.is_empty() && !stored_account.is_empty() && account_id != stored_account {
-        return ok(home_payload(ai_dir, profile_dir, cfg, None));
+        return ok(home_payload(host, ai_dir, profile_dir, cfg, None));
     }
 
     if let Some(items) = triage.get_mut("items").and_then(Value::as_array_mut) {
@@ -478,7 +490,7 @@ pub fn move_category(
         }),
     );
 
-    let payload = home_payload(ai_dir, profile_dir, cfg, None);
+    let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
     host.emit_event("nativeAgent:homeUpdated", payload.clone());
     ok(payload)
 }
@@ -520,6 +532,10 @@ pub fn execute_triage(
     cfg: &AiConfig,
     params: &Value,
 ) -> Value {
+    if gate(host, cfg, profile_dir).is_some() {
+        return home_payload(host, ai_dir, profile_dir, cfg, None);
+    }
+
     let automatic =
         params["source"].as_str() == Some("open") || params["automatic"].as_bool() == Some(true);
     if automatic {
@@ -529,12 +545,8 @@ pub fn execute_triage(
             extra.insert("reason".into(), json!("consent_required"));
             extra.insert("errorCode".into(), json!(CONSENT_REQUIRED_CODE));
             extra.insert("error".into(), json!(err));
-            return home_payload(ai_dir, profile_dir, cfg, Some(extra));
+            return home_payload(host, ai_dir, profile_dir, cfg, Some(extra));
         }
-    }
-
-    if gate(cfg, profile_dir).is_some() {
-        return home_payload(ai_dir, profile_dir, cfg, None);
     }
 
     let brain = BrainStore::load(ai_dir);
@@ -561,7 +573,7 @@ pub fn execute_triage(
             "accepted": true,
         }));
         let _ = store.save(ai_dir);
-        let payload = home_payload(ai_dir, profile_dir, cfg, None);
+        let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
         host.emit_event("nativeAgent:homeUpdated", payload.clone());
         return payload;
     }
@@ -601,7 +613,7 @@ pub fn execute_triage(
         }),
     ];
 
-    match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
         Ok(parsed) => {
             let mut sections = blank_sections(categories);
             let mut by_cat: HashMap<String, usize> = HashMap::new();
@@ -709,7 +721,7 @@ pub fn execute_triage(
                 "sections": sections,
             }));
             let _ = store.save(ai_dir);
-            let payload = home_payload(ai_dir, profile_dir, cfg, None);
+            let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
             host.emit_event("nativeAgent:homeUpdated", payload.clone());
             payload
         }
@@ -728,7 +740,7 @@ pub fn execute_triage(
             extra.insert("accepted".into(), json!(false));
             extra.insert("reason".into(), json!("error"));
             extra.insert("error".into(), json!(err));
-            home_payload(ai_dir, profile_dir, cfg, Some(extra))
+            home_payload(host, ai_dir, profile_dir, cfg, Some(extra))
         }
     }
 }
@@ -776,6 +788,380 @@ fn route_chat_intent(
         }
     }
     ("chat", None, None)
+}
+
+struct DraftCandidate {
+    msg: mailbox::MailboxMessage,
+    is_open: bool,
+    matches_contact: bool,
+    matches_account: bool,
+    inbox_rank: usize,
+    strong_score: i32,
+    total_score: i32,
+}
+
+fn extract_draft_query_terms(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "a",
+        "an",
+        "and",
+        "about",
+        "am",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "draft",
+        "email",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "hello",
+        "help",
+        "hey",
+        "hi",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "just",
+        "know",
+        "later",
+        "let",
+        "mail",
+        "me",
+        "message",
+        "my",
+        "no",
+        "not",
+        "now",
+        "note",
+        "of",
+        "on",
+        "or",
+        "our",
+        "out",
+        "please",
+        "pls",
+        "re",
+        "regarding",
+        "reply",
+        "respond",
+        "response",
+        "say",
+        "saying",
+        "send",
+        "so",
+        "soon",
+        "tell",
+        "than",
+        "thank",
+        "thanks",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "to",
+        "today",
+        "tomorrow",
+        "us",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "write",
+        "you",
+        "your",
+    ];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in
+        text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '.' | '_' | '-' | '+'))
+    {
+        let tok = raw
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.contains('@') {
+            let addr = address_in(&tok);
+            let chosen = if addr.is_empty() { tok } else { addr };
+            if seen.insert(chosen.clone()) {
+                out.push(chosen);
+            }
+            continue;
+        }
+        if tok.chars().count() < 2 || STOP.contains(&tok.as_str()) {
+            continue;
+        }
+        if seen.insert(tok.clone()) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+fn tokenize_field(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric()) {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.chars().count() >= 2 && seen.insert(tok.clone()) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+fn sender_identity_tokens(msg: &mailbox::MailboxMessage) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let before_angle = msg.from_display.split('<').next().unwrap_or("");
+    for tok in tokenize_field(before_angle) {
+        if seen.insert(tok.clone()) {
+            out.push(tok);
+        }
+    }
+    let email = {
+        let addr = address_in(&msg.from);
+        if addr.is_empty() {
+            address_in(&msg.from_display)
+        } else {
+            addr
+        }
+    };
+    if let Some((local, _)) = email.split_once('@') {
+        for tok in tokenize_field(local) {
+            if seen.insert(tok.clone()) {
+                out.push(tok);
+            }
+        }
+    }
+    out
+}
+
+fn score_field_tokens(
+    field_tokens: &[String],
+    query_terms: &[String],
+    text_lower: &str,
+    weight: i32,
+) -> i32 {
+    let mut score = 0;
+    let mut matched = HashSet::new();
+    for ft in field_tokens {
+        let hit = query_terms.iter().any(|qt| qt == ft)
+            || (!ft.is_ascii() && ft.chars().count() >= 2 && text_lower.contains(ft.as_str()));
+        if hit && matched.insert(ft.as_str()) {
+            score += weight;
+        }
+    }
+    score
+}
+
+fn score_draft_candidate(
+    msg: &mailbox::MailboxMessage,
+    text_lower: &str,
+    text_email: &str,
+    query_terms: &[String],
+) -> (i32, i32) {
+    let mut strong = 0;
+    let msg_email = {
+        let addr = address_in(&msg.from);
+        if addr.is_empty() {
+            address_in(&msg.from_display)
+        } else {
+            addr
+        }
+    };
+    if !msg_email.is_empty()
+        && ((!text_email.is_empty() && msg_email == text_email)
+            || query_terms.iter().any(|qt| qt == &msg_email))
+    {
+        strong += 100;
+    }
+    let sender_tokens = sender_identity_tokens(msg);
+    strong += score_field_tokens(&sender_tokens, query_terms, text_lower, 30);
+    let subject_tokens = tokenize_field(&msg.subject);
+    strong += score_field_tokens(&subject_tokens, query_terms, text_lower, 15);
+
+    let snippet_tokens = tokenize_field(&msg.snippet);
+    let snippet_score = score_field_tokens(&snippet_tokens, query_terms, text_lower, 5);
+    (strong, strong + snippet_score)
+}
+
+fn effective_strong_score(c: &DraftCandidate) -> i32 {
+    c.strong_score + if c.is_open { 20 } else { 0 }
+}
+
+fn cmp_draft_candidates(a: &DraftCandidate, b: &DraftCandidate) -> Ordering {
+    effective_strong_score(b)
+        .cmp(&effective_strong_score(a))
+        .then_with(|| b.strong_score.cmp(&a.strong_score))
+        .then_with(|| b.total_score.cmp(&a.total_score))
+        .then_with(|| b.is_open.cmp(&a.is_open))
+        .then_with(|| b.matches_contact.cmp(&a.matches_contact))
+        .then_with(|| b.matches_account.cmp(&a.matches_account))
+        .then_with(|| (!b.msg.sent).cmp(&(!a.msg.sent)))
+        .then_with(|| a.inbox_rank.cmp(&b.inbox_rank))
+        .then_with(|| b.msg.date.cmp(&a.msg.date))
+}
+
+fn collect_draft_candidates(
+    profile_dir: &Path,
+    params: &Value,
+    text: &str,
+    contact_email: &str,
+    text_email: &str,
+    query_terms: &[String],
+) -> Vec<DraftCandidate> {
+    let preferred_account = params
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let open_email_id = params
+        .get("email")
+        .and_then(|e| e.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut candidates: Vec<DraftCandidate> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let text_lower = text.to_ascii_lowercase();
+
+    let mut upsert =
+        |msg: mailbox::MailboxMessage, is_open: bool, matches_contact: bool, inbox_rank: usize| {
+            if let Some(&idx) = by_id.get(&msg.id) {
+                let entry = &mut candidates[idx];
+                entry.is_open |= is_open;
+                entry.matches_contact |= matches_contact;
+                if inbox_rank < entry.inbox_rank {
+                    entry.inbox_rank = inbox_rank;
+                }
+                return;
+            }
+            let matches_account = preferred_account.is_some_and(|acc| msg.account_id == acc);
+            let (strong_score, total_score) =
+                score_draft_candidate(&msg, &text_lower, text_email, query_terms);
+            let idx = candidates.len();
+            by_id.insert(msg.id.clone(), idx);
+            candidates.push(DraftCandidate {
+                msg,
+                is_open,
+                matches_contact,
+                matches_account,
+                inbox_rank,
+                strong_score,
+                total_score,
+            });
+        };
+
+    if let Some(open_id) = open_email_id {
+        if let Some(msg) = mailbox::message_by_id(profile_dir, open_id) {
+            if preferred_account.is_none_or(|acc| msg.account_id == acc) {
+                upsert(msg, true, false, usize::MAX - 1);
+            }
+        }
+    }
+
+    if !contact_email.is_empty() {
+        for msg in mailbox::person_messages(profile_dir, contact_email, 8) {
+            let from_addr = address_in(&msg.from);
+            let disp_addr = address_in(&msg.from_display);
+            let incoming_match =
+                !msg.sent && (from_addr == contact_email || disp_addr == contact_email);
+            upsert(msg, false, incoming_match, usize::MAX - 1);
+        }
+    }
+
+    if !text_email.is_empty() && text_email != contact_email {
+        for msg in mailbox::person_messages(profile_dir, text_email, 8) {
+            upsert(msg, false, false, usize::MAX - 1);
+        }
+    }
+
+    if !query_terms.is_empty() {
+        for msg in mailbox::search_inbox_messages(profile_dir, query_terms, 12) {
+            upsert(msg, false, false, usize::MAX - 1);
+        }
+    }
+
+    for (rank, msg) in mailbox::inbox_messages(profile_dir, 24)
+        .into_iter()
+        .enumerate()
+    {
+        upsert(msg, false, false, rank);
+    }
+
+    candidates
+}
+
+fn select_deterministic_draft_target(candidates: &[DraftCandidate]) -> Option<usize> {
+    if candidates.iter().any(|c| c.strong_score > 0) {
+        if let Some((idx, _)) = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.strong_score > 0 || c.is_open)
+            .min_by(|(_, a), (_, b)| cmp_draft_candidates(a, b))
+        {
+            return Some(idx);
+        }
+    }
+    if let Some(idx) = candidates.iter().position(|c| c.is_open) {
+        return Some(idx);
+    }
+    if let Some((idx, _)) = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.matches_contact)
+        .min_by(|(_, a), (_, b)| {
+            b.matches_account
+                .cmp(&a.matches_account)
+                .then_with(|| (!b.msg.sent).cmp(&(!a.msg.sent)))
+                .then_with(|| b.msg.date.cmp(&a.msg.date))
+                .then_with(|| a.inbox_rank.cmp(&b.inbox_rank))
+        })
+    {
+        return Some(idx);
+    }
+    if let Some((idx, _)) = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.total_score > 0)
+        .min_by(|(_, a), (_, b)| cmp_draft_candidates(a, b))
+    {
+        return Some(idx);
+    }
+    None
 }
 
 pub fn chat(
@@ -869,7 +1255,7 @@ pub fn chat(
             ok(json!({ "intent": "triage", "turn": turn, "turns": turns, "triage": triage_data }))
         }
         "draft" => {
-            if let Some((_, err)) = gate(cfg, profile_dir) {
+            if let Some((_, err)) = gate(host, cfg, profile_dir) {
                 let (turn, turns) = append_chat_turn(
                     ai_dir,
                     json!({ "role": "agent", "kind": "draft", "text": err, "error": true }),
@@ -880,37 +1266,126 @@ pub fn chat(
                     json!({ "intent": "draft", "turn": turn, "turns": turns, "result": { "accepted": false, "error": err, "drafts": [] } }),
                 );
             }
-            let mail = mailbox::inbox_messages(profile_dir, 4);
+            let contact_email = address_in(
+                params
+                    .get("contactEmail")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            let text_email = address_in(&text);
+            let query_terms = extract_draft_query_terms(&text);
+            let candidates = collect_draft_candidates(
+                profile_dir,
+                params,
+                &text,
+                &contact_email,
+                &text_email,
+                &query_terms,
+            );
+            let deterministic_idx = select_deterministic_draft_target(&candidates);
+            let open_id = deterministic_idx
+                .filter(|&i| candidates[i].is_open)
+                .or_else(|| candidates.iter().position(|c| c.is_open))
+                .map(|i| candidates[i].msg.id.clone());
+
+            let mut prompt_indices: Vec<usize> = (0..candidates.len()).collect();
+            prompt_indices.sort_by(|&ia, &ib| {
+                (Some(ia) == deterministic_idx)
+                    .cmp(&(Some(ib) == deterministic_idx))
+                    .reverse()
+                    .then_with(|| cmp_draft_candidates(&candidates[ia], &candidates[ib]))
+            });
+            prompt_indices.truncate(8);
+
+            let prompt_messages: Vec<Value> = prompt_indices
+                .iter()
+                .map(|&idx| {
+                    let m = &candidates[idx].msg;
+                    json!({
+                        "id": m.id,
+                        "from": if m.from_display.is_empty() { &m.from } else { &m.from_display },
+                        "fromAddress": m.from,
+                        "subject": m.subject,
+                        "snippet": m.snippet,
+                        "date": m.date,
+                    })
+                })
+                .collect();
+            let target_id = deterministic_idx.map(|i| candidates[i].msg.id.as_str());
             let prompt = vec![
                 json!({
                     "role": "system",
-                    "content": "Draft a short reply for review in compose. Never claim mail was sent. Reply JSON only: {\"to\":string,\"subject\":string,\"body\":string,\"summary\":string}."
+                    "content": "Draft a short reply for review in compose. Never claim mail was sent. Never invent messageId; choose messageId from messages (prefer targetMessageId if provided). Reply JSON only: {\"messageId\":string,\"to\":string,\"subject\":string,\"body\":string,\"summary\":string}."
                 }),
                 json!({
                     "role": "user",
                     "content": serde_json::to_string(&json!({
+                        "task": "draftReply",
                         "instruction": text,
-                        "messages": mail.iter().map(|m| json!({
-                            "id": m.id, "from": m.from, "subject": m.subject, "snippet": m.snippet
-                        })).collect::<Vec<_>>(),
+                        "targetMessageId": target_id,
+                        "openMessageId": open_id,
+                        "contactEmail": (!contact_email.is_empty()).then_some(contact_email.as_str()),
+                        "messages": prompt_messages,
                     })).unwrap_or_default()
                 }),
             ];
-            let data = match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+            let data = match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t))
+            {
                 Ok(parsed) => {
                     let body = clip_str(parsed["body"].as_str().unwrap_or(""), 2000);
                     if body.is_empty() {
                         json!({ "accepted": false, "error": "The model did not return a draft.", "drafts": [] })
                     } else {
-                        let first = mail.first();
+                        let model_idx = parsed["messageId"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|mid| {
+                                prompt_indices
+                                    .iter()
+                                    .copied()
+                                    .find(|&idx| candidates[idx].msg.id == mid)
+                            });
+                        let inbox_first_idx = candidates
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.inbox_rank < usize::MAX - 1)
+                            .min_by_key(|(_, c)| c.inbox_rank)
+                            .map(|(i, _)| i)
+                            .or_else(|| prompt_indices.first().copied());
+                        let chosen = deterministic_idx
+                            .or(model_idx)
+                            .or(inbox_first_idx)
+                            .map(|idx| &candidates[idx].msg);
+                        let mut to = clip_str(parsed["to"].as_str().unwrap_or(""), 200);
+                        if to.is_empty() {
+                            if let Some(m) = chosen {
+                                to = clip_str(&m.from, 200);
+                            }
+                        }
+                        let mut subject = clip_str(parsed["subject"].as_str().unwrap_or(""), 200);
+                        if subject.is_empty() {
+                            if let Some(m) = chosen {
+                                let raw_subj = m.subject.trim();
+                                let formatted = if raw_subj.to_ascii_lowercase().starts_with("re:")
+                                {
+                                    raw_subj.to_owned()
+                                } else if raw_subj.is_empty() {
+                                    "Re:".to_owned()
+                                } else {
+                                    format!("Re: {raw_subj}")
+                                };
+                                subject = clip_str(&formatted, 200);
+                            }
+                        }
                         json!({
                             "accepted": true,
                             "summary": clip_str(parsed["summary"].as_str().unwrap_or("Draft ready for review in compose."), 400),
                             "drafts": [{
-                                "messageId": first.map_or("", |m| m.id.as_str()),
-                                "accountId": first.map_or("", |m| m.account_id.as_str()),
-                                "to": clip_str(parsed["to"].as_str().unwrap_or(""), 200),
-                                "subject": clip_str(parsed["subject"].as_str().unwrap_or(""), 200),
+                                "messageId": chosen.map_or("", |m| m.id.as_str()),
+                                "accountId": chosen.map_or("", |m| m.account_id.as_str()),
+                                "to": to,
+                                "subject": subject,
                                 "body": body,
                             }]
                         })
@@ -935,8 +1410,8 @@ pub fn chat(
             ok(json!({ "intent": "draft", "turn": turn, "turns": turns, "result": data }))
         }
         _ => {
-            if !cfg.has_key() {
-                let err = "Choose ChatGPT or add an API key in Morrow Mail -> AI Setup.";
+            if !cfg.is_configured(host) {
+                let err = "Choose ChatGPT or add an API key in Settings -> AI.";
                 let (turn, turns) = match append_chat_turn(
                     ai_dir,
                     json!({ "role": "agent", "kind": "chat", "text": err, "error": true }),
@@ -971,7 +1446,7 @@ pub fn chat(
                     })).unwrap_or_default()
                 }),
             ];
-            let (reply_text, is_err) = match chat_completions(cfg, prompt, 0.2) {
+            let (reply_text, is_err) = match chat_completions(host, cfg, prompt, 0.2) {
                 Ok(t) => {
                     let c = clip_str(&t, 4000);
                     if c.is_empty() {

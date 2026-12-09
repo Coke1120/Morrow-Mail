@@ -80,24 +80,114 @@ enum Backend {
     Live(Box<LiveProfile>),
 }
 
+fn monitor_work_area(monitor: &tao::monitor::MonitorHandle) -> Value {
+    let scale = monitor.scale_factor();
+    let pos = monitor.position().to_logical::<f64>(scale);
+    let size = monitor.size().to_logical::<f64>(scale);
+    json!({
+        "workArea": {
+            "x": pos.x,
+            "y": pos.y,
+            "width": size.width,
+            "height": size.height,
+        }
+    })
+}
+
 fn monitor_displays(target: &EventLoopWindowTarget<HostEvent>) -> Value {
     let monitors: Vec<Value> = target
         .available_monitors()
-        .map(|monitor| {
-            let scale = monitor.scale_factor();
-            let pos = monitor.position().to_logical::<f64>(scale);
-            let size = monitor.size().to_logical::<f64>(scale);
-            json!({
-                "workArea": {
-                    "x": pos.x,
-                    "y": pos.y,
-                    "width": size.width,
-                    "height": size.height,
-                }
-            })
-        })
+        .map(|monitor| monitor_work_area(&monitor))
         .collect();
     Value::Array(monitors)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cascaded_child_window(
+    target: &EventLoopWindowTarget<HostEvent>,
+    title: &str,
+    default_width: f64,
+    default_height: f64,
+    min_width: f64,
+    min_height: f64,
+    active_secondary_count: usize,
+) -> Result<Window, Box<dyn std::error::Error>> {
+    let displays = monitor_displays(target);
+    let placement = crate::live::cascade_secondary_window_bounds(
+        default_width,
+        default_height,
+        min_width,
+        min_height,
+        active_secondary_count,
+        &displays,
+    );
+    let mut builder = WindowBuilder::new()
+        .with_title(title)
+        .with_inner_size(LogicalSize::new(placement.width, placement.height))
+        .with_min_inner_size(LogicalSize::new(
+            min_width.min(placement.width),
+            min_height.min(placement.height),
+        ));
+    if let Some((x, y)) = placement.position {
+        builder = builder.with_position(LogicalPosition::new(x, y));
+    }
+    Ok(builder.build(target)?)
+}
+
+fn apply_outer_window_rect(win: &Window, rect: crate::live::WindowRect) {
+    win.set_minimized(false);
+    win.set_visible(true);
+    let scale = win.scale_factor();
+    let inner = win.inner_size().to_logical::<f64>(scale);
+    let outer = win.outer_size().to_logical::<f64>(scale);
+    let chrome_w = (outer.width - inner.width).max(0.0);
+    let chrome_h = (outer.height - inner.height).max(0.0);
+    let target_w = (rect.width - chrome_w).max(320.0);
+    let target_h = (rect.height - chrome_h).max(240.0);
+    win.set_outer_position(LogicalPosition::new(rect.x, rect.y));
+    win.set_inner_size(LogicalSize::new(target_w, target_h));
+}
+
+fn arrange_windows_side_by_side(
+    target: &EventLoopWindowTarget<HostEvent>,
+    backend: &Backend,
+    main_window: &Window,
+    shell_closed: bool,
+    reader: Option<&Reader>,
+    receipt: Option<&ReceiptWindow>,
+) -> bool {
+    let Some(reader_child) = reader else {
+        return false;
+    };
+    let companion: Option<(&Window, bool)> = if let Some(receipt_child) = receipt {
+        Some((&receipt_child.window, false))
+    } else if !shell_closed {
+        Some((main_window, true))
+    } else {
+        None
+    };
+    let Some((companion_win, companion_is_main)) = companion else {
+        return false;
+    };
+    let displays = match reader_child.window.current_monitor() {
+        Some(monitor) => Value::Array(vec![monitor_work_area(&monitor)]),
+        None => monitor_displays(target),
+    };
+    let Some((left, right)) = crate::live::arrange_reader_pair_bounds(&displays) else {
+        return false;
+    };
+    if companion_is_main {
+        apply_outer_window_rect(companion_win, left);
+        apply_outer_window_rect(&reader_child.window, right);
+        save_window_state(companion_win, WindowKind::Main, backend);
+    } else {
+        apply_outer_window_rect(&reader_child.window, left);
+        apply_outer_window_rect(companion_win, right);
+    }
+    save_window_state(&reader_child.window, WindowKind::Reader, backend);
+    companion_win.set_focus();
+    reader_child.window.set_focus();
+    true
 }
 
 fn save_window_state(window: &Window, kind: WindowKind, backend: &Backend) {
@@ -738,12 +828,17 @@ fn finalize_bridge_reply(
         }
         let translate_id = info["id"].as_u64().expect("Translate ID");
         let title = info["title"].as_str().expect("Translate title");
+        let active_secondary = compose_windows.len() + translate_windows.len();
         let opened = (|| -> Result<TranslateWindow, Box<dyn std::error::Error>> {
-            let child_window = WindowBuilder::new()
-                .with_title(title)
-                .with_inner_size(LogicalSize::new(1100, 760))
-                .with_min_inner_size(LogicalSize::new(760, 480))
-                .build(target)?;
+            let child_window = build_cascaded_child_window(
+                target,
+                title,
+                1100.0,
+                760.0,
+                760.0,
+                480.0,
+                active_secondary,
+            )?;
             let child_webview = build_webview(
                 context,
                 &child_window,
@@ -772,12 +867,17 @@ fn finalize_bridge_reply(
     } else if let Some(info) = response.remove("openCompose") {
         let compose_id = info["id"].as_u64().expect("Compose ID");
         let title = info["title"].as_str().expect("Compose title").to_owned();
+        let active_secondary = compose_windows.len() + translate_windows.len();
         let opened = (|| -> Result<ComposeWindow, Box<dyn std::error::Error>> {
-            let child_window = WindowBuilder::new()
-                .with_title(&title)
-                .with_inner_size(LogicalSize::new(1200, 900))
-                .with_min_inner_size(LogicalSize::new(720, 560))
-                .build(target)?;
+            let child_window = build_cascaded_child_window(
+                target,
+                &title,
+                1200.0,
+                900.0,
+                720.0,
+                560.0,
+                active_secondary,
+            )?;
             let child_webview = build_webview(
                 context,
                 &child_window,
@@ -848,6 +948,27 @@ fn finalize_bridge_reply(
     let update_state = response.remove("updateState").filter(|_| is_fixture);
     let sync_status = response.remove("syncStatus").filter(|_| is_fixture);
     let delivered_events = response.remove("events");
+    if channel == "reader:arrangePair" {
+        let arranged_ok = match &*backend {
+            Backend::Live(live) if live.take_arrange_reader_pair_request() => {
+                arrange_windows_side_by_side(
+                    target,
+                    backend,
+                    window,
+                    shell_lifecycle.is_shell_closed(),
+                    reader.as_ref(),
+                    receipt.as_ref(),
+                )
+            }
+            _ => false,
+        };
+        if !arranged_ok && reply["value"]["ok"] == true {
+            reply["value"] = json!({
+                "ok": false,
+                "message": "Could not place the reader windows side by side."
+            });
+        }
+    }
     let reply_view = match source {
         Source::Main => webview,
         Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
@@ -1695,6 +1816,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut cancel_receipt = false;
                 let op_name = request["operation"].as_str().unwrap_or_default();
                 let mut deferred = false;
+                let allow_main_draft_epoch = !smoke && matches!(&backend, Backend::Live(_));
                 let reply = if matches!(op_name, "subscribe" | "unsubscribe" | "navigate")
                     && admission == Ok(Some(Owner::Bus))
                 {
@@ -1709,7 +1831,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     match admission {
                         Err(error) => json!({ "error": error }),
                         Ok(Some(Owner::Compose)) => origin
-                            .and_then(|origin| compose.reply(origin, &request))
+                            .and_then(|origin| {
+                                compose.reply_with_live_draft_authority(
+                                    origin,
+                                    &request,
+                                    allow_main_draft_epoch,
+                                )
+                            })
                             .unwrap_or_else(|| match &mut backend {
                                 Backend::Fixture(_) => unsupported(),
                                 Backend::Live(live) => {

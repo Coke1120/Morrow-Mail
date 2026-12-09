@@ -1,13 +1,175 @@
 use morrow_ipc_dispatcher::{domain::error_envelope, spoke::SpokeHost, Window};
 use serde_json::{json, Value};
 
+use crate::db_store::{message_by_id, open_timeline_db_readonly, source_records};
 use crate::extract::TimelineError;
 use crate::service;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+const MAX_TRACKED_READER_TOKENS: usize = 256;
+
+struct ReaderTokenStore {
+    entries: HashMap<String, (PathBuf, String)>,
+    order: VecDeque<String>,
+}
+
+static READER_MANIFEST_TOKENS: LazyLock<Mutex<ReaderTokenStore>> = LazyLock::new(|| {
+    Mutex::new(ReaderTokenStore {
+        entries: HashMap::new(),
+        order: VecDeque::new(),
+    })
+});
+static READER_JOBS: LazyLock<Mutex<ReaderTokenStore>> = LazyLock::new(|| {
+    Mutex::new(ReaderTokenStore {
+        entries: HashMap::new(),
+        order: VecDeque::new(),
+    })
+});
+
+fn canonical_profile_key(profile_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf())
+}
+
+fn record_reader_token(
+    store: &LazyLock<Mutex<ReaderTokenStore>>,
+    profile_dir: &Path,
+    token: &str,
+    account_id: &str,
+) {
+    if token.is_empty() || account_id.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = store.lock() {
+        let key = token.to_owned();
+        if !guard.entries.contains_key(&key) {
+            while guard.entries.len() >= MAX_TRACKED_READER_TOKENS {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.entries.remove(&oldest);
+                } else {
+                    guard.entries.clear();
+                    break;
+                }
+            }
+            guard.order.push_back(key.clone());
+        }
+        guard.entries.insert(
+            key,
+            (canonical_profile_key(profile_dir), account_id.to_owned()),
+        );
+    }
+}
+
+fn token_matches_reader(
+    store: &LazyLock<Mutex<ReaderTokenStore>>,
+    profile_dir: &Path,
+    token: Option<&str>,
+    seed_acc: &str,
+) -> bool {
+    let Some(tok) = token.filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    let canon = canonical_profile_key(profile_dir);
+    store.lock().is_ok_and(|guard| {
+        guard
+            .entries
+            .get(tok)
+            .is_some_and(|(dir, acct)| dir == &canon && acct == seed_acc)
+    })
+}
+
+fn timeline_belongs_to_account(
+    profile_dir: &Path,
+    timeline_id: &str,
+    seed_acc: &str,
+) -> Result<bool, TimelineError> {
+    if timeline_id.is_empty() || seed_acc.is_empty() {
+        return Ok(false);
+    }
+    let conn = open_timeline_db_readonly(profile_dir)?;
+    let has_sources: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'timeline_sources')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .map_err(|_| TimelineError::new("timeline-failed", "Source lookup failed."))?;
+    if !has_sources {
+        return Ok(false);
+    }
+    let records = source_records(&conn, timeline_id)?;
+    Ok(!records.is_empty() && records.iter().all(|(_, acct_id, _, _)| acct_id == seed_acc))
+}
+
+fn reader_prepare_selection_matches(
+    profile_dir: &Path,
+    payload: &Value,
+    seed_acc: &str,
+) -> Result<bool, TimelineError> {
+    let Some(sel) = payload.get("selection").and_then(Value::as_object) else {
+        return Ok(false);
+    };
+    let mut scoped = false;
+    let mut msg_ids: Vec<&str> = Vec::new();
+    if let Some(msgs) = sel.get("messages").and_then(Value::as_array) {
+        if !msgs.is_empty() {
+            for m in msgs {
+                if m.get("accountId").and_then(Value::as_str) != Some(seed_acc) {
+                    return Ok(false);
+                }
+                if let Some(mid) = m
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    msg_ids.push(mid);
+                }
+            }
+            scoped = true;
+        }
+    }
+    if let Some(search) = sel.get("search").filter(|v| !v.is_null()) {
+        if search.get("accountId").and_then(Value::as_str) != Some(seed_acc) {
+            return Ok(false);
+        }
+        scoped = true;
+    }
+    if scoped && !msg_ids.is_empty() {
+        let conn = open_timeline_db_readonly(profile_dir)?;
+        for mid in msg_ids {
+            if let Some(row) = message_by_id(&conn, mid)? {
+                if row.account_id != seed_acc {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(scoped)
+}
 
 /// Handles IPC channels owned by the `timeline-ai-core` spoke (`B3-1`).
-/// Returns `None` when the channel belongs elsewhere or the window is not `Main`.
+/// Allows `Window::Main`, and `Window::Reader` for `seed_acc`-scoped channels
+/// (`timeline:{check,search,source,prepare,generate,cancel,list,get,export}`).
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
-    if host.window() != Window::Main {
+    let window = host.window();
+    if window == Window::Reader {
+        if !matches!(
+            channel,
+            "timeline:check"
+                | "timeline:search"
+                | "timeline:source"
+                | "timeline:prepare"
+                | "timeline:generate"
+                | "timeline:cancel"
+                | "timeline:list"
+                | "timeline:get"
+                | "timeline:export"
+        ) {
+            return None;
+        }
+    } else if window != Window::Main {
         return None;
     }
 
@@ -17,6 +179,99 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             TimelineError::new("timeline-input", "Timeline request exceeds 128 KB limit."),
         ));
     }
+
+    let reader_seed_acc = if window == Window::Reader {
+        let Some(seed) = host.reader_seed() else {
+            return Some(timeline_error_reply(
+                channel,
+                TimelineError::new("invalid", "Reader window is not bound."),
+            ));
+        };
+        let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+        let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+        if seed_acc.is_empty() || seed_msg.is_empty() {
+            return Some(timeline_error_reply(
+                channel,
+                TimelineError::new("invalid", "Reader window is not bound."),
+            ));
+        }
+        let Some(profile_dir) = host.profile_dir().map(Path::to_path_buf) else {
+            return Some(timeline_error_reply(
+                channel,
+                TimelineError::new("timeline-failed", "Profile directory unavailable."),
+            ));
+        };
+        let deny = || {
+            timeline_error_reply(
+                channel,
+                TimelineError::new("invalid", "Action does not belong to this reader."),
+            )
+        };
+        let allowed = match channel {
+            "timeline:list" => true,
+            "timeline:prepare" => {
+                let prev_tok_ok = match payload.get("manifestToken") {
+                    Some(v) => token_matches_reader(
+                        &READER_MANIFEST_TOKENS,
+                        &profile_dir,
+                        v.as_str(),
+                        seed_acc,
+                    ),
+                    None => true,
+                };
+                if prev_tok_ok {
+                    match reader_prepare_selection_matches(&profile_dir, payload, seed_acc) {
+                        Ok(ok) => ok,
+                        Err(err) => return Some(timeline_error_reply(channel, err)),
+                    }
+                } else {
+                    false
+                }
+            }
+            "timeline:check" | "timeline:search" | "timeline:generate" => token_matches_reader(
+                &READER_MANIFEST_TOKENS,
+                &profile_dir,
+                payload.get("manifestToken").and_then(Value::as_str),
+                seed_acc,
+            ),
+            "timeline:cancel" => token_matches_reader(
+                &READER_JOBS,
+                &profile_dir,
+                payload.get("jobId").and_then(Value::as_str),
+                seed_acc,
+            ),
+            "timeline:get" | "timeline:export" => {
+                let tid = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                match timeline_belongs_to_account(&profile_dir, tid, seed_acc) {
+                    Ok(belongs) => belongs,
+                    Err(err) => return Some(timeline_error_reply(channel, err)),
+                }
+            }
+            "timeline:source" => {
+                if let Some(tok_val) = payload.get("manifestToken") {
+                    token_matches_reader(
+                        &READER_MANIFEST_TOKENS,
+                        &profile_dir,
+                        tok_val.as_str(),
+                        seed_acc,
+                    )
+                } else {
+                    let tid = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                    match timeline_belongs_to_account(&profile_dir, tid, seed_acc) {
+                        Ok(belongs) => belongs,
+                        Err(err) => return Some(timeline_error_reply(channel, err)),
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Some(deny());
+        }
+        Some((profile_dir, seed_acc.to_owned()))
+    } else {
+        None
+    };
 
     let result = match channel {
         "timeline:check" => service::handle_check(host, payload),
@@ -31,6 +286,35 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         "timeline:delete" => service::handle_delete(host, payload),
         "timeline:export" => service::handle_export(host, payload),
         _ => return None,
+    };
+
+    let result = match (result, reader_seed_acc) {
+        (Ok(mut data), Some((profile_dir, seed_acc))) => {
+            if channel == "timeline:prepare" {
+                if let Some(tok) = data.get("manifestToken").and_then(Value::as_str) {
+                    record_reader_token(&READER_MANIFEST_TOKENS, &profile_dir, tok, &seed_acc);
+                }
+            } else if channel == "timeline:generate" {
+                if let Some(job_id) = data.get("jobId").and_then(Value::as_str) {
+                    record_reader_token(&READER_JOBS, &profile_dir, job_id, &seed_acc);
+                }
+            } else if channel == "timeline:list" {
+                if let Some(items) = data.as_array_mut() {
+                    let mut filtered = Vec::with_capacity(items.len());
+                    for item in items.drain(..) {
+                        let tid = item.get("id").and_then(Value::as_str).unwrap_or("");
+                        match timeline_belongs_to_account(&profile_dir, tid, &seed_acc) {
+                            Ok(true) => filtered.push(item),
+                            Ok(false) => {}
+                            Err(err) => return Some(timeline_error_reply(channel, err)),
+                        }
+                    }
+                    *items = filtered;
+                }
+            }
+            Ok(data)
+        }
+        (res, _) => res,
     };
 
     Some(match result {
@@ -630,5 +914,315 @@ mod tests {
         let hl_res = dispatch(&mut hl_host, "timeline:list", &json!({})).unwrap();
         assert_eq!(hl_res["value"]["success"], false);
         assert_eq!(hl_res["value"]["error"]["code"], "timeline-failed");
+    }
+
+    #[test]
+    fn reader_window_enforces_seed_account_scope_and_blocks_download_delete() {
+        let profile = TempProfile::new("reader-scope");
+        let (addr, stop) = spawn_mock_model_server(|body| {
+            let req: Value = serde_json::from_str(body).unwrap();
+            let user_rows: Vec<Value> =
+                serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let events: Vec<Value> = user_rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "source_token": r["source_token"],
+                        "summary": "Reader timeline entry",
+                        "open_actions": [],
+                        "unclear": [],
+                    })
+                })
+                .collect();
+            (json!({ "events": events }).to_string(), Duration::ZERO)
+        });
+        seed_mail_db(profile.path(), addr);
+        {
+            let db = Connection::open(profile.path().join("mail.sqlite")).unwrap();
+            db.execute(
+                "INSERT INTO accounts VALUES ('acct-2', 'other@example.invalid', 1000)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, thread_id, subject, from_addr, from_address, from_display_name, to_json, cc_json, date_iso, date_source, text_body, html_body, body_complete, body_warning, attachments_json)
+                 VALUES ('m-other', 'acct-2', 'INBOX', 'th-other', 'Other acct', 'x@ex.invalid', 'x@ex.invalid', 'X', '[]', '[]', '2026-07-11T10:00:00Z', 'header', 'Other acct body', NULL, 1, '', '[]')",
+                [],
+            )
+            .unwrap();
+        }
+
+        struct ScopedTimelineReader {
+            profile: PathBuf,
+            seed: Option<Value>,
+            events: Vec<(String, Value)>,
+        }
+        impl SpokeHost for ScopedTimelineReader {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.profile)
+            }
+            fn window(&self) -> Window {
+                Window::Reader
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                self.seed.as_ref()
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.events.push((channel.to_string(), payload));
+            }
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        // Unbound Reader fails closed; download and delete are rejected with None.
+        let mut unbound = ScopedTimelineReader {
+            profile: profile.path().to_path_buf(),
+            seed: None,
+            events: Vec::new(),
+        };
+        assert!(dispatch(&mut unbound, "timeline:download", &json!({})).is_none());
+        assert!(dispatch(&mut unbound, "timeline:delete", &json!({})).is_none());
+        assert_eq!(
+            dispatch(&mut unbound, "timeline:list", &json!({})).unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+
+        // Main creates a timeline on acct-1 and acquires a Main manifestToken.
+        let mut main_host = StubHost::new(profile.path().to_path_buf());
+        let main_prep = dispatch(
+            &mut main_host,
+            "timeline:prepare",
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-1" }], "expandThreads": false },
+                "options": { "title": "Main TL", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let main_tok = main_prep["value"]["data"]["manifestToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let main_dig = main_prep["value"]["data"]["optionsDigest"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let main_gen = dispatch(
+            &mut main_host,
+            "timeline:generate",
+            &json!({ "manifestToken": &main_tok, "optionsDigest": &main_dig, "acceptPartial": false }),
+        )
+        .unwrap();
+        let main_job = main_gen["value"]["data"]["jobId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let main_term = wait_until_terminal(&mut main_host, &main_job);
+        let acct1_tid = main_term["timelineId"].as_str().unwrap().to_string();
+
+        // Reader bound to acct-2 cannot access acct-1 timeline, Main tokens, or acct-1 prepare.
+        let mut reader_acct2 = ScopedTimelineReader {
+            profile: profile.path().to_path_buf(),
+            seed: Some(json!({ "accountId": "acct-2", "messageId": "m-other" })),
+            events: Vec::new(),
+        };
+        assert_eq!(
+            dispatch(
+                &mut reader_acct2,
+                "timeline:prepare",
+                &json!({
+                    "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-1" }], "expandThreads": false },
+                    "options": { "title": "Cross", "language": "en", "displayTimezone": "UTC" }
+                }),
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+        assert_eq!(
+            dispatch(
+                &mut reader_acct2,
+                "timeline:get",
+                &json!({ "id": &acct1_tid })
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+        assert_eq!(
+            dispatch(
+                &mut reader_acct2,
+                "timeline:check",
+                &json!({ "manifestToken": &main_tok }),
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+        assert_eq!(
+            dispatch(&mut reader_acct2, "timeline:list", &json!({})).unwrap()["value"]["data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Reader bound to acct-1 can list/get/source/export acct-1 timeline and run its own prepare/check/search/generate/cancel.
+        let mut reader_acct1 = ScopedTimelineReader {
+            profile: profile.path().to_path_buf(),
+            seed: Some(json!({ "accountId": "acct-1", "messageId": "m-1" })),
+            events: Vec::new(),
+        };
+        assert_eq!(
+            dispatch(&mut reader_acct1, "timeline:list", &json!({})).unwrap()["value"]["data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let r_get = dispatch(
+            &mut reader_acct1,
+            "timeline:get",
+            &json!({ "id": &acct1_tid }),
+        )
+        .unwrap();
+        assert_eq!(r_get["value"]["success"], true);
+        let first_src_id = r_get["value"]["data"]["document"]["events"][0]["source_message_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r_src = dispatch(
+            &mut reader_acct1,
+            "timeline:source",
+            &json!({ "id": &acct1_tid, "sourceMessageId": first_src_id }),
+        )
+        .unwrap();
+        assert_eq!(r_src["value"]["success"], true);
+
+        let r_exp = dispatch(
+            &mut reader_acct1,
+            "timeline:export",
+            &json!({ "id": &acct1_tid, "revision": 1, "format": "html", "confirmed": true }),
+        )
+        .unwrap();
+        assert_eq!(r_exp["value"]["success"], true, "{r_exp}");
+        assert_eq!(
+            dispatch(
+                &mut reader_acct2,
+                "timeline:export",
+                &json!({ "id": &acct1_tid, "revision": 1, "format": "html", "confirmed": true }),
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+
+        let empty_tl_profile = TempProfile::new("reader-no-timeline-table");
+        let empty_conn = Connection::open(empty_tl_profile.path().join("mail.sqlite")).unwrap();
+        empty_conn
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, display_name TEXT);
+                 INSERT INTO accounts VALUES ('acct-1', 'u@x.test', 'U');",
+            )
+            .unwrap();
+        drop(empty_conn);
+        let mut reader_empty_tl = ScopedTimelineReader {
+            profile: empty_tl_profile.path().to_path_buf(),
+            seed: Some(json!({ "accountId": "acct-1", "messageId": "m-1" })),
+            events: Vec::new(),
+        };
+        assert_eq!(
+            dispatch(
+                &mut reader_empty_tl,
+                "timeline:get",
+                &json!({ "id": "missing" })
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+
+        // Tampered DB lookup: claimed accountId='acct-1' pointing to a messageId owned by 'acct-2' in mail.sqlite.
+        let spoof_db = Connection::open(profile.path().join("mail.sqlite")).unwrap();
+        spoof_db
+            .execute(
+                "INSERT INTO messages (id, account_id, folder_path, thread_id, subject, from_addr, from_address, from_display_name, to_json, cc_json, date_iso, date_source, text_body, html_body, body_complete, body_warning, attachments_json)
+                 VALUES ('m-acct2-real', 'acct-2', 'INBOX', 'thr-2', 'Secret', 'b@x.test', 'b@x.test', 'B', '[]', '[]', '2026-12-09T00:00:00Z', 'header', 'Secret', NULL, 1, NULL, '[]')",
+                [],
+            )
+            .unwrap();
+        drop(spoof_db);
+        assert_eq!(
+            dispatch(
+                &mut reader_acct1,
+                "timeline:prepare",
+                &json!({
+                    "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-acct2-real" }], "expandThreads": false },
+                    "options": { "title": "Spoof", "language": "en", "displayTimezone": "UTC" }
+                }),
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+
+        let r_prep = dispatch(
+            &mut reader_acct1,
+            "timeline:prepare",
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-1" }], "expandThreads": false },
+                "options": { "title": "Reader Scope", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_prep["value"]["success"], true, "{r_prep}");
+        let r_tok = r_prep["value"]["data"]["manifestToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r_dig = r_prep["value"]["data"]["optionsDigest"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            dispatch(
+                &mut reader_acct1,
+                "timeline:check",
+                &json!({ "manifestToken": &r_tok }),
+            )
+            .unwrap()["value"]["data"]["valid"],
+            true
+        );
+        // Searching via Reader requires the prepared contextOnly/case search flow; verify invalid token fails on check while own token succeeds.
+        assert_eq!(
+            dispatch(
+                &mut reader_acct1,
+                "timeline:check",
+                &json!({ "manifestToken": &main_tok }),
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+        let r_gen = dispatch(
+            &mut reader_acct1,
+            "timeline:generate",
+            &json!({ "manifestToken": &r_tok, "optionsDigest": &r_dig, "acceptPartial": false }),
+        )
+        .unwrap();
+        assert_eq!(r_gen["value"]["success"], true, "{r_gen}");
+        let r_job = r_gen["value"]["data"]["jobId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r_cancel = dispatch(
+            &mut reader_acct1,
+            "timeline:cancel",
+            &json!({ "jobId": &r_job }),
+        )
+        .unwrap();
+        assert_eq!(r_cancel["value"]["data"]["cancelled"], true);
+        let _ = wait_until_terminal(&mut main_host, &r_job);
+        stop.store(true, Ordering::SeqCst);
     }
 }

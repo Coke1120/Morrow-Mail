@@ -1,25 +1,32 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    slice,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use jiff::Timestamp;
-use morrow_attachment_store::body_progress::{Account as BodyAccount, SnapshotInput};
+use morrow_attachment_store::{
+    body_progress::{Account as BodyAccount, SnapshotInput},
+    fs_nofollow,
+};
 use morrow_calendar_dates::dates::local_timezone;
 
-use morrow_compose_assist::{
-    draft::{draft_block_reason, draft_request},
-    summary_input,
-    translate::{language, plan_translate, validate_selection, Node},
-    validate_summary, Mail, Summary,
-};
+use morrow_compose_assist::translate::language;
 use morrow_ipc_dispatcher::{
     domain, normalize_error,
     session::WindowKey,
     spoke::{validate_external_url, HttpsProbeTransport, SpokeHost},
     Window,
 };
+use morrow_mail_engine::transport::{
+    ensure_attachment_bytes_cached, fetch_raw_message_for_unsubscribe, grant_rules, is_online,
+    sync_saved_draft_remote, TestLoopbackEndpoints,
+};
+use morrow_mail_protocol_parse::unsubscribe::{SourceRecord, StoredMetadata, UnsubscribeError};
 use morrow_receipt_pdf::local_link;
 use morrow_updater_policy::quiescence;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -28,13 +35,18 @@ use serde_json::{json, Value};
 use crate::{mail_list_table, private_checklist, settings};
 
 use super::{
+    ai_summary_translate,
     async_ipc::ActiveSpokeGuard,
-    db, fts_sync,
+    db, error_envelope, fts_sync,
     local_archive_read::{self, LOCAL_ACCOUNT_ID},
-    now_epoch_ms, resolve_local_link_for_dir, ClipboardOutput, LiveCore, MailNotificationRequest,
-    NotificationDelivery, NotificationStatusState, NotificationTarget, PlatformEffects, QueryLane,
-    SummaryPlan, CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    now_epoch_ms, redact_debug_credentials, resolve_local_link_for_dir, ClipboardOutput, LiveCore,
+    MailNotificationRequest, NotificationDelivery, NotificationStatusState, NotificationTarget,
+    PlatformEffects, QueryLane, CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
 };
+
+const OFFICIAL_RELEASES_URL: &str = "https://github.com/Coke1120/Morrow-Mail/releases/latest";
+const MAX_DEBUG_EXPORT_BYTES: usize = 256 * 1024;
+static DEBUG_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) core: &'a LiveCore<E>,
@@ -353,9 +365,15 @@ pub fn reply_with_key<E: PlatformEffects>(
     body: &Value,
 ) -> Value {
     core.with_session(|session| session.ensure_window(window_key));
-    if let Some(control_reply) =
+    if let Some(mut control_reply) =
         core.with_session(|session| session.handle_subscription_control(window_key, body))
     {
+        ai_summary_translate::maybe_attach_translate_replay_events(
+            core,
+            window_key,
+            body,
+            &mut control_reply,
+        );
         return control_reply;
     }
     let window = window_key.window();
@@ -365,9 +383,9 @@ pub fn reply_with_key<E: PlatformEffects>(
     let payload = body.get("payload").unwrap_or(&Value::Null);
     let mut reply = match window {
         Window::Main => reply_main(core, channel, payload),
-        Window::Reader => reply_reader(core, channel, payload),
-        Window::Compose => reply_compose(core, channel, payload),
-        Window::Translate => reply_translate_boot(core, channel),
+        Window::Reader => reply_reader(core, window_key, channel, payload),
+        Window::Compose => reply_compose(core, window_key, channel, payload),
+        Window::Translate => reply_translate_boot(core, window_key, channel, payload),
         Window::AiSetup => reply_ai_setup(core, channel, payload),
         Window::ReceiptPdf => core.reply_receipt_pdf(channel),
     };
@@ -401,9 +419,23 @@ pub fn reply_with_key<E: PlatformEffects>(
     reply
 }
 
-fn reply_translate_boot<E: PlatformEffects>(core: &LiveCore<E>, channel: &str) -> Value {
-    if matches!(channel, "config:getTheme" | "morrow:configGetAccent") {
+fn reply_translate_boot<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    channel: &str,
+    payload: &Value,
+) -> Value {
+    if matches!(
+        channel,
+        "config:getTheme" | "morrow:configGetAccent" | "morrow:configGetTranslateTargetLanguage"
+    ) {
         return reply_setting_get(core, channel);
+    }
+    if channel == "mail:translateStart" {
+        return ai_summary_translate::handle_translate_start(core, window_key, payload, false);
+    }
+    if channel == "mail:translateCancel" {
+        return ai_summary_translate::handle_translate_cancel(core, window_key, payload);
     }
     json!({ "error": "Unsupported channel" })
 }
@@ -415,7 +447,12 @@ fn reply_ai_setup<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload
     json!({ "error": "Unsupported channel" })
 }
 
-fn reply_compose<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
+fn reply_compose<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    channel: &str,
+    payload: &Value,
+) -> Value {
     if window_boot_read(channel) {
         return reply_setting_or_boot(core, channel);
     }
@@ -442,7 +479,10 @@ fn reply_compose<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload:
             );
             core.wrap_result(res)
         }
-        "compose:translateSelection" => handle_compose_translate_selection(core, payload),
+        "emailBrain:getComposeSettings" => handle_get_compose_settings(core),
+        "compose:translateSelection" => {
+            ai_summary_translate::handle_compose_translate_selection(core, window_key, payload)
+        }
         "mail:listFromCache" => {
             if payload.get("strictLocal").and_then(Value::as_bool) != Some(true)
                 || payload
@@ -459,8 +499,19 @@ fn reply_compose<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload:
                 core.with_mail_db(|cached| db::handle_list_from_cache_with_db(cached, payload)),
             )
         }
-        "aiDraftWrite:start" => handle_draft_write_start(core, payload),
-        "aiDraftWrite:cancel" => handle_draft_write_cancel(core, payload),
+        "aiDraftWrite:start" => handle_draft_write_start(core, window_key, payload),
+        "aiDraftWrite:cancel" => handle_draft_write_cancel(core, window_key, payload),
+        "mail:listThreadMessages" => {
+            let res = core.with_mail_db(|cached| {
+                db::handle_list_thread_messages_with_db(&cached.conn, payload)
+            });
+            core.wrap_result(res)
+        }
+        "mail:readCachedBody" => handle_read_cached_body_live(core, payload),
+        "mail:openEmail" => handle_open_email_live(core, Window::Compose, payload, true),
+        "mail:previewAttachmentData" => {
+            handle_preview_attachment_data_live(core, Window::Compose, None, payload)
+        }
         _ => dispatch_spoke(core, Window::Compose, channel, payload)
             .unwrap_or_else(|| json!({ "error": "Unsupported channel" })),
     }
@@ -473,7 +524,12 @@ fn matches_reader_email(seed: &Value, payload: &Value, id_key: &str) -> bool {
         && payload.get(id_key).is_some_and(|v| v == &seed["messageId"])
 }
 
-fn reply_reader<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
+fn reply_reader<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    channel: &str,
+    payload: &Value,
+) -> Value {
     let Some(seed) = core.with_state(|state| state.reader_seed.clone()) else {
         return json!({ "error": "Reader is closed" });
     };
@@ -501,48 +557,47 @@ fn reply_reader<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: 
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            handle_open_email_live(core, Window::Reader, payload, false)
+            let allow_thread = payload.get("includeThread").and_then(Value::as_bool) == Some(true);
+            handle_open_email_live(core, Window::Reader, payload, allow_thread)
         }
         "mail:readCachedBody" => {
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            let res = if seed["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
-                core.with_effects(|effects| {
-                    local_archive_read::handle_local_read_cached_body(
-                        effects,
-                        &core.directory,
-                        payload,
-                    )
-                })
-            } else {
-                core.with_mail_db(|cached| {
-                    db::handle_read_cached_body_with_db(&cached.conn, payload)
-                })
-            };
-            core.wrap_result(res)
+            handle_read_cached_body_live(core, payload)
         }
         "mail:previewAttachmentData" => {
-            let res = core.with_mail_db(|cached| {
-                db::handle_preview_attachment_data_with_db(&cached.conn, Some(&seed), payload)
-            });
-            core.wrap_result(res)
+            handle_preview_attachment_data_live(core, Window::Reader, Some(&seed), payload)
         }
+        "mail:searchSender" => handle_search_sender_live(core, payload),
+        "reader:open" => {
+            if payload.get("link").is_some() {
+                return json!({ "error": "Unsupported channel" });
+            }
+            handle_reader_open_with_mode(core, payload, true)
+        }
+        "mail:grantRules" => handle_reader_grant_rules(core, &seed, payload),
         "mail:prepareSummary" => {
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            handle_prepare_summary(core, payload, true)
+            ai_summary_translate::handle_prepare_summary(core, window_key, payload, true)
         }
         "mail:summarizeEmail" => {
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            handle_summarize_email(core, payload, true)
+            ai_summary_translate::handle_summarize_email(core, window_key, payload, true)
         }
-        "mail:cancelSummary" => handle_cancel_summary(core, payload, true),
-        "mail:translateStart" => handle_translate_start(core, payload, true),
-        "mail:translateCancel" => handle_translate_cancel(core, payload, true),
+        "mail:cancelSummary" => {
+            ai_summary_translate::handle_cancel_summary(core, window_key, payload, true)
+        }
+        "mail:translateStart" => {
+            ai_summary_translate::handle_translate_start(core, window_key, payload, true)
+        }
+        "mail:translateCancel" => {
+            ai_summary_translate::handle_translate_cancel(core, window_key, payload)
+        }
         "reader:copyLocalMessageLink" => {
             if payload.get("link").is_some() || !matches_reader_email(&seed, payload, "messageId") {
                 return json!({ "error": "Unknown message" });
@@ -560,12 +615,23 @@ fn reply_reader<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: 
 
 fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
     if channel == "reader:open" {
-        return handle_reader_open(core, payload);
+        return handle_reader_open_with_mode(core, payload, false);
     }
     if channel == "reader:arrangePair" {
         core.with_state(|state| state.live_reads += 1);
         let arranged = core.with_effects(|effects| effects.arrange_reader_pair());
         return json!({ "value": arranged });
+    }
+    if channel == "emailBrain:getComposeSettings" {
+        return handle_get_compose_settings(core);
+    }
+    if channel == "emailBrain:saveComposeSettings" {
+        if let Err(err) =
+            core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false))
+        {
+            return json!({ "error": err.to_string() });
+        }
+        return handle_save_compose_settings(core, payload);
     }
     if let Some(key) = domain::setting_get_key(channel) {
         return reply_setting_key(core, key);
@@ -611,10 +677,15 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.wrap_result(res)
         }
         "mail:listTemplates" => {
-            let res = core.with_templates_db(|cached| {
-                db::handle_list_templates_with_db(&cached.conn, payload)
-            });
-            core.wrap_result(res)
+            if core.live_sqlite {
+                dispatch_spoke(core, Window::Main, channel, payload)
+                    .unwrap_or_else(|| json!({ "error": "Unsupported channel" }))
+            } else {
+                let res = core.with_templates_db(|cached| {
+                    db::handle_list_templates_with_db(&cached.conn, payload)
+                });
+                core.wrap_result(res)
+            }
         }
         "mail:listFromCache" => {
             let gen = core.begin_cancellable_query(QueryLane::List);
@@ -744,27 +815,9 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.wrap_result(res)
         }
         "mail:openEmail" => handle_open_email_live(core, Window::Main, payload, true),
-        "mail:readCachedBody" => {
-            let res = if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
-                core.with_effects(|effects| {
-                    local_archive_read::handle_local_read_cached_body(
-                        effects,
-                        &core.directory,
-                        payload,
-                    )
-                })
-            } else {
-                core.with_mail_db(|cached| {
-                    db::handle_read_cached_body_with_db(&cached.conn, payload)
-                })
-            };
-            core.wrap_result(res)
-        }
+        "mail:readCachedBody" => handle_read_cached_body_live(core, payload),
         "mail:previewAttachmentData" => {
-            let res = core.with_mail_db(|cached| {
-                db::handle_preview_attachment_data_with_db(&cached.conn, None, payload)
-            });
-            core.wrap_result(res)
+            handle_preview_attachment_data_live(core, Window::Main, None, payload)
         }
         "mail:listThreadMessages" => {
             let res = core.with_mail_db(|cached| {
@@ -772,16 +825,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             });
             core.wrap_result(res)
         }
-        "mail:searchSender" => {
-            let gen = core.begin_cancellable_query(QueryLane::SearchSender);
-            let res = core.with_cancellable_mail_db(
-                QueryLane::SearchSender,
-                gen,
-                || json!({ "rows": [], "accounts": [], "resume": Value::Null, "interrupted": true }),
-                |cached| db::handle_search_sender_with_cache(cached, payload),
-            );
-            core.wrap_result(res)
-        }
+        "mail:searchSender" => handle_search_sender_live(core, payload),
         "mail:suggestRecipients" => {
             let gen = core.begin_cancellable_query(QueryLane::SuggestRecipients);
             let res = core.with_cancellable_mail_db(
@@ -865,13 +909,26 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 db::handle_bot_get_access_with_db(cached_opt.map(|c| &c.conn))
             })
         }),
-        "mail:prepareSummary" => handle_prepare_summary(core, payload, false),
-        "mail:summarizeEmail" => handle_summarize_email(core, payload, false),
-        "mail:cancelSummary" => handle_cancel_summary(core, payload, false),
-        "mail:translateStart" => handle_translate_start(core, payload, false),
-        "mail:translateCancel" => handle_translate_cancel(core, payload, false),
-        "aiDraftWrite:start" => handle_draft_write_start(core, payload),
-        "aiDraftWrite:cancel" => handle_draft_write_cancel(core, payload),
+        "compose:translateSelection" => {
+            ai_summary_translate::handle_compose_translate_selection(core, WindowKey::Main, payload)
+        }
+        "mail:prepareSummary" => {
+            ai_summary_translate::handle_prepare_summary(core, WindowKey::Main, payload, false)
+        }
+        "mail:summarizeEmail" => {
+            ai_summary_translate::handle_summarize_email(core, WindowKey::Main, payload, false)
+        }
+        "mail:cancelSummary" => {
+            ai_summary_translate::handle_cancel_summary(core, WindowKey::Main, payload, false)
+        }
+        "mail:translateStart" => {
+            ai_summary_translate::handle_translate_start(core, WindowKey::Main, payload, false)
+        }
+        "mail:translateCancel" => {
+            ai_summary_translate::handle_translate_cancel(core, WindowKey::Main, payload)
+        }
+        "aiDraftWrite:start" => handle_draft_write_start(core, WindowKey::Main, payload),
+        "aiDraftWrite:cancel" => handle_draft_write_cancel(core, WindowKey::Main, payload),
         "reader:copyLocalMessageLink" => handle_copy_local_link(core, payload),
         "reader:clearLocalMessageLink" => {
             core.with_state(|state| state.live_reads += 1);
@@ -892,10 +949,22 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 state.updater.install()
             })
         }
-        "host:updateManual" => core.with_state(|state| {
-            state.live_reads += 1;
-            state.updater.manual()
-        }),
+        "host:updateManual" => {
+            if core.live_sqlite {
+                let open_result = validate_external_url(OFFICIAL_RELEASES_URL).and_then(|url| {
+                    core.with_effects(|effects| effects.open_external_url(url).map(|_| ()))
+                });
+                core.with_state(|state| {
+                    state.live_reads += 1;
+                    state.updater.manual_live(open_result)
+                })
+            } else {
+                core.with_state(|state| {
+                    state.live_reads += 1;
+                    state.updater.manual()
+                })
+            }
+        }
         "host:updatePrepared" => {
             core.close_cached_db();
             core.with_state(|state| {
@@ -1701,6 +1770,20 @@ fn dispatch_spoke<E: PlatformEffects>(
     payload: &Value,
 ) -> Option<Value> {
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    if core.live_sqlite && !core.directory.join(super::MAIL_DB).exists() {
+        core.close_cached_db();
+        let outcome = core.with_effects(|effects| {
+            super::mail_schema::ensure_live_mail_db(effects, &core.directory)
+        });
+        match outcome {
+            Ok(notes) => {
+                for note in notes {
+                    core.push_debug_line("storage.normalize", &note);
+                }
+            }
+            Err(err) => core.push_debug_line("storage.normalize", &err),
+        }
+    }
     let route_folder_mgmt_to_engine = window == Window::Main
         && channel == "mail:folderManagement"
         && should_route_folder_management_to_mail_engine(core, payload);
@@ -1752,13 +1835,12 @@ fn dispatch_spoke<E: PlatformEffects>(
     } else if (matches!(window, Window::Main | Window::Reader)
         && matches!(
             channel,
-            "mail:modifyMessageLabels" | "mail:moveProviderMessage"
+            "mail:listProviderFolders" | "mail:modifyMessageLabels" | "mail:moveProviderMessage"
         ))
         || (window == Window::Main
             && matches!(
                 channel,
-                "mail:listProviderFolders"
-                    | "mail:createProviderFolder"
+                "mail:createProviderFolder"
                     | "mail:renameProviderFolder"
                     | "mail:moveProviderFolder"
             ))
@@ -1783,7 +1865,15 @@ fn dispatch_spoke<E: PlatformEffects>(
                 | "mail:unsnoozeThread"
         )
     {
-        dispatch_mailbox_state_live(&mut host, channel, payload)
+        if matches!(
+            channel,
+            "mail:markRead" | "mail:markReadBatch" | "mail:toggleStar" | "mail:toggleStarBatch"
+        ) && payload_targets_local_archive(window, host.reader_seed(), payload)
+        {
+            dispatch_local_state_live(&mut host, channel, payload)
+        } else {
+            dispatch_mailbox_state_live(&mut host, channel, payload)
+        }
     } else if window == Window::Main
         && (channel == "mail:moveFolder" || route_folder_mgmt_to_engine)
     {
@@ -1792,13 +1882,31 @@ fn dispatch_spoke<E: PlatformEffects>(
             host.core.with_state(|state| state.live_reads += 1);
         }
         res
+    } else if matches!(window, Window::Main | Window::Reader) && channel == "mail:unsubscribe" {
+        dispatch_unsubscribe_live(core, window, payload)
+    } else if matches!(
+        channel,
+        "mail:fetchAttachmentBytes"
+            | "mail:downloadAttachment"
+            | "mail:downloadAttachmentsZip"
+            | "mail:openAttachmentExternally"
+            | "mail:previewAttachedMessage"
+    ) && payload_targets_local_archive(window, host.reader_seed(), payload)
+    {
+        dispatch_local_attachment_spoke(&mut host, channel, payload)
     } else {
+        prefetch_remote_attachments_if_needed(&mut host, channel, payload);
+        let agent_policy_dispatch: SpokeDispatch = if core.live_sqlite {
+            morrow_agent_policy::ipc::dispatch
+        } else {
+            morrow_agent_policy::ipc::dispatch_without_migration
+        };
         let dispatches: [SpokeDispatch; 13] = [
             morrow_mbox_archive::ipc::dispatch,
             morrow_attachment_store::ipc::dispatch,
             morrow_compose_reply::ipc::dispatch,
             morrow_timeline_ai_core::ipc::dispatch,
-            morrow_agent_policy::ipc::dispatch,
+            agent_policy_dispatch,
             morrow_ai_assistant::ipc::dispatch,
             morrow_mailbox_state::ipc::dispatch,
             morrow_mailbox_transfer::ipc::dispatch,
@@ -1808,7 +1916,13 @@ fn dispatch_spoke<E: PlatformEffects>(
             morrow_calendar_dates::ipc::dispatch,
             morrow_bot_server::ipc::dispatch,
         ];
-        dispatch_spoke_with(&mut host, &dispatches, channel, payload)
+        let mut res = dispatch_spoke_with(&mut host, &dispatches, channel, payload);
+        if channel == "mail:upsertDraft" && matches!(window, Window::Main | Window::Compose) {
+            if let Some(ref mut reply) = res {
+                maybe_sync_saved_draft_remote(&mut host, payload, reply);
+            }
+        }
+        res
     };
     if release_cache {
         core.close_cached_db();
@@ -1849,6 +1963,561 @@ fn plan_imap_rules_json(rules: &Value, messages: &Value) -> Value {
         .unwrap_or_else(|_| Value::Array(Vec::new()))
 }
 
+fn handle_read_cached_body_live<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    let res = if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
+        core.with_effects(|effects| {
+            local_archive_read::handle_local_read_cached_body(effects, &core.directory, payload)
+        })
+    } else {
+        core.with_mail_db(|cached| db::handle_read_cached_body_with_db(&cached.conn, payload))
+    };
+    core.wrap_result(res)
+}
+
+fn handle_preview_attachment_data_live<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window: Window,
+    seed: Option<&Value>,
+    payload: &Value,
+) -> Value {
+    let is_local = if window == Window::Reader {
+        seed.is_some_and(|s| s["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID))
+    } else {
+        payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID)
+    };
+    if is_local {
+        let res = core.with_effects(|effects| {
+            local_archive_read::handle_local_preview_attachment_data(
+                effects,
+                &core.directory,
+                seed,
+                payload,
+            )
+        });
+        return core.wrap_result(res);
+    }
+    let res = core.with_mail_db(|cached| {
+        db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
+    });
+    if let Err(ref err) = res {
+        if err["error"]["code"].as_str() == Some("not-found") && core.live_sqlite && is_online() {
+            if let Ok(query) = domain::parse_preview_attachment_request(seed, payload) {
+                core.close_cached_db();
+                let mut host = CoreSpokeHost::new(core, window);
+                let att_id = query.attachment_id.to_owned();
+                let _ = ensure_attachment_bytes_cached(
+                    &mut host,
+                    query.account_id,
+                    query.email_id,
+                    Some(slice::from_ref(&att_id)),
+                );
+                let retry = core.with_mail_db(|cached| {
+                    db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
+                });
+                return core.wrap_result(retry);
+            }
+        }
+    }
+    core.wrap_result(res)
+}
+
+fn handle_search_sender_live<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    let gen = core.begin_cancellable_query(QueryLane::SearchSender);
+    let res = core.with_cancellable_mail_db(
+        QueryLane::SearchSender,
+        gen,
+        || json!({ "rows": [], "accounts": [], "resume": Value::Null, "interrupted": true }),
+        |cached| db::handle_search_sender_with_cache(cached, payload),
+    );
+    core.wrap_result(res)
+}
+
+fn handle_reader_grant_rules<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    seed: &Value,
+    payload: &Value,
+) -> Value {
+    let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let req_acc = payload.get("accountId").and_then(Value::as_str);
+    let req_id = payload.get("id").and_then(Value::as_str);
+    let valid = !seed_acc.is_empty()
+        && (req_acc.is_some() || req_id.is_some())
+        && req_acc.is_none_or(|a| !a.is_empty() && a == seed_acc)
+        && req_id.is_none_or(|id| !id.is_empty() && id == seed_acc);
+    if !valid {
+        return domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Action does not belong to this reader.",
+        )));
+    }
+    core.close_cached_db();
+    let mut host = CoreSpokeHost::new(core, Window::Reader);
+    let reply = grant_rules(&mut host, payload);
+    core.with_state(|state| state.live_reads += 1);
+    reply
+}
+
+fn payload_targets_local_archive(window: Window, seed: Option<&Value>, payload: &Value) -> bool {
+    if payload.get("accountId").and_then(Value::as_str) == Some(LOCAL_ACCOUNT_ID) {
+        return true;
+    }
+    if window == Window::Reader
+        && seed.is_some_and(|s| s["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID))
+    {
+        return true;
+    }
+    payload
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            !items.is_empty()
+                && items.iter().all(|item| {
+                    item.get("accountId")
+                        .or_else(|| payload.get("accountId"))
+                        .and_then(Value::as_str)
+                        == Some(LOCAL_ACCOUNT_ID)
+                })
+        })
+}
+
+fn check_reader_batch_or_single_scope(host: &dyn SpokeHost, payload: &Value) -> Option<Value> {
+    let Some(seed) = host.reader_seed() else {
+        return Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Reader window is not bound.",
+        ))));
+    };
+    let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+    if seed_acc.is_empty() || seed_msg.is_empty() {
+        return Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Reader window is not bound.",
+        ))));
+    }
+    let scope_err = || {
+        Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Action does not belong to this reader.",
+        ))))
+    };
+    if let Some(req_acc) = payload.get("accountId").filter(|v| !v.is_null()) {
+        if req_acc.as_str() != Some(seed_acc) {
+            return scope_err();
+        }
+    }
+    let has_valid_top_email = match payload.get("emailId").filter(|v| !v.is_null()) {
+        Some(req_msg) => {
+            if req_msg.as_str() != Some(seed_msg) {
+                return scope_err();
+            }
+            true
+        }
+        None => false,
+    };
+    if let Some(items_val) = payload.get("items").filter(|v| !v.is_null()) {
+        let Some(items) = items_val.as_array() else {
+            return scope_err();
+        };
+        for item in items {
+            let item_msg = item
+                .get("emailId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let item_acc = item.get("accountId").filter(|v| !v.is_null());
+            if item_msg != seed_msg || item_acc.is_some_and(|v| v.as_str() != Some(seed_acc)) {
+                return scope_err();
+            }
+        }
+        if items.is_empty() && !has_valid_top_email {
+            return scope_err();
+        }
+        return None;
+    }
+    if !has_valid_top_email {
+        return scope_err();
+    }
+    None
+}
+
+fn dispatch_local_state_live<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    channel: &str,
+    payload: &Value,
+) -> Option<Value> {
+    if host.window() == Window::Reader {
+        if let Some(err) = check_reader_batch_or_single_scope(host, payload) {
+            return Some(err);
+        }
+    }
+    if !host.core.live_sqlite {
+        return Some(host.core.wrap_result(Err(super::error_envelope(
+            "local_archive",
+            "Local archive writes require live mode.",
+        ))));
+    }
+    let res = host.core.with_effects(|effects| match channel {
+        "mail:markRead" | "mail:markReadBatch" => local_archive_read::handle_local_mark_read(
+            effects,
+            &host.core.directory,
+            channel,
+            payload,
+        ),
+        _ => local_archive_read::handle_local_toggle_star(
+            effects,
+            &host.core.directory,
+            channel,
+            payload,
+        ),
+    });
+    match res {
+        Ok((val, touched_folders)) => {
+            if let Ok(account) = host.core.with_effects(|effects| {
+                local_archive_read::handle_local_folders(effects, &host.core.directory, &json!({}))
+            }) {
+                host.emit_event("mail:localFoldersUpdated", json!({ "account": account }));
+            }
+            for folder_id in touched_folders {
+                host.emit_event(
+                    "mail:emailsUpdated",
+                    json!({ "accountId": LOCAL_ACCOUNT_ID, "folderId": folder_id }),
+                );
+            }
+            host.core.with_state(|state| state.live_reads += 1);
+            Some(host.core.wrap_result(Ok(val)))
+        }
+        Err(err) => {
+            host.core.with_state(|state| state.live_reads += 1);
+            Some(host.core.wrap_result(Err(err)))
+        }
+    }
+}
+
+fn check_reader_attachment_scope(host: &dyn SpokeHost, payload: &Value) -> Option<Value> {
+    let Some(seed) = host.reader_seed() else {
+        return Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "not-found",
+            "Reader is closed.",
+        ))));
+    };
+    let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+    let req_acc = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let req_msg = payload
+        .get("emailId")
+        .or_else(|| payload.get("messageId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if seed_acc.is_empty() || seed_msg.is_empty() || req_acc != seed_acc || req_msg != seed_msg {
+        return Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "That attachment does not belong to this reader.",
+        ))));
+    }
+    None
+}
+
+fn dispatch_local_attachment_spoke<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    channel: &str,
+    payload: &Value,
+) -> Option<Value> {
+    if !matches!(
+        host.window(),
+        Window::Main | Window::Reader | Window::Compose
+    ) {
+        return None;
+    }
+    if host.window() == Window::Reader {
+        if let Some(err) = check_reader_attachment_scope(host, payload) {
+            return Some(err);
+        }
+    }
+    if !matches!(
+        channel,
+        "mail:fetchAttachmentBytes"
+            | "mail:downloadAttachment"
+            | "mail:downloadAttachmentsZip"
+            | "mail:openAttachmentExternally"
+            | "mail:previewAttachedMessage"
+    ) {
+        return None;
+    }
+    let res = host.core.with_effects(|effects| match channel {
+        "mail:fetchAttachmentBytes" => local_archive_read::handle_local_fetch_attachment_bytes(
+            effects,
+            &host.core.directory,
+            payload,
+        ),
+        "mail:downloadAttachment" => local_archive_read::handle_local_download_attachment(
+            effects,
+            &host.core.directory,
+            payload,
+        ),
+        "mail:downloadAttachmentsZip" => local_archive_read::handle_local_download_attachments_zip(
+            effects,
+            &host.core.directory,
+            payload,
+        ),
+        "mail:openAttachmentExternally" => {
+            local_archive_read::handle_local_open_attachment_externally(
+                effects,
+                &host.core.directory,
+                payload,
+            )
+        }
+        _ => local_archive_read::handle_local_preview_attached_message(
+            effects,
+            &host.core.directory,
+            payload,
+        ),
+    });
+    host.core.with_state(|state| state.live_reads += 1);
+    Some(host.core.wrap_result(res))
+}
+
+fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    channel: &str,
+    payload: &Value,
+) {
+    let should_prefetch = matches!(
+        channel,
+        "mail:fetchAttachmentBytes"
+            | "mail:downloadAttachment"
+            | "mail:downloadAttachmentsZip"
+            | "mail:openAttachmentExternally"
+            | "mail:previewAttachedMessage"
+    ) || (channel == "mail:attachmentSaveList"
+        && payload.get("action").and_then(Value::as_str) == Some("add"));
+    if !should_prefetch || !host.core.live_sqlite || !is_online() {
+        return;
+    }
+    let acct_id = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let email_id = payload
+        .get("emailId")
+        .or_else(|| payload.get("messageId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if acct_id.is_empty() || acct_id == LOCAL_ACCOUNT_ID || email_id.is_empty() {
+        return;
+    }
+    if host.window() == Window::Reader {
+        let Some(seed) = host.reader_seed() else {
+            return;
+        };
+        if seed.get("accountId").and_then(Value::as_str) != Some(acct_id)
+            || seed.get("messageId").and_then(Value::as_str) != Some(email_id)
+        {
+            return;
+        }
+    }
+    let att_ids: Option<Vec<String>> = payload
+        .get("attachmentIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            payload
+                .get("attachmentId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![s.to_owned()])
+        });
+    host.core.close_cached_db();
+    let _ = ensure_attachment_bytes_cached(host, acct_id, email_id, att_ids.as_deref());
+}
+
+fn dispatch_unsubscribe_live<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window: Window,
+    payload: &Value,
+) -> Option<Value> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let dkim_verify_endpoint = overrides
+        .dkim_verify_port
+        .map(|port| format!("http://127.0.0.1:{port}/verify"));
+    let allow_loopback_url = dkim_verify_endpoint.is_some();
+    let now_epoch_secs = overrides
+        .now_ms
+        .map(|ms| u64::try_from((ms / 1000).max(0)).unwrap_or(0));
+
+    let mut host = CoreSpokeHost::new(core, window);
+    let mut load_fallback = |account_id: &str,
+                             email_id: &str|
+     -> Result<SourceRecord, UnsubscribeError> {
+        let unavailable =
+            || UnsubscribeError::Unavailable("This message has no supported unsubscribe option.");
+        let row = core
+            .with_mail_db(|cached| {
+                if !db::has_table(&cached.conn, "messages")
+                    || !db::has_table(&cached.conn, "accounts")
+                    || !db::has_column(&cached.conn, "messages", "list_unsubscribe_json")
+                {
+                    return Ok(None);
+                }
+                let draft_expr = if db::has_column(&cached.conn, "messages", "is_draft") {
+                    "COALESCE(m.is_draft, 0)"
+                } else {
+                    "0"
+                };
+                let sql = format!(
+                    "SELECT m.account_id, m.id, a.email, m.from_addr, m.list_unsubscribe_json, {draft_expr}
+                     FROM main.messages m
+                     JOIN main.accounts a ON a.id COLLATE BINARY = m.account_id
+                     WHERE m.account_id COLLATE BINARY = ?1 AND m.id COLLATE BINARY = ?2
+                     LIMIT 1"
+                );
+                let found = cached
+                    .conn
+                    .prepare_cached(&sql)
+                    .map_err(|_| Value::Null)?
+                    .query_row(params![account_id, email_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    })
+                    .optional()
+                    .map_err(|_| Value::Null)?;
+                Ok(found)
+            })
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+
+        let (acct_id, msg_id, acct_email, from_addr, unsub_raw, is_draft) = row;
+        if is_draft != 0 {
+            return Err(unavailable());
+        }
+        let unsub_str = unsub_raw.as_deref().ok_or_else(unavailable)?;
+        let parsed: Value = serde_json::from_str(unsub_str).map_err(|_| unavailable())?;
+        let urls: Vec<String> = parsed
+            .get("urls")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if urls.is_empty() {
+            return Err(unavailable());
+        }
+        let one_click = parsed.get("oneClick").and_then(Value::as_bool) == Some(true);
+        Ok(SourceRecord {
+            account_id: acct_id,
+            email_id: msg_id,
+            account_email: acct_email.clone(),
+            sender: from_addr,
+            identity: acct_email,
+            raw_message: None,
+            raw_path: None,
+            dkim_verify_endpoint: dkim_verify_endpoint.clone(),
+            now_epoch_secs,
+            metadata: Some(StoredMetadata {
+                version: 1,
+                urls,
+                one_click,
+            }),
+        })
+    };
+
+    let mut fetch_raw_fallback = |record: &SourceRecord| -> Option<Vec<u8>> {
+        if record.dkim_verify_endpoint.is_none() || !core.live_sqlite || !is_online() {
+            return None;
+        }
+        core.close_cached_db();
+        let mut raw_host = CoreSpokeHost::new(core, window);
+        fetch_raw_message_for_unsubscribe(&mut raw_host, &record.account_id, &record.email_id).ok()
+    };
+
+    let res = morrow_mail_protocol_parse::ipc::dispatch_with_live(
+        &mut host,
+        "mail:unsubscribe",
+        payload,
+        allow_loopback_url,
+        &mut load_fallback,
+        &mut fetch_raw_fallback,
+    );
+    if res.is_some() {
+        core.with_state(|state| state.live_reads += 1);
+    }
+    res
+}
+
+fn maybe_sync_saved_draft_remote<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    payload: &Value,
+    reply: &mut Value,
+) {
+    if reply["value"]["success"] != true || !host.core.live_sqlite || !is_online() {
+        return;
+    }
+    let Some(account_id) = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != LOCAL_ACCOUNT_ID)
+    else {
+        return;
+    };
+    let Some(email_id) = reply["value"]["data"]["emailId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    host.core.close_cached_db();
+    if sync_saved_draft_remote(host, account_id, &email_id).is_ok() {
+        if let Some(data_obj) = reply
+            .get_mut("value")
+            .and_then(|v| v.get_mut("data"))
+            .and_then(Value::as_object_mut)
+        {
+            data_obj.insert("remoteSaved".to_owned(), json!(true));
+        }
+    }
+}
+
+fn check_reader_account_scope(host: &dyn SpokeHost, payload: &Value) -> Option<Value> {
+    let Some(seed) = host.reader_seed() else {
+        return Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Reader window is not bound.",
+        ))));
+    };
+    let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let req_acc = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if seed_acc.is_empty() || req_acc != seed_acc {
+        return Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Action does not belong to this reader.",
+        ))));
+    }
+    None
+}
+
 fn check_reader_email_scope(host: &dyn SpokeHost, payload: &Value) -> Option<Value> {
     let Some(seed) = host.reader_seed() else {
         return Some(domain::wrap_live_result(Err(domain::error_envelope(
@@ -1883,7 +2552,12 @@ fn dispatch_mailbox_transfer_live<E: PlatformEffects>(
     payload: &Value,
 ) -> Option<Value> {
     if window == Window::Reader {
-        if let Some(err) = check_reader_email_scope(host, payload) {
+        let scope_err = if channel == "mail:listProviderFolders" {
+            check_reader_account_scope(host, payload)
+        } else {
+            check_reader_email_scope(host, payload)
+        };
+        if let Some(err) = scope_err {
             return Some(err);
         }
     }
@@ -2252,7 +2926,11 @@ fn dispatch_mailbox_state_live<E: PlatformEffects>(
     Some(reply)
 }
 
-fn handle_reader_open<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+fn handle_reader_open_with_mode<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    payload: &Value,
+    replace_existing: bool,
+) -> Value {
     if let Err(err) = core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false))
     {
         return json!({ "error": err.to_string() });
@@ -2318,7 +2996,7 @@ fn handle_reader_open<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -
         "keepUnread": keep_unread,
     });
     let already_open = core.with_state(|state| {
-        if state.reader_seed.is_some() {
+        if state.reader_seed.is_some() && !replace_existing {
             return true;
         }
         state.reader_seed = Some(seed.clone());
@@ -2428,8 +3106,235 @@ fn handle_setting_set<E: PlatformEffects>(core: &LiveCore<E>, key: &str, payload
     json!({ "value": normalized[key] })
 }
 
+fn apply_debug_export_nofollow_flags(opts: &mut OpenOptions) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o100000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let _ = opts;
+}
+
+fn check_debug_export_single_link(meta: &fs::Metadata) -> Result<(), Value> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(error_envelope(
+            "invalid",
+            "Refusing to write to a symlink or non-regular file.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(error_envelope(
+                "invalid",
+                "Refusing to write to a file with extra hard links.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn path_within_dir(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if candidate == root || candidate.starts_with(root) {
+            return true;
+        }
+        let cand_stripped = super::updater::strip_windows_verbatim(candidate.to_path_buf());
+        let root_stripped = super::updater::strip_windows_verbatim(root.to_path_buf());
+        if cand_stripped == root_stripped || cand_stripped.starts_with(&root_stripped) {
+            return true;
+        }
+        let cand_lower = PathBuf::from(cand_stripped.to_string_lossy().to_lowercase());
+        let root_lower = PathBuf::from(root_stripped.to_string_lossy().to_lowercase());
+        cand_lower == root_lower || cand_lower.starts_with(&root_lower)
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == root || candidate.starts_with(root)
+    }
+}
+
+fn write_debug_export_atomic(
+    profile_dir: &Path,
+    target_str: &str,
+    content: &str,
+) -> Result<PathBuf, Value> {
+    if target_str.contains('\0') {
+        return Err(error_envelope(
+            "invalid",
+            "Invalid export destination path.",
+        ));
+    }
+    let target_path = Path::new(target_str);
+    fs_nofollow::ensure_clean_absolute_path(target_path)
+        .map_err(|err| error_envelope(err.code, err.message))?;
+    let parent = target_path.parent().ok_or_else(|| {
+        error_envelope(
+            "invalid",
+            "Choose an export destination with a parent folder.",
+        )
+    })?;
+    let leaf = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| error_envelope("invalid", "Invalid export filename."))?;
+    let (real_parent, _) = fs_nofollow::inspect_regular_dir(parent)
+        .map_err(|err| error_envelope(err.code, err.message))?;
+    let real_parent = super::updater::strip_windows_verbatim(real_parent);
+    let canon_profile = super::updater::strip_windows_verbatim(
+        fs::canonicalize(profile_dir)
+            .map_err(|_| error_envelope("invalid", "Profile directory is unavailable."))?,
+    );
+    if path_within_dir(&real_parent, &canon_profile) || path_within_dir(parent, profile_dir) {
+        return Err(error_envelope(
+            "invalid",
+            "Debug log export cannot write inside the Morrow Mail profile folder.",
+        ));
+    }
+    let real_target = real_parent.join(leaf);
+    match fs::symlink_metadata(&real_target) {
+        Ok(_) => {
+            fs_nofollow::stat_regular_nofollow(&real_target)
+                .map_err(|err| error_envelope(err.code, err.message))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(error_envelope(
+                "invalid",
+                "Export destination could not be inspected.",
+            ));
+        }
+    }
+
+    let seq = DEBUG_EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = real_parent.join(format!(
+        ".morrow-debug-log.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    apply_debug_export_nofollow_flags(&mut opts);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|_| error_envelope("write-failed", "Could not create debug log export file."))?;
+    let write_res = (|| -> Result<(), Value> {
+        let meta = file.metadata().map_err(|_| {
+            error_envelope("write-failed", "Could not inspect temporary export file.")
+        })?;
+        check_debug_export_single_link(&meta)?;
+        file.write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| error_envelope("write-failed", "Could not write debug log export."))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| {
+                    error_envelope("write-failed", "Could not lock export permissions.")
+                })?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if fs::symlink_metadata(&real_target).is_ok() {
+        if let Err(err) = fs_nofollow::stat_regular_nofollow(&real_target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error_envelope(err.code, err.message));
+        }
+    }
+    if fs::rename(&tmp_path, &real_target).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error_envelope(
+            "write-failed",
+            "Could not finalize debug log export file.",
+        ));
+    }
+    Ok(real_target)
+}
+
 fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
     core.with_state(|state| state.live_reads += 1);
+    if payload.get("action").and_then(Value::as_str) == Some("export") {
+        let cancelled = payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+            || payload.get("canceled").and_then(Value::as_bool) == Some(true);
+        let target_opt = payload
+            .get("targetPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if cancelled || target_opt.is_none() {
+            return core.wrap_result(Ok(json!({ "saved": false, "cancelled": true })));
+        }
+        if !core.live_sqlite {
+            return core.wrap_result(Err(error_envelope(
+                "sandbox",
+                "Debug log export is disabled in read-only mode.",
+            )));
+        }
+        let Some(raw_content) = payload.get("content").and_then(Value::as_str) else {
+            return core.wrap_result(Err(error_envelope(
+                "invalid",
+                "Debug log content must be text.",
+            )));
+        };
+        if raw_content.len() > MAX_DEBUG_EXPORT_BYTES {
+            return core.wrap_result(Err(error_envelope(
+                "too-large",
+                "Debug log export exceeds the 256 KiB limit.",
+            )));
+        }
+        let redacted = redact_debug_credentials(raw_content);
+        if redacted.len() > MAX_DEBUG_EXPORT_BYTES {
+            return core.wrap_result(Err(error_envelope(
+                "too-large",
+                "Debug log export exceeds the 256 KiB limit.",
+            )));
+        }
+        let res =
+            write_debug_export_atomic(core.directory(), target_opt.unwrap_or_default(), &redacted)
+                .map(|written_path| {
+                    json!({
+                        "saved": true,
+                        "path": written_path.to_string_lossy(),
+                    })
+                });
+        return core.wrap_result(res);
+    }
+
     let limit = payload
         .get("limit")
         .and_then(Value::as_u64)
@@ -2439,12 +3344,48 @@ fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value)
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let start = lines.len().saturating_sub(limit);
+    let filtered: Vec<Value> = lines
+        .iter()
+        .filter_map(|row| {
+            let source_raw = row
+                .get("source")
+                .or_else(|| row.get("stage"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let text_raw = row
+                .get("text")
+                .or_else(|| row.get("line"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let text_clean = redact_debug_credentials(text_raw);
+            let text = text_clean.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let source_clean = redact_debug_credentials(source_raw);
+            let source_trimmed = source_clean.trim();
+            let source = if source_trimmed.is_empty() {
+                "host"
+            } else {
+                source_trimmed
+            };
+            Some(json!({
+                "at": row.get("at").cloned().unwrap_or(Value::Null),
+                "source": source,
+                "text": text,
+                "stage": source_trimmed,
+                "line": text,
+            }))
+        })
+        .collect();
+    let start = filtered.len().saturating_sub(limit);
     json!({
         "value": {
             "success": true,
             "data": {
-                "lines": &lines[start..],
+                "lines": &filtered[start..],
             }
         }
     })
@@ -2600,337 +3541,59 @@ fn handle_private_checklist<E: PlatformEffects>(
     json!({ "value": { "ok": true, "items": updated } })
 }
 
-fn handle_draft_write_start<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let Some(req_id) = payload["reqId"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-    else {
-        return json!({ "value": super::error_envelope("invalid-draft-request", "Missing reqId") });
-    };
-    let body = payload.get("body").unwrap_or(&Value::Null);
-    match draft_block_reason(body) {
-        Ok(Some(reason)) => {
-            return json!({ "value": super::error_envelope("invalid-draft-body", reason) });
-        }
-        Err(code) => {
-            return json!({ "value": super::error_envelope(code, "Invalid draft request body.") });
-        }
-        Ok(None) => {}
-    }
-    match draft_request(req_id, body, "") {
-        Ok(req) => {
-            core.with_state(|state| state.active_drafts.insert(req_id.to_owned()));
-            json!({
-                "value": {
-                    "success": true,
-                    "data": {
-                        "reqId": req_id,
-                        "system": req.system,
-                        "userUnits": req.user.len(),
-                    }
-                }
-            })
-        }
-        Err(err) => json!({ "value": super::error_envelope("invalid-draft-body", err) }),
-    }
-}
-
-fn handle_draft_write_cancel<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let Some(req_id) = payload["reqId"].as_str().filter(|s| !s.is_empty()) else {
-        return json!({ "value": { "success": true, "data": false } });
-    };
-    let cancelled = core.with_state(|state| state.active_drafts.remove(req_id));
-    let mut reply = json!({ "value": { "success": true, "data": true, "cancelled": cancelled } });
-    if cancelled {
-        reply["aiDraftWriteEvent"] = json!({
-            "reqId": req_id,
-            "type": "error",
-            "message": "Draft write cancelled.",
-        });
-    }
-    reply
-}
-
-fn handle_compose_translate_selection<E: PlatformEffects>(
+fn handle_draft_write_start<E: PlatformEffects>(
     core: &LiveCore<E>,
+    window_key: WindowKey,
     payload: &Value,
 ) -> Value {
+    super::ai_draft_write::handle_start(core, window_key, payload)
+}
+
+fn handle_draft_write_cancel<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    payload: &Value,
+) -> Value {
+    super::ai_draft_write::handle_cancel(core, window_key, payload)
+}
+
+fn normalize_brain_compose(value: &Value) -> Value {
+    morrow_compose_reply::identity::normalize_settings(value)
+        .unwrap_or_else(|_| json!({ "ccByDomain": {}, "bccByDomain": {}, "accounts": {} }))
+}
+
+fn handle_get_compose_settings<E: PlatformEffects>(core: &LiveCore<E>) -> Value {
+    match core.read_settings_store() {
+        Ok(store) => {
+            core.with_state(|state| state.live_reads += 1);
+            let data = normalize_brain_compose(&store["brainCompose"]);
+            json!({ "value": { "success": true, "data": data } })
+        }
+        Err(err) => json!({ "value": super::error_envelope("settings", &err.to_string()) }),
+    }
+}
+
+fn handle_save_compose_settings<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    let validated = match morrow_compose_reply::identity::normalize_settings(payload) {
+        Ok(val) => val,
+        Err(msg) => {
+            return json!({ "value": super::error_envelope("compose-settings", &msg) });
+        }
+    };
+    let mut store = match core.read_settings_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return json!({ "value": super::error_envelope("settings", &err.to_string()) });
+        }
+    };
+    store["brainCompose"] = validated;
+    let normalized = settings::recover(Some(&store.to_string()));
+    if let Err(err) = core.write_json_atomic(SETTINGS_FILE, &normalized) {
+        return json!({ "value": super::error_envelope("settings", &err.to_string()) });
+    }
     core.with_state(|state| state.live_reads += 1);
-    let action = payload["action"].as_str().unwrap_or_default();
-    if action != "prepare" {
-        return json!({
-            "value": {
-                "ok": false,
-                "message": "The reviewed selection or saved AI connection changed. Close this review and start again."
-            }
-        });
-    }
-    let text = payload["text"]
-        .as_str()
-        .map(|s| s.encode_utf16().collect::<Vec<u16>>());
-    match validate_selection(
-        text.as_deref(),
-        payload["source"].as_str(),
-        payload["target"].as_str(),
-    ) {
-        Ok(sel) => json!({
-            "value": {
-                "ok": false,
-                "message": "Set up a saved AI connection first.",
-                "validatedTarget": sel.target.code(),
-            }
-        }),
-        Err(message) => json!({
-            "value": {
-                "ok": false,
-                "message": message,
-            }
-        }),
-    }
-}
-
-fn handle_translate_start<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let Some(req_id) = payload["reqId"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-    else {
-        return json!({ "value": super::error_envelope("translate-invalid", "Missing reqId") });
-    };
-    if let Err(msg) = language(payload["targetLanguage"].as_str(), false) {
-        return json!({ "value": super::error_envelope("translate-language", msg) });
-    }
-    let raw_nodes = payload["nodes"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let nodes: Vec<Node<'_>> = raw_nodes
-        .iter()
-        .filter_map(|item| {
-            let id = item["node_id"].as_str()?;
-            let text = item["text"].as_str().unwrap_or_default();
-            (!id.is_empty() && !text.is_empty()).then_some(Node { node_id: id, text })
-        })
-        .collect();
-    if nodes.is_empty() {
-        return json!({
-            "value": { "success": true, "data": { "reqId": req_id, "batches": 0, "pieces": 0 } },
-            "mailTranslateEvent": { "reqId": req_id, "type": "done" }
-        });
-    }
-    let batches = plan_translate(&nodes);
-    let pieces: usize = batches.iter().map(Vec::len).sum();
-    core.with_state(|state| {
-        state
-            .active_translations
-            .insert((from_reader, req_id.to_owned()), pieces);
-    });
-    json!({
-        "value": {
-            "success": true,
-            "data": { "reqId": req_id, "batches": batches.len(), "pieces": pieces }
-        },
-        "mailTranslateEvent": {
-            "reqId": req_id,
-            "type": "progress",
-            "percent": 0,
-            "current": 0,
-            "total": pieces,
-        }
-    })
-}
-
-fn handle_translate_cancel<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let req_id = payload["reqId"].as_str().unwrap_or_default();
-    let cancelled = !req_id.is_empty()
-        && core.with_state(|state| {
-            state
-                .active_translations
-                .remove(&(from_reader, req_id.to_owned()))
-                .is_some()
-        });
-    let mut reply = json!({ "value": { "success": true, "data": true, "cancelled": cancelled } });
-    if cancelled {
-        reply["mailTranslateEvent"] = json!({
-            "reqId": req_id,
-            "type": "error",
-            "message": "Translation cancelled.",
-        });
-    }
-    reply
-}
-
-fn handle_prepare_summary<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let req_id = payload["reqId"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128);
-    let account_id = payload["accountId"].as_str().filter(|s| !s.is_empty());
-    let email_id = payload["emailId"].as_str().filter(|s| !s.is_empty());
-    let body_epoch = payload["bodyEpoch"].as_i64().filter(|&e| e >= 0);
-    let (Some(req_id), Some(account_id), Some(email_id), Some(body_epoch)) =
-        (req_id, account_id, email_id, body_epoch)
-    else {
-        return json!({ "value": super::error_envelope("summary-invalid", "Reopen the message before choosing Summary.") });
-    };
-    let email = match core.with_mail_db(|cached| {
-        db::read_full_email(&cached.conn, Some(account_id), email_id)?.ok_or_else(|| {
-            super::error_envelope("email-gone", "That message is no longer in this mailbox.")
-        })
-    }) {
-        Ok(email) => email,
-        Err(envelope) => return json!({ "value": envelope }),
-    };
-    let mail = Mail {
-        from: email["from"].as_str(),
-        subject: email["subject"].as_str(),
-        date: email["date"].as_str(),
-        text_body: email["textBody"].as_str(),
-        plain_html_body: email["htmlBody"].as_str(),
-        body_complete: Some(email["bodyComplete"] == true),
-        body_warning: email["bodyWarning"].as_str().filter(|s| !s.is_empty()),
-    };
-    let input = match summary_input(&mail) {
-        Ok(input) => input,
-        Err(code) => {
-            let message = match code {
-                "summary-no-content" => {
-                    "No readable message body is downloaded. Use Retry download, then choose Summary again."
-                }
-                _ => "The message headers exceed this summary's request limit. Nothing was sent.",
-            };
-            return json!({ "value": super::error_envelope(code, message) });
-        }
-    };
-    let _sample_messages = input.excerpt_request();
-    let _ = validate_summary(
-        Summary {
-            main_point: "Summary input prepared.".into(),
-            bullets: vec![],
-        },
-        true,
-    );
-
-    let plan_id = core.with_state(|state| {
-        state.next_plan_id += 1;
-        format!("plan-{}", state.next_plan_id)
-    });
-    let full_available = input.full_reason.is_empty();
-    let full_calls = if full_available {
-        input.parts.len().saturating_mul(2).saturating_sub(1)
-    } else {
-        0
-    };
-    let omitted = input
-        .total_characters
-        .saturating_sub(input.excerpt_characters);
-    let reply = json!({
-        "value": {
-            "success": true,
-            "data": {
-                "reqId": req_id,
-                "accountId": account_id,
-                "emailId": email_id,
-                "bodyEpoch": body_epoch,
-                "planId": plan_id,
-                "needsReview": input.needs_review,
-                "characters": input.total_characters,
-                "warnings": input.warnings,
-                "full": {
-                    "available": full_available,
-                    "calls": full_calls,
-                    "reason": input.full_reason,
-                },
-                "excerpt": {
-                    "characters": input.excerpt_characters,
-                    "omitted": omitted,
-                }
-            }
-        }
-    });
-    core.with_state(|state| {
-        state.summary_plans.insert(
-            plan_id,
-            SummaryPlan {
-                req_id: req_id.to_owned(),
-                from_reader,
-                account_id: account_id.to_owned(),
-                email_id: email_id.to_owned(),
-                body_epoch,
-                full_available,
-                full_reason: input.full_reason.to_owned(),
-                needs_review: input.needs_review,
-            },
-        );
-    });
-    reply
-}
-
-fn handle_summarize_email<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| {
-        state.live_reads += 1;
-        let plan_id = payload["planId"].as_str().unwrap_or_default();
-        let req_id = payload["reqId"].as_str().unwrap_or_default();
-        let account_id = payload["accountId"].as_str().unwrap_or_default();
-        let email_id = payload["emailId"].as_str().unwrap_or_default();
-        let body_epoch = payload["bodyEpoch"].as_i64();
-        let Some(plan) = state.summary_plans.get(plan_id) else {
-            return json!({ "value": super::error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
-        };
-        if plan.from_reader != from_reader
-            || plan.req_id != req_id
-            || plan.account_id != account_id
-            || plan.email_id != email_id
-            || Some(plan.body_epoch) != body_epoch
-        {
-            return json!({ "value": super::error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
-        }
-        let scope = payload["scope"].as_str().unwrap_or_default();
-        let accepted = payload["accepted"] == true;
-        if !matches!(scope, "full" | "excerpt")
-            || ((plan.needs_review || scope == "excerpt") && !accepted)
-        {
-            return json!({ "value": super::error_envelope("summary-review-required", "Review the downloaded text coverage before starting this summary.") });
-        }
-        if scope == "full" && !plan.full_available {
-            return json!({ "value": super::error_envelope("summary-budget", &format!("{} Nothing was sent. Choose an excerpt instead.", plan.full_reason)) });
-        }
-        json!({ "value": super::error_envelope("ai-unconfigured", "Set up a saved AI connection first.") })
-    })
-}
-
-fn handle_cancel_summary<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| {
-        state.live_reads += 1;
-        let req_id = payload["reqId"].as_str().unwrap_or_default();
-        state
-            .summary_plans
-            .retain(|_, plan| plan.from_reader != from_reader || plan.req_id != req_id);
-    });
-    json!({ "value": { "success": true, "data": true } })
+    let data = normalize_brain_compose(&normalized["brainCompose"]);
+    json!({ "value": { "success": true, "data": data } })
 }
 
 fn handle_copy_local_link<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
@@ -3008,6 +3671,7 @@ pub(crate) fn window_boot_read(channel: &str) -> bool {
             | "morrow:configGetAutoLoadRemoteImages"
             | "morrow:configGetCompactMessageList"
             | "morrow:configGetComposeQuoteWidth"
+            | "morrow:configGetConversationViewEnabled"
             | "morrow:configGetDateFormat"
             | "morrow:configGetDefaultScheduleDelayMinutes"
             | "morrow:configGetLayoutPanes"
@@ -3019,6 +3683,7 @@ pub(crate) fn window_boot_read(channel: &str) -> bool {
             | "morrow:configGetSidebarCollapsedFolders"
             | "morrow:configGetSidebarGmailFoldersExpanded"
             | "morrow:configGetSidebarOutlookFoldersExpanded"
+            | "morrow:configGetSnoozeEffective"
             | "morrow:configGetSyncHorizonDays"
             | "morrow:configGetTimeFormat"
             | "morrow:configGetTranslateTargetLanguage"
@@ -3230,7 +3895,7 @@ fn updater_is_changelog_semver(text: &str) -> bool {
     )
 }
 
-fn new_uuid_v4() -> String {
+pub(crate) fn new_uuid_v4() -> String {
     let h = morrow_mail_engine::storage::random_hex(16);
     let variant_nibble = match h.as_bytes().get(16).copied() {
         Some(c) if c.is_ascii_hexdigit() => {
@@ -4549,11 +5214,11 @@ mod transfer_to_local_tests {
     use super::*;
     use morrow_secrets_store::SecretStore as _;
     use rusqlite::Connection;
-    use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader as StdBufReader, Read as _};
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::PathBuf;
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -8220,6 +8885,589 @@ mod transfer_to_local_tests {
         imap_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn b64url_no_pad(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TBL[((n >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TBL[(n & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn read_http_request_raw(s: &mut std::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut hdr_end = None;
+        while let Ok(n) = s.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                hdr_end = Some(pos + 4);
+                break;
+            }
+        }
+        let end = hdr_end.unwrap_or(buf.len());
+        let hdr_str = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let content_len = hdr_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < end + content_len {
+            let Ok(n) = s.read(&mut tmp) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let req_line = hdr_str.lines().next().unwrap_or("").to_owned();
+        let body =
+            String::from_utf8_lossy(&buf[end..buf.len().min(end + content_len)]).into_owned();
+        (req_line, body)
+    }
+
+    #[test]
+    fn w2_2_live_core_c7_on_demand_attachments_csv_zip_preview_and_draft_remote_sync() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+                morrow_mail_engine::transport::set_online(true);
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-w22-c7-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let csv_data = b"item,qty\napple,4";
+        let zip_data = morrow_attachment_store::zip_pack::pack_parts(
+            &[morrow_attachment_store::zip_pack::ZipPart {
+                name: "manifest.txt".to_owned(),
+                data: b"zip-ok".to_vec(),
+            }],
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+        let eml_data = b"From: sub@example.test\r\nSubject: Attached EML\r\n\r\nSub body.\r\n";
+
+        let mut effects = TestEffects::new();
+        effects
+            .secrets
+            .set_raw(
+                "g-c7",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "cid-test.apps.googleusercontent.com",
+                    "accessToken": "tok-c7",
+                    "refreshToken": "ref-c7",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                    "expiresAtMs": 9_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        morrow_mail_engine::transport::set_online(false);
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+        core.with_state(|state| {
+            state
+                .bg_accounts
+                .entry("g-c7".to_owned())
+                .or_default()
+                .paused_until_ms = u64::MAX / 2;
+        });
+
+        {
+            let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at, gmail_generation)
+                 VALUES ('g-c7', 'c7@gmail.com', 'c7@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', 'oauth2', 'gmail_api', 1000, 1);
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+                   ('g-c7', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                   ('g-c7', '[Gmail]/Drafts', 'Drafts', 'drafts', 'DRAFT');
+                 INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES ('g-c7', 'gm-c7', '[\"INBOX\"]');"
+            ).unwrap();
+            let atts = json!([
+                { "id": "p-csv", "attachmentId": "p-csv", "providerAttachmentId": "G-CSV", "filename": "c7.csv", "mimeType": "text/csv", "size": csv_data.len() },
+                { "id": "p-zip", "attachmentId": "p-zip", "providerAttachmentId": "G-ZIP", "filename": "c7.zip", "mimeType": "application/zip", "size": zip_data.len() },
+                { "id": "p-eml", "attachmentId": "p-eml", "providerAttachmentId": "G-EML", "filename": "inner.eml", "mimeType": "message/rfc822", "size": eml_data.len() }
+            ]).to_string();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, gmail_id, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-c7', 'g-c7', 'INBOX', 1, 1, 't-c7', 'Lazy C7', 'Snip', 'a@ex', '2026-12-09T01:00:00Z', 1000, 'gm-c7', 1, 1, 'Body', '<p>Body</p>', ?1, 1)",
+                [&atts],
+            ).unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let csv_b64 = b64url_no_pad(csv_data);
+        let zip_b64 = b64url_no_pad(&zip_data);
+        let eml_b64 = b64url_no_pad(eml_data);
+        let draft_posted = Arc::new(AtomicBool::new(false));
+        let draft_posted_srv = Arc::clone(&draft_posted);
+
+        let gm_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gm_listener.set_nonblocking(true).unwrap();
+        let gm_port = gm_listener.local_addr().unwrap().port();
+        let gm_srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = gm_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (req_line, _) = read_http_request_raw(&mut s);
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if req_line.starts_with("POST ") && target.ends_with("/drafts")
+                {
+                    draft_posted_srv.store(true, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        json!({ "id": "gd-1", "message": { "id": "gm-d-1", "threadId": "td-1" } })
+                            .to_string(),
+                    )
+                } else if target.contains("/attachments/G-CSV") {
+                    (
+                        "200 OK",
+                        json!({ "data": csv_b64, "size": csv_data.len() }).to_string(),
+                    )
+                } else if target.contains("/attachments/G-ZIP") {
+                    (
+                        "200 OK",
+                        json!({ "data": zip_b64, "size": zip_data.len() }).to_string(),
+                    )
+                } else if target.contains("/attachments/G-EML") {
+                    (
+                        "200 OK",
+                        json!({ "data": eml_b64, "size": eml_data.len() }).to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        morrow_mail_engine::transport::set_online(true);
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": gm_port, "nowMs": 60_000 }).to_string(),
+        );
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-test.apps.googleusercontent.com", "client_secret": "csec-test" } }).to_string(),
+        );
+
+        // 1. On-demand CSV & ZIP preview + attachment_bytes cache hit when later offline!
+        let p_csv = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:previewAttachmentData",
+                "payload": { "accountId": "g-c7", "emailId": "m-c7", "attachmentId": "p-csv" }
+            }),
+        );
+        assert_eq!(p_csv["value"]["data"]["type"], "csv", "{p_csv}");
+        assert_eq!(p_csv["value"]["data"]["rows"][1], json!(["apple", "4"]));
+
+        let p_zip = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:previewAttachmentData",
+                "payload": { "accountId": "g-c7", "emailId": "m-c7", "attachmentId": "p-zip" }
+            }),
+        );
+        assert_eq!(
+            p_zip["value"]["data"]["entries"][0]["name"], "manifest.txt",
+            "{p_zip}"
+        );
+
+        let dl_dir = std::env::temp_dir().join(format!("morrow-w22-dl-{unique}"));
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let dl_zip = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:downloadAttachmentsZip",
+                "payload": { "accountId": "g-c7", "emailId": "m-c7", "directory": dl_dir, "filename": "bundle.zip" }
+            }),
+        );
+        assert_eq!(dl_zip["value"]["success"], true, "{dl_zip}");
+        assert!(dl_dir.join("bundle.zip").exists());
+
+        // Reader EML preview triggers C7 fetch when Reader seed matches, blocks mismatched emailId!
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "reader:open", "payload": { "accountId": "g-c7", "messageId": "m-c7" } }),
+        );
+        let r_eml = core.reply(
+            Window::Reader,
+            &json!({
+                "channel": "mail:previewAttachedMessage",
+                "payload": { "accountId": "g-c7", "emailId": "m-c7", "attachmentId": "p-eml" }
+            }),
+        );
+        assert_eq!(r_eml["value"]["data"]["subject"], "Attached EML", "{r_eml}");
+
+        // 2. mail:upsertDraft online syncs remotely and returns remoteSaved=true!
+        let up = core.reply(
+            Window::Compose,
+            &json!({
+                "channel": "mail:upsertDraft",
+                "payload": {
+                    "accountId": "g-c7",
+                    "to": ["r@example.com"],
+                    "subject": "Draft Remote Sync",
+                    "textBody": "Hello draft"
+                }
+            }),
+        );
+        assert_eq!(up["value"]["success"], true, "{up}");
+        assert_eq!(up["value"]["data"]["remoteSaved"], true, "{up}");
+        assert!(draft_posted.load(Ordering::SeqCst));
+
+        stop.store(true, Ordering::SeqCst);
+        gm_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dl_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_2_live_core_unsubscribe_dkim_verify_confirmed_false_downgrade_and_reader_grant_rules() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+                morrow_mail_engine::transport::set_online(true);
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-w22-unsub-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut effects = TestEffects::new();
+        effects
+            .secrets
+            .set_raw(
+                "g-u1",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "cid-test.apps.googleusercontent.com",
+                    "accessToken": "tok-u1",
+                    "refreshToken": "ref-u1",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic",
+                    "expiresAtMs": 9_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        morrow_mail_engine::transport::set_online(false);
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+        core.with_state(|state| {
+            state
+                .bg_accounts
+                .entry("g-u1".to_owned())
+                .or_default()
+                .paused_until_ms = u64::MAX / 2;
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_dkim = Arc::clone(&stop);
+        let dkim_hits = Arc::new(AtomicUsize::new(0));
+        let dkim_hits_srv = Arc::clone(&dkim_hits);
+        let dkim_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        dkim_listener.set_nonblocking(true).unwrap();
+        let dkim_port = dkim_listener.local_addr().unwrap().port();
+        let dkim_srv = std::thread::spawn(move || {
+            while !stop_dkim.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = dkim_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = read_http_request_raw(&mut s);
+                dkim_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"valid":true}"#;
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let stop_unsub = Arc::new(AtomicBool::new(false));
+        let stop_unsub_srv = Arc::clone(&stop_unsub);
+        let unsub_posts = Arc::new(AtomicUsize::new(0));
+        let unsub_posts_srv = Arc::clone(&unsub_posts);
+        let unsub_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        unsub_listener.set_nonblocking(true).unwrap();
+        let unsub_port = unsub_listener.local_addr().unwrap().port();
+        let unsub_srv = std::thread::spawn(move || {
+            while !stop_unsub_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = unsub_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (req_line, req_body) = read_http_request_raw(&mut s);
+                if req_line.starts_with("POST ") && req_body == "List-Unsubscribe=One-Click" {
+                    unsub_posts_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+
+        let unsub_url = format!("http://127.0.0.1:{unsub_port}/unsub?tok=1");
+        let raw_body = "Unsub body\r\n";
+        let bh_b64 = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(raw_body.as_bytes());
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in d.chunks(3) {
+                let n = (u32::from(c[0]) << 16)
+                    | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                    | u32::from(*c.get(2).unwrap_or(&0));
+                out.push(TBL[((n >> 18) & 63) as usize] as char);
+                out.push(TBL[((n >> 12) & 63) as usize] as char);
+                out.push(if c.len() > 1 {
+                    TBL[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if c.len() > 2 {
+                    TBL[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let raw_mime = format!(
+            "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; s=sel1; h=from:list-unsubscribe:list-unsubscribe-post; bh={bh_b64}; b=c2ln\r\n\
+             From: News <news@example.com>\r\n\
+             List-Unsubscribe: <{unsub_url}>, <mailto:leave@example.com>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             \r\n\
+             {raw_body}"
+        );
+        let raw_b64 = b64url_no_pad(raw_mime.as_bytes());
+
+        let stop_gm = Arc::new(AtomicBool::new(false));
+        let stop_gm_srv = Arc::clone(&stop_gm);
+        let raw_fetches = Arc::new(AtomicUsize::new(0));
+        let raw_fetches_srv = Arc::clone(&raw_fetches);
+        let gm_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gm_listener.set_nonblocking(true).unwrap();
+        let gm_port = gm_listener.local_addr().unwrap().port();
+        let gm_srv = std::thread::spawn(move || {
+            while !stop_gm_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = gm_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (req_line, _) = read_http_request_raw(&mut s);
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if target.contains("format=raw") {
+                    raw_fetches_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        json!({ "id": "gm-u1", "raw": raw_b64 }).to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        {
+            let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at, gmail_generation)
+                 VALUES ('g-u1', 'me@gmail.com', 'me@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', 'oauth2', 'gmail_api', 1000, 1);
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES ('g-u1', 'INBOX', 'Inbox', 'inbox', 'INBOX');"
+            ).unwrap();
+            let lu_one =
+                json!({ "urls": [&unsub_url, "mailto:leave@example.com"], "oneClick": true })
+                    .to_string();
+            let lu_downgrade = json!({ "urls": ["https://8.8.8.8/unsub", "mailto:leave@example.com"], "oneClick": true }).to_string();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, gmail_id, has_body, body_complete, text_body, list_unsubscribe_json)
+                 VALUES ('m-u1', 'g-u1', 'INBOX', 1, 1, 't-u1', 'Unsub', 'S', 'News <news@example.com>', '2026-12-09T01:00:00Z', 1000, 'gm-u1', 1, 1, 'B', ?1)",
+                [&lu_one],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, gmail_id, has_body, body_complete, text_body, list_unsubscribe_json)
+                 VALUES ('m-u2', 'g-u1', 'INBOX', 2, 1, 't-u2', 'Downgrade', 'S', 'News <news@example.com>', '2026-12-09T02:00:00Z', 2000, 'gm-u2', 1, 1, 'B', ?1)",
+                [&lu_downgrade],
+            ).unwrap();
+        }
+
+        morrow_mail_engine::transport::set_online(true);
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": gm_port, "dkimVerifyPort": dkim_port, "nowMs": 60_000 })
+                .to_string(),
+        );
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-test.apps.googleusercontent.com", "client_secret": "csec-test" } }).to_string(),
+        );
+
+        // 1. confirmed: false skips raw MIME fetch & HTTP POST.
+        let gate = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:unsubscribe",
+                "payload": { "accountId": "g-u1", "emailId": "m-u1", "confirmed": false }
+            }),
+        );
+        assert_eq!(gate["value"]["data"]["status"], "cancelled", "{gate}");
+        assert_eq!(raw_fetches.load(Ordering::SeqCst), 0);
+
+        // 2. Reader scope blocks mismatched email, permits bound seed w/ full raw + DKIM + POST.
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "reader:open", "payload": { "accountId": "g-u1", "messageId": "m-u1" } }),
+        );
+        let reader_bad = core.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:unsubscribe", "payload": { "accountId": "g-u1", "emailId": "m-u2" } }),
+        );
+        assert_eq!(
+            reader_bad["value"]["error"]["code"], "invalid",
+            "{reader_bad}"
+        );
+
+        let reader_ok = core.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:unsubscribe", "payload": { "accountId": "g-u1", "emailId": "m-u1" } }),
+        );
+        assert_eq!(
+            reader_ok["value"]["data"]["status"], "requested",
+            "{reader_ok}"
+        );
+        assert_eq!(raw_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(dkim_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(unsub_posts.load(Ordering::SeqCst), 1);
+
+        // 3. Without dkimVerifyPort, LiveCore fails closed from POST and auto-downgrades safely to mailto draft!
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": gm_port, "nowMs": 60_000 }).to_string(),
+        );
+        let degraded = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:unsubscribe", "payload": { "accountId": "g-u1", "emailId": "m-u2" } }),
+        );
+        assert_eq!(degraded["value"]["data"]["status"], "draft", "{degraded}");
+        assert!(degraded["value"]["data"]["fallbackReason"].is_string());
+
+        // 4. Window::Reader mail:grantRules checks seed["accountId"] strictly!
+        let bad_grant = core.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:grantRules", "payload": { "accountId": "other-acct" } }),
+        );
+        assert_eq!(
+            bad_grant["value"]["error"]["code"], "invalid",
+            "{bad_grant}"
+        );
+        let bad_dual_grant = core.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:grantRules", "payload": { "accountId": "g-u1", "id": "other-acct" } }),
+        );
+        assert_eq!(
+            bad_dual_grant["value"]["error"]["code"], "invalid",
+            "{bad_dual_grant}"
+        );
+        let grant_ok = core.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:grantRules", "payload": { "accountId": "g-u1" } }),
+        );
+        assert_ne!(
+            grant_ok.get("error").and_then(Value::as_str),
+            Some("Unsupported channel"),
+            "{grant_ok}"
+        );
+
+        // 5. ADR lock: transferToLocal & crossMailboxCopy remain blocked on Window::Reader.
+        assert_eq!(
+            core.reply(
+                Window::Reader,
+                &json!({ "channel": "mail:transferToLocal", "payload": {} })
+            )["error"],
+            "Unsupported channel"
+        );
+        assert_eq!(
+            core.reply(Window::Reader, &json!({ "channel": "mail:crossMailboxCopy", "payload": { "action": "destinations" } }))["value"]["error"]["code"],
+            "invalid"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        stop_unsub.store(true, Ordering::SeqCst);
+        stop_gm.store(true, Ordering::SeqCst);
+        dkim_srv.join().unwrap();
+        unsub_srv.join().unwrap();
+        gm_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -8664,7 +9912,7 @@ mod w3_s4_tests {
 
     #[test]
     fn w3_s4_imap_idle_oauth2_auth_failed_caps_refresh_retry_at_once() {
-        use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
+        use std::io::{BufRead as _, BufReader as StdBufReader, Read as _};
         use std::sync::atomic::AtomicUsize;
 
         let _env_guard = super::transfer_to_local_tests::ENV_LOCK

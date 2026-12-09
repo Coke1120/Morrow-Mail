@@ -5,9 +5,9 @@ use crate::identity;
 use crate::storage::{
     append_morrowj1_record, fail, folder_by_well_known, get_account, get_message,
     insert_message_row, json_string_array, list_accounts, load_settings, map_message_row,
-    message_select_sql, now_iso, now_ms, ok, open_local_ro, open_mail_rw, profile_dir, random_hex,
-    rfc_message_id, sha256_hex, strip_html_plain, AccountRow, MessageRow, ATTACHMENT_CAP,
-    LOCAL_ACCOUNT_ID,
+    message_select_sql, now_iso, now_ms, ok, open_local_ro, open_mail_rw, parse_timestamp_ms,
+    profile_dir, random_hex, rfc_message_id, sha256_hex, strip_html_plain, table_exists,
+    AccountRow, MessageRow, ATTACHMENT_CAP, LOCAL_ACCOUNT_ID,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_rules::confirmed_writes::MutationState;
@@ -740,7 +740,7 @@ fn mailbox_label(account: Option<&AccountRow>) -> String {
     )
 }
 
-fn normalize_message_id(raw: Option<&Value>) -> Option<String> {
+pub(crate) fn normalize_message_id(raw: Option<&Value>) -> Option<String> {
     let s = raw.and_then(Value::as_str)?.trim();
     if s.is_empty() || s.len() > 512 || s.contains(['\r', '\n', '\0']) {
         return None;
@@ -764,8 +764,12 @@ pub fn handle_sent_followups(host: &mut dyn SpokeHost, payload: &Value) -> Value
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let now = now_ms();
     match action {
-        "list" => ok(Value::Array(query_sent_followups(&conn, now))),
+        "list" => {
+            reconcile_replied_sent_followups(&conn, now);
+            ok(Value::Array(query_sent_followups(&conn, now)))
+        }
         "overview" => {
+            reconcile_replied_sent_followups(&conn, now);
             let accounts: Vec<Value> = list_accounts(&conn)
                 .into_iter()
                 .filter(|a| a.auth_error.as_deref().is_none_or(str::is_empty))
@@ -839,16 +843,19 @@ fn handle_account_followup_action(
             .unwrap_or("");
         let target_row = get_message(conn, target_id)
             .filter(|m| m.account_id == account.id && m.body_complete == 1);
-        if cleared_at < now - RECEIPT_AGE_MS
-            || Some(cleared_at) != expected_cleared
-            || target_row.is_none()
-        {
+        let Some(target_row) = target_row
+            .filter(|_| cleared_at >= now - RECEIPT_AGE_MS && Some(cleared_at) == expected_cleared)
+        else {
             return fail(
                 "sent_followup",
                 "The exact reply is unavailable in this mailbox cache.",
             );
-        }
-        return ok(json!({ "accountId": account.id, "emailId": target_id }));
+        };
+        return ok(json!({
+            "accountId": account.id,
+            "emailId": target_id,
+            "email": followup_open_email(&target_row),
+        }));
     }
 
     if action == "inspect" {
@@ -932,14 +939,29 @@ fn handle_account_followup_action(
                 "accountId": account.id,
                 "emailId": row.id,
                 "folderId": row.folder_path,
+                "email": followup_open_email(&row),
             }))
         }
         "dismiss" => {
-            if saved.is_some() {
-                let _ = conn.execute(
-                    "DELETE FROM sent_followups WHERE account_id = ?1 AND rfc_id = ?2",
-                    params![account.id, rfc_id],
-                );
+            if let Some((_, source_json)) = saved {
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM sent_followups WHERE account_id = ?1 AND rfc_id = ?2",
+                        params![account.id, rfc_id],
+                    )
+                    .unwrap_or(0);
+                if deleted > 0 {
+                    let src: Value = serde_json::from_str(&source_json).unwrap_or_default();
+                    let subject = followup_source_subject(conn, &src, None);
+                    record_followup_history(
+                        conn,
+                        &account.id,
+                        &rfc_id,
+                        now,
+                        &subject,
+                        &json!({ "identity": [], "clearedBy": "dismiss" }),
+                    );
+                }
             }
             ok(json!(true))
         }
@@ -1015,6 +1037,24 @@ fn single_recipient(row: &MessageRow) -> Option<String> {
     }
 }
 
+fn followup_open_email(row: &MessageRow) -> Value {
+    json!({
+        "id": row.id,
+        "accountId": row.account_id,
+        "folderId": row.folder_path,
+        "subject": row.subject,
+        "from": row.from_addr,
+        "fromAddress": row.from_address,
+        "fromDisplayName": row.from_display_name,
+        "to": crate::storage::json_string_array(&row.to_json),
+        "cc": crate::storage::json_string_array(&row.cc_json),
+        "date": row.date_iso,
+        "textBody": row.text_body,
+        "htmlBody": row.html_body,
+        "bodyComplete": true,
+    })
+}
+
 fn handle_personal_followup(
     conn: &Connection,
     account: &AccountRow,
@@ -1066,17 +1106,21 @@ fn handle_personal_followup(
     }
     match action {
         "openPersonal" => {
-            if saved.is_none()
-                || row.as_ref().is_none_or(|m| {
-                    m.body_complete != 1 || m.body_warning.as_deref().is_some_and(|w| !w.is_empty())
-                })
-            {
+            let Some(target_row) = row.as_ref().filter(|m| {
+                saved.is_some()
+                    && m.body_complete == 1
+                    && m.body_warning.as_deref().is_none_or(str::is_empty)
+            }) else {
                 return fail(
                     "sent_followup",
                     "The complete original is unavailable in this mailbox cache.",
                 );
-            }
-            ok(json!({ "accountId": account.id, "emailId": email_id }))
+            };
+            ok(json!({
+                "accountId": account.id,
+                "emailId": email_id,
+                "email": followup_open_email(target_row),
+            }))
         }
         "completePersonal" => {
             if saved.is_none() {
@@ -1146,6 +1190,187 @@ fn handle_personal_followup(
             ok(json!(true))
         }
         _ => fail("sent_followup", "Unsupported personal follow-up action."),
+    }
+}
+
+fn followup_source_subject(conn: &Connection, src: &Value, reply: Option<&MessageRow>) -> String {
+    src.get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| get_message(conn, id))
+        .map(|m| m.subject)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            src.get("subject")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            reply
+                .map(|r| r.subject.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "(No subject)".to_owned())
+}
+
+fn record_followup_history(
+    conn: &Connection,
+    account_id: &str,
+    rfc_id: &str,
+    cleared_at: i64,
+    subject: &str,
+    reply_json: &Value,
+) {
+    if !table_exists(conn, "sent_followup_history") {
+        return;
+    }
+    let subject_text = if subject.trim().is_empty() {
+        "(No subject)"
+    } else {
+        subject
+    };
+    let reply_raw = serde_json::to_string(reply_json).unwrap_or_else(|_| "{}".to_owned());
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO sent_followup_history (account_id, rfc_id, cleared_at, subject, reply_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![account_id, rfc_id, cleared_at, subject_text, reply_raw],
+    );
+}
+
+fn non_reply_folders(conn: &Connection, account_id: &str) -> HashSet<String> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT path FROM folders
+         WHERE account_id = ?1
+           AND LOWER(COALESCE(well_known, '')) IN ('sentitems', 'sent', 'drafts', 'deleteditems', 'trash', 'junkemail', 'junk', 'spam')",
+    ) else {
+        return HashSet::new();
+    };
+    let Ok(rows) = stmt.query_map([account_id], |r| r.get::<_, String>(0)) else {
+        return HashSet::new();
+    };
+    rows.flatten().collect()
+}
+
+fn find_confirmed_reply_for_followup(
+    conn: &Connection,
+    account_id: &str,
+    rfc_id: &str,
+    source_raw: &str,
+) -> Option<(String, MessageRow, String)> {
+    let account = get_account(conn, account_id)?;
+    let own_email = crate::address(&account.email);
+    let src: Value = serde_json::from_str(source_raw).unwrap_or_default();
+    let orig_id = src.get("id").and_then(Value::as_str).unwrap_or("");
+    let orig_msg = if orig_id.is_empty() {
+        None
+    } else {
+        get_message(conn, orig_id)
+    };
+    let recipient = src
+        .get("recipient")
+        .and_then(Value::as_str)
+        .map(crate::address)
+        .unwrap_or_default();
+    if recipient.is_empty() || recipient == own_email {
+        return None;
+    }
+    let sent_ms = src.get("sentAt").and_then(parse_timestamp_ms).or_else(|| {
+        orig_msg
+            .as_ref()
+            .and_then(|m| parse_timestamp_ms(&json!(m.date_iso)))
+    })?;
+    let sent_floor = (sent_ms / 1000) * 1000;
+    let excluded = non_reply_folders(conn, account_id);
+
+    let sql = format!(
+        "{} WHERE account_id = ?1 AND is_draft = 0 AND LOWER(TRIM(COALESCE(in_reply_to, ''))) = LOWER(TRIM(?2))
+         ORDER BY body_complete DESC, date_iso ASC, id ASC",
+        message_select_sql(conn)
+    );
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let rows = stmt
+        .query_map(params![account_id, rfc_id], map_message_row)
+        .ok()?;
+    for row in rows.flatten() {
+        if row.id == orig_id || excluded.contains(&row.folder_path) {
+            continue;
+        }
+        if row
+            .dsn_redraft_json
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        let Some(reply_norm_irt) =
+            normalize_message_id(row.in_reply_to.as_deref().map(|s| json!(s)).as_ref())
+        else {
+            continue;
+        };
+        if !reply_norm_irt.eq_ignore_ascii_case(rfc_id) {
+            continue;
+        }
+        let reply_from = crate::address(if !row.from_address.is_empty() {
+            &row.from_address
+        } else {
+            &row.from_addr
+        });
+        if reply_from.is_empty() || reply_from != recipient {
+            continue;
+        }
+        let Some(reply_ms) = parse_timestamp_ms(&json!(row.date_iso)) else {
+            continue;
+        };
+        if reply_ms < sent_floor {
+            continue;
+        }
+        let subject = followup_source_subject(conn, &src, Some(&row));
+        return Some((subject, row, reply_from));
+    }
+    None
+}
+
+fn reconcile_replied_sent_followups(conn: &Connection, now: i64) {
+    let Ok(mut stmt) = conn.prepare("SELECT account_id, rfc_id, source_json FROM sent_followups")
+    else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) else {
+        return;
+    };
+    let entries: Vec<(String, String, String)> = rows.flatten().collect();
+    drop(stmt);
+    for (account_id, rfc_id, source_raw) in entries {
+        if let Some((subject, reply_row, reply_from)) =
+            find_confirmed_reply_for_followup(conn, &account_id, &rfc_id, &source_raw)
+        {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM sent_followups WHERE account_id = ?1 AND rfc_id = ?2",
+                    params![account_id, rfc_id],
+                )
+                .unwrap_or(0);
+            if deleted > 0 {
+                record_followup_history(
+                    conn,
+                    &account_id,
+                    &rfc_id,
+                    now,
+                    &subject,
+                    &json!({
+                        "identity": [reply_row.id, reply_row.folder_path, reply_row.uid, reply_row.uid_validity],
+                        "from": reply_from,
+                        "date": reply_row.date_iso,
+                        "clearedBy": "reply",
+                    }),
+                );
+            }
+        }
     }
 }
 
@@ -1276,4 +1501,224 @@ fn query_followup_history(conn: &Connection, min_cleared: i64) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morrow_ipc_dispatcher::Window;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempProfile(PathBuf);
+    impl TempProfile {
+        fn new(label: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-compose-followups-{}-{}-{n}",
+                std::process::id(),
+                label
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct FollowupHost(PathBuf);
+    impl SpokeHost for FollowupHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.0)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    fn seed_followup_db(dir: &Path, include_history_table: bool) -> Connection {
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT, disposition_json TEXT, gmail_id TEXT);
+             CREATE TABLE sent_followups (account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, due_at INTEGER NOT NULL, source_json TEXT NOT NULL, PRIMARY KEY (account_id, rfc_id));
+             CREATE TABLE personal_followups (account_id TEXT NOT NULL, message_id TEXT NOT NULL, due_at INTEGER NOT NULL, label TEXT NOT NULL, source_json TEXT NOT NULL, PRIMARY KEY (account_id, message_id));
+             INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name)
+             VALUES ('acct-1', 'owner@example.test', 'owner@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 587, 1, 1000, 'Owner');
+             INSERT INTO folders (account_id, path, name, well_known)
+             VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox'), ('acct-1', 'Sent', 'Sent', 'sentitems');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, text_body, body_complete)
+             VALUES ('sent-1', 'acct-1', 'Sent', 10, 1, 'thr-1', '<orig-1@example.test>', 'Contract Review', 'owner@example.test', 'owner@example.test', '[\"bob@example.test\"]', '2026-01-01T10:00:00Z', 1000, 'Please review.', 1),
+                    ('sent-2', 'acct-1', 'Sent', 11, 1, 'thr-2', '<orig-2@example.test>', 'Budget Draft', 'owner@example.test', 'owner@example.test', '[\"carol@example.test\"]', '2026-01-01T11:00:00Z', 1100, 'Budget attached.', 1);",
+        )
+        .unwrap();
+        if include_history_table {
+            conn.execute_batch(
+                "CREATE TABLE sent_followup_history (account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, cleared_at INTEGER NOT NULL, subject TEXT NOT NULL, reply_json TEXT NOT NULL, PRIMARY KEY (account_id, rfc_id));",
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn sent_followup_reply_clear_and_dismiss_populate_history_safely() {
+        let profile = TempProfile::new("history");
+        let conn = seed_followup_db(&profile.0, true);
+        let mut host = FollowupHost(profile.0.clone());
+        let future = now_ms() + 300_000;
+
+        for (email_id, msg_id) in [
+            ("sent-1", "<orig-1@example.test>"),
+            ("sent-2", "<orig-2@example.test>"),
+        ] {
+            let saved = handle_sent_followups(
+                &mut host,
+                &json!({
+                    "action": "save",
+                    "accountId": "acct-1",
+                    "emailId": email_id,
+                    "messageId": msg_id,
+                    "dueAt": future,
+                    "expectedDueAt": null,
+                }),
+            );
+            assert_eq!(saved["value"]["success"], true, "{saved}");
+        }
+
+        // Unrelated / invalid replies (wrong sender, draft, DSN report, earlier date) must NOT clear sent-1.
+        conn.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, text_body, is_draft, body_complete, dsn_redraft_json)
+             VALUES
+               ('bad-sender', 'acct-1', 'INBOX', 20, 1, 'thr-1', '<r1@example.test>', '<orig-1@example.test>', 'Re: Contract Review', 'mallory@example.test', 'mallory@example.test', '[\"owner@example.test\"]', '2026-01-02T10:00:00Z', 2000, 'Spoof', 0, 1, NULL),
+               ('draft-reply', 'acct-1', 'INBOX', 21, 1, 'thr-1', '<r2@example.test>', '<orig-1@example.test>', 'Re: Contract Review', 'bob@example.test', 'bob@example.test', '[\"owner@example.test\"]', '2026-01-02T10:00:00Z', 2001, 'Draft', 1, 1, NULL),
+               ('dsn-reply', 'acct-1', 'INBOX', 22, 1, 'thr-1', '<r3@example.test>', '<orig-1@example.test>', 'Bounce', 'bob@example.test', 'bob@example.test', '[\"owner@example.test\"]', '2026-01-02T10:00:00Z', 2002, 'Bounce', 0, 1, '{\"kind\":\"report\"}'),
+               ('early-reply', 'acct-1', 'INBOX', 23, 1, 'thr-1', '<r4@example.test>', '<orig-1@example.test>', 'Re: Contract Review', 'bob@example.test', 'bob@example.test', '[\"owner@example.test\"]', '2025-12-31T00:00:00Z', 500, 'Too early', 0, 1, NULL);",
+        )
+        .unwrap();
+
+        let before = handle_sent_followups(&mut host, &json!({ "action": "overview" }));
+        assert_eq!(before["value"]["data"]["sent"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            before["value"]["data"]["history"].as_array().unwrap().len(),
+            0
+        );
+
+        // Confirmed reply from bob@example.test after send clears sent-1 and populates sent_followup_history.
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, text_body, is_draft, body_complete)
+             VALUES ('good-reply', 'acct-1', 'INBOX', 24, 1, 'thr-1', '<r5@example.test>', '<orig-1@example.test>', 'Re: Contract Review', 'Bob <bob@example.test>', 'bob@example.test', '[\"owner@example.test\"]', '2026-01-02T12:00:00Z', 3000, 'Approved.', 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        let after_reply = handle_sent_followups(&mut host, &json!({ "action": "overview" }));
+        let sent_rows = after_reply["value"]["data"]["sent"].as_array().unwrap();
+        assert_eq!(sent_rows.len(), 1);
+        assert_eq!(sent_rows[0]["messageId"], "<orig-2@example.test>");
+
+        let hist_rows = after_reply["value"]["data"]["history"].as_array().unwrap();
+        assert_eq!(hist_rows.len(), 1);
+        assert_eq!(hist_rows[0]["messageId"], "<orig-1@example.test>");
+        assert_eq!(hist_rows[0]["subject"], "Contract Review");
+        assert_eq!(hist_rows[0]["canOpen"], true);
+        let cleared_at = hist_rows[0]["clearedAt"].as_i64().unwrap();
+
+        let receipt = handle_sent_followups(
+            &mut host,
+            &json!({
+                "action": "openReceipt",
+                "accountId": "acct-1",
+                "messageId": "<orig-1@example.test>",
+                "expectedClearedAt": cleared_at,
+            }),
+        );
+        assert_eq!(receipt["value"]["success"], true, "{receipt}");
+        assert_eq!(receipt["value"]["data"]["email"]["id"], "good-reply");
+        assert_eq!(receipt["value"]["data"]["email"]["textBody"], "Approved.");
+
+        // Manual dismiss on sent-2 also deletes sent_followups and records sent_followup_history.
+        let dismissed = handle_sent_followups(
+            &mut host,
+            &json!({
+                "action": "dismiss",
+                "accountId": "acct-1",
+                "messageId": "<orig-2@example.test>",
+                "expectedDueAt": future,
+            }),
+        );
+        assert_eq!(dismissed["value"]["success"], true, "{dismissed}");
+
+        let after_dismiss = handle_sent_followups(&mut host, &json!({ "action": "overview" }));
+        assert_eq!(
+            after_dismiss["value"]["data"]["sent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let hist_after = after_dismiss["value"]["data"]["history"]
+            .as_array()
+            .unwrap();
+        assert_eq!(hist_after.len(), 2);
+        let dismissed_row = hist_after
+            .iter()
+            .find(|r| r["messageId"] == "<orig-2@example.test>")
+            .unwrap();
+        assert_eq!(dismissed_row["subject"], "Budget Draft");
+        assert_eq!(dismissed_row["canOpen"], false);
+    }
+
+    #[test]
+    fn sent_followup_dismiss_is_safe_when_history_table_is_absent() {
+        let profile = TempProfile::new("no-hist-table");
+        let _conn = seed_followup_db(&profile.0, false);
+        let mut host = FollowupHost(profile.0.clone());
+        let future = now_ms() + 300_000;
+
+        let saved = handle_sent_followups(
+            &mut host,
+            &json!({
+                "action": "save",
+                "accountId": "acct-1",
+                "emailId": "sent-1",
+                "messageId": "<orig-1@example.test>",
+                "dueAt": future,
+                "expectedDueAt": null,
+            }),
+        );
+        assert_eq!(saved["value"]["success"], true, "{saved}");
+
+        let dismissed = handle_sent_followups(
+            &mut host,
+            &json!({
+                "action": "dismiss",
+                "accountId": "acct-1",
+                "messageId": "<orig-1@example.test>",
+                "expectedDueAt": future,
+            }),
+        );
+        assert_eq!(dismissed["value"]["success"], true, "{dismissed}");
+    }
 }

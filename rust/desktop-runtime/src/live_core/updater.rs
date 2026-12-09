@@ -339,6 +339,17 @@ impl LiveUpdater {
         })
     }
 
+    pub fn manual_live(&mut self, open_result: Result<(), String>) -> Value {
+        self.manual_required = true;
+        self.manual_available = true;
+        self.error = open_result.err();
+        let snap = self.snapshot();
+        json!({
+            "value": snap,
+            "updateState": snap,
+        })
+    }
+
     pub fn install(&mut self) -> Value {
         if let Err(err) = quiescence::begin_prepare(self.gate_closed, 0.0, Some(30_000.0)) {
             return json!({ "error": err.to_string() });

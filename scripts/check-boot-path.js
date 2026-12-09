@@ -61,6 +61,7 @@ const syntax = [
   "renderer/mail-html-sanitizer.js",
   "renderer/compose-format.js",
   "renderer/compose-recipient-paste.js",
+  "renderer/compose-recipient-move.js",
   "renderer/mail-templates.js",
   "renderer/compose-selection-format.js",
   "renderer/pdf-preview.js",
@@ -622,8 +623,12 @@ const readerShortcutSrc = functionSource(appJs, "onMailShortcut");
 assert.ok(!/if\s*\(\s*isReaderWindow\(\)\s*\)\s*return\s*;/.test(readerShortcutSrc));
 assert.ok(readerShortcutSrc.includes("readerWindowShortcut(action)"));
 assert.ok(functionSource(appJs, "bootReaderWindow").includes('api.on("mail:translate:event"'));
-assert.ok(functionSource(appJs, "bootReaderWindow").includes("loadSnoozed"));
-assert.ok(functionSource(appJs, "bootReaderWindow").includes("loadProviderFolders"));
+assert.ok(functionSource(appJs, "bootReaderWindow").includes("loadReaderPrefs"));
+assert.ok(functionSource(appJs, "bootReaderWindow").includes("loadReaderAccounts"));
+assert.ok(!functionSource(appJs, "bootReaderWindow").includes("loadShellPrefs"));
+assert.ok(!functionSource(appJs, "bootReaderWindow").includes("loadLocalFolders"));
+assert.ok(!functionSource(appJs, "bootReaderWindow").includes("loadSnoozed"));
+assert.ok(!functionSource(appJs, "bootReaderWindow").includes("loadProviderFolders"));
 const readerCss = css.slice(css.indexOf('html[data-window="reader"] #reader'));
 assert.ok(readerCss.startsWith('html[data-window="reader"] #reader'));
 assert.ok(readerCss.slice(0, 280).includes("border-radius: 0"));
@@ -635,7 +640,7 @@ assert.ok(html.includes('aria-label="Settings sections"'));
 assert.ok(html.includes('id="product-name"') && html.includes('class="product-name"') && html.includes(">Morrow Mail</p>"));
 const aboutSummary = html.match(/id="about-summary">([^<]+)</);
 assert.ok(aboutSummary, "About dialog needs a product summary");
-assert.match(aboutSummary[1], /open-source Electron mail client/);
+assert.match(aboutSummary[1], /open-source desktop mail client/);
 assert.match(aboutSummary[1], /IMAP or OAuth/);
 assert.match(aboutSummary[1], /GitHub Releases/);
 assert.match(aboutSummary[1], /Apache License 2\.0/);
@@ -1662,7 +1667,7 @@ assert.ok(!html.includes('id="updates"') && !html.includes('id="update-check"'))
 assert.ok(html.includes('id="rail-about"') && html.includes('id="about-update-install"') && html.includes('id="update-attention"'));
 assert.ok(html.includes('id="rail-folders"') && html.includes('id="provider-panel"'));
 assert.ok(html.includes("Check for updates") && html.includes("Restart and install"));
-assert.ok(html.includes('id="settings"') && html.includes('id="prefs"') && html.includes("AI Setup"));
+assert.ok(html.includes('id="settings"') && html.includes('id="prefs"') && html.includes("Settings → AI"));
 assert.ok(css.includes("#about-version") && css.includes("#prefs") && css.includes("#settings-status") && css.includes(".update-attention"));
 
 const timing = loadFunctions(appJs, ["snoozeUntil", "scheduleAt"]);
@@ -2085,7 +2090,8 @@ assert.ok(functionSource(appJs, "requestReplySuggestions").includes("loadSuggest
 assert.ok(functionSource(appJs, "loadSuggestions").includes("aiDraftWrite:replySuggestions"));
 assert.ok(appJs.includes("No reply suggestions."));
 assert.ok(appJs.includes("Load remote content") && appJs.includes("remote-gate"));
-assert.ok(html.includes('id="compose-cc"') && html.includes('id="compose-bcc"') && html.includes('class="compose-fields"'));
+assert.ok(html.includes('id="compose-cc"') && html.includes('id="compose-bcc"') && html.includes('id="compose-to-entry"') && html.includes('class="compose-fields"'));
+assert.ok(!html.includes('id="compose-recipient-paste-open"') && !html.includes('id="compose-recipient-move-open"') && !html.includes('id="compose-recipient-move"'));
 assert.ok(css.includes(".icon-btn") && css.includes(".remote-gate") && css.includes(".compose-fields") && css.includes(".field-row"));
 assert.ok(appJs.includes("inReplyTo") && appJs.includes("threadId"));
 for (const channel of ["mail:reply", "mail:forward"]) {
@@ -2305,7 +2311,7 @@ assert.strictEqual(brainUi.brainRowText({ label: "Tone", value: "Warm" }), "Tone
 assert.strictEqual(brainUi.brainRowText({ value: "Short" }), "Short");
 assert.strictEqual(brainUi.brainRowText(null), "");
 assert.strictEqual(brainUi.brainMessage(null).text, "");
-assert.strictEqual(brainUi.brainMessage({ accepted: false }).text, "Needs an AI key. Open Morrow Mail → AI Setup.");
+assert.strictEqual(brainUi.brainMessage({ accepted: false }).text, "Needs an AI key. Open Settings → AI.");
 assert.strictEqual(brainUi.brainMessage({ accepted: false }).error, true);
 assert.strictEqual(brainUi.brainMessage({ fixing: true }).text, "Fixing…");
 assert.deepStrictEqual(brainUi.brainProfileMeta(null), []);
@@ -3558,7 +3564,7 @@ assert.strictEqual(shortcuts.shortcutPlatform("Linux x86_64"), "other");
 assert.strictEqual(shortcuts.shortcutPlatform("Win32"), "other");
 const macKeys = shortcuts.shortcutCatalog("MacIntel").map((row) => row.keys);
 const winKeys = shortcuts.shortcutCatalog("Win32").map((row) => row.keys);
-for (const key of ["⌘N", "R", "A", "F", "⌘Enter", "⌘S", "⌘F", "⌘H", "⌘F or /", "⌘,", "Delete or Backspace", "Esc"]) {
+for (const key of ["⌘N", "R", "A", "F", "⌘Enter", "⌘S", "⌘F", "⌘⌥F", "⌘F or /", "⌘,", "Delete or Backspace", "Esc"]) {
   assert.ok(macKeys.includes(key), key);
 }
 for (const key of ["Ctrl+N", "Ctrl+Enter", "Ctrl+S", "Ctrl+F", "Ctrl+H", "Ctrl+F or /", "Ctrl+,", "Ctrl+0", "Ctrl++ or Ctrl+−"]) {
@@ -3571,7 +3577,7 @@ assert.match(shortcuts.shortcutNote("MacIntel"), /⌘R stays View/);
 assert.match(shortcuts.shortcutNote("Win32"), /Ctrl\+R stays View/);
 assert.match(shortcuts.shortcutNote("Linux x86_64"), /Zoom stays on the View menu/);
 assert.strictEqual(shortcuts.shortcutCatalog("Win32").length, 19);
-for (const [platform, find, replace] of [["MacIntel", "⌘F", "⌘H"], ["Win32", "Ctrl+F", "Ctrl+H"]]) {
+for (const [platform, find, replace] of [["MacIntel", "⌘F", "⌘⌥F"], ["Win32", "Ctrl+F", "Ctrl+H"]]) {
   const rows = shortcuts.shortcutCatalog(platform);
   assert.ok(rows.some(row => row.group === "Reading" && row.keys === find && row.action === "Find text in the open email"));
   const compose = rows.filter(row => row.group === "Compose");
@@ -3696,6 +3702,7 @@ assert.ok(composeScripts.includes("./mail-html-sanitizer.js")
   && composeScripts.indexOf("./compose-format.js") < composeScripts.indexOf("./app.js")
   && composeScripts.includes("./compose-attachments.js")
   && composeScripts.includes("./compose-recipient-paste.js")
+  && composeScripts.includes("./compose-recipient-move.js")
   && composeScripts.includes("./compose-translation.js"),
   "Compose role must keep compose and sanitizer scripts before app.js");
 assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
@@ -3705,13 +3712,24 @@ assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
   && readerScripts.includes("./spam-block.js"),
   "Reader role must keep reader, attachment, and spam-block scripts before app.js");
 assert.ok(!readerScripts.includes("./compose-recipient-paste.js"), "Reader role must skip compose-only ./compose-recipient-paste.js");
+assert.ok(!readerScripts.includes("./compose-recipient-move.js"), "Reader role must skip compose-only ./compose-recipient-move.js");
 assert.ok(!composeScripts.includes("./spam-block.js"), "Compose role must skip ./spam-block.js");
 assert.ok(!translateScripts.includes("./compose-recipient-paste.js"), "Translate role must skip compose-only ./compose-recipient-paste.js");
-for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js", "./sent-followup.js"]) {
+assert.ok(!translateScripts.includes("./compose-recipient-move.js"), "Translate role must skip compose-only ./compose-recipient-move.js");
+assert.ok(
+  readerScripts.includes("./timeline.js")
+  && readerScripts.includes("./forward-originals.js")
+  && readerScripts.includes("./sent-followup.js"),
+  "Reader role must load timeline, forward-originals, and sent-followup scripts",
+);
+for (const readerOnly of ["./timeline.js", "./forward-originals.js", "./sent-followup.js"]) {
+  assert.ok(!composeScripts.includes(readerOnly), `Compose role must skip ${readerOnly}`);
+}
+for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js"]) {
   assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);
   assert.ok(!composeScripts.includes(mainOnly), `Compose role must skip main-only script ${mainOnly}`);
 }
-assert.deepStrictEqual(translateScripts, ["./app.js"], "Translate role must load only ./app.js beyond the role/loader scripts");
+assert.deepStrictEqual(translateScripts, ["../shared/translate-lang.js", "./app.js"], "Translate role must load translate-lang and ./app.js beyond the role/loader scripts");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: { window: "reader" } } }, null), "reader");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: {} } }, { location: { search: "?role=compose" } }), "compose");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: {} } }, { location: { search: "?role=unknown" } }), "main");
@@ -4664,62 +4682,65 @@ async function checkFetchedModelChooser() {
   assert.strictEqual(ui.run('$("ai-model").value'), "beta");
 }
 
-async function checkRfS4Regressions() {
+const domTick = () => new Promise((resolve) => setImmediate(resolve));
+
+function createBootDomFixture({ role = "main", url = "https://fixture.invalid", invoke } = {}) {
   const vm = require("node:vm");
   const { JSDOM } = require("jsdom");
   const { readScriptManifest, scriptsForRole } = require("../renderer/window-scripts");
-  const tick = () => new Promise((resolve) => setImmediate(resolve));
-
-  function createDomFixture({ role = "main", url = "https://fixture.invalid", invoke } = {}) {
-    const dom = new JSDOM(html, { url, runScripts: "outside-only", pretendToBeVisual: true });
-    const { window } = dom;
-    const { document } = window;
-    const timers = new Map();
-    let serial = 0;
-    window.HTMLElement.prototype.scrollIntoView = () => {};
-    window.Element.prototype.scrollTo = () => {};
-    window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-    window.setTimeout = (fn, delay) => {
-      const id = ++serial;
-      timers.set(id, { fn, delay });
-      return id;
+  const dom = new JSDOM(html, { url, runScripts: "outside-only", pretendToBeVisual: true });
+  const { window } = dom;
+  const { document } = window;
+  const timers = new Map();
+  let serial = 0;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  window.Element.prototype.scrollTo = () => {};
+  window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  window.setTimeout = (fn, delay) => {
+    const id = ++serial;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  window.clearTimeout = (id) => timers.delete(id);
+  for (const dialog of document.querySelectorAll("dialog")) {
+    dialog.showModal = () => {
+      dialog.open = true;
+      dialog.setAttribute("open", "");
     };
-    window.clearTimeout = (id) => timers.delete(id);
-    for (const dialog of document.querySelectorAll("dialog")) {
-      dialog.showModal = () => {
-        dialog.open = true;
-        dialog.setAttribute("open", "");
-      };
-      dialog.close = () => {
-        dialog.open = false;
-        dialog.removeAttribute("open");
-        dialog.dispatchEvent(new window.Event("close"));
-      };
-    }
-    window.morrow = {
-      on() {},
-      invoke: invoke || (async () => null),
-      pullComposeSeed: async () => ({}),
-      setComposeTitle: async () => {},
+    dialog.close = () => {
+      dialog.open = false;
+      dialog.removeAttribute("open");
+      dialog.dispatchEvent(new window.Event("close"));
     };
-    const context = dom.getInternalVMContext();
-    const run = (code) => vm.runInContext(code, context);
-    for (const file of scriptsForRole(role, readScriptManifest(document))) {
-      if (file === "./app.js" || file === "./motion.bundle.js") continue;
-      run(fs.readFileSync(path.resolve(root, "renderer", file), "utf8"));
-    }
-    run(appJs.replace(/boot\(\)\.catch\([^\n]+\);\s*$/, ""));
-    const flush = async (delay) => {
-      for (const [id, item] of [...timers]) {
-        if (delay === undefined || item.delay === delay) {
-          timers.delete(id);
-          item.fn();
-        }
-      }
-      await tick();
-    };
-    return { dom, window, document, run, flush, timers, close: () => dom.window.close() };
   }
+  window.morrow = {
+    on() {},
+    invoke: invoke || (async () => null),
+    pullComposeSeed: async () => ({}),
+    setComposeTitle: async () => {},
+  };
+  const context = dom.getInternalVMContext();
+  const run = (code) => vm.runInContext(code, context);
+  for (const file of scriptsForRole(role, readScriptManifest(document))) {
+    if (file === "./app.js" || file === "./motion.bundle.js") continue;
+    run(fs.readFileSync(path.resolve(root, "renderer", file), "utf8"));
+  }
+  run(appJs.replace(/boot\(\)\.catch\([^\n]+\);\s*$/, ""));
+  const flush = async (delay) => {
+    for (const [id, item] of [...timers]) {
+      if (delay === undefined || item.delay === delay) {
+        timers.delete(id);
+        item.fn();
+      }
+    }
+    await domTick();
+  };
+  return { dom, window, document, run, flush, timers, close: () => dom.window.close() };
+}
+
+async function checkRfS4Regressions() {
+  const tick = domTick;
+  const createDomFixture = createBootDomFixture;
 
   // 1. B2-1: WKWebView color palette + highlight range preservation across focusout + revealEditorStyles for useCss.
   assert.ok(functionSource(appJs, "applyComposeCommand").includes("useCss || colored"));
@@ -5062,6 +5083,252 @@ async function checkRfS4Regressions() {
   }
 }
 
+async function checkSecondaryWindowBootAllowlists() {
+  const ALLOWED_READER_BOOT_CHANNELS = new Set([
+    "reader:pullSeed",
+    "reader:privateChecklist",
+    "config:getTheme",
+    "morrow:configGetAccent",
+    "morrow:configGetAutoLoadRemoteImages",
+    "morrow:configGetTranslateTargetLanguage",
+    "morrow:configGetTimeFormat",
+    "morrow:configGetDateFormat",
+    "morrow:configGetConversationViewEnabled",
+    "morrow:configGetSnoozeEffective",
+    "mail:listAccounts",
+    "mail:openEmail",
+    "mail:markRead",
+  ]);
+  const FORBIDDEN_READER_CHANNELS = new Set([
+    "morrow:configGetLayoutPanes",
+    "morrow:configGetCompactMessageList",
+    "morrow:configGetShowFolderChips",
+    "morrow:configGetMailNotificationsEnabled",
+    "morrow:configGetMailNotificationPreview",
+    "morrow:configGetSyncHorizonDays",
+    "morrow:configGetSidebarCollapsedFolders",
+    "morrow:configGetSidebarAccountFoldersExpanded",
+    "morrow:configGetSidebarGmailFoldersExpanded",
+    "morrow:configGetSidebarOutlookFoldersExpanded",
+    "morrow:configGetUndoSendDelaySeconds",
+    "morrow:configGetComposeQuoteWidth",
+    "morrow:configGetDefaultScheduleDelayMinutes",
+    "morrow:configGetAiWriteAutoOpenOnReply",
+    "morrow:configGetMarkReadCompletesAgentTodos",
+    "mail:localFolders",
+    "mail:listSnoozed",
+    "mail:listProviderFolders",
+  ]);
+
+  // 1. Window::Reader live boot: parallel seed/look/prefs/accounts, immediate pending UI, zero Unsupported channel.
+  {
+    const invoked = [];
+    const gates = {};
+    const f = createBootDomFixture({
+      role: "reader",
+      url: "https://fixture.invalid/?role=reader",
+      invoke: (channel, payload) => {
+        invoked.push({ channel, payload });
+        if (FORBIDDEN_READER_CHANNELS.has(channel) || !ALLOWED_READER_BOOT_CHANNELS.has(channel)) {
+          return Promise.reject(new Error("Unsupported channel"));
+        }
+        if (channel === "mail:listAccounts") {
+          return new Promise((resolve) => {
+            gates.accounts = () => resolve({
+              success: true,
+              data: [{ id: "acc-1", email: "me@example.test", platform: "imap", bodyEpoch: 1, folders: { primary: [], more: [] } }],
+            });
+          });
+        }
+        if (channel === "config:getTheme") return Promise.resolve("dark");
+        if (channel === "morrow:configGetAccent") return Promise.resolve("#2867BD");
+        if (channel === "morrow:configGetAutoLoadRemoteImages") return Promise.resolve(false);
+        if (channel === "morrow:configGetTranslateTargetLanguage") return Promise.resolve("ja");
+        if (channel === "morrow:configGetTimeFormat") return Promise.resolve("24h");
+        if (channel === "morrow:configGetDateFormat") return Promise.resolve("yyyy-mm-dd");
+        if (channel === "morrow:configGetConversationViewEnabled") return Promise.resolve(true);
+        if (channel === "morrow:configGetSnoozeEffective") return Promise.resolve(true);
+        if (channel === "mail:openEmail") {
+          return Promise.resolve({
+            success: true,
+            data: {
+              email: {
+                id: payload.emailId,
+                accountId: payload.accountId,
+                folderId: "INBOX",
+                subject: "Quarterly Invoice",
+                from: "Sender <sender@example.test>",
+                to: ["me@example.test"],
+                date: "2026-12-09T08:00:00Z",
+                textBody: "Invoice body",
+                unread: true,
+                bodyComplete: true,
+                bodyEpoch: 1,
+                bodyVersion: 1,
+              },
+            },
+          });
+        }
+        if (channel === "mail:markRead") {
+          return Promise.resolve({
+            success: true,
+            data: { outcomes: [{ id: payload.emailId, status: "completed" }] },
+          });
+        }
+        return Promise.resolve(null);
+      },
+    });
+    try {
+      f.window.morrow.pullReaderSeed = () => new Promise((resolve) => {
+        invoked.push({ channel: "reader:pullSeed", payload: undefined });
+        gates.seed = () => resolve({ accountId: "acc-1", messageId: "msg-1", keepUnread: false });
+      });
+      const bootPromise = f.run("bootReaderWindow()");
+      await domTick();
+      // Pending placeholder renders immediately while seed/prefs/accounts load in parallel.
+      assert.match(f.document.getElementById("reader").textContent, /Loading message/);
+      const initialChannels = invoked.map((item) => item.channel);
+      for (const expected of [
+        "reader:pullSeed",
+        "config:getTheme",
+        "morrow:configGetAccent",
+        "morrow:configGetAutoLoadRemoteImages",
+        "morrow:configGetTranslateTargetLanguage",
+        "morrow:configGetTimeFormat",
+        "morrow:configGetDateFormat",
+        "morrow:configGetConversationViewEnabled",
+        "morrow:configGetSnoozeEffective",
+        "mail:listAccounts",
+      ]) {
+        assert.ok(initialChannels.includes(expected), `Reader boot must start ${expected} in parallel`);
+      }
+      gates.seed();
+      gates.accounts();
+      await bootPromise;
+      for (const { channel } of invoked) {
+        assert.ok(!FORBIDDEN_READER_CHANNELS.has(channel), `Reader boot must not invoke forbidden channel ${channel}`);
+        assert.ok(ALLOWED_READER_BOOT_CHANNELS.has(channel), `Reader boot invoked unexpected channel ${channel}`);
+      }
+      const openCall = invoked.find((item) => item.channel === "mail:openEmail");
+      assert.ok(openCall);
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(openCall.payload)), {
+        emailId: "msg-1",
+        accountId: "acc-1",
+        includeThread: true,
+      });
+      assert.ok(invoked.some((item) => item.channel === "mail:markRead"));
+      assert.strictEqual(f.document.title, "Quarterly Invoice — Morrow Mail");
+      assert.match(f.document.getElementById("reader").textContent, /Invoice body/);
+      assert.strictEqual(f.run("state.prefs.theme"), "dark");
+      assert.strictEqual(f.run("state.prefs.accent"), "#2867BD");
+      assert.strictEqual(f.run("state.prefs.images"), false);
+      assert.strictEqual(f.run("state.prefs.translateLang"), "ja");
+      assert.strictEqual(f.run("state.prefs.timeFormat"), "24h");
+      assert.strictEqual(f.run("state.prefs.dateFormat"), "yyyy-mm-dd");
+      assert.strictEqual(f.document.getElementById("status").classList.contains("error"), false);
+      assert.ok(!f.document.getElementById("status").textContent.includes("Unsupported channel"));
+    } finally {
+      f.close();
+    }
+  }
+
+  // 2. Window::Reader opens local archive message (__morrow_local__) without calling mail:localFolders.
+  {
+    const invoked = [];
+    const f = createBootDomFixture({
+      role: "reader",
+      url: "https://fixture.invalid/?role=reader",
+      invoke: (channel, payload) => {
+        invoked.push(channel);
+        if (FORBIDDEN_READER_CHANNELS.has(channel) || !ALLOWED_READER_BOOT_CHANNELS.has(channel)) {
+          return Promise.reject(new Error("Unsupported channel"));
+        }
+        if (channel === "mail:listAccounts") return Promise.resolve({ success: true, data: [] });
+        if (channel === "config:getTheme") return Promise.resolve("light");
+        if (channel === "morrow:configGetAccent") return Promise.resolve("#193C34");
+        if (channel === "mail:openEmail") {
+          return Promise.resolve({
+            success: true,
+            data: {
+              email: {
+                id: payload.emailId,
+                accountId: "__morrow_local__",
+                folderId: "local-folder:archive",
+                subject: "Archived Local Receipt",
+                from: "Archive <archive@example.test>",
+                date: "2026-12-09T08:00:00Z",
+                textBody: "Local copy body",
+                unread: false,
+                bodyComplete: true,
+                bodyEpoch: 0,
+                bodyVersion: 0,
+              },
+            },
+          });
+        }
+        return Promise.resolve(null);
+      },
+    });
+    try {
+      f.window.morrow.pullReaderSeed = async () => {
+        invoked.push("reader:pullSeed");
+        return { accountId: "__morrow_local__", messageId: "loc-1", keepUnread: true };
+      };
+      await f.run("bootReaderWindow()");
+      assert.ok(!invoked.includes("mail:localFolders"));
+      assert.match(f.document.getElementById("reader").textContent, /Local copy body/);
+      assert.strictEqual(f.document.getElementById("status").classList.contains("error"), false);
+    } finally {
+      f.close();
+    }
+  }
+
+  // 3. Window::Translate boot calls only config:getTheme, morrow:configGetAccent, and translate:pullSeed.
+  {
+    const invoked = [];
+    const gates = {};
+    const f = createBootDomFixture({
+      role: "translate",
+      url: "https://fixture.invalid/?role=translate",
+      invoke: (channel) => {
+        invoked.push(channel);
+        if (channel === "config:getTheme") return Promise.resolve("light");
+        if (channel === "morrow:configGetAccent") return Promise.resolve("#193C34");
+        return Promise.reject(new Error("Unsupported channel"));
+      },
+    });
+    try {
+      f.window.morrow.pullTranslateSeed = () => new Promise((resolve) => {
+        invoked.push("translate:pullSeed");
+        gates.seed = () => resolve({
+          seq: 1,
+          reqId: "tr-1",
+          subject: "Hello",
+          language: "Japanese",
+          original: "Original text",
+          translated: "Translated text",
+          error: "",
+          pending: false,
+          current: 1,
+          total: 1,
+        });
+      });
+      const bootPromise = f.run("bootTranslateWindow()");
+      await domTick();
+      assert.ok(invoked.includes("config:getTheme"));
+      assert.ok(invoked.includes("morrow:configGetAccent"));
+      assert.ok(invoked.includes("translate:pullSeed"));
+      gates.seed();
+      await bootPromise;
+      assert.deepStrictEqual(new Set(invoked), new Set(["config:getTheme", "morrow:configGetAccent", "translate:pullSeed"]));
+      assert.match(f.document.getElementById("reader").textContent, /Translated text/);
+      assert.strictEqual(f.document.getElementById("status").classList.contains("error"), false);
+    } finally {
+      f.close();
+    }
+  }
+}
+
 checkGoogleOauthDocs();
 checkInboxRulesUi();
 require("./check-bake-google-oauth").run();
@@ -5069,6 +5336,7 @@ require("./check-bot-setup-ux").run();
 
 checkFetchedModelChooser()
   .then(() => checkRfS4Regressions())
+  .then(() => checkSecondaryWindowBootAllowlists())
   .then(() => require("./check-project-license").run())
   .then(() => require("./check-ux-workflows").run())
   .then(() => require("./check-compose-recovery").run())

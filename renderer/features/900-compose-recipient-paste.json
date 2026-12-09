@@ -1,6 +1,6 @@
 {
   "id": "compose-recipient-paste",
-  "title": "Paste recipients with batch review",
+  "title": "Paste recipients with auto-chips and batch review",
   "category": "Compose",
-  "blurb": "In Compose, choose Paste recipients, pick To, Cc, or Bcc, and paste a spreadsheet column or copied address list (up to 64,000 characters). Review valid addresses, duplicates already in that field or repeated in the batch, and skipped empty or invalid rows before adding them once. Quoted display names with commas stay intact, paste data stays in the Compose window, and Cancel returns focus without changing recipients."
+  "blurb": "In Compose, paste addresses or a spreadsheet column (up to 64,000 characters) directly into To, Cc, or Bcc. Up to 20 clean addresses convert immediately into recipient chips while skipping duplicates. Large batches over 20 addresses, invalid rows, or oversized pastes open a review dialog where you can switch target fields before adding. Quoted display names with commas stay intact, paste data stays in the Compose window, and Cancel returns focus without changing recipients."
 }

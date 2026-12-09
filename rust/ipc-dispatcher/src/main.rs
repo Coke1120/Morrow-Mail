@@ -11,7 +11,7 @@ use morrow_ipc_dispatcher::{
         parse_list_templates_request, parse_preview_attachment_request, BotAccountEntry,
     },
     event_bus::{DocumentId, EventBus, SubscriptionId},
-    normalize_error, route, Operation, Payload, Window,
+    max_payload_bytes, normalize_error, route, Operation, Payload, Window,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -74,6 +74,9 @@ enum Command {
         #[serde(default)]
         payload: Value,
         seed: Option<Value>,
+    },
+    InspectMaxPayload {
+        channel: String,
     },
 }
 
@@ -206,6 +209,9 @@ fn main() -> io::Result<()> {
                 payload,
                 seed,
             }) => handle_inspect_domain(&channel, &payload, seed.as_ref()),
+            Ok(Command::InspectMaxPayload { channel }) => {
+                json!({ "channel": channel, "maxBytes": max_payload_bytes(&channel) })
+            }
             Err(_) => json!({ "rejection": "invalidPayload" }),
         };
         writeln!(output, "{reply}")?;

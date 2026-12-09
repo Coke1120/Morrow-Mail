@@ -69,7 +69,784 @@ async function run() {
   ui.run(`globalThis.reopened='';openDialog=id=>{reopened=id;};closeDialog=async()=>{};askConfirm=async()=>({ok:true});loadScheduled=async()=>{};resumeDraft=async()=>{throw new Error('Fixture read failure');};call=async()=>({emailId:'durable-draft',accountId:'a',sendAt:'2099-01-01T08:00:00Z'});`);
   await assert.rejects(ui.run(`editScheduledMail({id:'queued',accountId:'a',status:'pending'})`),/saved in local Drafts.*Resume it from Drafts/);
   assert.equal(ui.run('reopened'),'scheduled-dialog','editor failure must return to the visible queue error surface');
+  ui.run(`globalThis.filingCalls=[];globalThis.paintProposals=()=>{};globalThis.showStatus=()=>{};globalThis.loadAgent=async()=>{};globalThis.askConfirm=async()=>({ok:true});state.accounts=[{id:'b',provider:'imap',folders:[{id:'Archive',name:'Archive',path:'Archive'}]}];call=async(ch,p)=>{filingCalls.push({ch,p});if(ch==='emailBrain:confirmProposal'&&p?.phase==='prepare')return{accepted:true,ready:true,accountId:'b',messageId:'source',labelName:'Archive',sourceFolderPath:'INBOX',targetFolderPath:'Archive',proposals:[]};if(ch==='mail:moveToFolder')return{outcomes:[{id:'source',status:'completed',actionId:'act-imap-1'}],pending:[]};if(ch==='emailBrain:confirmProposal')return{accepted:true,pending:false,detail:'Moved to “Archive”.',proposals:[]};return{};};`);
+  await ui.run(`globalThis.testProp={id:'p-ok',accountId:'b',messageId:'source',labelName:'Archive',status:'pending'};confirmProposal(testProp)`);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:moveToFolder,emailBrain:confirmProposal');
+  assert.equal(ui.run(`filingCalls[2].p.filing.status`),'completed');
+  assert.equal(ui.run(`testProp.status`),'confirmed');
+  ui.run(`globalThis.filingCalls=[];state.accounts=[{id:'g',platform:'gmail',folders:[{id:'Archive',name:'Archive',path:'Archive'}]},{id:'o',platform:'outlook',folders:[{id:'Archive',name:'Archive',path:'Archive'}]},{id:'b',platform:'imap',folders:[{id:'Archive',name:'Archive',path:'Archive'}]}];call=async(ch,p)=>{filingCalls.push({ch,p});if(ch==='emailBrain:confirmProposal'&&p?.phase==='prepare')return{accepted:true,ready:true,accountId:p.proposalId==='p-o'?'o':p.proposalId==='p-empty'?'b':'g',messageId:'source',labelName:'Archive',sourceFolderPath:'INBOX',targetFolderPath:'Archive',proposals:[]};if(ch==='mail:listProviderFolders')return{api:true,provider:p.accountId==='g'?'google':'outlook',folders:[{id:'PROV_ARC',name:'Archive'}]};if(ch==='mail:modifyMessageLabels')throw new Error('Gmail label write failed');if(ch==='mail:moveProviderMessage')throw new Error('Outlook move write timed out');if(ch==='mail:moveToFolder')return{outcomes:[],pending:[]};if(ch==='emailBrain:confirmProposal')return{accepted:false,pending:false,error:p?.filing?.error||'failed',proposals:[]};return{};};`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-g',accountId:'g',messageId:'source',labelName:'Archive',status:'pending'})`),/Gmail label write failed/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:listProviderFolders,mail:modifyMessageLabels,emailBrain:confirmProposal','matched Gmail write error must not fall back to mail:moveToFolder');
+  assert.equal(ui.run(`filingCalls[3].p.filing.status`),'failed');
+  ui.run(`globalThis.filingCalls=[];`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-o',accountId:'o',messageId:'source',labelName:'Archive',status:'pending'})`),/Outlook move write timed out/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:listProviderFolders,mail:moveProviderMessage,emailBrain:confirmProposal','matched Outlook write error must not fall back to mail:moveToFolder');
+  assert.equal(ui.run(`filingCalls[3].p.filing.status`),'unknown');
+  ui.run(`globalThis.filingCalls=[];`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-empty',accountId:'b',messageId:'source',labelName:'Archive',status:'pending'})`),/did not confirm/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:moveToFolder,emailBrain:confirmProposal');
+  assert.equal(ui.run(`filingCalls[2].p.filing.status`),'unknown','empty moveToFolder pending array must not be treated as truthy pending');
+  await runW23Checks();
   console.log('ux-remainder-ok');
+}
+
+async function runW23Checks() {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const { JSDOM } = require('jsdom');
+  const { readScriptManifest, scriptsForRole } = require('../renderer/window-scripts');
+  const root = path.resolve(__dirname, '../renderer');
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const appSource = fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/boot\(\)\.catch\([^\n]+\);\s*$/, '');
+
+  function bootDom({ role = 'main', url = 'https://fixture.invalid/', invoke, openReaderWindow } = {}) {
+    const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
+    const { window } = dom;
+    const { document } = window;
+    const timers = new Map();
+    let timerSerial = 0;
+    window.setTimeout = (fn, delay) => { const id = ++timerSerial; timers.set(id, { fn, delay }); return { id, unref() {} }; };
+    window.clearTimeout = (handle) => { if (handle && handle.id) timers.delete(handle.id); else timers.delete(handle); };
+    window.requestAnimationFrame = (fn) => { fn(); return 1; };
+    window.cancelAnimationFrame = () => {};
+    window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    if (!window.HTMLElement.prototype.showPopover) {
+      const openSet = new Set();
+      window.HTMLElement.prototype.showPopover = function () {
+        if (!openSet.has(this)) {
+          openSet.add(this);
+          this.dispatchEvent(new window.Event('toggle'));
+        }
+      };
+      window.HTMLElement.prototype.hidePopover = function () {
+        if (openSet.delete(this)) this.dispatchEvent(new window.Event('toggle'));
+      };
+      const origMatches = window.HTMLElement.prototype.matches;
+      window.HTMLElement.prototype.matches = function (selector) {
+        if (selector === ':popover-open') return openSet.has(this);
+        return origMatches.call(this, selector);
+      };
+    }
+    const protoDialog = window.HTMLDialogElement ? window.HTMLDialogElement.prototype : window.HTMLElement.prototype;
+    protoDialog.showModal = function () { this.setAttribute('open', ''); };
+    protoDialog.close = function () { this.removeAttribute('open'); this.dispatchEvent(new window.Event('close')); };
+    for (const dialog of document.querySelectorAll('dialog')) {
+      dialog.showModal = protoDialog.showModal;
+      dialog.close = protoDialog.close;
+    }
+    const clipboardWrites = [];
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text) => { clipboardWrites.push(text); } },
+    });
+    const listeners = new Map();
+    window.morrow = {
+      on(channel, fn) {
+        if (!listeners.has(channel)) listeners.set(channel, new Set());
+        listeners.get(channel).add(fn);
+      },
+      invoke: invoke || (async () => ({ success: true, data: null })),
+      ...(openReaderWindow ? { openReaderWindow } : {}),
+    };
+    const runScript = (code) => vm.runInContext(code, dom.getInternalVMContext());
+    const manifest = readScriptManifest(document);
+    const scripts = scriptsForRole(role, manifest);
+    for (const file of scripts) {
+      if (file === './app.js' || file === './motion.bundle.js') continue;
+      runScript(fs.readFileSync(path.resolve(root, file), 'utf8'));
+    }
+    runScript(appSource);
+    const flushTimers = async (delay = 150) => {
+      for (const [id, item] of [...timers]) {
+        if (item.delay === delay) {
+          timers.delete(id);
+          await item.fn();
+        }
+      }
+      await new Promise((r) => setImmediate(r));
+    };
+    return { dom, window, document, run: runScript, scripts, clipboardWrites, flushTimers };
+  }
+
+  // 1. Reader script manifest, Thread rendering, Draft action gating, Sender History in-place & Retry accountId
+  {
+    const invoked = [];
+    const readerFixture = bootDom({
+      role: 'reader',
+      url: 'https://fixture.invalid/?role=reader',
+      openReaderWindow: async (seed) => {
+        invoked.push({ channel: 'reader:open', payload: seed });
+        if (seed.messageId === 'm3') throw new Error('Reader is already open');
+        return { ok: true };
+      },
+      invoke: async (channel, payload) => {
+        invoked.push({ channel, payload });
+        if (channel === 'config:getTheme') return 'light';
+        if (channel === 'morrow:configGetAccent') return '#193C34';
+        if (channel === 'morrow:configGetConversationViewEnabled') return true;
+        if (channel === 'morrow:configGetSnoozeEffective') return true;
+        if (channel === 'mail:listAccounts') return { success: true, data: [{ id: 'a1', email: 'me@example.test', bodyEpoch: 1, folders: { primary: [], more: [] } }] };
+        if (channel === 'mail:openEmail') {
+          if (payload.emailId === 'fail-id') return { success: false, error: { message: 'Temporary fetch error' } };
+          if (payload.emailId === 'd1') {
+            return {
+              success: true,
+              data: {
+                email: { id: 'd1', accountId: 'a2', fromAddress: 'me@example.test', isDraft: true, bodyComplete: true, bodyEpoch: 1, subject: 'Draft', textBody: 'Draft body' },
+              },
+            };
+          }
+          return {
+            success: true,
+            data: {
+              email: { id: payload.emailId, accountId: payload.accountId, subject: 'Subj ' + payload.emailId, textBody: 'Body ' + payload.emailId, threadId: 'th-1', unread: false, bodyComplete: true, bodyEpoch: 1 },
+              threadMessages: [
+                { id: 'm1', accountId: 'a1', from: 'Alice <a@example.test>', date: '2026-12-09T08:00:00Z', snippet: 'First' },
+                { id: 'm2', accountId: 'a1', from: 'Bob <b@example.test>', date: '2026-12-09T09:00:00Z', snippet: 'Second' },
+              ],
+            },
+          };
+        }
+        return { success: true, data: [] };
+      },
+    });
+    try {
+      assert.ok(readerFixture.scripts.includes('./timeline.js')
+        && readerFixture.scripts.includes('./forward-originals.js')
+        && readerFixture.scripts.includes('./sent-followup.js')
+        && readerFixture.scripts.includes('./reader-navigation.js')
+        && readerFixture.scripts.includes('../shared/translate-lang.js'));
+      readerFixture.window.morrow.pullReaderSeed = async () => ({ accountId: 'a1', messageId: 'm1', keepUnread: true });
+      await readerFixture.run('bootReaderWindow()');
+      const openCall = invoked.find((c) => c.channel === 'mail:openEmail');
+      assert.equal(openCall.payload.includeThread, true);
+      const threadItems = readerFixture.document.querySelectorAll('#reader .thread-item');
+      assert.equal(threadItems.length, 2, 'Reader window must render thread strip');
+      assert.ok(readerFixture.document.querySelector('#reader .reader-navigation'), 'Reader window renders reader-navigation');
+      threadItems[1].click();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(invoked.some((c) => c.channel === 'reader:open' && c.payload.messageId === 'm2'));
+      assert.ok(invoked.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm2' && c.payload.accountId === 'a1'));
+
+      // ADR 2026-12-08: Reader window hides cross-mailbox "Move / Copy to other mailbox..." in organize menus
+      readerFixture.run(`openOrganizeMenu({ id: 'm2', accountId: 'a1', folderId: 'INBOX' }, 10, 10)`);
+      const remoteMenuLabels = [...readerFixture.document.querySelectorAll('#organize-menu button')].map((b) => b.textContent);
+      assert.ok(remoteMenuLabels.includes('Move to folder…'));
+      assert.ok(!remoteMenuLabels.includes('Move / Copy to other mailbox…'));
+      readerFixture.run(`openLocalMessageMenu([{ id: 'loc1', accountId: '__morrow_local__', folderId: 'local:inbox' }], 10, 10)`);
+      const localMenuLabels = [...readerFixture.document.querySelectorAll('#organize-menu button')].map((b) => b.textContent);
+      assert.ok(localMenuLabels.includes('Move to folder…'));
+      assert.ok(!localMenuLabels.includes('Move / Copy to other mailbox…'));
+
+      // Sender History click when Reader is already open loads in-place & closing clears synchronously
+      invoked.length = 0;
+      readerFixture.run(`senderHistoryView = { address: 'alice@example.test', rows: [], accounts: [], loading: false }; $("sender-history").showModal();`);
+      await readerFixture.run(`openSenderReader({ id: 'm3', accountId: 'a1' })`);
+      assert.equal(readerFixture.document.getElementById('sender-history').open, false);
+      assert.equal(readerFixture.run('senderHistoryView'), null);
+      assert.ok(invoked.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm3' && c.payload.accountId === 'a1'));
+      invoked.length = 0;
+      readerFixture.run(`senderHistoryView = { address: 'bob@example.test', rows: [] }; $("sender-history").showModal(); closeDialog('sender-history');`);
+      assert.equal(readerFixture.run('senderHistoryView'), null);
+      assert.equal(invoked.length, 0, 'closing #sender-history triggers zero IPC calls');
+
+      // Draft in Reader hides Reply / Reply All / Forward / Summary / Suggest; prepareDraftCompose passes accountId
+      readerFixture.run(`state.email = { id: 'd1', accountId: 'a2', isDraft: true, textBody: 'Draft body', unread: false }; renderReader(false);`);
+      for (const action of ['reply', 'reply-all', 'forward', 'summary', 'suggest']) {
+        assert.equal(readerFixture.document.querySelector(`#reader [data-action="${action}"]`), null, `Draft must omit ${action}`);
+      }
+      assert.ok(readerFixture.document.querySelector('#reader button')?.textContent);
+      invoked.length = 0;
+      await readerFixture.run(`openCompose = async () => {}; prepareDraftCompose({ id: 'd1', accountId: 'a2' })`).catch(() => {});
+      const draftOpen = invoked.find((c) => c.channel === 'mail:openEmail');
+      assert.equal(draftOpen?.payload?.accountId, 'a2');
+
+      // showReaderOpenError passes accountId to retry button
+      invoked.length = 0;
+      readerFixture.run(`showReaderOpenError('Failed', 'fail-id', 'a9')`);
+      readerFixture.document.querySelector('#reader [data-action="retry-body"]').click();
+      await new Promise((r) => setImmediate(r));
+      const retryOpen = invoked.find((c) => c.channel === 'mail:openEmail');
+      assert.deepEqual(JSON.parse(JSON.stringify(retryOpen.payload)), {
+        emailId: 'fail-id',
+        accountId: 'a9',
+        includeThread: true,
+        full: true,
+        retry: true,
+      });
+
+      // Local star/read in Reader does NOT invoke mail:localFolders
+      invoked.length = 0;
+      await readerFixture.run(`renderList = () => {}; toggleStar({ id: 'loc1', accountId: '__morrow_local__', isStarred: false }, false)`);
+      assert.ok(!invoked.some((c) => c.channel === 'mail:localFolders'));
+    } finally {
+      readerFixture.dom.window.close();
+    }
+  }
+
+  // 2. Main window: Snoozed tree gating, Local star/read sidebar refresh, onEmailsUpdated badge refresh, #undo-send banner, LookSync, double-click & selection-bar placement
+  {
+    const calls = [];
+    let localUnread = 2;
+    let draftCount = 1;
+    let pendingOutbox = true;
+    const futureSendAt = new Date(Date.now() + 25_000).toISOString();
+    const mainFixture = bootDom({
+      role: 'main',
+      url: 'https://fixture.invalid/',
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === 'mail:toggleStar' || channel === 'mail:markRead') return { success: true, data: { outcomes: [{ id: payload.emailId, status: 'completed' }] } };
+        if (channel === 'mail:localFolders') return { success: true, data: { id: '__morrow_local__', email: 'Local Folders', isLocal: true, folders: { primary: [{ id: 'local:inbox', name: 'Inbox', unreadCount: localUnread }], more: [] } } };
+        if (channel === 'mail:listAccounts') return { success: true, data: [{ id: 'a1', email: 'a@example.test', folders: { primary: [{ id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 0, totalCount: 1 }, { id: 'Drafts', name: 'Drafts', wellKnownName: 'drafts', unreadCount: draftCount, totalCount: draftCount }], more: [] } }] };
+        if (channel === 'mail:listScheduled') {
+          if (payload.outbox && payload.includeRows) {
+            return { success: true, data: { outboxTotal: pendingOutbox ? 1 : 0, reviewCount: 0, hasMore: false, rows: pendingOutbox ? [{ id: 'ob1', accountId: 'a1', outbox: true, status: 'pending', subject: 'StandaloneQueued', sendAt: futureSendAt }] : [] } };
+          }
+          return { success: true, data: { outboxTotal: pendingOutbox ? 1 : 0, reviewCount: 0, hasMore: false, rows: [] } };
+        }
+        if (channel === 'mail:cancelScheduled') {
+          pendingOutbox = false;
+          return { success: true, data: { emailId: 'draft-ob1', accountId: 'a1' } };
+        }
+        return { success: true, data: null };
+      },
+    });
+    try {
+      mainFixture.run(`wire(); state.view = 'mail'; state.accountId = 'a1'; state.folderId = 'INBOX';`);
+      assert.equal(mainFixture.run(`folderIcon('snoozed')`), '⏰');
+      const hiddenSnooze = mainFixture.run(`state.prefs.snooze = false; sidebarAccountModel({ id: 'a1', folders: { primary: [{ id: '__morrow_snoozed__', name: 'Snoozed', wellKnownName: 'snoozed', type: 'virtual', totalCount: 0 }], more: [] } }).tree.some(f => f.id === '__morrow_snoozed__')`);
+      assert.equal(hiddenSnooze, false);
+      const shownSnooze = mainFixture.run(`state.prefs.snooze = true; sidebarAccountModel({ id: 'a1', folders: { primary: [{ id: '__morrow_snoozed__', name: 'Snoozed', wellKnownName: 'snoozed', type: 'virtual', totalCount: 0 }], more: [] } }).tree.some(f => f.id === '__morrow_snoozed__')`);
+      assert.equal(shownSnooze, true);
+
+      // Local markRead refreshes localFolders + renders updated unread badge
+      localUnread = 1;
+      await mainFixture.run(`setRead({ id: 'loc-1', accountId: '__morrow_local__', unread: true }, true)`);
+      assert.ok(calls.some((c) => c.channel === 'mail:localFolders'));
+      assert.equal(mainFixture.run('state.localAccount.folders.primary[0].unreadCount'), 1);
+
+      // Cross-folder onEmailsUpdated refreshes account counts without triggering listFromCache
+      calls.length = 0;
+      draftCount = 4;
+      mainFixture.run(`onEmailsUpdated({ accountId: 'a1', folderId: 'Drafts' })`);
+      await mainFixture.flushTimers(150);
+      assert.ok(calls.some((c) => c.channel === 'mail:listAccounts'));
+      assert.ok(!calls.some((c) => c.channel === 'mail:listFromCache'));
+      assert.equal(mainFixture.run(`state.accounts[0].folders.primary[1].unreadCount`), 4);
+
+      // Main window #undo-send banner countdown + cancel click
+      calls.length = 0;
+      await mainFixture.run(`loadScheduled({ invalidate: true })`);
+      const undoBtn = mainFixture.document.getElementById('undo-send');
+      assert.equal(undoBtn.hidden, false);
+      assert.match(undoBtn.textContent, /^Undo send \(\d+s\)$/);
+      mainFixture.run(`resumeDraft = async () => {};`);
+      undoBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(calls.some((c) => c.channel === 'mail:cancelScheduled' && c.payload.id === 'ob1'));
+      assert.equal(undoBtn.hidden, true);
+
+      // Layout selection-bar placement + 400ms <12px same-coordinate double-click guard
+      mainFixture.run(`
+        state.prefs.mailView = { layout: 'window', listHeight: 320 };
+        state.emails = [{ id: 'row1', accountId: 'a1', folderId: 'INBOX', subject: 'Hello', from: 'a@example.test', date: '2026-12-09T08:00:00Z' }];
+        state.selectedIds = ['row1'];
+        applyMailView();
+        renderList();
+      `);
+      const selBar = mainFixture.document.getElementById('selection-bar');
+      assert.equal(selBar.parentElement.id, 'messages', 'window layout moves #selection-bar into #messages');
+      mainFixture.run(`askConfirm = async () => ({ ok: false });`);
+      const archiveBtn = mainFixture.document.getElementById('selection-archive');
+      let blockedCount = 0;
+      archiveBtn.addEventListener('click', () => { blockedCount += 1; });
+      const msgBtn = mainFixture.document.querySelector('#message-list button.message');
+      msgBtn.dispatchEvent(new mainFixture.window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: 120, clientY: 180 }));
+      archiveBtn.dispatchEvent(new mainFixture.window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: 123, clientY: 182 }));
+      assert.equal(blockedCount, 0, '400ms <12px click on #selection-bar must be blocked');
+      archiveBtn.dispatchEvent(new mainFixture.window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: 120, clientY: 500 }));
+      assert.equal(blockedCount, 1, 'intentional click outside 12px radius proceeds');
+      await new Promise((r) => setImmediate(r));
+      mainFixture.run(`state.prefs.mailView = { layout: 'right', listHeight: 320 }; applyMailView(); renderList();`);
+      assert.equal(selBar.parentElement.id, 'list-head');
+
+      // Cross-window look sync storage event updates theme & accent
+      mainFixture.window.dispatchEvent(new mainFixture.window.StorageEvent('storage', {
+        key: 'morrow.lookSync',
+        newValue: JSON.stringify({ theme: 'dark', accent: '#2867BD', t: Date.now() + 1000 }),
+      }));
+      assert.equal(mainFixture.document.documentElement.dataset.theme, 'dark');
+      assert.equal(mainFixture.document.documentElement.style.getPropertyValue('--accent'), '#2867BD');
+    } finally {
+      mainFixture.dom.window.close();
+    }
+  }
+
+  // 3. Standalone Compose View scheduled dialog stays over #compose without requestComposeClose
+  {
+    const composeFixture = bootDom({ role: 'compose', url: 'https://fixture.invalid/?role=compose' });
+    try {
+      composeFixture.run(`
+        wire();
+        $("compose").showModal();
+        let closedCalled = false;
+        requestComposeClose = async () => { closedCalled = true; return false; };
+        loadScheduled = async () => {};
+        globalThis.wasClosed = () => closedCalled;
+      `);
+      await composeFixture.run('showScheduled()');
+      assert.equal(composeFixture.run('wasClosed()'), false);
+      assert.equal(composeFixture.document.getElementById('scheduled-dialog').open, true);
+      assert.equal(composeFixture.document.getElementById('compose').open, true);
+    } finally {
+      composeFixture.dom.window.close();
+    }
+  }
+
+  // 4. Translate window target language switcher + Copy button + manifests
+  {
+    const trCalls = [];
+    const trFixture = bootDom({
+      role: 'translate',
+      url: 'https://fixture.invalid/?role=translate',
+      invoke: async (channel, payload) => {
+        trCalls.push({ channel, payload });
+        return { success: true, data: { reqId: payload?.reqId } };
+      },
+    });
+    try {
+      assert.ok(trFixture.scripts.includes('../shared/translate-lang.js'));
+      trFixture.run(`acceptTranslateSnap({ seq: 1, reqId: 'tr-9', subject: 'Subj', language: 'Japanese', original: 'Hi', translated: '', error: '', pending: true, current: 0, total: 1 })`);
+      const select = trFixture.document.querySelector('[data-action="translate-language"]');
+      const copyBtn = trFixture.document.querySelector('[data-action="translate-copy"]');
+      assert.equal(select.value, 'ja');
+      assert.equal(copyBtn.disabled, true);
+      select.value = 'fr';
+      select.dispatchEvent(new trFixture.window.Event('change', { bubbles: true }));
+      await new Promise((r) => setImmediate(r));
+      assert.ok(trCalls.some((c) => c.channel === 'mail:translateStart' && c.payload.reqId === 'tr-9' && c.payload.targetLanguage === 'fr'));
+      trFixture.run(`acceptTranslateSnap({ seq: 2, reqId: 'tr-9', subject: 'Subj', language: 'French', targetLanguage: 'fr', original: 'Hi', translated: 'Bonjour', error: '', pending: false, current: 1, total: 1 })`);
+      assert.equal(select.value, 'fr');
+      assert.equal(copyBtn.disabled, false);
+      copyBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(trFixture.clipboardWrites, ['Bonjour']);
+      assert.equal(trFixture.document.querySelector('[data-role="translate-state"]').textContent, 'Copied translation.');
+    } finally {
+      trFixture.dom.window.close();
+    }
+  }
+
+  // 5. compact-mail Search popover manual light-dismiss + sent-followup dialog backdrop + CSS checks
+  {
+    const css = fs.readFileSync(path.join(root, 'app.css'), 'utf8');
+    assert.match(css, /#sent-followups-dialog,\s*#about-dialog/);
+    assert.match(css, /#shell\[data-mail-layout="window"\] #messages > #selection-bar/);
+    const calls = [];
+    const mainFixture = bootDom({
+      role: 'main',
+      url: 'https://fixture.invalid/',
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === 'mail:sentFollowups') {
+          if (payload.action === 'open') return { success: true, data: { accountId: 'a1', emailId: 'm-orig' } };
+          if (payload.action === 'inspect') return { success: true, data: { accountId: 'a1', emailId: 'm-orig', messageId: '<orig@x>', subject: 'Orig Subj', recipient: 'you@example.test', dueAt: null } };
+          if (payload.action === 'overview') return { success: true, data: { sent: [{ accountId: 'a1', emailId: 'm-orig', messageId: '<orig@x>', subject: 'Orig Subj', recipient: 'you@example.test', mailbox: 'a@example.test', state: 'due', canOpen: true, dueAt: Date.now() - 1000 }], personal: [], history: [], accounts: [] } };
+          return { success: true, data: [] };
+        }
+        if (channel === 'mail:openEmail') {
+          return { success: true, data: { email: { id: 'm-orig', accountId: 'a1', subject: 'Orig Subj', from: 'me@example.test', to: ['you@example.test'], textBody: 'Body text' } } };
+        }
+        return { success: true, data: null };
+      },
+    });
+    try {
+      mainFixture.run('morrowCompactMail.mountInbox()');
+      const searchPopup = mainFixture.document.getElementById('compact-search');
+      const searchOpen = mainFixture.document.getElementById('compact-search-open');
+      assert.equal(searchPopup.getAttribute('popover'), 'manual');
+      const summary = searchPopup.querySelector('summary');
+      assert.equal(summary.tabIndex, 0);
+      searchPopup.showPopover();
+      assert.equal(searchPopup.matches(':popover-open'), true);
+      summary.dispatchEvent(new mainFixture.window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
+      assert.equal(searchPopup.matches(':popover-open'), true, 'pointerdown inside <summary> stays open');
+      const readerPane = mainFixture.document.getElementById('reader');
+      readerPane.dispatchEvent(new mainFixture.window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
+      assert.equal(searchPopup.matches(':popover-open'), false, 'outside pointerdown closes search popover');
+
+      // Popover open must close before sent-followup modal dialog.showModal() & openOriginal fallback
+      mainFixture.run(`
+        sentFollowups = morrowSentFollowups.create({ call, paintOriginal: appendMessageBody });
+        state.accounts = [{ id: 'a1', email: 'me@example.test', platform: 'imap', folders: { primary: [{ id: 'Sent', name: 'Sent', wellKnownName: 'sentitems' }], more: [] } }];
+        state.email = { id: 'm-orig', accountId: 'a1', folderId: 'Sent', to: ['you@example.test'], subject: 'Orig Subj', textBody: 'Sent body' };
+        renderReader(false);
+      `);
+      const morePopup = mainFixture.document.getElementById('compact-reader-more');
+      morePopup.showPopover();
+      assert.equal(morePopup.matches(':popover-open'), true);
+      const remindBtn = [...morePopup.querySelectorAll('button')].find((b) => b.textContent.includes('Remind me'));
+      assert.ok(remindBtn, 'Remind me button rendered inside compact Reader More popover');
+      remindBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(morePopup.matches(':popover-open'), false, 'open compact popover closes before follow-up dialog');
+      assert.equal(mainFixture.document.getElementById('sent-followups-dialog').open, true);
+
+      // Follow-ups list "Open sent message" uses openOriginal fallback { accountId, emailId } -> mail:openEmail cacheOnly
+      const host = mainFixture.document.createElement('div');
+      mainFixture.document.body.appendChild(host);
+      mainFixture.run(`
+        const host = document.body.lastElementChild;
+        sentFollowups.installList(host);
+        host.querySelector('button').click();
+      `);
+      await new Promise((r) => setImmediate(r));
+      const viewOrig = [...mainFixture.document.querySelectorAll('#sent-followups-dialog button')].find((b) => b.textContent === 'Open sent message');
+      assert.ok(viewOrig, 'Open sent message button rendered');
+      viewOrig.click();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(calls.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm-orig' && c.payload.cacheOnly === true));
+    } finally {
+      mainFixture.dom.window.close();
+    }
+  }
+
+  // Wave 3 (W3-3) UI/UX, WebKit modal AX shim, compose, layout, OOO, log & status regressions
+  {
+    const logCalls = [];
+    const w3Fixture = bootDom({
+      role: 'main',
+      url: 'https://fixture.invalid/?role=compose',
+      invoke: async (channel, payload) => {
+        logCalls.push({ channel, payload });
+        if (channel === 'host:getDebugLog' && payload?.action === 'export') {
+          if (payload.content?.includes('__CANCELED__')) return { success: true, data: { canceled: true } };
+          if (payload.content?.includes('__CANCEL__')) return { success: true, data: { saved: false, cancelled: true } };
+          if (payload.content?.includes('__FAIL__')) return { error: 'Export unavailable' };
+          return { success: true, data: { saved: true, path: '/tmp/morrow-debug-log.txt' } };
+        }
+        if (channel === 'mail:vacationGet') {
+          return { success: true, data: { accountId: 'live-1', provider: 'imap', supported: true, settings: { mode: 'disabled', subject: '', message: '' } } };
+        }
+        if (channel === 'emailBrain:refresh') {
+          if (payload?.source === 'quota') return { success: true, data: { accepted: false, error: 'Daily AI limit reached.' } };
+          return { success: true, data: { accepted: false } };
+        }
+        return { success: true, data: null };
+      },
+    });
+    try {
+      const win = w3Fixture.window;
+      const doc = w3Fixture.document;
+      if (!win.CSS || !win.CSS.highlights) {
+        const hl = new Map();
+        win.CSS = { highlights: { set: (k, v) => hl.set(k, v), get: k => hl.get(k), delete: k => hl.delete(k), has: k => hl.has(k), clear: () => hl.clear() } };
+      }
+      if (typeof win.matchMedia !== 'function') {
+        win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      }
+      if (!win.morrowMotion) {
+        w3Fixture.run(fs.readFileSync(path.join(root, 'motion.bundle.js'), 'utf8'));
+      }
+      const composeEditor = doc.getElementById('compose-editor');
+      if (composeEditor && composeEditor.isContentEditable === undefined) {
+        Object.defineProperty(composeEditor, 'isContentEditable', {
+          configurable: true,
+          get() { return this.getAttribute('contenteditable') === 'true'; },
+        });
+      }
+      w3Fixture.run('wire()');
+
+      // 1. WebKit dialog.showModal() AX shim (non-body inert, nested stack, Escape cancel, JSDOM unaffected)
+      assert.equal(Boolean(win.HTMLDialogElement.prototype.__morrowWkModalShim), false);
+      const listeners = new Map();
+      class MockDialog {
+        constructor(id) {
+          this.id = id;
+          this.tagName = 'DIALOG';
+          this.open = false;
+          this.hidden = false;
+          this.tabIndex = 0;
+          this.dataset = {};
+          this.attrs = new Map();
+          this.children = [];
+          this.parentElement = null;
+          this.style = {
+            setProperty: (k, v) => { this[k] = v; },
+            removeProperty: (k) => { delete this[k]; },
+          };
+          this.isConnected = true;
+          this.classList = { contains: () => false };
+        }
+        get inert() { return this.attrs.has('inert'); }
+        set inert(v) { if (v) this.attrs.set('inert', ''); else this.attrs.delete('inert'); }
+        hasAttribute(k) { return this.attrs.has(k); }
+        getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+        setAttribute(k, v) { this.attrs.set(k, String(v)); }
+        removeAttribute(k) { this.attrs.delete(k); }
+        contains(n) { return n === this || this.children.includes(n); }
+        closest() { return null; }
+        querySelector() { return null; }
+        querySelectorAll() { return []; }
+        addEventListener(type, fn, opts) {
+          if (!listeners.has(this)) listeners.set(this, []);
+          listeners.get(this).push({ type, fn, opts });
+        }
+        dispatchEvent(ev) {
+          for (const item of [...(listeners.get(this) || [])]) {
+            if (item.type === ev.type) item.fn.call(this, ev);
+          }
+          return !ev.defaultPrevented;
+        }
+        focus() { mockDoc.activeElement = this; }
+      }
+      MockDialog.prototype.show = function () { this.open = true; };
+      MockDialog.prototype.showModal = function () { this.open = true; };
+      MockDialog.prototype.close = function () {
+        this.open = false;
+        const list = (listeners.get(this) || []).filter((x) => x.type === 'close');
+        for (const x of list) {
+          x.fn.call(this, { type: 'close' });
+        }
+      };
+      const mkEl = (tag) => ({
+        tagName: tag,
+        attrs: new Map(),
+        get inert() { return this.attrs.has('inert'); },
+        set inert(v) { if (v) this.attrs.set('inert', ''); else this.attrs.delete('inert'); },
+        children: [],
+        parentElement: null,
+        style: {},
+        classList: { contains: (c) => c === 'wk-dialog-backdrop' && tag === 'DIV' && mkClass.has(tag) },
+        hasAttribute(k) { return this.attrs.has(k); },
+        getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+        setAttribute(k, v) { this.attrs.set(k, String(v)); },
+        removeAttribute(k) { this.attrs.delete(k); },
+        appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+        removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+      });
+      const mkClass = new Set();
+      const mockDocListeners = [];
+      const mockBody = mkEl('BODY');
+      mockBody.offsetWidth = 1280;
+      const mockApp = mkEl('DIV');
+      const mockWorkspace = mkEl('DIV');
+      mockApp.appendChild(mockWorkspace);
+      const dlgA = new MockDialog('a');
+      const dlgB = new MockDialog('b');
+      mockApp.appendChild(dlgA);
+      mockApp.appendChild(dlgB);
+      mockBody.appendChild(mockApp);
+      const mockDoc = {
+        body: mockBody,
+        activeElement: mockWorkspace,
+        createElement: (tag) => {
+          const el = mkEl(tag.toUpperCase());
+          Object.defineProperty(el, 'parentNode', { get() { return this.parentElement; } });
+          el.classList = { contains: (c) => String(el.className || '').split(/\s+/).includes(c) };
+          return el;
+        },
+        querySelector: (sel) => (sel === '.app' ? mockApp : null),
+        addEventListener: (type, fn, capture) => mockDocListeners.push({ type, fn, capture: !!capture }),
+      };
+      const mockWin = {
+        HTMLDialogElement: MockDialog,
+        document: mockDoc,
+        navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)' },
+        Event: class MockEvent {
+          constructor(type, init = {}) { this.type = type; this.cancelable = !!init.cancelable; this.defaultPrevented = false; }
+          preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+        },
+        DOMException: class MockDOMException extends Error {},
+      };
+      assert.equal(w3Fixture.run('installWebkitDialogModalShim')(mockWin), true);
+      dlgA.showModal();
+      assert.equal(mockBody.inert, false, 'WebKit shim must never set document.body.inert = true');
+      assert.equal(mockWorkspace.inert, true);
+      assert.equal(dlgA.inert, false);
+      assert.equal(dlgB.inert, true);
+      assert.equal(dlgA.getAttribute('aria-modal'), 'true');
+      dlgB.showModal();
+      assert.equal(mockBody.inert, false);
+      assert.equal(dlgA.inert, true);
+      assert.equal(dlgB.inert, false);
+      assert.equal(dlgB.getAttribute('aria-hidden'), null);
+      const esc = { key: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      for (const l of mockDocListeners) if (l.type === 'keydown' && !l.capture) l.fn(esc);
+      assert.equal(dlgB.open, false);
+      assert.equal(dlgA.open, true);
+      assert.equal(dlgA.inert, false);
+      assert.equal(mockWorkspace.inert, true);
+      dlgA.close();
+      assert.equal(mockWorkspace.inert, false);
+      assert.equal(mockBody.children.filter((c) => c.className === 'wk-dialog-backdrop').length, 0);
+
+      // Non-top close (open dlgA -> open dlgB -> close dlgA -> close dlgB) must not overwrite nextTop.hiddenNodes and lock UI
+      dlgA.showModal();
+      dlgB.showModal();
+      assert.equal(mockWorkspace.inert, true);
+      assert.equal(mockWorkspace.getAttribute('aria-hidden'), 'true');
+      dlgA.close();
+      assert.equal(dlgA.open, false);
+      assert.equal(dlgB.open, true);
+      assert.equal(mockWorkspace.inert, true);
+      assert.equal(mockWorkspace.getAttribute('aria-hidden'), 'true');
+      dlgB.close();
+      assert.equal(dlgB.open, false);
+      assert.equal(mockWorkspace.inert, false);
+      assert.equal(mockWorkspace.getAttribute('aria-hidden'), null);
+      assert.equal(dlgA.inert, false);
+      assert.equal(dlgA.getAttribute('aria-hidden'), null);
+      assert.equal(mockBody.children.filter((c) => c.className === 'wk-dialog-backdrop').length, 0);
+
+      // 2. afterPaint timer fallback when rAF is throttled & motion-ui document.hidden
+      w3Fixture.run('requestAnimationFrame = () => {}');
+      const afterPaintDone = w3Fixture.run('new Promise(resolve => afterPaint(resolve))');
+      await w3Fixture.flushTimers(64);
+      await afterPaintDone;
+      Object.defineProperty(doc, 'hidden', { configurable: true, get: () => true });
+      const card = doc.createElement('div');
+      w3Fixture.window.morrowMotion.prepare(card);
+      assert.notEqual(card.style.opacity, '0');
+      delete doc.hidden;
+
+      // 3. Compose title sync with Subject + preserving window label + Save draft keeps Use template + macOS Cmd+H / Cmd+Opt+F
+      w3Fixture.run(`
+        state.accounts = [{ id: 'live-1', email: 'me@example.test', platform: 'imap', folders: { primary: [{ id: 'INBOX', name: 'INBOX' }], more: [] } }];
+        state.accountId = 'live-1';
+        state.composeMeta = { accountId: 'live-1', kind: 'new', ordinaryDraftResume: false, baseTitle: 'New message' };
+        state.composeQueued = false;
+        state.composePartialReceipt = false;
+      `);
+      const subj = doc.getElementById('compose-subject');
+      const titleEl = doc.getElementById('compose-title');
+      const labelCtrl = doc.getElementById('compose-window-label-control');
+      const labelInput = doc.getElementById('compose-window-label');
+      doc.getElementById('compose').open = true;
+      labelCtrl.hidden = false;
+      labelInput.value = 'Finance';
+      subj.value = 'Q4\u0007 Close Summary';
+      subj.dispatchEvent(new win.Event('input', { bubbles: true }));
+      assert.equal(titleEl.textContent, 'Q4 Close Summary');
+      assert.equal(doc.title, 'Finance — Q4 Close Summary — Morrow Mail');
+      assert.equal(labelCtrl.hidden, false);
+      subj.value = '';
+      subj.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assert.equal(titleEl.textContent, 'New message');
+
+      w3Fixture.run(`
+        state.draftId = 'draft-123';
+        state.composeMeta.ordinaryDraftResume = false;
+        state.composeMeta.kind = 'new';
+        state.composeMeta.fromAddress = 'me@example.test';
+        state.composeIdentity = { accountId: 'live-1', fromAddress: 'me@example.test' };
+        state.composeInitializing = false;
+        state.composePending = false;
+        state.composeIdentityError = false;
+        morrowMailTemplates?.syncComposeButton?.();
+      `);
+      assert.equal(doc.getElementById('compose-template-open').hidden, false, 'Save draft on new compose keeps Use template visible');
+      assert.equal(doc.getElementById('compose-template-open').disabled, false, 'Save draft on new compose keeps Use template enabled');
+      w3Fixture.run('state.composeMeta.ordinaryDraftResume = true; morrowMailTemplates?.syncComposeButton?.();');
+      assert.equal(doc.getElementById('compose-template-open').hidden, true, 'Resumed ordinary draft hides Use template');
+      w3Fixture.run('state.composeMeta.ordinaryDraftResume = false; morrowMailTemplates?.syncComposeButton?.();');
+
+      // macOS Cmd+H passes through, Cmd+F opens Find without Replace, while real Cmd+Opt+F (key: 'ƒ', code: 'KeyF') opens Find & Replace; Windows Ctrl+H opens Find & Replace
+      const findPanel = doc.getElementById('compose-find-panel');
+      const findReplaceRow = doc.getElementById('compose-find-replace-row');
+      findPanel.hidden = true;
+      Object.defineProperty(win.navigator, 'platform', { configurable: true, get: () => 'MacIntel' });
+      const macHideEv = new win.KeyboardEvent('keydown', { key: 'h', metaKey: true, cancelable: true, bubbles: true });
+      doc.getElementById('compose').dispatchEvent(macHideEv);
+      assert.equal(macHideEv.defaultPrevented, false, 'macOS Cmd+H stays unbound for native Hide');
+      const macFindEv = new win.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, cancelable: true, bubbles: true });
+      doc.getElementById('compose').dispatchEvent(macFindEv);
+      assert.equal(macFindEv.defaultPrevented, true);
+      assert.equal(findPanel.hidden, false);
+      assert.equal(findReplaceRow.hidden, true);
+      doc.getElementById('compose-find-close').click();
+      assert.equal(findPanel.hidden, true);
+      const macReplEv = new win.KeyboardEvent('keydown', { key: 'ƒ', code: 'KeyF', metaKey: true, altKey: true, cancelable: true, bubbles: true });
+      doc.getElementById('compose').dispatchEvent(macReplEv);
+      assert.equal(macReplEv.defaultPrevented, true);
+      assert.equal(findPanel.hidden, false);
+      assert.equal(findReplaceRow.hidden, false);
+      assert.equal(w3Fixture.run('shortcutCatalog("MacIntel").find(r => /Find and replace/.test(r.action)).keys'), '⌘⌥F');
+      assert.equal(w3Fixture.run('shortcutCatalog("Win32").find(r => /Find and replace/.test(r.action)).keys'), 'Ctrl+H');
+
+      // 4. Translate selection toolbar & contextmenu inside compose modal
+      const trBtn = doc.getElementById('compose-translate-selection');
+      assert.ok(trBtn, '#compose-translate-selection present');
+      trBtn.click();
+      assert.match(doc.getElementById('compose-status').textContent, /Select authored text within one paragraph/);
+
+      // 5. Desktop Right preview responsive --list (keeps state.prefs.layout.list === 360) + column menu close
+      Object.defineProperty(win, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+      w3Fixture.run('state.prefs.layout = { folders: 260, list: 360, reading: 0 }; applyLayoutPanes(state.prefs.layout);');
+      const computedList = doc.documentElement.style.getPropertyValue('--list');
+      assert.equal(w3Fixture.run('state.prefs.layout.list'), 360);
+      assert.ok(parseInt(computedList, 10) >= 490 && parseInt(computedList, 10) <= 540, `Expected responsive --list 490..540, got ${computedList}`);
+      win.innerWidth = 960;
+      w3Fixture.run('applyLayoutPanes(state.prefs.layout);');
+      assert.equal(doc.documentElement.style.getPropertyValue('--list'), '360px');
+
+      w3Fixture.run('openMailColumnMenu({ preventDefault(){}, stopPropagation(){} })');
+      const colMenu = doc.getElementById('mail-column-menu');
+      colMenu.hidden = false;
+      win.dispatchEvent(new win.Event('blur'));
+      assert.equal(colMenu.hidden, true);
+      colMenu.hidden = false;
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true }));
+      assert.equal(colMenu.hidden, true);
+
+      // 6. Debug log captures errors, drops blank rows, exports log; OOO Refresh feedback; provider auto-select; Brain & Agent status
+      w3Fixture.run('showStatus("Sync timed out cleanly", true);');
+      assert.ok(w3Fixture.run('debugLines.some(l => l.source === "status.error" && l.text.includes("Sync timed out cleanly"))'));
+      w3Fixture.run('paintLog([{ at: 1, source: "host", text: "   " }, { at: 2, source: "host", text: "Visible line" }]);');
+      assert.equal(w3Fixture.run('supportLogLines.length'), 1);
+
+      doc.getElementById('support-preview').value = 'Header\nLine 1';
+      await w3Fixture.run('saveSupportLog()');
+      assert.equal(doc.getElementById('support-copy-status').textContent, 'Saved debug log.');
+      doc.getElementById('support-preview').value = '__CANCEL__';
+      await w3Fixture.run('saveSupportLog()');
+      assert.equal(doc.getElementById('support-copy-status').textContent, 'Export cancelled.');
+      doc.getElementById('support-preview').value = '__CANCELED__';
+      await w3Fixture.run('saveSupportLog()');
+      assert.equal(doc.getElementById('support-copy-status').textContent, 'Export cancelled.');
+      doc.getElementById('support-preview').value = '__FAIL__';
+      await w3Fixture.run('saveSupportLog()');
+      assert.equal(doc.getElementById('support-copy-status').textContent, 'Use Copy to save from clipboard.');
+
+      w3Fixture.run('state.settingsAccountId = "live-1";');
+      const oooBtn = doc.getElementById('ooo-refresh');
+      oooBtn.focus();
+      await w3Fixture.run('refreshVacation()');
+      assert.equal(oooBtn.disabled, false);
+      assert.match(doc.getElementById('ooo-status').textContent, /^Status checked · /);
+
+      w3Fixture.run('state.accountId = "__morrow_local__"; showProviderPage();');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(w3Fixture.run('state.accountId'), 'live-1');
+
+      await w3Fixture.run('requestBrainJob(["emailBrain:refresh"], "refresh", { source: "quota" })');
+      assert.equal(w3Fixture.run('brainMessage(brainView).text'), 'Daily AI limit reached.');
+      await w3Fixture.run('requestBrainJob(["emailBrain:refresh"], "refresh", { source: "open" })');
+      assert.equal(w3Fixture.run('brainMessage(brainView).text'), 'Needs an AI key. Open Settings → AI.');
+
+      assert.equal(
+        w3Fixture.run('botListenerStatus({ enabled: true, listen: { listening: false }, mcp: { launcherAvailable: false } })'),
+        'Local HTTP listener (127.0.0.1:47831) is disabled in this standalone desktop build.'
+      );
+      w3Fixture.run('paintBotAccess({ enabled: true, listen: { listening: false }, mcp: { launcherAvailable: false }, grants: [], drafts: [] })');
+      assert.equal(doc.getElementById('bot-retry').hidden, true);
+    } finally {
+      w3Fixture.dom.window.close();
+    }
+  }
 }
 module.exports={run};
 if(require.main===module)run().catch(error=>{console.error(error);process.exitCode=1;});

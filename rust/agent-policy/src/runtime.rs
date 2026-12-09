@@ -375,17 +375,99 @@ pub(crate) fn read_json_or_empty(path: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+pub fn migrate_legacy_plaintext_api_key(
+    host: &mut dyn SpokeHost,
+    profile_dir: &Path,
+) -> Result<bool, String> {
+    let ai_path = profile_dir.join("ai.json");
+    let parent = ensure_safe_config_path_shape(&ai_path)?;
+    let link_meta = match fs::symlink_metadata(&ai_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.to_string()),
+    };
+    check_parent_dir_safe(parent)?;
+    check_regular_single_link(&link_meta)?;
+    if link_meta.len() > MAX_JSON_FILE_BYTES as u64 {
+        return Err("Configuration record exceeds size limit.".to_owned());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_nofollow_flags(&mut opts);
+    let file = opts.open(&ai_path).map_err(|e| e.to_string())?;
+    let file_meta = file.metadata().map_err(|e| e.to_string())?;
+    check_regular_single_link(&file_meta)?;
+    if file_meta.len() > MAX_JSON_FILE_BYTES as u64 {
+        return Err("Configuration record exceeds size limit.".to_owned());
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_JSON_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() > MAX_JSON_FILE_BYTES {
+        return Err("Configuration record exceeds size limit.".to_owned());
+    }
+    let mut parsed: Value = serde_json::from_slice(&raw)
+        .map_err(|_| "Could not parse legacy ai.json during credential migration.".to_owned())?;
+    let Some(obj) = parsed.as_object_mut() else {
+        return Ok(false);
+    };
+    if !obj.contains_key("apiKey") {
+        return Ok(false);
+    }
+    let legacy_key = obj
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if !legacy_key.is_empty() {
+        let existing = read_api_key_secret(host)?;
+        if existing.is_empty() {
+            host.write_secret(API_KEY_SECRET, &json!({ "apiKey": legacy_key }).to_string())?;
+            let confirmed = read_api_key_secret(host)?;
+            if confirmed != legacy_key {
+                return Err(
+                    "Failed to verify migrated API key in secure storage; legacy ai.json preserved."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    obj.remove("apiKey");
+    write_json_atomic(&ai_path, &Value::Object(obj.clone()))?;
+    Ok(true)
+}
+
 pub(crate) fn load_config_record(
     host: &dyn SpokeHost,
     profile_dir: &Path,
 ) -> Result<config::Config, String> {
+    let env_key = std::env::var("MORROW_AI_API_KEY").ok();
+    load_config_record_with_env(host, profile_dir, env_key.as_deref())
+}
+
+pub(crate) fn load_config_record_with_env(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    env_api_key: Option<&str>,
+) -> Result<config::Config, String> {
     let mut file = read_json_or_empty(&profile_dir.join("ai.json"));
-    // Prefer SecretStore for the API key; only fall back to legacy ai.json when absent.
+    // Prefer SecretStore for the API key; only fall back to legacy ai.json and then MORROW_AI_API_KEY when absent.
     let secret_key = read_api_key_secret(host)?;
     if !secret_key.is_empty() {
         file["apiKey"] = Value::String(secret_key);
     }
-    Ok(config::load(&file, &json!({})))
+    let has_saved_key = !file["apiKey"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty();
+    let env = match (!has_saved_key).then_some(env_api_key).flatten() {
+        Some(key) if !key.trim().is_empty() => json!({ "MORROW_AI_API_KEY": key }),
+        _ => json!({}),
+    };
+    Ok(config::load(&file, &env))
 }
 
 pub(crate) fn public_config_json(cfg: &config::Config) -> Value {

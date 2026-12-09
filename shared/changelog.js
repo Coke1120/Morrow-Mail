@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.2.0": [
+      "Deliver native desktop upgrades across macOS and Windows: cascaded secondary windows, Cmd+P printing and HTML-to-PDF receipts, native file and save dialogs, persistent WebKit storage, single-instance locking, and accessible modal dialogs.",
+      "Add live AI draft streaming, email summarization, and multi-window translation with cancellation, ChatGPT OAuth credential alignment, automatic SecretStore migration for legacy ai.json keys, Email Brain refresh completion, and smart Compose recipient paste and chip drag-and-drop.",
+      "Download and preview attachments (.csv, .tsv, .zip) on demand, display inline IMAP cid: images on initial sync, confirm one-click List-Unsubscribe with DKIM checks, and search CJK messages accurately alongside Snoozed and Local Folders actions.",
+      "Validate multi-recipient SMTP addresses, auto-create and upgrade live 17-table mail.sqlite storage idempotently, align secondary Reader/Compose/Translate windows, and polish the default 5-column layout, Settings overflow, and atomic Debug Log export.",
+    ],
     "2.1.5": [
       "Add lightweight background sync with IMAP IDLE and native new-mail notifications, incremental Gmail and IMAP synchronization with on-demand full message bodies, full 14-channel remote mailbox settlement, RFC 2047/2231 MIME attachments, scheduled-send execution, and Compose Attach from Inbox.",
       "Compact the top mail shell and align pane headers, and add Mark as Spam, Block Sender confirmation, and Blocked Senders management with live IMAP moves and inbox rules.",
@@ -324,7 +330,7 @@
       "All Account Mail is a collapsible section. Choosing the header expands or collapses it and does not open a list. Inbox opens the same merged list and keeps the Unread chip. Gmail still uses cached All Mail; other accounts use Inbox. Outbox stays beside Inbox as the local undo queue.",
       "The open message shows its date and time on the From row, right-aligned, in the main reading pane and in a separate reader window. That text uses the reader's existing date and time format. Loading and download-error headers use the same row. To and Cc stay on the lines below.",
       "Agent Todos includes List and Card. List stays the default. Card shows the sender, subject, one Agent reason line, and Reply and Done. Hover, Tab focus, or a tap opens the same detail: a fuller summary, the classification reason, one thread line, and Reply, Done, and Dismiss. Escape or leaving the card dismisses it. The page header does not repeat that detail. Opening the detail does not open the message or complete the todo.",
-      "Settings → Learned lists explicit moves among Needs You, FYI, and Other, repeated Mark as read or a successful reply for one sender or thread, and opened or dismissed suggestion labels. The same pattern is Learned after 3 times. The list is kept in agent-learning.json on this computer. Delete removes that pattern and its count, and an action that already started does not recreate it. Learned rows do not rewrite Brain categories, triage prompts, or mailbox rules, and they do not send mail, mark mail read, or complete a todo. A Learned category stays a hint until that message is moved.",
+      "Settings → General → Learned lists explicit moves among Needs You, FYI, and Other, repeated Mark as read or a successful reply for one sender or thread, and opened or dismissed suggestion labels. The same pattern is Learned after 3 times. The list is kept in agent-learning.json on this computer. Delete removes that pattern and its count, and an action that already started does not recreate it. Learned rows do not rewrite Brain categories, triage prompts, or mailbox rules, and they do not send mail, mark mail read, or complete a todo. A Learned category stays a hint until that message is moved.",
       "The Electron/Node security bump is not in this version.",
     ],
     "0.3.8": [

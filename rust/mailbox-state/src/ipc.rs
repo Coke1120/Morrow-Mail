@@ -67,7 +67,14 @@ fn check_reader_scope(
 ) -> Result<(), StateError> {
     if !matches!(
         channel,
-        "mail:markRead" | "mail:toggleStar" | "mail:archive" | "mail:delete" | "mail:moveToFolder"
+        "mail:markRead"
+            | "mail:markReadBatch"
+            | "mail:toggleStar"
+            | "mail:archive"
+            | "mail:delete"
+            | "mail:moveToFolder"
+            | "mail:snoozeThread"
+            | "mail:unsnoozeThread"
     ) {
         return Err(StateError::new("invalid", "Unsupported window."));
     }
@@ -79,6 +86,15 @@ fn check_reader_scope(
     if seed_account.is_empty() || seed_message.is_empty() {
         return Err(StateError::new("invalid", "Reader window is not bound."));
     }
+    if matches!(channel, "mail:snoozeThread" | "mail:unsnoozeThread") {
+        if payload.get("accountId").and_then(Value::as_str) != Some(seed_account) {
+            return Err(StateError::new(
+                "invalid",
+                "Action does not belong to this reader.",
+            ));
+        }
+        return Ok(());
+    }
     if let Some(req_acc) = payload.get("accountId").and_then(Value::as_str) {
         if req_acc != seed_account {
             return Err(StateError::new(
@@ -86,6 +102,75 @@ fn check_reader_scope(
                 "Action does not belong to this reader.",
             ));
         }
+    }
+    if channel == "mail:markReadBatch" {
+        let mut saw_id = false;
+        if let Some(items_val) = payload.get("items") {
+            let Some(items) = items_val.as_array() else {
+                return Err(StateError::new(
+                    "invalid",
+                    "Action does not belong to this reader.",
+                ));
+            };
+            if items.len() != 1 {
+                return Err(StateError::new(
+                    "invalid",
+                    "Action does not belong to this reader.",
+                ));
+            }
+            let item = &items[0];
+            if let Some(item_acc) = item.get("accountId").and_then(Value::as_str) {
+                if item_acc != seed_account {
+                    return Err(StateError::new(
+                        "invalid",
+                        "Action does not belong to this reader.",
+                    ));
+                }
+            }
+            let item_msg = item
+                .get("emailId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if item_msg != seed_message {
+                return Err(StateError::new(
+                    "invalid",
+                    "Action does not belong to this reader.",
+                ));
+            }
+            saw_id = true;
+        }
+        if let Some(ids_val) = payload.get("emailIds") {
+            let Some(ids) = ids_val.as_array() else {
+                return Err(StateError::new(
+                    "invalid",
+                    "Action does not belong to this reader.",
+                ));
+            };
+            if ids.len() != 1 || ids[0].as_str() != Some(seed_message) {
+                return Err(StateError::new(
+                    "invalid",
+                    "Action does not belong to this reader.",
+                ));
+            }
+            saw_id = true;
+        }
+        if let Some(single_id) = payload.get("emailId").and_then(Value::as_str) {
+            if single_id != seed_message {
+                return Err(StateError::new(
+                    "invalid",
+                    "Action does not belong to this reader.",
+                ));
+            }
+            saw_id = true;
+        }
+        if !saw_id {
+            return Err(StateError::new(
+                "invalid",
+                "Action does not belong to this reader.",
+            ));
+        }
+        return Ok(());
     }
     let req_msg = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
     if req_msg != seed_message {
@@ -352,15 +437,59 @@ mod tests {
         .unwrap();
         assert_eq!(cross_del["value"]["success"], false);
 
-        // Reader must reject snoozeThread / unsnoozeThread (even for its own accountId/threadId).
+        // Reader allows single-item [seed_message] markReadBatch and rejects multi/cross-message batches.
+        let batch_ok = dispatch(
+            &mut reader_host,
+            "mail:markReadBatch",
+            &json!({ "items": [{ "emailId": "m_uid0", "accountId": "a1" }], "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(batch_ok["value"]["success"], true);
+
+        let batch_multi = dispatch(
+            &mut reader_host,
+            "mail:markReadBatch",
+            &json!({ "items": [{ "emailId": "m_uid0" }, { "emailId": "m_uid5" }], "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(batch_multi["value"]["success"], false);
+        assert_eq!(batch_multi["value"]["error"]["code"], "invalid");
+
+        let batch_cross = dispatch(
+            &mut reader_host,
+            "mail:markReadBatch",
+            &json!({ "items": [{ "emailId": "m_uid5" }], "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(batch_cross["value"]["success"], false);
+        assert_eq!(batch_cross["value"]["error"]["code"], "invalid");
+
+        // Reader allows seed_account-scoped snoozeThread / unsnoozeThread and rejects cross-account calls.
+        let cross_snooze = dispatch(
+            &mut reader_host,
+            "mail:snoozeThread",
+            &json!({ "accountId": "a_other", "threadId": "t1", "snoozedUntil": valid_iso }),
+        )
+        .unwrap();
+        assert_eq!(cross_snooze["value"]["success"], false);
+        assert_eq!(cross_snooze["value"]["error"]["code"], "invalid");
+
+        let cross_unsnooze = dispatch(
+            &mut reader_host,
+            "mail:unsnoozeThread",
+            &json!({ "accountId": "a_other", "threadId": "t1" }),
+        )
+        .unwrap();
+        assert_eq!(cross_unsnooze["value"]["success"], false);
+        assert_eq!(cross_unsnooze["value"]["error"]["code"], "invalid");
+
         let reader_snooze = dispatch(
             &mut reader_host,
             "mail:snoozeThread",
             &json!({ "accountId": "a1", "threadId": "t1", "snoozedUntil": valid_iso }),
         )
         .unwrap();
-        assert_eq!(reader_snooze["value"]["success"], false);
-        assert_eq!(reader_snooze["value"]["error"]["code"], "invalid");
+        assert_eq!(reader_snooze["value"]["success"], true);
 
         let reader_unsnooze = dispatch(
             &mut reader_host,
@@ -368,8 +497,7 @@ mod tests {
             &json!({ "accountId": "a1", "threadId": "t1" }),
         )
         .unwrap();
-        assert_eq!(reader_unsnooze["value"]["success"], false);
-        assert_eq!(reader_unsnooze["value"]["error"]["code"], "invalid");
+        assert_eq!(reader_unsnooze["value"]["success"], true);
 
         // SQLite hardening: symlinked sidecar must fail closed.
         #[cfg(unix)]

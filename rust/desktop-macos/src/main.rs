@@ -7,6 +7,7 @@ mod dev_profile;
 mod live;
 #[path = "../../startup-upgrade-fixture/src/run_directory.rs"]
 mod run_directory;
+mod single_instance;
 #[path = "../../desktop-fixture/startup_upgrade.rs"]
 mod startup_upgrade;
 #[path = "../../desktop-fixture/templates.rs"]
@@ -19,14 +20,24 @@ use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
 use live::{LiveProfile, WindowKind};
 use morrow_desktop_runtime::{
     live_core::async_ipc::{is_slow_spoke_channel, SpokePool, MAX_SPOKE_WORKERS},
+    quit::{
+        prompt as build_quit_prompt, QuitChoice as RuntimeQuitChoice, QuitPromptHandshake,
+        QuitResolution,
+    },
     windows::{place, Size},
 };
 use morrow_ipc_bridge::EventChannel;
 use morrow_ipc_dispatcher::{
-    dedicated::classify_payload, max_payload_bytes, normalize_error, route, session::WindowKey,
+    dedicated::{
+        classify_payload, parse_quit_scheduled_choice, parse_quit_scheduled_shown,
+        QuitChoice as DedicatedQuitChoice,
+    },
+    max_payload_bytes, normalize_error, route,
+    session::WindowKey,
     Operation, Owner, Rejection, Window,
 };
 use serde_json::{json, Value};
+use single_instance::{acquire_or_handoff, AcquireOutcome, SingleInstanceGuard};
 use startup_upgrade::acknowledge_batches;
 use std::{
     env, fs,
@@ -94,6 +105,15 @@ enum HostRequest {
     OpenUrl {
         url: Option<String>,
     },
+    OpenExternalLink {
+        url: Option<String>,
+    },
+    BeforeQuit,
+    #[serde(rename_all = "camelCase")]
+    QuitPromptTimeout {
+        nonce: String,
+    },
+    ConfirmQuitAnyway,
     SmokeClipboard,
     SmokeExternalUrls,
     SmokeNotifications,
@@ -255,38 +275,174 @@ fn spawn_live_slow_if_needed(
     Some(Value::Null)
 }
 
+#[derive(Default)]
+struct QuitGuard {
+    confirmed: bool,
+    handshake: Option<QuitPromptHandshake>,
+}
+
+fn write_host_action(output: &Arc<Mutex<Box<dyn Write + Send>>>, frame: Value) -> io::Result<()> {
+    let mut guard = output
+        .lock()
+        .map_err(|_| io::Error::other("Host reply pipe poisoned"))?;
+    writeln!(guard, "{frame}")?;
+    guard.flush()
+}
+
+fn handle_before_quit(backend: &mut BackendRef<'_>, quit_guard: &mut QuitGuard) -> Value {
+    if quit_guard.confirmed {
+        return json!({ "value": { "allowQuit": true } });
+    }
+    let BackendRef::Live(live) = backend else {
+        return json!({ "value": { "allowQuit": true } });
+    };
+    if quit_guard.handshake.is_some() {
+        return json!({ "value": { "allowQuit": false, "alreadyPending": true } });
+    }
+    let list_reply = live.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "operation": "invoke",
+            "channel": "mail:listScheduled",
+            "payload": {}
+        }),
+    );
+    let filtered_rows;
+    let prompt_input = if list_reply["value"]["success"] == true {
+        if let Some(items) = list_reply["value"]["data"].as_array() {
+            let active: Vec<Value> = items
+                .iter()
+                .filter(|row| matches!(row["status"].as_str(), Some("pending" | "sending")))
+                .cloned()
+                .collect();
+            filtered_rows = Value::Array(active);
+            Some(&filtered_rows)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(prompt) = build_quit_prompt(prompt_input) else {
+        return json!({ "value": { "allowQuit": true } });
+    };
+    let Ok(nonce) = single_instance::random_hex(16) else {
+        return json!({ "error": "Unable to generate quit prompt nonce" });
+    };
+    let Ok(handshake) = QuitPromptHandshake::start(nonce.clone()) else {
+        return json!({ "error": "Unable to start quit prompt handshake" });
+    };
+    let mut prompt_val = match serde_json::to_value(&prompt) {
+        Ok(val) => val,
+        Err(_) => return json!({ "error": "Unable to serialize quit prompt" }),
+    };
+    if let Some(obj) = prompt_val.as_object_mut() {
+        obj.insert("nonce".to_owned(), json!(nonce));
+        if obj.get("uncertain").and_then(Value::as_bool) == Some(true) {
+            obj.entry("title".to_owned())
+                .or_insert_with(|| json!("Quit Morrow Mail?"));
+            obj.entry("body".to_owned()).or_insert_with(|| {
+                json!("Scheduled messages could not be checked right now. Any pending scheduled messages will not send while Morrow Mail is closed.")
+            });
+        }
+    }
+    quit_guard.handshake = Some(handshake);
+    json!({
+        "value": {
+            "allowQuit": false,
+            "prompt": prompt_val,
+        }
+    })
+}
+
+struct DispatchCtx<'a, 'b> {
+    backend: &'a mut BackendRef<'b>,
+    compose: &'a mut ComposeWindows,
+    translate: &'a mut TranslateWindows,
+    quit_guard: &'a mut QuitGuard,
+    spoke_pool: &'a SpokePool,
+    output: &'a Arc<Mutex<Box<dyn Write + Send>>>,
+    smoke: bool,
+}
+
 fn try_dispatch_window(
     window: Window,
     key: WindowKey,
     body: &Value,
-    backend: &mut BackendRef<'_>,
-    compose: &mut ComposeWindows,
-    translate: &mut TranslateWindows,
-    spoke_pool: &SpokePool,
-    output: &Arc<Mutex<Box<dyn Write + Send>>>,
     request_id: Option<u64>,
+    ctx: &mut DispatchCtx<'_, '_>,
 ) -> Option<Value> {
-    if let Some(sub_reply) = dispatch_subscription(window, body, backend, key) {
+    if let Some(sub_reply) = dispatch_subscription(window, body, ctx.backend, key) {
         return Some(sub_reply);
     }
     let mut deferred = false;
-    let reply = dispatch(window, body, |owner, _| {
+    let reply = dispatch(window, body, |owner, channel| {
+        if window == Window::Main && owner == Owner::Main {
+            if channel == "app:quitScheduledShown" {
+                if let Ok(nonce) =
+                    parse_quit_scheduled_shown(body.get("payload").unwrap_or(&Value::Null))
+                {
+                    if let Some(hs) = ctx.quit_guard.handshake.as_mut() {
+                        let _ = hs.on_shown(&nonce);
+                    }
+                }
+                return json!({ "value": Value::Null });
+            }
+            if channel == "app:quitScheduledChoice" {
+                if let Ok((nonce, choice)) =
+                    parse_quit_scheduled_choice(body.get("payload").unwrap_or(&Value::Null))
+                {
+                    let rt_choice = match choice {
+                        DedicatedQuitChoice::Quit => RuntimeQuitChoice::Quit,
+                        DedicatedQuitChoice::Stay => RuntimeQuitChoice::Stay,
+                        DedicatedQuitChoice::View => RuntimeQuitChoice::View,
+                    };
+                    if let Some(hs) = ctx.quit_guard.handshake.as_mut() {
+                        if let Some(res) = hs.on_choice(&nonce, rt_choice) {
+                            ctx.quit_guard.handshake = None;
+                            if res == QuitResolution::Quit {
+                                ctx.quit_guard.confirmed = true;
+                                let _ = write_host_action(
+                                    ctx.output,
+                                    json!({ "hostAction": "terminateNow" }),
+                                );
+                            }
+                        }
+                    }
+                }
+                return json!({ "value": Value::Null });
+            }
+        }
+        let allow_main_draft_epoch = !ctx.smoke && matches!(ctx.backend, BackendRef::Live(_));
         let local = match (window, owner) {
-            (Window::Main, Owner::Translate) => translate.reply(TranslateOrigin::Producer, body),
-            (Window::Main, Owner::Compose) => compose.reply(Origin::Main, body),
-            (Window::Reader, Owner::Translate) => translate.reply(TranslateOrigin::Producer, body),
-            (Window::Reader, Owner::Compose) => compose.reply(Origin::Reader, body),
+            (Window::Main, Owner::Translate) => {
+                ctx.translate.reply(TranslateOrigin::Producer, body)
+            }
+            (Window::Main, Owner::Compose) => ctx.compose.reply_with_live_draft_authority(
+                Origin::Main,
+                body,
+                allow_main_draft_epoch,
+            ),
+            (Window::Reader, Owner::Translate) => {
+                ctx.translate.reply(TranslateOrigin::Producer, body)
+            }
+            (Window::Reader, Owner::Compose) => {
+                ctx.compose
+                    .reply_with_live_draft_authority(Origin::Reader, body, false)
+            }
             (Window::Compose, Owner::Compose) => {
                 if let WindowKey::Compose(id) = key {
-                    compose.reply(Origin::Compose(id), body)
+                    ctx.compose.reply(Origin::Compose(id), body)
                 } else {
                     None
                 }
             }
-            (Window::Compose, Owner::Translate) => translate.reply(TranslateOrigin::Other, body),
+            (Window::Compose, Owner::Translate) => {
+                ctx.translate.reply(TranslateOrigin::Other, body)
+            }
             (Window::Translate, Owner::Translate) => {
                 if let WindowKey::Translate(id) = key {
-                    translate.reply(TranslateOrigin::Translate(id), body)
+                    ctx.translate.reply(TranslateOrigin::Translate(id), body)
                 } else {
                     None
                 }
@@ -296,7 +452,7 @@ fn try_dispatch_window(
         if let Some(reply) = local {
             return reply;
         }
-        match backend {
+        match ctx.backend {
             BackendRef::Fixture(desktop) => match window {
                 Window::Main => desktop.reply(&body.to_string()),
                 Window::Reader => desktop.reply_reader(&body.to_string()),
@@ -307,7 +463,13 @@ fn try_dispatch_window(
             },
             BackendRef::Live(live) => {
                 if let Some(status) = spawn_live_slow_if_needed(
-                    spoke_pool, output, request_id, live, window, key, body,
+                    ctx.spoke_pool,
+                    ctx.output,
+                    request_id,
+                    live,
+                    window,
+                    key,
+                    body,
                 ) {
                     if status.is_null() {
                         deferred = true;
@@ -334,6 +496,7 @@ fn serve_loop(
     output: Arc<Mutex<Box<dyn Write + Send>>>,
 ) -> io::Result<()> {
     let mut spoke_pool = SpokePool::new(MAX_SPOKE_WORKERS);
+    let mut quit_guard = QuitGuard::default();
     for request in input.lines() {
         let request = request?;
         let raw_value = serde_json::from_str::<Value>(&request).ok();
@@ -344,80 +507,101 @@ fn serve_loop(
         let parsed = raw_value.and_then(|val| serde_json::from_value::<HostRequest>(val).ok());
         let response = match parsed {
             Some(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => {
-                let Some(reply) = try_dispatch_window(
-                    Window::Main,
-                    WindowKey::Main,
-                    &body,
+                let mut ctx = DispatchCtx {
                     backend,
                     compose,
                     translate,
-                    &spoke_pool,
-                    &output,
-                    request_id,
-                ) else {
+                    quit_guard: &mut quit_guard,
+                    spoke_pool: &spoke_pool,
+                    output: &output,
+                    smoke,
+                };
+                let Some(reply) =
+                    try_dispatch_window(Window::Main, WindowKey::Main, &body, request_id, &mut ctx)
+                else {
                     continue;
                 };
                 reply
             }
             Some(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+                let mut ctx = DispatchCtx {
+                    backend,
+                    compose,
+                    translate,
+                    quit_guard: &mut quit_guard,
+                    spoke_pool: &spoke_pool,
+                    output: &output,
+                    smoke,
+                };
                 let Some(reply) = try_dispatch_window(
                     Window::Reader,
                     WindowKey::Reader(1),
                     &body,
-                    backend,
-                    compose,
-                    translate,
-                    &spoke_pool,
-                    &output,
                     request_id,
+                    &mut ctx,
                 ) else {
                     continue;
                 };
                 reply
             }
             Some(HostRequest::AiSetup(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+                let mut ctx = DispatchCtx {
+                    backend,
+                    compose,
+                    translate,
+                    quit_guard: &mut quit_guard,
+                    spoke_pool: &spoke_pool,
+                    output: &output,
+                    smoke,
+                };
                 let Some(reply) = try_dispatch_window(
                     Window::AiSetup,
                     WindowKey::AiSetup,
                     &body,
-                    backend,
-                    compose,
-                    translate,
-                    &spoke_pool,
-                    &output,
                     request_id,
+                    &mut ctx,
                 ) else {
                     continue;
                 };
                 reply
             }
             Some(HostRequest::Compose { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
+                let mut ctx = DispatchCtx {
+                    backend,
+                    compose,
+                    translate,
+                    quit_guard: &mut quit_guard,
+                    spoke_pool: &spoke_pool,
+                    output: &output,
+                    smoke,
+                };
                 let Some(reply) = try_dispatch_window(
                     Window::Compose,
                     WindowKey::Compose(id),
                     &body,
-                    backend,
-                    compose,
-                    translate,
-                    &spoke_pool,
-                    &output,
                     request_id,
+                    &mut ctx,
                 ) else {
                     continue;
                 };
                 reply
             }
             Some(HostRequest::Translate { id, body }) if request.len() <= MAX_COMPOSE_BYTES => {
+                let mut ctx = DispatchCtx {
+                    backend,
+                    compose,
+                    translate,
+                    quit_guard: &mut quit_guard,
+                    spoke_pool: &spoke_pool,
+                    output: &output,
+                    smoke,
+                };
                 let Some(reply) = try_dispatch_window(
                     Window::Translate,
                     WindowKey::Translate(id),
                     &body,
-                    backend,
-                    compose,
-                    translate,
-                    &spoke_pool,
-                    &output,
                     request_id,
+                    &mut ctx,
                 ) else {
                     continue;
                 };
@@ -475,6 +659,37 @@ fn serve_loop(
                 }
                 BackendRef::Live(live) => live.open_local_link_url(url.as_deref()),
             },
+            Some(HostRequest::OpenExternalLink { url }) => {
+                let raw = url.as_deref().unwrap_or("");
+                match backend {
+                    BackendRef::Fixture(_) => {
+                        match morrow_ipc_dispatcher::spoke::validate_external_url(raw) {
+                            Ok(_) => json!({ "value": true }),
+                            Err(err) => json!({ "error": err }),
+                        }
+                    }
+                    BackendRef::Live(live) => match live.open_external_url(raw) {
+                        Ok(_) => json!({ "value": true }),
+                        Err(err) => json!({ "error": err }),
+                    },
+                }
+            }
+            Some(HostRequest::BeforeQuit) => handle_before_quit(backend, &mut quit_guard),
+            Some(HostRequest::QuitPromptTimeout { nonce }) => {
+                if quit_guard
+                    .handshake
+                    .as_mut()
+                    .is_some_and(|hs| hs.nonce() == nonce && hs.on_timeout().is_some())
+                {
+                    quit_guard.handshake = None;
+                }
+                json!({ "value": true })
+            }
+            Some(HostRequest::ConfirmQuitAnyway) => {
+                quit_guard.handshake = None;
+                quit_guard.confirmed = true;
+                json!({ "value": true })
+            }
             Some(HostRequest::SmokeClipboard) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.smoke_clipboard_text() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
@@ -754,6 +969,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !root.join("renderer/features-catalog.js").is_file() {
         return Err("Generate the features catalog before opening the renderer".into());
     }
+
+    #[derive(Default)]
+    struct HandoffPipe {
+        pipe: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
+        queued_activations: Vec<Vec<String>>,
+    }
+
+    fn filter_message_links(args: &[String]) -> Vec<String> {
+        args.iter()
+            .filter(|arg| {
+                split_url_scheme(arg)
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("morrow-message"))
+            })
+            .take(8)
+            .cloned()
+            .collect()
+    }
+
+    let handoff_pipe = Arc::new(Mutex::new(HandoffPipe::default()));
+    let mut _instance_guard: Option<SingleInstanceGuard> = None;
+    let mut data_store_uuid: Option<String> = None;
+    if let Backend::Live(ref live) = backend {
+        if !smoke {
+            let si_pipe = Arc::clone(&handoff_pipe);
+            match acquire_or_handoff(live.directory(), &startup_links, move |args| {
+                let urls = filter_message_links(&args);
+                let frame = json!({
+                    "hostAction": "activateApp",
+                    "urls": urls,
+                });
+                if let Ok(mut slot) = si_pipe.lock() {
+                    if let Some(ref pipe) = slot.pipe {
+                        let _ = write_host_action(pipe, frame);
+                    } else if slot.queued_activations.len() < 8 {
+                        slot.queued_activations.push(urls);
+                    }
+                }
+            })? {
+                AcquireOutcome::Primary(guard) => {
+                    _instance_guard = Some(guard);
+                }
+                AcquireOutcome::SecondaryForwarded => return Ok(()),
+            }
+            data_store_uuid = Some(live::website_data_store_uuid(live.directory())?);
+        }
+    }
+
     let adapter = match bundle_dir {
         Some(dir) => dir.join("morrow-webview"),
         None => PathBuf::from(concat!(env!("OUT_DIR"), "/morrow-webview")),
@@ -770,6 +1032,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     } else if matches!(backend, Backend::Live(_)) {
         host.arg("--live");
+        if let Some(ref uuid) = data_store_uuid {
+            host.arg("--data-store-id").arg(uuid);
+        }
     }
     if startup_links.len() == 1 {
         host.arg(&startup_links[0]);
@@ -784,6 +1049,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let replies: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(
         child.stdin.take().expect("piped host stdin"),
     )));
+    if let Ok(mut slot) = handoff_pipe.lock() {
+        slot.pipe = Some(Arc::clone(&replies));
+        for urls in slot.queued_activations.drain(..) {
+            let _ = write_host_action(
+                &replies,
+                json!({ "hostAction": "activateApp", "urls": urls }),
+            );
+        }
+    }
     let mut host = ChildGuard::new(child);
     let served = {
         let mut compose = ComposeWindows::default();
@@ -791,6 +1065,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut backend_ref = match &mut backend {
             Backend::Fixture(desktop) => BackendRef::Fixture(desktop),
             Backend::Live(live) => {
+                live.attach_window_pipe(Arc::clone(&replies));
                 if !smoke {
                     live.attach_host_pipe(Arc::clone(&replies));
                     let event_live = live.clone();
@@ -1107,5 +1382,249 @@ mod tests {
         drop(waited_guard);
         assert_eq!(kills.load(Ordering::SeqCst), 1);
         assert_eq!(waits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn before_quit_and_quit_scheduled_handshake_block_until_confirmed_and_emit_terminate() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter {
+            tx: mpsc::Sender<String>,
+            pending: Vec<u8>,
+        }
+        impl Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    let _ = self.tx.send(String::from_utf8_lossy(&line).into_owned());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE scheduled_sends (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                send_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                error TEXT,
+                message_id TEXT,
+                receipt_json TEXT,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+            VALUES ('sched-1', 'acc-1', '{\"subject\":\"Pending Invoice\"}', 1893456000000, 'pending', 1700000000000),
+                   ('sched-failed', 'acc-1', '{\"subject\":\"Failed Item\"}', 1893456000000, 'failed', 1700000000000);",
+        )
+        .unwrap();
+        drop(db);
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let shared_out: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(ChannelWriter {
+                tx,
+                pending: Vec::new(),
+            })));
+        let mut live = LiveProfile::new_with_mode(dir.path().to_path_buf(), true).unwrap();
+        let mut compose = ComposeWindows::default();
+        let mut translate = TranslateWindows::default();
+        let mut backend = BackendRef::Live(&mut live);
+
+        let mut quit_guard = QuitGuard::default();
+        let first_prompt = handle_before_quit(&mut backend, &mut quit_guard);
+        assert_eq!(first_prompt["value"]["allowQuit"], false);
+        assert_eq!(first_prompt["value"]["prompt"]["count"], 1);
+        assert_eq!(
+            first_prompt["value"]["prompt"]["items"][0]["subject"],
+            "Pending Invoice"
+        );
+        let nonce1 = first_prompt["value"]["prompt"]["nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!nonce1.is_empty());
+
+        // Second BeforeQuit while prompt is active preserves existing nonce.
+        let dup_prompt = handle_before_quit(&mut backend, &mut quit_guard);
+        assert_eq!(dup_prompt["value"]["allowQuit"], false);
+        assert_eq!(dup_prompt["value"]["alreadyPending"], true);
+
+        // Wrong nonce is ignored; Stay clears handshake without confirming quit.
+        let stay_req = json!({
+            "requestId": 1,
+            "source": "main",
+            "request": {
+                "operation": "send",
+                "channel": "app:quitScheduledChoice",
+                "payload": { "nonce": "wrong-nonce", "choice": "quit" }
+            }
+        });
+        let shown_req = json!({
+            "requestId": 2,
+            "source": "main",
+            "request": {
+                "operation": "send",
+                "channel": "app:quitScheduledShown",
+                "payload": { "nonce": nonce1 }
+            }
+        });
+        let stay_valid_req = json!({
+            "requestId": 3,
+            "source": "main",
+            "request": {
+                "operation": "send",
+                "channel": "app:quitScheduledChoice",
+                "payload": { "nonce": nonce1, "choice": "stay" }
+            }
+        });
+        let input_data = format!("{stay_req}\n{shown_req}\n{stay_valid_req}\n");
+        serve_loop(
+            &mut backend,
+            &mut compose,
+            &mut translate,
+            true,
+            io::Cursor::new(input_data.into_bytes()),
+            Arc::clone(&shared_out),
+        )
+        .unwrap();
+        let stay_lines: Vec<Value> = rx
+            .try_iter()
+            .map(|s| serde_json::from_str::<Value>(s.trim()).unwrap())
+            .collect();
+        assert_eq!(stay_lines.len(), 3);
+        assert!(stay_lines.iter().all(|v| v["value"].is_null()));
+
+        // Exercise full BeforeQuit -> shown -> quit inside one serve_loop session.
+        let reqs = [
+            json!({ "requestId": 10, "source": "beforeQuit" }),
+            json!({
+                "requestId": 11,
+                "source": "openExternalLink",
+                "request": { "url": "https://example.com/safe" }
+            }),
+            json!({
+                "requestId": 12,
+                "source": "openExternalLink",
+                "request": { "url": "http://evil.invalid/bad" }
+            }),
+        ];
+        let loop_input = reqs.iter().map(|v| format!("{v}\n")).collect::<String>();
+        let mut backend2 = BackendRef::Live(&mut live);
+        serve_loop(
+            &mut backend2,
+            &mut compose,
+            &mut translate,
+            true,
+            io::Cursor::new(loop_input.into_bytes()),
+            Arc::clone(&shared_out),
+        )
+        .unwrap();
+        let batch1: Vec<Value> = rx
+            .try_iter()
+            .map(|s| serde_json::from_str::<Value>(s.trim()).unwrap())
+            .collect();
+        let before_resp = batch1.iter().find(|v| v["requestId"] == 10).unwrap();
+        assert_eq!(before_resp["value"]["allowQuit"], false);
+        let nonce2 = before_resp["value"]["prompt"]["nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!nonce2.is_empty());
+        assert_eq!(
+            batch1.iter().find(|v| v["requestId"] == 11).unwrap()["value"],
+            true
+        );
+        assert!(batch1.iter().find(|v| v["requestId"] == 12).unwrap()["error"].is_string());
+
+        // Drive quit confirmation in a single serve_loop and verify terminateNow + allowQuit on re-check.
+        let mut qg = QuitGuard::default();
+        let bq = handle_before_quit(&mut backend2, &mut qg);
+        let nonce3 = bq["value"]["prompt"]["nonce"].as_str().unwrap().to_owned();
+        let r_shown = json!({
+            "operation": "send",
+            "channel": "app:quitScheduledShown",
+            "payload": { "nonce": nonce3 }
+        });
+        let r_quit = json!({
+            "operation": "send",
+            "channel": "app:quitScheduledChoice",
+            "payload": { "nonce": nonce3, "choice": "quit" }
+        });
+        let pool = SpokePool::new(1);
+        {
+            let mut ctx = DispatchCtx {
+                backend: &mut backend2,
+                compose: &mut compose,
+                translate: &mut translate,
+                quit_guard: &mut qg,
+                spoke_pool: &pool,
+                output: &shared_out,
+                smoke: true,
+            };
+            let _ =
+                try_dispatch_window(Window::Main, WindowKey::Main, &r_shown, Some(20), &mut ctx);
+            let _ = try_dispatch_window(Window::Main, WindowKey::Main, &r_quit, Some(21), &mut ctx);
+        }
+        let frames: Vec<Value> = rx
+            .try_iter()
+            .map(|s| serde_json::from_str::<Value>(s.trim()).unwrap())
+            .collect();
+        assert!(frames.iter().any(|f| f["hostAction"] == "terminateNow"));
+        assert!(qg.confirmed);
+        let after_confirm = handle_before_quit(&mut backend2, &mut qg);
+        assert_eq!(after_confirm["value"]["allowQuit"], true);
+
+        // Live non-smoke Main retains valid ordinaryDraftResume draftBodyEpoch; smoke & Reader strip it.
+        let resume_open = json!({
+            "operation": "invoke",
+            "channel": "compose:open",
+            "payload": {
+                "ordinaryDraftResume": true,
+                "draftId": "draft-live-1",
+                "accountId": "acc-live",
+                "draftBodyEpoch": 4,
+                "body": "<p>Live</p>"
+            }
+        });
+        let pull_seed = json!({ "operation": "invoke", "channel": "compose:pullSeed" });
+        for (smoke_flag, origin_win, origin_key, expect_epoch) in [
+            (false, Window::Main, WindowKey::Main, Some(4u64)),
+            (true, Window::Main, WindowKey::Main, None),
+            (false, Window::Reader, WindowKey::Reader(1), None),
+        ] {
+            let mut ctx = DispatchCtx {
+                backend: &mut backend2,
+                compose: &mut compose,
+                translate: &mut translate,
+                quit_guard: &mut qg,
+                spoke_pool: &pool,
+                output: &shared_out,
+                smoke: smoke_flag,
+            };
+            let opened =
+                try_dispatch_window(origin_win, origin_key, &resume_open, Some(30), &mut ctx)
+                    .unwrap();
+            let cid = opened["value"]["id"].as_u64().unwrap();
+            let seed = try_dispatch_window(
+                Window::Compose,
+                WindowKey::Compose(cid),
+                &pull_seed,
+                Some(31),
+                &mut ctx,
+            )
+            .unwrap();
+            assert_eq!(seed["value"]["draftBodyEpoch"].as_u64(), expect_epoch);
+        }
     }
 }
