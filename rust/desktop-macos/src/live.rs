@@ -670,11 +670,14 @@ impl LiveProfile {
 
     pub fn open_local_link_url(&self, url: Option<&str>) -> Value {
         match self.core.open_local_message_link(url) {
-            Ok(seed) => json!({
-                "value": { "ok": true },
-                "openReader": true,
-                "readerTarget": seed,
-            }),
+            Ok(seed) => {
+                self.core.close_window(WindowKey::Reader(1));
+                json!({
+                    "value": { "ok": true },
+                    "openReader": true,
+                    "readerTarget": seed,
+                })
+            }
             Err(msg) => json!({ "error": msg }),
         }
     }

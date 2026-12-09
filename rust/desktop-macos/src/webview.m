@@ -98,6 +98,7 @@
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSWindow *> *translateWindows;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *translateSmoke;
 @property(nonatomic) BOOL shellClosed;
+@property(nonatomic) BOOL smokeTerminateOnFinish;
 @property(nonatomic, strong) id<NSObject> smokeActivity;
 @property(nonatomic, copy) NSString *root;
 @property(nonatomic, copy) NSString *preload;
@@ -283,6 +284,11 @@
 }
 
 - (void)applicationDidFinishLaunching:(__unused NSNotification *)notification {
+    if (self.stdinClosed) {
+        self.status = 1;
+        [self stop];
+        return;
+    }
     self.entry = [NSURL URLWithString:@"morrow://local/renderer/index.html"];
     self.readerEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=reader"]];
     self.composeEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=compose"]];
@@ -313,7 +319,39 @@
     }
 }
 
+- (void)teardownReaderWindow:(NSWindow *)window view:(WKWebView *)view notifyRust:(BOOL)notifyRust {
+    if (window) [self saveWindowState:window kind:@"reader"];
+    [self clearReceiptRenderView];
+    [self.pdfWindow close];
+    if (window) {
+        if (window.attachedSheet) [window endSheet:window.attachedSheet returnCode:NSModalResponseCancel];
+        [window unbind:NSTitleBinding];
+        [self.window removeChildWindow:window];
+    }
+    if (view && window) {
+        [self releaseView:view fromWindow:window];
+    }
+    self.readerView = nil;
+    self.readerWindow = nil;
+    if (notifyRust) {
+        self.liveReaderAccountId = nil;
+        self.liveReaderMessageId = nil;
+        [self rustReply:@{@"source": @"readerClosed"}];
+        if (!self.shellClosed) [self.window makeKeyWindow];
+    }
+}
+
 - (void)openReader {
+    if (self.readerWindow || self.readerView) {
+        NSWindow *oldWindow = self.readerWindow;
+        WKWebView *oldView = self.readerView;
+        [self teardownReaderWindow:oldWindow view:oldView notifyRust:NO];
+        if (oldWindow) {
+            oldWindow.delegate = nil;
+            [oldWindow close];
+        }
+    }
+    if (self.shellClosed) return;
     NSRect frame = NSMakeRect(0, 0, 900, 680);
     self.readerView = [self makeWebView:frame];
     self.readerWindow = [self makeWindow:frame view:self.readerView kind:@"reader"];
@@ -642,18 +680,7 @@
         return;
     }
     if (notification.object == self.readerWindow) {
-        [self saveWindowState:self.readerWindow kind:@"reader"];
-        [self clearReceiptRenderView];
-        [self.pdfWindow close];
-        [self.readerWindow unbind:NSTitleBinding];
-        [self.window removeChildWindow:self.readerWindow];
-        [self releaseView:self.readerView fromWindow:self.readerWindow];
-        self.readerView = nil;
-        self.readerWindow = nil;
-        self.liveReaderAccountId = nil;
-        self.liveReaderMessageId = nil;
-        [self rustReply:@{@"source": @"readerClosed"}];
-        if (!self.shellClosed) [self.window makeKeyWindow];
+        [self teardownReaderWindow:self.readerWindow view:self.readerView notifyRust:YES];
         return;
     }
     NSNumber *translateID = [self translateIDForWindow:notification.object];
@@ -681,6 +708,23 @@
         self.webView = nil;
     }
     if (self.shellClosed && !self.composeWindows.count && !self.translateWindows.count) [self stop];
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(__unused NSApplication *)sender {
+    if (self.stdinClosed) return NSTerminateNow;
+    if (self.composeWindows.count) {
+        for (ComposeWindow *compose in self.composeWindows.allValues) {
+            [compose.window performClose:nil];
+        }
+        return NSTerminateCancel;
+    }
+    for (NSWindow *window in self.translateWindows.allValues) {
+        [window close];
+    }
+    if (!self.shellClosed && self.window) {
+        [self.window close];
+    }
+    return NSTerminateNow;
 }
 
 - (void)stop {
@@ -1035,13 +1079,15 @@
     for (SyncRustWaiter *waiter in danglingSync) {
         [waiter completeWithResult:nil];
     }
-    if (danglingAsyncKeys.count) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            for (NSNumber *reqId in danglingAsyncKeys) {
-                [self completeAsyncReplyForRequestId:reqId result:nil];
-            }
-        });
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSNumber *reqId in danglingAsyncKeys) {
+            [self completeAsyncReplyForRequestId:reqId result:nil];
+        }
+        if (!self.shellClosed || self.composeWindows.count || self.translateWindows.count) {
+            self.status = 1;
+        }
+        [self stop];
+    });
 }
 
 - (void)startStdinReaderThread {
@@ -1126,6 +1172,31 @@
             reply(@YES, nil);
             return;
         }
+        if (main && [action isEqual:@"resizeMainBounds"]) {
+            if ([payload[@"width"] isKindOfClass:NSNumber.class] && [payload[@"height"] isKindOfClass:NSNumber.class]) {
+                [self.window setContentSize:NSMakeSize([payload[@"width"] doubleValue], [payload[@"height"] doubleValue])];
+            }
+            reply(@YES, nil);
+            return;
+        }
+        if (main && [action isEqual:@"triggerTerminate"]) {
+            if (!self.composeWindows.count) {
+                reply(@{@"error": @"triggerTerminate requires an open Compose window during smoke"}, nil);
+                return;
+            }
+            [NSApp terminate:nil];
+            reply(@{
+                @"terminated": @NO,
+                @"shellClosed": self.shellClosed ? @YES : @NO,
+                @"composeCount": @(self.composeWindows.count),
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"armTerminateOnFinish"]) {
+            self.smokeTerminateOnFinish = YES;
+            reply(@YES, nil);
+            return;
+        }
         if (main && [action isEqual:@"simulateOpenUrls"]) {
             NSArray *rawUrls = [payload[@"urls"] isKindOfClass:NSArray.class] ? payload[@"urls"] : @[];
             NSMutableArray<NSURL *> *parsed = [NSMutableArray new];
@@ -1137,6 +1208,7 @@
             [self application:NSApp openURLs:parsed];
             reply(@{
                 @"readerOpen": self.readerWindow ? @YES : @NO,
+                @"childWindowCount": @(self.window.childWindows.count),
                 @"lastLinkNotice": self.lastLinkNotice ?: NSNull.null,
                 @"linkNoticeCount": @(self.linkNoticeCount),
             }, nil);
@@ -1145,6 +1217,7 @@
         if (main && [action isEqual:@"receiptState"]) {
             reply(@{
                 @"readerOpen": self.readerWindow ? @YES : @NO,
+                @"childWindowCount": @(self.window.childWindows.count),
                 @"pdfOpen": self.pdfWindow ? @YES : @NO,
                 @"readersClosed": @(self.smokeReadersClosed),
                 @"lastLinkNotice": self.lastLinkNotice ?: NSNull.null,
@@ -1359,7 +1432,8 @@
             if (identifier) return;
             self.status = 0;
             fprintf(stderr, "WKWebView %s\n", [result description].UTF8String);
-            [self.window close];
+            if (self.smokeTerminateOnFinish) [NSApp terminate:nil];
+            else [self.window close];
         }];
 }
 
