@@ -77,8 +77,27 @@ fn fail_crate(err: crate::Error) -> Value {
 /// `mail:vacationGet`, `mail:vacationPut`, `mail:listInboxRules`,
 /// `mail:saveInboxRule`, and `mail:deleteInboxRule`.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
-    if host.window() != Window::Main {
-        return None;
+    match host.window() {
+        Window::Main => {}
+        Window::Reader => {
+            if !matches!(
+                channel,
+                "mail:listInboxRules" | "mail:saveInboxRule" | "mail:deleteInboxRule"
+            ) {
+                return None;
+            }
+            let Some(seed) = host.reader_seed() else {
+                return Some(fail("invalid", "Reader window is not bound."));
+            };
+            let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+            let req_acc = account_id_param(payload);
+            if seed_acc.is_empty() || req_acc != seed_acc {
+                return Some(fail("invalid", "Action does not belong to this reader."));
+            }
+        }
+        Window::Compose | Window::Translate | Window::AiSetup | Window::ReceiptPdf => {
+            return None;
+        }
     }
     let reply = match channel {
         "mail:vacationGet" => handle_vacation_get(host, payload),
@@ -1625,7 +1644,6 @@ mod tests {
 
         let mut host = TestHost::new("window-guard");
         for blocked in [
-            Window::Reader,
             Window::Compose,
             Window::AiSetup,
             Window::Translate,
@@ -1639,6 +1657,125 @@ mod tests {
                 );
             }
         }
+
+        host.window = Window::Reader;
+        for blocked_reader in ["mail:vacationGet", "mail:vacationPut"] {
+            assert!(
+                dispatch(&mut host, blocked_reader, &json!({ "accountId": "acct-1" })).is_none(),
+                "Reader without inbox-rule channel must reject {blocked_reader}"
+            );
+        }
+        // Unbound reader or cross-account inbox-rule calls fail closed.
+        assert_eq!(
+            dispatch(
+                &mut host,
+                "mail:listInboxRules",
+                &json!({ "accountId": "acct-1" })
+            )
+            .unwrap()["value"]["success"],
+            false
+        );
+
+        struct ScopedRulesReader<'a> {
+            dir: &'a Path,
+            seed: Option<Value>,
+        }
+        impl SpokeHost for ScopedRulesReader<'_> {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Reader
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                self.seed.as_ref()
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+        let seed_host = TestHost::new("reader-rules-seed");
+        let db = Connection::open(seed_host.dir.join("mail.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES ('imap-1', 'ada@example.test', 'ada@example.test', 'custom', '127.0.0.1', 993, 1, '127.0.0.1', 465, 1, 100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, uid_cursor) VALUES ('imap-1', 'Work', 'Work', '', 42)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let mut rhost = ScopedRulesReader {
+            dir: &seed_host.dir,
+            seed: Some(json!({ "accountId": "imap-1", "messageId": "m-1" })),
+        };
+        assert_eq!(
+            dispatch(
+                &mut rhost,
+                "mail:listInboxRules",
+                &json!({ "accountId": "acct-other" })
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+        assert_eq!(
+            dispatch(
+                &mut rhost,
+                "mail:saveInboxRule",
+                &json!({ "accountId": "acct-other" })
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+        assert_eq!(
+            dispatch(
+                &mut rhost,
+                "mail:deleteInboxRule",
+                &json!({ "accountId": "acct-other" })
+            )
+            .unwrap()["value"]["error"]["code"],
+            "invalid"
+        );
+        let listed = dispatch(
+            &mut rhost,
+            "mail:listInboxRules",
+            &json!({ "accountId": "imap-1" }),
+        )
+        .unwrap();
+        assert_eq!(listed["value"]["success"], true);
+        let saved = dispatch(
+            &mut rhost,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "imap-1",
+                "rule": {
+                    "name": "Reader Rule",
+                    "match": { "from": "news@example.test" },
+                    "actions": { "markRead": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true);
+        let rule_id = saved["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let deleted = dispatch(
+            &mut rhost,
+            "mail:deleteInboxRule",
+            &json!({ "accountId": "imap-1", "ruleId": rule_id }),
+        )
+        .unwrap();
+        assert_eq!(deleted["value"]["success"], true);
     }
 
     #[test]

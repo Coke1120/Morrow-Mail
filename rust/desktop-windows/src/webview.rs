@@ -1695,6 +1695,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut cancel_receipt = false;
                 let op_name = request["operation"].as_str().unwrap_or_default();
                 let mut deferred = false;
+                let allow_main_draft_epoch = !smoke && matches!(&backend, Backend::Live(_));
                 let reply = if matches!(op_name, "subscribe" | "unsubscribe" | "navigate")
                     && admission == Ok(Some(Owner::Bus))
                 {
@@ -1709,7 +1710,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     match admission {
                         Err(error) => json!({ "error": error }),
                         Ok(Some(Owner::Compose)) => origin
-                            .and_then(|origin| compose.reply(origin, &request))
+                            .and_then(|origin| {
+                                compose.reply_with_live_draft_authority(
+                                    origin,
+                                    &request,
+                                    allow_main_draft_epoch,
+                                )
+                            })
                             .unwrap_or_else(|| match &mut backend {
                                 Backend::Fixture(_) => unsupported(),
                                 Backend::Live(live) => {
