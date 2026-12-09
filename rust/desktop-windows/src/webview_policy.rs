@@ -1,0 +1,259 @@
+use std::{
+    fs,
+    path::{Component, Path},
+};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChildWindowCounts {
+    pub has_reader: bool,
+    pub has_link_notice: bool,
+    pub has_receipt: bool,
+    pub compose_count: usize,
+    pub translate_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondInstanceAction {
+    OpenMessageLink,
+    ShowMainWindow,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ShellLifecycle {
+    shell_closed: bool,
+}
+
+impl ShellLifecycle {
+    pub fn is_shell_closed(&self) -> bool {
+        self.shell_closed
+    }
+
+    pub fn close_main(&mut self, children: ChildWindowCounts) -> bool {
+        self.shell_closed = true;
+        self.should_exit(children)
+    }
+
+    pub fn handle_second_instance(&mut self, has_message_link: bool) -> SecondInstanceAction {
+        if has_message_link {
+            SecondInstanceAction::OpenMessageLink
+        } else {
+            self.shell_closed = false;
+            SecondInstanceAction::ShowMainWindow
+        }
+    }
+
+    pub fn should_exit(&self, children: ChildWindowCounts) -> bool {
+        self.shell_closed
+            && !children.has_reader
+            && !children.has_link_notice
+            && !children.has_receipt
+            && children.compose_count == 0
+            && children.translate_count == 0
+    }
+}
+
+fn is_safe_pdfjs_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn pdfjs_asset_mime(uri_path: &str, ext: &str) -> Option<&'static str> {
+    match ext {
+        "bcmap" => uri_path
+            .strip_prefix("/renderer/vendor/pdfjs/cmaps/")
+            .and_then(|name| name.strip_suffix(".bcmap"))
+            .filter(|stem| is_safe_pdfjs_stem(stem))
+            .map(|_| "application/octet-stream"),
+        "pfb" => uri_path
+            .strip_prefix("/renderer/vendor/pdfjs/standard_fonts/")
+            .and_then(|name| name.strip_suffix(".pfb"))
+            .filter(|stem| is_safe_pdfjs_stem(stem))
+            .map(|_| "application/octet-stream"),
+        "ttf" => uri_path
+            .strip_prefix("/renderer/vendor/pdfjs/standard_fonts/")
+            .and_then(|name| name.strip_suffix(".ttf"))
+            .filter(|stem| is_safe_pdfjs_stem(stem))
+            .map(|_| "font/ttf"),
+        _ => None,
+    }
+}
+
+pub fn read_asset_bytes(
+    root: &Path,
+    method: &str,
+    scheme: Option<&str>,
+    authority: Option<&str>,
+    uri_path: &str,
+    query: Option<&str>,
+) -> Option<(&'static str, Vec<u8>)> {
+    if method != "GET"
+        || scheme != Some("morrow")
+        || authority != Some("localhost")
+        || (query.is_some()
+            && (uri_path != "/renderer/index.html"
+                || !matches!(
+                    query,
+                    Some("role=reader" | "role=compose" | "role=translate")
+                )))
+    {
+        return None;
+    }
+    let path = Path::new(uri_path.strip_prefix('/')?);
+    let mut parts = path.components();
+    let Component::Normal(directory) = parts.next()? else {
+        return None;
+    };
+    let allowed_dir = matches!(directory.to_str()?, "renderer" | "resources" | "shared");
+    if !allowed_dir || !parts.all(|part| matches!(part, Component::Normal(_))) {
+        return None;
+    }
+    let file = root.join(path).canonicalize().ok()?;
+    if !file.starts_with(root.join(directory)) {
+        return None;
+    }
+    let mime = match file.extension()?.to_str()? {
+        "html" => "text/html; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "woff2" => "font/woff2",
+        ext => pdfjs_asset_mime(uri_path, ext)?,
+    };
+    Some((mime, fs::read(file).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repo root")
+    }
+
+    #[test]
+    fn z2_01_second_instance_reopen_clears_shell_closed_and_keeps_app_alive() {
+        let mut lifecycle = ShellLifecycle::default();
+        let with_compose = ChildWindowCounts {
+            compose_count: 1,
+            ..Default::default()
+        };
+        assert!(!lifecycle.close_main(with_compose));
+        assert!(lifecycle.is_shell_closed());
+
+        let action = lifecycle.handle_second_instance(false);
+        assert_eq!(action, SecondInstanceAction::ShowMainWindow);
+        assert!(
+            !lifecycle.is_shell_closed(),
+            "reopening main window via SecondInstance must clear shell_closed"
+        );
+        assert!(
+            !lifecycle.should_exit(ChildWindowCounts::default()),
+            "closing last Compose window must not exit when main window was reopened"
+        );
+    }
+
+    #[test]
+    fn z2_01_reader_and_link_notice_prevent_premature_exit_and_exit_when_closed() {
+        let mut lifecycle = ShellLifecycle::default();
+        assert!(!lifecycle.close_main(ChildWindowCounts {
+            compose_count: 1,
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            lifecycle.handle_second_instance(true),
+            SecondInstanceAction::OpenMessageLink
+        );
+        assert!(lifecycle.is_shell_closed());
+
+        let reader_only = ChildWindowCounts {
+            has_reader: true,
+            ..Default::default()
+        };
+        assert!(
+            !lifecycle.should_exit(reader_only),
+            "closing last Compose window must not kill an open Reader window"
+        );
+        assert!(
+            !lifecycle.should_exit(ChildWindowCounts {
+                has_link_notice: true,
+                ..Default::default()
+            }),
+            "closing last Compose window must not kill an open link-notice window"
+        );
+        assert!(lifecycle.should_exit(ChildWindowCounts::default()));
+    }
+
+    #[test]
+    fn z2_06_read_asset_serves_pdfjs_cmaps_pfb_and_standard_ttf_fonts() {
+        let root = repo_root();
+        for (uri_path, expected_mime) in [
+            (
+                "/renderer/vendor/pdfjs/cmaps/Adobe-CNS1-UCS2.bcmap",
+                "application/octet-stream",
+            ),
+            (
+                "/renderer/vendor/pdfjs/standard_fonts/FoxitSerif.pfb",
+                "application/octet-stream",
+            ),
+            (
+                "/renderer/vendor/pdfjs/standard_fonts/LiberationSans-Regular.ttf",
+                "font/ttf",
+            ),
+            (
+                "/renderer/vendor/pdfjs/standard_fonts/LiberationSans-Bold.ttf",
+                "font/ttf",
+            ),
+            (
+                "/renderer/vendor/pdfjs/standard_fonts/LiberationSans-Italic.ttf",
+                "font/ttf",
+            ),
+            (
+                "/renderer/vendor/pdfjs/standard_fonts/LiberationSans-BoldItalic.ttf",
+                "font/ttf",
+            ),
+        ] {
+            let (mime, bytes) = read_asset_bytes(
+                &root,
+                "GET",
+                Some("morrow"),
+                Some("localhost"),
+                uri_path,
+                None,
+            )
+            .unwrap_or_else(|| panic!("expected 200 OK for {uri_path}"));
+            assert_eq!(mime, expected_mime, "mime for {uri_path}");
+            assert!(!bytes.is_empty(), "non-empty asset for {uri_path}");
+        }
+
+        // Security invariants: reject traversal, unexpected dirs, and non-pdfjs .bcmap/.pfb/.ttf
+        for blocked in [
+            "/renderer/vendor/pdfjs/cmaps/../standard_fonts/FoxitSerif.pfb",
+            "/renderer/vendor/pdfjs/cmaps/sub/Adobe-CNS1-UCS2.bcmap",
+            "/renderer/vendor/pdfjs/standard_fonts/LICENSE_FOXIT",
+            "/renderer/other.ttf",
+            "/shared/evil.bcmap",
+        ] {
+            assert!(
+                read_asset_bytes(
+                    &root,
+                    "GET",
+                    Some("morrow"),
+                    Some("localhost"),
+                    blocked,
+                    None
+                )
+                .is_none(),
+                "expected 404 for {blocked}"
+            );
+        }
+    }
+}
