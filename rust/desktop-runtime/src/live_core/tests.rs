@@ -6047,3 +6047,455 @@ fn w2_2_reader_local_scope_and_zip_over_1mib_preview() {
     assert_eq!(prev["value"]["success"], true, "{prev}");
     assert_eq!(prev["value"]["data"]["entries"][0]["name"], "large.txt");
 }
+
+#[test]
+fn w3_2_legacy_ai_json_migrates_on_live_startup_and_stays_readonly_in_smoke() {
+    use sha2::{Digest, Sha256};
+
+    let sha_hex = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect()
+    };
+
+    let legacy_payload = json!({
+        "baseUrl": "https://api.example.invalid/v1",
+        "model": "legacy-model",
+        "apiKey": "sk-legacy-smoke-live-9876",
+        "authMode": "api_key",
+        "chatgptModel": "gpt-5"
+    });
+
+    // 1. Smoke (!live_sqlite) never mutates ai.json on startup or host:aiGetConfig.
+    let smoke_dir = temp_profile();
+    let smoke_ai = smoke_dir.path().join("ai.json");
+    std::fs::write(
+        &smoke_ai,
+        serde_json::to_vec_pretty(&legacy_payload).unwrap(),
+    )
+    .unwrap();
+    let before_sha = sha_hex(&std::fs::read(&smoke_ai).unwrap());
+
+    let smoke_core = LiveCore::new(smoke_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let smoke_cfg = smoke_core.reply(Window::AiSetup, &json!({ "channel": "host:aiGetConfig" }));
+    assert_eq!(smoke_cfg["value"]["hasKey"], true, "{smoke_cfg}");
+    assert_eq!(smoke_cfg["value"]["keyHint"], "••••9876");
+    assert_eq!(sha_hex(&std::fs::read(&smoke_ai).unwrap()), before_sha);
+    assert!(smoke_core
+        .with_effects(|e| e.read_secret("ai:api_key"))
+        .unwrap()
+        .is_none());
+
+    // 2. Live (live_sqlite == true) migrates plaintext apiKey into SecretStore on startup & strips disk ai.json.
+    let live_dir = temp_profile();
+    let live_ai = live_dir.path().join("ai.json");
+    std::fs::write(
+        &live_ai,
+        serde_json::to_vec_pretty(&legacy_payload).unwrap(),
+    )
+    .unwrap();
+
+    let live_core =
+        LiveCore::new_with_settlement(live_dir.path().to_owned(), TestEffects::default(), true)
+            .unwrap();
+    let stored = live_core
+        .with_effects(|e| e.read_secret("ai:api_key"))
+        .unwrap()
+        .expect("migrated secret must be in SecretStore");
+    assert!(stored.contains("sk-legacy-smoke-live-9876"));
+
+    let disk_raw = std::fs::read_to_string(&live_ai).unwrap();
+    assert!(!disk_raw.contains("sk-legacy-smoke-live-9876"));
+    let disk_json: Value = serde_json::from_str(&disk_raw).unwrap();
+    assert!(disk_json.get("apiKey").is_none());
+    assert_eq!(disk_json["baseUrl"], "https://api.example.invalid/v1");
+    assert_eq!(disk_json["model"], "legacy-model");
+    assert_eq!(disk_json["authMode"], "api_key");
+    assert_eq!(disk_json["chatgptModel"], "gpt-5");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&live_ai).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let live_cfg = live_core.reply(Window::AiSetup, &json!({ "channel": "host:aiGetConfig" }));
+    assert_eq!(live_cfg["value"]["hasKey"], true, "{live_cfg}");
+    assert_eq!(live_cfg["value"]["keyHint"], "••••9876");
+}
+
+#[test]
+fn w3_2_local_folders_prepare_receipt_pdf_supports_html_plain_and_fallback() {
+    use sha2::{Digest, Sha256};
+
+    let sha_hex = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect()
+    };
+
+    let dir = temp_profile();
+    let ldb = Connection::open(dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+    ldb.execute_batch(
+        "PRAGMA user_version = 1;
+         CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+         INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+         CREATE TABLE messages (
+           id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, info_sha TEXT NOT NULL,
+           body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL,
+           raw_size INTEGER NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
+           sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL
+         );",
+    )
+    .unwrap();
+
+    for (id, subj, html_body, text_body, sort_ts) in [
+        (
+            "local-message:html-1",
+            "Local HTML Receipt",
+            Some("<p>Invoice <strong>#9001</strong></p>"),
+            Some("Invoice #9001"),
+            1000i64,
+        ),
+        (
+            "local-message:plain-1",
+            "Local Plain Only",
+            None,
+            Some("Plain archive line"),
+            2000i64,
+        ),
+    ] {
+        let info = json!({
+            "subject": subj,
+            "from": "Vendor <vendor@example.invalid>",
+            "fromAddress": "vendor@example.invalid",
+            "date": "2026-12-09T10:00:00Z",
+            "bodyComplete": true,
+            "hasBody": true,
+            "bodyWarning": "",
+        })
+        .to_string();
+        let body = json!({
+            "htmlBody": html_body,
+            "textBody": text_body,
+        })
+        .to_string();
+        let raw = b"From: vendor@example.invalid\r\n\r\nbody";
+        ldb.execute(
+            "INSERT INTO messages VALUES (?1, 'local-folder:archive', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, ?9)",
+            rusqlite::params![
+                id,
+                info,
+                sha_hex(info.as_bytes()),
+                body,
+                sha_hex(body.as_bytes()),
+                raw.as_slice(),
+                sha_hex(raw),
+                raw.len() as i64,
+                sort_ts,
+            ],
+        )
+        .unwrap();
+    }
+    drop(ldb);
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let html_res = core.prepare_receipt_pdf("__morrow_local__", "local-message:html-1", "html");
+    let html_doc = html_res["value"]["html"]
+        .as_str()
+        .expect("HTML local receipt");
+    assert!(html_doc.contains("Local HTML Receipt"));
+    assert!(html_doc.contains("<strong>#9001</strong>"));
+
+    // Plain-only local message asked for "html" must automatically fall back to "plain".
+    let fallback_res =
+        core.prepare_receipt_pdf("__morrow_local__", "local-message:plain-1", "html");
+    let fallback_doc = fallback_res["value"]["html"]
+        .as_str()
+        .expect("Plain fallback local receipt");
+    assert!(fallback_doc.contains("Local Plain Only"));
+    assert!(fallback_doc.contains("Plain archive line"));
+
+    let missing_res =
+        core.prepare_receipt_pdf("__morrow_local__", "local-message:missing", "plain");
+    assert_eq!(missing_res["value"]["success"], false, "{missing_res}");
+
+    #[cfg(unix)]
+    {
+        let sym_dir = temp_profile();
+        std::os::unix::fs::symlink(
+            dir.path().join(super::LOCAL_FOLDERS_DB),
+            sym_dir.path().join(super::LOCAL_FOLDERS_DB),
+        )
+        .unwrap();
+        let sym_core = LiveCore::new(sym_dir.path().to_owned(), TestEffects::default()).unwrap();
+        let sym_res =
+            sym_core.prepare_receipt_pdf("__morrow_local__", "local-message:html-1", "html");
+        assert_eq!(sym_res["value"]["success"], false, "{sym_res}");
+    }
+}
+
+#[test]
+fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
+    // 1. Blank/whitespace lines are filtered; source/text and redaction work cleanly.
+    let smoke_dir = temp_profile();
+    let smoke_core = LiveCore::new(smoke_dir.path().to_owned(), TestEffects::default()).unwrap();
+    smoke_core.push_debug_line("boot", "   ");
+    smoke_core.push_debug_line(
+        "auth",
+        "Bearer secret-token-abc mmb_v1_xyz sk-1234567890abcdef",
+    );
+    {
+        let mut raw_lines = smoke_core.debug_lines.lock().unwrap();
+        raw_lines.push(json!({ "at": 12345, "source": "", "text": "   " }));
+        raw_lines.push(json!({ "at": 12346, "stage": "legacy", "line": "Recovered entry" }));
+    }
+    let log = smoke_core.reply(
+        Window::Main,
+        &json!({ "channel": "host:getDebugLog", "payload": { "limit": 50 } }),
+    );
+    let rows = log["value"]["data"]["lines"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["source"], "auth");
+    assert!(!rows[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("secret-token-abc"));
+    assert!(!rows[0]["text"].as_str().unwrap().contains("mmb_v1_xyz"));
+    assert!(!rows[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("sk-1234567890abcdef"));
+    assert_eq!(rows[1]["source"], "legacy");
+    assert_eq!(rows[1]["text"], "Recovered entry");
+
+    // 2. Cancelled or missing targetPath returns cancelled=true without touching disk; !live_sqlite rejects export.
+    let export_dir = temp_profile();
+    let export_path = export_dir.path().join("morrow-debug-log.txt");
+    let cancelled = smoke_core.reply(
+        Window::Main,
+        &json!({ "channel": "host:getDebugLog", "payload": { "action": "export", "cancelled": true } }),
+    );
+    assert_eq!(cancelled["value"]["data"]["saved"], false);
+    assert_eq!(cancelled["value"]["data"]["cancelled"], true);
+
+    let smoke_export = smoke_core.reply(
+        Window::Main,
+        &json!({
+            "channel": "host:getDebugLog",
+            "payload": { "action": "export", "targetPath": export_path, "content": "line 1" }
+        }),
+    );
+    assert_eq!(smoke_export["value"]["success"], false, "{smoke_export}");
+    assert!(!export_path.exists());
+
+    // 3. Live mode enforces profile exclusion, size cap, symlink/hardlink guards, redaction, and 0o600 atomic write.
+    let live_dir = temp_profile();
+    let live_core =
+        LiveCore::new_with_settlement(live_dir.path().to_owned(), TestEffects::default(), true)
+            .unwrap();
+    let inside_profile = live_dir.path().join("leaked-log.txt");
+    let inside_res = live_core.reply(
+        Window::Main,
+        &json!({
+            "channel": "host:getDebugLog",
+            "payload": { "action": "export", "targetPath": inside_profile, "content": "log" }
+        }),
+    );
+    assert_eq!(inside_res["value"]["success"], false, "{inside_res}");
+    assert!(!inside_profile.exists());
+
+    let sub_dir = live_dir.path().join("nested");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let inside_sub = sub_dir.join("leaked-log.txt");
+    let sub_res = live_core.reply(
+        Window::Main,
+        &json!({
+            "channel": "host:getDebugLog",
+            "payload": { "action": "export", "targetPath": inside_sub, "content": "log" }
+        }),
+    );
+    assert_eq!(sub_res["value"]["success"], false, "{sub_res}");
+    assert!(!inside_sub.exists());
+
+    let oversized = "x".repeat(256 * 1024 + 1);
+    let oversized_res = live_core.reply(
+        Window::Main,
+        &json!({
+            "channel": "host:getDebugLog",
+            "payload": { "action": "export", "targetPath": export_path, "content": oversized }
+        }),
+    );
+    assert_eq!(oversized_res["value"]["success"], false, "{oversized_res}");
+
+    let exported = live_core.reply(
+        Window::Main,
+        &json!({
+            "channel": "host:getDebugLog",
+            "payload": {
+                "action": "export",
+                "targetPath": export_path,
+                "content": "Header\nAuthorization: Bearer topsecret999\ntoken=mmb_v1_secretkey\nkey=sk-live123456789\nDone"
+            }
+        }),
+    );
+    assert_eq!(exported["value"]["success"], true, "{exported}");
+    assert_eq!(exported["value"]["data"]["saved"], true);
+    let written = std::fs::read_to_string(&export_path).unwrap();
+    assert!(written.contains("Header\n"));
+    assert!(written.contains("\nDone"));
+    assert!(!written.contains("topsecret999"));
+    assert!(!written.contains("mmb_v1_secretkey"));
+    assert!(!written.contains("sk-live123456789"));
+    let exported_path = exported["value"]["data"]["path"]
+        .as_str()
+        .expect("exported path string");
+    assert!(
+        !exported_path.starts_with(r"\\?\"),
+        "unexpected verbatim prefix in exported path: {exported_path}"
+    );
+    let multiline_redacted = super::redact_debug_credentials(
+        "Authorization: Bearer \n[2026-12-10T01:00:00Z] preserved-line",
+    );
+    assert!(
+        multiline_redacted.contains("[2026-12-10T01:00:00Z] preserved-line"),
+        "Bearer regex must not eat across newline: {multiline_redacted}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&export_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let sym_path = export_dir.path().join("sym-export.txt");
+        std::os::unix::fs::symlink(&export_path, &sym_path).unwrap();
+        let sym_res = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": sym_path, "content": "log" }
+            }),
+        );
+        assert_eq!(sym_res["value"]["success"], false, "{sym_res}");
+
+        let profile_alias = export_dir.path().join("profile-alias");
+        std::os::unix::fs::symlink(live_dir.path(), &profile_alias).unwrap();
+        let via_ancestor_symlink = profile_alias.join("nested").join("leaked-ancestor-sym.txt");
+        let ancestor_res = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": via_ancestor_symlink, "content": "log" }
+            }),
+        );
+        assert_eq!(ancestor_res["value"]["success"], false, "{ancestor_res}");
+        assert!(!sub_dir.join("leaked-ancestor-sym.txt").exists());
+    }
+
+    #[cfg(windows)]
+    {
+        let canon_sub = std::fs::canonicalize(&sub_dir).unwrap();
+        let verbatim_sub = if canon_sub.to_string_lossy().starts_with(r"\\?\") {
+            canon_sub.clone()
+        } else {
+            PathBuf::from(format!(r"\\?\{}", canon_sub.display()))
+        };
+        let verbatim_inside = verbatim_sub.join("leaked-verbatim.txt");
+        let verbatim_res = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": verbatim_inside, "content": "log" }
+            }),
+        );
+        assert_eq!(verbatim_res["value"]["success"], false, "{verbatim_res}");
+        assert!(!sub_dir.join("leaked-verbatim.txt").exists());
+
+        let stripped_sub = super::updater::strip_windows_verbatim(canon_sub);
+        let alt_case_str: String = stripped_sub
+            .to_string_lossy()
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else if ch.is_ascii_uppercase() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        let alt_case_inside = PathBuf::from(alt_case_str).join("leaked-case.txt");
+        let alt_case_res = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": alt_case_inside, "content": "log" }
+            }),
+        );
+        assert_eq!(alt_case_res["value"]["success"], false, "{alt_case_res}");
+        assert!(!sub_dir.join("leaked-case.txt").exists());
+
+        let canon_export_dir = std::fs::canonicalize(export_dir.path()).unwrap();
+        let verbatim_export_dir = if canon_export_dir.to_string_lossy().starts_with(r"\\?\") {
+            canon_export_dir
+        } else {
+            PathBuf::from(format!(r"\\?\{}", canon_export_dir.display()))
+        };
+        let verbatim_outside = verbatim_export_dir.join("verbatim-outside.txt");
+        let verbatim_ok = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": verbatim_outside, "content": "ok line" }
+            }),
+        );
+        assert_eq!(verbatim_ok["value"]["success"], true, "{verbatim_ok}");
+        let ok_path = verbatim_ok["value"]["data"]["path"]
+            .as_str()
+            .expect("verbatim export path string");
+        assert!(
+            !ok_path.starts_with(r"\\?\"),
+            "returned export path must strip Windows verbatim prefix: {ok_path}"
+        );
+    }
+}
+
+#[test]
+fn w3_2_update_manual_opens_official_releases_only_in_live_mode() {
+    let smoke_dir = temp_profile();
+    let smoke_core = LiveCore::new(smoke_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let smoke_manual = smoke_core.reply(Window::Main, &json!({ "channel": "host:updateManual" }));
+    assert_eq!(smoke_manual["value"]["manualRequired"], true);
+    assert_eq!(
+        smoke_manual["value"]["error"],
+        "Manual update in sandbox test."
+    );
+    assert!(smoke_core.smoke_external_urls().is_empty());
+
+    let live_dir = temp_profile();
+    let effects = TestEffects {
+        native_browser_urls: true,
+        ..Default::default()
+    };
+    let live_core =
+        LiveCore::new_with_settlement(live_dir.path().to_owned(), effects, true).unwrap();
+    let live_manual = live_core.reply(Window::Main, &json!({ "channel": "host:updateManual" }));
+    assert_eq!(live_manual["value"]["manualRequired"], true);
+    assert_eq!(live_manual["value"]["manualAvailable"], true);
+    assert_eq!(live_manual["value"]["error"], Value::Null);
+    live_core.with_effects(|e| {
+        assert_eq!(
+            e.launched_urls,
+            vec!["https://github.com/Coke1120/Morrow-Mail/releases/latest"]
+        );
+    });
+}

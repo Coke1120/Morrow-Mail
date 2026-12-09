@@ -6,6 +6,7 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const Database = require("./fixtures/rust-parity/sqlite-db");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { requests, expected, wires, b23Local } = loadParityFixture("compose-reply.json.gz");
@@ -378,6 +379,25 @@ function checkB23Ipc(b23Dir) {
   assert.equal(aliasPhase[2].value.success, false);
   assert.equal(aliasPhase[2].value.error.code, "read");
 
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, text_body, body_complete)
+    VALUES ('sent-reply-1', 'a', 'INBOX', 33, 1, 'sent-orig', '<reply-orig@typo.invalid>', '<orig@example.invalid>', 'Re: Agreement', 'bad@typo.invalid', 'bad@typo.invalid', ?, '2026-01-02T00:00:00Z', 4300, 'Reply text', 1)`).run(JSON.stringify([owner]));
+
+  const clearedOverview = invokeB23(b23Dir, [
+    { channel: "mail:sentFollowups", payload: { action: "overview" } },
+  ]);
+  assert.equal(clearedOverview[0].value.success, true);
+  assert.equal(clearedOverview[0].value.data.sent.length, 0);
+  assert.equal(clearedOverview[0].value.data.history.length, 1);
+  assert.equal(clearedOverview[0].value.data.history[0].messageId, "<orig@example.invalid>");
+  assert.equal(clearedOverview[0].value.data.history[0].canOpen, true);
+
+  const clearedAt = clearedOverview[0].value.data.history[0].clearedAt;
+  const openClearedReceipt = invokeB23(b23Dir, [
+    { channel: "mail:sentFollowups", payload: { action: "openReceipt", accountId: "a", messageId: "<orig@example.invalid>", expectedClearedAt: clearedAt } },
+  ]);
+  assert.equal(openClearedReceipt[0].value.success, true);
+  assert.equal(openClearedReceipt[0].value.data.email.id, "sent-reply-1");
+
   mailDb.close();
 }
 
@@ -477,7 +497,13 @@ async function main() {
       checkMissingTemplateSignatureSchema(minimalDir, deleteOnlyDir);
       b23Ran = true;
     }
-    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 20 B2-3 IPC channels + MORROWJ1 + minimal-schema" : ""}).`);
+    const unitRes = spawnCargo(["test", "--locked", "--manifest-path", path.join(root, "rust/compose-reply/Cargo.toml")], {
+      encoding: "utf8",
+      timeout: 180_000,
+    });
+    if (unitRes.error) throw unitRes.error;
+    assert.equal(unitRes.status, 0, unitRes.stdout + unitRes.stderr);
+    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 20 B2-3 IPC channels + MORROWJ1 + minimal-schema + unit tests" : ""}).`);
   } finally {
     if (directory) fs.rmSync(directory, { recursive: true, force: true });
   }

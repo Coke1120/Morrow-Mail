@@ -1,12 +1,18 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
     slice,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use jiff::Timestamp;
-use morrow_attachment_store::body_progress::{Account as BodyAccount, SnapshotInput};
+use morrow_attachment_store::{
+    body_progress::{Account as BodyAccount, SnapshotInput},
+    fs_nofollow,
+};
 use morrow_calendar_dates::dates::local_timezone;
 
 use morrow_compose_assist::translate::language;
@@ -31,12 +37,16 @@ use crate::{mail_list_table, private_checklist, settings};
 use super::{
     ai_summary_translate,
     async_ipc::ActiveSpokeGuard,
-    db, fts_sync,
+    db, error_envelope, fts_sync,
     local_archive_read::{self, LOCAL_ACCOUNT_ID},
-    now_epoch_ms, resolve_local_link_for_dir, ClipboardOutput, LiveCore, MailNotificationRequest,
-    NotificationDelivery, NotificationStatusState, NotificationTarget, PlatformEffects, QueryLane,
-    CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    now_epoch_ms, redact_debug_credentials, resolve_local_link_for_dir, ClipboardOutput, LiveCore,
+    MailNotificationRequest, NotificationDelivery, NotificationStatusState, NotificationTarget,
+    PlatformEffects, QueryLane, CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
 };
+
+const OFFICIAL_RELEASES_URL: &str = "https://github.com/Coke1120/Morrow-Mail/releases/latest";
+const MAX_DEBUG_EXPORT_BYTES: usize = 256 * 1024;
+static DEBUG_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) core: &'a LiveCore<E>,
@@ -939,10 +949,22 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 state.updater.install()
             })
         }
-        "host:updateManual" => core.with_state(|state| {
-            state.live_reads += 1;
-            state.updater.manual()
-        }),
+        "host:updateManual" => {
+            if core.live_sqlite {
+                let open_result = validate_external_url(OFFICIAL_RELEASES_URL).and_then(|url| {
+                    core.with_effects(|effects| effects.open_external_url(url).map(|_| ()))
+                });
+                core.with_state(|state| {
+                    state.live_reads += 1;
+                    state.updater.manual_live(open_result)
+                })
+            } else {
+                core.with_state(|state| {
+                    state.live_reads += 1;
+                    state.updater.manual()
+                })
+            }
+        }
         "host:updatePrepared" => {
             core.close_cached_db();
             core.with_state(|state| {
@@ -1874,12 +1896,17 @@ fn dispatch_spoke<E: PlatformEffects>(
         dispatch_local_attachment_spoke(&mut host, channel, payload)
     } else {
         prefetch_remote_attachments_if_needed(&mut host, channel, payload);
+        let agent_policy_dispatch: SpokeDispatch = if core.live_sqlite {
+            morrow_agent_policy::ipc::dispatch
+        } else {
+            morrow_agent_policy::ipc::dispatch_without_migration
+        };
         let dispatches: [SpokeDispatch; 13] = [
             morrow_mbox_archive::ipc::dispatch,
             morrow_attachment_store::ipc::dispatch,
             morrow_compose_reply::ipc::dispatch,
             morrow_timeline_ai_core::ipc::dispatch,
-            morrow_agent_policy::ipc::dispatch,
+            agent_policy_dispatch,
             morrow_ai_assistant::ipc::dispatch,
             morrow_mailbox_state::ipc::dispatch,
             morrow_mailbox_transfer::ipc::dispatch,
@@ -3079,8 +3106,235 @@ fn handle_setting_set<E: PlatformEffects>(core: &LiveCore<E>, key: &str, payload
     json!({ "value": normalized[key] })
 }
 
+fn apply_debug_export_nofollow_flags(opts: &mut OpenOptions) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o100000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let _ = opts;
+}
+
+fn check_debug_export_single_link(meta: &fs::Metadata) -> Result<(), Value> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(error_envelope(
+            "invalid",
+            "Refusing to write to a symlink or non-regular file.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(error_envelope(
+                "invalid",
+                "Refusing to write to a file with extra hard links.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn path_within_dir(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if candidate == root || candidate.starts_with(root) {
+            return true;
+        }
+        let cand_stripped = super::updater::strip_windows_verbatim(candidate.to_path_buf());
+        let root_stripped = super::updater::strip_windows_verbatim(root.to_path_buf());
+        if cand_stripped == root_stripped || cand_stripped.starts_with(&root_stripped) {
+            return true;
+        }
+        let cand_lower = PathBuf::from(cand_stripped.to_string_lossy().to_lowercase());
+        let root_lower = PathBuf::from(root_stripped.to_string_lossy().to_lowercase());
+        cand_lower == root_lower || cand_lower.starts_with(&root_lower)
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == root || candidate.starts_with(root)
+    }
+}
+
+fn write_debug_export_atomic(
+    profile_dir: &Path,
+    target_str: &str,
+    content: &str,
+) -> Result<PathBuf, Value> {
+    if target_str.contains('\0') {
+        return Err(error_envelope(
+            "invalid",
+            "Invalid export destination path.",
+        ));
+    }
+    let target_path = Path::new(target_str);
+    fs_nofollow::ensure_clean_absolute_path(target_path)
+        .map_err(|err| error_envelope(err.code, err.message))?;
+    let parent = target_path.parent().ok_or_else(|| {
+        error_envelope(
+            "invalid",
+            "Choose an export destination with a parent folder.",
+        )
+    })?;
+    let leaf = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| error_envelope("invalid", "Invalid export filename."))?;
+    let (real_parent, _) = fs_nofollow::inspect_regular_dir(parent)
+        .map_err(|err| error_envelope(err.code, err.message))?;
+    let real_parent = super::updater::strip_windows_verbatim(real_parent);
+    let canon_profile = super::updater::strip_windows_verbatim(
+        fs::canonicalize(profile_dir)
+            .map_err(|_| error_envelope("invalid", "Profile directory is unavailable."))?,
+    );
+    if path_within_dir(&real_parent, &canon_profile) || path_within_dir(parent, profile_dir) {
+        return Err(error_envelope(
+            "invalid",
+            "Debug log export cannot write inside the Morrow Mail profile folder.",
+        ));
+    }
+    let real_target = real_parent.join(leaf);
+    match fs::symlink_metadata(&real_target) {
+        Ok(_) => {
+            fs_nofollow::stat_regular_nofollow(&real_target)
+                .map_err(|err| error_envelope(err.code, err.message))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(error_envelope(
+                "invalid",
+                "Export destination could not be inspected.",
+            ));
+        }
+    }
+
+    let seq = DEBUG_EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = real_parent.join(format!(
+        ".morrow-debug-log.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    apply_debug_export_nofollow_flags(&mut opts);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|_| error_envelope("write-failed", "Could not create debug log export file."))?;
+    let write_res = (|| -> Result<(), Value> {
+        let meta = file.metadata().map_err(|_| {
+            error_envelope("write-failed", "Could not inspect temporary export file.")
+        })?;
+        check_debug_export_single_link(&meta)?;
+        file.write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| error_envelope("write-failed", "Could not write debug log export."))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| {
+                    error_envelope("write-failed", "Could not lock export permissions.")
+                })?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if fs::symlink_metadata(&real_target).is_ok() {
+        if let Err(err) = fs_nofollow::stat_regular_nofollow(&real_target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error_envelope(err.code, err.message));
+        }
+    }
+    if fs::rename(&tmp_path, &real_target).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error_envelope(
+            "write-failed",
+            "Could not finalize debug log export file.",
+        ));
+    }
+    Ok(real_target)
+}
+
 fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
     core.with_state(|state| state.live_reads += 1);
+    if payload.get("action").and_then(Value::as_str) == Some("export") {
+        let cancelled = payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+            || payload.get("canceled").and_then(Value::as_bool) == Some(true);
+        let target_opt = payload
+            .get("targetPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if cancelled || target_opt.is_none() {
+            return core.wrap_result(Ok(json!({ "saved": false, "cancelled": true })));
+        }
+        if !core.live_sqlite {
+            return core.wrap_result(Err(error_envelope(
+                "sandbox",
+                "Debug log export is disabled in read-only mode.",
+            )));
+        }
+        let Some(raw_content) = payload.get("content").and_then(Value::as_str) else {
+            return core.wrap_result(Err(error_envelope(
+                "invalid",
+                "Debug log content must be text.",
+            )));
+        };
+        if raw_content.len() > MAX_DEBUG_EXPORT_BYTES {
+            return core.wrap_result(Err(error_envelope(
+                "too-large",
+                "Debug log export exceeds the 256 KiB limit.",
+            )));
+        }
+        let redacted = redact_debug_credentials(raw_content);
+        if redacted.len() > MAX_DEBUG_EXPORT_BYTES {
+            return core.wrap_result(Err(error_envelope(
+                "too-large",
+                "Debug log export exceeds the 256 KiB limit.",
+            )));
+        }
+        let res =
+            write_debug_export_atomic(core.directory(), target_opt.unwrap_or_default(), &redacted)
+                .map(|written_path| {
+                    json!({
+                        "saved": true,
+                        "path": written_path.to_string_lossy(),
+                    })
+                });
+        return core.wrap_result(res);
+    }
+
     let limit = payload
         .get("limit")
         .and_then(Value::as_u64)
@@ -3090,12 +3344,48 @@ fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value)
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let start = lines.len().saturating_sub(limit);
+    let filtered: Vec<Value> = lines
+        .iter()
+        .filter_map(|row| {
+            let source_raw = row
+                .get("source")
+                .or_else(|| row.get("stage"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let text_raw = row
+                .get("text")
+                .or_else(|| row.get("line"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let text_clean = redact_debug_credentials(text_raw);
+            let text = text_clean.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let source_clean = redact_debug_credentials(source_raw);
+            let source_trimmed = source_clean.trim();
+            let source = if source_trimmed.is_empty() {
+                "host"
+            } else {
+                source_trimmed
+            };
+            Some(json!({
+                "at": row.get("at").cloned().unwrap_or(Value::Null),
+                "source": source,
+                "text": text,
+                "stage": source_trimmed,
+                "line": text,
+            }))
+        })
+        .collect();
+    let start = filtered.len().saturating_sub(limit);
     json!({
         "value": {
             "success": true,
             "data": {
-                "lines": &lines[start..],
+                "lines": &filtered[start..],
             }
         }
     })
@@ -4924,7 +5214,7 @@ mod transfer_to_local_tests {
     use super::*;
     use morrow_secrets_store::SecretStore as _;
     use rusqlite::Connection;
-    use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader as StdBufReader, Read as _};
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::PathBuf;
     use std::sync::{
@@ -9622,7 +9912,7 @@ mod w3_s4_tests {
 
     #[test]
     fn w3_s4_imap_idle_oauth2_auth_failed_caps_refresh_retry_at_once() {
-        use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
+        use std::io::{BufRead as _, BufReader as StdBufReader, Read as _};
         use std::sync::atomic::AtomicUsize;
 
         let _env_guard = super::transfer_to_local_tests::ENV_LOCK
