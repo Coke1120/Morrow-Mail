@@ -50,7 +50,7 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
      return {emails:rows.slice(p.offset||0,(p.offset||0)+(p.limit||200)),total:rows.length,initialSyncDone:true};
     }return [];
    };
-   offerChangelog=async()=>{};refreshMailVacation=()=>{document.getElementById("mail-ooo").hidden=true};await loadMailColumnOrder();await loadMailView();wireMailColumnEditor();wireMailView();wireSplits();renderAccounts();await loadList(false,0);document.getElementById('mail-ooo').hidden=true;
+   offerChangelog=async()=>{};refreshMailVacation=()=>{document.getElementById("mail-ooo").hidden=true};await loadMailColumnOrder();await loadMailView();wireMailColumns();wireMailView();wireSplits();renderAccounts();await loadList(false,0);document.getElementById('mail-ooo').hidden=true;
   })}
   await page.goto(url);await initialize();
   await page.evaluate(()=>changeMailColumnVisibility('recipient',false));
@@ -71,12 +71,13 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   await page.waitForFunction(()=>state.listSort.sortBy==='subject');assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),dragged);
   await page.reload();await initialize();assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),dragged);
   const beforeKeyboard=await page.evaluate(()=>mailColumnOrder());await page.locator(`[data-sort-key="${beforeKeyboard[1]}"] button`).press('Alt+ArrowLeft');assert.equal(await page.evaluate(()=>mailColumnOrder()[0]),beforeKeyboard[1]);
-  await page.locator('#mail-columns-open').click();await page.locator('#mail-columns[open]').waitFor();
+  assert.equal(await page.locator('#mail-columns, #mail-columns-open').count(),0);
+  await page.locator('[data-sort-key="subject"] button').click({button:'right'});await page.locator('#mail-column-menu').waitFor();
   await page.addScriptTag({url:'/axe.js'});
-  const violations=await page.evaluate(async()=> (await axe.run(document.getElementById('mail-columns'),{runOnly:{type:'tag',values:['wcag2a','wcag2aa']}})).violations.map(v=>v.id));assert.deepEqual(violations,[]);
-  await page.getByRole('button',{name:'Reset column order',exact:true}).click();assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','sender','subject']);
-  await page.getByRole('button',{name:'Move left: Date',exact:true}).click();assert.equal(await page.evaluate(()=>mailColumnOrder()[0]),'date');
-  await page.locator('#mail-columns-close').click();await page.locator('#mail-columns').waitFor({state:'hidden'});
+  const violations=await page.evaluate(async()=> (await axe.run(document.getElementById('mail-column-menu'),{runOnly:{type:'tag',values:['wcag2a','wcag2aa']}})).violations.map(v=>v.id));assert.deepEqual(violations,[]);
+  await page.getByRole('menuitem',{name:'Reset column order',exact:true}).click();assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','sender','subject']);
+  await page.locator('#mail-column-menu').waitFor({state:'hidden'});
+  await page.locator('[data-sort-key="date"] button').press('Alt+ArrowLeft');assert.equal(await page.evaluate(()=>mailColumnOrder()[0]),'date');
   const align=await page.evaluate(()=>({head:[...document.querySelectorAll('.mail-list-columns [role="columnheader"]')].map(n=>n.getBoundingClientRect().x),row:[...document.querySelector('.row-main').children].slice(0,5).map(n=>n.getBoundingClientRect().x)}));assert.ok(align.head.every((x,i)=>Math.abs(x-align.row[i])<2),JSON.stringify(align));
   assert.equal(await page.locator('.all-account-inbox .count').count(),0);assert.ok(await page.locator('button.folder[data-account-id="a"] .count').count()>0);
   await page.locator('.all-starred').click();await page.waitForFunction(()=>state.allInboxStarredOnly&&state.emails.every(r=>r.isStarred));
@@ -323,20 +324,22 @@ async function verifyColumnControls(page, initialize) {
  assert.deepEqual(await page.evaluate(()=>({...state.listSort})),originalSort,'hiding the sorted column keeps sorting');
  await page.keyboard.press('Escape');assert.equal(await page.locator('[data-sort-key="subject"] button').evaluate(node=>node===document.activeElement),true);
  await page.keyboard.press('Shift+F10');await page.keyboard.press('End');
+ assert.equal(await page.locator('#mail-column-menu [data-column-action="reset"]').evaluate(node=>node===document.activeElement),true);
+ await page.keyboard.press('ArrowUp');await page.keyboard.press('ArrowUp');
  assert.equal(await page.locator('#mail-column-menu [data-column="sender"]').evaluate(node=>node===document.activeElement),true);
  assert.equal(await page.locator('#mail-column-menu [data-column="status"]').count(),0);
  await page.keyboard.press('Home');await page.keyboard.press('ArrowDown');await page.keyboard.press('Space');assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),false);
  await page.keyboard.press('Escape');
  await page.reload();await initialize();
  assert.equal(await page.locator('[data-sort-key="sender"]').isVisible(),false);assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),false);
- await page.locator('#mail-columns-open').click();
- assert.equal(await page.locator('[data-visibility="sender"]').isChecked(),false);
- const editorGeometry=await page.locator('#mail-columns-order li').evaluateAll(rows=>rows.map(row=>{const label=row.querySelector('label').getBoundingClientRect(),check=row.querySelector('input').getBoundingClientRect(),move=row.querySelector('button').getBoundingClientRect();return {labelRight:label.right,checkRight:check.right,checkWidth:check.width,moveLeft:move.left}}));
- assert.ok(editorGeometry.every(row=>row.checkWidth<=20&&row.checkRight<=row.labelRight&&row.labelRight+4<=row.moveLeft),JSON.stringify(editorGeometry));
- await page.screenshot({path:path.join(output,'columns-dialog.png')});
- await page.getByRole('button',{name:'Show all columns',exact:true}).click();
- assert.equal(await page.locator('[data-visibility="sender"]').isChecked(),true);
- await page.locator('#mail-columns-close').click();
+ await page.locator('[data-sort-key="subject"] button').click({button:'right'});
+ assert.equal(await page.locator('#mail-column-menu [data-column="sender"]').getAttribute('aria-checked'),'false');
+ const menuGeometry=await page.locator('#mail-column-menu button:not(:disabled)').evaluateAll(buttons=>buttons.map(button=>{const r=button.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,height:r.height}}));
+ assert.ok(menuGeometry.every(row=>row.height>=36&&row.left>=0&&row.right<=1440),JSON.stringify(menuGeometry));
+ await page.screenshot({path:path.join(output,'columns-menu.png')});
+ await page.getByRole('menuitem',{name:'Show all columns',exact:true}).click();
+ assert.equal(await page.locator('[data-sort-key="sender"]').isVisible(),true);
+ assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),true);
  const stacking=[];
  for(const [layout,width,theme,compact] of [['right',1440,'light',true],['bottom',1440,'dark',false],['window',900,'light',true],['right',760,'dark',false]]) {
   await page.setViewportSize({width,height:800});
@@ -370,13 +373,17 @@ async function verifyColumnControls(page, initialize) {
   await page.keyboard.press('Escape');stacking.push({layout,width,theme,compact,...result});
  }
  await page.setViewportSize({width:900,height:700});
- await page.locator('#mail-columns-open').tap();
- for(const key of ['star','date','recipient','sender'])await page.locator(`[data-visibility="${key}"]`).tap();
- await page.locator('#mail-columns-close').click();
+ await page.locator('[data-sort-key="subject"] button').scrollIntoViewIfNeeded();
+ await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ await page.locator('[data-sort-key="subject"] button').click({button:'right'});
+ for(const key of ['star','date','recipient','sender'])await page.locator(`#mail-column-menu [data-column="${key}"]`).tap();
+ await page.keyboard.press('Escape');
  assert.equal(await page.locator('.mail-list-columns [role="columnheader"]:visible').count(),1);
  const overflow=await page.locator('#message-list').evaluate(node=>node.scrollWidth>node.clientWidth);assert.equal(overflow,false,'hiding columns reduces the grid minimum width');
  await page.screenshot({path:path.join(output,'subject-only-narrow.png')});
- await page.locator('#mail-columns-open').click();await page.getByRole('button',{name:'Show all columns',exact:true}).click();await page.locator('#mail-columns-close').click();
+ await page.locator('[data-sort-key="subject"] button').scrollIntoViewIfNeeded();
+ await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ await page.locator('[data-sort-key="subject"] button').click({button:'right'});await page.getByRole('menuitem',{name:'Show all columns',exact:true}).click();
  await page.setViewportSize({width:1440,height:900});
  await page.evaluate(()=>{
   state.allInbox=true;state.outbox=true;state.prefs.mailView={layout:'window',listHeight:320};state.prefs.compactList=true;
@@ -390,7 +397,7 @@ async function verifyColumnControls(page, initialize) {
  const disabledHeader=await page.locator('[data-sort-key="recipient"] button').boundingBox();
  await page.mouse.click(disabledHeader.x+12,disabledHeader.y+12,{button:'right'});
  assert.equal(await page.locator('#mail-column-menu').isVisible(),true,'Outbox disabled sorting header still offers column choices');await page.keyboard.press('Escape');
- return {stacking,menuAxeViolations:a11y,editorGeometry,subjectOnlyOverflow:overflow,outboxRecipients:'formatted multi-account To and empty To passed'};
+ return {stacking,menuAxeViolations:a11y,menuGeometry,subjectOnlyOverflow:overflow,outboxRecipients:'formatted multi-account To and empty To passed'};
 }
 
 
