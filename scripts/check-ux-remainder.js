@@ -513,6 +513,286 @@ async function runW23Checks() {
       mainFixture.dom.window.close();
     }
   }
+
+  // Wave 3 (W3-3) UI/UX, WebKit modal AX shim, compose, layout, OOO, log & status regressions
+  {
+    const logCalls = [];
+    const w3Fixture = bootDom({
+      role: 'compose',
+      url: 'https://fixture.invalid/?role=compose',
+      invoke: async (channel, payload) => {
+        logCalls.push({ channel, payload });
+        if (channel === 'host:getDebugLog' && payload?.action === 'export') {
+          if (payload.content?.includes('__CANCEL__')) return { success: true, data: { canceled: true } };
+          if (payload.content?.includes('__FAIL__')) return { error: 'Export unavailable' };
+          return { success: true, data: { saved: true, path: '/tmp/morrow-debug-log.txt' } };
+        }
+        if (channel === 'mail:vacationGet') {
+          return { success: true, data: { accountId: 'live-1', provider: 'imap', supported: true, settings: { mode: 'disabled', subject: '', message: '' } } };
+        }
+        if (channel === 'emailBrain:refresh') {
+          if (payload?.source === 'quota') return { success: true, data: { accepted: false, error: 'Daily AI limit reached.' } };
+          return { success: true, data: { accepted: false } };
+        }
+        return { success: true, data: null };
+      },
+    });
+    try {
+      const win = w3Fixture.window;
+      const doc = w3Fixture.document;
+
+      // 1. WebKit dialog.showModal() AX shim (non-body inert, nested stack, Escape cancel, JSDOM unaffected)
+      assert.equal(Boolean(win.HTMLDialogElement.prototype.__morrowWkModalShim), false);
+      const listeners = new Map();
+      class MockDialog {
+        constructor(id) {
+          this.id = id;
+          this.tagName = 'DIALOG';
+          this.open = false;
+          this.inert = false;
+          this.hidden = false;
+          this.tabIndex = 0;
+          this.dataset = {};
+          this.attrs = new Map();
+          this.children = [];
+          this.parentElement = null;
+          this.style = {
+            setProperty: (k, v) => { this[k] = v; },
+            removeProperty: (k) => { delete this[k]; },
+          };
+          this.isConnected = true;
+          this.classList = { contains: () => false };
+        }
+        hasAttribute(k) { return this.attrs.has(k); }
+        getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+        setAttribute(k, v) { this.attrs.set(k, String(v)); }
+        removeAttribute(k) { this.attrs.delete(k); }
+        contains(n) { return n === this || this.children.includes(n); }
+        closest() { return null; }
+        querySelector() { return null; }
+        querySelectorAll() { return []; }
+        addEventListener(type, fn, opts) {
+          if (!listeners.has(this)) listeners.set(this, []);
+          listeners.get(this).push({ type, fn, opts });
+        }
+        dispatchEvent(ev) {
+          for (const item of [...(listeners.get(this) || [])]) {
+            if (item.type === ev.type) item.fn.call(this, ev);
+          }
+          return !ev.defaultPrevented;
+        }
+        focus() { mockDoc.activeElement = this; }
+      }
+      MockDialog.prototype.show = function () { this.open = true; };
+      MockDialog.prototype.showModal = function () { this.open = true; };
+      MockDialog.prototype.close = function () {
+        this.open = false;
+        const list = (listeners.get(this) || []).filter((x) => x.type === 'close');
+        for (const x of list) {
+          x.fn.call(this, { type: 'close' });
+        }
+      };
+      const mkEl = (tag) => ({
+        tagName: tag,
+        inert: false,
+        attrs: new Map(),
+        children: [],
+        parentElement: null,
+        style: {},
+        classList: { contains: (c) => c === 'wk-dialog-backdrop' && tag === 'DIV' && mkClass.has(tag) },
+        hasAttribute(k) { return this.attrs.has(k); },
+        getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+        setAttribute(k, v) { this.attrs.set(k, String(v)); },
+        removeAttribute(k) { this.attrs.delete(k); },
+        appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+        removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+      });
+      const mkClass = new Set();
+      const mockDocListeners = [];
+      const mockBody = mkEl('BODY');
+      mockBody.offsetWidth = 1280;
+      const mockApp = mkEl('DIV');
+      const mockWorkspace = mkEl('DIV');
+      mockApp.appendChild(mockWorkspace);
+      const dlgA = new MockDialog('a');
+      const dlgB = new MockDialog('b');
+      mockApp.appendChild(dlgA);
+      mockApp.appendChild(dlgB);
+      mockBody.appendChild(mockApp);
+      const mockDoc = {
+        body: mockBody,
+        activeElement: mockWorkspace,
+        createElement: (tag) => {
+          const el = mkEl(tag.toUpperCase());
+          Object.defineProperty(el, 'parentNode', { get() { return this.parentElement; } });
+          el.classList = { contains: (c) => String(el.className || '').split(/\s+/).includes(c) };
+          return el;
+        },
+        querySelector: (sel) => (sel === '.app' ? mockApp : null),
+        addEventListener: (type, fn, capture) => mockDocListeners.push({ type, fn, capture: !!capture }),
+      };
+      const mockWin = {
+        HTMLDialogElement: MockDialog,
+        document: mockDoc,
+        navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)' },
+        Event: class MockEvent {
+          constructor(type, init = {}) { this.type = type; this.cancelable = !!init.cancelable; this.defaultPrevented = false; }
+          preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+        },
+        DOMException: class MockDOMException extends Error {},
+      };
+      assert.equal(w3Fixture.run('installWebkitDialogModalShim')(mockWin), true);
+      dlgA.showModal();
+      assert.equal(mockBody.inert, false, 'WebKit shim must never set document.body.inert = true');
+      assert.equal(mockWorkspace.inert, true);
+      assert.equal(dlgA.inert, false);
+      assert.equal(dlgB.inert, true);
+      assert.equal(dlgA.getAttribute('aria-modal'), 'true');
+      dlgB.showModal();
+      assert.equal(mockBody.inert, false);
+      assert.equal(dlgA.inert, true);
+      assert.equal(dlgB.inert, false);
+      assert.equal(dlgB.getAttribute('aria-hidden'), null);
+      const esc = { key: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      for (const l of mockDocListeners) if (l.type === 'keydown' && !l.capture) l.fn(esc);
+      assert.equal(dlgB.open, false);
+      assert.equal(dlgA.open, true);
+      assert.equal(dlgA.inert, false);
+      assert.equal(mockWorkspace.inert, true);
+      dlgA.close();
+      assert.equal(mockWorkspace.inert, false);
+      assert.equal(mockBody.children.filter((c) => c.className === 'wk-dialog-backdrop').length, 0);
+
+      // 2. afterPaint timer fallback when rAF is throttled & motion-ui document.hidden
+      w3Fixture.run('requestAnimationFrame = () => {}');
+      await w3Fixture.run('new Promise(resolve => afterPaint(resolve))');
+      Object.defineProperty(doc, 'hidden', { configurable: true, get: () => true });
+      const card = doc.createElement('div');
+      w3Fixture.window.morrowMotion.prepare(card);
+      assert.notEqual(card.style.opacity, '0');
+      delete doc.hidden;
+
+      // 3. Compose title sync with Subject + preserving window label + Save draft keeps Use template + macOS Cmd+H / Cmd+Opt+F
+      w3Fixture.run(`
+        state.accounts = [{ id: 'live-1', email: 'me@example.test', platform: 'imap', folders: { primary: [{ id: 'INBOX', name: 'INBOX' }], more: [] } }];
+        state.accountId = 'live-1';
+        state.composeMeta = { accountId: 'live-1', kind: 'new', ordinaryDraftResume: false, baseTitle: 'New message' };
+        state.composeQueued = false;
+        state.composePartialReceipt = false;
+      `);
+      const subj = doc.getElementById('compose-subject');
+      const titleEl = doc.getElementById('compose-title');
+      const labelCtrl = doc.getElementById('compose-window-label-control');
+      const labelInput = doc.getElementById('compose-window-label');
+      doc.getElementById('compose').open = true;
+      labelCtrl.hidden = false;
+      labelInput.value = 'Finance';
+      subj.value = 'Q4\u0007 Close Summary';
+      subj.dispatchEvent(new win.Event('input', { bubbles: true }));
+      assert.equal(titleEl.textContent, 'Q4 Close Summary');
+      assert.equal(doc.title, 'Finance — Q4 Close Summary — Morrow Mail');
+      assert.equal(labelCtrl.hidden, false);
+      subj.value = '';
+      subj.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assert.equal(titleEl.textContent, 'New message');
+
+      w3Fixture.run(`
+        state.draftId = 'draft-123';
+        state.composeMeta.ordinaryDraftResume = false;
+        state.composeMeta.kind = 'new';
+        state.composeMeta.fromAddress = 'me@example.test';
+        state.composeIdentity = { accountId: 'live-1', fromAddress: 'me@example.test' };
+        state.composeInitializing = false;
+        state.composePending = false;
+        state.composeIdentityError = false;
+        morrowMailTemplates?.sync?.();
+      `);
+      assert.equal(doc.getElementById('compose-template-open').hidden, false, 'Save draft on new compose keeps Use template visible');
+      assert.equal(doc.getElementById('compose-template-open').disabled, false, 'Save draft on new compose keeps Use template enabled');
+      w3Fixture.run('state.composeMeta.ordinaryDraftResume = true; morrowMailTemplates?.sync?.();');
+      assert.equal(doc.getElementById('compose-template-open').hidden, true, 'Resumed ordinary draft hides Use template');
+      w3Fixture.run('state.composeMeta.ordinaryDraftResume = false; morrowMailTemplates?.sync?.();');
+
+      // macOS Cmd+H passes through while Cmd+Opt+F opens Find & Replace; Windows Ctrl+H opens Find & Replace
+      const findPanel = doc.getElementById('compose-find-panel');
+      findPanel.hidden = true;
+      Object.defineProperty(win.navigator, 'platform', { configurable: true, get: () => 'MacIntel' });
+      const macHideEv = new win.KeyboardEvent('keydown', { key: 'h', metaKey: true, cancelable: true, bubbles: true });
+      doc.getElementById('compose').dispatchEvent(macHideEv);
+      assert.equal(macHideEv.defaultPrevented, false, 'macOS Cmd+H stays unbound for native Hide');
+      const macReplEv = new win.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, altKey: true, cancelable: true, bubbles: true });
+      doc.getElementById('compose').dispatchEvent(macReplEv);
+      assert.equal(macReplEv.defaultPrevented, true);
+      assert.equal(findPanel.hidden, false);
+      assert.equal(w3Fixture.run('shortcutCatalog("MacIntel").find(r => /Find and replace/.test(r.action)).keys'), '⌘⌥F');
+      assert.equal(w3Fixture.run('shortcutCatalog("Win32").find(r => /Find and replace/.test(r.action)).keys'), 'Ctrl+H');
+
+      // 4. Translate selection toolbar & contextmenu inside compose modal
+      const trBtn = doc.getElementById('compose-translate-selection');
+      assert.ok(trBtn, '#compose-translate-selection present');
+      trBtn.click();
+      assert.match(doc.getElementById('compose-status').textContent, /Select authored text within one paragraph/);
+
+      // 5. Desktop Right preview responsive --list (keeps state.prefs.layout.list === 360) + column menu close
+      Object.defineProperty(win, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+      w3Fixture.run('state.prefs.layout = { folders: 260, list: 360, reading: 0 }; applyLayoutPanes(state.prefs.layout);');
+      const computedList = doc.documentElement.style.getPropertyValue('--list');
+      assert.equal(w3Fixture.run('state.prefs.layout.list'), 360);
+      assert.ok(parseInt(computedList, 10) >= 490 && parseInt(computedList, 10) <= 540, `Expected responsive --list 490..540, got ${computedList}`);
+      win.innerWidth = 960;
+      w3Fixture.run('applyLayoutPanes(state.prefs.layout);');
+      assert.equal(doc.documentElement.style.getPropertyValue('--list'), '360px');
+
+      const colMenu = doc.getElementById('mail-column-menu');
+      colMenu.hidden = false;
+      win.dispatchEvent(new win.Event('blur'));
+      assert.equal(colMenu.hidden, true);
+      colMenu.hidden = false;
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true }));
+      assert.equal(colMenu.hidden, true);
+
+      // 6. Debug log captures errors, drops blank rows, exports log; OOO Refresh feedback; provider auto-select; Brain & Agent status
+      w3Fixture.run('showStatus("Sync timed out cleanly", true);');
+      assert.ok(w3Fixture.run('debugLines.some(l => l.source === "status.error" && l.text.includes("Sync timed out cleanly"))'));
+      w3Fixture.run('paintLog([{ at: 1, source: "host", text: "   " }, { at: 2, source: "host", text: "Visible line" }]);');
+      assert.equal(w3Fixture.run('supportLogLines.length'), 1);
+
+      doc.getElementById('support-preview').value = 'Header\nLine 1';
+      await w3Fixture.run('saveSupportLog()');
+      assert.equal(doc.getElementById('support-copy-status').textContent, 'Saved debug log.');
+      doc.getElementById('support-preview').value = '__CANCEL__';
+      await w3Fixture.run('saveSupportLog()');
+      assert.equal(doc.getElementById('support-copy-status').textContent, 'Export cancelled.');
+      doc.getElementById('support-preview').value = '__FAIL__';
+      await w3Fixture.run('saveSupportLog()');
+      assert.equal(doc.getElementById('support-copy-status').textContent, 'Use Copy to save from clipboard.');
+
+      w3Fixture.run('state.settingsAccountId = "live-1";');
+      const oooBtn = doc.getElementById('ooo-refresh');
+      oooBtn.focus();
+      await w3Fixture.run('refreshVacation()');
+      assert.equal(oooBtn.disabled, false);
+      assert.match(doc.getElementById('ooo-status').textContent, /^Status checked · /);
+
+      w3Fixture.run('state.accountId = "__morrow_local__"; showProviderPage();');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(w3Fixture.run('state.accountId'), 'live-1');
+
+      await w3Fixture.run('requestBrainJob(["emailBrain:refresh"], "refresh", { source: "quota" })');
+      assert.equal(w3Fixture.run('brainMessage(brainView).text'), 'Daily AI limit reached.');
+      await w3Fixture.run('requestBrainJob(["emailBrain:refresh"], "refresh", { source: "open" })');
+      assert.equal(w3Fixture.run('brainMessage(brainView).text'), 'Needs an AI key. Open Settings → AI.');
+
+      assert.equal(
+        w3Fixture.run('botListenerStatus({ enabled: true, listen: { listening: false }, mcp: { launcherAvailable: false } })'),
+        'Local HTTP listener (127.0.0.1:47831) is disabled in this standalone desktop build.'
+      );
+      w3Fixture.run('paintBotAccess({ enabled: true, listen: { listening: false }, mcp: { launcherAvailable: false }, grants: [], drafts: [] })');
+      assert.equal(doc.getElementById('bot-retry').hidden, true);
+    } finally {
+      w3Fixture.dom.window.close();
+    }
+  }
 }
 module.exports={run};
 if(require.main===module)run().catch(error=>{console.error(error);process.exitCode=1;});

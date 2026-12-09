@@ -228,10 +228,12 @@
       const mac = /^Mac/.test(navigator.platform);
       const command = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       const key = event.key.toLowerCase();
-      if (command && !event.altKey && !event.shiftKey && (key === "f" || key === "h")) {
+      if (mac
+        ? (command && !event.shiftKey && key === "f")
+        : (command && !event.altKey && !event.shiftKey && (key === "f" || key === "h"))) {
         event.preventDefault();
         event.stopPropagation();
-        open(key === "h");
+        open(mac ? event.altKey : key === "h");
       } else if (!panel.hidden && (panel.contains(event.target) || event.target === editor)) {
         if (key === "escape") {
           event.preventDefault();

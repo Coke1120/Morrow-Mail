@@ -2,6 +2,187 @@ const api = window.morrow;
 let timelineView = null;
 const LOCAL_ACCOUNT_ID = "__morrow_local__";
 
+function installWebkitDialogModalShim(win = typeof window !== "undefined" ? window : null) {
+  if (!win) return false;
+  const Dialog = win.HTMLDialogElement;
+  const doc = win.document;
+  const nav = win.navigator;
+  if (typeof Dialog !== "function" || !doc) return false;
+  const ua = String((nav && nav.userAgent) || "");
+  if (!/AppleWebKit/.test(ua) || /Chrome|Chromium|Edg|jsdom/i.test(ua)) return false;
+  const proto = Dialog.prototype;
+  if (typeof proto.show !== "function" || typeof proto.showModal !== "function" || typeof proto.close !== "function") return false;
+  if (proto.__morrowWkModalShim) return true;
+
+  const origShow = proto.show;
+  const origClose = proto.close;
+  const modalStack = [];
+  const skipTags = new Set(["SCRIPT", "STYLE", "LINK", "TEMPLATE"]);
+
+  const focusablesIn = (root) => {
+    if (!root || typeof root.querySelectorAll !== "function") return [];
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+    return [...root.querySelectorAll(selector)].filter(el => !el.hidden && !el.closest("[hidden],[inert]"));
+  };
+
+  const restoreHiddenNodes = (nodes) => {
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      const item = nodes[i];
+      if (!item || !item.el) continue;
+      if (item.hadInertAttr) {
+        item.el.inert = item.prevInertProp;
+      } else {
+        item.el.inert = false;
+        if (typeof item.el.removeAttribute === "function") item.el.removeAttribute("inert");
+      }
+      if (item.prevAriaHidden === null) item.el.removeAttribute("aria-hidden");
+      else item.el.setAttribute("aria-hidden", item.prevAriaHidden);
+    }
+    nodes.length = 0;
+  };
+
+  const applyOutsideInert = (dialog, hiddenNodes) => {
+    hiddenNodes.length = 0;
+    let cur = dialog;
+    while (cur && cur.parentElement && cur !== doc.body) {
+      const parent = cur.parentElement;
+      for (const sib of [...parent.children]) {
+        if (sib === cur || skipTags.has(sib.tagName)) continue;
+        if (sib.classList && sib.classList.contains("wk-dialog-backdrop")) continue;
+        hiddenNodes.push({
+          el: sib,
+          hadInertAttr: sib.hasAttribute("inert"),
+          prevInertProp: !!sib.inert,
+          prevAriaHidden: sib.getAttribute("aria-hidden"),
+        });
+        sib.inert = true;
+        sib.setAttribute("aria-hidden", "true");
+      }
+      cur = parent;
+    }
+  };
+
+  const touchAxTree = () => {
+    const app = doc.querySelector(".app");
+    if (app && typeof app.offsetWidth === "number") return app.offsetWidth;
+    if (doc.body && typeof doc.body.offsetWidth === "number") return doc.body.offsetWidth;
+    return 0;
+  };
+
+  const cleanupEntry = (dialog) => {
+    const idx = modalStack.findIndex(entry => entry.dialog === dialog);
+    if (idx < 0) return false;
+    const isTop = idx === modalStack.length - 1;
+    const [entry] = modalStack.splice(idx, 1);
+    if (isTop) restoreHiddenNodes(entry.hiddenNodes);
+    if (entry.backdrop && entry.backdrop.parentNode) entry.backdrop.parentNode.removeChild(entry.backdrop);
+    if (dialog.dataset) delete dialog.dataset.wkModal;
+    if (dialog.style && typeof dialog.style.removeProperty === "function") dialog.style.removeProperty("--wk-modal-z");
+    if (entry.prevAriaModal === null) dialog.removeAttribute("aria-modal");
+    else dialog.setAttribute("aria-modal", entry.prevAriaModal);
+    const nextTop = modalStack[modalStack.length - 1];
+    if (nextTop) applyOutsideInert(nextTop.dialog, nextTop.hiddenNodes);
+    touchAxTree();
+    if (isTop && entry.prevFocus && entry.prevFocus.isConnected && !entry.prevFocus.closest?.("[inert],[hidden]")) {
+      try { entry.prevFocus.focus({ preventScroll: true }); } catch {}
+    }
+    return true;
+  };
+
+  proto.showModal = function showModal() {
+    if (this.open) {
+      const err = typeof win.DOMException === "function"
+        ? new win.DOMException("The element already has an 'open' attribute.", "InvalidStateError")
+        : new Error("InvalidStateError");
+      throw err;
+    }
+    const prevTop = modalStack[modalStack.length - 1];
+    if (prevTop) restoreHiddenNodes(prevTop.hiddenNodes);
+
+    const depth = modalStack.length + 1;
+    const prevAriaModal = this.getAttribute("aria-modal");
+    const prevFocus = doc.activeElement;
+    const backdrop = doc.createElement("div");
+    backdrop.className = "wk-dialog-backdrop";
+    backdrop.setAttribute("aria-hidden", "true");
+    backdrop.style.zIndex = String(10000 + depth * 2 - 1);
+    if (doc.body) doc.body.appendChild(backdrop);
+
+    if (this.dataset) this.dataset.wkModal = "1";
+    if (this.style && typeof this.style.setProperty === "function") {
+      this.style.setProperty("--wk-modal-z", String(10000 + depth * 2));
+    }
+    this.setAttribute("aria-modal", "true");
+    this.inert = false;
+    this.removeAttribute("aria-hidden");
+
+    const hiddenNodes = [];
+    modalStack.push({ dialog: this, backdrop, hiddenNodes, prevFocus, prevAriaModal });
+    origShow.call(this);
+    applyOutsideInert(this, hiddenNodes);
+    this.addEventListener("close", () => cleanupEntry(this), { once: true });
+    touchAxTree();
+
+    if (!this.contains(doc.activeElement)) {
+      const target = this.querySelector?.("[autofocus]") || focusablesIn(this)[0] || (this.tabIndex >= 0 ? this : null);
+      if (target && typeof target.focus === "function") {
+        try { target.focus({ preventScroll: true }); } catch {}
+      }
+    }
+  };
+
+  proto.close = function close(returnValue) {
+    if (modalStack.some(entry => entry.dialog === this)) {
+      cleanupEntry(this);
+      origClose.call(this, returnValue);
+      touchAxTree();
+      return;
+    }
+    origClose.call(this, returnValue);
+  };
+
+  doc.addEventListener("keydown", (event) => {
+    if (!modalStack.length) return;
+    const top = modalStack[modalStack.length - 1].dialog;
+    if (event.key === "Tab") {
+      const items = focusablesIn(top);
+      if (!items.length) {
+        event.preventDefault();
+        if (typeof top.focus === "function") {
+          try { top.focus({ preventScroll: true }); } catch {}
+        }
+        return;
+      }
+      const active = doc.activeElement;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!top.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus({ preventScroll: true });
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    }
+  }, true);
+
+  doc.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || !modalStack.length) return;
+    const top = modalStack[modalStack.length - 1].dialog;
+    event.preventDefault();
+    const cancelEv = new win.Event("cancel", { bubbles: false, cancelable: true });
+    if (top.dispatchEvent(cancelEv) && top.open) top.close();
+  }, false);
+
+  proto.__morrowWkModalShim = true;
+  return true;
+}
+
+if (typeof window !== "undefined") installWebkitDialogModalShim(window);
+
 const state = {
   accounts: [],
   localAccount: null,
@@ -392,6 +573,9 @@ function showStatus(text, isError) {
     clearStatusTimer();
     paintStatusChrome(true);
     return;
+  }
+  if (isError && text && typeof pushDebug === "function" && typeof debugLines !== "undefined") {
+    pushDebug("status.error", text);
   }
   paintStatusChrome(true);
   scheduleStatusCollapse();
@@ -1936,7 +2120,14 @@ let mailColumnResize = null;
 let mailColumnWidthSave = Promise.resolve();
 let mailColumnWidthRevision = 0;
 let mailColumnMeasureFrame = null;
-const mailColumnDefaultMinimum = { star: 40, date: 110, recipient: 130, sender: 130, subject: 180, location: 150 };
+const mailColumnDefaultMinimum = { star: 40, date: 80, recipient: 80, sender: 84, subject: 112, location: 100 };
+function mailColumnDefaultsForViewport() {
+  const width = typeof window !== "undefined" ? Number(window.innerWidth) || 0 : 0;
+  if (width > 0 && width <= 960) {
+    return { star: 40, date: 100, recipient: 110, sender: 114, subject: 150, location: 120 };
+  }
+  return mailColumnDefaultMinimum;
+}
 function normalizedMailColumnWidths(value = state.mailColumnWidths) {
   return window.morrowMailColumns?.normalizeWidths ? window.morrowMailColumns.normalizeWidths(value) : {};
 }
@@ -1965,11 +2156,19 @@ function applyMailColumnWidths(list = $("message-list"), deferMeasurements = fal
   }
   if (!list) return;
   const saved = normalizedMailColumnWidths();
-  const defaults = { star: "40px", date: "110px", recipient: "minmax(130px, 1fr)", sender: "minmax(130px, 1fr)", subject: "minmax(180px, 1.6fr)", location: "minmax(150px, 1fr)" };
+  const minWidths = mailColumnDefaultsForViewport();
+  const defaults = {
+    star: "40px",
+    date: minWidths.date + "px",
+    recipient: `minmax(${minWidths.recipient}px, 1fr)`,
+    sender: `minmax(${minWidths.sender}px, 1fr)`,
+    subject: `minmax(${minWidths.subject}px, 1.6fr)`,
+    location: `minmax(${minWidths.location}px, 1fr)`,
+  };
   const visible = visibleMailColumns();
   list.style.setProperty("--mail-star-column", String(visible.indexOf("star") + 1));
   list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
-  list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? mailColumnDefaultMinimum[key]), 54) + (visible.length - 1) * 10) + "px");
+  list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? minWidths[key]), 54) + (visible.length - 1) * 10) + "px");
   const handles = [...list.querySelectorAll("[data-resize-column]")];
   if (!deferMeasurements) {
     paintMailColumnWidthValues(handles, saved);
@@ -2303,10 +2502,16 @@ function wireMailColumns() {
     draftRecipientScope = draftRecipientScope === scope ? "" : scope;
     paintDraftRecipients();
   });
-  document.addEventListener("pointerdown", event => { if (!event.target.closest?.("#mail-column-menu")) closeMailColumnMenu(); });
+  document.addEventListener("pointerdown", event => { if (!event.target.closest?.("#mail-column-menu")) closeMailColumnMenu(); }, true);
   window.addEventListener("resize", () => closeMailColumnMenu(true));
+  window.addEventListener("blur", () => closeMailColumnMenu(true));
   $("message-list").addEventListener("scroll", () => { if (Date.now() >= mailColumnLayoutScrollUntil) closeMailColumnMenu(true); });
-  document.addEventListener("keydown", event => { if (event.key === "Escape" && mailColumnDrag) { event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag(); } });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (mailColumnDrag) { event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag(); return; }
+    const menu = $("mail-column-menu");
+    if (menu && !menu.hidden) { event.preventDefault(); event.stopPropagation(); closeMailColumnMenu(); }
+  });
 }
 
 function readMailListSort() {
@@ -4020,8 +4225,19 @@ function playPageSections(id) {
 }
 
 function afterPaint(task) {
-  // Yield through a frame and a task so the visible shell can paint before work starts.
-  requestAnimationFrame(() => setTimeout(task, 0));
+  // Yield through a frame and a task so the visible shell can paint before work starts,
+  // with a short timer fallback when background or occluded WebKit windows throttle rAF.
+  let ran = false;
+  const run = () => {
+    if (ran) return;
+    ran = true;
+    clearTimeout(fallbackTimer);
+    task();
+  };
+  const fallbackTimer = setTimeout(run, 64);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => setTimeout(run, 0));
+  }
 }
 
 function setPageBusy(panel, on, label) {
@@ -4535,12 +4751,19 @@ function measuredLayoutPanes(folders, list, reading) {
   };
 }
 
+function responsiveDesktopListWidth(panes) {
+  if (!panes || panes.list !== 360 || panes.reading !== 0) return panes ? panes.list : 360;
+  const width = typeof window !== "undefined" ? Number(window.innerWidth) || 0 : 0;
+  if (width < 1080) return panes.list;
+  return Math.min(540, Math.max(504, Math.round(width * 0.36)));
+}
+
 function applyLayoutPanes(value) {
   const root = document.documentElement;
   if (!root || !root.style || typeof root.style.setProperty !== "function") return;
   const panes = layoutPanesPref(value);
   root.style.setProperty("--folders", panes.folders + "px");
-  root.style.setProperty("--list", panes.list + "px");
+  root.style.setProperty("--list", responsiveDesktopListWidth(panes) + "px");
 }
 
 let mailViewRevision = 0;
@@ -7343,7 +7566,7 @@ function paintFolderMailboxChoices() {
 async function switchFolderManagementMailbox(accountId) {
   const account = state.accounts.find(item => item.id === accountId);
   if (!account) return;
-  if (account.id !== state.accountId) {
+  if (account.id !== state.accountId || state.allInbox || state.outbox) {
     const selecting = selectFolder(account.id, foldersOf(account)[0]?.id || "INBOX");
     const owner = folderManagementOwner(account);
     await selecting;
@@ -7966,6 +8189,11 @@ function showProviderPage() {
   showPrimary("folders", "provider-panel");
   paintProviderPage();
   loadProviderFolders(accountGen);
+  const current = selectedAccount();
+  const firstLive = !isLive(current) ? state.accounts.find(isLive) : null;
+  if (firstLive) {
+    switchFolderManagementMailbox(firstLive.id).catch(() => {});
+  }
 }
 
 function providerPayloadFor(account) {
@@ -9083,7 +9311,9 @@ function logLine(row) {
   return [when, redactDebugText(row && row.source), redactDebugText(row && row.text)].filter(Boolean).join(" · ");
 }
 function paintLog(lines) {
-  supportLogLines = (Array.isArray(lines) ? lines : []).slice(-200);
+  supportLogLines = (Array.isArray(lines) ? lines : [])
+    .filter(row => row && String(redactDebugText(row.text) || "").trim().length > 0)
+    .slice(-200);
   const sources = $("log-source");
   const previous = sources.value;
   reconcileRows(sources, ["", ...new Set(supportLogLines.map(row => row.source || "host"))], value => value, value => value, value => {
@@ -9134,6 +9364,29 @@ function previewSupportLog() {
 async function copySupportLog() {
   try { await navigator.clipboard.writeText($("support-preview").value); $("support-copy-status").textContent = "Copied the preview. Review again before sharing; addresses may remain."; }
   catch { $("support-copy-status").textContent = "Could not copy. Select and copy the preview manually."; $("support-preview").focus(); $("support-preview").select(); }
+}
+async function saveSupportLog() {
+  const status = $("support-copy-status");
+  const preview = $("support-preview");
+  const content = preview ? preview.value : "";
+  if (typeof call !== "function") {
+    if (status) status.textContent = "Use Copy to save from clipboard.";
+    return;
+  }
+  try {
+    const result = await call("host:getDebugLog", { action: "export", filename: "morrow-debug-log.txt", content });
+    if (result && result.canceled) {
+      if (status) status.textContent = "Export cancelled.";
+      return;
+    }
+    if (result && (result.saved || result.path)) {
+      if (status) status.textContent = "Saved debug log.";
+      return;
+    }
+    if (status) status.textContent = "Use Copy to save from clipboard.";
+  } catch {
+    if (status) status.textContent = "Use Copy to save from clipboard.";
+  }
 }
 
 function showLog() {
@@ -16452,10 +16705,14 @@ function wireSelection() {
   labels.title = "Edit Gmail labels";
   const table = ["M3 4h18v16H3z", "M3 10h18", "M11 4v16"];
   bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable),
-    selectionButton("selection-clear", "Clear", clear, () => commitSelection(clearListSelection())));
+    selectionButton("selection-clear", "Clear", clear, () => {
+      if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
+      commitSelection(clearListSelection());
+    }));
   const selectAll = $("select-visible");
   if (selectAll) {
     selectAll.addEventListener("change", () => {
+      if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
       const shown = shownEmails().map(email => email.id);
       const ids = selectAll.checked
         ? selectionIds(state.selectedIds.concat(shown))
@@ -16892,6 +17149,7 @@ function wireOrganize() {
 }
 
 async function selectOutbox() {
+  if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
   if (!state.accounts.length) return;
   checkpointReaderHistory(true);
   if (state.allInbox) readerHistory?.reset();
@@ -16932,6 +17190,7 @@ function selectAllInbox(unreadOnly, starredOnly = false) {
 }
 
 async function selectAggregateMail(view, historyContext = null) {
+  if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
   if (!state.accounts.length) return;
   const nextUnread = view === "unread";
   const starredOnly = view === "starred";
@@ -16986,6 +17245,7 @@ async function selectFolderFromControl(accountId, folderId) {
 }
 
 async function selectFolder(accountId, folderId, reveal = null) {
+  if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
   checkpointReaderHistory(true);
   if (state.allInbox || state.accountId !== accountId) readerHistory?.reset();
   const navigation = ++mailboxNavigationGen;
@@ -21155,6 +21415,52 @@ function presentCompose(seed) {
   return pending;
 }
 
+function composeFallbackTitle(kind, ordinaryDraftResume) {
+  if (ordinaryDraftResume === true) return "Resume draft";
+  if (kind === "reply") return "Reply";
+  if (kind === "all") return "Reply all";
+  if (kind === "forward") return "Forward";
+  return "New message";
+}
+
+function cleanComposeSubjectTitle(subject) {
+  return String(subject || "")
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120)
+    .replace(/[\uD800-\uDFFF]/gu, "")
+    .trim();
+}
+
+function currentComposeWindowLabel() {
+  const control = $("compose-window-label-control");
+  const input = $("compose-window-label");
+  if (!control || control.hidden !== false || !input) return "";
+  return String(input.value || "").replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
+    .slice(0, input.maxLength > 0 ? input.maxLength : 80)
+    .replace(/[\uD800-\uDFFF]/gu, "")
+    .trim();
+}
+
+function composeEffectiveTitle() {
+  const meta = state.composeMeta || {};
+  const subject = cleanComposeSubjectTitle($("compose-subject")?.value);
+  return subject || meta.baseTitle || composeFallbackTitle(meta.kind, meta.ordinaryDraftResume);
+}
+
+function syncComposeWindowTitle() {
+  if (state.composeQueued || state.composePartialReceipt) return;
+  const title = composeEffectiveTitle();
+  const heading = $("compose-title");
+  if (heading) heading.textContent = title;
+  if ($("compose-window-label-control")?.hidden === false) {
+    publishComposeTitle(title, currentComposeWindowLabel());
+  } else {
+    publishComposeTitle(title);
+  }
+}
+
 function publishComposeTitle(text, windowLabel) {
   if (!isComposeWindow()) return;
   if (windowLabel === undefined) {
@@ -21178,7 +21484,7 @@ function updateComposeWindowLabel(event) {
   const clean = input.value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
     .slice(0, input.maxLength).replace(/[\uD800-\uDFFF]/gu, "");
   if (input.value !== clean) input.value = clean;
-  publishComposeTitle("Resume draft", clean.trim());
+  publishComposeTitle(composeEffectiveTitle(), clean.trim());
 }
 
 function dismissComposeSurface() {
@@ -21465,10 +21771,13 @@ async function openCompose(seed) {
   state.composePartialReceipt = false;
   state.signatureText = "";
   state.signatureHtml = "";
+  const baseTitle = String(fields.title || composeFallbackTitle(fields.kind, fields.ordinaryDraftResume)).trim() || "New message";
   state.composeMeta = {
     accountId: fields.accountId || state.accountId,
     sourceMessageId: fields.sourceMessageId || "",
     kind: fields.kind || "new",
+    ordinaryDraftResume: fields.ordinaryDraftResume === true,
+    baseTitle,
     inReplyTo: fields.inReplyTo || "",
     threadId: fields.threadId || "",
     attachmentReviewUnverified: !!(fields.draftId || fields.recoveredSnapshot || fields.botDraft || fields.partialReceipt || fields.htmlBody),
@@ -21487,12 +21796,13 @@ async function openCompose(seed) {
     attachments: attachmentKey(fields.attachments),
   } : null;
   setComposeStatus("");
-  $("compose-title").textContent = fields.title || "New message";
-  publishComposeTitle(fields.title || "New message");
   $("compose-to").value = fields.to || "";
   $("compose-cc").value = fields.cc || "";
   $("compose-bcc").value = fields.bcc || "";
   $("compose-subject").value = fields.subject || "";
+  const initialTitle = cleanComposeSubjectTitle($("compose-subject").value) || baseTitle;
+  $("compose-title").textContent = initialTitle;
+  publishComposeTitle(initialTitle);
   $("compose-body").value = fields.body || "";
   paintComposeEditor(fields.body || "", fields.htmlBody || "");
   seedComposeReplyQuote(fields);
@@ -23023,7 +23333,7 @@ function shortcutCatalog(platform) {
     { group: "Compose", keys: chord("Enter"), action: "Send" },
     { group: "Compose", keys: chord("S"), action: "Save draft" },
     { group: "Compose", keys: chord("F"), action: "Find text in the message body" },
-    { group: "Compose", keys: chord("H"), action: "Find and replace text in the message body" },
+    { group: "Compose", keys: shortcutPlatform(platform) === "mac" ? "⌘⌥F" : chord("H"), action: "Find and replace text in the message body" },
     { group: "Window", keys: "Esc", action: "Close the compose window or dismiss an overlay. Clears a message selection only on the Mail page when no overlay or text input owns Escape." },
     { group: "Window", keys: chord(","), action: "Settings" },
     { group: "List", keys: "↑ or ↓", action: "Move through the message list" },
@@ -24761,7 +25071,7 @@ function vacationFormBody(kind) {
   };
 }
 
-async function loadVacation() {
+async function loadVacation(options = {}) {
   const account = settingsAccount();
   if (!account || !isLive(account)) {
     vacationCache = null;
@@ -24769,7 +25079,7 @@ async function loadVacation() {
     setOooStatus("Choose a connected mailbox.", false);
     return;
   }
-  setOooStatus("Contacting the mail provider…", false);
+  setOooStatus(options.checkingLabel || "Contacting the mail provider…", false);
   const gen = ++settingsVacationGen;
   const snapshot = oooSnapshot();
   const data = await call("mail:vacationGet", { accountId: account.id });
@@ -24777,7 +25087,12 @@ async function loadVacation() {
   if (!data || data.accountId !== account.id) throw new Error("Out of Office response did not match this mailbox.");
   if (!settingsAccount() || settingsAccount().id !== account.id) return;
   const edited = applyVacationResponse(data, snapshot);
-  setOooStatus(edited ? "Provider settings loaded. Newer edits are not saved yet." : "", false);
+  if (options.keepCheckedStatus) {
+    const checkedAt = shownWhen(new Date(), true);
+    setOooStatus(edited ? `Status checked · ${checkedAt}. Newer edits are not saved yet.` : `Status checked · ${checkedAt}`, false);
+  } else {
+    setOooStatus(edited ? "Provider settings loaded. Newer edits are not saved yet." : "", false);
+  }
   return true;
 }
 
@@ -24823,7 +25138,17 @@ async function refreshVacation() {
       if (!answer || !answer.ok) return;
     }
   }
-  await loadVacation();
+  const refreshBtn = $("ooo-refresh");
+  const hadFocus = refreshBtn && document.activeElement === refreshBtn;
+  if (refreshBtn) refreshBtn.disabled = true;
+  try {
+    await loadVacation({ checkingLabel: "Refreshing automatic reply status…", keepCheckedStatus: true });
+  } finally {
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      if (hadFocus && typeof refreshBtn.focus === "function") refreshBtn.focus();
+    }
+  }
 }
 
 async function saveVacation(kind) {
@@ -27357,12 +27682,14 @@ async function requestBrainJob(channels, mode, params) {
     let accepted = false;
     let cached = false;
     let runningMode = mode;
+    let lastError = "";
     const list = Array.isArray(channels) && channels.length ? channels : [];
     for (const channel of list) {
       const result = await call(channel, params || {});
       accepted = !!(result && result.accepted);
       cached = !!(result && result.cached);
       if (result && result.mode) runningMode = result.mode;
+      if (result && typeof result.error === "string" && result.error.trim()) lastError = result.error.trim();
       if (accepted) break;
     }
     brainView = {
@@ -27371,7 +27698,7 @@ async function requestBrainJob(channels, mode, params) {
       refreshing: accepted && !cached && runningMode !== "rebuild",
       rebuilding: accepted && !cached && runningMode === "rebuild",
       percent: accepted && !cached ? 15 : null,
-      error: "",
+      error: accepted ? "" : lastError,
     };
   } catch (error) {
     brainView = {
@@ -32471,6 +32798,10 @@ function botPermissionNames(capabilities) {
 
 function botListenerStatus(access) {
   const listen = (access && access.listen) || {};
+  const mcp = (access && access.mcp) || {};
+  if (!listen.listening && mcp.launcherAvailable === false) {
+    return "Local HTTP listener (127.0.0.1:47831) is disabled in this standalone desktop build.";
+  }
   const where = "This is the listener on this computer.";
   if (listen.listening) return `${where} Listening on ${listen.address || "127.0.0.1"}:${listen.port || 47831}.`;
   if (listen.error === "port_in_use") return `${where} Could not start: port 47831 is in use. Agent access / MCP is not listening. Quit the other program using port 47831, or restart Morrow.`;
@@ -32892,7 +33223,8 @@ function paintBotAccess(data) {
   $("bot-intent").textContent = access.enabled
     ? "Access on this computer: on. This is separate from the listener status above."
     : "Access on this computer: off.";
-  $("bot-retry").hidden = !access.enabled || !!(access.listen && access.listen.listening);
+  const standaloneDisabled = !!(access && (!access.listen || !access.listen.listening) && access.mcp && access.mcp.launcherAvailable === false);
+  $("bot-retry").hidden = !access.enabled || !!(access.listen && access.listen.listening) || standaloneDisabled;
   $("bot-review-link").textContent = "Review draft proposals (" + ((access.drafts || []).length) + ")";
   $("bot-install").textContent = access.installationId
     ? `Installation id ${access.installationId}`
@@ -33974,7 +34306,7 @@ function wire() {
     rememberRange: rememberEditorRange, restoreRange: restoreEditorRange,
     notify: message => setComposeStatus(message, true),
   });
-  if (isComposeWindow()) window.morrowComposeTranslation?.mount({
+  window.morrowComposeTranslation?.mount({
     editor: $("compose-editor"), invoke: params => api.invoke("compose:translateSelection", params), sync: syncComposePlainFromEditor,
     notify: message => setComposeStatus(message, true),
     owner: () => {
@@ -33999,6 +34331,12 @@ function wire() {
     if (state.composeInboxPicker && inboxRecipientFields.includes(field)) {
       invalidateComposeInboxPicker("The draft recipients changed. Choose Inbox files again.");
     }
+    if (field === "subject") syncComposeWindowTitle();
+  });
+  $("compose-subject").addEventListener("change", () => syncComposeWindowTitle());
+  window.addEventListener("resize", () => {
+    if (state.prefs?.layout) applyLayoutPanes(state.prefs.layout);
+    if (!mailColumnResize) applyMailColumnWidths(undefined, true);
   });
   $("compose-editor")?.addEventListener("input", () => { if (state.composeInputVersions) state.composeInputVersions.body += 1; });
   $("compose-from").addEventListener("change", changeComposeFrom);
@@ -34404,6 +34742,7 @@ function wire() {
   $("log-source").addEventListener("change", filterSupportLog);
   $("log-preview").addEventListener("click", previewSupportLog);
   $("support-copy").addEventListener("click", copySupportLog);
+  $("support-save")?.addEventListener("click", () => saveSupportLog());
   $("support-close").addEventListener("click", () => closeDialog("support-dialog"));
   $("settings-open").addEventListener("click", openSettings);
   $("inbox-rules-open").addEventListener("click", openInboxRules);
@@ -34731,7 +35070,7 @@ function wire() {
     if (!$("compose").open) window.morrowComposeRecipientReview?.reset();
     if (!$("compose").open && composeCalendarPicker) cancelComposeCalendarSlots();
     if (!$("compose").open && state.composeInboxPicker) closeComposeInboxPicker();
-    if (!$("compose").open && $("compose-window-label-control")?.hidden === false) publishComposeTitle("Resume draft");
+    if (!$("compose").open && $("compose-window-label-control")?.hidden === false) publishComposeTitle(composeEffectiveTitle());
     stopDraftWrite();
     closeComposeAi();
   });
