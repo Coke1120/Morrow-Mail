@@ -22,7 +22,7 @@ use morrow_ipc_dispatcher::{
 };
 use morrow_receipt_pdf::local_link;
 use morrow_updater_policy::quiescence;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 use crate::{mail_list_table, private_checklist, settings};
@@ -828,12 +828,10 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             let snap = build_body_progress_snapshot(core);
             json!({ "value": { "success": true, "data": snap } })
         }),
-        "mail:takeNotificationTarget" | "mail:listScheduled" => {
-            spoke_or(core, Window::Main, channel, payload, |core| {
-                core.with_state(|state| state.live_reads += 1);
-                json!({ "value": { "success": true, "data": null } })
-            })
-        }
+        "mail:takeNotificationTarget" => spoke_or(core, Window::Main, channel, payload, |core| {
+            core.with_state(|state| state.live_reads += 1);
+            json!({ "value": { "success": true, "data": null } })
+        }),
         "bot:getAccess" => spoke_or(core, Window::Main, channel, payload, |core| {
             core.with_state(|state| state.live_reads += 1);
             core.with_optional_mail_db(|cached_opt| {
@@ -1408,6 +1406,16 @@ fn dispatch_spoke<E: PlatformEffects>(
     }
     if let Some(ref reply_val) = reply {
         fts_sync::sync_after_write(core, channel, payload, reply_val);
+        if matches!(
+            channel,
+            "mail:scheduleSend"
+                | "mail:restoreScheduled"
+                | "mail:cancelScheduled"
+                | "mail:editScheduled"
+        ) && reply_val["value"]["success"] == true
+        {
+            core.notify_scheduled_wake();
+        }
     }
     reply
 }
@@ -1914,13 +1922,7 @@ fn handle_private_checklist<E: PlatformEffects>(
     let mut all = core.read_checklists_store();
     let key = format!("{account_id}\0{message_id}");
     let current = all.get(&key).cloned().unwrap_or_default();
-    let seq = core.with_state(|state| {
-        state.next_checklist_seq += 1;
-        state.next_checklist_seq
-    });
-    let updated = match private_checklist::apply_action(current, action, || {
-        format!("00000000-0000-4000-8000-{seq:012x}")
-    }) {
+    let updated = match private_checklist::apply_action(current, action, new_uuid_v4) {
         Ok(items) => items,
         Err(msg) => return json!({ "value": { "ok": false, "message": msg } }),
     };
@@ -2574,6 +2576,320 @@ fn updater_is_changelog_semver(text: &str) -> bool {
     )
 }
 
+fn new_uuid_v4() -> String {
+    let h = morrow_mail_engine::storage::random_hex(16);
+    let variant_nibble = match h.as_bytes().get(16).copied() {
+        Some(c) if c.is_ascii_hexdigit() => {
+            let v = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => 0,
+            };
+            char::from_digit(u32::from((v & 0x3) | 0x8), 16).unwrap_or('8')
+        }
+        _ => '8',
+    };
+    format!(
+        "{}-{}-4{}-{}{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[13..16],
+        variant_nibble,
+        &h[17..20],
+        &h[20..32]
+    )
+}
+
+const SCHEDULED_INTERRUPTED_MSG: &str = "Delivery was interrupted and may have reached the recipient. Check Sent before recovering a copy; it will not resend automatically.";
+
+struct ClaimedScheduled {
+    id: String,
+    account_id: String,
+    payload_json: String,
+}
+
+fn open_mail_rw_for_scheduled<E: PlatformEffects>(
+    core: &LiveCore<E>,
+) -> Option<rusqlite::Connection> {
+    let conn = core
+        .with_effects(|effects| {
+            db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
+        })
+        .ok()
+        .flatten()?;
+    if !db::has_table(&conn, "scheduled_sends") {
+        return None;
+    }
+    Some(conn)
+}
+
+pub(super) fn recover_interrupted_scheduled_sends<E: PlatformEffects>(core: &LiveCore<E>) {
+    let Some(mut conn) = open_mail_rw_for_scheduled(core) else {
+        return;
+    };
+    let has_sending: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_sends WHERE status = 'sending')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_sending {
+        return;
+    }
+    if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        let _ = tx.execute(
+            "UPDATE scheduled_sends SET status = 'unknown', error = ?1 WHERE status = 'sending'",
+            [SCHEDULED_INTERRUPTED_MSG],
+        );
+        let _ = tx.commit();
+    };
+}
+
+fn next_pending_send_at<E: PlatformEffects>(core: &LiveCore<E>) -> Option<i64> {
+    core.with_optional_mail_db(|cached_opt| {
+        let cached = cached_opt?;
+        if !db::has_table(&cached.conn, "scheduled_sends") {
+            return None;
+        }
+        cached
+            .conn
+            .query_row(
+                "SELECT MIN(send_at) FROM main.scheduled_sends WHERE status = 'pending'",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    })
+}
+
+fn claim_next_due_scheduled<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    now_ms: i64,
+) -> Option<ClaimedScheduled> {
+    let mut conn = open_mail_rw_for_scheduled(core)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .ok()?;
+    let row: Option<ClaimedScheduled> = tx
+        .query_row(
+            "SELECT id, account_id, payload_json
+             FROM scheduled_sends
+             WHERE status = 'pending' AND send_at <= ?1
+             ORDER BY send_at ASC, created_at ASC, id ASC
+             LIMIT 1",
+            [now_ms],
+            |r| {
+                Ok(ClaimedScheduled {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    payload_json: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let claimed = row?;
+    let changed = tx
+        .execute(
+            "UPDATE scheduled_sends SET status = 'sending', error = NULL WHERE id = ?1 AND status = 'pending'",
+            [&claimed.id],
+        )
+        .unwrap_or(0);
+    if changed != 1 || tx.commit().is_err() {
+        return None;
+    }
+    Some(claimed)
+}
+
+fn settle_scheduled_send<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    claimed: &ClaimedScheduled,
+    send_payload: &Value,
+    send_reply: &Value,
+) {
+    let success = send_reply["value"]["success"] == true;
+    let delivery = send_reply["value"]["error"]["delivery"]
+        .as_str()
+        .unwrap_or("");
+    let raw_err = send_reply["value"]["error"]["message"]
+        .as_str()
+        .or_else(|| send_reply["error"].as_str())
+        .unwrap_or("Scheduled send failed.");
+    let err_msg = redact_sync_message(raw_err);
+
+    if let Some(mut conn) = open_mail_rw_for_scheduled(core) {
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            if success {
+                let _ = tx.execute(
+                    "DELETE FROM scheduled_sends WHERE id = ?1 AND status = 'sending'",
+                    [&claimed.id],
+                );
+            } else if delivery == "unknown" {
+                let _ = tx.execute(
+                    "UPDATE scheduled_sends SET status = 'unknown', error = ?1 WHERE id = ?2 AND status = 'sending'",
+                    params![err_msg, claimed.id],
+                );
+            } else {
+                let _ = tx.execute(
+                    "UPDATE scheduled_sends SET status = 'failed', error = ?1 WHERE id = ?2 AND status = 'sending'",
+                    params![err_msg, claimed.id],
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    if success {
+        fts_sync::sync_after_write(core, "mail:send", send_payload, send_reply);
+    }
+
+    core.with_session(|session| {
+        let _ = session.broadcast(
+            "mail:emailsUpdated",
+            json!({ "scheduledUpdated": true, "accountId": claimed.account_id }),
+        );
+        let acct_payload = if !success && delivery == "unknown" {
+            json!({
+                "scheduledUpdated": true,
+                "outboxReceipt": {
+                    "uncertain": true,
+                    "message": err_msg,
+                }
+            })
+        } else {
+            json!({ "scheduledUpdated": true })
+        };
+        let _ = session.broadcast("mail:accountsUpdated", acct_payload);
+    });
+    core.notify_event_wake();
+}
+
+pub(super) fn process_due_scheduled_sends<E: PlatformEffects>(core: &LiveCore<E>) {
+    let _exec_guard = match core.scheduled_send_gate.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    loop {
+        let stopped = core
+            .scheduled_wake
+            .state
+            .lock()
+            .map(|g| g.stop)
+            .unwrap_or(true);
+        if stopped
+            || core
+                .with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err())
+        {
+            break;
+        }
+        let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+        core.close_cached_db();
+        let now = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+        let Some(claimed) = claim_next_due_scheduled(core, now) else {
+            break;
+        };
+
+        let mut send_payload =
+            serde_json::from_str::<Value>(&claimed.payload_json).unwrap_or_else(|_| json!({}));
+        if !send_payload.is_object() {
+            send_payload = json!({});
+        }
+        let is_outbox = send_payload.get("outbox").and_then(Value::as_bool) == Some(true);
+        if let Some(obj) = send_payload.as_object_mut() {
+            obj.insert("accountId".to_owned(), json!(claimed.account_id));
+            obj.insert(
+                "requestId".to_owned(),
+                json!(format!("sched:{}", claimed.id)),
+            );
+        }
+
+        if is_outbox {
+            core.with_session(|session| {
+                let _ =
+                    session.broadcast("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
+                let _ = session.broadcast(
+                    "mail:emailsUpdated",
+                    json!({ "scheduledUpdated": true, "accountId": claimed.account_id }),
+                );
+            });
+            core.notify_event_wake();
+        }
+
+        let mut host = CoreSpokeHost::new(core, Window::Main);
+        let send_reply = morrow_mail_engine::transport::send_mail(&mut host, &send_payload);
+        core.close_cached_db();
+        settle_scheduled_send(core, &claimed, &send_payload, &send_reply);
+    }
+}
+
+pub(super) fn scheduled_executor_loop<E: PlatformEffects>(core: LiveCore<E>) {
+    loop {
+        {
+            let mut guard = match core.scheduled_wake.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.stop {
+                break;
+            }
+            guard.dirty = false;
+        }
+
+        let gate_closed =
+            core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err());
+        if !gate_closed {
+            process_due_scheduled_sends(&core);
+        }
+        let next_ts = if gate_closed {
+            None
+        } else {
+            next_pending_send_at(&core)
+        };
+
+        let mut guard = match core.scheduled_wake.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.stop {
+            break;
+        }
+        if guard.dirty {
+            continue;
+        }
+        match next_ts {
+            None => {
+                guard = match core.scheduled_wake.cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let _ = guard.stop;
+            }
+            Some(ts) => {
+                let now = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+                if ts <= now {
+                    continue;
+                }
+                let wait_ms = (ts - now).clamp(1, 3_600_000) as u64;
+                let (next_guard, _) = match core
+                    .scheduled_wake
+                    .cv
+                    .wait_timeout(guard, Duration::from_millis(wait_ms))
+                {
+                    Ok(res) => res,
+                    Err(p) => p.into_inner(),
+                };
+                let _ = next_guard.stop;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod transfer_to_local_tests {
     use super::*;
@@ -3154,6 +3470,7 @@ mod transfer_to_local_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[allow(clippy::type_complexity)]
     fn spawn_cross_imap_mock(
         caps: &'static str,
         reject_first_xoauth2: bool,
@@ -3170,6 +3487,7 @@ mod transfer_to_local_tests {
         let stop_srv = Arc::clone(&stop);
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let log_c = Arc::clone(&log);
+        #[allow(clippy::type_complexity)]
         let stored: Arc<Mutex<Option<(Vec<u8>, String)>>> = Arc::new(Mutex::new(None));
         let stored_c = Arc::clone(&stored);
         let rejected_once = Arc::new(AtomicBool::new(false));
@@ -3422,6 +3740,7 @@ mod transfer_to_local_tests {
         let g_trashes_srv = Arc::clone(&g_trashes);
         let g_unlabeled = Arc::new(AtomicBool::new(false));
         let g_unlabeled_srv = Arc::clone(&g_unlabeled);
+        #[allow(clippy::type_complexity)]
         let g_imported: Arc<Mutex<Option<(String, Vec<String>)>>> = Arc::new(Mutex::new(None));
         let g_imported_srv = Arc::clone(&g_imported);
         let g_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

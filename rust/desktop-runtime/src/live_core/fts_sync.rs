@@ -1,22 +1,20 @@
 use std::{
-    fs,
     path::Path,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
 use morrow_sqlite_fts::index_terms;
 use morrow_updater_policy::quiescence;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection};
 use serde_json::Value;
 
-use super::{db, LiveCore, PlatformEffects, MAIL_DB};
+use super::{db, LiveCore, PlatformEffects};
 
 pub const CATCH_UP_BATCH_LIMIT: usize = 64;
 pub const CATCH_UP_SLICE_BUDGET: Duration = Duration::from_millis(8);
 pub const MAX_FTS_BODY_CHARS: usize = 200_000;
 const MAX_FTS_HEADER_CHARS: usize = 16_384;
-const RW_BUSY_TIMEOUT_MS: u64 = 5_000;
-const FTS_TRANSIENT_SIDECAR_WAIT: Duration = Duration::from_millis(5_000);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CatchUpReport {
@@ -30,14 +28,32 @@ pub(crate) fn should_sync_after_spoke(channel: &str) -> bool {
         channel,
         "mail:listFromNetwork"
             | "mail:send"
+            | "mail:removeAccount"
+            | "mail:archive"
+            | "mail:archiveBatch"
+            | "mail:threadArchive"
             | "mail:delete"
             | "mail:deleteBatch"
             | "mail:threadTrash"
             | "mail:modifyMessageLabels"
             | "mail:moveToFolder"
+            | "mail:moveProviderMessage"
+            | "mail:crossMailboxMove"
+            | "mail:folderManagement"
             | "mail:undoRemoval"
             | "mail:transferToLocal"
     )
+}
+
+fn drain_resync_flag<E: PlatformEffects>(core: &LiveCore<E>, conn: &mut Connection) {
+    while core.fts_resync_needed.swap(false, Ordering::SeqCst) {
+        if let Ok(report) =
+            catch_up_slice_on_conn(conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
+        {
+            core.fts_catch_up_clean
+                .store(!report.remaining, Ordering::SeqCst);
+        }
+    }
 }
 
 pub(crate) fn sync_after_write<E: PlatformEffects>(
@@ -52,12 +68,17 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
     if channel == "mail:transferToLocal" && reply["value"]["data"]["status"] != "moved" {
         return;
     }
+    if matches!(channel, "mail:folderManagement" | "mail:crossMailboxMove")
+        && matches!(payload["action"].as_str(), Some("review" | "cancelReview"))
+    {
+        return;
+    }
     if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
         return;
     }
-    let Ok(_gate) = core.fts_sync_gate.try_lock() else {
-        core.fts_catch_up_clean
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+    let Ok(gate) = core.fts_sync_gate.try_lock() else {
+        core.fts_resync_needed.store(true, Ordering::SeqCst);
+        core.fts_catch_up_clean.store(false, Ordering::SeqCst);
         return;
     };
     let mut conn = match open_mail_db_rw_for_fts(
@@ -90,7 +111,7 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                 catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
             {
                 core.fts_catch_up_clean
-                    .store(!report.remaining, std::sync::atomic::Ordering::SeqCst);
+                    .store(!report.remaining, Ordering::SeqCst);
             }
         }
         "mail:send" => {
@@ -110,11 +131,25 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                 let _ = index_message_ids(&mut conn, &[sent_id.to_owned()]);
             }
         }
-        "mail:delete"
+        "mail:removeAccount" => {
+            if let Ok(report) =
+                catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
+            {
+                core.fts_catch_up_clean
+                    .store(!report.remaining, Ordering::SeqCst);
+            }
+        }
+        "mail:archive"
+        | "mail:archiveBatch"
+        | "mail:threadArchive"
+        | "mail:delete"
         | "mail:deleteBatch"
         | "mail:threadTrash"
         | "mail:modifyMessageLabels"
         | "mail:moveToFolder"
+        | "mail:moveProviderMessage"
+        | "mail:crossMailboxMove"
+        | "mail:folderManagement"
         | "mail:undoRemoval"
         | "mail:transferToLocal" => {
             let mut ids = Vec::new();
@@ -126,10 +161,30 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                 catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
             {
                 core.fts_catch_up_clean
-                    .store(!report.remaining, std::sync::atomic::Ordering::SeqCst);
+                    .store(!report.remaining, Ordering::SeqCst);
             }
         }
         _ => {}
+    }
+
+    drain_resync_flag(core, &mut conn);
+    drop(conn);
+    drop(gate);
+    if core.fts_resync_needed.load(Ordering::SeqCst) {
+        if let Ok(_gate2) = core.fts_sync_gate.try_lock() {
+            if core.fts_resync_needed.load(Ordering::SeqCst) {
+                if let Ok(Some(mut conn2)) = open_mail_db_rw_for_fts(
+                    &*core.effects.lock().unwrap_or_else(|p| p.into_inner()),
+                    &core.directory,
+                    core.sidecar_mode,
+                    true,
+                ) {
+                    if has_fts_tables(&conn2) {
+                        drain_resync_flag(core, &mut conn2);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -194,70 +249,7 @@ fn open_mail_db_rw_for_fts(
     mode: db::SidecarMode,
     active_writer: bool,
 ) -> Result<Option<Connection>, Value> {
-    let start = Instant::now();
-    let mut delay = Duration::from_millis(10);
-    loop {
-        match db::check_db_sidecars_with_mode(effects, directory, MAIL_DB, mode) {
-            Ok(()) => break,
-            Err((_, true))
-                if (active_writer || mode == db::SidecarMode::LiveSqlite)
-                    && start.elapsed() < FTS_TRANSIENT_SIDECAR_WAIT =>
-            {
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_millis(50));
-            }
-            Err(_) => return Ok(None),
-        }
-    }
-    let db_path = directory.join(MAIL_DB);
-    let meta = match fs::symlink_metadata(&db_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(super::error_envelope(
-                "mail_db",
-                "Mailbox database unavailable.",
-            ))
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(super::error_envelope(
-            "mail_db",
-            "Database path must be a regular file without symlinks.",
-        ));
-    }
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-        return Err(super::error_envelope(
-            "mail_db",
-            "Database path must not have extra hard links.",
-        ));
-    }
-    let Ok(file) = effects.open_regular_profile_file(directory, MAIL_DB) else {
-        return Ok(None);
-    };
-    drop(file);
-    let canon_dir = super::updater::strip_windows_verbatim(
-        fs::canonicalize(directory)
-            .map_err(|_| super::error_envelope("mail_db", "Mailbox directory unavailable."))?,
-    );
-    let canon_db = canon_dir.join(MAIL_DB);
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| super::error_envelope("mail_db", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(RW_BUSY_TIMEOUT_MS))
-        .map_err(|_| super::error_envelope("mail_db", "Mailbox busy policy failed."))?;
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| super::error_envelope("mail_db", "Mailbox security policy failed."))?;
-    conn.pragma_update(None, "journal_mode", "DELETE")
-        .map_err(|_| super::error_envelope("mail_db", "Mailbox journal policy failed."))?;
-    conn.pragma_update(None, "synchronous", "FULL")
-        .map_err(|_| super::error_envelope("mail_db", "Mailbox sync policy failed."))?;
-    Ok(Some(conn))
+    db::open_mail_db_rw_with_mode(effects, directory, mode, active_writer, true)
 }
 
 fn has_fts_tables(conn: &Connection) -> bool {

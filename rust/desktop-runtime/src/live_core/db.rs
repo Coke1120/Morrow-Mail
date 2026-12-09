@@ -4,7 +4,7 @@ use std::{
     fs, io,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use morrow_ipc_dispatcher::domain::{self, BotAccountEntry};
@@ -859,13 +859,76 @@ pub fn open_mail_db(effects: &dyn PlatformEffects, directory: &Path) -> Result<C
     Ok(db)
 }
 
-fn has_table(db: &Connection, name: &str) -> bool {
+pub(crate) fn has_table(db: &Connection, name: &str) -> bool {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
         [name],
         |row| row.get::<_, bool>(0),
     )
     .unwrap_or(false)
+}
+
+pub(crate) fn open_mail_db_rw_with_mode(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    mode: SidecarMode,
+    active_writer: bool,
+    synchronous_full: bool,
+) -> Result<Option<Connection>, Value> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match check_db_sidecars_with_mode(effects, directory, MAIL_DB, mode) {
+            Ok(()) => break,
+            Err((_, true))
+                if (active_writer || mode == SidecarMode::LiveSqlite)
+                    && start.elapsed() < Duration::from_millis(READONLY_BUSY_TIMEOUT_MS) =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    let db_path = directory.join(MAIL_DB);
+    let meta = match fs::symlink_metadata(&db_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(error_envelope("mail_db", "Mailbox database unavailable.")),
+    };
+    if !is_single_link_regular_meta(&meta) {
+        return Err(error_envelope(
+            "mail_db",
+            "Database path must be a regular single-link file without symlinks.",
+        ));
+    }
+    let Ok(file) = effects.open_regular_profile_file(directory, MAIL_DB) else {
+        return Ok(None);
+    };
+    drop(file);
+    let canon_dir = super::updater::strip_windows_verbatim(
+        fs::canonicalize(directory)
+            .map_err(|_| error_envelope("mail_db", "Mailbox directory unavailable."))?,
+    );
+    let canon_db = canon_dir.join(MAIL_DB);
+    let conn = Connection::open_with_flags(
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| error_envelope("mail_db", "Mailbox database could not be opened."))?;
+    conn.busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
+        .map_err(|_| error_envelope("mail_db", "Mailbox busy policy failed."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| error_envelope("mail_db", "Mailbox security policy failed."))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(|_| error_envelope("mail_db", "Mailbox journal policy failed."))?;
+    if synchronous_full {
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|_| error_envelope("mail_db", "Mailbox sync policy failed."))?;
+    }
+    Ok(Some(conn))
 }
 
 fn has_column(db: &Connection, table: &str, column: &str) -> bool {
@@ -2778,16 +2841,12 @@ pub(crate) fn handle_list_from_cache_with_db(
             match row_stmt.query_row([&id], map_summary_row) {
                 Ok(mut item) => {
                     if let Some(ref mut lstmt) = label_stmt {
-                        if let Ok(Some(raw_labels)) = lstmt
+                        if let Ok(Some(Some(raw_str))) = lstmt
                             .query_row([&id], |r| r.get::<_, Option<String>>(0))
                             .optional()
                         {
-                            if let Some(raw_str) = raw_labels {
-                                if let Ok(Value::Array(arr)) =
-                                    serde_json::from_str::<Value>(&raw_str)
-                                {
-                                    item["labelIds"] = Value::Array(arr);
-                                }
+                            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_str) {
+                                item["labelIds"] = Value::Array(arr);
                             }
                         }
                     }
@@ -3030,13 +3089,32 @@ fn handle_search_inner(
             } else {
                 let mut seen: HashSet<String> = ids.iter().cloned().collect();
                 for fid in fallback_ids {
-                    if ids.len() >= limit {
-                        break;
-                    }
                     if seen.insert(fid.clone()) {
                         ids.push(fid);
                     }
                 }
+                let mut ts_stmt = tx
+                    .prepare_cached(
+                        "SELECT list_sort_ts FROM main.messages WHERE id COLLATE BINARY = ?1",
+                    )
+                    .map_err(|err| map_db_err(err, "mail_db", "Search sort failed."))?;
+                let mut with_ts: Vec<(String, i64)> = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let ts = ts_stmt
+                        .query_row([&id], |row| row.get::<_, i64>(0))
+                        .unwrap_or(0);
+                    with_ts.push((id, ts));
+                }
+                let asc = matches!(options.sort, Some(SortField::Date)) && options.ascending;
+                with_ts.sort_by(|a, b| {
+                    if asc {
+                        a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+                    } else {
+                        b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0))
+                    }
+                });
+                with_ts.truncate(limit);
+                ids = with_ts.into_iter().map(|(id, _)| id).collect();
             }
         }
     }

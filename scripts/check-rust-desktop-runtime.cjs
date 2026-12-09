@@ -119,6 +119,7 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
     { channel: "mail:listFromCache", payload: { accountId: "syn-1", folderId: "INBOX", limit: 20, offset: 0 } },
     { channel: "mail:searchSender", payload: { address: "idx@example.invalid", limit: 20 } },
     { channel: "mail:suggestRecipients", payload: { query: "idx", limit: 8 } },
+    { channel: "mail:listScheduled", payload: { summary: true } },
   ];
 
   const res = spawnSync(parityExe, ["--smoke-readonly", smokeDir], {
@@ -153,6 +154,9 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
   assert.equal(senderReply?.value?.data?.rows?.length, 1);
   const suggestReply = replies[searchSpecs.length + 2];
   assert.equal(suggestReply?.value?.success, true);
+  const scheduledReply = replies[searchSpecs.length + 3];
+  assert.equal(scheduledReply?.value?.success, true);
+  assert.equal(scheduledReply?.value?.data?.outboxTotal, 0);
 
   assert.equal(sha256File(dbPath), beforeSha, "--smoke read paths mutated mail.sqlite SHA-256");
   for (const name of sidecars) {
