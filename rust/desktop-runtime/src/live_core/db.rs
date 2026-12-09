@@ -2191,6 +2191,10 @@ pub(crate) fn handle_list_from_cache_with_db(
     cached: &mut CachedDb,
     payload: &Value,
 ) -> Result<Value, Value> {
+    if payload.get("inboxAttachmentReview").is_some() || payload.get("strictLocal").is_some() {
+        return handle_inbox_attachment_review(&cached.conn, payload);
+    }
+
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct MailboxRef {
@@ -4065,4 +4069,1327 @@ pub(crate) fn handle_list_snoozed_with_db(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| error_envelope("mail_db", "Snooze query failed."))?;
     Ok(json!({ "records": records }))
+}
+
+const DRAFT_INBOX_PAGE_MESSAGES: usize = 20;
+const DRAFT_INBOX_PAGE_FILES: usize = 40;
+
+fn is_inbox_review_id(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 200
+}
+
+fn is_lower_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(idx, &b)| {
+            if matches!(idx, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                matches!(b, b'0'..=b'9' | b'a'..=b'f')
+            }
+        })
+}
+
+fn valid_local_storage_blob_id(storage_url: &str) -> Option<&str> {
+    let blob_id = storage_url.strip_prefix("local:")?;
+    if !(1..=200).contains(&blob_id.len())
+        || !blob_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(blob_id)
+}
+
+struct InboxReviewInput {
+    id: String,
+    draft_id: String,
+    account_id: String,
+    body_epoch: i64,
+    draft_revision: String,
+    recipients: [String; 3],
+}
+
+fn parse_inbox_review(payload: &Value) -> Result<InboxReviewInput, Value> {
+    let invalid = || {
+        error_envelope(
+            "inbox_attachment",
+            "The Inbox attachment review is invalid. Open it again from the draft.",
+        )
+    };
+    if payload.get("strictLocal").and_then(Value::as_bool) != Some(true) {
+        return Err(invalid());
+    }
+    let Some(review) = payload
+        .get("inboxAttachmentReview")
+        .and_then(Value::as_object)
+    else {
+        return Err(invalid());
+    };
+    let id = review.get("id").and_then(Value::as_str).unwrap_or("");
+    let draft_id = review.get("draftId").and_then(Value::as_str).unwrap_or("");
+    let account_id = review
+        .get("accountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let draft_revision = review
+        .get("draftRevision")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(body_epoch) = review.get("bodyEpoch").and_then(Value::as_i64) else {
+        return Err(invalid());
+    };
+    if !is_lower_uuid(id)
+        || !is_inbox_review_id(draft_id)
+        || !is_inbox_review_id(account_id)
+        || !is_inbox_review_id(draft_revision)
+        || body_epoch < 0
+    {
+        return Err(invalid());
+    }
+    let Some(recips) = review.get("recipients").and_then(Value::as_array) else {
+        return Err(invalid());
+    };
+    if recips.len() != 3 {
+        return Err(invalid());
+    }
+    let mut recip_arr = [String::new(), String::new(), String::new()];
+    for (idx, val) in recips.iter().enumerate() {
+        let Some(s) = val.as_str() else {
+            return Err(invalid());
+        };
+        if s.len() > 32_768 {
+            return Err(invalid());
+        }
+        recip_arr[idx] = s.to_owned();
+    }
+    Ok(InboxReviewInput {
+        id: id.to_owned(),
+        draft_id: draft_id.to_owned(),
+        account_id: account_id.to_owned(),
+        body_epoch,
+        draft_revision: draft_revision.to_owned(),
+        recipients: recip_arr,
+    })
+}
+
+struct InboxAccountMeta {
+    id: String,
+    created_at: i64,
+    auth_kind: String,
+    mail_transport: String,
+    gmail_generation: Option<i64>,
+    username: String,
+    imap_host: String,
+    imap_port: i64,
+    imap_tls: i64,
+}
+
+struct InboxFolderMeta {
+    path: String,
+    uid_validity: Option<i64>,
+}
+
+fn load_inbox_review_target(
+    db: &Connection,
+    review: &InboxReviewInput,
+) -> Result<(InboxAccountMeta, Option<InboxFolderMeta>), Value> {
+    if review.body_epoch != 0 {
+        return Err(error_envelope(
+            "account_removed",
+            "This account is no longer connected.",
+        ));
+    }
+    let acct_sql = format!(
+        "SELECT {created_at}, {auth_kind}, {mail_transport}, {gmail_gen}, {username}, {imap_host}, {imap_port}, {imap_tls}
+         FROM main.accounts WHERE id COLLATE BINARY = ?1 LIMIT 1",
+        created_at = if has_column(db, "accounts", "created_at") {
+            "COALESCE(created_at, 0)"
+        } else {
+            "0"
+        },
+        auth_kind = if has_column(db, "accounts", "auth_kind") {
+            "COALESCE(auth_kind, 'password')"
+        } else {
+            "'password'"
+        },
+        mail_transport = if has_column(db, "accounts", "mail_transport") {
+            "COALESCE(mail_transport, 'imap')"
+        } else {
+            "'imap'"
+        },
+        gmail_gen = if has_column(db, "accounts", "gmail_generation") {
+            "gmail_generation"
+        } else {
+            "NULL"
+        },
+        username = if has_column(db, "accounts", "username") {
+            "COALESCE(username, '')"
+        } else {
+            "''"
+        },
+        imap_host = if has_column(db, "accounts", "imap_host") {
+            "COALESCE(imap_host, '')"
+        } else {
+            "''"
+        },
+        imap_port = if has_column(db, "accounts", "imap_port") {
+            "COALESCE(imap_port, 0)"
+        } else {
+            "0"
+        },
+        imap_tls = if has_column(db, "accounts", "imap_tls") {
+            "COALESCE(imap_tls, 0)"
+        } else {
+            "0"
+        },
+    );
+    let account: Option<InboxAccountMeta> = db
+        .prepare_cached(&acct_sql)
+        .map_err(|_| error_envelope("mail_db", "Account lookup failed."))?
+        .query_row([&review.account_id], |row| {
+            Ok(InboxAccountMeta {
+                id: review.account_id.clone(),
+                created_at: row.get(0)?,
+                auth_kind: row.get(1)?,
+                mail_transport: row.get(2)?,
+                gmail_generation: row.get(3)?,
+                username: row.get(4)?,
+                imap_host: row.get(5)?,
+                imap_port: row.get(6)?,
+                imap_tls: row.get(7)?,
+            })
+        })
+        .optional()
+        .map_err(|_| error_envelope("mail_db", "Account lookup failed."))?;
+    let Some(account) = account else {
+        return Err(error_envelope(
+            "account_removed",
+            "This account is no longer connected.",
+        ));
+    };
+
+    let draft_conflict = || {
+        error_envelope(
+            "draft_conflict",
+            "This saved draft changed or was removed. Reopen it before attaching Inbox files.",
+        )
+    };
+    let draft_row = load_draft_row_for_revision(db, &review.draft_id)?;
+    let Some((draft, _draft_pending)) = draft_row else {
+        return Err(draft_conflict());
+    };
+    if draft.is_draft == 0 || draft.account_id != account.id {
+        return Err(draft_conflict());
+    }
+    let in_drafts: bool = db
+        .prepare_cached(
+            "SELECT EXISTS (
+                SELECT 1 FROM main.folders f
+                WHERE f.account_id COLLATE BINARY = ?1
+                  AND f.path COLLATE BINARY = ?2
+                  AND lower(replace(replace(COALESCE(f.well_known, ''), '-', ''), '_', '')) = 'drafts'
+            )",
+        )
+        .map_err(|_| error_envelope("mail_db", "Folder lookup failed."))?
+        .query_row(params![account.id, draft.folder_path], |row| row.get(0))
+        .unwrap_or(false);
+    if !in_drafts {
+        return Err(draft_conflict());
+    }
+    if has_table(db, "mail_actions") {
+        let held: bool = db
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM main.mail_actions WHERE message_id COLLATE BINARY = ?1 AND phase <> 'closed')",
+            )
+            .map_err(|_| error_envelope("mail_db", "Action state lookup failed."))?
+            .query_row([&draft.id], |row| row.get(0))
+            .unwrap_or(false);
+        if held {
+            return Err(draft_conflict());
+        }
+    }
+    if morrow_compose_reply::storage::draft_revision(&draft) != review.draft_revision {
+        return Err(draft_conflict());
+    }
+
+    let has_provider_id = has_column(db, "folders", "provider_id");
+    let has_uid_validity = has_column(db, "folders", "uid_validity");
+    let inbox_sql = format!(
+        "SELECT path, {pid}, {uv} FROM main.folders
+         WHERE account_id COLLATE BINARY = ?1
+           AND lower(replace(replace(COALESCE(well_known, ''), '-', ''), '_', '')) = 'inbox'
+         LIMIT 1",
+        pid = if has_provider_id {
+            "provider_id"
+        } else {
+            "NULL"
+        },
+        uv = if has_uid_validity {
+            "uid_validity"
+        } else {
+            "NULL"
+        },
+    );
+    let inbox_row: Option<(String, Option<String>, Option<i64>)> = db
+        .prepare_cached(&inbox_sql)
+        .map_err(|_| error_envelope("mail_db", "Inbox folder lookup failed."))?
+        .query_row([&account.id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+        .map_err(|_| error_envelope("mail_db", "Inbox folder lookup failed."))?;
+    let inbox = inbox_row.and_then(|(path, provider_id, uid_validity)| {
+        let is_all_mail = provider_id.as_deref() == Some("__gmail_all__");
+        let gmail_ok = !has_provider_id
+            || account.mail_transport != "gmail_api"
+            || provider_id.as_deref() == Some("INBOX");
+        if path.is_empty() || is_all_mail || !gmail_ok {
+            None
+        } else {
+            Some(InboxFolderMeta { path, uid_validity })
+        }
+    });
+    Ok((account, inbox))
+}
+
+fn load_draft_row_for_revision(
+    db: &Connection,
+    draft_id: &str,
+) -> Result<Option<(morrow_compose_reply::storage::MessageRow, i64)>, Value> {
+    let msg_col = |name: &str, fallback: &str| -> String {
+        if has_column(db, "messages", name) {
+            name.to_owned()
+        } else {
+            fallback.to_owned()
+        }
+    };
+    let sql = format!(
+        "SELECT id, account_id, folder_path, {uid}, {uid_val}, {thread_id}, {rfc_id}, {in_reply_to},
+                subject, from_addr, {from_address}, {from_display_name},
+                {to_json}, {cc_json}, {bcc_json}, date_iso, {is_draft},
+                {html_body}, {text_body}, {attachments_json}, {disposition_json}, {draft_pending}
+         FROM main.messages WHERE id COLLATE BINARY = ?1 LIMIT 1",
+        uid = msg_col("uid", "0"),
+        uid_val = msg_col("uid_validity", "0"),
+        thread_id = msg_col("thread_id", "id"),
+        rfc_id = msg_col("rfc_message_id", "NULL"),
+        in_reply_to = msg_col("in_reply_to", "NULL"),
+        from_address = msg_col("from_address", "NULL"),
+        from_display_name = msg_col("from_display_name", "NULL"),
+        to_json = msg_col("to_json", "'[]'"),
+        cc_json = msg_col("cc_json", "'[]'"),
+        bcc_json = msg_col("bcc_json", "'[]'"),
+        is_draft = msg_col("is_draft", "0"),
+        html_body = msg_col("html_body", "NULL"),
+        text_body = msg_col("text_body", "NULL"),
+        attachments_json = msg_col("attachments_json", "'[]'"),
+        disposition_json = msg_col("disposition_json", "NULL"),
+        draft_pending = msg_col("draft_pending", "0"),
+    );
+    let mut stmt = db
+        .prepare_cached(&sql)
+        .map_err(|_| error_envelope("mail_db", "Draft lookup failed."))?;
+    stmt.query_row([draft_id], |row| {
+        let from_addr: String = row.get::<_, Option<String>>(9)?.unwrap_or_default();
+        let from_address_opt: Option<String> = row.get(10)?;
+        let from_address =
+            from_address_opt.unwrap_or_else(|| morrow_compose_reply::address(&from_addr));
+        let draft_row = morrow_compose_reply::storage::MessageRow {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            folder_path: row.get(2)?,
+            uid: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+            uid_validity: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            thread_id: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            rfc_message_id: row.get(6)?,
+            in_reply_to: row.get(7)?,
+            subject: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            from_address,
+            from_addr,
+            from_display_name: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            to_json: row
+                .get::<_, Option<String>>(12)?
+                .unwrap_or_else(|| "[]".to_owned()),
+            cc_json: row
+                .get::<_, Option<String>>(13)?
+                .unwrap_or_else(|| "[]".to_owned()),
+            bcc_json: row
+                .get::<_, Option<String>>(14)?
+                .unwrap_or_else(|| "[]".to_owned()),
+            date_iso: row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+            date_source: None,
+            is_draft: row.get::<_, Option<i64>>(16)?.unwrap_or(0),
+            has_attachments: 0,
+            html_body: row.get(17)?,
+            text_body: row.get(18)?,
+            attachments_json: row
+                .get::<_, Option<String>>(19)?
+                .unwrap_or_else(|| "[]".to_owned()),
+            body_complete: 1,
+            body_warning: None,
+            recipient_headers_json: None,
+            dsn_redraft_json: None,
+            disposition_json: row.get(20)?,
+            gmail_id: None,
+        };
+        let draft_pending = row.get::<_, Option<i64>>(21)?.unwrap_or(0);
+        Ok((draft_row, draft_pending))
+    })
+    .optional()
+    .map_err(|_| error_envelope("mail_db", "Draft lookup failed."))
+}
+
+struct InboxReviewCursor {
+    before: Option<(i64, String)>,
+    resume_id: Option<String>,
+    resume_index: usize,
+}
+
+fn parse_inbox_review_cursor(cursor: Option<&Value>) -> Result<InboxReviewCursor, Value> {
+    let invalid = || {
+        error_envelope(
+            "inbox_attachment",
+            "This Inbox page is invalid. Reopen the attachment picker.",
+        )
+    };
+    let Some(val) = cursor.filter(|v| !v.is_null()) else {
+        return Ok(InboxReviewCursor {
+            before: None,
+            resume_id: None,
+            resume_index: 0,
+        });
+    };
+    let Some(obj) = val.as_object() else {
+        return Err(invalid());
+    };
+    let before = match obj.get("before") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(b)) => {
+            let Some(ts) = b.get("ts").and_then(Value::as_i64) else {
+                return Err(invalid());
+            };
+            let Some(id) = b.get("id").and_then(Value::as_str) else {
+                return Err(invalid());
+            };
+            if !is_inbox_review_id(id) {
+                return Err(invalid());
+            }
+            Some((ts, id.to_owned()))
+        }
+        Some(_) => return Err(invalid()),
+    };
+    let (resume_id, resume_index) = match (obj.get("resumeId"), obj.get("resumeIndex")) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => (None, 0),
+        (Some(Value::String(rid)), Some(idx_val)) => {
+            let Some(idx) = idx_val.as_u64() else {
+                return Err(invalid());
+            };
+            let Ok(idx_usize) = usize::try_from(idx) else {
+                return Err(invalid());
+            };
+            if !is_inbox_review_id(rid) || idx_usize == 0 {
+                return Err(invalid());
+            }
+            (Some(rid.clone()), idx_usize)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(InboxReviewCursor {
+        before,
+        resume_id,
+        resume_index,
+    })
+}
+
+struct InboxBlobPartMeta<'a> {
+    part_id: &'a str,
+    storage_url: &'a str,
+    blob_rowid: i64,
+    blob_size: u64,
+    blob_filename: &'a str,
+    blob_mime: &'a str,
+}
+
+fn compute_inbox_attachment_proof(
+    review: &InboxReviewInput,
+    account: &InboxAccountMeta,
+    msg: &InboxSourceRow,
+    part: &InboxBlobPartMeta<'_>,
+) -> String {
+    let proof_input = json!([
+        "morrow-inbox-attachment-proof-v1",
+        [
+            review.id,
+            review.draft_id,
+            review.account_id,
+            review.body_epoch,
+            review.draft_revision,
+            review.recipients,
+        ],
+        [
+            account.created_at,
+            account.auth_kind,
+            account.mail_transport,
+            account.gmail_generation,
+            account.username,
+            account.imap_host,
+            account.imap_port,
+            account.imap_tls,
+        ],
+        [
+            msg.id,
+            msg.folder_path,
+            msg.uid,
+            msg.uid_validity,
+            msg.gmail_id,
+            msg.rfc_message_id,
+            msg.from_addr,
+            msg.from_display_name,
+            msg.subject,
+            msg.date_iso,
+            msg.attachments_json,
+        ],
+        [
+            part.part_id,
+            part.storage_url,
+            part.blob_rowid,
+            part.blob_size,
+            part.blob_filename,
+            part.blob_mime,
+        ]
+    ]);
+    let bytes = serde_json::to_vec(&proof_input).unwrap_or_default();
+    let mut hex = String::with_capacity(64);
+    for b in Sha256::digest(&bytes) {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+struct InboxSourceRow {
+    id: String,
+    folder_path: String,
+    uid: i64,
+    uid_validity: i64,
+    gmail_id: Option<String>,
+    rfc_message_id: Option<String>,
+    from_addr: String,
+    from_address: Option<String>,
+    from_display_name: String,
+    subject: String,
+    date_iso: String,
+    list_sort_ts: i64,
+    attachments_json: String,
+    is_draft: i64,
+    draft_pending: i64,
+}
+
+fn extract_part_id(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(s)) if is_inbox_review_id(s) => Some(s.clone()),
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                let s = i.to_string();
+                is_inbox_review_id(&s).then_some(s)
+            } else if let Some(u) = n.as_u64() {
+                let s = u.to_string();
+                is_inbox_review_id(&s).then_some(s)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_local_inbox_files(
+    db: &Connection,
+    has_blobs: bool,
+    has_gmail_messages: bool,
+    review: &InboxReviewInput,
+    account: &InboxAccountMeta,
+    inbox: &InboxFolderMeta,
+    msg: &InboxSourceRow,
+) -> Vec<Value> {
+    if !has_blobs || msg.is_draft != 0 || msg.draft_pending != 0 {
+        return Vec::new();
+    }
+    if account.mail_transport == "gmail_api" {
+        let Some(gid) = msg.gmail_id.as_deref().filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        if has_gmail_messages {
+            let labels_raw: Option<String> = db
+                .prepare_cached(
+                    "SELECT labels_json FROM main.gmail_messages WHERE account_id COLLATE BINARY = ?1 AND provider_id COLLATE BINARY = ?2 LIMIT 1",
+                )
+                .ok()
+                .and_then(|mut s| s.query_row(params![account.id, gid], |r| r.get(0)).optional().ok().flatten());
+            let labels: Vec<String> = labels_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default();
+            let in_inbox = labels.iter().any(|l| l == "INBOX")
+                && !labels.iter().any(|l| l == "TRASH" || l == "SPAM");
+            if !in_inbox {
+                return Vec::new();
+            }
+        }
+    }
+    let expected_validity = if account.mail_transport == "gmail_api" {
+        account.gmail_generation.unwrap_or(0)
+    } else {
+        inbox.uid_validity.unwrap_or(0)
+    };
+    if msg.uid > 0 && expected_validity > 0 && msg.uid_validity != expected_validity {
+        return Vec::new();
+    }
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&msg.attachments_json) else {
+        return Vec::new();
+    };
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut id_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in &items {
+        if let Some(pid) = extract_part_id(item.get("id")) {
+            *id_counts.entry(pid).or_insert(0) += 1;
+        }
+    }
+    let mut blob_stmt = match db.prepare_cached(
+        "SELECT rowid, length(data), filename, mime FROM main.blobs WHERE id COLLATE BINARY = ?1",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in &items {
+        let Some(part_id) = extract_part_id(item.get("id")) else {
+            continue;
+        };
+        if id_counts.get(&part_id).copied() != Some(1) {
+            continue;
+        }
+        let Some(storage_url) = item.get("storageUrl").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(blob_id) = valid_local_storage_blob_id(storage_url) else {
+            continue;
+        };
+        let blob_meta: Option<(i64, i64, String, String)> = blob_stmt
+            .query_row([blob_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()
+            .ok()
+            .flatten();
+        let Some((blob_rowid, blob_len_i64, blob_filename, blob_mime)) = blob_meta else {
+            continue;
+        };
+        let Ok(blob_size) = u64::try_from(blob_len_i64) else {
+            continue;
+        };
+        if blob_size == 0 || blob_size > morrow_compose_reply::storage::ATTACHMENT_CAP {
+            continue;
+        }
+        if let Some(stated) = item.get("size").filter(|v| !v.is_null()) {
+            if stated.as_u64() != Some(blob_size) {
+                continue;
+            }
+        }
+        let filename = item
+            .get("filename")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let trimmed = blob_filename.trim();
+                if trimmed.is_empty() {
+                    "attachment"
+                } else {
+                    trimmed
+                }
+            });
+        let proof = compute_inbox_attachment_proof(
+            review,
+            account,
+            msg,
+            &InboxBlobPartMeta {
+                part_id: &part_id,
+                storage_url,
+                blob_rowid,
+                blob_size,
+                blob_filename: &blob_filename,
+                blob_mime: &blob_mime,
+            },
+        );
+        out.push(json!({
+            "id": part_id,
+            "filename": filename,
+            "size": blob_size,
+            "proof": proof,
+        }));
+    }
+    out
+}
+
+fn handle_inbox_attachment_review(db: &Connection, payload: &Value) -> Result<Value, Value> {
+    let review = parse_inbox_review(payload)?;
+    let (account, inbox_opt) = load_inbox_review_target(db, &review)?;
+    if let Some(check_val) = payload.get("checkDraft") {
+        if check_val == &Value::Bool(true) {
+            return Ok(json!({ "current": true }));
+        }
+        if !check_val.is_null() && check_val != &Value::Bool(false) {
+            return Err(error_envelope(
+                "inbox_attachment",
+                "The Inbox attachment review is invalid. Open it again from the draft.",
+            ));
+        }
+    }
+    let cursor = parse_inbox_review_cursor(payload.get("cursor"))?;
+    let Some(inbox) = inbox_opt else {
+        return Ok(json!({ "sources": [], "nextCursor": Value::Null }));
+    };
+
+    let msg_col = |name: &str, fallback: &str| -> String {
+        if has_column(db, "messages", name) {
+            name.to_owned()
+        } else {
+            fallback.to_owned()
+        }
+    };
+    let mut bindings: Vec<rusqlite::types::Value> =
+        vec![account.id.clone().into(), inbox.path.clone().into()];
+    let before_clause = if let Some((ts, ref bid)) = cursor.before {
+        bindings.push(ts.into());
+        bindings.push(bid.clone().into());
+        " AND (list_sort_ts < ?3 OR (list_sort_ts = ?3 AND id COLLATE BINARY < ?4))"
+    } else {
+        ""
+    };
+    let limit_param = bindings.len() + 1;
+    bindings.push(
+        i64::try_from(DRAFT_INBOX_PAGE_MESSAGES + 1)
+            .unwrap_or(21)
+            .into(),
+    );
+    let sql = format!(
+        "SELECT id, folder_path, {uid}, {uid_val}, {gmail_id}, {rfc_id}, from_addr, {from_address},
+                {from_display_name}, subject, date_iso, list_sort_ts, {attachments_json}, {is_draft}, {draft_pending}
+         FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1
+           AND folder_path COLLATE BINARY = ?2{before_clause}
+         ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC
+         LIMIT ?{limit_param}",
+        uid = msg_col("uid", "0"),
+        uid_val = msg_col("uid_validity", "0"),
+        gmail_id = msg_col("gmail_id", "NULL"),
+        rfc_id = msg_col("rfc_message_id", "NULL"),
+        from_address = msg_col("from_address", "NULL"),
+        from_display_name = msg_col("from_display_name", "NULL"),
+        attachments_json = msg_col("attachments_json", "'[]'"),
+        is_draft = msg_col("is_draft", "0"),
+        draft_pending = msg_col("draft_pending", "0"),
+    );
+    let rows: Vec<InboxSourceRow> = {
+        let mut stmt = db
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Inbox attachment query failed."))?;
+        let mapped = stmt
+            .query_map(params_from_iter(&bindings), |row| {
+                Ok(InboxSourceRow {
+                    id: row.get(0)?,
+                    folder_path: row.get(1)?,
+                    uid: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    uid_validity: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    gmail_id: row.get(4)?,
+                    rfc_message_id: row.get(5)?,
+                    from_addr: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    from_address: row.get(7)?,
+                    from_display_name: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                    subject: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    date_iso: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    list_sort_ts: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                    attachments_json: row
+                        .get::<_, Option<String>>(12)?
+                        .unwrap_or_else(|| "[]".to_owned()),
+                    is_draft: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
+                    draft_pending: row.get::<_, Option<i64>>(14)?.unwrap_or(0),
+                })
+            })
+            .map_err(|err| map_db_err(err, "mail_db", "Inbox attachment query failed."))?;
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| map_db_err(err, "mail_db", "Inbox attachment query failed."))?
+    };
+
+    let has_blobs = has_table(db, "blobs");
+    let has_gmail_messages =
+        has_column(db, "messages", "gmail_id") && has_table(db, "gmail_messages");
+    let mut sources = Vec::new();
+    let mut remaining = DRAFT_INBOX_PAGE_FILES;
+    let mut before = cursor.before;
+    let before_json = |b: &Option<(i64, String)>| -> Value {
+        match b {
+            Some((ts, id)) => json!({ "ts": ts, "id": id }),
+            None => Value::Null,
+        }
+    };
+
+    for (index, row) in rows.iter().take(DRAFT_INBOX_PAGE_MESSAGES).enumerate() {
+        let parts = collect_local_inbox_files(
+            db,
+            has_blobs,
+            has_gmail_messages,
+            &review,
+            &account,
+            &inbox,
+            row,
+        );
+        let start = if cursor.resume_id.as_deref() == Some(row.id.as_str()) {
+            cursor.resume_index
+        } else {
+            0
+        };
+        if start < parts.len() {
+            let take = (parts.len() - start).min(remaining);
+            let files = parts[start..start + take].to_vec();
+            let from_display = if row.from_addr.is_empty() && row.from_display_name.is_empty() {
+                row.from_address.clone().unwrap_or_default()
+            } else {
+                let name_opt = if row.from_display_name.is_empty() {
+                    None
+                } else {
+                    Some(row.from_display_name.clone())
+                };
+                sender_preview(row.from_addr.clone(), row.from_address.clone(), name_opt)
+            };
+            if !files.is_empty() {
+                sources.push(json!({
+                    "id": row.id,
+                    "from": from_display,
+                    "subject": row.subject,
+                    "date": row.date_iso,
+                    "files": files,
+                }));
+            }
+            if parts.len() > start + take {
+                return Ok(json!({
+                    "sources": sources,
+                    "nextCursor": {
+                        "before": before_json(&before),
+                        "resumeId": row.id,
+                        "resumeIndex": start + take,
+                    },
+                }));
+            }
+            remaining -= take;
+        }
+        before = Some((row.list_sort_ts, row.id.clone()));
+        if remaining == 0 || index == DRAFT_INBOX_PAGE_MESSAGES - 1 {
+            let next_cursor = if rows.len() > index + 1 {
+                json!({ "before": before_json(&before) })
+            } else {
+                Value::Null
+            };
+            return Ok(json!({
+                "sources": sources,
+                "nextCursor": next_cursor,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "sources": sources,
+        "nextCursor": Value::Null,
+    }))
+}
+
+#[cfg(test)]
+mod inbox_attachment_review_tests {
+    use super::*;
+
+    fn seed_inbox_review_db(conn: &Connection) -> String {
+        conn.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL,
+                imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL,
+                smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL,
+                delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL,
+                display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap',
+                auth_kind TEXT NOT NULL DEFAULT 'password', gmail_generation INTEGER
+             );
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT,
+                uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                synced_at INTEGER, provider_id TEXT, PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL,
+                unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1,
+                body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT,
+                disposition_json TEXT, gmail_id TEXT
+             );
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, mail_transport)
+             VALUES ('acct-1', 'owner@example.invalid', 'owner@example.invalid', 'custom', 'imap.example.invalid', 993, 1, 'smtp.example.invalid', 587, 1, 1000, 'imap')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+                ('acct-1', 'INBOX', 'Inbox', 'inbox', 7),
+                ('acct-1', 'Drafts', 'Drafts', 'drafts', 1),
+                ('acct-1', 'Archive', 'Archive', 'archive', 2);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, is_draft, html_body, text_body, attachments_json)
+             VALUES ('draft-1', 'acct-1', 'Drafts', 0, 0, 'draft-1', '<d@example.invalid>', 'Draft', 'owner@example.invalid', 'owner@example.invalid', '[\"to@example.invalid\"]', '2026-12-09T00:00:00.000Z', 5000, 1, '<p>Hi</p>', 'Hi', '[]')",
+            [],
+        )
+        .unwrap();
+        let (draft_row, _) = load_draft_row_for_revision(conn, "draft-1")
+            .unwrap()
+            .unwrap();
+        morrow_compose_reply::storage::draft_revision(&draft_row)
+    }
+
+    fn setup_inbox_review_db() -> (Connection, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        let rev = seed_inbox_review_db(&conn);
+        (conn, rev)
+    }
+
+    #[test]
+    fn inbox_attachment_review_paginates_filters_and_checks_draft() {
+        let (conn, rev) = setup_inbox_review_db();
+        conn.execute(
+            "INSERT INTO blobs (id, filename, mime, data) VALUES
+                ('blob-1', 'quote.pdf', 'application/pdf', X'255044462d31'),
+                ('blob-2', 'terms.txt', 'text/plain', X'7465726d73'),
+                ('blob-other', 'secret.txt', 'text/plain', X'736563726574')",
+            [],
+        )
+        .unwrap();
+        // Insert 22 inbox messages: newest 20 have only blob-1 on msg 1, rest empty -> page 1 returns msg 1 + nextCursor, page 2 returns msg 22.
+        for i in 1..=22i64 {
+            let id = format!("in-{i:02}");
+            let ts = 10_000 - i;
+            let att = if i == 1 {
+                r#"[{"id":"p1","filename":"quote.pdf","size":6,"storageUrl":"local:blob-1"}]"#
+            } else if i == 22 {
+                r#"[{"id":"p2","filename":"terms.txt","size":5,"storageUrl":"local:blob-2"}]"#
+            } else {
+                "[]"
+            };
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, attachments_json)
+                 VALUES (?1, 'acct-1', 'INBOX', ?2, 7, ?1, ?3, 'Sender <s@example.invalid>', '2026-12-09T01:00:00Z', ?4, ?5)",
+                params![id, i, format!("Subject {i}"), ts, att],
+            )
+            .unwrap();
+        }
+        // Non-inbox message must never appear
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, attachments_json)
+             VALUES ('arch-1', 'acct-1', 'Archive', 99, 2, 'arch-1', 'Archived', 'x@example.invalid', '2026-12-09T02:00:00Z', 20000, '[{\"id\":\"pa\",\"filename\":\"secret.txt\",\"size\":6,\"storageUrl\":\"local:blob-other\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let review = json!({
+            "id": "11111111-2222-4333-8444-555555555555",
+            "draftId": "draft-1",
+            "accountId": "acct-1",
+            "bodyEpoch": 0,
+            "draftRevision": rev,
+            "recipients": ["to@example.invalid", "", ""],
+        });
+
+        let mut cache = CachedDb {
+            conn,
+            fingerprint: FileFingerprint {
+                len: 0,
+                modified_ns: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                nlink: 1,
+            },
+            data_version: 0,
+            count_cache: Vec::new(),
+            summary_cols: SummaryColumns::default(),
+            db_identity: None,
+            has_fts: false,
+            has_fts_doc: false,
+            fts_doc_complete: None,
+        };
+        cache.summary_cols = SummaryColumns::detect(&cache.conn);
+
+        // strictLocal: false must fail closed
+        let bad = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "strictLocal": false, "inboxAttachmentReview": review }),
+        );
+        assert!(bad.is_err());
+
+        // Page 1
+        let page1 = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "strictLocal": true, "inboxAttachmentReview": review, "cursor": null }),
+        )
+        .unwrap();
+        assert_eq!(page1["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(page1["sources"][0]["id"], "in-01");
+        assert_eq!(page1["sources"][0]["files"][0]["filename"], "quote.pdf");
+        assert_eq!(page1["sources"][0]["files"][0]["size"], 6);
+        let proof1 = page1["sources"][0]["files"][0]["proof"].as_str().unwrap();
+        assert_eq!(proof1.len(), 64);
+        assert!(page1["nextCursor"].is_object());
+
+        // Page 2
+        let page2 = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "strictLocal": true, "inboxAttachmentReview": review, "cursor": page1["nextCursor"] }),
+        )
+        .unwrap();
+        assert_eq!(page2["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["sources"][0]["id"], "in-22");
+        assert!(page2["nextCursor"].is_null());
+
+        // checkDraft
+        let check = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "strictLocal": true, "inboxAttachmentReview": review, "checkDraft": true }),
+        )
+        .unwrap();
+        assert_eq!(check["current"], true);
+    }
+
+    #[test]
+    fn inbox_attachment_review_splits_more_than_40_files_via_resume_cursor() {
+        let (conn, rev) = setup_inbox_review_db();
+        let mut att_arr = Vec::new();
+        for idx in 1..=45 {
+            let bid = format!("b-{idx:02}");
+            conn.execute(
+                "INSERT INTO blobs (id, filename, mime, data) VALUES (?1, ?2, 'text/plain', X'6162')",
+                params![bid, format!("f-{idx:02}.txt")],
+            )
+            .unwrap();
+            att_arr.push(json!({
+                "id": format!("p-{idx:02}"),
+                "filename": format!("f-{idx:02}.txt"),
+                "size": 2,
+                "storageUrl": format!("local:{bid}"),
+            }));
+        }
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, attachments_json)
+             VALUES ('in-big', 'acct-1', 'INBOX', 1, 7, 'in-big', 'Big', 's@example.invalid', '2026-12-09T01:00:00Z', 9000, ?1)",
+            [serde_json::to_string(&att_arr).unwrap()],
+        )
+        .unwrap();
+
+        let review = json!({
+            "id": "11111111-2222-4333-8444-555555555555",
+            "draftId": "draft-1",
+            "accountId": "acct-1",
+            "bodyEpoch": 0,
+            "draftRevision": rev,
+            "recipients": ["", "", ""],
+        });
+        let mut cache = CachedDb {
+            conn,
+            fingerprint: FileFingerprint {
+                len: 0,
+                modified_ns: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                nlink: 1,
+            },
+            data_version: 0,
+            count_cache: Vec::new(),
+            summary_cols: SummaryColumns::default(),
+            db_identity: None,
+            has_fts: false,
+            has_fts_doc: false,
+            fts_doc_complete: None,
+        };
+        cache.summary_cols = SummaryColumns::detect(&cache.conn);
+
+        let p1 = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "strictLocal": true, "inboxAttachmentReview": review }),
+        )
+        .unwrap();
+        assert_eq!(p1["sources"][0]["files"].as_array().unwrap().len(), 40);
+        assert_eq!(p1["nextCursor"]["resumeId"], "in-big");
+        assert_eq!(p1["nextCursor"]["resumeIndex"], 40);
+
+        let p2 = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "strictLocal": true, "inboxAttachmentReview": review, "cursor": p1["nextCursor"] }),
+        )
+        .unwrap();
+        assert_eq!(p2["sources"][0]["files"].as_array().unwrap().len(), 5);
+        assert!(p2["nextCursor"].is_null());
+    }
+
+    #[test]
+    fn inbox_attachment_review_roundtrips_proof_and_pin_selection_with_compose_reply() {
+        use morrow_ipc_dispatcher::spoke::SpokeHost;
+        use morrow_ipc_dispatcher::Window;
+
+        struct TestSpokeHost {
+            dir: std::path::PathBuf,
+            window: Window,
+        }
+        impl SpokeHost for TestSpokeHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                self.window
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("mail.sqlite");
+        let rev = {
+            let file_rw = Connection::open(&db_path).unwrap();
+            let rev = seed_inbox_review_db(&file_rw);
+            file_rw
+                .execute(
+                    "INSERT INTO blobs (id, filename, mime, data) VALUES ('blob-e2e', 'quote.pdf', 'application/pdf', X'66697874757265')",
+                    [],
+                )
+                .unwrap();
+            file_rw
+                .execute(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, attachments_json)
+                     VALUES ('in-e2e', 'acct-1', 'INBOX', 1, 7, 'in-e2e', 'Source quote', 'Source <source@example.invalid>', '2026-12-09T01:00:00Z', 9000, '[{\"id\":\"2\",\"filename\":\"Inbox quote.pdf\",\"size\":7,\"mimeType\":\"application/pdf\",\"storageUrl\":\"local:blob-e2e\"}]')",
+                    [],
+                )
+                .unwrap();
+            rev
+        };
+
+        let file_ro = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let mut cache = CachedDb {
+            conn: file_ro,
+            fingerprint: FileFingerprint {
+                len: 0,
+                modified_ns: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                nlink: 1,
+            },
+            data_version: 0,
+            count_cache: Vec::new(),
+            summary_cols: SummaryColumns::default(),
+            db_identity: None,
+            has_fts: false,
+            has_fts_doc: false,
+            fts_doc_complete: None,
+        };
+        cache.summary_cols = SummaryColumns::detect(&cache.conn);
+
+        let review = json!({
+            "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "draftId": "draft-1",
+            "accountId": "acct-1",
+            "bodyEpoch": 0,
+            "draftRevision": rev,
+            "recipients": ["to@example.invalid", "", ""],
+        });
+        let list_res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "strictLocal": true, "inboxAttachmentReview": review, "cursor": null }),
+        )
+        .unwrap();
+        let proof = list_res["sources"][0]["files"][0]["proof"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut compose_host = TestSpokeHost {
+            dir: tmp.path().to_path_buf(),
+            window: Window::Compose,
+        };
+        let pin_res = morrow_compose_reply::ipc::dispatch(
+            &mut compose_host,
+            "mail:prepareDraft",
+            &json!({
+                "strictLocal": true,
+                "pinSelection": true,
+                "inboxAttachmentReview": review,
+                "requestId": "req-pin-1",
+                "existingBytes": 0,
+                "parts": [{ "emailId": "in-e2e", "partId": "2", "proof": proof }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(pin_res["value"]["success"], true);
+        let content_proof = pin_res["value"]["data"]["attachments"][0]["contentProof"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(content_proof.len(), 64);
+
+        // Confirm returns bytes as Buffer JSON object.
+        let confirm_res = morrow_compose_reply::ipc::dispatch(
+            &mut compose_host,
+            "mail:prepareDraft",
+            &json!({
+                "strictLocal": true,
+                "inboxAttachmentReview": review,
+                "requestId": "req-confirm-1",
+                "existingBytes": 0,
+                "parts": [{ "emailId": "in-e2e", "partId": "2", "proof": proof, "contentProof": content_proof }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(confirm_res["value"]["success"], true);
+        let att = &confirm_res["value"]["data"]["attachments"][0];
+        assert_eq!(att["filename"], "Inbox quote.pdf");
+        assert_eq!(att["mimeType"], "application/pdf");
+        assert_eq!(att["size"], 7);
+        assert_eq!(att["bytes"]["type"], "Buffer");
+        assert_eq!(
+            att["bytes"]["data"],
+            json!([102, 105, 120, 116, 117, 114, 101])
+        );
+
+        // Fail-closed checks: tampered proof, tampered contentProof, oversize existingBytes, Window::Reader, and mutated blob bytes.
+        let bad_proof = format!("0{}", &proof[1..]);
+        let bad_pin = morrow_compose_reply::ipc::dispatch(
+            &mut compose_host,
+            "mail:prepareDraft",
+            &json!({
+                "strictLocal": true,
+                "pinSelection": true,
+                "inboxAttachmentReview": review,
+                "requestId": "req-bad-1",
+                "existingBytes": 0,
+                "parts": [{ "emailId": "in-e2e", "partId": "2", "proof": bad_proof }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_pin["value"]["success"], false);
+
+        let bad_cp = format!("0{}", &content_proof[1..]);
+        let bad_confirm = morrow_compose_reply::ipc::dispatch(
+            &mut compose_host,
+            "mail:prepareDraft",
+            &json!({
+                "strictLocal": true,
+                "inboxAttachmentReview": review,
+                "requestId": "req-bad-2",
+                "existingBytes": 0,
+                "parts": [{ "emailId": "in-e2e", "partId": "2", "proof": proof, "contentProof": bad_cp }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_confirm["value"]["success"], false);
+
+        let oversize = morrow_compose_reply::ipc::dispatch(
+            &mut compose_host,
+            "mail:prepareDraft",
+            &json!({
+                "strictLocal": true,
+                "inboxAttachmentReview": review,
+                "requestId": "req-bad-3",
+                "existingBytes": 25 * 1024 * 1024,
+                "parts": [{ "emailId": "in-e2e", "partId": "2", "proof": proof, "contentProof": content_proof }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(oversize["value"]["success"], false);
+
+        let mut reader_host = TestSpokeHost {
+            dir: tmp.path().to_path_buf(),
+            window: Window::Reader,
+        };
+        assert!(morrow_compose_reply::ipc::dispatch(
+            &mut reader_host,
+            "mail:prepareDraft",
+            &json!({
+                "strictLocal": true,
+                "pinSelection": true,
+                "inboxAttachmentReview": review,
+                "requestId": "req-bad-4",
+                "existingBytes": 0,
+                "parts": [{ "emailId": "in-e2e", "partId": "2", "proof": proof }],
+            }),
+        )
+        .is_none());
+
+        // Mutate blob bytes with same length -> contentProof must reject confirm.
+        drop(cache);
+        {
+            let rw = Connection::open(&db_path).unwrap();
+            rw.execute(
+                "UPDATE blobs SET data = X'6368616e676564' WHERE id = 'blob-e2e'",
+                [],
+            )
+            .unwrap();
+        }
+        let changed_confirm = morrow_compose_reply::ipc::dispatch(
+            &mut compose_host,
+            "mail:prepareDraft",
+            &json!({
+                "strictLocal": true,
+                "inboxAttachmentReview": review,
+                "requestId": "req-bad-5",
+                "existingBytes": 0,
+                "parts": [{ "emailId": "in-e2e", "partId": "2", "proof": proof, "contentProof": content_proof }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(changed_confirm["value"]["success"], false);
+    }
 }

@@ -226,6 +226,98 @@ function checkB23Ipc(b23Dir) {
   assert.equal(phase3[1].value.success, true);
   assert.equal(phase3[2].value.success, true);
 
+  const crypto = require("node:crypto");
+  const inboxBytes = Buffer.from("fixture");
+  mailDb.prepare("INSERT INTO blobs (id, filename, mime, data) VALUES ('inbox-blob-1', 'quote.pdf', 'application/pdf', ?)").run(inboxBytes);
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, attachments_json, body_complete)
+    VALUES ('inbox-src-1', 'a', 'INBOX', 20, 0, 'inbox-src-1', 'Quote', 'Source <source@example.invalid>', '2026-01-03T00:00:00Z', 3000, ?, 1)`)
+    .run(JSON.stringify([{ id: "2", filename: "Inbox quote.pdf", size: inboxBytes.length, mimeType: "application/pdf", storageUrl: "local:inbox-blob-1" }]));
+  const blobMeta = mailDb.prepare("SELECT rowid, length(data) AS len, filename, mime FROM blobs WHERE id = 'inbox-blob-1'").get();
+  const inboxReview = {
+    id: "11111111-2222-4333-8444-555555555555",
+    draftId,
+    accountId: "a",
+    bodyEpoch: 0,
+    draftRevision: draftRev,
+    recipients: ["Display <x@y.invalid>, pending@", "", ""],
+  };
+  const inboxProof = crypto.createHash("sha256").update(JSON.stringify([
+    "morrow-inbox-attachment-proof-v1",
+    [inboxReview.id, inboxReview.draftId, inboxReview.accountId, inboxReview.bodyEpoch, inboxReview.draftRevision, inboxReview.recipients],
+    [1000, "password", "imap", null, owner, "imap.example.invalid", 993, 1],
+    ["inbox-src-1", "INBOX", 20, 0, null, null, "Source <source@example.invalid>", "", "Quote", "2026-01-03T00:00:00Z", JSON.stringify([{ id: "2", filename: "Inbox quote.pdf", size: inboxBytes.length, mimeType: "application/pdf", storageUrl: "local:inbox-blob-1" }])],
+    ["2", "local:inbox-blob-1", blobMeta.rowid, blobMeta.len, blobMeta.filename, blobMeta.mime],
+  ])).digest("hex");
+
+  const pinPhase = invokeB23(b23Dir, [
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        pinSelection: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-pin-1",
+        existingBytes: 0,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof }],
+      },
+    },
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        pinSelection: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-pin-bad",
+        existingBytes: 0,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: `0${inboxProof.slice(1)}` }],
+      },
+    },
+  ]);
+  assert.equal(pinPhase[0].value.success, true, JSON.stringify(pinPhase[0]));
+  assert.equal(pinPhase[1].value.success, false);
+  const contentProof = pinPhase[0].value.data.attachments[0].contentProof;
+  assert.match(contentProof, /^[a-f0-9]{64}$/);
+
+  const confirmPhase = invokeB23(b23Dir, [
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-confirm-1",
+        existingBytes: 0,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof, contentProof }],
+      },
+    },
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-confirm-bad-cp",
+        existingBytes: 0,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof, contentProof: `0${contentProof.slice(1)}` }],
+      },
+    },
+    {
+      channel: "mail:prepareDraft",
+      payload: {
+        strictLocal: true,
+        inboxAttachmentReview: inboxReview,
+        requestId: "b23-confirm-oversize",
+        existingBytes: 25 * 1024 * 1024,
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof, contentProof }],
+      },
+    },
+  ]);
+  assert.equal(confirmPhase[0].value.success, true);
+  assert.equal(confirmPhase[0].value.data.attachments[0].filename, "Inbox quote.pdf");
+  assert.equal(confirmPhase[0].value.data.attachments[0].mimeType, "application/pdf");
+  assert.equal(confirmPhase[0].value.data.attachments[0].size, inboxBytes.length);
+  assert.equal(Buffer.from(confirmPhase[0].value.data.attachments[0].bytes.data).toString(), "fixture");
+  assert.equal(confirmPhase[1].value.success, false);
+  assert.equal(confirmPhase[2].value.success, false);
+
   const journal = fs.readFileSync(path.join(b23Dir, "mail-writes.morrowj1"));
   assert.equal(journal.subarray(0, 8).toString("utf8"), "MORROWJ1");
   mailDb.close();
