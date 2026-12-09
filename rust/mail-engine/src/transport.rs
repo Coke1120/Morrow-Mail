@@ -2866,11 +2866,12 @@ pub fn list_from_network_with_imap_rule_planner(
 
     let mut sync_meta: Option<Value> = None;
     let mut initial_sync_done_override: Option<bool> = None;
+    let mut new_inbox_arrivals: Vec<InboxArrival> = Vec::new();
     if is_online() {
         let sync_res = if account.mail_transport == "gmail_api" {
             sync_gmail_folder(host, &mut db, &account, folder_id, payload)
         } else {
-            sync_imap_folder(host, &mut db, &account, folder_id, rule_planner)
+            sync_imap_folder(host, &mut db, &account, folder_id, payload, rule_planner)
         };
         match sync_res {
             Err(sync_err) => {
@@ -2891,8 +2892,9 @@ pub fn list_from_network_with_imap_rule_planner(
                 });
                 return ok(cached);
             }
-            Ok(done) => {
-                initial_sync_done_override = Some(done);
+            Ok(outcome) => {
+                initial_sync_done_override = Some(outcome.initial_sync_done);
+                new_inbox_arrivals = outcome.new_inbox_arrivals;
                 let now = now_ms();
                 sync_meta = Some(json!({
                     "accountId": account_id,
@@ -2912,7 +2914,28 @@ pub fn list_from_network_with_imap_rule_planner(
     if let Some(sync) = sync_meta {
         result["sync"] = sync;
     }
+    if !new_inbox_arrivals.is_empty() {
+        result["newInboxArrivals"] = json!(new_inbox_arrivals);
+    }
     ok(result)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxArrival {
+    pub account_id: String,
+    pub folder_id: String,
+    pub message_id: String,
+    pub dedup_key: String,
+    pub provider_received_ms: i64,
+    pub from_display: String,
+    pub subject: String,
+    pub snippet: String,
+}
+
+struct FolderSyncOutcome {
+    initial_sync_done: bool,
+    new_inbox_arrivals: Vec<InboxArrival>,
 }
 
 struct OwnedSyncedRow {
@@ -3144,11 +3167,22 @@ const MAX_SYNC_TOTAL_DEADLINE: Duration = Duration::from_secs(25);
 const MAX_ON_DEMAND_BODY_BYTES: usize = 3 * 1024 * 1024;
 const GMAIL_SYNC_DETAIL_FIELDS: &str = "id,threadId,historyId,internalDate,labelIds,snippet,payload(partId,mimeType,filename,headers,body(size,attachmentId),parts(partId,mimeType,filename,headers,body(size,attachmentId),parts(partId,mimeType,filename,headers,body(size,attachmentId),parts(partId,mimeType,filename,headers,body(size,attachmentId),parts(partId,mimeType,filename,headers,body(size,attachmentId))))))";
 
-fn effective_sync_deadline(overrides: &TestLoopbackEndpoints, is_loopback: bool) -> Duration {
+fn effective_sync_deadline_for_payload(
+    overrides: &TestLoopbackEndpoints,
+    is_loopback: bool,
+    payload: Option<&Value>,
+) -> Duration {
     if is_loopback {
         if let Some(ms) = overrides.sync_deadline_ms {
             return Duration::from_millis(ms);
         }
+    }
+    if let Some(ms) = payload
+        .and_then(|p| p.get("syncDeadlineMs"))
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+    {
+        return Duration::from_millis(ms.min(MAX_SYNC_TOTAL_DEADLINE.as_millis() as u64));
     }
     MAX_SYNC_TOTAL_DEADLINE
 }
@@ -3232,7 +3266,13 @@ fn fetch_gmail_json_with_auth_retry(
                     "Gmail permissions are missing. Reconnect this mailbox.",
                 ));
             }
-            Err((st, _)) if st == 429 || st == 408 || st >= 500 => {
+            Err((429, _)) => {
+                return Err(SyncError::new(
+                    "rate_limited",
+                    format!("{op_label} failed (HTTP 429)."),
+                ));
+            }
+            Err((st, _)) if st == 408 || st >= 500 => {
                 return Err(SyncError::new(
                     "provider_unavailable",
                     format!("{op_label} failed (HTTP {st})."),
@@ -3511,7 +3551,7 @@ fn sync_gmail_folder(
     account: &AccountRecord,
     folder_id: &str,
     payload: &Value,
-) -> Result<bool, SyncError> {
+) -> Result<FolderSyncOutcome, SyncError> {
     ensure_folder_sync_columns(db);
     let overrides = TestLoopbackEndpoints::from_env();
     let cfg = load_google_client(host.profile_dir());
@@ -3626,7 +3666,10 @@ fn sync_gmail_folder(
     let horizon_days = read_sync_horizon_days(host, payload);
     let now_ts = effective_now_ms(&overrides);
     let sync_started = Instant::now();
-    let sync_deadline = effective_sync_deadline(&overrides, is_loopback);
+    let sync_deadline = effective_sync_deadline_for_payload(&overrides, is_loopback, Some(payload));
+    let background_single_batch = payload["background"].as_bool() == Some(true);
+    let is_inbox_folder = folder_id.eq_ignore_ascii_case("INBOX");
+    let mut new_inbox_arrivals: Vec<InboxArrival> = Vec::new();
 
     if gmail_needs_rebootstrap(sync_state.stored_horizon(), horizon_days, None) {
         sync_state.page_token.clear();
@@ -3640,7 +3683,12 @@ fn sync_gmail_folder(
     if sync_state.initial_sync_done && !sync_state.history_id.is_empty() {
         let mut hist_page_token = String::new();
         let mut hist_expired = false;
-        for _ in 0..MAX_GMAIL_HISTORY_PAGES_PER_SYNC {
+        let max_hist_pages = if background_single_batch {
+            1
+        } else {
+            MAX_GMAIL_HISTORY_PAGES_PER_SYNC
+        };
+        for _ in 0..max_hist_pages {
             if sync_started.elapsed() >= sync_deadline {
                 break;
             }
@@ -3694,9 +3742,21 @@ fn sync_gmail_folder(
 
             let mut to_fetch_order = Vec::new();
             let mut to_fetch_seen = HashSet::new();
+            let mut added_gids = HashSet::new();
             let mut deleted_set = HashSet::new();
             if let Some(records) = hist_json["history"].as_array() {
                 for rec in records {
+                    if let Some(items) = rec["messagesAdded"].as_array() {
+                        for item in items {
+                            if let Some(gid) = item["message"]["id"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                added_gids.insert(gid.to_owned());
+                            }
+                        }
+                    }
                     for key_name in ["messagesAdded", "labelsAdded", "labelsRemoved"] {
                         if let Some(items) = rec[key_name].as_array() {
                             for item in items {
@@ -3720,6 +3780,7 @@ fn sync_gmail_folder(
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             {
+                                added_gids.remove(gid);
                                 deleted_set.insert(gid.to_owned());
                             }
                         }
@@ -3727,6 +3788,32 @@ fn sync_gmail_folder(
                 }
             }
             to_fetch_order.retain(|gid| !deleted_set.contains(gid));
+            let prior_known_gids: HashSet<String> = if is_inbox_folder
+                && !added_gids.is_empty()
+                && table_exists(db, "messages")
+            {
+                let mcols = table_columns(db, "messages");
+                if mcols.contains("gmail_id") {
+                    added_gids
+                            .iter()
+                            .filter(|gid| {
+                                db.query_row(
+                                    "SELECT 1 FROM messages WHERE account_id = ?1 AND gmail_id = ?2 LIMIT 1",
+                                    params![account.id, gid.as_str()],
+                                    |_| Ok(1),
+                                )
+                                .optional()
+                                .unwrap_or(None)
+                                .is_some()
+                            })
+                            .cloned()
+                            .collect()
+                } else {
+                    HashSet::new()
+                }
+            } else {
+                HashSet::new()
+            };
 
             let total_to_fetch = to_fetch_order.len();
             let mut committed_ok = 0usize;
@@ -3734,6 +3821,7 @@ fn sync_gmail_folder(
             let mut deleted_gids: Vec<String> = deleted_set.into_iter().collect();
             let mut listed_gids = HashSet::new();
             let mut last_fetch_err: Option<SyncError> = None;
+            let mut arrival_received_ms: HashMap<String, i64> = HashMap::new();
 
             for gid in to_fetch_order {
                 match fetch_gmail_message_detail_with_retry(
@@ -3753,6 +3841,18 @@ fn sync_gmail_folder(
                     is_loopback,
                 ) {
                     Ok(Some(detail)) => {
+                        if is_inbox_folder
+                            && added_gids.contains(&gid)
+                            && !prior_known_gids.contains(&gid)
+                        {
+                            if let Some(ms) = detail["internalDate"]
+                                .as_str()
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .filter(|&ts| ts > 0)
+                            {
+                                arrival_received_ms.insert(gid.clone(), ms);
+                            }
+                        }
                         listed_gids.insert(gid.clone());
                         details.push((gid, detail));
                         committed_ok += 1;
@@ -3779,6 +3879,50 @@ fn sync_gmail_folder(
                 details,
                 &overrides,
             )?;
+
+            if is_inbox_folder && !arrival_received_ms.is_empty() && table_exists(db, "messages") {
+                for (gid, recv_ms) in arrival_received_ms {
+                    if let Ok(Some((msg_id, from_disp, from_addr, subj, snip))) = db
+                        .query_row(
+                            "SELECT id, COALESCE(from_display_name, ''), COALESCE(from_addr, ''),
+                                    COALESCE(subject, ''), COALESCE(snippet, '')
+                             FROM messages
+                             WHERE account_id = ?1 AND folder_path = ?2 AND gmail_id = ?3
+                               AND COALESCE(unread, 0) != 0
+                               AND COALESCE(is_draft, 0) = 0
+                               AND COALESCE(draft_pending, 0) = 0
+                             ORDER BY rowid ASC LIMIT 1",
+                            params![account.id, folder_id, gid],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, String>(3)?,
+                                    r.get::<_, String>(4)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                    {
+                        let sender = if !from_disp.trim().is_empty() {
+                            from_disp
+                        } else {
+                            from_addr
+                        };
+                        new_inbox_arrivals.push(InboxArrival {
+                            account_id: account.id.clone(),
+                            folder_id: folder_id.to_owned(),
+                            message_id: msg_id,
+                            dedup_key: gid,
+                            provider_received_ms: recv_ms,
+                            from_display: sender,
+                            subject: subj,
+                            snippet: snip,
+                        });
+                    }
+                }
+            }
 
             let prev_history_id = sync_state.history_id.clone();
             match gmail_finish_page(
@@ -3816,13 +3960,21 @@ fn sync_gmail_folder(
             if account.auth_error.is_some() {
                 set_auth_error(db, &account.id, None);
             }
-            return Ok(true);
+            return Ok(FolderSyncOutcome {
+                initial_sync_done: true,
+                new_inbox_arrivals,
+            });
         }
     }
 
     // 2. Bootstrap / paginated messages.list path.
     let mut started_from_empty_token = sync_state.page_token.is_empty();
-    for _ in 0..MAX_GMAIL_BOOTSTRAP_PAGES_PER_SYNC {
+    let max_boot_pages = if background_single_batch {
+        1
+    } else {
+        MAX_GMAIL_BOOTSTRAP_PAGES_PER_SYNC
+    };
+    for _ in 0..max_boot_pages {
         if sync_started.elapsed() >= sync_deadline {
             break;
         }
@@ -3978,7 +4130,10 @@ fn sync_gmail_folder(
     if account.auth_error.is_some() {
         set_auth_error(db, &account.id, None);
     }
-    Ok(sync_state.initial_sync_done)
+    Ok(FolderSyncOutcome {
+        initial_sync_done: sync_state.initial_sync_done,
+        new_inbox_arrivals,
+    })
 }
 
 const MAX_IMAP_SYNC_MESSAGES: usize = 100;
@@ -5977,8 +6132,9 @@ fn sync_imap_folder(
     db: &mut rusqlite::Connection,
     account: &AccountRecord,
     folder_id: &str,
+    payload: &Value,
     rule_planner: Option<ImapRulePlanner>,
-) -> Result<bool, SyncError> {
+) -> Result<FolderSyncOutcome, SyncError> {
     if folder_id.trim().is_empty() || has_imap_control_chars(folder_id) {
         return Err(SyncError::sync("Invalid IMAP folder path."));
     }
@@ -6054,7 +6210,8 @@ fn sync_imap_folder(
             Other(String),
         }
         let sync_started = Instant::now();
-        let sync_deadline = effective_sync_deadline(&overrides, is_loopback);
+        let sync_deadline =
+            effective_sync_deadline_for_payload(&overrides, is_loopback, Some(payload));
         let res = rt.block_on(async {
             let (mut reader, mut wr, _caps) = connect_imap_stream(
                 &account.imap_host,
@@ -6120,6 +6277,7 @@ fn sync_imap_folder(
 
             let mut search_all_ok = false;
             let mut all_uids = Vec::new();
+            let mut new_warm_uids: HashSet<i64> = HashSet::new();
             let mut fetched = Vec::new();
             let mut flag_updates: Vec<(i64, bool, bool)> = Vec::new();
             let mut deleted_window_uids: Vec<i64> = Vec::new();
@@ -6160,6 +6318,7 @@ fn sync_imap_folder(
                         .collect();
                     new_uids.sort_unstable();
                     new_uids.dedup();
+                    new_warm_uids.extend(new_uids.iter().copied());
                     // Warm new UIDs MUST be fetched in ascending order so a deadline
                     // cut-off advances uid_cursor monotonically with zero skipped UIDs.
                     for chunk in new_uids.chunks(IMAP_FETCH_CHUNK_SIZE) {
@@ -6381,6 +6540,7 @@ fn sync_imap_folder(
                 server_uv,
                 search_all_ok,
                 all_uids,
+                new_warm_uids,
                 fetched,
                 flag_updates,
                 deleted_window_uids,
@@ -6396,6 +6556,7 @@ fn sync_imap_folder(
                 server_uv,
                 search_all_ok,
                 all_uids,
+                new_warm_uids,
                 fetched,
                 flag_updates,
                 deleted_window_uids,
@@ -6411,10 +6572,50 @@ fn sync_imap_folder(
                     1
                 };
                 let now = effective_now_ms(&overrides);
+                let is_inbox_warm = folder_id.eq_ignore_ascii_case("INBOX")
+                    && !(prev_uv > 0 && server_uv > 0 && prev_uv != server_uv)
+                    && !new_warm_uids.is_empty();
+                let uid_internaldate: HashMap<i64, i64> = if is_inbox_warm {
+                    fetched
+                        .iter()
+                        .filter_map(|raw| {
+                            raw.internal_date_ms
+                                .filter(|&ts| ts > 0 && new_warm_uids.contains(&raw.uid))
+                                .map(|ts| (raw.uid, ts))
+                        })
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
                 let rows: Vec<OwnedImapRow> = fetched
                     .into_iter()
                     .map(|raw| convert_imap_fetched_row(&account.id, folder_id, eff_uv, now, raw))
                     .collect();
+                let known_other_folder_rfcs: HashSet<String> = if is_inbox_warm
+                    && !uid_internaldate.is_empty()
+                    && table_exists(db, "messages")
+                {
+                    rows.iter()
+                            .filter(|r| new_warm_uids.contains(&r.uid))
+                            .filter_map(|r| r.rfc_id.as_deref())
+                            .filter(|rfc| !rfc.trim().is_empty())
+                            .filter(|rfc| {
+                                db.query_row(
+                                    "SELECT 1 FROM messages
+                                     WHERE account_id = ?1 AND folder_path != ?2 AND rfc_message_id = ?3
+                                     LIMIT 1",
+                                    params![account.id, folder_id, rfc],
+                                    |_| Ok(1),
+                                )
+                                .optional()
+                                .unwrap_or(None)
+                                .is_some()
+                            })
+                            .map(str::to_owned)
+                            .collect()
+                } else {
+                    HashSet::new()
+                };
                 let all_set: HashSet<i64> = all_uids.into_iter().collect();
                 reconcile_imap_folder_sync_detailed(
                     db,
@@ -6445,7 +6646,61 @@ fn sync_imap_folder(
                         host, db, account, folder_id, eff_uv, &all_set, &rows, planner,
                     );
                 }
-                return Ok(initial_sync_done);
+                let mut new_inbox_arrivals = Vec::new();
+                if is_inbox_warm && !uid_internaldate.is_empty() && table_exists(db, "messages") {
+                    for (&uid, &recv_ms) in &uid_internaldate {
+                        if let Ok(Some((msg_id, from_disp, from_addr, subj, snip, rfc_id))) = db
+                            .query_row(
+                                "SELECT id, COALESCE(from_display_name, ''), COALESCE(from_addr, ''),
+                                        COALESCE(subject, ''), COALESCE(snippet, ''), rfc_message_id
+                                 FROM messages
+                                 WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4
+                                   AND COALESCE(unread, 0) != 0
+                                   AND COALESCE(is_draft, 0) = 0
+                                   AND COALESCE(draft_pending, 0) = 0
+                                 ORDER BY rowid ASC LIMIT 1",
+                                params![account.id, folder_id, uid, eff_uv],
+                                |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, String>(3)?,
+                                        r.get::<_, String>(4)?,
+                                        r.get::<_, Option<String>>(5)?,
+                                    ))
+                                },
+                            )
+                            .optional()
+                        {
+                            if rfc_id
+                                .as_deref()
+                                .is_some_and(|rfc| known_other_folder_rfcs.contains(rfc))
+                            {
+                                continue;
+                            }
+                            let sender = if !from_disp.trim().is_empty() {
+                                from_disp
+                            } else {
+                                from_addr
+                            };
+                            new_inbox_arrivals.push(InboxArrival {
+                                account_id: account.id.clone(),
+                                folder_id: folder_id.to_owned(),
+                                message_id: msg_id,
+                                dedup_key: format!("INBOX:{eff_uv}:{uid}"),
+                                provider_received_ms: recv_ms,
+                                from_display: sender,
+                                subject: subj,
+                                snippet: snip,
+                            });
+                        }
+                    }
+                }
+                return Ok(FolderSyncOutcome {
+                    initial_sync_done,
+                    new_inbox_arrivals,
+                });
             }
             Err(ImapSyncAttemptError::Auth(_msg)) if retry.on_login_rejected(can_renew) => {
                 let failed_tok = used_oauth_token.as_deref().unwrap_or("");
@@ -10849,8 +11104,319 @@ fn execute_imap_on_sync_rules(
     }
 }
 
-#[allow(dead_code)]
-fn _unused_placeholder(_: &HashMap<String, String>) {}
+#[derive(Clone, Default)]
+pub struct IdleSignal {
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl IdleSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify_one(&self) {
+        self.notify.notify_one();
+    }
+
+    pub fn notify_waiters(&self) {
+        self.notify.notify_waiters();
+    }
+
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ImapIdleCancelHandle {
+    cancelled: Arc<AtomicBool>,
+    signal: IdleSignal,
+}
+
+impl ImapIdleCancelHandle {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.signal.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImapIdleTarget {
+    pub account_id: String,
+    pub imap_host: String,
+    pub effective_port: u16,
+    pub configured_port: u16,
+    pub imap_tls: bool,
+    pub is_loopback: bool,
+    pub is_oauth2: bool,
+    pub auth_cmd: String,
+    pub used_oauth_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImapIdleStopReason {
+    MailArrived,
+    RenewTimeout,
+    Cancelled,
+    Unsupported,
+    AuthFailed(String),
+    RateLimited(String),
+    TransientError(String),
+}
+
+pub fn prepare_imap_idle_target(
+    host: &mut dyn SpokeHost,
+    account_id: &str,
+    failed_oauth_token: Option<&str>,
+) -> Result<ImapIdleTarget, (String, String)> {
+    let db = open_mail_db(host.profile_dir()).map_err(|_| {
+        (
+            "mail_db".to_owned(),
+            "Mailbox database is unavailable.".to_owned(),
+        )
+    })?;
+    let Some(account) = account_by_id(&db, account_id) else {
+        return Err(("not_found".to_owned(), "Account not found.".to_owned()));
+    };
+    if !crate::idle::wants_idle(
+        &account.id,
+        &account.imap_host,
+        &account.mail_transport,
+        "imap",
+    ) || account.auth_error.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        return Err((
+            "ineligible".to_owned(),
+            "Account is not eligible for IMAP IDLE.".to_owned(),
+        ));
+    }
+    let overrides = TestLoopbackEndpoints::from_env();
+    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let effective_port = overrides.imap_port.unwrap_or(account.imap_port);
+    if account.imap_host.trim().is_empty() && overrides.imap_port.is_none() {
+        return Err(("ineligible".to_owned(), "Missing IMAP host.".to_owned()));
+    }
+    if let Some(failed_tok) = failed_oauth_token {
+        if account.auth_kind == "oauth2" && !failed_tok.is_empty() {
+            force_imap_oauth_retry_with_db(host, &db, &account, failed_tok, &overrides)
+                .map_err(|e| (e.code.to_owned(), e.message))?;
+        }
+    }
+    let (auth_cmd, used_oauth_token) = imap_auth_command(host, &db, &account, &overrides)
+        .map_err(|e| (e.code.to_owned(), e.message))?;
+    Ok(ImapIdleTarget {
+        account_id: account.id,
+        imap_host: account.imap_host,
+        effective_port,
+        configured_port: account.imap_port,
+        imap_tls: account.imap_tls,
+        is_loopback,
+        is_oauth2: account.auth_kind == "oauth2",
+        auth_cmd,
+        used_oauth_token,
+    })
+}
+
+fn is_idle_wakeup_line(trimmed: &str) -> bool {
+    if !trimmed.starts_with("* ") {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.contains(" EXISTS") || upper.contains(" RECENT") || upper.contains(" FETCH ")
+}
+
+async fn finish_imap_idle_session(
+    reader: &mut MailReader,
+    wr: &mut MailWriter,
+    idle_tag: &str,
+    logout_tag: &str,
+) {
+    let close_timeout = Duration::from_millis(crate::idle::CLOSE_TIMEOUT_MS);
+    if wr.write_all(b"DONE\r\n").await.is_ok() && wr.flush().await.is_ok() {
+        let _ = read_imap_tagged_bounded_timeout(reader, idle_tag, close_timeout).await;
+    }
+    let _ = wr
+        .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+        .await;
+    let _ = wr.flush().await;
+}
+
+pub async fn run_imap_inbox_idle_once(
+    target: &ImapIdleTarget,
+    renew_ms: u64,
+    cancel: &ImapIdleCancelHandle,
+) -> ImapIdleStopReason {
+    if cancel.is_cancelled() {
+        return ImapIdleStopReason::Cancelled;
+    }
+    let connect_fut = connect_imap_stream(
+        &target.imap_host,
+        target.effective_port,
+        target.configured_port,
+        target.imap_tls,
+        target.is_loopback,
+    );
+    let (mut reader, mut wr, mut caps) = tokio::select! {
+        _ = cancel.signal.notified() => return ImapIdleStopReason::Cancelled,
+        res = connect_fut => match res {
+            Ok(parts) => parts,
+            Err(msg) => return ImapIdleStopReason::TransientError(msg),
+        }
+    };
+
+    let auth_res = tokio::select! {
+        _ = cancel.signal.notified() => return ImapIdleStopReason::Cancelled,
+        res = authenticate_imap_session_with_caps(&mut reader, &mut wr, &target.auth_cmd) => res,
+    };
+    let (auth_ok_line, auth_untagged) = match auth_res {
+        Ok(parts) => parts,
+        Err((_, msg)) => return ImapIdleStopReason::AuthFailed(msg),
+    };
+    caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+    caps.extend(extract_imap_capabilities(&auth_untagged));
+
+    let mut next_tag = 2usize;
+    if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
+        let cap_tag = format!("A{next_tag:03}");
+        next_tag += 1;
+        if wr
+            .write_all(format!("{cap_tag} CAPABILITY\r\n").as_bytes())
+            .await
+            .is_err()
+            || wr.flush().await.is_err()
+        {
+            return ImapIdleStopReason::TransientError("IMAP CAPABILITY failed.".to_owned());
+        }
+        if let Ok((true, cap_ok_line, cap_lines)) =
+            read_imap_tagged_bounded(&mut reader, &cap_tag).await
+        {
+            caps.extend(extract_imap_capabilities(&[cap_ok_line]));
+            caps.extend(extract_imap_capabilities(&cap_lines));
+        }
+    }
+    if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
+        let logout_tag = format!("A{next_tag:03}");
+        let _ = wr
+            .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+            .await;
+        let _ = wr.flush().await;
+        return ImapIdleStopReason::Unsupported;
+    }
+
+    let sel_tag = format!("A{next_tag:03}");
+    next_tag += 1;
+    if wr
+        .write_all(format!("{sel_tag} SELECT \"INBOX\"\r\n").as_bytes())
+        .await
+        .is_err()
+        || wr.flush().await.is_err()
+    {
+        return ImapIdleStopReason::TransientError("IMAP SELECT INBOX failed.".to_owned());
+    }
+    match read_imap_tagged_bounded(&mut reader, &sel_tag).await {
+        Ok((true, _, _)) => {}
+        Ok((false, line, _)) => {
+            let lower = line.to_ascii_lowercase();
+            let logout_tag = format!("A{next_tag:03}");
+            let _ = wr
+                .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                .await;
+            let _ = wr.flush().await;
+            if lower.contains("429") || lower.contains("rate") || lower.contains("throttl") {
+                return ImapIdleStopReason::RateLimited(line);
+            }
+            return ImapIdleStopReason::TransientError("IMAP SELECT INBOX rejected.".to_owned());
+        }
+        Err(msg) => return ImapIdleStopReason::TransientError(msg),
+    }
+
+    let idle_tag = format!("A{next_tag:03}");
+    next_tag += 1;
+    let logout_tag = format!("A{next_tag:03}");
+    if wr
+        .write_all(format!("{idle_tag} IDLE\r\n").as_bytes())
+        .await
+        .is_err()
+        || wr.flush().await.is_err()
+    {
+        return ImapIdleStopReason::TransientError("IMAP IDLE command failed.".to_owned());
+    }
+
+    // Wait for `+ idling` continuation (or immediate tagged NO/BAD).
+    for _ in 0..64 {
+        let mut line = String::new();
+        let read_res = tokio::select! {
+            _ = cancel.signal.notified() => {
+                finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
+                return ImapIdleStopReason::Cancelled;
+            }
+            res = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)) => res,
+        };
+        let Ok(Ok(n)) = read_res else {
+            return ImapIdleStopReason::TransientError("IMAP IDLE handshake failed.".to_owned());
+        };
+        if n == 0 {
+            return ImapIdleStopReason::TransientError("IMAP server closed connection.".to_owned());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "+" || trimmed.starts_with("+ ") {
+            break;
+        }
+        if trimmed.starts_with(&format!("{idle_tag} ")) {
+            let _ = wr
+                .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                .await;
+            let _ = wr.flush().await;
+            return ImapIdleStopReason::Unsupported;
+        }
+        if is_idle_wakeup_line(trimmed) {
+            finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
+            return ImapIdleStopReason::MailArrived;
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(renew_ms.max(100));
+    loop {
+        if cancel.is_cancelled() {
+            finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
+            return ImapIdleStopReason::Cancelled;
+        }
+        let mut line = String::new();
+        tokio::select! {
+            _ = cancel.signal.notified() => {
+                finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
+                return ImapIdleStopReason::Cancelled;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
+                return ImapIdleStopReason::RenewTimeout;
+            }
+            read_res = reader.read_line(&mut line) => {
+                match read_res {
+                    Ok(0) | Err(_) => {
+                        return ImapIdleStopReason::TransientError("IMAP IDLE connection closed.".to_owned());
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if is_idle_wakeup_line(trimmed) {
+                            finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
+                            return ImapIdleStopReason::MailArrived;
+                        }
+                        if trimmed.starts_with(&format!("{idle_tag} ")) {
+                            let _ = wr.write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes()).await;
+                            let _ = wr.flush().await;
+                            return ImapIdleStopReason::TransientError("IMAP IDLE terminated early.".to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -14858,6 +15424,151 @@ mod tests {
         im_stop.store(true, Ordering::SeqCst);
         g_srv.join().unwrap();
         im_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imap_idle_detects_new_mail_renew_unsupported_and_cancel() {
+        use std::io::{BufRead, BufReader as SyncBufReader, Write as _};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let dir = std::env::temp_dir().join(format!("morrow-w3s4-idle-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('im-idle', 'u@example.test', 'u@example.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 'password', 'imap');",
+            )
+            .unwrap();
+        }
+        let mut secrets = HashMap::new();
+        secrets.insert("im-idle".to_owned(), "pw".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+
+        // Scenario 1: Server supports IDLE and pushes * 3 EXISTS.
+        let listener1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let srv1 = std::thread::spawn(move || {
+            let (stream, _) = listener1.accept().unwrap();
+            let mut rd = SyncBufReader::new(stream.try_clone().unwrap());
+            let mut wr = stream;
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+            let mut line = String::new();
+            let mut idle_tag = "A003".to_owned();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let t = line.trim();
+                let tag = t.split_whitespace().next().unwrap_or("A001");
+                if t.contains("LOGIN") || t.contains("SELECT") {
+                    let _ = wr.write_all(format!("{tag} OK done\r\n").as_bytes());
+                } else if t.ends_with("IDLE") {
+                    idle_tag = tag.to_owned();
+                    let _ = wr.write_all(b"+ idling\r\n");
+                    let _ = wr.flush();
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = wr.write_all(b"* 3 EXISTS\r\n");
+                } else if t == "DONE" {
+                    let _ = wr.write_all(format!("{idle_tag} OK IDLE terminated\r\n").as_bytes());
+                } else if t.contains("LOGOUT") {
+                    let _ = wr.write_all(format!("{tag} OK bye\r\n").as_bytes());
+                    break;
+                }
+                let _ = wr.flush();
+                line.clear();
+            }
+        });
+        {
+            let cfg = json!({ "imapPort": port1 }).to_string();
+            let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            let target = prepare_imap_idle_target(&mut host, "im-idle", None).unwrap();
+            let rt = tokio_rt().unwrap();
+            let cancel = ImapIdleCancelHandle::default();
+            let reason = rt.block_on(run_imap_inbox_idle_once(&target, 5_000, &cancel));
+            assert_eq!(reason, ImapIdleStopReason::MailArrived);
+        }
+        srv1.join().unwrap();
+
+        // Scenario 2: Server does not advertise IDLE -> Unsupported.
+        let listener2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = std::thread::spawn(move || {
+            let (stream, _) = listener2.accept().unwrap();
+            let mut rd = SyncBufReader::new(stream.try_clone().unwrap());
+            let mut wr = stream;
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let t = line.trim();
+                let tag = t.split_whitespace().next().unwrap_or("A001");
+                if t.contains("CAPABILITY") {
+                    let _ = wr.write_all(b"* CAPABILITY IMAP4rev1\r\n");
+                    let _ = wr.write_all(format!("{tag} OK cap\r\n").as_bytes());
+                } else if t.contains("LOGIN") {
+                    let _ = wr.write_all(format!("{tag} OK done\r\n").as_bytes());
+                } else if t.contains("LOGOUT") {
+                    let _ = wr.write_all(format!("{tag} OK bye\r\n").as_bytes());
+                    break;
+                }
+                let _ = wr.flush();
+                line.clear();
+            }
+        });
+        {
+            let cfg = json!({ "imapPort": port2 }).to_string();
+            let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            let target = prepare_imap_idle_target(&mut host, "im-idle", None).unwrap();
+            let rt = tokio_rt().unwrap();
+            let cancel = ImapIdleCancelHandle::default();
+            let reason = rt.block_on(run_imap_inbox_idle_once(&target, 5_000, &cancel));
+            assert_eq!(reason, ImapIdleStopReason::Unsupported);
+        }
+        srv2.join().unwrap();
+
+        // Scenario 3: RenewTimeout triggers clean DONE + LOGOUT.
+        let listener3 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+        let srv3 = std::thread::spawn(move || {
+            let (stream, _) = listener3.accept().unwrap();
+            let mut rd = SyncBufReader::new(stream.try_clone().unwrap());
+            let mut wr = stream;
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+            let mut line = String::new();
+            let mut idle_tag = "A003".to_owned();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let t = line.trim();
+                let tag = t.split_whitespace().next().unwrap_or("A001");
+                if t.contains("LOGIN") || t.contains("SELECT") {
+                    let _ = wr.write_all(format!("{tag} OK done\r\n").as_bytes());
+                } else if t.ends_with("IDLE") {
+                    idle_tag = tag.to_owned();
+                    let _ = wr.write_all(b"+ idling\r\n");
+                } else if t == "DONE" {
+                    let _ = wr.write_all(format!("{idle_tag} OK IDLE terminated\r\n").as_bytes());
+                } else if t.contains("LOGOUT") {
+                    let _ = wr.write_all(format!("{tag} OK bye\r\n").as_bytes());
+                    break;
+                }
+                let _ = wr.flush();
+                line.clear();
+            }
+        });
+        {
+            let cfg = json!({ "imapPort": port3 }).to_string();
+            let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            let target = prepare_imap_idle_target(&mut host, "im-idle", None).unwrap();
+            let rt = tokio_rt().unwrap();
+            let cancel = ImapIdleCancelHandle::default();
+            let reason = rt.block_on(run_imap_inbox_idle_once(&target, 120, &cancel));
+            assert_eq!(reason, ImapIdleStopReason::RenewTimeout);
+        }
+        srv3.join().unwrap();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

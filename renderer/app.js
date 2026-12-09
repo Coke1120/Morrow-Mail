@@ -34281,8 +34281,13 @@ function watchNetwork() {
     api.invoke("mail:setOnline", { online: navigator.onLine !== false })
       .then(() => sentFollowups?.refresh()).catch(() => {});
   };
+  const onFocus = () => {
+    if (navigator.onLine !== false) send();
+    if ($("settings")?.open) refreshMailNotificationStatus().catch(() => {});
+  };
   window.addEventListener("online", send);
   window.addEventListener("offline", send);
+  window.addEventListener("focus", onFocus);
   send();
 }
 

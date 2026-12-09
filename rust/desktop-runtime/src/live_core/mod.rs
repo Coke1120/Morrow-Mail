@@ -8,7 +8,7 @@ pub mod recipient_index;
 pub mod updater;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -25,6 +25,7 @@ use morrow_ipc_dispatcher::{
     session::{IpcSession, WindowKey},
     Window,
 };
+use morrow_mail_engine::transport::{IdleSignal, ImapIdleCancelHandle};
 use morrow_receipt_pdf::{document, local_link, preview};
 use morrow_secrets_store::{
     MemoryStore, SecretKey, SecretStore, StoreError, StoreErrorKind, VaultRecord, MEMORY_SERVICE,
@@ -140,6 +141,47 @@ pub enum ExternalUrlOutput {
     Launched,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MailNotificationRequest {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationDelivery {
+    Recorded,
+    Dispatched,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationStatusState {
+    Ready,
+    Failed,
+    Unsupported,
+    StorageError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotificationTarget {
+    pub(crate) account_id: String,
+    pub(crate) folder_id: String,
+    pub(crate) message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BgAccountSyncState {
+    pub(crate) last_poll_at_ms: u64,
+    pub(crate) healthy: bool,
+    pub(crate) consecutive_failures: u32,
+    pub(crate) backoff_until_ms: u64,
+    pub(crate) paused_until_ms: u64,
+    pub(crate) needs_auth: bool,
+    pub(crate) folder_cursor: usize,
+    pub(crate) idle_requested_inbox: bool,
+}
+
 pub trait PlatformEffects: Send + 'static {
     fn platform_tag(&self) -> &'static str;
     fn update_nonce_prefix(&self) -> &'static str;
@@ -169,6 +211,18 @@ pub trait PlatformEffects: Send + 'static {
     }
     fn on_reader_open(&mut self, _seed: &Value) {}
     fn on_reader_close(&mut self) {}
+    fn mail_notifications_supported(&self) -> bool {
+        false
+    }
+    fn show_mail_notification(
+        &mut self,
+        _request: &MailNotificationRequest,
+    ) -> Result<NotificationDelivery, String> {
+        Ok(NotificationDelivery::Unsupported)
+    }
+    fn smoke_mail_notifications(&self) -> &[MailNotificationRequest] {
+        &[]
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -307,6 +361,132 @@ impl Drop for ScheduledThreadGuard {
     }
 }
 
+struct ImapIdleThreadGuard {
+    cancel: ImapIdleCancelHandle,
+    signal: IdleSignal,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ImapIdleThreadGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.signal.notify_one();
+        let handle = match self.handle.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct AccountSyncGate {
+    busy: Mutex<bool>,
+    cv: Condvar,
+    user_waiting: AtomicUsize,
+}
+
+#[derive(Default)]
+pub(crate) struct SyncCoordinator {
+    gates: Mutex<HashMap<String, Arc<AccountSyncGate>>>,
+}
+
+pub(crate) struct UserSyncPermit {
+    gate: Arc<AccountSyncGate>,
+}
+
+impl Drop for UserSyncPermit {
+    fn drop(&mut self) {
+        {
+            let mut guard = match self.gate.busy.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = false;
+        }
+        self.gate.user_waiting.fetch_sub(1, Ordering::SeqCst);
+        self.gate.cv.notify_all();
+    }
+}
+
+pub(crate) struct BgSyncPermit {
+    gate: Arc<AccountSyncGate>,
+}
+
+impl Drop for BgSyncPermit {
+    fn drop(&mut self) {
+        {
+            let mut guard = match self.gate.busy.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = false;
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+impl SyncCoordinator {
+    fn gate_for(&self, account_id: &str) -> Arc<AccountSyncGate> {
+        let mut guard = match self.gates.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Arc::clone(
+            guard
+                .entry(account_id.to_owned())
+                .or_insert_with(|| Arc::new(AccountSyncGate::default())),
+        )
+    }
+
+    pub(crate) fn acquire_user(&self, account_id: &str) -> UserSyncPermit {
+        let gate = self.gate_for(account_id);
+        gate.user_waiting.fetch_add(1, Ordering::SeqCst);
+        let mut guard = match gate.busy.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *guard {
+            guard = match gate.cv.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        *guard = true;
+        drop(guard);
+        UserSyncPermit { gate }
+    }
+
+    pub(crate) fn try_acquire_background(&self, account_id: &str) -> Option<BgSyncPermit> {
+        let gate = self.gate_for(account_id);
+        if gate.user_waiting.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let mut guard = match gate.busy.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *guard || gate.user_waiting.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        *guard = true;
+        drop(guard);
+        Some(BgSyncPermit { gate })
+    }
+
+    pub(crate) fn has_user_waiting(&self, account_id: &str) -> bool {
+        let guard = match self.gates.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .get(account_id)
+            .is_some_and(|g| g.user_waiting.load(Ordering::SeqCst) > 0)
+    }
+}
+
 pub(crate) struct LiveState {
     pub(crate) reader_seed: Option<Value>,
     pub(crate) receipts: ReceiptState,
@@ -320,6 +500,13 @@ pub(crate) struct LiveState {
     pub(crate) sync_states: HashMap<(String, String), Value>,
     pub(crate) last_sync_key: Option<(String, String)>,
     pub(crate) body_progress: BodyProgress,
+    pub(crate) active_scope: Option<(String, String)>,
+    pub(crate) bg_accounts: HashMap<String, BgAccountSyncState>,
+    pub(crate) notification_gate_since_ms: u64,
+    pub(crate) last_notification_shown_ms: u64,
+    pub(crate) last_notification_status: Option<NotificationStatusState>,
+    pub(crate) pending_notification_target: Option<NotificationTarget>,
+    pub(crate) notification_targets: VecDeque<(String, NotificationTarget)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -411,7 +598,14 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) scheduled_wake: Arc<ScheduledWake>,
     pub(crate) scheduled_send_gate: Arc<Mutex<()>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
+    pub(crate) sync_coordinator: Arc<SyncCoordinator>,
+    pub(crate) bg_sync_wake: Arc<ScheduledWake>,
+    pub(crate) idle_signal: IdleSignal,
+    pub(crate) idle_cancel: ImapIdleCancelHandle,
+    bg_sync_thread: Arc<Option<ScheduledThreadGuard>>,
+    idle_thread: Arc<Option<ImapIdleThreadGuard>>,
     pub(crate) sidecar_mode: db::SidecarMode,
+    pub(crate) live_sqlite: bool,
 }
 
 impl<E: PlatformEffects> Clone for LiveCore<E> {
@@ -433,7 +627,14 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             scheduled_wake: Arc::clone(&self.scheduled_wake),
             scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
             scheduled_thread: Arc::clone(&self.scheduled_thread),
+            sync_coordinator: Arc::clone(&self.sync_coordinator),
+            bg_sync_wake: Arc::clone(&self.bg_sync_wake),
+            idle_signal: self.idle_signal.clone(),
+            idle_cancel: self.idle_cancel.clone(),
+            bg_sync_thread: Arc::clone(&self.bg_sync_thread),
+            idle_thread: Arc::clone(&self.idle_thread),
             sidecar_mode: self.sidecar_mode,
+            live_sqlite: self.live_sqlite,
         }
     }
 }
@@ -498,7 +699,8 @@ impl<E: PlatformEffects> LiveCore<E> {
         let mut db_cache = db::DbCache::default();
         db_cache.set_sidecar_mode(sidecar_mode);
         let body_session = morrow_mail_engine::storage::random_hex(16);
-        let body_started_at = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+        let now_ms = now_epoch_ms();
+        let body_started_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
         let mut core = Self {
             directory,
             effects: Arc::new(Mutex::new(effects)),
@@ -516,6 +718,13 @@ impl<E: PlatformEffects> LiveCore<E> {
                 sync_states: HashMap::new(),
                 last_sync_key: None,
                 body_progress: BodyProgress::new(body_session, body_started_at),
+                active_scope: None,
+                bg_accounts: HashMap::new(),
+                notification_gate_since_ms: now_ms,
+                last_notification_shown_ms: 0,
+                last_notification_status: None,
+                pending_notification_target: None,
+                notification_targets: VecDeque::new(),
             })),
             debug_lines: Arc::new(Mutex::new(Vec::new())),
             db_cache: Arc::new(Mutex::new(db_cache)),
@@ -529,7 +738,14 @@ impl<E: PlatformEffects> LiveCore<E> {
             scheduled_wake: Arc::new(ScheduledWake::default()),
             scheduled_send_gate: Arc::new(Mutex::new(())),
             scheduled_thread: Arc::new(None),
+            sync_coordinator: Arc::new(SyncCoordinator::default()),
+            bg_sync_wake: Arc::new(ScheduledWake::default()),
+            idle_signal: IdleSignal::new(),
+            idle_cancel: ImapIdleCancelHandle::default(),
+            bg_sync_thread: Arc::new(None),
+            idle_thread: Arc::new(None),
             sidecar_mode,
+            live_sqlite,
         };
         if let Some(note) = settlement_note {
             core.push_debug_line("storage.replay", &note);
@@ -547,6 +763,32 @@ impl<E: PlatformEffects> LiveCore<E> {
             {
                 core.scheduled_thread = Arc::new(Some(ScheduledThreadGuard {
                     wake: wake_ref,
+                    handle: Mutex::new(Some(handle)),
+                }));
+            }
+
+            let bg_core = core.clone_without_scheduler();
+            let bg_wake_ref = Arc::clone(&core.bg_sync_wake);
+            if let Ok(handle) = thread::Builder::new()
+                .name("morrow-bg-sync".to_owned())
+                .spawn(move || handlers::background_sync_loop(bg_core))
+            {
+                core.bg_sync_thread = Arc::new(Some(ScheduledThreadGuard {
+                    wake: bg_wake_ref,
+                    handle: Mutex::new(Some(handle)),
+                }));
+            }
+
+            let idle_core = core.clone_without_scheduler();
+            let idle_cancel_ref = core.idle_cancel.clone();
+            let idle_sig_ref = core.idle_signal.clone();
+            if let Ok(handle) = thread::Builder::new()
+                .name("morrow-imap-idle".to_owned())
+                .spawn(move || handlers::imap_idle_loop(idle_core))
+            {
+                core.idle_thread = Arc::new(Some(ImapIdleThreadGuard {
+                    cancel: idle_cancel_ref,
+                    signal: idle_sig_ref,
                     handle: Mutex::new(Some(handle)),
                 }));
             }
@@ -572,12 +814,35 @@ impl<E: PlatformEffects> LiveCore<E> {
             scheduled_wake: Arc::clone(&self.scheduled_wake),
             scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
             scheduled_thread: Arc::new(None),
+            sync_coordinator: Arc::clone(&self.sync_coordinator),
+            bg_sync_wake: Arc::clone(&self.bg_sync_wake),
+            idle_signal: self.idle_signal.clone(),
+            idle_cancel: self.idle_cancel.clone(),
+            bg_sync_thread: Arc::new(None),
+            idle_thread: Arc::new(None),
             sidecar_mode: self.sidecar_mode,
+            live_sqlite: self.live_sqlite,
         }
     }
 
     pub(crate) fn notify_scheduled_wake(&self) {
         self.scheduled_wake.notify();
+    }
+
+    pub(crate) fn notify_bg_sync_wake(&self) {
+        self.bg_sync_wake.notify();
+    }
+
+    pub(crate) fn notify_idle_wake(&self) {
+        self.idle_signal.notify_one();
+    }
+
+    pub fn activate_notification(&self, notification_id: &str) -> bool {
+        handlers::activate_notification_by_id(self, notification_id)
+    }
+
+    pub fn record_notification_delivery_result(&self, ok: bool, unsupported: bool) {
+        handlers::record_notification_delivery_result(self, ok, unsupported);
     }
 
     pub fn with_effects<R>(&self, f: impl FnOnce(&mut E) -> R) -> R {
