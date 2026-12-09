@@ -5,9 +5,9 @@ use crate::reply;
 use crate::storage::{
     append_morrowj1_record, draft_revision, fail, folder_by_well_known, format_iso_utc,
     get_account, get_message, insert_message_row, json_string_array, load_settings, message_detail,
-    now_iso, now_ms, ok, open_mail_rw, outgoing_has_file_attachments, parse_timestamp_ms,
-    profile_dir, random_hex, rfc_message_id, sha256_hex, strip_html_plain, table_has_column,
-    AccountRow, ATTACHMENT_CAP,
+    now_iso, now_ms, ok, open_mail_ro_if_present, open_mail_rw, outgoing_has_file_attachments,
+    parse_timestamp_ms, profile_dir, random_hex, rfc_message_id, sha256_hex, strip_html_plain,
+    table_has_column, AccountRow, ATTACHMENT_CAP,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_rules::confirmed_writes::MutationState;
@@ -901,6 +901,189 @@ fn public_scheduled(row: &ScheduledRow) -> Value {
         "hasFileAttachments": attachments,
         "createdAt": row.created_at,
     })
+}
+
+fn scheduled_list_item(row: &ScheduledRow, include_body: bool) -> Value {
+    let mut item = public_scheduled(row);
+    if !include_body {
+        return item;
+    }
+    let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or_default();
+    if let Some(obj) = item.as_object_mut() {
+        let html_body = payload.get("body").and_then(Value::as_str).unwrap_or("");
+        obj.insert("htmlBody".to_owned(), json!(html_body));
+        let has_file = obj
+            .get("hasFileAttachments")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        obj.insert("hasAttachments".to_owned(), json!(has_file));
+        if let Some(atts) = payload.get("attachments").filter(|v| v.is_array()) {
+            obj.insert("attachments".to_owned(), atts.clone());
+        }
+        for key in [
+            "draftId",
+            "draftRevision",
+            "sourceMessageId",
+            "kind",
+            "inReplyTo",
+            "threadId",
+        ] {
+            if let Some(val) = payload.get(key).filter(|v| !v.is_null()) {
+                obj.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    item
+}
+
+fn is_active_outbox_row(row: &ScheduledRow) -> bool {
+    if !matches!(row.status.as_str(), "pending" | "sending") {
+        return false;
+    }
+    serde_json::from_str::<Value>(&row.payload_json)
+        .ok()
+        .and_then(|v| v.get("outbox").and_then(Value::as_bool))
+        == Some(true)
+}
+
+fn has_scheduled_sends_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list('scheduled_sends') WHERE schema = 'main' AND type = 'table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn empty_list_scheduled_reply(summary_mode: bool) -> Value {
+    if summary_mode {
+        ok(json!({
+            "rows": [],
+            "outboxTotal": 0,
+            "reviewCount": 0,
+            "hasMore": false,
+            "selected": Value::Null,
+        }))
+    } else {
+        ok(json!([]))
+    }
+}
+
+pub fn handle_list_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value {
+    let summary_mode = payload.get("summary").and_then(Value::as_bool) == Some(true);
+    let profile = match profile_dir(host) {
+        Ok(p) => p,
+        Err(err) => return err,
+    };
+    let conn = match open_mail_ro_if_present(profile) {
+        Ok(Some(c)) => c,
+        Ok(None) => return empty_list_scheduled_reply(summary_mode),
+        Err(err) => return err,
+    };
+    if !has_scheduled_sends_table(&conn) {
+        return empty_list_scheduled_reply(summary_mode);
+    }
+
+    if !summary_mode {
+        let filter_id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let filter_acct = payload
+            .get("accountId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, account_id, payload_json, send_at, status, error, message_id, receipt_json, created_at
+             FROM scheduled_sends
+             WHERE (?1 IS NULL OR id = ?1)
+               AND (?2 IS NULL OR account_id = ?2)
+             ORDER BY send_at ASC, created_at ASC, id ASC",
+        ) else {
+            return fail("mail_db", "Could not query scheduled sends.");
+        };
+        let Ok(rows) = stmt.query_map(params![filter_id, filter_acct], map_scheduled) else {
+            return fail("mail_db", "Could not query scheduled sends.");
+        };
+        let items: Vec<Value> = rows
+            .flatten()
+            .map(|row| scheduled_list_item(&row, true))
+            .collect();
+        return ok(Value::Array(items));
+    }
+
+    let outbox_only = payload.get("outbox").and_then(Value::as_bool) == Some(true);
+    let include_rows = payload.get("includeRows").and_then(Value::as_bool) == Some(true);
+    let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(200)
+        .clamp(1, 500) as usize;
+    let selected_id = payload
+        .get("selectedId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let has_summary_col = table_has_column(&conn, "scheduled_sends", "summary_json");
+    let json_col = if has_summary_col && !outbox_only {
+        "COALESCE(NULLIF(summary_json, ''), payload_json)"
+    } else {
+        "payload_json"
+    };
+    let sql = format!(
+        "SELECT id, account_id, {json_col}, send_at, status, error, message_id, receipt_json, created_at
+         FROM scheduled_sends
+         ORDER BY send_at ASC, created_at ASC, id ASC"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return fail("mail_db", "Could not query scheduled sends.");
+    };
+    let Ok(mapped) = stmt.query_map([], map_scheduled) else {
+        return fail("mail_db", "Could not query scheduled sends.");
+    };
+    let all_rows: Vec<ScheduledRow> = mapped.flatten().collect();
+
+    let mut outbox_total = 0usize;
+    let mut review_count = 0usize;
+    let mut matching_indices = Vec::new();
+    for (idx, row) in all_rows.iter().enumerate() {
+        let active_outbox = is_active_outbox_row(row);
+        if active_outbox {
+            outbox_total += 1;
+        } else if matches!(row.status.as_str(), "unknown" | "sent" | "partial") {
+            review_count += 1;
+        }
+        if include_rows && ((outbox_only && active_outbox) || (!outbox_only && !active_outbox)) {
+            matching_indices.push(idx);
+        }
+    }
+
+    let mut rows_out = Vec::new();
+    let mut has_more = false;
+    if include_rows && offset < matching_indices.len() {
+        let end = offset.saturating_add(limit).min(matching_indices.len());
+        has_more = end < matching_indices.len();
+        for &idx in &matching_indices[offset..end] {
+            rows_out.push(scheduled_list_item(&all_rows[idx], outbox_only));
+        }
+    }
+
+    let selected = selected_id
+        .and_then(|sel_id| query_scheduled(&conn, sel_id))
+        .map(|row| scheduled_list_item(&row, true))
+        .unwrap_or(Value::Null);
+
+    ok(json!({
+        "rows": rows_out,
+        "outboxTotal": outbox_total,
+        "reviewCount": review_count,
+        "hasMore": has_more,
+        "selected": selected,
+    }))
 }
 
 fn scheduled_summary_json(raw: &str) -> String {

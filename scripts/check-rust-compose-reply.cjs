@@ -195,6 +195,7 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:stageForwardOriginals", payload: { accountId: b23Local.accountId, sources: b23Sources, proof: forwardProof } },
     { channel: "mail:prepareDraft", payload: { emailId: draftId, draftRevision: draftRev } },
     { channel: "mail:readDraftWording", payload: { accountId: "a", emailId: draftId, bodyEpoch: 0, purpose: "reuse" } },
+    { channel: "mail:listScheduled", payload: { summary: true, outbox: false, includeRows: true, offset: 0, limit: 200 } },
     { channel: "mail:cancelScheduled", payload: { id: schedId } },
     { channel: "mail:dsnRedraft", payload: { action: "save", accountId: "a", emailId: "dsn-rep", bodyEpoch: 0, review: dsnReview, to: "fixed@good.invalid", confirmed: true } },
     { channel: "mail:sentFollowups", payload: { action: "overview" } },
@@ -202,22 +203,25 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:deleteSignature", payload: { accountId: "a", id: sigId } },
   ]);
   assert.equal(phase2[0].value.success, true);
+  assert.equal(phase2[3].value.success, true);
+  assert.equal(phase2[3].value.data.rows.length, 1);
+  assert.equal(phase2[3].value.data.rows[0].id, schedId);
   const stagedAtt = phase2[0].value.data.attachments[0];
   mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, attachments_json, body_complete)
     VALUES ('fwd-src', 'a', 'INBOX', 12, 1, 'fwd-src', 'Src', '2026-01-02T00:00:00Z', 2500, ?, 1)`).run(JSON.stringify([stagedAtt]));
 
   const phase3 = invokeB23(b23Dir, [
     { channel: "mail:prepareForward", payload: { emailId: "fwd-src", attachmentIds: [stagedAtt.id] } },
-    { channel: "mail:restoreScheduled", payload: { snapshot: phase2[3].value.data.snapshot } },
+    { channel: "mail:restoreScheduled", payload: { snapshot: phase2[4].value.data.snapshot } },
     { channel: "mail:editScheduled", payload: { id: schedId } },
   ]);
   assert.equal(phase2[1].value.data.email.id, draftId);
   assert.deepEqual(phase2[1].value.data.email.to, ["Display <x@y.invalid>", "pending@"]);
   assert.equal(phase2[2].value.data.revision, draftRev);
-  assert.equal(phase2[4].value.success, true);
-  assert.equal(phase2[5].value.data.sent.length, 1);
-  assert.equal(phase2[6].value.data, true);
+  assert.equal(phase2[5].value.success, true);
+  assert.equal(phase2[6].value.data.sent.length, 1);
   assert.equal(phase2[7].value.data, true);
+  assert.equal(phase2[8].value.data, true);
   assert.equal(phase3[0].value.success, true);
   assert.equal(phase3[1].value.success, true);
   assert.equal(phase3[2].value.success, true);
@@ -250,7 +254,7 @@ async function main() {
       checkB23Ipc(b23Dir);
       b23Ran = true;
     }
-    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 18 B2-3 IPC channels + MORROWJ1" : ""}).`);
+    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 19 B2-3 IPC channels + MORROWJ1" : ""}).`);
   } finally {
     if (directory) fs.rmSync(directory, { recursive: true, force: true });
   }
