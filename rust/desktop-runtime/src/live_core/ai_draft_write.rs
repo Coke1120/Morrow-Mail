@@ -490,7 +490,11 @@ where
     F: std::future::Future<Output = Result<T, reqwest::Error>>,
 {
     let mut pinned = pin!(fut);
-    let mut interval = tokio::time::interval(CANCEL_POLL_INTERVAL);
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + CANCEL_POLL_INTERVAL,
+        CANCEL_POLL_INTERVAL,
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let timed = tokio::time::timeout(
         timeout_dur,
         poll_fn(|cx| {
@@ -502,7 +506,7 @@ where
                     res.map_err(|err| DraftStreamError::Message(classify_reqwest_failure(&err))),
                 );
             }
-            let _ = interval.poll_tick(cx);
+            while interval.poll_tick(cx).is_ready() {}
             Poll::Pending
         }),
     )
@@ -1495,11 +1499,11 @@ mod tests {
     use std::{
         fs::{self, File, OpenOptions},
         io::{self, Read as _, Write as _},
-        net::TcpListener,
+        net::{SocketAddr, TcpListener},
         path::{Path, PathBuf},
         sync::{
-            atomic::{AtomicUsize, Ordering},
-            mpsc, Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc, Arc, Weak,
         },
         thread,
         time::{Duration, Instant},
@@ -1882,12 +1886,93 @@ mod tests {
         assert!(core.with_state(|s| s.active_drafts.is_empty()));
     }
 
-    #[test]
-    fn cancel_and_close_window_abort_stream_and_preserve_smoke_laziness() {
-        // 1. Mid-stream aiDraftWrite:cancel stops further chunks and "done".
-        let dir = temp_profile();
+    fn spawn_blocking_sse_server(
+        first_chunk: &'static str,
+        tail_sse: &'static [u8],
+    ) -> (
+        SocketAddr,
+        mpsc::Sender<()>,
+        mpsc::Receiver<()>,
+        thread::JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (tx_abort, rx_abort) = mpsc::channel::<()>();
+        let (tx_client_closed, rx_client_closed) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            let frame = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{first_chunk}\"}}}}]}}\n\n"
+            );
+            let _ = stream.write_all(frame.as_bytes());
+            let _ = stream.flush();
+
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+            let mut probe = [0u8; 16];
+            loop {
+                match stream.read(&mut probe) {
+                    Ok(0) => {
+                        let _ = tx_client_closed.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(ref e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        if rx_abort.try_recv().is_ok() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx_client_closed.send(());
+                        break;
+                    }
+                }
+            }
+
+            let _ = rx_abort.recv_timeout(Duration::from_secs(2));
+            let _ = stream.write_all(tail_sse);
+            let _ = stream.flush();
+        });
+        (addr, tx_abort, rx_client_closed, handle)
+    }
+
+    fn assert_client_aborted_within(
+        started: Instant,
+        rx_client_closed: &mpsc::Receiver<()>,
+        worker_weak: &Weak<AtomicBool>,
+        timeout: Duration,
+        context: &str,
+    ) {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        assert!(
+            rx_client_closed.recv_timeout(remaining).is_ok(),
+            "{context}: upstream client connection did not close within {timeout:?}"
+        );
+        while started.elapsed() < timeout {
+            if worker_weak.upgrade().is_none() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{context}: draft worker did not exit within {timeout:?}");
+    }
+
+    #[test]
+    fn cancel_and_close_window_abort_stream_and_preserve_smoke_laziness() {
+        // 1. Mid-stream aiDraftWrite:cancel stops further chunks and "done" without waiting for upstream EOF.
+        let dir = temp_profile();
+        let (addr, tx_abort, rx_client_closed, server) = spawn_blocking_sse_server(
+            "First piece",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Should not arrive\"}}]}\n\ndata: [DONE]\n\n",
+        );
         fs::write(
             dir.path().join("ai.json"),
             json!({
@@ -1898,24 +1983,6 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-
-        let (tx_abort, rx_abort) = mpsc::channel::<()>();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut stream);
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-            );
-            let _ = stream
-                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"First piece\"}}]}\n\n");
-            let _ = stream.flush();
-            let _ = rx_abort.recv_timeout(Duration::from_secs(2));
-            let _ = stream.write_all(
-                b"data: {\"choices\":[{\"delta\":{\"content\":\"Should not arrive\"}}]}\n\n",
-            );
-            let _ = stream.write_all(b"data: [DONE]\n\n");
-            let _ = stream.flush();
-        });
 
         let mut effects = DraftTestEffects::default();
         effects
@@ -1945,6 +2012,15 @@ mod tests {
         assert_eq!(first[0]["payload"]["type"], "chunk");
         assert_eq!(first[0]["payload"]["data"], "First piece");
 
+        let cancel_worker = core
+            .with_state(|s| {
+                s.active_drafts
+                    .get("draft-cancel-1")
+                    .map(|handle| Arc::downgrade(&handle.cancelled))
+            })
+            .expect("active draft handle must exist before cancel");
+
+        let cancel_started = Instant::now();
         let cancel_reply = core.reply_for_key(
             compose_key,
             &json!({
@@ -1957,16 +2033,22 @@ mod tests {
             cancel_reply["events"][0]["payload"]["type"], "error",
             "{cancel_reply}"
         );
+        assert_client_aborted_within(
+            cancel_started,
+            &rx_client_closed,
+            &cancel_worker,
+            Duration::from_secs(1),
+            "aiDraftWrite:cancel",
+        );
 
         let _ = tx_abort.send(());
         server.join().unwrap();
-        thread::sleep(Duration::from_millis(100));
         assert!(core.drain_all_events().is_empty());
         assert!(core.with_state(|s| s.active_drafts.is_empty()));
 
-        // 2. close_window aborts active draft for that Compose window without resurrecting session.
-        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr2 = listener2.local_addr().unwrap();
+        // 2. close_window aborts active draft for that Compose window without waiting for upstream EOF.
+        let (addr2, tx_abort2, rx_client_closed2, server2) =
+            spawn_blocking_sse_server("Chunk before close", b"data: [DONE]\n\n");
         fs::write(
             dir.path().join("ai.json"),
             json!({
@@ -1977,21 +2059,6 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (tx_abort2, rx_abort2) = mpsc::channel::<()>();
-        let server2 = thread::spawn(move || {
-            let (mut stream, _) = listener2.accept().unwrap();
-            let _ = read_http_request(&mut stream);
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-            );
-            let _ = stream.write_all(
-                b"data: {\"choices\":[{\"delta\":{\"content\":\"Chunk before close\"}}]}\n\n",
-            );
-            let _ = stream.flush();
-            let _ = rx_abort2.recv_timeout(Duration::from_secs(2));
-            let _ = stream.write_all(b"data: [DONE]\n\n");
-            let _ = stream.flush();
-        });
 
         let close_key = WindowKey::Compose(8);
         subscribe_draft_events(&core, close_key);
@@ -2010,10 +2077,28 @@ mod tests {
             !evs.is_empty()
         });
         assert_eq!(first2.len(), 1);
+
+        let close_worker = core
+            .with_state(|s| {
+                s.active_drafts
+                    .get("draft-close-win")
+                    .map(|handle| Arc::downgrade(&handle.cancelled))
+            })
+            .expect("active draft handle must exist before close_window");
+
+        let close_started = Instant::now();
         assert!(core.close_window(close_key));
+        assert_client_aborted_within(
+            close_started,
+            &rx_client_closed2,
+            &close_worker,
+            Duration::from_secs(1),
+            "close_window",
+        );
+
         let _ = tx_abort2.send(());
         server2.join().unwrap();
-        thread::sleep(Duration::from_millis(100));
+        assert!(core.drain_all_events().is_empty());
         assert!(core.with_session(|s| s.document_for(close_key).is_none()));
         assert!(core.with_state(|s| s.active_drafts.is_empty()));
 
