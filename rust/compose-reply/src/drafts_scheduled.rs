@@ -9,6 +9,9 @@ use crate::storage::{
     parse_timestamp_ms, profile_dir, random_hex, rfc_message_id, sha256_hex, strip_html_plain,
     table_has_column, AccountRow, ATTACHMENT_CAP,
 };
+use morrow_ipc_dispatcher::recipients::{
+    parse_outgoing_recipients, OutgoingRecipient, MAX_OUTGOING_RECIPIENTS,
+};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_ipc_dispatcher::Window;
 use morrow_mail_rules::confirmed_writes::MutationState;
@@ -109,19 +112,6 @@ fn has_any_recipient(to: &Value, cc: &Value, bcc: &Value) -> bool {
     !address_strings(Some(to)).is_empty()
         || !address_strings(Some(cc)).is_empty()
         || !address_strings(Some(bcc)).is_empty()
-}
-
-fn stored_address_value(input: Option<&Value>) -> Value {
-    match input {
-        Some(Value::Array(arr)) => json!(arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()),
-        Some(Value::String(s)) => json!(s.trim()),
-        _ => json!(""),
-    }
 }
 
 fn resolve_attachments(
@@ -1133,12 +1123,40 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
             Ok(pair) => pair,
             Err(err) => return err,
         };
-    let to = stored_address_value(payload.get("to"));
-    let cc = stored_address_value(payload.get("cc"));
-    let bcc = stored_address_value(payload.get("bcc"));
-    if !has_any_recipient(&to, &cc, &bcc) {
+    let to_recipients =
+        match parse_outgoing_recipients(payload.get("to").unwrap_or(&Value::Null), "To") {
+            Ok(list) => list,
+            Err(msg) => return fail("invalid", &msg),
+        };
+    let cc_recipients =
+        match parse_outgoing_recipients(payload.get("cc").unwrap_or(&Value::Null), "Cc") {
+            Ok(list) => list,
+            Err(msg) => return fail("invalid", &msg),
+        };
+    let bcc_recipients =
+        match parse_outgoing_recipients(payload.get("bcc").unwrap_or(&Value::Null), "Bcc") {
+            Ok(list) => list,
+            Err(msg) => return fail("invalid", &msg),
+        };
+    let total_recipients = to_recipients.len() + cc_recipients.len() + bcc_recipients.len();
+    if total_recipients == 0 {
         return fail("invalid", "Add a recipient.");
     }
+    if total_recipients > MAX_OUTGOING_RECIPIENTS {
+        return fail("invalid", "Add at most 1000 recipients per message.");
+    }
+    let to: Vec<String> = to_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
+    let cc: Vec<String> = cc_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
+    let bcc: Vec<String> = bcc_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
 
     let outbox = payload.get("outbox").and_then(Value::as_bool) == Some(true);
     let Some(send_at) = payload.get("sendAt").and_then(parse_timestamp_ms) else {

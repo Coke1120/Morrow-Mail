@@ -162,6 +162,8 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: "spoof@evil.invalid", to: ["x@y.invalid"], subject: "S", body: "<p>B</p>" } },
     { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: owner, to: ["Display <x@y.invalid>", "pending@"], subject: "Draft 1", body: "<p>Wording</p>" } },
     { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: ["x@y.invalid"], subject: "Sched", body: "<p>Later</p>", sendAt: future } },
+    { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: "\"Doe, Jane\" <jane@example.test>, bob@example.test", subject: "Multi Sched", body: "<p>Multi</p>", sendAt: future } },
+    { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: "alice@example.test", cc: "not-an-email", subject: "Bad Sched", body: "<p>Bad</p>", sendAt: future } },
     { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Xss", subject: "S", htmlBody: "<p onclick=\"alert(1)\">bad</p>" } },
     { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Good", subject: "Greeting", htmlBody: "<p>Hi</p>" } },
     { channel: "mail:upsertSignature", payload: { accountId: "a", name: "Main", text: "-- Owner", isDefault: true, domains: ["work.invalid"] } },
@@ -177,20 +179,25 @@ function checkB23Ipc(b23Dir) {
   assert.equal(phase1[3].value.error.code, "invalid_from");
   assert.equal(phase1[4].value.success, true);
   assert.equal(phase1[5].value.success, true);
-  assert.equal(phase1[6].value.error.code, "template_markup");
-  assert.equal(phase1[7].value.success, true);
-  assert.equal(phase1[8].value.success, true);
-  assert.equal(phase1[9].value.data.defaultSignatureId, phase1[8].value.data.id);
+  assert.equal(phase1[6].value.success, true);
+  assert.deepEqual(phase1[6].value.data.to, ["\"Doe, Jane\" <jane@example.test>", "bob@example.test"]);
+  assert.equal(phase1[7].value.success, false);
+  assert.equal(phase1[7].value.error.code, "invalid");
+  assert.equal(phase1[8].value.error.code, "template_markup");
+  assert.equal(phase1[9].value.success, true);
   assert.equal(phase1[10].value.success, true);
-  assert.equal(phase1[11].value.data, true);
+  assert.equal(phase1[11].value.data.defaultSignatureId, phase1[10].value.data.id);
+  assert.equal(phase1[12].value.success, true);
+  assert.equal(phase1[13].value.data, true);
 
   const forwardProof = phase1[0].value.data.proof;
   const draftId = phase1[4].value.data.draftId;
   const draftRev = phase1[4].value.data.draftRevision;
   const schedId = phase1[5].value.data.id;
-  const tplId = phase1[7].value.data.id;
-  const sigId = phase1[8].value.data.id;
-  const dsnReview = phase1[10].value.data.review;
+  const multiSchedId = phase1[6].value.data.id;
+  const tplId = phase1[9].value.data.id;
+  const sigId = phase1[10].value.data.id;
+  const dsnReview = phase1[12].value.data.review;
 
   const phase2 = invokeB23(b23Dir, [
     { channel: "mail:stageForwardOriginals", payload: { accountId: b23Local.accountId, sources: b23Sources, proof: forwardProof } },
@@ -198,6 +205,7 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:readDraftWording", payload: { accountId: "a", emailId: draftId, bodyEpoch: 0, purpose: "reuse" } },
     { channel: "mail:listScheduled", payload: { summary: true, outbox: false, includeRows: true, offset: 0, limit: 200 } },
     { channel: "mail:cancelScheduled", payload: { id: schedId } },
+    { channel: "mail:cancelScheduled", payload: { id: multiSchedId } },
     { channel: "mail:dsnRedraft", payload: { action: "save", accountId: "a", emailId: "dsn-rep", bodyEpoch: 0, review: dsnReview, to: "fixed@good.invalid", confirmed: true } },
     { channel: "mail:sentFollowups", payload: { action: "overview" } },
     { channel: "mail:deleteTemplate", payload: { accountId: "a", id: tplId } },
@@ -205,7 +213,7 @@ function checkB23Ipc(b23Dir) {
   ]);
   assert.equal(phase2[0].value.success, true);
   assert.equal(phase2[3].value.success, true);
-  assert.equal(phase2[3].value.data.rows.length, 1);
+  assert.equal(phase2[3].value.data.rows.length, 2);
   assert.equal(phase2[3].value.data.rows[0].id, schedId);
   const stagedAtt = phase2[0].value.data.attachments[0];
   mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, attachments_json, body_complete)
@@ -219,10 +227,10 @@ function checkB23Ipc(b23Dir) {
   assert.equal(phase2[1].value.data.email.id, draftId);
   assert.deepEqual(phase2[1].value.data.email.to, ["Display <x@y.invalid>", "pending@"]);
   assert.equal(phase2[2].value.data.revision, draftRev);
-  assert.equal(phase2[5].value.success, true);
-  assert.equal(phase2[6].value.data.sent.length, 1);
-  assert.equal(phase2[7].value.data, true);
+  assert.equal(phase2[6].value.success, true);
+  assert.equal(phase2[7].value.data.sent.length, 1);
   assert.equal(phase2[8].value.data, true);
+  assert.equal(phase2[9].value.data, true);
   assert.equal(phase3[0].value.success, true);
   assert.equal(phase3[1].value.success, true);
   assert.equal(phase3[2].value.success, true);

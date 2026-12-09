@@ -21,6 +21,9 @@ use crate::storage::{
 };
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use morrow_ipc_dispatcher::recipients::{
+    parse_outgoing_recipients, OutgoingRecipient, MAX_OUTGOING_RECIPIENTS,
+};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_client::gmail_sync::{
     finish_page as gmail_finish_page, needs_rebootstrap as gmail_needs_rebootstrap, PageCheckpoint,
@@ -8486,47 +8489,6 @@ pub fn move_imap_folder(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     }))
 }
 
-fn parse_recipient_list(val: &Value) -> Vec<String> {
-    let items: Vec<&Value> = match val {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Null => Vec::new(),
-        other => vec![other],
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let candidate = if let Some(s) = item.as_str() {
-            s.trim().to_owned()
-        } else if let Some(obj) = item.as_object() {
-            let addr = obj
-                .get("address")
-                .or_else(|| obj.get("email"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if addr.is_empty() {
-                String::new()
-            } else {
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if name.is_empty() {
-                    addr.to_owned()
-                } else {
-                    format!("{name} <{addr}>")
-                }
-            }
-        } else {
-            String::new()
-        };
-        if !candidate.is_empty() && !candidate.contains(['\r', '\n']) {
-            out.push(candidate);
-        }
-    }
-    out
-}
-
 fn dot_stuff_smtp_body(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
     normalized
@@ -8599,19 +8561,6 @@ fn format_display_mailbox(display_name: &str, addr: &str) -> String {
     } else {
         format!("{} <{clean_addr}>", encode_rfc2047_if_needed(&clean_name))
     }
-}
-
-fn format_recipient_header(raw: &str) -> String {
-    let clean = sanitize_header_text(raw);
-    let trimmed = clean.trim();
-    if let Some((head, addr)) = trimmed.strip_suffix('>').and_then(|s| s.rsplit_once('<')) {
-        let bare = addr.trim();
-        let name = head.trim().trim_matches('"');
-        if !bare.is_empty() {
-            return format_display_mailbox(name, bare);
-        }
-    }
-    trimmed.to_owned()
 }
 
 fn encode_rfc2231_utf8(raw: &str) -> String {
@@ -8805,8 +8754,8 @@ fn resolve_outgoing_attachments(
 fn build_outgoing_rfc5322_message(
     from_addr: &str,
     from_name: &str,
-    to_list: &[String],
-    cc_list: &[String],
+    to_recipients: &[OutgoingRecipient],
+    cc_recipients: &[OutgoingRecipient],
     subject: &str,
     message_id: &str,
     in_reply_to: Option<&str>,
@@ -8823,14 +8772,18 @@ fn build_outgoing_rfc5322_message(
         format!("Subject: {subject_header}"),
         "MIME-Version: 1.0".to_owned(),
     ];
-    if !to_list.is_empty() {
-        let formatted_to: Vec<String> =
-            to_list.iter().map(|r| format_recipient_header(r)).collect();
+    if !to_recipients.is_empty() {
+        let formatted_to: Vec<String> = to_recipients
+            .iter()
+            .map(|r| format_display_mailbox(&r.display_name, &r.bare_email))
+            .collect();
         rfc_lines.push(format!("To: {}", formatted_to.join(", ")));
     }
-    if !cc_list.is_empty() {
-        let formatted_cc: Vec<String> =
-            cc_list.iter().map(|r| format_recipient_header(r)).collect();
+    if !cc_recipients.is_empty() {
+        let formatted_cc: Vec<String> = cc_recipients
+            .iter()
+            .map(|r| format_display_mailbox(&r.display_name, &r.bare_email))
+            .collect();
         rfc_lines.push(format!("Cc: {}", formatted_cc.join(", ")));
     }
     if let Some(in_reply) = in_reply_to {
@@ -8930,12 +8883,37 @@ pub fn send_mail(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         Err(err) => return err,
     };
 
-    let to_list = parse_recipient_list(&payload["to"]);
-    let cc_list = parse_recipient_list(&payload["cc"]);
-    let bcc_list = parse_recipient_list(&payload["bcc"]);
-    if to_list.is_empty() && cc_list.is_empty() && bcc_list.is_empty() {
+    let to_recipients = match parse_outgoing_recipients(&payload["to"], "To") {
+        Ok(list) => list,
+        Err(msg) => return fail("invalid", &msg),
+    };
+    let cc_recipients = match parse_outgoing_recipients(&payload["cc"], "Cc") {
+        Ok(list) => list,
+        Err(msg) => return fail("invalid", &msg),
+    };
+    let bcc_recipients = match parse_outgoing_recipients(&payload["bcc"], "Bcc") {
+        Ok(list) => list,
+        Err(msg) => return fail("invalid", &msg),
+    };
+    let total_recipients = to_recipients.len() + cc_recipients.len() + bcc_recipients.len();
+    if total_recipients == 0 {
         return fail("invalid", "Add a recipient.");
     }
+    if total_recipients > MAX_OUTGOING_RECIPIENTS {
+        return fail("invalid", "Add at most 1000 recipients per message.");
+    }
+    let to_list: Vec<String> = to_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
+    let cc_list: Vec<String> = cc_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
+    let bcc_list: Vec<String> = bcc_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
 
     let subject = payload["subject"].as_str().unwrap_or("").trim();
     if subject.contains(['\r', '\n']) {
@@ -8965,8 +8943,8 @@ pub fn send_mail(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let raw_rfc5322 = build_outgoing_rfc5322_message(
         &from_addr,
         &from_name,
-        &to_list,
-        &cc_list,
+        &to_recipients,
+        &cc_recipients,
         subject,
         &message_id,
         in_reply_to,
@@ -9061,10 +9039,14 @@ pub fn send_mail(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         )
     } else {
         let mut rcpts = Vec::new();
-        for addr in to_list.iter().chain(cc_list.iter()).chain(bcc_list.iter()) {
-            let bare = bare_address(addr);
-            if !bare.is_empty() {
-                rcpts.push(bare);
+        let mut seen = HashSet::new();
+        for rcpt in to_recipients
+            .iter()
+            .chain(cc_recipients.iter())
+            .chain(bcc_recipients.iter())
+        {
+            if seen.insert(rcpt.bare_email.clone()) {
+                rcpts.push(rcpt.bare_email.clone());
             }
         }
         send_via_smtp(
@@ -9271,6 +9253,11 @@ fn send_via_smtp(
     raw_rfc5322: &str,
     overrides: &TestLoopbackEndpoints,
 ) -> SendOutcome {
+    if rcpts.is_empty() {
+        return SendOutcome::FailedPreSend {
+            message: "Add a recipient.".to_owned(),
+        };
+    }
     let auth_cmd = if account.auth_kind == "oauth2" {
         let cfg = load_google_client(host.profile_dir());
         let cid = cfg.as_ref().map(|c| c.client_id.as_str());
@@ -13066,6 +13053,274 @@ mod tests {
         assert_eq!(row.0, 1);
         assert!(row.1.contains("<p>HTML body</p>"));
         assert!(row.2.contains("blob-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_mail_splits_comma_multi_recipients_and_rejects_invalid_addresses_before_smtp() {
+        use std::io::{BufRead as _, Write as _};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-w1-c1-smtp-rcpt-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let smtp_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        let smtp_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let smtp_conn_ref = Arc::clone(&smtp_connections);
+        let captured_rcpts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rcpts_ref = Arc::clone(&captured_rcpts);
+        let captured_mime = Arc::new(Mutex::new(String::new()));
+        let mime_ref = Arc::clone(&captured_mime);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+
+        let smtp_srv = std::thread::spawn(move || {
+            smtp_listener.set_nonblocking(true).unwrap();
+            while !stop_ref.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = smtp_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                smtp_conn_ref.fetch_add(1, Ordering::SeqCst);
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.write_all(b"220 localhost ESMTP\r\n").unwrap();
+                tcp.flush().unwrap();
+                let mut rdr = std::io::BufReader::new(tcp.try_clone().unwrap());
+                let mut line = String::new();
+                let mut in_data = false;
+                let mut data_buf = String::new();
+                loop {
+                    line.clear();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if in_data {
+                        if line == ".\r\n" {
+                            in_data = false;
+                            *mime_ref.lock().unwrap() = data_buf.clone();
+                            tcp.write_all(b"250 2.0.0 Ok: queued as smtp-w1-c1\r\n")
+                                .unwrap();
+                            tcp.flush().unwrap();
+                        } else {
+                            data_buf.push_str(&line);
+                        }
+                        continue;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let upper = trimmed.to_ascii_uppercase();
+                    if upper.starts_with("EHLO") {
+                        tcp.write_all(b"250-localhost\r\n250 AUTH PLAIN\r\n")
+                            .unwrap();
+                    } else if upper.starts_with("AUTH") {
+                        tcp.write_all(b"235 Authentication successful\r\n").unwrap();
+                    } else if upper.starts_with("RCPT TO:") {
+                        rcpts_ref
+                            .lock()
+                            .unwrap()
+                            .push(trimmed[8..].trim().to_owned());
+                        tcp.write_all(b"250 Ok\r\n").unwrap();
+                    } else if upper.starts_with("MAIL FROM:") {
+                        tcp.write_all(b"250 Ok\r\n").unwrap();
+                    } else if upper == "DATA" {
+                        in_data = true;
+                        tcp.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                            .unwrap();
+                    } else if upper == "QUIT" {
+                        tcp.write_all(b"221 Bye\r\n").unwrap();
+                        tcp.flush().unwrap();
+                        break;
+                    } else {
+                        tcp.write_all(b"250 Ok\r\n").unwrap();
+                    }
+                    tcp.flush().unwrap();
+                }
+            }
+        });
+
+        let cfg = json!({ "smtpPort": smtp_port }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+
+        let db = init_test_mail_db(&dir);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES ('acct-rcpt','sender@example.test','sender@example.test','custom','127.0.0.1',1,0,'127.0.0.1',?1,0,'/',NULL,1000,'Leo',NULL,'password','imap',0)",
+            [i64::from(smtp_port)],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-rcpt','Sent','Sent','sentitems')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut secrets = HashMap::new();
+        secrets.insert("acct-rcpt".to_owned(), "smtp-pass".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        // 1. Invalid recipient addresses (including mixed valid + invalid and injection attempts)
+        // must fail closed BEFORE opening any SMTP connection or writing outbox intents.
+        for (req_id, payload) in [
+            (
+                "bad-cc",
+                json!({
+                    "requestId": "req-bad-cc",
+                    "accountId": "acct-rcpt",
+                    "to": "alice@client.test",
+                    "cc": "not-an-email",
+                    "subject": "Invalid Cc",
+                    "text": "Should fail"
+                }),
+            ),
+            (
+                "bad-multi",
+                json!({
+                    "requestId": "req-bad-multi",
+                    "accountId": "acct-rcpt",
+                    "to": "alice@client.test, not-an-email",
+                    "subject": "Invalid To token",
+                    "text": "Should fail"
+                }),
+            ),
+            (
+                "bad-unclosed-quote",
+                json!({
+                    "requestId": "req-bad-quote",
+                    "accountId": "acct-rcpt",
+                    "to": "\"Doe, Jane <jane@example.com>",
+                    "subject": "Unclosed quote",
+                    "text": "Should fail"
+                }),
+            ),
+            (
+                "bad-two-angles",
+                json!({
+                    "requestId": "req-bad-two-angles",
+                    "accountId": "acct-rcpt",
+                    "to": "Alice <alice@example.com> Bob <bob@example.com>",
+                    "subject": "Missing comma",
+                    "text": "Should fail"
+                }),
+            ),
+            (
+                "bad-crlf",
+                json!({
+                    "requestId": "req-bad-crlf",
+                    "accountId": "acct-rcpt",
+                    "to": "alice@example.com\r\nRCPT TO:<evil@attacker.test>",
+                    "subject": "CRLF injection",
+                    "text": "Should fail"
+                }),
+            ),
+        ] {
+            let reply = send_mail(&mut host, &payload);
+            assert_eq!(
+                reply["value"]["success"], false,
+                "{req_id} must fail closed: {reply}"
+            );
+            assert_eq!(reply["value"]["error"]["code"], "invalid", "{req_id}");
+        }
+        assert_eq!(
+            smtp_connections.load(Ordering::SeqCst),
+            0,
+            "invalid recipients must never initiate SMTP connection"
+        );
+        assert!(
+            !dir.join("mail-writes.morrowj1").exists(),
+            "invalid recipients must fail before OutboxJournal append"
+        );
+
+        // 2. Comma- and semicolon-separated multi-recipients with quoted commas, escaped quotes,
+        // nested display angles, Cc, Bcc, and trailing comma must emit every RCPT TO and valid MIME.
+        let ok_reply = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-multi-ok",
+                "accountId": "acct-rcpt",
+                "to": "\"Doe, Jane\" <jane@example.com>, bob@example.com, replyto-alice@client.test,",
+                "cc": "\"Doe, \\\"J\\\"\" <jdoe@example.com>; Team <Ops> <ops@example.com>",
+                "bcc": "hidden@example.com, bob@example.com",
+                "subject": "Multi RCPT",
+                "text": "Hello multi",
+                "body": "<p>Hello multi</p>"
+            }),
+        );
+        assert_eq!(
+            ok_reply["value"]["success"], true,
+            "multi-recipient send failed: {ok_reply}"
+        );
+        assert_eq!(smtp_connections.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::SeqCst);
+        smtp_srv.join().unwrap();
+
+        let rcpts = captured_rcpts.lock().unwrap().clone();
+        assert_eq!(
+            rcpts,
+            vec![
+                "<jane@example.com>",
+                "<bob@example.com>",
+                "<replyto-alice@client.test>",
+                "<jdoe@example.com>",
+                "<ops@example.com>",
+                "<hidden@example.com>",
+            ]
+        );
+
+        let mime = captured_mime.lock().unwrap().clone();
+        assert!(
+            mime.contains("To: \"Doe, Jane\" <jane@example.com>, bob@example.com, replyto-alice@client.test\r\n"),
+            "unexpected To header in MIME:\n{mime}"
+        );
+        assert!(
+            mime.contains(
+                "Cc: \"Doe, \\\"J\\\"\" <jdoe@example.com>, \"Team <Ops>\" <ops@example.com>\r\n"
+            ),
+            "unexpected Cc header in MIME:\n{mime}"
+        );
+        assert!(
+            !mime.contains("hidden@example.com"),
+            "BCC address must never leak into RFC 5322 headers"
+        );
+
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (to_json, cc_json, bcc_json): (String, String, String) = db
+            .query_row(
+                "SELECT to_json, cc_json, bcc_json FROM messages WHERE account_id = 'acct-rcpt' AND folder_path = 'Sent'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let to_saved: Value = serde_json::from_str(&to_json).unwrap();
+        let cc_saved: Value = serde_json::from_str(&cc_json).unwrap();
+        let bcc_saved: Value = serde_json::from_str(&bcc_json).unwrap();
+        assert_eq!(
+            to_saved,
+            json!([
+                "\"Doe, Jane\" <jane@example.com>",
+                "bob@example.com",
+                "replyto-alice@client.test"
+            ])
+        );
+        assert_eq!(
+            cc_saved,
+            json!([
+                "\"Doe, \\\"J\\\"\" <jdoe@example.com>",
+                "\"Team <Ops>\" <ops@example.com>"
+            ])
+        );
+        assert_eq!(bcc_saved, json!(["hidden@example.com", "bob@example.com"]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

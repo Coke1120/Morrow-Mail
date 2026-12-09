@@ -1126,4 +1126,71 @@ mod tests {
             .unwrap();
         assert!(idx_exists);
     }
+
+    #[test]
+    fn schedule_send_splits_comma_recipients_and_rejects_invalid_recipients() {
+        let mut host = setup_fixture_profile("sched-rcpt");
+        let future = crate::storage::now_ms() + 180_000;
+
+        for (label, payload) in [
+            (
+                "invalid cc",
+                json!({
+                    "accountId": "acct-1",
+                    "fromAddress": "owner@example.test",
+                    "to": "alice@example.test",
+                    "cc": "not-an-email",
+                    "subject": "Bad Cc",
+                    "body": "<p>Hi</p>",
+                    "sendAt": future
+                }),
+            ),
+            (
+                "invalid outbox to",
+                json!({
+                    "accountId": "acct-1",
+                    "fromAddress": "owner@example.test",
+                    "to": "alice@example.test, not-an-email",
+                    "subject": "Bad Outbox",
+                    "body": "<p>Hi</p>",
+                    "outbox": true,
+                    "sendAt": crate::storage::now_ms() + 10_000
+                }),
+            ),
+        ] {
+            let res = dispatch(&mut host, "mail:scheduleSend", &payload).unwrap();
+            assert_eq!(res["value"]["success"], false, "{label}: {res}");
+            assert_eq!(res["value"]["error"]["code"], "invalid", "{label}");
+        }
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let count_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM scheduled_sends", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_before, 0);
+
+        let ok_res = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": "\"Doe, Jane\" <jane@example.com>, bob@example.com",
+                "cc": "Carol <carol@example.com>",
+                "subject": "Multi Scheduled",
+                "body": "<p>Multi</p>",
+                "sendAt": future
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_res["value"]["success"], true, "{ok_res}");
+        assert_eq!(
+            ok_res["value"]["data"]["to"],
+            json!(["\"Doe, Jane\" <jane@example.com>", "bob@example.com"])
+        );
+        assert_eq!(
+            ok_res["value"]["data"]["cc"],
+            json!(["Carol <carol@example.com>"])
+        );
+    }
 }
