@@ -178,7 +178,7 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
     if (channel === 'mail:listScheduled') return new Promise(resolve => { globalThis.finishOutbox = resolve; });
     return null;
    };
-   wireMailColumnEditor();
+   wireMailColumns();
    await selectFolder('fixture','provider-drafts');
   });
   const draftsToggle = page.getByRole('button',{name:'Show draft recipients',exact:true});
@@ -312,13 +312,22 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
   assert.equal(await draftPreviews.count(),0);
   assert.equal(await page.locator('[data-mail-column="recipient"]').count(),0,'the global hidden preference survives restart');
 
+  await page.locator('[data-sort-key="subject"] button').click({button:'right'});
+  await page.getByRole('menuitem',{name:'Show all columns',exact:true}).click();
+  await page.evaluate(()=>mailColumnSave);
+  assert.equal(await page.locator('[data-sort-key="recipient"]').isVisible(),true,'Show all columns in header menu restores hidden columns');
+  await page.locator('[data-sort-key="subject"] button').press('Alt+ArrowLeft');
+  await page.evaluate(()=>mailColumnSave);
+  await page.locator('[data-sort-key="subject"] button').click({button:'right'});
+  await page.getByRole('menuitem',{name:'Reset column order',exact:true}).click();
+  await page.evaluate(()=>mailColumnSave);
+  assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','sender','subject'],'Reset column order in header menu restores default order');
+  assert.equal(await page.locator('#mail-columns, #mail-columns-open, #mail-columns-help, #mail-columns-provider-help').count(),0);
   await page.setViewportSize({width:1440,height:900});
   await page.evaluate(()=>showFeatures());
   const columnHelp=page.locator('.feature-card').filter({has:page.getByRole('heading',{name:'Mail columns and sorting',exact:true})});
   assert.match(await columnHelp.textContent(),/Show draft recipients/);
-  assert.match(await page.locator('#mail-columns-help').textContent(),/Show draft recipients/);
   assert.match(await columnHelp.textContent(),/Date shows the time for today/);
-  assert.match(await page.locator('#mail-columns-help').textContent(),/displays only the time for today/);
   assert.match(await columnHelp.textContent(),/Date, Recipient, Sender and Subject headers sort/);
   assert.match(await columnHelp.textContent(),/Obsolete Time entries are ignored/);
   const replyHelp=page.locator('.feature-card').filter({has:page.getByRole('heading',{name:'Reply / forward indicators',exact:true})});
@@ -329,8 +338,6 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
   assert.match(await replyHelp.textContent(),/Outlook OAuth, Yahoo app-password and other IMAP accounts/);
   assert.match(await replyHelp.textContent(),/at most two identities per ordinary folder sync after five minutes/);
   assert.match(await replyHelp.textContent(),/flag errors never resubmit mail/);
-  assert.match(await page.locator('#mail-columns-provider-help').textContent(),/Cross-device IMAP icons require server and client support/);
-  assert.match(await page.locator('#mail-columns-provider-help').textContent(),/at most two per pass within its normal read budget/);
   await page.screenshot({path:path.join(output,'reply-features.png')});
   await page.setViewportSize({width:860,height:700});await replyHelp.scrollIntoViewIfNeeded();
   await page.screenshot({path:path.join(output,'reply-features-narrow.png')});

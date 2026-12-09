@@ -126,7 +126,6 @@
     });
     chip.addEventListener("click", () => quick.focus());
     conditions.append(chip, ...active);
-    get("list-refresh-slot").before(get("mail-columns-open"));
     row.append(filters.trigger, search.trigger);
     row.after(conditions, filters.popup, search.popup);
 
