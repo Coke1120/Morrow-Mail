@@ -1,7 +1,52 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 
+#include <dlfcn.h>
 #include <signal.h>
+
+@protocol MorrowUNMutableContent <NSObject>
+@property(nonatomic, copy) NSString *title;
+@property(nonatomic, copy) NSString *body;
+@property(nonatomic, copy) id sound;
+@end
+
+@protocol MorrowUNRequest <NSObject>
+@property(nonatomic, readonly, copy) NSString *identifier;
++ (id<MorrowUNRequest>)requestWithIdentifier:(NSString *)identifier
+                                     content:(id)content
+                                     trigger:(id)trigger;
+@end
+
+@protocol MorrowUNNotification <NSObject>
+@property(nonatomic, readonly, strong) id<MorrowUNRequest> request;
+@end
+
+@protocol MorrowUNNotificationResponse <NSObject>
+@property(nonatomic, readonly, strong) id<MorrowUNNotification> notification;
+@end
+
+@protocol MorrowUNSound <NSObject>
++ (id)defaultSound;
+@end
+
+@protocol MorrowUNCenter <NSObject>
+@property(nonatomic, weak) id delegate;
++ (id<MorrowUNCenter>)currentNotificationCenter;
+- (void)requestAuthorizationWithOptions:(NSUInteger)options
+                      completionHandler:(void (^)(BOOL granted, NSError *error))completionHandler;
+- (void)addNotificationRequest:(id<MorrowUNRequest>)request
+         withCompletionHandler:(void (^)(NSError *error))completionHandler;
+@end
+
+@protocol MorrowUNUserNotificationCenterDelegate <NSObject>
+@optional
+- (void)userNotificationCenter:(id)center
+       willPresentNotification:(id<MorrowUNNotification>)notification
+         withCompletionHandler:(void (^)(NSUInteger options))completionHandler;
+- (void)userNotificationCenter:(id)center
+    didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
+             withCompletionHandler:(void (^)(void))completionHandler;
+@end
 
 @interface ComposeWindow : NSObject
 @property(nonatomic, strong) NSWindow *window;
@@ -62,7 +107,8 @@
 @end
 
 @interface MorrowWebView : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation,
-                                      WKNavigationDelegate, WKURLSchemeHandler, WKScriptMessageHandlerWithReply>
+                                      WKNavigationDelegate, WKURLSchemeHandler, WKScriptMessageHandlerWithReply,
+                                      MorrowUNUserNotificationCenterDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSWindow *readerWindow;
@@ -112,6 +158,8 @@
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, PendingWebReply *> *pendingAsync;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, SyncRustWaiter *> *syncWaiters;
 @property(nonatomic) BOOL stdinClosed;
+@property(nonatomic) void *unFramework;
+@property(nonatomic) BOOL notificationsSupported;
 - (void)startStdinReaderThread;
 - (void)fail:(NSString *)message;
 - (NSDictionary *)rustReply:(NSDictionary *)request;
@@ -298,6 +346,7 @@
     self.translateSmoke = [NSMutableDictionary new];
     self.pdfEntry = [NSURL URLWithString:@"morrow://local/renderer/receipt-pdf-preview.html"];
     self.aiSetupEntry = [NSURL URLWithString:@"morrow://local/renderer/ai-setup.html"];
+    [self setupUserNotifications];
     [self setupMainMenu];
     NSRect frame = NSMakeRect(0, 0, 1160, 760);
     self.webView = [self makeWebView:frame];
@@ -902,6 +951,114 @@
         inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
 }
 
+- (void)setupUserNotifications {
+    BOOL hasBundle = NSBundle.mainBundle.bundleIdentifier.length > 0;
+    BOOL supported = NO;
+    if (hasBundle && !self.smoke.length) {
+        if (!self.unFramework) {
+            self.unFramework = dlopen("/System/Library/Frameworks/UserNotifications.framework/UserNotifications", RTLD_LAZY);
+        }
+        Class centerClass = NSClassFromString(@"UNUserNotificationCenter");
+        if (centerClass && [centerClass respondsToSelector:@selector(currentNotificationCenter)]) {
+            id<MorrowUNCenter> center = [(id)centerClass currentNotificationCenter];
+            if (center) {
+                center.delegate = self;
+                supported = YES;
+            }
+        }
+    }
+    self.notificationsSupported = supported;
+    if (self.liveMode && !self.smoke.length) {
+        [self rustReply:@{
+            @"source": @"notificationSupport",
+            @"request": @{@"supported": @(supported)}
+        }];
+    }
+}
+
+- (void)reportNotificationDeliveryOk:(BOOL)ok unsupported:(BOOL)unsupported {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [self rustReply:@{
+            @"source": @"notificationDeliveryResult",
+            @"request": @{
+                @"ok": @(ok),
+                @"unsupported": @(unsupported)
+            }
+        }];
+    });
+}
+
+- (void)showNativeNotificationWithId:(NSString *)notifId title:(NSString *)title body:(NSString *)body {
+    if (!self.notificationsSupported || self.smoke.length) {
+        [self reportNotificationDeliveryOk:NO unsupported:YES];
+        return;
+    }
+    Class centerClass = NSClassFromString(@"UNUserNotificationCenter");
+    Class contentClass = NSClassFromString(@"UNMutableNotificationContent");
+    Class requestClass = NSClassFromString(@"UNNotificationRequest");
+    if (!centerClass || !contentClass || !requestClass) {
+        [self reportNotificationDeliveryOk:NO unsupported:YES];
+        return;
+    }
+    id<MorrowUNCenter> center = [(id)centerClass currentNotificationCenter];
+    if (!center) {
+        [self reportNotificationDeliveryOk:NO unsupported:YES];
+        return;
+    }
+    __weak MorrowWebView *weakSelf = self;
+    NSUInteger authOptions = (1U << 2) | (1U << 1); // Alert | Sound
+    [center requestAuthorizationWithOptions:authOptions completionHandler:^(BOOL granted, NSError *authError) {
+        if (!granted || authError) {
+            [weakSelf reportNotificationDeliveryOk:NO unsupported:NO];
+            return;
+        }
+        id<MorrowUNMutableContent> content = [contentClass new];
+        content.title = title;
+        content.body = body ?: @"";
+        Class soundClass = NSClassFromString(@"UNNotificationSound");
+        if (soundClass && [soundClass respondsToSelector:@selector(defaultSound)]) {
+            content.sound = [(id)soundClass defaultSound];
+        }
+        id<MorrowUNRequest> request = [(id)requestClass requestWithIdentifier:notifId content:content trigger:nil];
+        if (!request) {
+            [weakSelf reportNotificationDeliveryOk:NO unsupported:NO];
+            return;
+        }
+        [center addNotificationRequest:request withCompletionHandler:^(NSError *addError) {
+            [weakSelf reportNotificationDeliveryOk:(addError == nil) unsupported:NO];
+        }];
+    }];
+}
+
+- (void)userNotificationCenter:(__unused id)center
+       willPresentNotification:(__unused id<MorrowUNNotification>)notification
+         withCompletionHandler:(void (^)(NSUInteger options))completionHandler {
+    if (completionHandler) {
+        completionHandler((1U << 4) | (1U << 3)); // Banner | List
+    }
+}
+
+- (void)userNotificationCenter:(__unused id)center
+didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    NSString *notifId = response.notification.request.identifier;
+    if (notifId.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.window) {
+                [NSApp activateIgnoringOtherApps:YES];
+                [self.window makeKeyAndOrderFront:nil];
+            }
+        });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [self rustReply:@{
+                @"source": @"notificationClicked",
+                @"request": @{@"id": notifId}
+            }];
+        });
+    }
+    if (completionHandler) completionHandler();
+}
+
 - (void)completeAsyncReplyForRequestId:(NSNumber *)reqId result:(NSDictionary *)result {
     [self.pendingLock lock];
     PendingWebReply *pending = self.pendingAsync[reqId];
@@ -1040,6 +1197,17 @@
                             && nsUrl.host.length && !nsUrl.user && !nsUrl.password) {
                             [NSWorkspace.sharedWorkspace openURL:nsUrl];
                         }
+                    });
+                }
+                continue;
+            }
+            if ([dict[@"hostAction"] isEqualToString:@"showNotification"]) {
+                NSString *notifId = [dict[@"id"] isKindOfClass:NSString.class] ? dict[@"id"] : nil;
+                NSString *title = [dict[@"title"] isKindOfClass:NSString.class] ? dict[@"title"] : nil;
+                NSString *body = [dict[@"body"] isKindOfClass:NSString.class] ? dict[@"body"] : @"";
+                if (notifId.length && title.length && !self.smoke.length) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self showNativeNotificationWithId:notifId title:title body:body];
                     });
                 }
                 continue;

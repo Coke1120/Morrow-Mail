@@ -3,8 +3,8 @@ use crate::{
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
     fixture_ipc::{admit, max_payload_bytes},
     live::{
-        ClipboardSink, ExternalUrlSink, LiveProfile, ProtocolRegistrar, WindowKind,
-        LOCAL_LINK_UNAVAILABLE,
+        ClipboardSink, ExternalUrlSink, LiveProfile, NotificationSink, ProtocolRegistrar,
+        WindowKind, LOCAL_LINK_UNAVAILABLE,
     },
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
@@ -19,7 +19,10 @@ use crate::{
     windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
 };
 use morrow_desktop_runtime::{
-    live_core::async_ipc::{SpokePool, MAX_SPOKE_WORKERS},
+    live_core::{
+        async_ipc::{SpokePool, MAX_SPOKE_WORKERS},
+        MailNotificationRequest, NotificationDelivery,
+    },
     paths::Platform,
     windows::{place, shell_minimum_size, Size},
 };
@@ -228,6 +231,8 @@ enum HostEvent {
     ReceiptRenderTitle(u64, String),
     ReceiptRenderProbe(u64, String),
     ReceiptRenderProbeError(u64, String),
+    #[allow(dead_code)]
+    NotificationClicked(String),
     SecondInstance(Vec<String>),
 }
 
@@ -278,6 +283,18 @@ impl ExternalUrlSink for WindowsExternalUrlSink {
 
     fn is_native(&self) -> bool {
         true
+    }
+}
+
+struct WindowsNotificationSink;
+
+impl NotificationSink for WindowsNotificationSink {
+    fn is_supported(&self) -> bool {
+        false
+    }
+
+    fn show(&mut self, _request: &MailNotificationRequest) -> Result<NotificationDelivery, String> {
+        Ok(NotificationDelivery::Unsupported)
     }
 }
 
@@ -1109,6 +1126,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if !live_smoke && !live.is_sandboxed_effects() {
             live.set_clipboard_sink(Box::new(WindowsClipboardSink));
             live.set_external_url_sink(Box::new(WindowsExternalUrlSink));
+            live.set_notification_sink(Box::new(WindowsNotificationSink));
             if packaged {
                 live.set_protocol_registrar(Box::new(WindowsProtocolRegistrar::new(
                     executable.clone(),
@@ -1489,6 +1507,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         window.set_minimized(false);
                         window.set_focus();
                         let _ = webview.focus();
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::NotificationClicked(notification_id)) => {
+                if let Backend::Live(live) = &mut backend {
+                    if !shell_lifecycle.is_shell_closed() {
+                        window.set_visible(true);
+                        window.set_minimized(false);
+                        window.set_focus();
+                        let _ = webview.focus();
+                    }
+                    if live.activate_notification(&notification_id) {
+                        let _ = proxy.send_event(HostEvent::FlushEvents);
                     }
                 }
             }
