@@ -3,7 +3,30 @@
 (() => {
   const focusable = "button:not(:disabled), select:not(:disabled), input:not(:disabled), summary, [tabindex='0']";
   const available = element => element && !element.closest("[hidden]") && element.getClientRects().length > 0;
-  let inbox, readerObserver;
+  let inbox, readerObserver, outsidePointerBound = false;
+  const managedPanels = new Set();
+
+  function closePopovers(except = null) {
+    if (!HTMLElement.prototype.hidePopover) return;
+    for (const node of document.querySelectorAll(".compact-menu:popover-open")) {
+      if (node !== except) node.hidePopover();
+    }
+  }
+
+  function bindOutsidePointer() {
+    if (outsidePointerBound) return;
+    outsidePointerBound = true;
+    document.addEventListener("pointerdown", event => {
+      const target = event.target;
+      const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+      for (const entry of managedPanels) {
+        if (!entry.opened()) continue;
+        const inPopup = entry.popup.contains(target) || path.includes(entry.popup);
+        const inTrigger = entry.trigger.contains(target) || path.includes(entry.trigger);
+        if (!inPopup && !inTrigger) entry.close(false);
+      }
+    }, true);
+  }
 
   function iconSvg(shapes, size = 14) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -48,7 +71,7 @@
     const popup = document.createElement("div");
     popup.id = id;
     popup.className = "compact-menu";
-    popup.setAttribute("popover", "auto");
+    popup.setAttribute("popover", "manual");
     popup.setAttribute("role", "group");
     popup.setAttribute("aria-labelledby", trigger.id);
     trigger.setAttribute("aria-controls", popup.id);
@@ -57,13 +80,20 @@
     popup.compactOpener = trigger;
 
     const opened = () => popup.matches(":popover-open");
+    function ensureSummaryFocus() {
+      for (const summary of popup.querySelectorAll("summary")) summary.tabIndex = 0;
+    }
     function position() {
       const anchor = trigger.getBoundingClientRect();
       const width = popup.offsetWidth;
       popup.style.left = Math.max(8, Math.min(anchor.left, innerWidth - width - 8)) + "px";
-      const above = anchor.top - popup.offsetHeight - 4;
-      popup.style.top = (anchor.bottom + 4 + popup.offsetHeight <= innerHeight - 8
-        ? anchor.bottom + 4 : Math.max(8, above)) + "px";
+      const height = popup.offsetHeight;
+      const below = anchor.bottom + 4;
+      const above = anchor.top - height - 4;
+      const top = below + height <= innerHeight - 8
+        ? below
+        : (above >= 8 ? above : Math.max(8, innerHeight - anchor.bottom > anchor.top ? Math.min(below, innerHeight - height - 8) : above));
+      popup.style.top = top + "px";
     }
     function focusFirst() {
       (popup.querySelector("[autofocus]") || [...popup.querySelectorAll(focusable)].find(available))?.focus();
@@ -72,12 +102,20 @@
       if (opened()) popup.hidePopover();
       if (restore && available(trigger)) trigger.focus({ preventScroll: true });
     }
+    const entry = { trigger, popup, opened, close, position };
+    managedPanels.add(entry);
+    bindOutsidePointer();
     popup.addEventListener("toggle", () => {
       trigger.setAttribute("aria-expanded", String(opened()));
       if (!opened()) return;
+      closePopovers(popup);
+      ensureSummaryFocus();
       position();
       focusFirst();
     });
+    popup.addEventListener("toggle", event => {
+      if (event.target !== popup && opened()) position();
+    }, true);
     trigger.addEventListener("keydown", event => {
       if (event.key !== "ArrowDown") return;
       event.preventDefault();
@@ -103,13 +141,21 @@
       }
       if (event.key !== "Tab") event.stopPropagation();
     });
-    if (actionKeys) popup.addEventListener("click", event => {
-      const action = event.target.closest("button");
-      if (!action || action.disabled) return;
-      const focus = document.activeElement;
-      close(popup.contains(focus) || focus === document.body);
-    });
-    return { trigger, popup, opened, close, position };
+    if (actionKeys) {
+      let pendingAction = null;
+      popup.addEventListener("click", event => {
+        const action = event.target.closest("button");
+        pendingAction = action && !action.disabled ? action : null;
+      }, true);
+      popup.addEventListener("click", event => {
+        const action = event.target.closest("button");
+        if (!action || (action.disabled && action !== pendingAction)) return;
+        pendingAction = null;
+        const focus = document.activeElement;
+        close(popup.contains(focus) || focus === document.body);
+      });
+    }
+    return entry;
   }
 
   function mountInbox() {
@@ -138,6 +184,9 @@
     form.append(submit);
     get("list-coverage").after(get("retrieval-status"), get("retrieval-cancel-reveal"));
     search.popup.append(form, scope, searchDates);
+    for (const summary of [...filters.popup.querySelectorAll("summary"), ...search.popup.querySelectorAll("summary")]) {
+      summary.tabIndex = 0;
+    }
     const conditions = document.createElement("div");
     conditions.className = "compact-conditions";
     conditions.setAttribute("aria-label", "Active list filters");
@@ -272,5 +321,5 @@
   }
 
   const hasOpenPanel = () => !!HTMLElement.prototype.showPopover && !!document.querySelector(".compact-menu:popover-open");
-  window.morrowCompactMail = { mountInbox, paintInbox, openSearch, searchFinished, focusTarget, mountReader, hasOpenPanel };
+  window.morrowCompactMail = { mountInbox, paintInbox, openSearch, searchFinished, focusTarget, mountReader, hasOpenPanel, closePanels: closePopovers };
 })();

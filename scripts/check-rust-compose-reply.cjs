@@ -178,6 +178,7 @@ function checkB23Ipc(b23Dir) {
   assert.equal(phase1[2].value.error.code, "invalid_from");
   assert.equal(phase1[3].value.error.code, "invalid_from");
   assert.equal(phase1[4].value.success, true);
+  assert.equal(mailDb.prepare("SELECT total FROM folders WHERE account_id = 'a' AND path = 'Drafts'").get().total, 1);
   assert.equal(phase1[5].value.success, true);
   assert.equal(phase1[6].value.success, true);
   assert.deepEqual(phase1[6].value.data.to, ["\"Doe, Jane\" <jane@example.test>", "bob@example.test"]);
@@ -234,6 +235,20 @@ function checkB23Ipc(b23Dir) {
   assert.equal(phase3[0].value.success, true);
   assert.equal(phase3[1].value.success, true);
   assert.equal(phase3[2].value.success, true);
+
+  const followupsOpen = invokeB23(b23Dir, [
+    { channel: "mail:sentFollowups", payload: { action: "open", accountId: "a", messageId: "<orig@example.invalid>", expectedDueAt: future } },
+    { channel: "mail:sentFollowups", payload: { action: "savePersonal", accountId: "a", emailId: "fwd-src", dueAt: future, label: "Ping", expectedDueAt: null, expectedLabel: "" } },
+    { channel: "mail:sentFollowups", payload: { action: "openPersonal", accountId: "a", emailId: "fwd-src", expectedDueAt: future, expectedLabel: "Ping" } },
+  ]);
+  assert.equal(followupsOpen[0].value.success, true);
+  assert.equal(followupsOpen[0].value.data.email.id, "sent-orig");
+  assert.equal(followupsOpen[0].value.data.email.textBody, "Hello body");
+  assert.equal(followupsOpen[0].value.data.email.bodyComplete, true);
+  assert.equal(followupsOpen[1].value.success, true);
+  assert.equal(followupsOpen[2].value.success, true);
+  assert.equal(followupsOpen[2].value.data.email.id, "fwd-src");
+  assert.equal(followupsOpen[2].value.data.email.bodyComplete, true);
 
   const inboxBytes = Buffer.from("fixture");
   mailDb.prepare("INSERT INTO blobs (id, filename, mime, data) VALUES ('inbox-blob-1', 'quote.pdf', 'application/pdf', ?)").run(inboxBytes);
@@ -339,10 +354,10 @@ function checkB23Ipc(b23Dir) {
       },
     },
   }));
-  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
-    VALUES ('alias-delivered', 'a', 'INBOX', 30, 1, 'thr-alias-1', '<alias1@sender.invalid>', 'Alias delivered', 'Sender <sender@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:00:00Z', 4000, '{"originalTo":[],"deliveredTo":["support@alias.example.invalid"],"envelopeTo":[],"replyTo":[]}'),
-           ('alias-original', 'a', 'INBOX', 31, 1, 'thr-alias-2', '<alias2@sender.invalid>', 'Alias original', 'Vendor <vendor@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:01:00Z', 4100, '{"originalTo":["billing@alias.example.invalid"],"deliveredTo":[],"envelopeTo":[],"replyTo":[]}'),
-           ('missing-rh', 'a', 'INBOX', 32, 1, 'thr-missing', '<missing@sender.invalid>', 'Missing headers', 'Peer <peer@example.invalid>', ?, '[]', '2026-12-09T00:02:00Z', 4200, NULL)`)
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
+    VALUES ('alias-delivered', 'a', 'INBOX', 30, 1, 'thr-alias-1', '<alias1@sender.invalid>', NULL, 'Alias delivered', 'Sender <sender@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:00:00Z', 4000, '{"originalTo":[],"deliveredTo":["support@alias.example.invalid"],"envelopeTo":[],"replyTo":[]}'),
+           ('alias-original', 'a', 'INBOX', 31, 1, 'thr-alias-2', '<alias2@sender.invalid>', '<root2@sender.invalid>', 'Alias original', 'Vendor <vendor@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:01:00Z', 4100, '{"originalTo":["billing@alias.example.invalid"],"deliveredTo":[],"envelopeTo":[],"references":["<root2@sender.invalid>"]}'),
+           ('missing-rh', 'a', 'INBOX', 32, 1, 'thr-missing', '<missing@sender.invalid>', NULL, 'Missing headers', 'Peer <peer@example.invalid>', ?, '[]', '2026-12-09T00:02:00Z', 4200, NULL)`)
     .run(JSON.stringify([owner]));
 
   const aliasPhase = invokeB23(b23Dir, [
@@ -354,9 +369,12 @@ function checkB23Ipc(b23Dir) {
   assert.equal(aliasPhase[0].value.data.fromAddress, "support@alias.example.invalid");
   assert.deepEqual(aliasPhase[0].value.data.replyTo, []);
   assert.equal(aliasPhase[0].value.data.seed.to, "Sender <sender@example.invalid>");
+  assert.deepEqual(aliasPhase[0].value.data.seed.references, ["<alias1@sender.invalid>"]);
   assert.equal(aliasPhase[1].value.success, true);
   assert.equal(aliasPhase[1].value.data.fromAddress, "billing@alias.example.invalid");
+  assert.deepEqual(aliasPhase[1].value.data.replyTo, []);
   assert.equal(aliasPhase[1].value.data.seed.to, "Vendor <vendor@example.invalid>");
+  assert.deepEqual(aliasPhase[1].value.data.seed.references, ["<root2@sender.invalid>", "<alias2@sender.invalid>"]);
   assert.equal(aliasPhase[2].value.success, false);
   assert.equal(aliasPhase[2].value.error.code, "read");
 

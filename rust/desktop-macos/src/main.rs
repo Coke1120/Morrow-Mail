@@ -362,6 +362,7 @@ struct DispatchCtx<'a, 'b> {
     quit_guard: &'a mut QuitGuard,
     spoke_pool: &'a SpokePool,
     output: &'a Arc<Mutex<Box<dyn Write + Send>>>,
+    smoke: bool,
 }
 
 fn try_dispatch_window(
@@ -412,15 +413,23 @@ fn try_dispatch_window(
                 return json!({ "value": Value::Null });
             }
         }
+        let allow_main_draft_epoch = !ctx.smoke && matches!(ctx.backend, BackendRef::Live(_));
         let local = match (window, owner) {
             (Window::Main, Owner::Translate) => {
                 ctx.translate.reply(TranslateOrigin::Producer, body)
             }
-            (Window::Main, Owner::Compose) => ctx.compose.reply(Origin::Main, body),
+            (Window::Main, Owner::Compose) => ctx.compose.reply_with_live_draft_authority(
+                Origin::Main,
+                body,
+                allow_main_draft_epoch,
+            ),
             (Window::Reader, Owner::Translate) => {
                 ctx.translate.reply(TranslateOrigin::Producer, body)
             }
-            (Window::Reader, Owner::Compose) => ctx.compose.reply(Origin::Reader, body),
+            (Window::Reader, Owner::Compose) => {
+                ctx.compose
+                    .reply_with_live_draft_authority(Origin::Reader, body, false)
+            }
             (Window::Compose, Owner::Compose) => {
                 if let WindowKey::Compose(id) = key {
                     ctx.compose.reply(Origin::Compose(id), body)
@@ -505,6 +514,7 @@ fn serve_loop(
                     quit_guard: &mut quit_guard,
                     spoke_pool: &spoke_pool,
                     output: &output,
+                    smoke,
                 };
                 let Some(reply) =
                     try_dispatch_window(Window::Main, WindowKey::Main, &body, request_id, &mut ctx)
@@ -521,6 +531,7 @@ fn serve_loop(
                     quit_guard: &mut quit_guard,
                     spoke_pool: &spoke_pool,
                     output: &output,
+                    smoke,
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::Reader,
@@ -541,6 +552,7 @@ fn serve_loop(
                     quit_guard: &mut quit_guard,
                     spoke_pool: &spoke_pool,
                     output: &output,
+                    smoke,
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::AiSetup,
@@ -561,6 +573,7 @@ fn serve_loop(
                     quit_guard: &mut quit_guard,
                     spoke_pool: &spoke_pool,
                     output: &output,
+                    smoke,
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::Compose,
@@ -581,6 +594,7 @@ fn serve_loop(
                     quit_guard: &mut quit_guard,
                     spoke_pool: &spoke_pool,
                     output: &output,
+                    smoke,
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::Translate,
@@ -1555,6 +1569,7 @@ mod tests {
                 quit_guard: &mut qg,
                 spoke_pool: &pool,
                 output: &shared_out,
+                smoke: true,
             };
             let _ =
                 try_dispatch_window(Window::Main, WindowKey::Main, &r_shown, Some(20), &mut ctx);
@@ -1568,5 +1583,47 @@ mod tests {
         assert!(qg.confirmed);
         let after_confirm = handle_before_quit(&mut backend2, &mut qg);
         assert_eq!(after_confirm["value"]["allowQuit"], true);
+
+        // Live non-smoke Main retains valid ordinaryDraftResume draftBodyEpoch; smoke & Reader strip it.
+        let resume_open = json!({
+            "operation": "invoke",
+            "channel": "compose:open",
+            "payload": {
+                "ordinaryDraftResume": true,
+                "draftId": "draft-live-1",
+                "accountId": "acc-live",
+                "draftBodyEpoch": 4,
+                "body": "<p>Live</p>"
+            }
+        });
+        let pull_seed = json!({ "operation": "invoke", "channel": "compose:pullSeed" });
+        for (smoke_flag, origin_win, origin_key, expect_epoch) in [
+            (false, Window::Main, WindowKey::Main, Some(4u64)),
+            (true, Window::Main, WindowKey::Main, None),
+            (false, Window::Reader, WindowKey::Reader(1), None),
+        ] {
+            let mut ctx = DispatchCtx {
+                backend: &mut backend2,
+                compose: &mut compose,
+                translate: &mut translate,
+                quit_guard: &mut qg,
+                spoke_pool: &pool,
+                output: &shared_out,
+                smoke: smoke_flag,
+            };
+            let opened =
+                try_dispatch_window(origin_win, origin_key, &resume_open, Some(30), &mut ctx)
+                    .unwrap();
+            let cid = opened["value"]["id"].as_u64().unwrap();
+            let seed = try_dispatch_window(
+                Window::Compose,
+                WindowKey::Compose(cid),
+                &pull_seed,
+                Some(31),
+                &mut ctx,
+            )
+            .unwrap();
+            assert_eq!(seed["value"]["draftBodyEpoch"].as_u64(), expect_epoch);
+        }
     }
 }
