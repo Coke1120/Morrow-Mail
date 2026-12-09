@@ -596,7 +596,11 @@ mod tests {
                     ("GET", "/gmail/v1/users/me/messages?labelIds=INBOX&maxResults=25") => {
                         r#"{"messages":[{"id":"gm-1"}]}"#
                     }
-                    ("GET", "/gmail/v1/users/me/messages/gm-1?format=metadata") => {
+                    ("GET", t)
+                        if t.starts_with(
+                            "/gmail/v1/users/me/messages/gm-1?format=full&fields=",
+                        ) =>
+                    {
                         r#"{"id":"gm-1","threadId":"th-1","snippet":"Hello","internalDate":"1700000000000","labelIds":["INBOX","UNREAD"],"payload":{"headers":[{"name":"Subject","value":"Welcome"},{"name":"From","value":"friend@example.test"}]}}"#
                     }
                     _ => r#"{}"#,
@@ -1498,22 +1502,46 @@ mod tests {
                             .as_bytes(),
                         )
                         .unwrap();
-                    } else if cmd.ends_with("UID SEARCH ALL") {
-                        if deleted_srv.load(Ordering::SeqCst) {
-                            s.write_all(
-                                format!("* SEARCH 11\r\n{tag} OK SEARCH completed\r\n").as_bytes(),
-                            )
-                            .unwrap();
+                    } else if cmd.contains("UID SEARCH ") {
+                        let start_uid = cmd
+                            .split("UID SEARCH UID ")
+                            .nth(1)
+                            .and_then(|r| r.split(':').next())
+                            .and_then(|n| n.trim().parse::<i64>().ok())
+                            .unwrap_or(1);
+                        let mut uids = if deleted_srv.load(Ordering::SeqCst) {
+                            vec![11]
                         } else {
-                            s.write_all(
-                                format!("* SEARCH 10 11\r\n{tag} OK SEARCH completed\r\n")
-                                    .as_bytes(),
-                            )
-                            .unwrap();
-                        }
+                            vec![10, 11]
+                        };
+                        uids.retain(|&u| u >= start_uid);
+                        let joined = uids
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let search_line = if joined.is_empty() {
+                            "* SEARCH\r\n".to_owned()
+                        } else {
+                            format!("* SEARCH {joined}\r\n")
+                        };
+                        s.write_all(
+                            format!("{search_line}{tag} OK SEARCH completed\r\n").as_bytes(),
+                        )
+                        .unwrap();
                     } else if cmd.contains("UID FETCH ") {
+                        let req_uids: Vec<i64> = cmd
+                            .split("UID FETCH ")
+                            .nth(1)
+                            .and_then(|r| r.split_whitespace().next())
+                            .unwrap_or("")
+                            .split(',')
+                            .filter_map(|u| u.parse::<i64>().ok())
+                            .collect();
                         let mut out = Vec::new();
-                        if !deleted_srv.load(Ordering::SeqCst) {
+                        if !deleted_srv.load(Ordering::SeqCst)
+                            && (req_uids.is_empty() || req_uids.contains(&10))
+                        {
                             out.extend_from_slice(
                                 format!(
                                     "* 1 FETCH (UID 10 FLAGS () INTERNALDATE \"08-Dec-2026 10:00:00 +0000\" BODY[HEADER] {{{}}}\r\n",
@@ -1528,20 +1556,23 @@ mod tests {
                             out.extend_from_slice(msg1_body);
                             out.extend_from_slice(b")\r\n");
                         }
+                        if req_uids.is_empty() || req_uids.contains(&11) {
+                            out.extend_from_slice(
+                                format!(
+                                    "* 2 FETCH (UID 11 FLAGS (\\Seen) INTERNALDATE \"08-Dec-2026 11:00:00 +0000\" BODY[HEADER] {{{}}}\r\n",
+                                    msg2_hdr.len()
+                                )
+                                .as_bytes(),
+                            );
+                            out.extend_from_slice(msg2_hdr);
+                            out.extend_from_slice(
+                                format!(" BODY[TEXT]<0> {{{}}}\r\n", msg2_body.len()).as_bytes(),
+                            );
+                            out.extend_from_slice(msg2_body);
+                            out.extend_from_slice(b")\r\n");
+                        }
                         out.extend_from_slice(
-                            format!(
-                                "* 2 FETCH (UID 11 FLAGS (\\Seen) INTERNALDATE \"08-Dec-2026 11:00:00 +0000\" BODY[HEADER] {{{}}}\r\n",
-                                msg2_hdr.len()
-                            )
-                            .as_bytes(),
-                        );
-                        out.extend_from_slice(msg2_hdr);
-                        out.extend_from_slice(
-                            format!(" BODY[TEXT]<0> {{{}}}\r\n", msg2_body.len()).as_bytes(),
-                        );
-                        out.extend_from_slice(msg2_body);
-                        out.extend_from_slice(
-                            format!(")\r\n{tag} OK UID FETCH completed\r\n").as_bytes(),
+                            format!("{tag} OK UID FETCH completed\r\n").as_bytes(),
                         );
                         s.write_all(&out).unwrap();
                     } else if cmd.ends_with(" LOGOUT") {

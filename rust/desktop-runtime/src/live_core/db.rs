@@ -2291,6 +2291,7 @@ pub(crate) fn handle_list_from_cache_with_db(
         };
 
     let mut is_drafts_scope = false;
+    let mut folder_initial_sync_done = true;
     let count_scope: ListCountScope;
     let has_gmail_messages = cols.has_gmail_id && has_table(&cached.conn, "gmail_messages");
     let has_folder_provider_id =
@@ -2396,6 +2397,9 @@ pub(crate) fn handle_list_from_cache_with_db(
                 json!({ "emails": [], "total": 0, "initialSyncDone": true, "hasMoreInCache": false }),
             );
         }
+        folder_initial_sync_done = pairs.iter().all(|(a, p)| {
+            morrow_mail_engine::storage::is_folder_initial_sync_done(&cached.conn, a, p)
+        });
         let boxes_json = json!(pairs
             .iter()
             .map(|(a, p)| json!({ "a": a, "p": p }))
@@ -2508,6 +2512,11 @@ pub(crate) fn handle_list_from_cache_with_db(
             is_drafts_scope = well_known
                 .as_deref()
                 .is_some_and(|w| w.eq_ignore_ascii_case("drafts"));
+            folder_initial_sync_done = morrow_mail_engine::storage::is_folder_initial_sync_done(
+                &cached.conn,
+                account_id,
+                folder_id,
+            );
             let pa = push_param(&mut bindings, account_id.to_owned().into());
             let pf = push_param(&mut bindings, folder_id.to_owned().into());
             where_parts.push(format!(
@@ -2873,7 +2882,7 @@ pub(crate) fn handle_list_from_cache_with_db(
     let mut resp = json!({
         "emails": emails,
         "total": total,
-        "initialSyncDone": true,
+        "initialSyncDone": folder_initial_sync_done,
         "hasMoreInCache": has_more,
     });
     if reveal_id.is_some() {
@@ -3584,6 +3593,80 @@ pub(crate) fn handle_open_email_with_db(
         "isThread": allow_thread && members.len() > 1,
         "threadMessages": members,
     }))
+}
+
+pub(crate) fn email_remote_fetch_target(
+    db: &Connection,
+    account_id: &str,
+    email_id: &str,
+) -> Option<(String, bool)> {
+    if account_id.is_empty()
+        || email_id.is_empty()
+        || !has_table(db, "accounts")
+        || !has_table(db, "messages")
+    {
+        return None;
+    }
+    let gid_col = if has_column(db, "messages", "gmail_id") {
+        "m.gmail_id"
+    } else {
+        "NULL"
+    };
+    let uid_col = if has_column(db, "messages", "uid") {
+        "COALESCE(m.uid, 0)"
+    } else {
+        "0"
+    };
+    let draft_col = if has_column(db, "messages", "is_draft") {
+        "COALESCE(m.is_draft, 0)"
+    } else {
+        "0"
+    };
+    let pending_col = if has_column(db, "messages", "draft_pending") {
+        "COALESCE(m.draft_pending, 0)"
+    } else {
+        "0"
+    };
+    let transport_col = if has_column(db, "accounts", "mail_transport") {
+        "COALESCE(a.mail_transport, 'imap')"
+    } else {
+        "'imap'"
+    };
+    let imap_host_col = if has_column(db, "accounts", "imap_host") {
+        "COALESCE(a.imap_host, '')"
+    } else {
+        "''"
+    };
+    let sql = format!(
+        "SELECT {draft_col}, {pending_col}, {uid_col}, {gid_col}, {transport_col}, {imap_host_col}
+         FROM main.messages m
+         JOIN main.accounts a ON a.id COLLATE BINARY = m.account_id
+         WHERE m.id COLLATE BINARY = ?1 AND m.account_id COLLATE BINARY = ?2
+         LIMIT 1"
+    );
+    let row = db
+        .query_row(&sql, params![email_id, account_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)? != 0,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })
+        .optional()
+        .ok()??;
+    if row.0 || row.1 {
+        return None;
+    }
+    if row.4 == "gmail_api" {
+        let gid_ok = row.3.as_deref().is_some_and(|s| !s.trim().is_empty());
+        return gid_ok.then(|| (account_id.to_owned(), true));
+    }
+    let has_imap_target =
+        !row.5.trim().is_empty() || std::env::var_os("MORROW_TEST_IMAP_PORT").is_some();
+    (row.2 > 0 && has_imap_target).then(|| (account_id.to_owned(), false))
 }
 
 pub fn handle_read_cached_body(

@@ -442,6 +442,22 @@ fn reply_compose<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload:
             core.wrap_result(res)
         }
         "compose:translateSelection" => handle_compose_translate_selection(core, payload),
+        "mail:listFromCache" => {
+            if payload.get("strictLocal").and_then(Value::as_bool) != Some(true)
+                || payload
+                    .get("inboxAttachmentReview")
+                    .and_then(Value::as_object)
+                    .is_none()
+            {
+                return core.wrap_result(Err(super::error_envelope(
+                    "inbox_attachment",
+                    "The Inbox attachment review is invalid. Open it again from the draft.",
+                )));
+            }
+            core.wrap_result(
+                core.with_mail_db(|cached| db::handle_list_from_cache_with_db(cached, payload)),
+            )
+        }
         "aiDraftWrite:start" => handle_draft_write_start(core, payload),
         "aiDraftWrite:cancel" => handle_draft_write_cancel(core, payload),
         _ => dispatch_spoke(core, Window::Compose, channel, payload)
@@ -484,16 +500,7 @@ fn reply_reader<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: 
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            let res = if seed["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
-                core.with_effects(|effects| {
-                    local_archive_read::handle_local_open_email(effects, &core.directory, payload)
-                })
-            } else {
-                core.with_mail_db(|cached| {
-                    db::handle_open_email_with_db(&cached.conn, payload, false)
-                })
-            };
-            core.wrap_result(res)
+            handle_open_email_live(core, Window::Reader, payload, false)
         }
         "mail:readCachedBody" => {
             if !matches_reader_email(&seed, payload, "emailId") {
@@ -715,18 +722,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             );
             core.wrap_result(res)
         }
-        "mail:openEmail" => {
-            let res = if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
-                core.with_effects(|effects| {
-                    local_archive_read::handle_local_open_email(effects, &core.directory, payload)
-                })
-            } else {
-                core.with_mail_db(|cached| {
-                    db::handle_open_email_with_db(&cached.conn, payload, true)
-                })
-            };
-            core.wrap_result(res)
-        }
+        "mail:openEmail" => handle_open_email_live(core, Window::Main, payload, true),
         "mail:readCachedBody" => {
             let res = if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
                 core.with_effects(|effects| {
@@ -1196,6 +1192,194 @@ fn handle_list_from_network<E: PlatformEffects>(core: &LiveCore<E>, payload: &Va
     }
 
     reply
+}
+
+fn handle_open_email_live<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window: Window,
+    payload: &Value,
+    allow_thread: bool,
+) -> Value {
+    let is_local = if window == Window::Reader {
+        core.with_state(|state| {
+            state
+                .reader_seed
+                .as_ref()
+                .and_then(|seed| seed["accountId"].as_str())
+                == Some(LOCAL_ACCOUNT_ID)
+        })
+    } else {
+        payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID)
+    };
+    if is_local {
+        let res = core.with_effects(|effects| {
+            local_archive_read::handle_local_open_email(effects, &core.directory, payload)
+        });
+        return core.wrap_result(res);
+    }
+
+    let initial_res = core
+        .with_mail_db(|cached| db::handle_open_email_with_db(&cached.conn, payload, allow_thread));
+    let Ok(mut cached_resp) = initial_res else {
+        return core.wrap_result(initial_res);
+    };
+
+    let cache_only = payload["cacheOnly"].as_bool() == Some(true);
+    let retry = payload["retry"].as_bool() == Some(true);
+    let body_complete = cached_resp["email"]["bodyComplete"].as_bool() != Some(false);
+    if cache_only || (body_complete && !retry) {
+        return core.wrap_result(Ok(cached_resp));
+    }
+
+    let email_id = cached_resp["email"]["id"].as_str().unwrap_or("").to_owned();
+    let acct_id = cached_resp["email"]["accountId"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let fetch_target = core
+        .with_mail_db(|cached| {
+            Ok(db::email_remote_fetch_target(
+                &cached.conn,
+                &acct_id,
+                &email_id,
+            ))
+        })
+        .ok()
+        .flatten();
+    let Some((target_acct, _is_gmail)) = fetch_target else {
+        return core.wrap_result(Ok(cached_resp));
+    };
+
+    if !morrow_mail_engine::transport::is_online() {
+        let has_preview = !cached_resp["email"]["textBody"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+            || !cached_resp["email"]["htmlBody"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty();
+        if has_preview {
+            if cached_resp["email"]["bodyWarning"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+            {
+                cached_resp["email"]["bodyWarning"] =
+                    json!("Offline: showing downloaded preview only.");
+            }
+            return core.wrap_result(Ok(cached_resp));
+        }
+        return core.wrap_result(Err(super::error_envelope(
+            "offline",
+            "Connect to the internet to download the complete message.",
+        )));
+    }
+
+    const ON_DEMAND_MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
+    let token = core.with_state(|state| state.body_progress.queue(target_acct.clone(), "open", 0));
+    core.with_state(|state| state.body_progress.start(token));
+    let start_snap = build_body_progress_snapshot(core);
+    core.with_session(|session| {
+        let _ = session.broadcast("mail:bodySyncStatus", start_snap);
+    });
+
+    core.close_cached_db();
+    let mut host = CoreSpokeHost::new(core, window);
+    let fetch_res = morrow_mail_engine::transport::fetch_full_email_body(
+        &mut host,
+        &target_acct,
+        &email_id,
+        ON_DEMAND_MAX_BODY_BYTES,
+    );
+
+    let finish_tag = match &fetch_res {
+        Ok(()) => "done",
+        Err(err) => {
+            let code = err["value"]["error"]["code"].as_str().unwrap_or("");
+            match code {
+                "source-limit" => "source-limit",
+                "message_changed" | "email-gone" => "message-changed",
+                "rate_limited" | "rate-limit" => "rate-limit",
+                _ => "download-failed",
+            }
+        }
+    };
+    let now_i64 = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+    core.with_state(|state| {
+        state
+            .body_progress
+            .finish(token, finish_tag, None, now_i64, |_, _, _| false);
+    });
+    let done_snap = build_body_progress_snapshot(core);
+    core.with_session(|session| {
+        let _ = session.broadcast("mail:bodySyncStatus", done_snap);
+    });
+
+    match fetch_res {
+        Ok(()) => {
+            core.close_cached_db();
+            let ids = vec![email_id.clone()];
+            if let Ok(gate) = core.fts_sync_gate.try_lock() {
+                if let Ok(mut rw_db) =
+                    morrow_mail_engine::storage::open_mail_db(Some(&core.directory))
+                {
+                    if db::has_table(&rw_db, "message_fts")
+                        && db::has_table(&rw_db, "message_fts_doc")
+                    {
+                        let _ = fts_sync::index_message_ids(&mut rw_db, &ids);
+                    }
+                }
+                drop(gate);
+            }
+            let updated_res = core.with_mail_db(|cached| {
+                db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
+            });
+            if let Ok(ref resp) = updated_res {
+                let updated_email = resp["email"].clone();
+                core.with_session(|session| {
+                    let _ = session.broadcast(
+                        "mail:bodyUpdated",
+                        json!({
+                            "emailId": email_id,
+                            "accountId": target_acct,
+                            "bodyComplete": updated_email["bodyComplete"],
+                            "hasBody": updated_email["hasBody"],
+                            "email": updated_email,
+                        }),
+                    );
+                });
+            }
+            core.notify_event_wake();
+            core.wrap_result(updated_res)
+        }
+        Err(err) => {
+            core.notify_event_wake();
+            let err_msg = err["value"]["error"]["message"]
+                .as_str()
+                .unwrap_or("Full message download failed.")
+                .to_owned();
+            let err_code = err["value"]["error"]["code"].as_str().unwrap_or("");
+            let has_preview = !cached_resp["email"]["textBody"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+                || !cached_resp["email"]["htmlBody"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty();
+            if has_preview && err_code != "email-gone" && !retry {
+                cached_resp["email"]["bodyWarning"] = json!(err_msg);
+                return core.wrap_result(Ok(cached_resp));
+            }
+            core.with_state(|state| state.live_reads += 1);
+            err
+        }
+    }
 }
 
 pub(super) fn spoke_or<E: PlatformEffects>(
@@ -3553,18 +3737,43 @@ mod transfer_to_local_tests {
                             format!("* {exists} EXISTS\r\n* OK [UIDVALIDITY 55] ok\r\nA002 OK SELECT\r\n")
                                 .as_bytes(),
                         );
-                    } else if cmd.ends_with("UID SEARCH ALL") {
-                        let uids = if shrunk_srv.load(Ordering::SeqCst) {
-                            "2"
+                    } else if cmd.contains("UID SEARCH ") {
+                        let start = cmd
+                            .split("UID SEARCH UID ")
+                            .nth(1)
+                            .and_then(|r| r.split(':').next())
+                            .and_then(|n| n.trim().parse::<i64>().ok())
+                            .unwrap_or(1);
+                        let mut uids = if shrunk_srv.load(Ordering::SeqCst) {
+                            vec![2]
                         } else {
-                            "1 2"
+                            vec![1, 2]
                         };
-                        let _ = s.write_all(
-                            format!("* SEARCH {uids}\r\n{tag} OK SEARCH\r\n").as_bytes(),
-                        );
+                        uids.retain(|&u| u >= start);
+                        let joined = uids
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let search_line = if joined.is_empty() {
+                            "* SEARCH\r\n".to_owned()
+                        } else {
+                            format!("* SEARCH {joined}\r\n")
+                        };
+                        let _ = s.write_all(format!("{search_line}{tag} OK SEARCH\r\n").as_bytes());
                     } else if cmd.contains("UID FETCH ") {
+                        let req_uids: Vec<i64> = cmd
+                            .split("UID FETCH ")
+                            .nth(1)
+                            .and_then(|r| r.split_whitespace().next())
+                            .unwrap_or("")
+                            .split(',')
+                            .filter_map(|p| p.trim().parse::<i64>().ok())
+                            .collect();
                         let mut out = Vec::new();
-                        if !shrunk_srv.load(Ordering::SeqCst) {
+                        if !shrunk_srv.load(Ordering::SeqCst)
+                            && (req_uids.is_empty() || req_uids.contains(&1))
+                        {
                             out.extend_from_slice(
                                 format!(
                                     "* 1 FETCH (UID 1 FLAGS () BODY[HEADER] {{{}}}\r\n",
@@ -3579,19 +3788,22 @@ mod transfer_to_local_tests {
                             out.extend_from_slice(m1_body);
                             out.extend_from_slice(b")\r\n");
                         }
-                        out.extend_from_slice(
-                            format!(
-                                "* 2 FETCH (UID 2 FLAGS (\\Seen) BODY[HEADER] {{{}}}\r\n",
-                                m2_hdr.len()
-                            )
-                            .as_bytes(),
-                        );
-                        out.extend_from_slice(m2_hdr);
-                        out.extend_from_slice(
-                            format!(" BODY[TEXT]<0> {{{}}}\r\n", m2_body.len()).as_bytes(),
-                        );
-                        out.extend_from_slice(m2_body);
-                        out.extend_from_slice(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                        if req_uids.is_empty() || req_uids.contains(&2) {
+                            out.extend_from_slice(
+                                format!(
+                                    "* 2 FETCH (UID 2 FLAGS (\\Seen) BODY[HEADER] {{{}}}\r\n",
+                                    m2_hdr.len()
+                                )
+                                .as_bytes(),
+                            );
+                            out.extend_from_slice(m2_hdr);
+                            out.extend_from_slice(
+                                format!(" BODY[TEXT]<0> {{{}}}\r\n", m2_body.len()).as_bytes(),
+                            );
+                            out.extend_from_slice(m2_body);
+                            out.extend_from_slice(b")\r\n");
+                        }
+                        out.extend_from_slice(format!("{tag} OK FETCH\r\n").as_bytes());
                         let _ = s.write_all(&out);
                     } else if let Some(rest) = cmd.strip_prefix(&format!("{tag} CREATE ")) {
                         let name = rest.trim().trim_matches('"').to_owned();
@@ -5071,9 +5283,49 @@ mod transfer_to_local_tests {
                         let _ = s.write_all(
                             format!("* SEARCH {joined}\r\n{tag} OK UID SEARCH\r\n").as_bytes(),
                         );
-                    } else if upper.starts_with("UID FETCH ") {
-                        let uids = inbox_uids_srv.lock().unwrap().clone();
+                    } else if let Some(after) = upper.strip_prefix("UID SEARCH UID ") {
+                        let start = after
+                            .split(':')
+                            .next()
+                            .and_then(|n| n.trim().parse::<i64>().ok())
+                            .unwrap_or(1);
+                        let uids: Vec<i64> = inbox_uids_srv
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .copied()
+                            .filter(|u| *u >= start)
+                            .collect();
+                        let joined = uids
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let _ = s.write_all(
+                            format!("* SEARCH {joined}\r\n{tag} OK UID SEARCH\r\n").as_bytes(),
+                        );
+                    } else if let Some(after) = upper.strip_prefix("UID FETCH ") {
+                        let req_spec = after.split_whitespace().next().unwrap_or("");
+                        let req_uids: Vec<i64> = req_spec
+                            .split(',')
+                            .filter_map(|p| p.trim().parse::<i64>().ok())
+                            .collect();
+                        let uids: Vec<i64> = inbox_uids_srv
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .copied()
+                            .filter(|u| req_uids.is_empty() || req_uids.contains(u))
+                            .collect();
+                        let flags_only = upper.contains("(UID FLAGS)");
                         for (idx, uid) in uids.iter().enumerate() {
+                            if flags_only {
+                                let _ = s.write_all(
+                                    format!("* {} FETCH (UID {uid} FLAGS ())\r\n", idx + 1)
+                                        .as_bytes(),
+                                );
+                                continue;
+                            }
                             let (from, subj) = match uid {
                                 10 => ("Old Spam <spam@noisy.example>", "Old Before Rule"),
                                 11 | 13 => ("Noisy <spam@noisy.example>", "New Spam"),
@@ -6211,5 +6463,307 @@ mod transfer_to_local_tests {
             out.push(TABLE[((n >> 6) & 63) as usize] as char);
         }
         out
+    }
+
+    #[test]
+    fn w3_s3_open_email_on_demand_body_and_compose_list_from_cache() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-w3s3-body-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"test-cid.apps.googleusercontent.com","client_secret":"test-sec","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token"}}"#,
+        )
+        .unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, auth_kind TEXT, provider TEXT, mail_transport TEXT, created_at INTEGER, auth_error TEXT);
+                 CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, provider_id TEXT, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, uid_cursor INTEGER, synced_at INTEGER, initial_sync_done INTEGER DEFAULT 1, PRIMARY KEY (account_id, path));
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, replied INTEGER, forwarded INTEGER, is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER, disposition_json TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT);
+                 CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+                 INSERT INTO accounts (id, email, label, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, auth_kind, provider, mail_transport, created_at)
+                 VALUES ('im-b', 'im@example.test', 'IMAP', 'im@example.test', 'custom', '127.0.0.1', 143, 0, '127.0.0.1', 587, 0, 'password', 'imap', 'imap', 1000),
+                        ('g-b', 'g@gmail.test', 'Gmail', 'g@gmail.test', 'gmail', '', 0, 0, '', 0, 0, 'oauth2', 'gmail', 'gmail_api', 1000);
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+                    ('im-b', 'INBOX', 'Inbox', 'inbox', 77),
+                    ('im-b', 'Drafts', 'Drafts', 'drafts', 1),
+                    ('g-b', 'INBOX', 'Inbox', 'inbox', 1);
+                 INSERT INTO blobs (id, filename, mime, data) VALUES ('blob-1', 'quote.txt', 'text/plain', X'68656c6c6f');
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, from_address, to_json, date_iso, list_sort_ts, is_draft, has_attachments, attachments_json, text_body, html_body, has_body, body_complete, gmail_id) VALUES
+                    ('m-im', 'im-b', 'INBOX', 7, 77, 't-im', 'IMAP Full Needed', 'Preview', 'a@ex', 'a@ex', '[]', '2026-12-09T01:00:00Z', 100, 0, 1, '[{\"id\":\"p1\",\"filename\":\"quote.txt\",\"size\":5,\"storageUrl\":\"local:blob-1\"}]', 'Preview', NULL, 1, 0, NULL),
+                    ('m-big', 'im-b', 'INBOX', 8, 77, 't-big', 'Too Big', 'Preview big', 'a@ex', 'a@ex', '[]', '2026-12-09T01:05:00Z', 200, 0, 0, '[]', 'Preview big', NULL, 1, 0, NULL),
+                    ('m-gm', 'g-b', 'INBOX', 0, 1, 't-gm', 'Gmail Full Needed', 'Snippet', 'b@ex', 'b@ex', '[]', '2026-12-09T02:00:00Z', 300, 0, 0, '[]', 'Snippet', NULL, 1, 0, 'g-body-1');",
+            )
+            .unwrap();
+        }
+        // Create FTS tables via fts_sync so on-demand openEmail indexes full body into FTS automatically.
+        {
+            let mut rw = Connection::open(&db_path).unwrap();
+            let _ = super::fts_sync::index_message_ids(&mut rw, &["m-im".to_owned()]);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_imap = Arc::clone(&stop);
+        let imap_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK imap-body\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 2 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH 7 ") {
+                        let raw = b"From: a@ex\r\nSubject: IMAP Full Needed\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>FullIMAPNeedle hello</p>";
+                        let mut out = format!(
+                            "* 1 FETCH (UID 7 FLAGS () RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                            raw.len(),
+                            raw.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(raw);
+                        out.extend_from_slice(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                        let _ = s.write_all(&out);
+                    } else if upper.starts_with("UID FETCH 8 ") {
+                        let _ = s.write_all(format!("* 2 FETCH (UID 8 FLAGS () RFC822.SIZE 4000000)\r\n{tag} OK FETCH\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stop_gm = Arc::clone(&stop);
+        let gm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        gm_listener.set_nonblocking(true).unwrap();
+        let gm_port = gm_listener.local_addr().unwrap().port();
+        let gm_srv = std::thread::spawn(move || {
+            while !stop_gm.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = gm_listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let html_b64 = base64_url_encode(b"<div>FullGmailNeedle</div>");
+                let body = json!({
+                    "id": "g-body-1",
+                    "threadId": "t-gm",
+                    "labelIds": ["INBOX"],
+                    "payload": {
+                        "mimeType": "text/html",
+                        "body": { "data": html_b64 },
+                        "headers": [{ "name": "Subject", "value": "Gmail Full Needed" }]
+                    }
+                })
+                .to_string();
+                let _ = s.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        .as_bytes(),
+                );
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "imapPort": imap_port, "gmailPort": gm_port, "nowMs": 1_765_200_000_000_i64 })
+                .to_string(),
+        );
+        let mut effects = TestEffects::new();
+        effects.write_secret("im-b", "pw").unwrap();
+        effects
+            .write_secret(
+                "g-b",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "accessToken": "at-gb",
+                    "refreshToken": "rt-gb",
+                    "expiresAtMs": 9_999_999_999_999_i64,
+                    "googleClientId": "test-cid.apps.googleusercontent.com",
+                    "grantedScopes": "https://www.googleapis.com/auth/gmail.modify https://mail.google.com/"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+        );
+        for ev_ch in ["mail:bodySyncStatus", "mail:bodyUpdated"] {
+            let sub = core.reply(
+                Window::Main,
+                &json!({ "operation": "subscribe", "channel": ev_ch }),
+            );
+            assert!(sub["value"]["subscriptionId"].is_u64(), "{sub}");
+        }
+
+        // 1. cacheOnly=true returns preview with bodyWarning without hitting network
+        let cached_only = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-b", "emailId": "m-im", "cacheOnly": true } }),
+        );
+        assert_eq!(cached_only["value"]["data"]["email"]["bodyComplete"], false);
+        assert!(!cached_only["value"]["data"]["email"]["bodyWarning"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+
+        // 2. Live IMAP openEmail fetches full body, broadcasts mail:bodyUpdated & mail:bodySyncStatus, updates FTS
+        let im_full = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-b", "emailId": "m-im" } }),
+        );
+        assert_eq!(im_full["value"]["success"], true, "{im_full}");
+        assert_eq!(im_full["value"]["data"]["email"]["bodyComplete"], true);
+        assert!(im_full["value"]["data"]["email"]["htmlBody"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FullIMAPNeedle"));
+        let events = im_full["events"].as_array().expect("body sync events");
+        assert!(events.iter().any(|e| e["channel"] == "mail:bodySyncStatus"));
+        assert!(events
+            .iter()
+            .any(|e| e["channel"] == "mail:bodyUpdated" && e["payload"]["emailId"] == "m-im"));
+        let search_hit = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "im-b", "query": "FullIMAPNeedle" } }),
+        );
+        assert_eq!(search_hit["value"]["data"].as_array().unwrap().len(), 1);
+
+        // 3. Live Gmail openEmail fetches ?format=full body and sets bodyComplete=true
+        let gm_full = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "g-b", "emailId": "m-gm" } }),
+        );
+        assert_eq!(gm_full["value"]["success"], true, "{gm_full}");
+        assert_eq!(
+            gm_full["value"]["data"]["email"]["bodyComplete"], true,
+            "{gm_full}"
+        );
+        assert!(gm_full["value"]["data"]["email"]["htmlBody"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FullGmailNeedle"));
+
+        // 4. Over-3MiB message returns cached preview + size warning without marking complete
+        let big_res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-b", "emailId": "m-big" } }),
+        );
+        assert_eq!(big_res["value"]["success"], true, "{big_res}");
+        assert_eq!(big_res["value"]["data"]["email"]["bodyComplete"], false);
+        assert!(big_res["value"]["data"]["email"]["bodyWarning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("3 MiB"));
+
+        // 5. Window::Compose mail:listFromCache rejects missing review/strictLocal and allows valid inboxAttachmentReview
+        let bad_compose_list = core.reply(
+            Window::Compose,
+            &json!({ "channel": "mail:listFromCache", "payload": { "accountId": "im-b", "folderId": "INBOX", "limit": 20, "offset": 0 } }),
+        );
+        assert_eq!(bad_compose_list["value"]["success"], false);
+        assert_eq!(
+            bad_compose_list["value"]["error"]["code"],
+            "inbox_attachment"
+        );
+
+        let draft_saved = core.reply(
+            Window::Compose,
+            &json!({
+                "channel": "mail:upsertDraft",
+                "payload": {
+                    "accountId": "im-b",
+                    "fromAddress": "im@example.test",
+                    "to": ["to@example.invalid"],
+                    "subject": "Draft",
+                    "body": "<p>Hi</p>"
+                }
+            }),
+        );
+        assert_eq!(draft_saved["value"]["success"], true, "{draft_saved}");
+        let draft_id = draft_saved["value"]["data"]["draftId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let draft_rev = draft_saved["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let review = json!({
+            "id": "11111111-2222-4333-8444-555555555555",
+            "draftId": draft_id,
+            "accountId": "im-b",
+            "bodyEpoch": 0,
+            "draftRevision": draft_rev,
+            "recipients": ["to@example.invalid", "", ""],
+        });
+        let ok_compose_list = core.reply(
+            Window::Compose,
+            &json!({ "channel": "mail:listFromCache", "payload": { "strictLocal": true, "inboxAttachmentReview": review, "cursor": null } }),
+        );
+        assert_eq!(
+            ok_compose_list["value"]["success"], true,
+            "{ok_compose_list}"
+        );
+        assert_eq!(
+            ok_compose_list["value"]["data"]["sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
+        gm_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
