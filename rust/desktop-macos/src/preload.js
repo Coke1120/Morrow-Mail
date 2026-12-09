@@ -42,6 +42,16 @@ function request(operation, channel, args = []) {
   return bridge.postMessage(body).catch(error => { throw new Error(String(error.message ?? error)); });
 }
 
+if (typeof document !== "undefined") {
+  // Prevent <input type="file"> cancel events from bubbling to ancestor <dialog> elements.
+  document.addEventListener("cancel", event => {
+    const target = event.target;
+    if (target && target.tagName === "INPUT" && target.type === "file") {
+      event.stopPropagation();
+    }
+  }, true);
+}
+
 if (location.href === receiptEntry) {
   Object.defineProperty(window, "receiptPdf", {
     value: Object.freeze({
@@ -214,4 +224,14 @@ if (location.href === receiptEntry) {
       on: subscribe,
     }),
   });
+
+  if (location.href === mainEntry + "?role=reader" || location.href === mainEntry + "?role=translate") {
+    Object.defineProperty(window, "close", {
+      configurable: true,
+      writable: true,
+      value: () => {
+        request("invoke", "host:closeSecondaryWindow").catch(() => {});
+      },
+    });
+  }
 }
