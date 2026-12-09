@@ -80,8 +80,10 @@ function installWebkitDialogModalShim(win = typeof window !== "undefined" ? wind
     if (dialog.style && typeof dialog.style.removeProperty === "function") dialog.style.removeProperty("--wk-modal-z");
     if (entry.prevAriaModal === null) dialog.removeAttribute("aria-modal");
     else dialog.setAttribute("aria-modal", entry.prevAriaModal);
-    const nextTop = modalStack[modalStack.length - 1];
-    if (nextTop) applyOutsideInert(nextTop.dialog, nextTop.hiddenNodes);
+    if (isTop) {
+      const nextTop = modalStack[modalStack.length - 1];
+      if (nextTop) applyOutsideInert(nextTop.dialog, nextTop.hiddenNodes);
+    }
     touchAxTree();
     if (isTop && entry.prevFocus && entry.prevFocus.isConnected && !entry.prevFocus.closest?.("[inert],[hidden]")) {
       try { entry.prevFocus.focus({ preventScroll: true }); } catch {}
@@ -9375,7 +9377,7 @@ async function saveSupportLog() {
   }
   try {
     const result = await call("host:getDebugLog", { action: "export", filename: "morrow-debug-log.txt", content });
-    if (result && result.canceled) {
+    if (result && (result.cancelled || result.canceled)) {
       if (status) status.textContent = "Export cancelled.";
       return;
     }

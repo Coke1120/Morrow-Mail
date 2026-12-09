@@ -229,7 +229,7 @@
       const command = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       const key = event.key.toLowerCase();
       if (mac
-        ? (command && !event.shiftKey && key === "f")
+        ? (command && !event.shiftKey && (key === "f" || (event.altKey && (event.code === "KeyF" || key === "ƒ"))))
         : (command && !event.altKey && !event.shiftKey && (key === "f" || key === "h"))) {
         event.preventDefault();
         event.stopPropagation();

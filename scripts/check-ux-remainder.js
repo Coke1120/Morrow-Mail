@@ -518,12 +518,13 @@ async function runW23Checks() {
   {
     const logCalls = [];
     const w3Fixture = bootDom({
-      role: 'compose',
+      role: 'main',
       url: 'https://fixture.invalid/?role=compose',
       invoke: async (channel, payload) => {
         logCalls.push({ channel, payload });
         if (channel === 'host:getDebugLog' && payload?.action === 'export') {
-          if (payload.content?.includes('__CANCEL__')) return { success: true, data: { canceled: true } };
+          if (payload.content?.includes('__CANCELED__')) return { success: true, data: { canceled: true } };
+          if (payload.content?.includes('__CANCEL__')) return { success: true, data: { saved: false, cancelled: true } };
           if (payload.content?.includes('__FAIL__')) return { error: 'Export unavailable' };
           return { success: true, data: { saved: true, path: '/tmp/morrow-debug-log.txt' } };
         }
@@ -540,6 +541,24 @@ async function runW23Checks() {
     try {
       const win = w3Fixture.window;
       const doc = w3Fixture.document;
+      if (!win.CSS || !win.CSS.highlights) {
+        const hl = new Map();
+        win.CSS = { highlights: { set: (k, v) => hl.set(k, v), get: k => hl.get(k), delete: k => hl.delete(k), has: k => hl.has(k), clear: () => hl.clear() } };
+      }
+      if (typeof win.matchMedia !== 'function') {
+        win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      }
+      if (!win.morrowMotion) {
+        w3Fixture.run(fs.readFileSync(path.join(root, 'motion.bundle.js'), 'utf8'));
+      }
+      const composeEditor = doc.getElementById('compose-editor');
+      if (composeEditor && composeEditor.isContentEditable === undefined) {
+        Object.defineProperty(composeEditor, 'isContentEditable', {
+          configurable: true,
+          get() { return this.getAttribute('contenteditable') === 'true'; },
+        });
+      }
+      w3Fixture.run('wire()');
 
       // 1. WebKit dialog.showModal() AX shim (non-body inert, nested stack, Escape cancel, JSDOM unaffected)
       assert.equal(Boolean(win.HTMLDialogElement.prototype.__morrowWkModalShim), false);
@@ -549,7 +568,6 @@ async function runW23Checks() {
           this.id = id;
           this.tagName = 'DIALOG';
           this.open = false;
-          this.inert = false;
           this.hidden = false;
           this.tabIndex = 0;
           this.dataset = {};
@@ -563,6 +581,8 @@ async function runW23Checks() {
           this.isConnected = true;
           this.classList = { contains: () => false };
         }
+        get inert() { return this.attrs.has('inert'); }
+        set inert(v) { if (v) this.attrs.set('inert', ''); else this.attrs.delete('inert'); }
         hasAttribute(k) { return this.attrs.has(k); }
         getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
         setAttribute(k, v) { this.attrs.set(k, String(v)); }
@@ -594,8 +614,9 @@ async function runW23Checks() {
       };
       const mkEl = (tag) => ({
         tagName: tag,
-        inert: false,
         attrs: new Map(),
+        get inert() { return this.attrs.has('inert'); },
+        set inert(v) { if (v) this.attrs.set('inert', ''); else this.attrs.delete('inert'); },
         children: [],
         parentElement: null,
         style: {},
@@ -663,9 +684,29 @@ async function runW23Checks() {
       assert.equal(mockWorkspace.inert, false);
       assert.equal(mockBody.children.filter((c) => c.className === 'wk-dialog-backdrop').length, 0);
 
+      // Non-top close (open dlgA -> open dlgB -> close dlgA -> close dlgB) must not overwrite nextTop.hiddenNodes and lock UI
+      dlgA.showModal();
+      dlgB.showModal();
+      assert.equal(mockWorkspace.inert, true);
+      assert.equal(mockWorkspace.getAttribute('aria-hidden'), 'true');
+      dlgA.close();
+      assert.equal(dlgA.open, false);
+      assert.equal(dlgB.open, true);
+      assert.equal(mockWorkspace.inert, true);
+      assert.equal(mockWorkspace.getAttribute('aria-hidden'), 'true');
+      dlgB.close();
+      assert.equal(dlgB.open, false);
+      assert.equal(mockWorkspace.inert, false);
+      assert.equal(mockWorkspace.getAttribute('aria-hidden'), null);
+      assert.equal(dlgA.inert, false);
+      assert.equal(dlgA.getAttribute('aria-hidden'), null);
+      assert.equal(mockBody.children.filter((c) => c.className === 'wk-dialog-backdrop').length, 0);
+
       // 2. afterPaint timer fallback when rAF is throttled & motion-ui document.hidden
       w3Fixture.run('requestAnimationFrame = () => {}');
-      await w3Fixture.run('new Promise(resolve => afterPaint(resolve))');
+      const afterPaintDone = w3Fixture.run('new Promise(resolve => afterPaint(resolve))');
+      await w3Fixture.flushTimers(64);
+      await afterPaintDone;
       Object.defineProperty(doc, 'hidden', { configurable: true, get: () => true });
       const card = doc.createElement('div');
       w3Fixture.window.morrowMotion.prepare(card);
@@ -705,25 +746,34 @@ async function runW23Checks() {
         state.composeInitializing = false;
         state.composePending = false;
         state.composeIdentityError = false;
-        morrowMailTemplates?.sync?.();
+        morrowMailTemplates?.syncComposeButton?.();
       `);
       assert.equal(doc.getElementById('compose-template-open').hidden, false, 'Save draft on new compose keeps Use template visible');
       assert.equal(doc.getElementById('compose-template-open').disabled, false, 'Save draft on new compose keeps Use template enabled');
-      w3Fixture.run('state.composeMeta.ordinaryDraftResume = true; morrowMailTemplates?.sync?.();');
+      w3Fixture.run('state.composeMeta.ordinaryDraftResume = true; morrowMailTemplates?.syncComposeButton?.();');
       assert.equal(doc.getElementById('compose-template-open').hidden, true, 'Resumed ordinary draft hides Use template');
-      w3Fixture.run('state.composeMeta.ordinaryDraftResume = false; morrowMailTemplates?.sync?.();');
+      w3Fixture.run('state.composeMeta.ordinaryDraftResume = false; morrowMailTemplates?.syncComposeButton?.();');
 
-      // macOS Cmd+H passes through while Cmd+Opt+F opens Find & Replace; Windows Ctrl+H opens Find & Replace
+      // macOS Cmd+H passes through, Cmd+F opens Find without Replace, while real Cmd+Opt+F (key: 'ƒ', code: 'KeyF') opens Find & Replace; Windows Ctrl+H opens Find & Replace
       const findPanel = doc.getElementById('compose-find-panel');
+      const findReplaceRow = doc.getElementById('compose-find-replace-row');
       findPanel.hidden = true;
       Object.defineProperty(win.navigator, 'platform', { configurable: true, get: () => 'MacIntel' });
       const macHideEv = new win.KeyboardEvent('keydown', { key: 'h', metaKey: true, cancelable: true, bubbles: true });
       doc.getElementById('compose').dispatchEvent(macHideEv);
       assert.equal(macHideEv.defaultPrevented, false, 'macOS Cmd+H stays unbound for native Hide');
-      const macReplEv = new win.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, altKey: true, cancelable: true, bubbles: true });
+      const macFindEv = new win.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, cancelable: true, bubbles: true });
+      doc.getElementById('compose').dispatchEvent(macFindEv);
+      assert.equal(macFindEv.defaultPrevented, true);
+      assert.equal(findPanel.hidden, false);
+      assert.equal(findReplaceRow.hidden, true);
+      doc.getElementById('compose-find-close').click();
+      assert.equal(findPanel.hidden, true);
+      const macReplEv = new win.KeyboardEvent('keydown', { key: 'ƒ', code: 'KeyF', metaKey: true, altKey: true, cancelable: true, bubbles: true });
       doc.getElementById('compose').dispatchEvent(macReplEv);
       assert.equal(macReplEv.defaultPrevented, true);
       assert.equal(findPanel.hidden, false);
+      assert.equal(findReplaceRow.hidden, false);
       assert.equal(w3Fixture.run('shortcutCatalog("MacIntel").find(r => /Find and replace/.test(r.action)).keys'), '⌘⌥F');
       assert.equal(w3Fixture.run('shortcutCatalog("Win32").find(r => /Find and replace/.test(r.action)).keys'), 'Ctrl+H');
 
@@ -743,6 +793,7 @@ async function runW23Checks() {
       w3Fixture.run('applyLayoutPanes(state.prefs.layout);');
       assert.equal(doc.documentElement.style.getPropertyValue('--list'), '360px');
 
+      w3Fixture.run('openMailColumnMenu({ preventDefault(){}, stopPropagation(){} })');
       const colMenu = doc.getElementById('mail-column-menu');
       colMenu.hidden = false;
       win.dispatchEvent(new win.Event('blur'));
@@ -761,6 +812,9 @@ async function runW23Checks() {
       await w3Fixture.run('saveSupportLog()');
       assert.equal(doc.getElementById('support-copy-status').textContent, 'Saved debug log.');
       doc.getElementById('support-preview').value = '__CANCEL__';
+      await w3Fixture.run('saveSupportLog()');
+      assert.equal(doc.getElementById('support-copy-status').textContent, 'Export cancelled.');
+      doc.getElementById('support-preview').value = '__CANCELED__';
       await w3Fixture.run('saveSupportLog()');
       assert.equal(doc.getElementById('support-copy-status').textContent, 'Export cancelled.');
       doc.getElementById('support-preview').value = '__FAIL__';
