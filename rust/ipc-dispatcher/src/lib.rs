@@ -6,6 +6,7 @@
 pub mod dedicated;
 pub mod domain;
 pub mod event_bus;
+pub mod recipients;
 pub mod session;
 pub mod spoke;
 
@@ -14,52 +15,63 @@ pub const LARGE_MAX_PAYLOAD_BYTES: usize = 32_000_000;
 
 /// Returns the maximum admitted bridge JSON payload size in bytes for `channel`.
 pub fn max_payload_bytes(channel: &str) -> usize {
+    let Ok(invoke) = InvokeChannel::try_from(channel) else {
+        return DEFAULT_MAX_PAYLOAD_BYTES;
+    };
+    use InvokeChannel::*;
     if matches!(
-        channel,
-        "compose:open"
-            | "compose:setTitle"
-            | "compose:translateSelection"
-            | "translate:open"
-            | "translate:report"
-            | "mail:translateStart"
-            | "mail:prepareSummary"
-            | "mail:summarizeEmail"
-            | "mail:prepareDraft"
-            | "mail:prepareForward"
-            | "mail:dsnRedraft"
-            | "mail:upsertDraft"
-            | "mail:saveTemplate"
-            | "mail:upsertSignature"
-            | "mail:scheduleSend"
-            | "mail:editScheduled"
-            | "mail:send"
-            | "mail:uploadAttachment"
-            | "mail:previewAttachedMessage"
-            | "mail:downloadAttachmentsZip"
-            | "mail:transferToLocal"
-            | "mail:exportLocalMessage"
-            | "mail:exportLocalMbox"
-            | "mail:saveInboxRule"
-            | "mail:vacationPut"
-            | "mail-list:copyAsTable"
-            | "aiDraftWrite:start"
-            | "aiDraftWrite:replySuggestions"
-            | "host:aiSaveConfig"
-            | "host:aiTest"
-            | "emailBrain:saveCustomSkill"
-            | "emailBrain:saveRules"
-            | "emailBrain:saveCategories"
-            | "emailBrain:runSkill"
-            | "nativeAgent:sendChat"
-            | "nativeAgent:saveMemory"
-            | "nativeAgent:triage"
-            | "timeline:generate"
-            | "timeline:export"
-            | "calendar:createEvent"
-            | "calendar:updateEvent"
-            | "bot:draftComposeSeed"
-            | "bot:setupText"
-            | "receipt-pdf:prepare"
+        invoke,
+        ComposeOpen
+            | ComposeSetTitle
+            | ComposeTranslateSelection
+            | TranslateOpen
+            | TranslateReport
+            | MailTranslateStart
+            | MailPrepareSummary
+            | MailSummarizeEmail
+            | MailPrepareDraft
+            | MailPrepareForward
+            | MailDsnRedraft
+            | MailUpsertDraft
+            | MailSaveTemplate
+            | MailUpsertSignature
+            | MailScheduleSend
+            | MailEditScheduled
+            | MailSend
+            | MailUploadAttachment
+            | MailPreviewAttachedMessage
+            | MailDownloadAttachmentsZip
+            | MailTransferToLocal
+            | MailExportLocalMessage
+            | MailExportLocalMbox
+            | MailSaveInboxRule
+            | MailVacationPut
+            | MailListCopyAsTable
+            | MailMarkReadBatch
+            | MailToggleStarBatch
+            | MailArchiveBatch
+            | MailDeleteBatch
+            | MailImportGoogleOauth
+            | AiDraftWriteStart
+            | AiDraftWriteReplySuggestions
+            | HostAiSaveConfig
+            | HostAiTest
+            | EmailBrainSaveCustomSkill
+            | EmailBrainAddWritingRule
+            | EmailBrainSetWritingRule
+            | EmailBrainSaveCategories
+            | EmailBrainAddCategoryViaPrompt
+            | EmailBrainRunSkill
+            | NativeAgentChat
+            | NativeAgentMemorySet
+            | NativeAgentTriage
+            | TimelineGenerate
+            | TimelineExport
+            | CalendarCreateEvent
+            | CalendarUpdateEvent
+            | BotDraftComposeSeed
+            | BotSetupText
+            | ReaderPrivateChecklist
     ) {
         LARGE_MAX_PAYLOAD_BYTES
     } else {
@@ -316,22 +328,34 @@ mod tests {
 
     #[test]
     fn max_payload_bytes_unlocks_large_channels_without_opening_small_channels() {
-        assert_eq!(max_payload_bytes("compose:open"), LARGE_MAX_PAYLOAD_BYTES);
-        assert_eq!(
-            max_payload_bytes("mail:upsertDraft"),
-            LARGE_MAX_PAYLOAD_BYTES
-        );
-        assert_eq!(
-            max_payload_bytes("mail-list:copyAsTable"),
-            LARGE_MAX_PAYLOAD_BYTES
-        );
-        assert_eq!(
-            max_payload_bytes("mail:listAccounts"),
-            DEFAULT_MAX_PAYLOAD_BYTES
-        );
-        assert_eq!(
-            max_payload_bytes("receipt-pdf:save"),
-            DEFAULT_MAX_PAYLOAD_BYTES
-        );
+        for ch in [
+            "compose:open",
+            "mail:upsertDraft",
+            "mail-list:copyAsTable",
+            "nativeAgent:chat",
+            "nativeAgent:memorySet",
+            "emailBrain:addWritingRule",
+            "emailBrain:setWritingRule",
+            "emailBrain:addCategoryViaPrompt",
+            "mail:markReadBatch",
+            "mail:toggleStarBatch",
+            "mail:archiveBatch",
+            "mail:deleteBatch",
+            "mail:importGoogleOauth",
+            "reader:privateChecklist",
+        ] {
+            assert_eq!(max_payload_bytes(ch), LARGE_MAX_PAYLOAD_BYTES, "{ch}");
+        }
+        for ch in [
+            "mail:listAccounts",
+            "receipt-pdf:save",
+            "nativeAgent:sendChat",
+            "nativeAgent:saveMemory",
+            "emailBrain:saveRules",
+            "receipt-pdf:prepare",
+            "unknown:channel",
+        ] {
+            assert_eq!(max_payload_bytes(ch), DEFAULT_MAX_PAYLOAD_BYTES, "{ch}");
+        }
     }
 }
