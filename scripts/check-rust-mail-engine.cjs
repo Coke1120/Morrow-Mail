@@ -105,6 +105,11 @@ async function main() {
   ], { encoding: "utf8" });
   if (ipcTests.error) throw ipcTests.error;
   assert.equal(ipcTests.status, 0, ipcTests.stderr || ipcTests.stdout);
+  const transportTests = spawnCargo([
+    "test", "--locked", "--manifest-path", manifest, "--lib", "transport::tests",
+  ], { encoding: "utf8" });
+  if (transportTests.error) throw transportTests.error;
+  assert.equal(transportTests.status, 0, transportTests.stderr || transportTests.stdout);
   const ipcSource = readFileSync(path.join(__dirname, "../rust/mail-engine/src/ipc.rs"), "utf8");
   for (const ch of [
     "mail:discoverMail", "mail:connectImapSmtp", "mail:addAccount", "mail:migrateGmail",

@@ -963,6 +963,22 @@ fn dispatch_spoke<E: PlatformEffects>(
             host.core.with_state(|state| state.live_reads += 1);
         }
         res
+    } else if window == Window::Main && channel == "mail:listFromNetwork" {
+        let res = morrow_mail_engine::transport::list_from_network_with_imap_rule_planner(
+            &mut host,
+            payload,
+            Some(plan_imap_rules_json),
+        );
+        host.core.with_state(|state| state.live_reads += 1);
+        Some(res)
+    } else if matches!(window, Window::Main | Window::Reader)
+        && channel == "mail:modifyMessageLabels"
+    {
+        dispatch_modify_message_labels_live(&mut host, window, payload)
+    } else if matches!(window, Window::Main | Window::Reader)
+        && matches!(channel, "mail:moveToFolder" | "mail:undoRemoval")
+    {
+        dispatch_move_or_undo_live(&mut host, channel, payload)
     } else if window == Window::Main
         && (channel == "mail:moveFolder" || route_folder_mgmt_to_engine)
     {
@@ -1011,6 +1027,198 @@ pub(super) fn dispatch_spoke_with<E: PlatformEffects>(
         }
     }
     None
+}
+
+fn plan_imap_rules_json(rules: &Value, messages: &Value) -> Value {
+    serde_json::to_value(morrow_mail_rules::imap::plan_imap(rules, messages))
+        .unwrap_or_else(|_| Value::Array(Vec::new()))
+}
+
+fn check_reader_email_scope(host: &dyn SpokeHost, payload: &Value) -> Option<Value> {
+    let Some(seed) = host.reader_seed() else {
+        return Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Reader window is not bound.",
+        ))));
+    };
+    let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+    let req_msg = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
+    if seed_acc.is_empty() || seed_msg.is_empty() || req_msg != seed_msg {
+        return Some(domain::wrap_live_result(Err(domain::error_envelope(
+            "invalid",
+            "Action does not belong to this reader.",
+        ))));
+    }
+    if let Some(req_acc) = payload.get("accountId").and_then(Value::as_str) {
+        if req_acc != seed_acc {
+            return Some(domain::wrap_live_result(Err(domain::error_envelope(
+                "invalid",
+                "Action does not belong to this reader.",
+            ))));
+        }
+    }
+    None
+}
+
+fn dispatch_modify_message_labels_live<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    window: Window,
+    payload: &Value,
+) -> Option<Value> {
+    if window == Window::Reader {
+        if let Some(err) = check_reader_email_scope(host, payload) {
+            return Some(err);
+        }
+    }
+    match morrow_mail_engine::transport::prepare_gmail_organize_secret(host, payload) {
+        Err(err_reply) => {
+            host.core.with_state(|state| state.live_reads += 1);
+            Some(err_reply)
+        }
+        Ok(Some(verified_secret_json)) => {
+            let profile_dir = host.core.directory.clone();
+            let mut emitted = Vec::<(String, Value)>::new();
+            let result = {
+                let read_secret = |key: &str| -> Result<Option<String>, String> {
+                    if key.ends_with(":organize") {
+                        Ok(Some(verified_secret_json.clone()))
+                    } else {
+                        host.read_secret(key)
+                    }
+                };
+                let mut emit = |ev_ch: &str, ev_pl: Value| {
+                    emitted.push((ev_ch.to_string(), ev_pl));
+                };
+                morrow_mailbox_transfer::ops::handle_modify_message_labels(
+                    &profile_dir,
+                    payload,
+                    &read_secret,
+                    &mut emit,
+                )
+            };
+            for (ev_ch, ev_pl) in emitted {
+                host.emit_event(&ev_ch, ev_pl);
+            }
+            host.core.with_state(|state| state.live_reads += 1);
+            Some(domain::wrap_live_result(result.map_err(
+                |morrow_mailbox_transfer::ops::OpError { code, message }| {
+                    domain::error_envelope(code, &message)
+                },
+            )))
+        }
+        Ok(None) => {
+            let res = morrow_mailbox_transfer::ipc::dispatch(host, "mail:modifyMessageLabels", payload);
+            if res.is_some() {
+                host.core.with_state(|state| state.live_reads += 1);
+            }
+            res
+        }
+    }
+}
+
+fn dispatch_move_or_undo_live<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    channel: &str,
+    payload: &Value,
+) -> Option<Value> {
+    let mut reply = morrow_mailbox_state::ipc::dispatch(host, channel, payload)?;
+    host.core.with_state(|state| state.live_reads += 1);
+    if reply["value"]["success"] != true {
+        return Some(reply);
+    }
+    let pending = reply["value"]["data"]["pending"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if pending.is_empty() {
+        return Some(reply);
+    }
+
+    let profile_dir = host.core.directory.clone();
+    let mut remaining_pending = Vec::new();
+    let mut outcomes = reply["value"]["data"]["outcomes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut op_ids: Vec<Value> = reply["value"]["data"]["opIds"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    for item in pending {
+        let action_id = item
+            .get("actionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let move_info = if action_id.is_empty() {
+            None
+        } else {
+            morrow_mailbox_state::actions::read_accepted_imap_move_info(&profile_dir, &action_id)
+                .ok()
+                .flatten()
+        };
+        let Some(info) = move_info else {
+            remaining_pending.push(item);
+            continue;
+        };
+
+        let imap_res = morrow_mail_engine::transport::move_imap_message(
+            host,
+            &info.account_id,
+            &info.src_folder,
+            &info.dest_folder,
+            info.uid,
+            info.uid_validity,
+        );
+        let settlement = match imap_res {
+            morrow_mail_engine::transport::ImapMoveOutcome::Moved {
+                new_uid,
+                new_uid_validity,
+            } => morrow_mailbox_state::actions::ImapMoveSettlementKind::Completed {
+                new_uid,
+                new_uid_validity,
+            },
+            morrow_mail_engine::transport::ImapMoveOutcome::NotMoved { message, .. } => {
+                morrow_mailbox_state::actions::ImapMoveSettlementKind::Failed { error: message }
+            }
+            morrow_mail_engine::transport::ImapMoveOutcome::Unknown { message } => {
+                morrow_mailbox_state::actions::ImapMoveSettlementKind::Unknown { error: message }
+            }
+        };
+
+        let mut emitted = Vec::<(String, Value)>::new();
+        let settled = morrow_mailbox_state::actions::settle_imap_move_action(
+            &profile_dir,
+            &info.action_id,
+            settlement,
+            &mut |ev_ch, ev_pl| emitted.push((ev_ch.to_owned(), ev_pl)),
+        );
+        for (ev_ch, ev_pl) in emitted {
+            host.emit_event(&ev_ch, ev_pl);
+        }
+        match settled {
+            Ok(outcome_val) => {
+                if outcome_val["status"] == "completed" {
+                    if let Some(op_id) = outcome_val.get("opId").and_then(Value::as_str) {
+                        op_ids.push(json!(op_id));
+                    }
+                }
+                outcomes.push(outcome_val);
+            }
+            Err(_) => {
+                remaining_pending.push(item);
+            }
+        }
+    }
+
+    if let Some(data_obj) = reply["value"]["data"].as_object_mut() {
+        data_obj.insert("pending".to_owned(), Value::Array(remaining_pending));
+        data_obj.insert("outcomes".to_owned(), Value::Array(outcomes));
+        data_obj.insert("opIds".to_owned(), Value::Array(op_ids));
+    }
+    Some(reply)
 }
 
 fn handle_reader_open<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
@@ -3083,6 +3291,889 @@ mod transfer_to_local_tests {
         dst_srv.join().unwrap();
         tok_srv.join().unwrap();
         g_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_core_gmail_mark_spam_refreshes_token_sec07_creates_spam_and_restores_with_fts() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-live-gmail-spam-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-gspam', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, replied INTEGER, forwarded INTEGER, is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER);
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO accounts VALUES
+               ('g-spam','spam@gmail.com','spam@gmail.com','gmail','imap.gmail.com',993,1,'smtp.gmail.com',465,1,'/',NULL,1700000000,'G',NULL,'oauth2','gmail_api',1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total) VALUES
+               ('g-spam','INBOX','Inbox','inbox','INBOX',1,1,1),
+               ('g-spam','[Gmail]/All Mail','All Mail','all','__gmail_all__',1,1,1);
+             INSERT INTO gmail_messages VALUES ('g-spam','gm-s1',10,'[\"INBOX\",\"UNREAD\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, snippet, from_addr, from_address, date_iso, list_sort_ts, unread, text_body, gmail_id) VALUES
+               ('g-spam:INBOX:gm-s1','g-spam','INBOX',10,1,'t-s1','<s1@example>','Unwanted Offer','Promo snippet','Cold Lead <promo@cold.example>','promo@cold.example','2026-12-08T00:00:00Z',1000,1,'Promo body','gm-s1'),
+               ('g-spam:all:gm-s1','g-spam','[Gmail]/All Mail',10,1,'t-s1','<s1@example>','Unwanted Offer','Promo snippet','Cold Lead <promo@cold.example>','promo@cold.example','2026-12-08T00:00:00Z',1000,1,'Promo body','gm-s1');
+             INSERT INTO message_fts_doc VALUES ('g-spam:INBOX:gm-s1','Unwanted Offer','Cold Lead <promo@cold.example>','Promo body');
+             INSERT INTO message_fts VALUES ('unwanted','g-spam:INBOX:gm-s1','subject');",
+        )
+        .unwrap();
+        drop(db);
+
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-spam.apps.googleusercontent.com", "client_secret": "sec-spam" } }).to_string(),
+        );
+
+        let tok_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tok_calls_srv = Arc::clone(&tok_calls);
+        let tok_stop = Arc::new(AtomicBool::new(false));
+        let tok_stop_srv = Arc::clone(&tok_stop);
+        let tok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tok_port = tok_listener.local_addr().unwrap().port();
+        tok_listener.set_nonblocking(true).unwrap();
+        let tok_srv = std::thread::spawn(move || {
+            while !tok_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = tok_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if clen > 0 {
+                    let mut body = vec![0u8; clen];
+                    let _ = reader.read_exact(&mut body);
+                }
+                tok_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = json!({ "access_token": "fresh-gspam-tok", "expires_in": 3600 }).to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let g_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g_calls_srv = Arc::clone(&g_calls);
+        let g_stop = Arc::new(AtomicBool::new(false));
+        let g_stop_srv = Arc::clone(&g_stop);
+        let g_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let g_port = g_listener.local_addr().unwrap().port();
+        g_listener.set_nonblocking(true).unwrap();
+        let g_srv = std::thread::spawn(move || {
+            let mut in_spam = false;
+            while !g_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = g_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    } else if lower.starts_with("authorization:") {
+                        auth_hdr = h.trim().to_owned();
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                g_calls_srv.fetch_add(1, Ordering::SeqCst);
+                if !auth_hdr.contains("Bearer fresh-gspam-tok") {
+                    let err_body = json!({ "error": "unauthorized" }).to_string();
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if v["addLabelIds"].as_array().is_some_and(|a| a.iter().any(|x| x == "SPAM")) {
+                    in_spam = true;
+                } else if v["removeLabelIds"].as_array().is_some_and(|a| a.iter().any(|x| x == "SPAM")) {
+                    in_spam = false;
+                }
+                let resp = json!({
+                    "id": "gm-s1",
+                    "labelIds": if in_spam { json!(["SPAM", "UNREAD"]) } else { json!(["INBOX", "UNREAD"]) }
+                })
+                .to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": g_port, "tokenPort": tok_port, "nowMs": 60_000 }).to_string(),
+        );
+
+        let mut effects = TestEffects::new();
+        // 1. Mismatched googleClientId must fail SEC-07 before calling Gmail API.
+        effects
+            .write_secret(
+                "g-spam",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "wrong-client.apps.googleusercontent.com",
+                    "accessToken": "stale-gspam-tok",
+                    "refreshToken": "rt-gspam",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                    "expiresAtMs": 1
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        let bad_cid = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:modifyMessageLabels",
+                "payload": {
+                    "accountId": "g-spam",
+                    "emailId": "g-spam:INBOX:gm-s1",
+                    "addLabelIds": ["SPAM"],
+                    "removeLabelIds": ["INBOX"]
+                }
+            }),
+        );
+        assert_eq!(bad_cid["value"]["success"], false, "{bad_cid}");
+        assert_eq!(bad_cid["value"]["error"]["code"], "google_client_changed");
+        assert_eq!(g_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Fix googleClientId with expired token -> auto-refreshes before modifying labels; Reader scope checked.
+        core.with_effects(|e| {
+            e.write_secret(
+                "g-spam",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "cid-spam.apps.googleusercontent.com",
+                    "accessToken": "stale-gspam-tok",
+                    "refreshToken": "rt-gspam",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                    "expiresAtMs": 1
+                })
+                .to_string(),
+            )
+        })
+        .unwrap();
+
+        let opened = core.reply(
+            Window::Main,
+            &json!({ "channel": "reader:open", "payload": { "accountId": "g-spam", "messageId": "g-spam:INBOX:gm-s1" } }),
+        );
+        assert_eq!(opened["value"]["ok"], true);
+        let reader_wrong = core.reply(
+            Window::Reader,
+            &json!({
+                "channel": "mail:modifyMessageLabels",
+                "payload": {
+                    "accountId": "g-spam",
+                    "emailId": "other-msg",
+                    "addLabelIds": ["SPAM"],
+                    "removeLabelIds": ["INBOX"]
+                }
+            }),
+        );
+        assert_eq!(reader_wrong["value"]["success"], false);
+        assert_eq!(reader_wrong["value"]["error"]["code"], "invalid");
+
+        let marked_spam = core.reply(
+            Window::Reader,
+            &json!({
+                "channel": "mail:modifyMessageLabels",
+                "payload": {
+                    "accountId": "g-spam",
+                    "emailId": "g-spam:INBOX:gm-s1",
+                    "addLabelIds": ["SPAM"],
+                    "removeLabelIds": ["INBOX"]
+                }
+            }),
+        );
+        assert_eq!(marked_spam["value"]["success"], true, "{marked_spam}");
+        assert_eq!(tok_calls.load(Ordering::SeqCst), 1);
+
+        let persisted = core.with_effects(|e| e.read_secret("g-spam")).unwrap().unwrap();
+        assert!(persisted.contains("fresh-gspam-tok"));
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let spam_folder: (String, String, i64, i64) = db
+            .query_row(
+                "SELECT well_known, provider_id, total, unread FROM folders WHERE account_id = 'g-spam' AND path = 'SPAM'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(spam_folder, ("junkemail".into(), "SPAM".into(), 1, 1));
+        let fts_spam: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM message_fts_doc WHERE message_id = 'g-spam:SPAM:gm-s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fts_old: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM message_fts_doc WHERE message_id = 'g-spam:INBOX:gm-s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((fts_spam, fts_old), (1, 0));
+        drop(db);
+
+        // 3. Not Spam restores INBOX + All Mail and syncs FTS.
+        let not_spam = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:modifyMessageLabels",
+                "payload": {
+                    "accountId": "g-spam",
+                    "emailId": "g-spam:SPAM:gm-s1",
+                    "addLabelIds": ["INBOX"],
+                    "removeLabelIds": ["SPAM"]
+                }
+            }),
+        );
+        assert_eq!(not_spam["value"]["success"], true, "{not_spam}");
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let inbox_counts: (i64, i64) = db
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g-spam' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let all_counts: (i64, i64) = db
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g-spam' AND path = '[Gmail]/All Mail'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_counts, (1, 1));
+        assert_eq!(all_counts, (1, 1));
+
+        tok_stop.store(true, Ordering::SeqCst);
+        g_stop.store(true, Ordering::SeqCst);
+        tok_srv.join().unwrap();
+        g_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_core_imap_and_outlook_xoauth2_move_undo_uidplus_and_missing_junk_guard() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-live-imap-spam-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-imap-spam', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, replied INTEGER, forwarded INTEGER, is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER);
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO accounts VALUES
+               ('ol-1','oa@outlook.com','oa@outlook.com','outlook','outlook.office365.com',993,1,'smtp.office365.com',587,1,'/',NULL,1700000000,'OL',NULL,'oauth2','imap',0),
+               ('im-plus','plus@imap.example','plus@imap.example','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000001,'Plus',NULL,'password','imap',0),
+               ('im-nojunk','nj@imap.example','nj@imap.example','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000002,'NJ',NULL,'password','imap',0);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total) VALUES
+               ('ol-1','INBOX','Inbox','inbox',NULL,77,1,1),
+               ('ol-1','Junk Email','Junk Email','junkemail',NULL,88,0,0),
+               ('im-plus','INBOX','Inbox','inbox',NULL,55,1,1),
+               ('im-plus','Junk','Junk','junkemail',NULL,66,0,0),
+               ('im-nojunk','INBOX','Inbox','inbox',NULL,44,1,1),
+               ('im-nojunk','Trash','Trash','deleteditems',NULL,44,0,0);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, unread) VALUES
+               ('m-ol','ol-1','INBOX',10,77,'t1','Outlook Spam','bad@spam.example','2026-12-08T00:00:00Z',1000,1),
+               ('m-plus','im-plus','INBOX',20,55,'t2','UIDPLUS Spam','bad2@spam.example','2026-12-08T00:01:00Z',1001,1),
+               ('m-nj','im-nojunk','INBOX',30,44,'t3','No Junk','ok@safe.example','2026-12-08T00:02:00Z',1002,1);",
+        )
+        .unwrap();
+        drop(db);
+
+        let caps_mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0: MOVE, 1: UIDPLUS only, 2: neither
+        let caps_mode_srv = Arc::clone(&caps_mode);
+        let cmds_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cmds_log_srv = Arc::clone(&cmds_log);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mode = caps_mode_srv.load(Ordering::SeqCst);
+                let cap_str = match mode {
+                    0 => "IMAP4rev1 AUTH=XOAUTH2 MOVE UIDPLUS",
+                    1 => "IMAP4rev1 UIDPLUS",
+                    _ => "IMAP4rev1",
+                };
+                let _ = s.write_all(format!("* OK [CAPABILITY {cap_str}] ready\r\n").as_bytes());
+                let mut is_password_session = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    cmds_log_srv.lock().unwrap().push(trimmed.to_owned());
+                    let Some((tag, rest)) = trimmed.split_once(' ') else {
+                        break;
+                    };
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("AUTHENTICATE XOAUTH2 ") {
+                        let _ = s.write_all(format!("{tag} OK AUTH\r\n").as_bytes());
+                    } else if upper.starts_with("LOGIN ") {
+                        is_password_session = true;
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper == "CAPABILITY" {
+                        let _ = s.write_all(format!("* CAPABILITY {cap_str}\r\n{tag} OK CAPABILITY\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let selected_uv = if upper.contains("JUNK EMAIL") {
+                            88
+                        } else if upper.contains("JUNK") {
+                            66
+                        } else if is_password_session {
+                            55
+                        } else {
+                            77
+                        };
+                        let _ = s.write_all(
+                            format!("* 1 EXISTS\r\n* OK [UIDVALIDITY {selected_uv}] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID MOVE 10 ") {
+                        let _ = s.write_all(
+                            format!("* OK [COPYUID 88 10 901] moved\r\n{tag} OK UID MOVE\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID MOVE 901 ") {
+                        let _ = s.write_all(
+                            format!("{tag} OK [COPYUID 77 901 902] UID MOVE\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("UID COPY 20 ") {
+                        let _ = s.write_all(
+                            format!("{tag} OK [COPYUID 66 20 501] UID COPY\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("UID STORE 20 +FLAGS.SILENT (\\DELETED)") {
+                        let _ = s.write_all(format!("{tag} OK UID STORE\r\n").as_bytes());
+                    } else if upper.starts_with("UID EXPUNGE 20") {
+                        let _ = s.write_all(format!("{tag} OK UID EXPUNGE\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let tok_stop = Arc::new(AtomicBool::new(false));
+        let tok_stop_srv = Arc::clone(&tok_stop);
+        let tok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tok_port = tok_listener.local_addr().unwrap().port();
+        tok_listener.set_nonblocking(true).unwrap();
+        let tok_srv = std::thread::spawn(move || {
+            while !tok_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = tok_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if clen > 0 {
+                    let mut body = vec![0u8; clen];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let resp = json!({ "access_token": "fresh-ol-tok", "expires_in": 3600 }).to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "imapPort": imap_port, "microsoftTokenPort": tok_port, "nowMs": 60_000 }).to_string(),
+        );
+
+        let mut effects = TestEffects::new();
+        effects
+            .write_secret(
+                "ol-1",
+                &json!({
+                    "provider": "microsoft",
+                    "purpose": "imap",
+                    "accessToken": "expired-ol-tok",
+                    "refreshToken": "rt-ol",
+                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+                    "expiresAtMs": 1
+                })
+                .to_string(),
+            )
+            .unwrap();
+        effects.write_secret("im-plus", "pw-plus").unwrap();
+        effects.write_secret("im-nojunk", "pw-nj").unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+
+        // 1. Outlook XOAUTH2 Mark as Spam via Window::Reader (bound to m-ol): refreshes OAuth, runs UID MOVE, updates uid=901, closes mail_actions, syncs FTS.
+        let open_r = core.reply(
+            Window::Main,
+            &json!({ "channel": "reader:open", "payload": { "accountId": "ol-1", "messageId": "m-ol" } }),
+        );
+        assert_eq!(open_r["value"]["ok"], true);
+        let spam_ol = core.reply(
+            Window::Reader,
+            &json!({
+                "channel": "mail:moveToFolder",
+                "payload": { "accountId": "ol-1", "emailId": "m-ol", "targetFolderId": "Junk Email" }
+            }),
+        );
+        assert_eq!(spam_ol["value"]["success"], true, "{spam_ol}");
+        assert_eq!(spam_ol["value"]["data"]["pending"].as_array().unwrap().len(), 0);
+        assert_eq!(spam_ol["value"]["data"]["outcomes"][0]["status"], "completed");
+        let op_id = spam_ol["value"]["data"]["opIds"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (fp, uid, uv): (String, i64, i64) = db
+            .query_row(
+                "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'm-ol'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((fp.as_str(), uid, uv), ("Junk Email", 901, 88));
+        let pending_ol: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE account_id = 'ol-1' AND phase IN ('accepted', 'publishing')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_ol, 0);
+        let fts_ol: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM message_fts_doc WHERE message_id = 'm-ol'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_ol, 1);
+        drop(db);
+
+        // 2. Reader rejects mail:undoRemoval; Main executes undoRemoval -> UID MOVE 901 "INBOX" -> uid=902.
+        let reader_undo = core.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:undoRemoval", "payload": { "opIds": [op_id] } }),
+        );
+        assert_eq!(reader_undo["value"]["success"], false);
+        assert_eq!(reader_undo["value"]["error"]["code"], "invalid");
+
+        let undo_ol = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:undoRemoval", "payload": { "opIds": [op_id] } }),
+        );
+        assert_eq!(undo_ol["value"]["success"], true, "{undo_ol}");
+        assert_eq!(undo_ol["value"]["data"]["outcomes"][0]["status"], "completed");
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (fp_u, uid_u): (String, i64) = db
+            .query_row(
+                "SELECT folder_path, uid FROM messages WHERE id = 'm-ol'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((fp_u.as_str(), uid_u), ("INBOX", 902));
+        drop(db);
+
+        // 3. IMAP server with UIDPLUS only (no MOVE): runs UID COPY -> UID STORE \Deleted -> UID EXPUNGE 20 (never bare EXPUNGE).
+        caps_mode.store(1, Ordering::SeqCst);
+        let plus_mv = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:moveToFolder",
+                "payload": { "accountId": "im-plus", "emailId": "m-plus", "targetFolderId": "Junk" }
+            }),
+        );
+        assert_eq!(plus_mv["value"]["success"], true, "{plus_mv}");
+        assert_eq!(plus_mv["value"]["data"]["outcomes"][0]["status"], "completed");
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (fp_p, uid_p): (String, i64) = db
+            .query_row(
+                "SELECT folder_path, uid FROM messages WHERE id = 'm-plus'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((fp_p.as_str(), uid_p), ("Junk", 501));
+        drop(db);
+
+        // 4. IMAP server with neither MOVE nor UIDPLUS: refuses, rolls back local projection, closes action, never calls EXPUNGE.
+        caps_mode.store(2, Ordering::SeqCst);
+        let no_cap = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:moveToFolder",
+                "payload": { "accountId": "im-plus", "emailId": "m-plus", "targetFolderId": "INBOX" }
+            }),
+        );
+        assert_eq!(no_cap["value"]["success"], true, "{no_cap}");
+        assert_eq!(no_cap["value"]["data"]["outcomes"][0]["status"], "failed");
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let fp_after_fail: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm-plus'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fp_after_fail, "Junk");
+        let pending_plus: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE account_id = 'im-plus' AND phase IN ('accepted', 'publishing')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_plus, 0);
+        drop(db);
+
+        // 5. IMAP account with no Junk folder returns exact non-destructive error and keeps original in INBOX.
+        let no_junk = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:moveToFolder",
+                "payload": { "accountId": "im-nojunk", "emailId": "m-nj", "targetWellKnown": "junkemail" }
+            }),
+        );
+        assert_eq!(no_junk["value"]["success"], false);
+        assert_eq!(no_junk["value"]["error"]["code"], "no_junk_folder");
+        assert!(no_junk["value"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Create a “Junk” folder"));
+
+        let cmds = cmds_log.lock().unwrap();
+        assert!(cmds.iter().any(|c| c.contains("UID MOVE 10 \"Junk Email\"")));
+        assert!(cmds.iter().any(|c| c.contains("UID MOVE 901 \"INBOX\"")));
+        assert!(cmds.iter().any(|c| c.contains("UID COPY 20 \"Junk\"")));
+        assert!(cmds.iter().any(|c| c.contains("UID EXPUNGE 20")));
+        assert!(!cmds.iter().any(|c| c.ends_with(" EXPUNGE")));
+
+        stop.store(true, Ordering::SeqCst);
+        tok_stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
+        tok_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_core_imap_sync_executes_inbox_rules_and_advances_since_uid() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-live-imap-rules-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-imap-rules', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, uid_cursor INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, replied INTEGER, forwarded INTEGER, is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER);
+             CREATE TABLE inbox_rules (account_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, match_json TEXT NOT NULL, actions_json TEXT NOT NULL, since_uid INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (account_id, id));
+             INSERT INTO accounts VALUES
+               ('im-r','r@imap.example','r@imap.example','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000000,'R',NULL,'password','imap',0);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total, uid_cursor) VALUES
+               ('im-r','INBOX','Inbox','inbox',NULL,55,0,0,10),
+               ('im-r','Junk','Junk','junkemail',NULL,66,0,0,0);
+             INSERT INTO inbox_rules (account_id, id, name, enabled, match_json, actions_json, since_uid, position, updated_at) VALUES
+               ('im-r','rule-block-1','Blocked sender: spam@noisy.example',1,'{\"from\":\"spam@noisy.example\"}','{\"markRead\":true,\"moveToId\":\"Junk\",\"stopProcessing\":true}',10,1,'2026-12-09T00:00:00Z');",
+        )
+        .unwrap();
+        drop(db);
+
+        // Server state: INBOX starts with UID 10 (<= since_uid), 11 (from spam@noisy.example), 12 (from friend@ok.example).
+        let inbox_uids: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(vec![10, 11, 12]));
+        let inbox_uids_srv = Arc::clone(&inbox_uids);
+        let cmds_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cmds_log_srv = Arc::clone(&cmds_log);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    cmds_log_srv.lock().unwrap().push(trimmed.to_owned());
+                    let Some((tag, rest)) = trimmed.split_once(' ') else {
+                        break;
+                    };
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let cnt = if upper.contains("JUNK") {
+                            1
+                        } else {
+                            inbox_uids_srv.lock().unwrap().len()
+                        };
+                        let uv = if upper.contains("JUNK") { 66 } else { 55 };
+                        let _ = s.write_all(
+                            format!("* {cnt} EXISTS\r\n* OK [UIDVALIDITY {uv}] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "UID SEARCH ALL" {
+                        let uids = inbox_uids_srv.lock().unwrap().clone();
+                        let joined = uids.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+                        let _ = s.write_all(format!("* SEARCH {joined}\r\n{tag} OK UID SEARCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH ") {
+                        let uids = inbox_uids_srv.lock().unwrap().clone();
+                        for (idx, uid) in uids.iter().enumerate() {
+                            let (from, subj) = match uid {
+                                10 => ("Old Spam <spam@noisy.example>", "Old Before Rule"),
+                                11 | 13 => ("Noisy <spam@noisy.example>", "New Spam"),
+                                _ => ("Friend <friend@ok.example>", "Hello"),
+                            };
+                            let hdr = format!("From: {from}\r\nSubject: {subj}\r\nMessage-ID: <m{uid}@example>\r\n\r\n");
+                            let _ = s.write_all(
+                                format!(
+                                    "* {} FETCH (UID {uid} FLAGS () BODY[HEADER] {{{}}}\r\n{hdr} BODY[TEXT] {{4}}\r\nBody)\r\n",
+                                    idx + 1,
+                                    hdr.len()
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                        let _ = s.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID STORE 11 +FLAGS.SILENT (\\SEEN)") {
+                        let _ = s.write_all(format!("{tag} OK UID STORE\r\n").as_bytes());
+                    } else if upper.starts_with("UID MOVE 11 \"JUNK\"") {
+                        inbox_uids_srv.lock().unwrap().retain(|&u| u != 11);
+                        let _ = s.write_all(format!("{tag} OK [COPYUID 66 11 950] UID MOVE\r\n").as_bytes());
+                    } else if upper.starts_with("UID MOVE 950 \"INBOX\"") {
+                        inbox_uids_srv.lock().unwrap().push(13);
+                        let _ = s.write_all(format!("{tag} OK [COPYUID 55 950 13] UID MOVE\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "imapPort": imap_port, "nowMs": 60_000 }).to_string(),
+        );
+        let mut effects = TestEffects::new();
+        effects.write_secret("im-r", "pw-r").unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+
+        // 1. Sync INBOX -> rule executes on UID 11 (> since_uid 10), leaves UID 10 & 12 in INBOX, advances since_uid=12.
+        let sync1 = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listFromNetwork", "payload": { "accountId": "im-r", "folderId": "INBOX", "limit": 50 } }),
+        );
+        assert_eq!(sync1["value"]["success"], true, "{sync1}");
+        let inbox_emails = sync1["value"]["data"]["emails"].as_array().unwrap();
+        assert_eq!(inbox_emails.len(), 2, "{sync1}");
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (junk_fp, junk_uid, junk_unr): (String, i64, i64) = db
+            .query_row(
+                "SELECT folder_path, uid, unread FROM messages WHERE account_id = 'im-r' AND subject = 'New Spam'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((junk_fp.as_str(), junk_uid, junk_unr), ("Junk", 950, 0));
+        let since_after_sync1: i64 = db
+            .query_row(
+                "SELECT since_uid FROM inbox_rules WHERE account_id = 'im-r' AND id = 'rule-block-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(since_after_sync1, 12);
+        drop(db);
+
+        // 2. User clicks Not Spam -> moves UID 950 from Junk back to INBOX (assigned UID 13); since_uid advances to 13!
+        let not_spam = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:moveToFolder",
+                "payload": {
+                    "accountId": "im-r",
+                    "emailId": "im-r:imap:55:11",
+                    "targetFolderId": "INBOX"
+                }
+            }),
+        );
+        assert_eq!(not_spam["value"]["success"], true, "{not_spam}");
+
+        // 3. Re-sync INBOX -> UID 13 is NOT re-moved to Junk!
+        let sync2 = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listFromNetwork", "payload": { "accountId": "im-r", "folderId": "INBOX", "limit": 50 } }),
+        );
+        assert_eq!(sync2["value"]["success"], true, "{sync2}");
+        assert_eq!(sync2["value"]["data"]["emails"].as_array().unwrap().len(), 3);
+
+        let cmds = cmds_log.lock().unwrap();
+        assert_eq!(
+            cmds.iter().filter(|c| c.contains("UID MOVE 11 \"Junk\"")).count(),
+            1
+        );
+        assert_eq!(
+            cmds.iter().filter(|c| c.contains("UID MOVE 13 \"Junk\"")).count(),
+            0
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

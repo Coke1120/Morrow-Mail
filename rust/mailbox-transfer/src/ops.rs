@@ -411,9 +411,11 @@ fn load_account(conn: &Connection, account_id: &str) -> Result<Option<AccountRow
 
 fn load_folders(conn: &Connection, account_id: &str) -> Result<Vec<FolderRow>, OpError> {
     let has_pid = column_exists(conn, "folders", "provider_id");
+    let has_uv = column_exists(conn, "folders", "uid_validity");
     let sql = format!(
-        "SELECT path, name, COALESCE(well_known, ''), {}, COALESCE(uid_validity, 0) FROM folders WHERE account_id = ?1 ORDER BY path",
-        if has_pid { "COALESCE(provider_id, '')" } else { "''" }
+        "SELECT path, name, COALESCE(well_known, ''), {}, {} FROM folders WHERE account_id = ?1 ORDER BY path",
+        if has_pid { "COALESCE(provider_id, '')" } else { "''" },
+        if has_uv { "COALESCE(uid_validity, 0)" } else { "0" }
     );
     let mut stmt = conn
         .prepare(&sql)
@@ -1714,6 +1716,16 @@ pub fn handle_modify_message_labels(
         }
     }
 
+    let spam_added = add_labels
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("SPAM")))
+        || result_labels
+            .as_ref()
+            .is_some_and(|arr| arr.iter().any(|l| l == "SPAM"));
+    if spam_added {
+        ensure_gmail_spam_folder(&conn, &account.id);
+    }
+
     let mut affected_folders: Vec<String> = vec![msg.folder_path.clone()];
     project_added_gmail_labels(
         &conn,
@@ -1883,16 +1895,23 @@ fn project_added_gmail_labels(
         );
     }
 
-    if !effective_add.is_empty() {
+    if !effective_add.is_empty() || rem_set.contains("SPAM") || rem_set.contains("TRASH") {
         let folders = load_folders(conn, account_id).unwrap_or_default();
         let cols = table_column_names(conn, "messages");
         if !cols.is_empty() {
             for f in folders {
                 let pid = f.provider_id.trim();
-                if pid == "__gmail_all__" {
+                let is_all = f.well_known.eq_ignore_ascii_case("all") || pid == "__gmail_all__";
+                let restore_all = is_all
+                    && (rem_set.contains("SPAM") || rem_set.contains("TRASH"))
+                    && !result_set
+                        .as_ref()
+                        .is_some_and(|rs| rs.contains("SPAM") || rs.contains("TRASH"));
+                if pid == "__gmail_all__" && !restore_all {
                     continue;
                 }
-                let matched = (!pid.is_empty() && effective_add.contains(pid))
+                let matched = restore_all
+                    || (!pid.is_empty() && effective_add.contains(pid))
                     || effective_add.contains(f.path.as_str());
                 if !matched {
                     continue;
@@ -1938,6 +1957,53 @@ fn project_added_gmail_labels(
                 }
             }
         }
+    }
+}
+
+fn ensure_gmail_spam_folder(conn: &Connection, account_id: &str) {
+    if !table_exists(conn, "folders") {
+        return;
+    }
+    let folders = load_folders(conn, account_id).unwrap_or_default();
+    if let Some(existing) = folders.iter().find(|f| {
+        f.provider_id.trim() == "SPAM"
+            || f.path == "SPAM"
+            || f.well_known.eq_ignore_ascii_case("junkemail")
+            || f.well_known.eq_ignore_ascii_case("spam")
+    }) {
+        if existing.provider_id.trim().is_empty() || existing.well_known.trim().is_empty() {
+            let fcols: HashSet<String> = table_column_names(conn, "folders").into_iter().collect();
+            if fcols.contains("provider_id") && fcols.contains("well_known") {
+                let _ = conn.execute(
+                    "UPDATE folders
+                     SET provider_id = CASE WHEN COALESCE(TRIM(provider_id), '') = '' THEN 'SPAM' ELSE provider_id END,
+                         well_known = CASE WHEN COALESCE(TRIM(well_known), '') = '' THEN 'junkemail' ELSE well_known END
+                     WHERE account_id = ?1 AND path = ?2",
+                    params![account_id, existing.path],
+                );
+            }
+        }
+        return;
+    }
+    let fcols: HashSet<String> = table_column_names(conn, "folders").into_iter().collect();
+    if fcols.contains("provider_id") && fcols.contains("well_known") && fcols.contains("name") {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES (?1, 'SPAM', 'Spam', 'junkemail', 'SPAM')",
+            [account_id],
+        );
+    } else if fcols.contains("well_known") && fcols.contains("name") {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO folders (account_id, path, name, well_known)
+             VALUES (?1, 'SPAM', 'Spam', 'junkemail')",
+            [account_id],
+        );
+    } else {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO folders (account_id, path, well_known)
+             VALUES (?1, 'SPAM', 'junkemail')",
+            [account_id],
+        );
     }
 }
 
@@ -7069,5 +7135,189 @@ mod tests {
         assert!(outcome.issued);
         assert!(outcome.status.is_none());
         assert!(outcome.body.is_none());
+    }
+
+    #[test]
+    fn gmail_modify_labels_spam_creates_spam_folder_and_not_spam_restores_all_mail() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-spam-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('g1', 'u@gmail.com', 'u@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total) VALUES
+               ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1),
+               ('g1', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__', 1, 1);
+             INSERT INTO gmail_messages VALUES ('g1', 'gm-s1', '[\"INBOX\",\"UNREAD\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, gmail_id, subject, unread) VALUES
+               ('g1:INBOX:gm-s1', 'g1', 'INBOX', 10, 1, 'th-1', 'gm-s1', 'Cold pitch', 1),
+               ('g1:all:gm-s1', 'g1', '[Gmail]/All Mail', 10, 1, 'th-1', 'gm-s1', 'Cold pitch', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let mut in_spam = false;
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let body_val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if body_val["addLabelIds"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "SPAM"))
+                {
+                    in_spam = true;
+                } else if body_val["removeLabelIds"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "SPAM"))
+                {
+                    in_spam = false;
+                }
+                let resp = json!({
+                    "id": "gm-s1",
+                    "labelIds": if in_spam { json!(["SPAM", "UNREAD"]) } else { json!(["INBOX", "UNREAD"]) }
+                })
+                .to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let secret = json!({
+            "accessToken": "tok-spam",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+        let mut events = Vec::new();
+
+        // 1. Mark as Spam: auto-creates SPAM folder, moves out of INBOX & All Mail.
+        let res1 = handle_modify_message_labels(
+            &dir,
+            &json!({
+                "accountId": "g1",
+                "emailId": "g1:INBOX:gm-s1",
+                "addLabelIds": ["SPAM"],
+                "removeLabelIds": ["INBOX"]
+            }),
+            &read_secret,
+            &mut |ch, pl| events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(res1["labelIds"], json!(["SPAM", "UNREAD"]));
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let spam_folder: (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT well_known, provider_id, total, unread FROM folders WHERE account_id = 'g1' AND path = 'SPAM'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(spam_folder, ("junkemail".into(), "SPAM".into(), 1, 1));
+        let inbox_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_counts, (0, 0));
+        let all_mail_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g1' AND folder_path = '[Gmail]/All Mail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(all_mail_rows, 0);
+        drop(conn);
+
+        // 2. Not Spam: removes SPAM, restores INBOX AND [Gmail]/All Mail.
+        let res2 = handle_modify_message_labels(
+            &dir,
+            &json!({
+                "accountId": "g1",
+                "emailId": "g1:SPAM:gm-s1",
+                "addLabelIds": ["INBOX"],
+                "removeLabelIds": ["SPAM"]
+            }),
+            &read_secret,
+            &mut |ch, pl| events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(res2["labelIds"], json!(["INBOX", "UNREAD"]));
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let inbox_after: (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_after, (1, 1));
+        let all_after: (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = '[Gmail]/All Mail'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(all_after, (1, 1));
+        let spam_after: (i64, i64) = conn
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'SPAM'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(spam_after, (0, 0));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

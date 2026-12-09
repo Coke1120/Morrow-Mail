@@ -985,6 +985,18 @@ fn remember_move_op(
     dest_path: &str,
     dest_uv: i64,
 ) -> Option<String> {
+    remember_move_op_with_dest(conn, msg, source, prior, dest_path, 0, dest_uv)
+}
+
+fn remember_move_op_with_dest(
+    conn: &Connection,
+    msg: &MessageRow,
+    source: &Value,
+    prior: &Value,
+    dest_path: &str,
+    dest_uid: i64,
+    dest_uv: i64,
+) -> Option<String> {
     let op_id = next_id("op");
     let payload = json!({
         "moves": [{
@@ -996,7 +1008,7 @@ fn remember_move_op(
             "isDraft": if prior["isDraft"].as_i64().unwrap_or(0) != 0 { 1 } else { 0 },
             "destination": {
                 "folderPath": dest_path,
-                "uid": 0,
+                "uid": dest_uid,
                 "uidValidity": dest_uv,
             }
         }]
@@ -1485,6 +1497,15 @@ pub fn handle_action(
             {
                 return Err(StateError::new("invalid", "Missing thread."));
             }
+            let target_well_raw = payload
+                .get("targetWellKnown")
+                .or_else(|| payload.get("wellKnown"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let wants_junk_well = matches!(
+                target_well_raw.to_ascii_lowercase().as_str(),
+                "junkemail" | "spam" | "junk"
+            );
             if channel == "mail:moveToFolder" {
                 let target = payload
                     .get("targetFolderId")
@@ -1506,7 +1527,7 @@ pub fn handle_action(
                         "Choose a real folder. Filtered views cannot receive moved messages.",
                     ));
                 }
-                if target.is_empty() {
+                if target.is_empty() && !wants_junk_well {
                     return Err(StateError::new("move", "Choose a folder."));
                 }
             }
@@ -1582,13 +1603,16 @@ pub fn handle_action(
                 && payload.get("moveToTrashOnly").and_then(Value::as_bool) != Some(true)
                 && matches!(folder_well, "deleteditems" | "trash");
             let (well, target_path) = if channel == "mail:moveToFolder" {
-                (
-                    None,
-                    payload
-                        .get("targetFolderId")
-                        .or_else(|| payload.get("destination"))
-                        .and_then(Value::as_str),
-                )
+                let raw_target = payload
+                    .get("targetFolderId")
+                    .or_else(|| payload.get("destination"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if raw_target.is_none() && wants_junk_well {
+                    (Some("junkemail"), None)
+                } else {
+                    (None, raw_target)
+                }
             } else if !permanent {
                 let wk = if matches!(
                     channel,
@@ -1602,6 +1626,38 @@ pub fn handle_action(
             } else {
                 (None, None)
             };
+
+            if channel == "mail:moveToFolder" {
+                let is_junk_alias = wants_junk_well
+                    || target_path.is_some_and(|tp| {
+                        tp.eq_ignore_ascii_case("Junk")
+                            || tp.eq_ignore_ascii_case("Spam")
+                            || tp.eq_ignore_ascii_case("Junk Email")
+                            || tp.eq_ignore_ascii_case("Junk E-mail")
+                            || tp.eq_ignore_ascii_case("Bulk Mail")
+                    });
+                if is_junk_alias {
+                    for id in &ids {
+                        if let Some(row) = load_message(&conn, id)? {
+                            let is_imap = account_exists(&conn, &row.account_id)?
+                                .as_deref()
+                                != Some("gmail_api");
+                            let has_target = target_path
+                                .and_then(|tp| folder_by_path(&conn, &row.account_id, tp))
+                                .is_some();
+                            let has_junk =
+                                folder_by_well_known(&conn, &row.account_id, "junkemail")
+                                    .is_some();
+                            if is_imap && !has_target && !has_junk {
+                                return Err(StateError::new(
+                                    "no_junk_folder",
+                                    "This IMAP server has no Spam or Junk folder. Create a “Junk” folder in Folders & labels first, or use Move to trash.",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
 
             let commands = ids
                 .into_iter()
@@ -1760,6 +1816,343 @@ pub fn format_iso8601_millis(epoch_ms: i64) -> String {
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{ms:03}Z")
+}
+
+#[derive(Debug, Clone)]
+pub struct AcceptedImapMoveInfo {
+    pub action_id: String,
+    pub account_id: String,
+    pub message_id: String,
+    pub kind: String,
+    pub src_folder: String,
+    pub dest_folder: String,
+    pub uid: i64,
+    pub uid_validity: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum ImapMoveSettlementKind {
+    Completed {
+        new_uid: i64,
+        new_uid_validity: i64,
+    },
+    Failed {
+        error: String,
+    },
+    Unknown {
+        error: String,
+    },
+}
+
+pub fn read_accepted_imap_move_info(
+    profile_dir: &Path,
+    action_id: &str,
+) -> Result<Option<AcceptedImapMoveInfo>, StateError> {
+    let conn = open_ro_mail_db(profile_dir)?;
+    if !table_exists(&conn, "mail_actions") {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            "SELECT message_id, account_id, intent_json, source_json, phase
+             FROM mail_actions WHERE id = ?1",
+            [action_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| StateError::new("mail_db", "Could not inspect pending mail action."))?;
+    let Some((message_id, account_id, intent_raw, source_raw, phase)) = row else {
+        return Ok(None);
+    };
+    if phase != "accepted" {
+        return Ok(None);
+    }
+    if account_exists(&conn, &account_id)?.as_deref() != Some("imap") {
+        return Ok(None);
+    }
+    let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
+    let source: Value = serde_json::from_str(&source_raw).unwrap_or(Value::Null);
+    let kind = intent
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if !matches!(kind.as_str(), "remove" | "undo") {
+        return Ok(None);
+    }
+    if kind == "remove" && intent.get("permanent").and_then(Value::as_bool) == Some(true) {
+        return Ok(None);
+    }
+    let uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+    if uid <= 0 {
+        return Ok(None);
+    }
+    let uid_validity = source
+        .get("uidValidity")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let src_folder = source
+        .get("folderPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let dest_folder = if kind == "undo" {
+        intent
+            .get("restore")
+            .and_then(|r| r.get("folderPath"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        intent
+            .get("destPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    if src_folder.is_empty() || dest_folder.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AcceptedImapMoveInfo {
+        action_id: action_id.to_owned(),
+        account_id,
+        message_id,
+        kind,
+        src_folder,
+        dest_folder,
+        uid,
+        uid_validity,
+    }))
+}
+
+pub fn settle_imap_move_action(
+    profile_dir: &Path,
+    action_id: &str,
+    outcome: ImapMoveSettlementKind,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
+    let conn = open_rw_mail_db(profile_dir)?;
+    let row = conn
+        .query_row(
+            "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
+             FROM mail_actions WHERE id = ?1",
+            [action_id],
+            |r| {
+                Ok((
+                    ActionRow {
+                        id: r.get(0)?,
+                        batch_id: r.get(1)?,
+                        message_id: r.get(2)?,
+                        account_id: r.get(3)?,
+                        generation: r.get(4)?,
+                        intent: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+                        prior: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
+                        prior_row: r
+                            .get::<_, Option<String>>(7)?
+                            .and_then(|s| serde_json::from_str(&s).ok()),
+                        phase: r.get(9)?,
+                        receipt: r.get(10)?,
+                    },
+                    serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap_or(Value::Null),
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| StateError::new("mail_db", "Could not read pending mail action."))?;
+
+    let Some((action, source)) = row else {
+        return Err(StateError::new("not-found", "Mail action is no longer pending."));
+    };
+    if action.phase != "accepted" {
+        return Err(StateError::new("conflict", "Mail action already settled."));
+    }
+    let kind = action
+        .intent
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let src_folder = source
+        .get("folderPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let settled_outcome = match outcome {
+        ImapMoveSettlementKind::Completed {
+            new_uid,
+            new_uid_validity,
+        } => {
+            let final_uid = if new_uid > 0 { new_uid } else { 0 };
+            let mut undo_op_id: Option<String> = None;
+            let dest_path: String;
+            if kind == "undo" {
+                let restore = &action.intent["restore"];
+                dest_path = restore
+                    .get("folderPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let restore_uv = restore
+                    .get("uidValidity")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let final_uv = if new_uid_validity > 0 {
+                    new_uid_validity
+                } else {
+                    restore_uv
+                };
+                let is_draft = restore.get("isDraft").and_then(Value::as_i64).unwrap_or(0);
+                conn.execute(
+                    "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
+                    params![dest_path, final_uid, final_uv, is_draft, action.message_id],
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not restore moved message."))?;
+                if let Some(op_id) = action.intent.get("opId").and_then(Value::as_str) {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, '{\"moves\":[]}')",
+                        [op_id],
+                    );
+                }
+            } else {
+                dest_path = action
+                    .intent
+                    .get("destPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let source_uv = source
+                    .get("uidValidity")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let final_uv = if new_uid_validity > 0 {
+                    new_uid_validity
+                } else {
+                    source_uv
+                };
+                let is_draft = if action
+                    .intent
+                    .get("destWell")
+                    .and_then(Value::as_str)
+                    == Some("drafts")
+                {
+                    1
+                } else {
+                    0
+                };
+                conn.execute(
+                    "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
+                    params![dest_path, final_uid, final_uv, is_draft, action.message_id],
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not update moved message."))?;
+                if let Some(msg) = load_message(&conn, &action.message_id)? {
+                    undo_op_id = remember_move_op_with_dest(
+                        &conn,
+                        &msg,
+                        &source,
+                        &action.prior,
+                        &dest_path,
+                        final_uid,
+                        final_uv,
+                    );
+                }
+            }
+
+            recompute_folder_counts(&conn, &action.account_id, &[src_folder.as_str(), dest_path.as_str()]);
+
+            let dest_well = folder_by_path(&conn, &action.account_id, &dest_path)
+                .map(|(_, w)| w)
+                .unwrap_or_default();
+            if (dest_well.eq_ignore_ascii_case("inbox") || dest_path.eq_ignore_ascii_case("INBOX"))
+                && final_uid > 0
+                && table_exists(&conn, "inbox_rules")
+            {
+                let _ = conn.execute(
+                    "UPDATE inbox_rules SET since_uid = MAX(since_uid, ?1) WHERE account_id = ?2",
+                    params![final_uid, action.account_id],
+                );
+            }
+
+            conn.execute(
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1 WHERE id = ?2",
+                params![undo_op_id, action.id],
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
+
+            let fresh_row = load_message(&conn, &action.message_id).ok().flatten();
+            json!({
+                "id": action.message_id,
+                "actionId": action.id,
+                "generation": action.generation,
+                "status": "completed",
+                "kind": kind,
+                "readUndoable": Value::Null,
+                "opId": undo_op_id,
+                "projection": display_of(fresh_row.as_ref()),
+            })
+        }
+        ImapMoveSettlementKind::Failed { error } => {
+            if kind == "remove" {
+                write_prior(&conn, &action);
+            }
+            conn.execute(
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'failed', error = ?1 WHERE id = ?2",
+                params![error, action.id],
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not close failed mail action."))?;
+            let fresh_row = load_message(&conn, &action.message_id).ok().flatten();
+            json!({
+                "id": action.message_id,
+                "actionId": action.id,
+                "generation": action.generation,
+                "status": "failed",
+                "kind": kind,
+                "error": error,
+                "projection": display_of(fresh_row.as_ref()),
+            })
+        }
+        ImapMoveSettlementKind::Unknown { error } => {
+            if kind == "remove" {
+                write_prior(&conn, &action);
+            }
+            conn.execute(
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'unknown', error = ?1 WHERE id = ?2",
+                params![error, action.id],
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not close uncertain mail action."))?;
+            let fresh_row = load_message(&conn, &action.message_id).ok().flatten();
+            json!({
+                "id": action.message_id,
+                "actionId": action.id,
+                "generation": action.generation,
+                "status": "unknown",
+                "kind": kind,
+                "error": error,
+                "projection": display_of(fresh_row.as_ref()),
+            })
+        }
+    };
+
+    let op_ids: Vec<String> = settled_outcome
+        .get("opId")
+        .and_then(Value::as_str)
+        .filter(|_| settled_outcome["status"] == "completed")
+        .map(|s| vec![s.to_owned()])
+        .unwrap_or_default();
+    emit("mail:accountsUpdated", json!({ "source": "local" }));
+    emit(
+        "mail:actionsSettled",
+        json!({ "outcomes": [settled_outcome], "opIds": op_ids }),
+    );
+    Ok(settled_outcome)
 }
 
 #[cfg(test)]
