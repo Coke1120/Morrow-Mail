@@ -615,10 +615,15 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.wrap_result(res)
         }
         "mail:listTemplates" => {
-            let res = core.with_templates_db(|cached| {
-                db::handle_list_templates_with_db(&cached.conn, payload)
-            });
-            core.wrap_result(res)
+            if core.live_sqlite {
+                dispatch_spoke(core, Window::Main, channel, payload)
+                    .unwrap_or_else(|| json!({ "error": "Unsupported channel" }))
+            } else {
+                let res = core.with_templates_db(|cached| {
+                    db::handle_list_templates_with_db(&cached.conn, payload)
+                });
+                core.wrap_result(res)
+            }
         }
         "mail:listFromCache" => {
             let gen = core.begin_cancellable_query(QueryLane::List);
