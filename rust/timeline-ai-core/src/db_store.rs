@@ -988,6 +988,7 @@ pub fn finish_job(conn: &Connection, job_id: &str, state: &str, calls: usize) {
 
 #[derive(Debug, Clone)]
 pub struct AiEndpointConfig {
+    pub auth_mode: String,
     pub base_url: String,
     pub model: String,
     pub api_key: String,
@@ -999,6 +1000,102 @@ pub struct AiEndpointConfig {
     pub provider_terms: String,
 }
 
+fn is_chatgpt_token_expired(expires_at: Option<&Value>) -> bool {
+    let Some(val) = expires_at else {
+        return false;
+    };
+    if val.is_null() {
+        return false;
+    }
+    let Ok(now_dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return true;
+    };
+    let now_ms = now_dur.as_millis() as f64;
+    if let Some(n) = val.as_f64() {
+        if !n.is_finite() || n <= 0.0 {
+            return true;
+        }
+        let expires_ms = if n < 10_000_000_000.0 { n * 1000.0 } else { n };
+        return expires_ms <= now_ms;
+    }
+    if let Some(s) = val.as_str().map(str::trim) {
+        if s.is_empty() {
+            return false;
+        }
+        return match chrono::DateTime::parse_from_rfc3339(s) {
+            Ok(dt) => (dt.timestamp_millis() as f64) <= now_ms,
+            Err(_) => true,
+        };
+    }
+    true
+}
+
+fn extract_secret_api_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(s) = val
+            .as_str()
+            .or_else(|| val.get("apiKey").and_then(Value::as_str))
+        {
+            let inner = s.trim();
+            if !inner.is_empty() {
+                return Some(inner.to_string());
+            }
+        }
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_chatgpt_credentials(raw: &str) -> Option<(String, String, String)> {
+    let creds: Value = serde_json::from_str(raw.trim()).ok()?;
+    if creds.get("version").and_then(Value::as_i64) != Some(1) {
+        return None;
+    }
+    let active_id = creds
+        .get("activeId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let active = creds
+        .get("registrations")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(active_id))?;
+    if active.get("connected").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let scopes: Vec<&str> = active
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !scopes.contains(&"resource.invoke") || !scopes.contains(&"chatgpt.tokens.use.direct") {
+        return None;
+    }
+    if is_chatgpt_token_expired(active.get("expiresAt")) {
+        return None;
+    }
+    let token = active
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let account_label = active
+        .get("email")
+        .or_else(|| active.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Connected account")
+        .to_string();
+    Some((active_id.to_string(), account_label, token))
+}
+
 pub fn load_ai_status(
     profile_dir: Option<&Path>,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
@@ -1008,6 +1105,9 @@ pub fn load_ai_status(
     let mut model = String::from("grok-4.7");
     let mut api_key = String::new();
     let mut auth_mode = String::from("api_key");
+    let mut chatgpt_model = String::new();
+    #[cfg(test)]
+    let mut chatgpt_endpoint_override: Option<String> = None;
 
     if let Some(dir) = profile_dir {
         if let Ok(Some(bytes)) = read_regular_file_nofollow(&dir.join("ai.json"), 64 * 1024) {
@@ -1036,65 +1136,94 @@ pub fn load_ai_status(
                 {
                     api_key = s.to_string();
                 }
+                if let Some(s) = val
+                    .get("chatgptModel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    chatgpt_model = s.to_string();
+                }
+                #[cfg(test)]
+                if let Some(s) = val
+                    .get("chatgptEndpoint")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    chatgpt_endpoint_override = Some(s.to_string());
+                }
                 if val.get("authMode").and_then(Value::as_str) == Some("chatgpt") {
                     auth_mode = "chatgpt".to_string();
-                    if let Some(s) = val
-                        .get("chatgptModel")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        model = s.to_string();
+                }
+            }
+        }
+    }
+
+    let mut chatgpt_active_id = String::new();
+    let mut chatgpt_account_label = String::from("Connected account");
+    let endpoint_url = if auth_mode == "chatgpt" {
+        model = chatgpt_model;
+        api_key.clear();
+        if let Ok(Some(raw)) = read_secret("ai:chatgpt_credentials") {
+            if let Some((active_id, acct_label, token)) = parse_chatgpt_credentials(&raw) {
+                chatgpt_active_id = active_id;
+                chatgpt_account_label = acct_label;
+                api_key = token;
+            }
+        }
+        #[cfg(test)]
+        {
+            chatgpt_endpoint_override
+                .unwrap_or_else(|| "https://api.openai.com/v1/responses".to_string())
+        }
+        #[cfg(not(test))]
+        {
+            "https://api.openai.com/v1/responses".to_string()
+        }
+    } else {
+        if let Ok(v) = std::env::var("MORROW_AI_BASE_URL") {
+            let t = v.trim();
+            if !t.is_empty() {
+                base_url = t.to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("MORROW_AI_MODEL") {
+            let t = v.trim();
+            if !t.is_empty() {
+                model = t.to_string();
+            }
+        }
+        if api_key.is_empty() {
+            for key_name in ["ai:api_key", "ai:apiKey"] {
+                if let Ok(Some(sec)) = read_secret(key_name) {
+                    if let Some(parsed_key) = extract_secret_api_key(&sec) {
+                        api_key = parsed_key;
+                        break;
                     }
                 }
             }
         }
-    }
-
-    if let Ok(v) = std::env::var("MORROW_AI_BASE_URL") {
-        let t = v.trim();
-        if !t.is_empty() {
-            base_url = t.to_string();
-        }
-    }
-    if let Ok(v) = std::env::var("MORROW_AI_MODEL") {
-        let t = v.trim();
-        if !t.is_empty() {
-            model = t.to_string();
-        }
-    }
-    if api_key.is_empty() {
-        if let Ok(Some(sec)) = read_secret("ai:apiKey") {
-            if let Ok(val) = serde_json::from_str::<Value>(&sec) {
-                if let Some(s) = val
-                    .as_str()
-                    .or_else(|| val.get("apiKey").and_then(Value::as_str))
-                {
-                    api_key = s.trim().to_string();
+        if api_key.is_empty() {
+            if let Ok(v) =
+                std::env::var("MORROW_AI_API_KEY").or_else(|_| std::env::var("XAI_API_KEY"))
+            {
+                let t = v.trim();
+                if !t.is_empty() {
+                    api_key = t.to_string();
                 }
-            } else if !sec.trim().is_empty() {
-                api_key = sec.trim().to_string();
             }
         }
-    }
-    if api_key.is_empty() {
-        if let Ok(v) = std::env::var("MORROW_AI_API_KEY").or_else(|_| std::env::var("XAI_API_KEY"))
-        {
-            let t = v.trim();
-            if !t.is_empty() {
-                api_key = t.to_string();
-            }
-        }
-    }
 
-    let trimmed_base = base_url.trim_end_matches('/');
-    let completions = if trimmed_base.ends_with("/chat/completions") {
-        trimmed_base.to_string()
-    } else {
-        format!("{trimmed_base}/chat/completions")
+        let trimmed_base = base_url.trim_end_matches('/');
+        if trimmed_base.ends_with("/chat/completions") {
+            trimmed_base.to_string()
+        } else {
+            format!("{trimmed_base}/chat/completions")
+        }
     };
 
-    let parsed = reqwest::Url::parse(&completions).map_err(|_| {
+    let parsed = reqwest::Url::parse(&endpoint_url).map_err(|_| {
         TimelineError::new(
             "ai-consent-required",
             "Use an HTTP(S) AI endpoint without embedded login credentials or a fragment.",
@@ -1131,9 +1260,17 @@ pub fn load_ai_status(
     let _blocker = if consent_revoked {
         "Grant AI consent in Settings -> AI.".to_string()
     } else if api_key.is_empty() && model.is_empty() {
-        "Save an API key and model in Settings -> AI.".to_string()
+        if auth_mode == "chatgpt" {
+            "Connect ChatGPT and choose a model in Settings -> AI.".to_string()
+        } else {
+            "Save an API key and model in Settings -> AI.".to_string()
+        }
     } else if api_key.is_empty() {
-        "Save an API key in Settings -> AI.".to_string()
+        if auth_mode == "chatgpt" {
+            "Connect ChatGPT in Settings -> AI.".to_string()
+        } else {
+            "Save an API key in Settings -> AI.".to_string()
+        }
     } else if model.is_empty() {
         "Save a model in Settings -> AI.".to_string()
     } else {
@@ -1142,12 +1279,30 @@ pub fn load_ai_status(
 
     let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
     let destination = format!("{}://{host}{port_suffix}{}", parsed.scheme(), parsed.path());
-    let label = format!("API / custom endpoint · {host}{port_suffix}");
-    let fp = sha256_hex(
-        serde_json::to_string(&json!([auth_mode, completions, model, api_key]))
+    let label = if auth_mode == "chatgpt" {
+        format!("OpenAI · ChatGPT · {chatgpt_account_label}")
+    } else {
+        format!("API / custom endpoint · {host}{port_suffix}")
+    };
+    let fp = if auth_mode == "chatgpt" {
+        sha256_hex(
+            serde_json::to_string(&json!([
+                auth_mode,
+                endpoint_url,
+                model,
+                chatgpt_active_id,
+                api_key
+            ]))
             .unwrap_or_default()
             .as_bytes(),
-    );
+        )
+    } else {
+        sha256_hex(
+            serde_json::to_string(&json!([auth_mode, endpoint_url, model, api_key]))
+                .unwrap_or_default()
+                .as_bytes(),
+        )
+    };
     let token = sha256_hex(
         serde_json::to_string(&json!([session_nonce, fp, ready]))
             .unwrap_or_default()
@@ -1155,7 +1310,8 @@ pub fn load_ai_status(
     );
 
     Ok(AiEndpointConfig {
-        base_url: completions,
+        auth_mode,
+        base_url: endpoint_url,
         model,
         api_key,
         destination,
@@ -1356,6 +1512,194 @@ mod tests {
             assert!(open_timeline_db_readonly(&dir).is_err());
             let _ = std::fs::remove_file(dir.join("mail.sqlite-wal"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_ai_status_reads_canonical_ai_api_key_and_legacy_fallback() {
+        let dir = std::env::temp_dir().join(format!("morrow-w1d-tl-apikey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": "https://api.x.ai/v1",
+                "model": "grok-4.7"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let canonical = load_ai_status(
+            Some(&dir),
+            &|k| match k {
+                "ai:api_key" => Ok(Some("canonical-key-123".into())),
+                "ai:apiKey" => Ok(Some("legacy-key-999".into())),
+                _ => Ok(None),
+            },
+            "nonce-1",
+        )
+        .unwrap();
+        assert_eq!(canonical.auth_mode, "api_key");
+        assert!(canonical.ready);
+        assert_eq!(canonical.api_key, "canonical-key-123");
+
+        let json_canonical = load_ai_status(
+            Some(&dir),
+            &|k| match k {
+                "ai:api_key" => Ok(Some(r#"{"apiKey":"canonical-json-456"}"#.into())),
+                _ => Ok(None),
+            },
+            "nonce-1",
+        )
+        .unwrap();
+        assert!(json_canonical.ready);
+        assert_eq!(json_canonical.api_key, "canonical-json-456");
+
+        let legacy = load_ai_status(
+            Some(&dir),
+            &|k| match k {
+                "ai:apiKey" => Ok(Some("legacy-only-789".into())),
+                _ => Ok(None),
+            },
+            "nonce-1",
+        )
+        .unwrap();
+        assert!(legacy.ready);
+        assert_eq!(legacy.api_key, "legacy-only-789");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_ai_status_supports_chatgpt_oauth_and_enforces_expiry_and_scopes() {
+        let dir =
+            std::env::temp_dir().join(format!("morrow-w1d-tl-chatgpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "chatgpt",
+                "chatgptModel": "gpt-5.4",
+                "model": "grok-4.7"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let valid_creds = json!({
+            "version": 1,
+            "activeId": "reg-1",
+            "registrations": [{
+                "id": "reg-1",
+                "email": "leo@example.invalid",
+                "connected": true,
+                "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                "accessToken": "oauth-access-token-1",
+                "expiresAt": "2099-01-01T00:00:00Z"
+            }]
+        })
+        .to_string();
+
+        let ok_cfg = load_ai_status(
+            Some(&dir),
+            &|k| {
+                if k == "ai:chatgpt_credentials" {
+                    Ok(Some(valid_creds.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+            "nonce-1",
+        )
+        .unwrap();
+        assert_eq!(ok_cfg.auth_mode, "chatgpt");
+        assert!(ok_cfg.ready);
+        assert_eq!(ok_cfg.model, "gpt-5.4");
+        assert_eq!(ok_cfg.api_key, "oauth-access-token-1");
+        assert_eq!(ok_cfg.base_url, "https://api.openai.com/v1/responses");
+        assert!(ok_cfg.label.contains("OpenAI · ChatGPT"));
+
+        let expired_creds = json!({
+            "version": 1,
+            "activeId": "reg-1",
+            "registrations": [{
+                "id": "reg-1",
+                "connected": true,
+                "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                "accessToken": "oauth-expired",
+                "expiresAt": "2020-01-01T00:00:00Z"
+            }]
+        })
+        .to_string();
+        let expired_cfg = load_ai_status(
+            Some(&dir),
+            &|k| {
+                if k == "ai:chatgpt_credentials" {
+                    Ok(Some(expired_creds.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+            "nonce-1",
+        )
+        .unwrap();
+        assert!(!expired_cfg.ready);
+        assert!(expired_cfg.api_key.is_empty());
+
+        let missing_scope_creds = json!({
+            "version": 1,
+            "activeId": "reg-1",
+            "registrations": [{
+                "id": "reg-1",
+                "connected": true,
+                "scopes": ["resource.invoke"],
+                "accessToken": "oauth-no-direct-scope",
+                "expiresAt": "2099-01-01T00:00:00Z"
+            }]
+        })
+        .to_string();
+        let no_scope_cfg = load_ai_status(
+            Some(&dir),
+            &|k| {
+                if k == "ai:chatgpt_credentials" {
+                    Ok(Some(missing_scope_creds.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+            "nonce-1",
+        )
+        .unwrap();
+        assert!(!no_scope_cfg.ready);
+
+        // If chatgptModel is unset, never fall back to API-key `model` field.
+        std::fs::write(
+            dir.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "chatgpt",
+                "model": "grok-4.7"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let no_model_cfg = load_ai_status(
+            Some(&dir),
+            &|k| {
+                if k == "ai:chatgpt_credentials" {
+                    Ok(Some(valid_creds.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+            "nonce-1",
+        )
+        .unwrap();
+        assert!(!no_model_cfg.ready);
+        assert!(no_model_cfg.model.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

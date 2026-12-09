@@ -69,6 +69,23 @@ async function run() {
   ui.run(`globalThis.reopened='';openDialog=id=>{reopened=id;};closeDialog=async()=>{};askConfirm=async()=>({ok:true});loadScheduled=async()=>{};resumeDraft=async()=>{throw new Error('Fixture read failure');};call=async()=>({emailId:'durable-draft',accountId:'a',sendAt:'2099-01-01T08:00:00Z'});`);
   await assert.rejects(ui.run(`editScheduledMail({id:'queued',accountId:'a',status:'pending'})`),/saved in local Drafts.*Resume it from Drafts/);
   assert.equal(ui.run('reopened'),'scheduled-dialog','editor failure must return to the visible queue error surface');
+  ui.run(`globalThis.filingCalls=[];globalThis.paintProposals=()=>{};globalThis.showStatus=()=>{};globalThis.loadAgent=async()=>{};globalThis.askConfirm=async()=>({ok:true});state.accounts=[{id:'b',provider:'imap',folders:[{id:'Archive',name:'Archive',path:'Archive'}]}];call=async(ch,p)=>{filingCalls.push({ch,p});if(ch==='emailBrain:confirmProposal'&&p?.phase==='prepare')return{accepted:true,ready:true,accountId:'b',messageId:'source',labelName:'Archive',sourceFolderPath:'INBOX',targetFolderPath:'Archive',proposals:[]};if(ch==='mail:moveToFolder')return{outcomes:[{id:'source',status:'completed',actionId:'act-imap-1'}],pending:[]};if(ch==='emailBrain:confirmProposal')return{accepted:true,pending:false,detail:'Moved to “Archive”.',proposals:[]};return{};};`);
+  await ui.run(`globalThis.testProp={id:'p-ok',accountId:'b',messageId:'source',labelName:'Archive',status:'pending'};confirmProposal(testProp)`);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:moveToFolder,emailBrain:confirmProposal');
+  assert.equal(ui.run(`filingCalls[2].p.filing.status`),'completed');
+  assert.equal(ui.run(`testProp.status`),'confirmed');
+  ui.run(`globalThis.filingCalls=[];state.accounts=[{id:'g',platform:'gmail',folders:[{id:'Archive',name:'Archive',path:'Archive'}]},{id:'o',platform:'outlook',folders:[{id:'Archive',name:'Archive',path:'Archive'}]},{id:'b',platform:'imap',folders:[{id:'Archive',name:'Archive',path:'Archive'}]}];call=async(ch,p)=>{filingCalls.push({ch,p});if(ch==='emailBrain:confirmProposal'&&p?.phase==='prepare')return{accepted:true,ready:true,accountId:p.proposalId==='p-o'?'o':p.proposalId==='p-empty'?'b':'g',messageId:'source',labelName:'Archive',sourceFolderPath:'INBOX',targetFolderPath:'Archive',proposals:[]};if(ch==='mail:listProviderFolders')return{api:true,provider:p.accountId==='g'?'google':'outlook',folders:[{id:'PROV_ARC',name:'Archive'}]};if(ch==='mail:modifyMessageLabels')throw new Error('Gmail label write failed');if(ch==='mail:moveProviderMessage')throw new Error('Outlook move write timed out');if(ch==='mail:moveToFolder')return{outcomes:[],pending:[]};if(ch==='emailBrain:confirmProposal')return{accepted:false,pending:false,error:p?.filing?.error||'failed',proposals:[]};return{};};`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-g',accountId:'g',messageId:'source',labelName:'Archive',status:'pending'})`),/Gmail label write failed/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:listProviderFolders,mail:modifyMessageLabels,emailBrain:confirmProposal','matched Gmail write error must not fall back to mail:moveToFolder');
+  assert.equal(ui.run(`filingCalls[3].p.filing.status`),'failed');
+  ui.run(`globalThis.filingCalls=[];`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-o',accountId:'o',messageId:'source',labelName:'Archive',status:'pending'})`),/Outlook move write timed out/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:listProviderFolders,mail:moveProviderMessage,emailBrain:confirmProposal','matched Outlook write error must not fall back to mail:moveToFolder');
+  assert.equal(ui.run(`filingCalls[3].p.filing.status`),'unknown');
+  ui.run(`globalThis.filingCalls=[];`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-empty',accountId:'b',messageId:'source',labelName:'Archive',status:'pending'})`),/did not confirm/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:moveToFolder,emailBrain:confirmProposal');
+  assert.equal(ui.run(`filingCalls[2].p.filing.status`),'unknown','empty moveToFolder pending array must not be treated as truthy pending');
   console.log('ux-remainder-ok');
 }
 module.exports={run};

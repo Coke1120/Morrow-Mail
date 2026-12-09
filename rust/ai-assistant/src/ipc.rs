@@ -112,7 +112,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
 
     let reply = match channel {
         "emailBrain:getCached" => {
-            let snap = brain_handlers::snapshot(&ai_dir, &cfg, Some(&profile_dir));
+            let snap = brain_handlers::snapshot(host, &ai_dir, &cfg, Some(&profile_dir));
             brain_handlers::ok(snap)
         }
         "emailBrain:getRefreshStatus" => {
@@ -137,8 +137,10 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         "emailBrain:saveCategories" => {
             brain_handlers::save_categories(&ai_dir, categories_param(payload))
         }
-        "emailBrain:addCategoryViaPrompt" => brain_handlers::add_category_via_prompt(&cfg, params),
-        "emailBrain:fixCategory" => brain_handlers::fix_category(&cfg, params),
+        "emailBrain:addCategoryViaPrompt" => {
+            brain_handlers::add_category_via_prompt(host, &cfg, params)
+        }
+        "emailBrain:fixCategory" => brain_handlers::fix_category(host, &cfg, params),
         "emailBrain:fixItem" => brain_handlers::fix_item(host, &ai_dir, &profile_dir, &cfg, params),
         "emailBrain:getSkills" => {
             let store = AgentStore::load(&ai_dir);
@@ -160,7 +162,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         }
         "emailBrain:deleteSkillSchedule" => brain_handlers::delete_skill_schedule(&ai_dir, params),
         "emailBrain:confirmProposal" => {
-            brain_handlers::confirm_proposal(&ai_dir, &profile_dir, params)
+            brain_handlers::confirm_proposal(host, &ai_dir, &profile_dir, params)
         }
         "emailBrain:dismissProposal" => brain_handlers::dismiss_proposal(&ai_dir, params),
         "emailBrain:getAiDraftEditLog"
@@ -171,6 +173,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
 
         "nativeAgent:home" | "nativeAgent:home:todosCached" | "nativeAgent:getTriage" => {
             brain_handlers::ok(agent_handlers::home_payload(
+                host,
                 &ai_dir,
                 &profile_dir,
                 &cfg,
@@ -180,7 +183,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         "nativeAgent:home:skills" => agent_handlers::home_skills(&ai_dir),
         "nativeAgent:home:librarySkills" => agent_handlers::home_library_skills(&ai_dir),
         "nativeAgent:home:refreshTaxonomy" => {
-            agent_handlers::refresh_taxonomy(&ai_dir, &profile_dir, &cfg)
+            agent_handlers::refresh_taxonomy(host, &ai_dir, &profile_dir, &cfg)
         }
         "nativeAgent:home:todoUpdate" => {
             agent_handlers::todo_update(host, &ai_dir, &profile_dir, &cfg, params)
@@ -671,17 +674,59 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let prepared = dispatch(
+            &mut host,
+            "emailBrain:confirmProposal",
+            &json!({ "proposalId": prop_id, "phase": "prepare" }),
+        )
+        .unwrap();
+        assert_eq!(prepared["value"]["data"]["accepted"], json!(true));
+        assert_eq!(prepared["value"]["data"]["ready"], json!(true));
+        assert_eq!(
+            prepared["value"]["data"]["targetFolderPath"],
+            json!("Planning")
+        );
+
         let confirmed = dispatch(
             &mut host,
             "emailBrain:confirmProposal",
             &json!({ "proposalId": prop_id }),
         )
         .unwrap();
-        assert_eq!(confirmed["value"]["data"]["accepted"], json!(false));
+        assert_eq!(confirmed["value"]["data"]["accepted"], json!(true));
+        assert_eq!(confirmed["value"]["data"]["pending"], json!(false));
+        let conn = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        let moved_folder: String = conn
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved_folder, "Planning");
+        // Move back to INBOX so a follow-up skill run + dismiss test has a valid inbox target.
+        conn.execute(
+            "UPDATE messages SET folder_path = 'INBOX' WHERE id = 'm-1'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let second_run = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "skillId": custom_id }),
+        )
+        .unwrap();
+        assert_eq!(second_run["value"]["data"]["accepted"], json!(true));
+        let prop_id_2 = second_run["value"]["data"]["proposals"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let dismissed = dispatch(
             &mut host,
             "emailBrain:dismissProposal",
-            &json!({ "proposalId": prop_id }),
+            &json!({ "proposalId": prop_id_2 }),
         )
         .unwrap();
         assert_eq!(dismissed["value"]["data"]["accepted"], json!(true));
@@ -1212,5 +1257,405 @@ mod tests {
             .unwrap();
             assert!(!has_accounts(sym_dir.path()));
         }
+    }
+
+    #[test]
+    fn chatgpt_oauth_chat_completions_uses_responses_sse_and_bearer_token() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx_req, rx_req) = std::sync::mpsc::channel::<(String, Value)>();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 32 * 1024];
+            let mut filled = 0usize;
+            let mut body_start = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut buf[filled..]).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+                if body_start.is_none() {
+                    if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdrs.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        body_start = Some(pos + 4);
+                    }
+                }
+                if let Some(bs) = body_start {
+                    if filled >= bs + content_len {
+                        break;
+                    }
+                }
+            }
+            let bs = body_start.unwrap_or(filled);
+            let head = String::from_utf8_lossy(&buf[..bs]).to_string();
+            let req_json: Value =
+                serde_json::from_slice(&buf[bs..bs + content_len]).unwrap_or(json!({}));
+            let _ = tx_req.send((head, req_json));
+
+            let sse = concat!(
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"One inbox budget review awaits you.\"}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let dir = TempDir::new().unwrap();
+        seed_synthetic_mail_db(dir.path());
+        std::fs::write(
+            dir.path().join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "chatgpt",
+                "chatgptModel": "gpt-5.4",
+                "chatgptEndpoint": format!("http://127.0.0.1:{port}/v1/responses")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut host = TestHost::new(dir.path());
+        // Manual ChatGPT action must work even when backgroundConsent is false.
+        host.write_secret(
+            "ai:chatgpt_credentials",
+            &json!({
+                "version": 1,
+                "activeId": "acct-oauth-1",
+                "registrations": [{
+                    "id": "acct-oauth-1",
+                    "connected": true,
+                    "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                    "backgroundConsent": false,
+                    "accessToken": "chatgpt-oauth-tok-1",
+                    "expiresAt": "2099-01-01T00:00:00Z"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reply = dispatch(
+            &mut host,
+            "nativeAgent:chat",
+            &json!({ "text": "What needs review?" }),
+        )
+        .unwrap();
+        assert_eq!(
+            reply["value"]["data"]["turn"]["text"],
+            json!("One inbox budget review awaits you.")
+        );
+        assert_eq!(reply["value"]["data"]["turn"]["error"], json!(false));
+
+        let (head, body) = rx_req.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(head.starts_with("POST /v1/responses "));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("authorization: bearer chatgpt-oauth-tok-1"));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("accept: text/event-stream"));
+        assert_eq!(body["model"], "gpt-5.4");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert!(body.get("messages").is_none());
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["input"][0]["role"], "developer");
+
+        // Expired ChatGPT credentials fail closed before making network call.
+        host.write_secret(
+            "ai:chatgpt_credentials",
+            &json!({
+                "version": 1,
+                "activeId": "acct-oauth-1",
+                "registrations": [{
+                    "id": "acct-oauth-1",
+                    "connected": true,
+                    "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                    "backgroundConsent": false,
+                    "accessToken": "expired-tok",
+                    "expiresAt": "2020-01-01T00:00:00Z"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let expired_reply = dispatch(
+            &mut host,
+            "nativeAgent:chat",
+            &json!({ "text": "Still connected?" }),
+        )
+        .unwrap();
+        assert_eq!(expired_reply["value"]["data"]["turn"]["error"], json!(true));
+        let err_txt = expired_reply["value"]["data"]["turn"]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(err_txt.contains("Settings -> AI"), "err={err_txt}");
+        assert!(!err_txt.contains("Morrow Mail -> AI Setup"));
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn native_agent_triage_checks_ai_and_mailbox_gate_before_automatic_consent() {
+        // 1. Connected mailbox, no API key / no ChatGPT login, automatic open: must report needs_key, not consent_required.
+        let dir = TempDir::new().unwrap();
+        seed_synthetic_mail_db(dir.path());
+        let mut host = TestHost::new(dir.path());
+
+        let no_key_res = dispatch(
+            &mut host,
+            "nativeAgent:triage",
+            &json!({ "source": "open" }),
+        )
+        .unwrap();
+        assert_eq!(no_key_res["value"]["data"]["accepted"], json!(false));
+        assert_eq!(no_key_res["value"]["data"]["reason"], json!("needs_key"));
+        let msg = no_key_res["value"]["data"]["error"].as_str().unwrap_or("");
+        assert!(msg.contains("Settings -> AI"), "msg={msg}");
+        assert!(!msg.contains("Automatic processing is off"));
+
+        // 2. ChatGPT mode selected without credentials, automatic open: must also report needs_key.
+        std::fs::write(
+            dir.path().join("ai.json"),
+            serde_json::to_vec(&json!({ "authMode": "chatgpt", "chatgptModel": "gpt-5.4" }))
+                .unwrap(),
+        )
+        .unwrap();
+        let cg_unauth_res = dispatch(
+            &mut host,
+            "nativeAgent:triage",
+            &json!({ "source": "open" }),
+        )
+        .unwrap();
+        assert_eq!(cg_unauth_res["value"]["data"]["reason"], json!("needs_key"));
+
+        // 3. Configured API key, no mailbox connected, automatic open: must report needs_mailbox, not consent_required.
+        let no_mail_dir = TempDir::new().unwrap();
+        std::fs::write(
+            no_mail_dir.path().join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": "https://api.x.ai/v1",
+                "model": "grok-4.7",
+                "apiKey": "k-1"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut no_mail_host = TestHost::new(no_mail_dir.path());
+        let no_mail_res = dispatch(
+            &mut no_mail_host,
+            "nativeAgent:triage",
+            &json!({ "source": "open" }),
+        )
+        .unwrap();
+        assert_eq!(
+            no_mail_res["value"]["data"]["reason"],
+            json!("needs_mailbox")
+        );
+
+        // 4. Both AI configured and mailbox connected, background consent off: reports consent_required.
+        std::fs::write(
+            dir.path().join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": "https://api.x.ai/v1",
+                "model": "grok-4.7",
+                "apiKey": "k-1"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let consent_res = dispatch(
+            &mut host,
+            "nativeAgent:triage",
+            &json!({ "source": "open" }),
+        )
+        .unwrap();
+        assert_eq!(consent_res["value"]["data"]["accepted"], json!(false));
+        assert_eq!(
+            consent_res["value"]["data"]["reason"],
+            json!("consent_required")
+        );
+        let consent_msg = consent_res["value"]["data"]["error"].as_str().unwrap_or("");
+        assert!(
+            consent_msg.contains("Run background AI"),
+            "msg={consent_msg}"
+        );
+        assert!(consent_msg.contains("Settings -> AI"), "msg={consent_msg}");
+    }
+
+    #[test]
+    fn confirm_proposal_supports_filing_receipts_and_reconciles_mail_actions() {
+        let dir = TempDir::new().unwrap();
+        seed_synthetic_mail_db(dir.path());
+        let conn = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE mail_actions (
+               id TEXT PRIMARY KEY,
+               batch_id TEXT NOT NULL,
+               message_id TEXT NOT NULL,
+               account_id TEXT NOT NULL,
+               generation INTEGER NOT NULL,
+               intent_json TEXT NOT NULL,
+               prior_json TEXT NOT NULL,
+               prior_row_json TEXT,
+               source_json TEXT NOT NULL,
+               phase TEXT NOT NULL,
+               receipt TEXT,
+               error TEXT,
+               undo_op_id TEXT,
+               created_at INTEGER NOT NULL
+             );
+             INSERT INTO mail_actions (id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at) VALUES
+               ('act-done', 'b1', 'm-1', 'acc-1', 1, '{}', '{}', NULL, '{}', 'closed', 'completed', NULL, NULL, 1),
+               ('act-sup', 'b1', 'm-1', 'acc-1', 2, '{}', '{}', NULL, '{}', 'closed', 'superseded', NULL, NULL, 2),
+               ('act-unk', 'b1', 'm-1', 'acc-1', 3, '{}', '{}', NULL, '{}', 'closed', 'unknown', 'Connection lost after UID MOVE; check mailbox.', NULL, 3),
+               ('act-fail', 'b1', 'm-1', 'acc-1', 4, '{}', '{}', NULL, '{}', 'closed', 'failed', 'Mailbox rejected MOVE.', NULL, 4),
+               ('act-acc', 'b1', 'm-1', 'acc-1', 5, '{}', '{}', NULL, '{}', 'accepted', NULL, NULL, NULL, 5),
+               ('act-pub', 'b1', 'm-1', 'acc-1', 6, '{}', '{}', NULL, '{}', 'publishing', 'completed', NULL, NULL, 6),
+               ('act-closed-null', 'b1', 'm-1', 'acc-1', 7, '{}', '{}', NULL, '{}', 'closed', NULL, NULL, NULL, 7);",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(crate::mailbox::lookup_mail_action(dir.path(), "act-acc").is_none());
+        assert!(crate::mailbox::lookup_mail_action(dir.path(), "act-pub").is_none());
+        assert!(crate::mailbox::lookup_mail_action(dir.path(), "act-closed-null").is_none());
+
+        let mut store = crate::store::AgentStore::load(dir.path());
+        store.proposals = [
+            "p-commit",
+            "p-pending",
+            "p-sup",
+            "p-unk",
+            "p-fail",
+            "p-acc",
+            "p-pub",
+        ]
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "kind": "move",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "status": "pending"
+            })
+        })
+        .collect();
+        store.save(dir.path()).unwrap();
+
+        let mut host = TestHost::new(dir.path());
+        let committed = dispatch(
+            &mut host,
+            "emailBrain:confirmProposal",
+            &json!({
+                "proposalId": "p-commit",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "filing": { "status": "completed", "actionId": "act-imap-1", "detail": "Moved to “Planning”." }
+            }),
+        )
+        .unwrap();
+        assert_eq!(committed["value"]["data"]["accepted"], json!(true));
+        assert_eq!(committed["value"]["data"]["pending"], json!(false));
+
+        for (pid, aid) in [
+            ("p-pending", "act-done"),
+            ("p-sup", "act-sup"),
+            ("p-unk", "act-unk"),
+            ("p-fail", "act-fail"),
+            ("p-acc", "act-acc"),
+            ("p-pub", "act-pub"),
+        ] {
+            let queued = dispatch(
+                &mut host,
+                "emailBrain:confirmProposal",
+                &json!({
+                    "proposalId": pid,
+                    "messageId": "m-1",
+                    "accountId": "acc-1",
+                    "labelName": "Planning",
+                    "filing": { "status": "pending", "actionId": aid }
+                }),
+            )
+            .unwrap();
+            assert_eq!(queued["value"]["data"]["accepted"], json!(false), "{pid}");
+            assert_eq!(queued["value"]["data"]["pending"], json!(true), "{pid}");
+        }
+
+        // Loading home reconciles closed mail_actions while leaving accepted/publishing pending.
+        let home = dispatch(&mut host, "nativeAgent:home", &json!({})).unwrap();
+        let pending_props = home["value"]["data"]["proposals"].as_array().unwrap();
+        assert_eq!(pending_props.len(), 5);
+        let by_id = |id: &str| {
+            pending_props
+                .iter()
+                .find(|p| p["id"].as_str() == Some(id))
+                .unwrap()
+        };
+        assert_eq!(by_id("p-sup")["filing"]["status"], json!("unknown"));
+        assert!(by_id("p-sup")["filing"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("superseded"));
+        assert_eq!(by_id("p-unk")["filing"]["status"], json!("unknown"));
+        assert_eq!(
+            by_id("p-unk")["filing"]["error"],
+            json!("Connection lost after UID MOVE; check mailbox.")
+        );
+        assert_eq!(by_id("p-fail")["filing"]["status"], json!("failed"));
+        assert_eq!(
+            by_id("p-fail")["filing"]["error"],
+            json!("Mailbox rejected MOVE.")
+        );
+        assert_eq!(by_id("p-acc")["filing"]["status"], json!("pending"));
+        assert_eq!(by_id("p-pub")["filing"]["status"], json!("pending"));
+
+        // Superseded, unknown, and in-progress proposals refuse silent retry; failed may prepare retry.
+        for (pid, expected_pending) in [
+            ("p-sup", false),
+            ("p-unk", false),
+            ("p-acc", true),
+            ("p-pub", true),
+        ] {
+            let retry = dispatch(
+                &mut host,
+                "emailBrain:confirmProposal",
+                &json!({ "proposalId": pid }),
+            )
+            .unwrap();
+            assert_eq!(retry["value"]["data"]["accepted"], json!(false), "{pid}");
+            assert_eq!(
+                retry["value"]["data"]["pending"],
+                json!(expected_pending),
+                "{pid}"
+            );
+        }
+        let retry_fail = dispatch(
+            &mut host,
+            "emailBrain:confirmProposal",
+            &json!({ "proposalId": "p-fail", "phase": "prepare" }),
+        )
+        .unwrap();
+        assert_eq!(retry_fail["value"]["data"]["accepted"], json!(true));
     }
 }

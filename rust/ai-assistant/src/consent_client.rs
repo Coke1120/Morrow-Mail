@@ -1,4 +1,4 @@
-use crate::store::read_json_or;
+use crate::store::{now_ms, parse_iso_opt, read_json_or};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use serde_json::{json, Value};
 use std::{
@@ -11,7 +11,7 @@ pub const DEFAULT_BASE_URL: &str = "https://api.x.ai/v1";
 pub const DEFAULT_MODEL: &str = "grok-4.7";
 pub const CONSENT_REQUIRED_CODE: &str = "ai-consent-required";
 pub const AUTO_BLOCKED_MSG: &str =
-    "Automatic processing is off. Check Automatic processing in Settings -> AI.";
+    "Automatic processing is off. Choose Run background AI under Automatic processing in Settings -> AI.";
 
 #[derive(Clone, Debug)]
 pub struct AiConfig {
@@ -20,11 +20,21 @@ pub struct AiConfig {
     pub api_key: String,
     pub auth_mode: String,
     pub chatgpt_model: String,
+    #[cfg(test)]
+    pub chatgpt_endpoint: String,
 }
 
 impl AiConfig {
     pub fn has_key(&self) -> bool {
         self.auth_mode == "chatgpt" || !self.api_key.is_empty()
+    }
+
+    pub fn is_configured(&self, host: &dyn SpokeHost) -> bool {
+        if self.auth_mode == "chatgpt" {
+            !self.active_model().is_empty() && chatgpt_access_token(host).is_ok()
+        } else {
+            !self.api_key.is_empty()
+        }
     }
 
     pub fn active_model(&self) -> &str {
@@ -38,7 +48,18 @@ impl AiConfig {
     pub fn completions_url(&self) -> Result<String, String> {
         let base = self.base_url.trim().trim_end_matches('/');
         let raw = if self.auth_mode == "chatgpt" {
-            "https://api.openai.com/v1/responses".to_owned()
+            #[cfg(test)]
+            {
+                if !self.chatgpt_endpoint.is_empty() {
+                    self.chatgpt_endpoint.clone()
+                } else {
+                    "https://api.openai.com/v1/responses".to_owned()
+                }
+            }
+            #[cfg(not(test))]
+            {
+                "https://api.openai.com/v1/responses".to_owned()
+            }
         } else if base.ends_with("/chat/completions") {
             base.to_owned()
         } else {
@@ -136,6 +157,10 @@ pub fn load_ai_config(host: &dyn SpokeHost, ai_dir: &Path) -> AiConfig {
         auth_mode,
         chatgpt_model: non_empty(file_cfg["chatgptModel"].as_str())
             .or_else(|| non_empty(secret_cfg["chatgptModel"].as_str()))
+            .unwrap_or_default(),
+        #[cfg(test)]
+        chatgpt_endpoint: non_empty(file_cfg["chatgptEndpoint"].as_str())
+            .or_else(|| non_empty(secret_cfg["chatgptEndpoint"].as_str()))
             .unwrap_or_default(),
     }
 }
@@ -249,27 +274,62 @@ fn consent_fingerprint(
     sha256_hex(payload.to_string().as_bytes())
 }
 
-fn verify_chatgpt_credentials(host: &dyn SpokeHost) -> Result<Value, String> {
+fn is_chatgpt_token_expired(expires_at: Option<&Value>) -> bool {
+    let Some(val) = expires_at else {
+        return false;
+    };
+    if val.is_null() {
+        return false;
+    }
+    let cur_ms = now_ms() as f64;
+    if let Some(n) = val.as_f64() {
+        if !n.is_finite() || n <= 0.0 {
+            return true;
+        }
+        let expires_ms = if n < 10_000_000_000.0 { n * 1000.0 } else { n };
+        return expires_ms <= cur_ms;
+    }
+    if let Some(s) = val.as_str().map(str::trim) {
+        if s.is_empty() {
+            return false;
+        }
+        let normalized;
+        let candidate = if let Some(prefix) = s.strip_suffix("+00:00") {
+            normalized = format!("{prefix}Z");
+            normalized.as_str()
+        } else {
+            s
+        };
+        return match parse_iso_opt(Some(candidate)) {
+            Some(ms) => (ms as f64) <= cur_ms,
+            None => true,
+        };
+    }
+    true
+}
+
+fn active_chatgpt_registration(host: &dyn SpokeHost) -> Result<(String, Value), String> {
     let raw = host
         .read_secret("ai:chatgpt_credentials")
-        .map_err(|_| AUTO_BLOCKED_MSG.to_owned())?
-        .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
-    let creds: Value = serde_json::from_str(&raw).map_err(|_| AUTO_BLOCKED_MSG.to_owned())?;
+        .map_err(|_| "Connect ChatGPT in Settings -> AI.".to_owned())?
+        .ok_or_else(|| "Connect ChatGPT in Settings -> AI.".to_owned())?;
+    let creds: Value =
+        serde_json::from_str(&raw).map_err(|_| "Connect ChatGPT in Settings -> AI.".to_owned())?;
     if creds.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(AUTO_BLOCKED_MSG.into());
+        return Err("Connect ChatGPT in Settings -> AI.".into());
     }
     let active_id = creds["activeId"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
+        .ok_or_else(|| "Connect ChatGPT in Settings -> AI.".to_owned())?;
     let regs = creds["registrations"]
         .as_array()
-        .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
+        .ok_or_else(|| "Connect ChatGPT in Settings -> AI.".to_owned())?;
     let reg = regs
         .iter()
         .find(|entry| entry["id"].as_str().map(str::trim) == Some(active_id))
-        .ok_or_else(|| AUTO_BLOCKED_MSG.to_owned())?;
+        .ok_or_else(|| "Connect ChatGPT in Settings -> AI.".to_owned())?;
     let has_required_scopes = reg["scopes"].as_array().is_some_and(|scopes| {
         scopes.iter().any(|s| s.as_str() == Some("resource.invoke"))
             && scopes
@@ -279,14 +339,27 @@ fn verify_chatgpt_credentials(host: &dyn SpokeHost) -> Result<Value, String> {
     let has_token = reg["accessToken"]
         .as_str()
         .is_some_and(|t| !t.trim().is_empty());
-    if reg["connected"].as_bool() != Some(true)
-        || reg["backgroundConsent"].as_bool() != Some(true)
-        || !has_required_scopes
-        || !has_token
-    {
+    if reg["connected"].as_bool() != Some(true) || !has_required_scopes || !has_token {
+        return Err("Connect ChatGPT in Settings -> AI.".into());
+    }
+    if is_chatgpt_token_expired(reg.get("expiresAt")) {
+        return Err("Your ChatGPT session expired. Reconnect ChatGPT in Settings -> AI.".into());
+    }
+    Ok((active_id.to_owned(), reg.clone()))
+}
+
+pub fn chatgpt_access_token(host: &dyn SpokeHost) -> Result<String, String> {
+    let (_, reg) = active_chatgpt_registration(host)?;
+    Ok(reg["accessToken"].as_str().unwrap_or("").trim().to_owned())
+}
+
+fn verify_chatgpt_credentials(host: &dyn SpokeHost) -> Result<Value, String> {
+    let (active_id, reg) =
+        active_chatgpt_registration(host).map_err(|_| AUTO_BLOCKED_MSG.to_owned())?;
+    if reg["backgroundConsent"].as_bool() != Some(true) {
         return Err(AUTO_BLOCKED_MSG.into());
     }
-    Ok(Value::String(active_id.to_owned()))
+    Ok(Value::String(active_id))
 }
 
 /// Strict automatic/background AI consent gate matching `host/ai-consent.js`.
@@ -349,15 +422,150 @@ pub fn verify_automatic_consent(
     Ok(())
 }
 
+fn extract_responses_output_text(resp: &Value) -> String {
+    if let Some(text) = resp.get("output_text").and_then(Value::as_str) {
+        if !text.is_empty() {
+            return text.to_owned();
+        }
+    }
+    let mut out = String::new();
+    if let Some(items) = resp.get("output").and_then(Value::as_array) {
+        for item in items {
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(kind, "output_text" | "text" | "") {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
+fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed)
+            .map_err(|_| "The AI endpoint returned invalid JSON.".to_owned())?;
+        if let Some(err_msg) = parsed["error"]["message"].as_str() {
+            return Err(format!("ChatGPT request failed: {err_msg}"));
+        }
+        if parsed.get("error").is_some_and(|v| !v.is_null()) {
+            return Err("ChatGPT request failed.".into());
+        }
+        if let Some(status) = parsed.get("status").and_then(Value::as_str) {
+            if status != "completed" {
+                return Err(format!("ChatGPT response was {status}."));
+            }
+        }
+        let text = extract_responses_output_text(&parsed);
+        if text.is_empty() {
+            return Err("The model returned no text content.".into());
+        }
+        return Ok(text);
+    }
+
+    let mut delta_text = String::new();
+    let mut completed_text = String::new();
+    let mut seen_completed = false;
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = rest.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+            "response.output_text.delta" => {
+                if let Some(d) = ev.get("delta").and_then(Value::as_str) {
+                    delta_text.push_str(d);
+                }
+            }
+            "response.completed" => {
+                let resp_obj = &ev["response"];
+                if let Some(err_msg) = resp_obj["error"]["message"].as_str() {
+                    return Err(format!("ChatGPT request failed: {err_msg}"));
+                }
+                let status = resp_obj.get("status").and_then(Value::as_str).unwrap_or("");
+                if status != "completed" {
+                    return Err(format!(
+                        "ChatGPT response was {}.",
+                        if status.is_empty() {
+                            "incomplete"
+                        } else {
+                            status
+                        }
+                    ));
+                }
+                seen_completed = true;
+                completed_text = extract_responses_output_text(resp_obj);
+            }
+            "response.incomplete" | "response.failed" => {
+                let msg = ev["response"]["error"]["message"]
+                    .as_str()
+                    .or_else(|| ev["error"]["message"].as_str())
+                    .unwrap_or("ChatGPT response ended early.");
+                return Err(msg.to_owned());
+            }
+            "response.refusal.delta" => {
+                let msg = ev["delta"]
+                    .as_str()
+                    .unwrap_or("ChatGPT declined the request.");
+                return Err(msg.to_owned());
+            }
+            "error" => {
+                let msg = ev["error"]["message"]
+                    .as_str()
+                    .or_else(|| ev["message"].as_str())
+                    .unwrap_or("ChatGPT stream error.");
+                return Err(msg.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    if !seen_completed {
+        return Err("ChatGPT response stream ended before completion.".into());
+    }
+    let text = if !delta_text.is_empty() {
+        delta_text
+    } else {
+        completed_text
+    };
+    if text.is_empty() {
+        return Err("The model returned no text content.".into());
+    }
+    Ok(text)
+}
+
 pub fn chat_completions(
+    host: &dyn SpokeHost,
     cfg: &AiConfig,
     messages: Vec<Value>,
     temperature: f32,
 ) -> Result<String, String> {
     let url = cfg.completions_url()?;
-    if !cfg.has_key() {
-        return Err("Choose ChatGPT or add an API key in Morrow Mail -> AI Setup.".into());
-    }
+    let is_chatgpt = cfg.auth_mode == "chatgpt";
+    let bearer_token = if is_chatgpt {
+        chatgpt_access_token(host)?
+    } else {
+        if cfg.api_key.is_empty() {
+            return Err("Choose ChatGPT or add an API key in Settings -> AI.".into());
+        }
+        cfg.api_key.clone()
+    };
     let model = cfg.active_model().to_owned();
     if model.is_empty() {
         return Err("Model id is required.".into());
@@ -374,18 +582,42 @@ pub fn chat_completions(
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
-        let payload = serde_json::to_string(&json!({
-            "model": model,
-            "temperature": temperature,
-            "messages": messages,
-        }))
-        .map_err(|e| e.to_string())?;
+        let payload = if is_chatgpt {
+            let input: Vec<Value> = messages
+                .into_iter()
+                .map(|m| {
+                    let role = match m.get("role").and_then(Value::as_str).unwrap_or("user") {
+                        "system" => "developer",
+                        other => other,
+                    };
+                    json!({
+                        "role": role,
+                        "content": m.get("content").cloned().unwrap_or_else(|| json!("")),
+                    })
+                })
+                .collect();
+            serde_json::to_string(&json!({
+                "model": model,
+                "store": false,
+                "stream": true,
+                "input": input,
+            }))
+            .map_err(|e| e.to_string())?
+        } else {
+            serde_json::to_string(&json!({
+                "model": model,
+                "temperature": temperature,
+                "messages": messages,
+            }))
+            .map_err(|e| e.to_string())?
+        };
         let mut req = client
             .post(&url)
+            .bearer_auth(&bearer_token)
             .header("content-type", "application/json")
             .body(payload);
-        if !cfg.api_key.is_empty() {
-            req = req.bearer_auth(&cfg.api_key);
+        if is_chatgpt {
+            req = req.header("accept", "text/event-stream, application/json");
         }
         let resp = req
             .send()
@@ -402,6 +634,9 @@ pub fn chat_completions(
                 "AI endpoint returned HTTP {}: {preview}",
                 status.as_u16()
             ));
+        }
+        if is_chatgpt {
+            return parse_chatgpt_responses_body(&body);
         }
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|_| "The AI endpoint returned invalid JSON.".to_owned())?;
