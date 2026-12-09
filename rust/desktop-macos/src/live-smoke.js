@@ -62,6 +62,25 @@ if (location.search === "?role=reader") {
   );
   await morrow.invoke("reader:clearLocalMessageLink");
   if ((await morrow.invoke("reader:smokeStatus")) === 4) {
+    const arrangedOpen = await morrow.arrangeReaderPair();
+    assert(
+      arrangedOpen?.ok === true,
+      `reader:arrangePair should succeed while Reader is open: ${JSON.stringify(arrangedOpen)}`,
+    );
+    const pairFrames = await morrow.invoke("live:smokeWindowAction", { action: "windowFrames" });
+    assert(
+      pairFrames?.main
+        && pairFrames?.reader
+        && pairFrames.main.width > 0
+        && pairFrames.reader.width > 0
+        && pairFrames.main.x + pairFrames.main.width <= pairFrames.reader.x + 1,
+      `Side-by-side reader frames overlapped or invalid: ${JSON.stringify(pairFrames)}`,
+    );
+    await morrow.invoke("live:smokeWindowAction", {
+      action: "saveReaderBounds",
+      width: 780,
+      height: 520,
+    });
     window.close();
   }
   return "Live Reader passed";
@@ -571,6 +590,24 @@ assert(botAccess?.success === true && Array.isArray(botAccess.data?.accounts) &&
 const debugLog = await morrow.invoke("host:getDebugLog", { limit: 50 });
 assert(debugLog?.success === true && Array.isArray(debugLog.data?.lines), "host:getDebugLog failed");
 
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", cancelled: true });
+const debugExportCancelled = await morrow.invoke("host:getDebugLog", {
+  action: "export",
+  filename: "morrow-debug-log.txt",
+  content: "smoke debug log",
+});
+assert(debugExportCancelled?.success === true,
+  `Simulated cancelled host:getDebugLog export failed: ${JSON.stringify(debugExportCancelled)}`);
+
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", path: "relative/unsafe.txt" });
+const debugExportRejected = await morrow.invoke("host:getDebugLog", {
+  action: "export",
+  filename: "morrow-debug-log.txt",
+  content: "smoke debug log",
+});
+assert(debugExportRejected?.success === false && debugExportRejected.error?.code === "invalid",
+  `Unsafe host:getDebugLog export path was not rejected: ${JSON.stringify(debugExportRejected)}`);
+
 const copiedTable = await morrow.invoke("mail-list:copyAsTable", [{
   from: "Alice <alice@example.invalid>",
   subject: "=SUM(1,2) " + "x".repeat(5000),
@@ -624,6 +661,7 @@ for (const [submenuTitle, itemTitle, action, keyEquivalent, mods, hasTarget] of 
   ["Morrow Mail", "Quit Morrow Mail", "terminate:", "q", CMD, false],
   ["File", "New Mail", "newMailMenu:", "n", CMD, true],
   ["File", "Preview Reader as PDF…", "previewReaderPdf:", "", 0, true],
+  ["File", "Print…", "printActiveView:", "p", CMD, true],
   ["File", "Close Window", "performClose:", "w", CMD, false],
   ["Edit", "Undo", "undo:", "z", CMD, false],
   ["Edit", "Redo", "redo:", "Z", CMD | SHIFT, false],
@@ -705,6 +743,15 @@ assert(cmdZero?.matchedAction === "resetPageZoom:" && (cmdZero.windowHandled || 
 assert(Math.abs((await morrow.invoke("live:smokeWindowAction", { action: "pageZoom" })) - 1.0) < 0.01,
   "Actual Size did not reset pageZoom to 1.0");
 
+assert((await morrow.invoke("live:smokeWindowAction", { action: "validateMenuAction", selector: "printActiveView:" })) === true,
+  "File -> Print… should be enabled on Main window");
+const printBefore = await morrow.invoke("live:smokeWindowAction", { action: "printCount" });
+const cmdP = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "p" });
+assert(cmdP?.matchedAction === "printActiveView:" && (cmdP.windowHandled || cmdP.menuHandled),
+  `Cmd+P dispatch failed: ${JSON.stringify(cmdP)}`);
+await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "printCount" })) === printBefore + 1,
+  "Cmd+P did not increment printActiveView: counter", 40);
+
 const menuEvents = [];
 const offMenu = morrow.on("host:menuAction", ev => menuEvents.push(ev?.action));
 const cmdN = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "n" });
@@ -729,6 +776,25 @@ await wait(() => menuEvents.includes("settings") && $("settings")?.open === true
 $("settings-close")?.click();
 if ($("settings")?.open) $("settings").close();
 offMenu();
+
+const cascade1 = await morrow.openComposeWindow({ title: "Cascade 1", subject: "Live Compose Assist", body: "Draft 1" });
+assert(cascade1?.ok === true && Number.isSafeInteger(cascade1.id), "Failed to open first cascade Compose window");
+await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cascade1.id })) === "Live Compose Ready — Morrow Mail",
+  "First cascade Compose window did not become ready", 80);
+const cascade2 = await morrow.openComposeWindow({ title: "Cascade 2", subject: "Live Compose Assist", body: "Draft 2" });
+assert(cascade2?.ok === true && Number.isSafeInteger(cascade2.id), "Failed to open second cascade Compose window");
+await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cascade2.id })) === "Live Compose Ready — Morrow Mail",
+  "Second cascade Compose window did not become ready", 80);
+const cascadeFrames = await morrow.invoke("live:smokeWindowAction", { action: "windowFrames" });
+const c1Frame = cascadeFrames?.compose?.find(w => w.id === cascade1.id);
+const c2Frame = cascadeFrames?.compose?.find(w => w.id === cascade2.id);
+assert(
+  c1Frame && c2Frame && (Math.abs(c2Frame.x - c1Frame.x) >= 12 || Math.abs(c2Frame.y - c1Frame.y) >= 12),
+  `Cascade Compose windows overlapped: ${JSON.stringify({ c1Frame, c2Frame })}`,
+);
+await morrow.invoke("live:smokeWindowAction", { action: "closeComposeWindows" });
+await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.composeCount === 0,
+  "Cascade Compose windows did not close", 60);
 
 const cmdWCompose = await morrow.openComposeWindow({ title: "CmdW Compose", subject: "Live Compose Assist", body: "Draft" });
 assert(cmdWCompose?.ok === true && Number.isSafeInteger(cmdWCompose.id), "Failed to open Cmd+W Compose window");

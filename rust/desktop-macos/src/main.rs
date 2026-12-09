@@ -1065,6 +1065,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut backend_ref = match &mut backend {
             Backend::Fixture(desktop) => BackendRef::Fixture(desktop),
             Backend::Live(live) => {
+                live.attach_window_pipe(Arc::clone(&replies));
                 if !smoke {
                     live.attach_host_pipe(Arc::clone(&replies));
                     let event_live = live.clone();

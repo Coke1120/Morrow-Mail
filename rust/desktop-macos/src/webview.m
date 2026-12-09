@@ -278,7 +278,9 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 @property(nonatomic, strong) NSMutableArray *smokeNativePanelQueue;
 @property(nonatomic) NSUInteger smokeSecondaryClosedCount;
 @property(nonatomic) NSUInteger smokeOpenPanelCount;
+@property(nonatomic) NSUInteger smokePrintCount;
 @property(nonatomic) BOOL smokeReaderClosedViaScript;
+@property(nonatomic) BOOL receiptPreparing;
 - (void)startStdinReaderThread;
 - (void)fail:(NSString *)message;
 - (NSDictionary *)rustReply:(NSDictionary *)request;
@@ -414,6 +416,10 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
                                               action:@selector(previewReaderPdf:)
                                        keyEquivalent:@""];
     preview.target = self;
+    NSMenuItem *printItem = [fileMenu addItemWithTitle:@"Print…"
+                                                action:@selector(printActiveView:)
+                                         keyEquivalent:@"p"];
+    printItem.target = self;
     [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:@"Close Window"
                         action:@selector(performClose:)
@@ -521,7 +527,11 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     self.aiSetupEntry = [NSURL URLWithString:@"morrow://local/renderer/ai-setup.html"];
     [self setupUserNotifications];
     [self setupMainMenu];
-    NSRect frame = NSMakeRect(0, 0, 1160, 760);
+    NSScreen *initialScreen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSRect initialVisible = initialScreen ? initialScreen.visibleFrame : NSMakeRect(0, 0, 1240, 792);
+    CGFloat initW = initialVisible.size.width > 0 ? MIN(1240.0, initialVisible.size.width) : 1240.0;
+    CGFloat initH = initialVisible.size.height > 0 ? MIN(792.0, initialVisible.size.height) : 792.0;
+    NSRect frame = NSMakeRect(0, 0, initW, initH);
     self.webView = [self makeWebView:frame];
     self.window = [self makeWindow:frame view:self.webView kind:@"main"];
     self.window.title = (self.liveMode || self.liveSmoke) ? @"Morrow Mail" : @"Morrow Mail — native fixture";
@@ -542,6 +552,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 }
 
 - (void)teardownReaderWindow:(NSWindow *)window view:(WKWebView *)view notifyRust:(BOOL)notifyRust {
+    self.receiptPreparing = NO;
     if (window) [self saveWindowState:window kind:@"reader"];
     [self clearReceiptRenderView];
     [self.pdfWindow close];
@@ -658,7 +669,11 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(previewReaderPdf:)) {
         return self.readerWindow && NSApp.keyWindow == self.readerWindow && !self.pdfWindow
-            && !self.readerView.loading;
+            && !self.readerView.loading && !self.receiptPreparing;
+    }
+    if (item.action == @selector(printActiveView:)) {
+        WKWebView *view = [self activeWebViewForMenu];
+        return view != nil && !view.loading;
     }
     if (item.action == @selector(openSettingsMenu:) || item.action == @selector(newMailMenu:)) {
         return self.webView != nil && !self.shellClosed && self.mainLoaded;
@@ -723,6 +738,58 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     if (!view || view == self.pdfView) return;
     CGFloat next = MAX(0.5, round((view.pageZoom - 0.1) * 10.0) / 10.0);
     view.pageZoom = next;
+}
+
+- (void)printActiveView:(__unused id)sender {
+    WKWebView *view = [self activeWebViewForMenu];
+    if (!view || view.loading) return;
+    if (self.smoke.length) {
+        if (self.liveSmoke) {
+            self.smokePrintCount++;
+        }
+        return;
+    }
+    NSWindow *hostWindow = view.window ?: self.window;
+    if (!hostWindow) return;
+    NSPrintInfo *info = [NSPrintInfo.sharedPrintInfo copy];
+    NSPrintOperation *op = [view printOperationWithPrintInfo:info];
+    op.showsPrintPanel = YES;
+    op.showsProgressPanel = YES;
+    [op runOperationModalForWindow:hostWindow delegate:nil didRunSelector:NULL contextInfo:NULL];
+}
+
+- (void)arrangeReaderPairWindows {
+    if (!self.readerWindow || self.shellClosed) return;
+    NSWindow *companion = self.pdfWindow ?: self.window;
+    if (!companion || companion == self.readerWindow) return;
+    if (self.readerWindow.isMiniaturized) [self.readerWindow deminiaturize:nil];
+    if (companion.isMiniaturized) [companion deminiaturize:nil];
+    NSScreen *screen = self.readerWindow.screen ?: companion.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    if (!screen) return;
+    NSRect visible = screen.visibleFrame;
+    if (visible.size.width < 2.0 || visible.size.height < 2.0) return;
+    CGFloat leftWidth = floor(visible.size.width / 2.0);
+    CGFloat rightWidth = visible.size.width - leftWidth;
+    NSRect leftFrame = NSMakeRect(visible.origin.x, visible.origin.y, leftWidth, visible.size.height);
+    NSRect rightFrame = NSMakeRect(visible.origin.x + leftWidth, visible.origin.y, rightWidth, visible.size.height);
+    // Position readerWindow first so an attached child pdfWindow does not shift when reader moves.
+    if (companion == self.pdfWindow) {
+        [self.readerWindow setFrame:leftFrame display:YES];
+        [companion setFrame:rightFrame display:YES];
+    } else {
+        [self.readerWindow setFrame:rightFrame display:YES];
+        [companion setFrame:leftFrame display:YES];
+    }
+    [companion orderFront:nil];
+    if (self.smoke.length) {
+        [self.readerWindow orderFront:nil];
+    } else {
+        [self.readerWindow makeKeyAndOrderFront:nil];
+    }
+    [self saveWindowState:self.readerWindow kind:@"reader"];
+    if (companion == self.window) {
+        [self saveWindowState:self.window kind:@"main"];
+    }
 }
 
 - (void)openPdfPreviewWithData:(NSData *)data {
@@ -793,26 +860,59 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 
 - (void)previewReaderPdf:(__unused id)sender {
     WKWebView *reader = self.readerView;
-    if (!reader || reader.loading || self.pdfWindow || self.receiptRenderView) {
+    if (!reader || reader.loading || self.pdfWindow || self.receiptRenderView || self.receiptPreparing) {
         if (self.smoke.length && !self.shellClosed) {
             [self fail:@"Native Reader PDF preview could not start"];
         }
         return;
     }
     if (self.liveReaderAccountId.length && self.liveReaderMessageId.length) {
-        NSDictionary *prepared = [self rustReply:@{@"source": @"prepareReceiptPdf", @"request": @{
-            @"accountId": self.liveReaderAccountId,
-            @"emailId": self.liveReaderMessageId,
-            @"presentation": @"plain"
-        }}];
-        NSString *html = prepared[@"value"][@"html"];
-        if ([html isKindOfClass:NSString.class] && html.length) {
-            [self previewReceiptHtml:html];
-        } else if (self.smoke.length) {
-            [self fail:@"Could not prepare receipt PDF"];
-        } else {
-            NSBeep();
-        }
+        self.receiptPreparing = YES;
+        NSString *accountId = [self.liveReaderAccountId copy];
+        NSString *emailId = [self.liveReaderMessageId copy];
+        __weak MorrowWebView *weakSelf = self;
+        NSString *probeScript =
+            @"Boolean("
+            "document.querySelector('#reader [data-action=\"plain-body\"][aria-pressed=\"true\"], "
+            "#reader .reader-plain-toggle[aria-pressed=\"true\"]')"
+            " || (document.querySelector('#reader .body.is-plain') && !document.querySelector('#reader .body.is-html'))"
+            ")";
+        [reader evaluateJavaScript:probeScript completionHandler:^(id result, __unused NSError *error) {
+            MorrowWebView *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.receiptPreparing = NO;
+            if (strongSelf.shellClosed || reader != strongSelf.readerView
+                || strongSelf.pdfWindow || strongSelf.receiptRenderView) {
+                return;
+            }
+            if (![strongSelf.liveReaderAccountId isEqualToString:accountId]
+                || ![strongSelf.liveReaderMessageId isEqualToString:emailId]) {
+                return;
+            }
+            BOOL preferPlain = [result isKindOfClass:NSNumber.class] && [result boolValue];
+            NSString *presentation = preferPlain ? @"plain" : @"html";
+            NSDictionary *prepared = [strongSelf rustReply:@{@"source": @"prepareReceiptPdf", @"request": @{
+                @"accountId": accountId,
+                @"emailId": emailId,
+                @"presentation": presentation
+            }}];
+            NSString *html = prepared[@"value"][@"html"];
+            if ((![html isKindOfClass:NSString.class] || !html.length) && [presentation isEqualToString:@"html"]) {
+                prepared = [strongSelf rustReply:@{@"source": @"prepareReceiptPdf", @"request": @{
+                    @"accountId": accountId,
+                    @"emailId": emailId,
+                    @"presentation": @"plain"
+                }}];
+                html = prepared[@"value"][@"html"];
+            }
+            if ([html isKindOfClass:NSString.class] && html.length) {
+                [strongSelf previewReceiptHtml:html];
+            } else if (strongSelf.smoke.length) {
+                [strongSelf fail:@"Could not prepare receipt PDF"];
+            } else {
+                NSBeep();
+            }
+        }];
         return;
     }
     [reader createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData *data, NSError *error) {
@@ -867,14 +967,75 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     }
 }
 
+- (void)cascadeSecondaryWindow:(NSWindow *)window {
+    if (!window) return;
+    NSMutableArray<NSValue *> *existingFrames = [NSMutableArray new];
+    for (ComposeWindow *compose in self.composeWindows.allValues) {
+        if (compose.window && compose.window != window) {
+            [existingFrames addObject:[NSValue valueWithRect:compose.window.frame]];
+        }
+    }
+    for (NSWindow *translate in self.translateWindows.allValues) {
+        if (translate != window) {
+            [existingFrames addObject:[NSValue valueWithRect:translate.frame]];
+        }
+    }
+    if (self.readerWindow && self.readerWindow != window) {
+        [existingFrames addObject:[NSValue valueWithRect:self.readerWindow.frame]];
+    }
+    NSScreen *screen = window.screen ?: self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSRect visible = screen ? screen.visibleFrame : window.frame;
+    NSRect base = window.frame;
+    CGFloat minX = NSMinX(visible);
+    CGFloat maxX = MAX(minX, NSMaxX(visible) - base.size.width);
+    CGFloat minY = NSMinY(visible);
+    CGFloat maxY = MAX(minY, NSMaxY(visible) - base.size.height);
+    CGFloat baseX = MIN(MAX(base.origin.x, minX), maxX);
+    CGFloat baseY = MIN(MAX(base.origin.y, minY), maxY);
+    if (!existingFrames.count) {
+        [window setFrameOrigin:NSMakePoint(baseX, baseY)];
+        return;
+    }
+    NSUInteger count = existingFrames.count;
+    NSPoint chosen = NSMakePoint(baseX, baseY);
+    for (NSUInteger attempt = 0; attempt < 16; attempt++) {
+        NSUInteger idx = count + attempt;
+        NSUInteger step = idx % 8;
+        CGFloat candX = baseX + 28.0 * (CGFloat)step;
+        CGFloat candY = baseY - 28.0 * (CGFloat)step;
+        if (candX > maxX || candY < minY) {
+            CGFloat wrapOffset = 20.0 * (CGFloat)((step % 4) + (attempt >= 8 ? 1 : 0));
+            candX = baseX + wrapOffset;
+            candY = baseY - wrapOffset;
+        }
+        candX = MIN(MAX(candX, minX), maxX);
+        candY = MIN(MAX(candY, minY), maxY);
+        BOOL overlaps = NO;
+        for (NSValue *val in existingFrames) {
+            NSRect other = val.rectValue;
+            if (fabs(candX - other.origin.x) < 10.0 && fabs(candY - other.origin.y) < 10.0) {
+                overlaps = YES;
+                break;
+            }
+        }
+        chosen = NSMakePoint(candX, candY);
+        if (!overlaps) break;
+    }
+    [window setFrameOrigin:chosen];
+}
+
 - (void)openCompose:(NSDictionary *)info {
-    NSRect visible = NSScreen.mainScreen.visibleFrame;
-    NSRect frame = NSMakeRect(0, 0, MIN(1200, visible.size.width), MIN(900, visible.size.height));
+    NSScreen *screen = self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1200, 900);
+    CGFloat maxW = visible.size.width > 84.0 ? MAX(720.0, visible.size.width - 84.0) : visible.size.width;
+    CGFloat maxH = visible.size.height > 84.0 ? MAX(560.0, visible.size.height - 84.0) : visible.size.height;
+    NSRect frame = NSMakeRect(0, 0, MIN(1200.0, MIN(visible.size.width, maxW)), MIN(900.0, MIN(visible.size.height, maxH)));
     ComposeWindow *compose = [ComposeWindow new];
     compose.view = [self makeWebView:frame];
     compose.window = [self makeWindow:frame view:compose.view];
     compose.window.contentMinSize = NSMakeSize(MIN(720, frame.size.width), MIN(560, frame.size.height));
     compose.window.title = info[@"title"];
+    [self cascadeSecondaryWindow:compose.window];
     self.composeWindows[info[@"id"]] = compose;
     [compose.window makeKeyAndOrderFront:nil];
     [compose.view loadRequest:[NSURLRequest requestWithURL:self.composeEntry]];
@@ -882,12 +1043,16 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 
 - (void)openTranslate:(NSDictionary *)info {
     if ([info[@"previous"] isKindOfClass:NSNumber.class]) [self.translateWindows[info[@"previous"]] close];
-    NSRect visible = NSScreen.mainScreen.visibleFrame;
-    NSRect frame = NSMakeRect(0, 0, MIN(1100, visible.size.width), MIN(760, visible.size.height));
+    NSScreen *screen = self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1100, 760);
+    CGFloat maxW = visible.size.width > 84.0 ? MAX(760.0, visible.size.width - 84.0) : visible.size.width;
+    CGFloat maxH = visible.size.height > 84.0 ? MAX(480.0, visible.size.height - 84.0) : visible.size.height;
+    NSRect frame = NSMakeRect(0, 0, MIN(1100.0, MIN(visible.size.width, maxW)), MIN(760.0, MIN(visible.size.height, maxH)));
     WKWebView *view = [self makeWebView:frame];
     NSWindow *window = [self makeWindow:frame view:view];
     window.contentMinSize = NSMakeSize(MIN(760, frame.size.width), MIN(480, frame.size.height));
     window.title = info[@"title"];
+    [self cascadeSecondaryWindow:window];
     self.translateWindows[info[@"id"]] = window;
     [window makeKeyAndOrderFront:nil];
     [view loadRequest:[NSURLRequest requestWithURL:self.translateEntry]];
@@ -1709,6 +1874,12 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 });
                 continue;
             }
+            if ([dict[@"hostAction"] isEqualToString:@"arrangeReaderPair"]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self arrangeReaderPairWindows];
+                });
+                continue;
+            }
             if ([dict[@"hostAction"] isEqualToString:@"showNotification"]) {
                 NSString *notifId = [dict[@"id"] isKindOfClass:NSString.class] ? dict[@"id"] : nil;
                 NSString *title = [dict[@"title"] isKindOfClass:NSString.class] ? dict[@"title"] : nil;
@@ -1833,12 +2004,55 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             reply(placed[@"value"] ?: NSNull.null, nil);
             return;
         }
-        if (main && [action isEqual:@"saveReaderBounds"] && self.readerWindow) {
+        if ((main || reader) && [action isEqual:@"saveReaderBounds"] && self.readerWindow) {
             if ([payload[@"width"] isKindOfClass:NSNumber.class] && [payload[@"height"] isKindOfClass:NSNumber.class]) {
                 [self.readerWindow setContentSize:NSMakeSize([payload[@"width"] doubleValue], [payload[@"height"] doubleValue])];
             }
             [self saveWindowState:self.readerWindow kind:@"reader"];
             reply(@YES, nil);
+            return;
+        }
+        if ((main || reader) && [action isEqual:@"windowFrames"]) {
+            NSMutableArray *composeFrames = [NSMutableArray new];
+            for (NSNumber *cid in self.composeWindows) {
+                NSWindow *w = self.composeWindows[cid].window;
+                if (!w) continue;
+                NSRect f = w.frame;
+                [composeFrames addObject:@{
+                    @"id": cid, @"x": @(f.origin.x), @"y": @(f.origin.y),
+                    @"width": @(f.size.width), @"height": @(f.size.height)
+                }];
+            }
+            NSMutableArray *translateFrames = [NSMutableArray new];
+            for (NSNumber *tid in self.translateWindows) {
+                NSWindow *w = self.translateWindows[tid];
+                if (!w) continue;
+                NSRect f = w.frame;
+                [translateFrames addObject:@{
+                    @"id": tid, @"x": @(f.origin.x), @"y": @(f.origin.y),
+                    @"width": @(f.size.width), @"height": @(f.size.height)
+                }];
+            }
+            id mainFrame = NSNull.null;
+            if (self.window) {
+                NSRect f = self.window.frame;
+                mainFrame = @{@"x": @(f.origin.x), @"y": @(f.origin.y), @"width": @(f.size.width), @"height": @(f.size.height)};
+            }
+            id readerFrame = NSNull.null;
+            if (self.readerWindow) {
+                NSRect f = self.readerWindow.frame;
+                readerFrame = @{@"x": @(f.origin.x), @"y": @(f.origin.y), @"width": @(f.size.width), @"height": @(f.size.height)};
+            }
+            reply(@{
+                @"main": mainFrame,
+                @"reader": readerFrame,
+                @"compose": composeFrames,
+                @"translate": translateFrames,
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"printCount"]) {
+            reply(@(self.smokePrintCount), nil);
             return;
         }
         if (main && [action isEqual:@"previewReceiptPdf"]) {
@@ -1904,7 +2118,8 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             return;
         }
         if (main && [action isEqual:@"validateMenuAction"]) {
-            NSString *selName = [payload[@"action"] isKindOfClass:NSString.class] ? payload[@"action"] : @"";
+            id rawSel = payload[@"selector"] ?: payload[@"action"];
+            NSString *selName = [rawSel isKindOfClass:NSString.class] ? rawSel : @"";
             SEL sel = NSSelectorFromString(selName);
             NSMenuItem *dummy = [[NSMenuItem alloc] initWithTitle:@"" action:sel keyEquivalent:@""];
             reply(@([self validateMenuItem:dummy]), nil);
@@ -2239,8 +2454,11 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             && [p[@"action"] isEqual:@"save"] && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
         BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"]
             && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
+        BOOL isSaveDebugLog = main && [channel isEqual:@"host:getDebugLog"]
+            && [p[@"action"] isEqual:@"export"]
+            && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
 
-        if (isOpenMulti || isOpenJson || isOpenDir || isSaveAttachment || isSaveZip || isSaveEml || isSaveMbox || isSaveTimeline) {
+        if (isOpenMulti || isOpenJson || isOpenDir || isSaveAttachment || isSaveZip || isSaveEml || isSaveMbox || isSaveTimeline || isSaveDebugLog) {
             NSString *sourceName = reader ? @"reader" : @"main";
             WKWebView *originView = message.webView;
             NSMutableDictionary *nextBody = [message.body mutableCopy];
@@ -2320,7 +2538,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                     dispatchWithPayload(nil, @"Refusing to write to a symbolic or hard link.");
                     return;
                 }
-                if (isSaveAttachment || isSaveZip || isSaveTimeline) {
+                if (isSaveAttachment || isSaveZip || isSaveTimeline || isSaveDebugLog) {
                     nextPayload[@"targetPath"] = sp;
                 } else {
                     nextPayload[@"filePath"] = sp;
@@ -2395,6 +2613,8 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                     : ([fmt isEqualToString:@"pdf"] ? @"pdf"
                     : ([fmt isEqualToString:@"html"] ? @"html" : @"md"));
                 panel.nameFieldStringValue = [NSString stringWithFormat:@"timeline.%@", ext];
+            } else if (isSaveDebugLog) {
+                panel.nameFieldStringValue = sanitizePanelFilename(p[@"filename"], @"morrow-debug-log.txt");
             }
             void (^onSave)(NSModalResponse) = ^(NSModalResponse resp) {
                 if (resp != NSModalResponseOK) {
@@ -2409,7 +2629,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                     dispatchWithPayload(nil, @"Refusing to write to a symbolic or hard link.");
                     return;
                 }
-                if (isSaveAttachment || isSaveZip || isSaveTimeline) {
+                if (isSaveAttachment || isSaveZip || isSaveTimeline || isSaveDebugLog) {
                     nextPayload[@"targetPath"] = url.path;
                 } else {
                     nextPayload[@"filePath"] = url.path;

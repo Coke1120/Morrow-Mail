@@ -175,6 +175,8 @@ pub struct WindowsEffects {
     notifications: Box<dyn NotificationSink + Send>,
     protocol_registrar: Box<dyn ProtocolRegistrar + Send>,
     secrets: WindowsSecrets,
+    reader_open: bool,
+    arrange_reader_pair_requested: bool,
 }
 
 impl Default for WindowsEffects {
@@ -187,6 +189,8 @@ impl Default for WindowsEffects {
             notifications: Box::new(MemoryNotificationSink::default()),
             protocol_registrar: Box::new(NoopProtocolRegistrar),
             secrets: WindowsSecrets::Memory(SandboxSecretStore::default()),
+            reader_open: false,
+            arrange_reader_pair_requested: false,
         }
     }
 }
@@ -229,6 +233,8 @@ impl WindowsEffects {
             notifications: Box::new(MemoryNotificationSink::default()),
             protocol_registrar: Box::new(NoopProtocolRegistrar),
             secrets,
+            reader_open: false,
+            arrange_reader_pair_requested: false,
         })
     }
 }
@@ -372,6 +378,131 @@ impl PlatformEffects for WindowsEffects {
     fn smoke_mail_notifications(&self) -> &[MailNotificationRequest] {
         self.notifications.smoke_notifications()
     }
+
+    fn on_reader_open(&mut self, _seed: &Value) {
+        self.reader_open = true;
+        self.arrange_reader_pair_requested = false;
+    }
+
+    fn on_reader_close(&mut self) {
+        self.reader_open = false;
+        self.arrange_reader_pair_requested = false;
+    }
+
+    fn arrange_reader_pair(&mut self) -> Value {
+        if !self.reader_open {
+            return json!({
+                "ok": false,
+                "message": "Could not place the reader windows side by side."
+            });
+        }
+        self.arrange_reader_pair_requested = true;
+        json!({ "ok": true })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CascadePlacement {
+    pub width: f64,
+    pub height: f64,
+    pub position: Option<(f64, f64)>,
+}
+
+fn primary_work_area(displays: &Value) -> Option<WindowRect> {
+    let items = displays.as_array()?;
+    items.iter().find_map(|display| {
+        let area = display.get("workArea")?;
+        let x = area.get("x")?.as_f64().filter(|v| v.is_finite())?;
+        let y = area.get("y")?.as_f64().filter(|v| v.is_finite())?;
+        let width = area
+            .get("width")?
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 1.0)?;
+        let height = area
+            .get("height")?
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 1.0)?;
+        Some(WindowRect {
+            x,
+            y,
+            width,
+            height,
+        })
+    })
+}
+
+/// Computes centered-plus-cascade placement for secondary Compose/Translate windows
+/// within the target display's `workArea` in logical pixels.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn cascade_secondary_window_bounds(
+    default_width: f64,
+    default_height: f64,
+    min_width: f64,
+    min_height: f64,
+    active_secondary_count: usize,
+    displays: &Value,
+) -> CascadePlacement {
+    let Some(area) = primary_work_area(displays) else {
+        return CascadePlacement {
+            width: default_width,
+            height: default_height,
+            position: None,
+        };
+    };
+    let width = default_width.min(area.width).max(min_width.min(area.width));
+    let height = default_height
+        .min(area.height)
+        .max(min_height.min(area.height));
+    let base_x = area.x + ((area.width - width) / 2.0).max(0.0).round();
+    let base_y = area.y + ((area.height - height) / 2.0).max(0.0).round();
+    let max_x = (area.x + area.width - width).max(area.x);
+    let max_y = (area.y + area.height - height).max(area.y);
+    let step = active_secondary_count % 8;
+    let mut x = base_x + (step as f64) * 28.0;
+    let mut y = base_y + (step as f64) * 28.0;
+    if x > max_x || y > max_y {
+        let wrap = ((step % 4) as f64) * 20.0;
+        x = base_x + wrap;
+        y = base_y + wrap;
+    }
+    CascadePlacement {
+        width,
+        height,
+        position: Some((x.clamp(area.x, max_x), y.clamp(area.y, max_y))),
+    }
+}
+
+/// Splits the active `workArea` into non-overlapping left/right half-width frames.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn arrange_reader_pair_bounds(displays: &Value) -> Option<(WindowRect, WindowRect)> {
+    let area = primary_work_area(displays)?;
+    if area.width < 2.0 || area.height < 2.0 {
+        return None;
+    }
+    let left_width = (area.width / 2.0).floor();
+    let right_width = area.width - left_width;
+    Some((
+        WindowRect {
+            x: area.x,
+            y: area.y,
+            width: left_width,
+            height: area.height,
+        },
+        WindowRect {
+            x: area.x + left_width,
+            y: area.y,
+            width: right_width,
+            height: area.height,
+        },
+    ))
 }
 
 fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
@@ -909,6 +1040,15 @@ impl LiveProfile {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn open_local_message_link(&self, link: Option<&str>) -> Result<Value, &'static str> {
         self.core.open_local_message_link(link)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn take_arrange_reader_pair_request(&self) -> bool {
+        self.core.with_effects(|effects| {
+            let requested = effects.arrange_reader_pair_requested;
+            effects.arrange_reader_pair_requested = false;
+            requested
+        })
     }
 }
 
@@ -1496,5 +1636,105 @@ mod tests {
             &json!({ "operation": "invoke", "channel": "mail:getNotificationSettings" }),
         );
         assert_eq!(unsupported["value"]["data"]["state"], "unsupported");
+    }
+
+    #[test]
+    fn windows_secondary_window_cascade_offsets_and_clamps_within_work_area() {
+        let displays = json!([{
+            "workArea": { "x": 1920.0, "y": 40.0, "width": 1920.0, "height": 1040.0 }
+        }]);
+        let first = cascade_secondary_window_bounds(1200.0, 900.0, 720.0, 560.0, 0, &displays);
+        let second = cascade_secondary_window_bounds(1200.0, 900.0, 720.0, 560.0, 1, &displays);
+        let third = cascade_secondary_window_bounds(1200.0, 900.0, 720.0, 560.0, 2, &displays);
+        assert_eq!(first.width, 1200.0);
+        assert_eq!(first.height, 900.0);
+        assert_eq!(first.position, Some((2280.0, 110.0)));
+        assert_eq!(second.position, Some((2308.0, 138.0)));
+        assert_eq!(third.position, Some((2336.0, 166.0)));
+
+        // Small display triggers wrap/clamp without overflowing right or bottom edges.
+        let small = json!([{
+            "workArea": { "x": 0.0, "y": 0.0, "width": 1280.0, "height": 960.0 }
+        }]);
+        let wrapped = cascade_secondary_window_bounds(1200.0, 900.0, 720.0, 560.0, 5, &small);
+        let (wx, wy) = wrapped.position.unwrap();
+        assert!(wx >= 0.0 && wx + wrapped.width <= 1280.0);
+        assert!(wy >= 0.0 && wy + wrapped.height <= 960.0);
+
+        let fallback =
+            cascade_secondary_window_bounds(1100.0, 760.0, 760.0, 480.0, 1, &Value::Null);
+        assert_eq!(fallback.position, None);
+    }
+
+    #[test]
+    fn windows_arrange_reader_pair_gates_on_open_reader_and_splits_work_area() {
+        let dir = temp_profile();
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'owner@example.invalid', 'Synthetic', 'custom');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('syn-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+               from_addr TEXT, from_address TEXT, from_display_name TEXT,
+               date_iso TEXT, date_source TEXT, list_sort_ts INTEGER, unread INTEGER,
+               has_body INTEGER, body_complete INTEGER, body_warning TEXT,
+               thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
+               to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
+               is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+             );
+             INSERT INTO messages VALUES (
+               'm-1', 'syn-1', 'INBOX', 'Hello', 's@example.invalid', 's@example.invalid', 'Sender',
+               '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
+               'thr-1', 'Hello', 'Plain', '<p>Plain</p>', '[]', '[]', '[]', '[]', 0, 0, '<m@e>', NULL
+             );",
+        )
+        .unwrap();
+        drop(db);
+
+        let live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        let closed = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "reader:arrangePair" }),
+        );
+        assert_eq!(closed["value"]["ok"], false);
+        assert!(!live.take_arrange_reader_pair_request());
+
+        let opened = live.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "operation": "invoke",
+                "channel": "reader:open",
+                "payload": { "accountId": "syn-1", "messageId": "m-1" }
+            }),
+        );
+        assert_eq!(opened["value"]["ok"], true);
+
+        let arranged = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "reader:arrangePair" }),
+        );
+        assert_eq!(arranged["value"]["ok"], true);
+        assert!(live.take_arrange_reader_pair_request());
+        assert!(!live.take_arrange_reader_pair_request());
+
+        live.close_reader();
+        let after_close = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "reader:arrangePair" }),
+        );
+        assert_eq!(after_close["value"]["ok"], false);
+
+        let (left, right) = arrange_reader_pair_bounds(&json!([{
+            "workArea": { "x": 100.0, "y": 20.0, "width": 1601.0, "height": 900.0 }
+        }]))
+        .unwrap();
+        assert_eq!(left.x, 100.0);
+        assert_eq!(left.width, 800.0);
+        assert_eq!(right.x, 900.0);
+        assert_eq!(right.width, 801.0);
+        assert_eq!(left.height, 900.0);
+        assert_eq!(right.height, 900.0);
     }
 }

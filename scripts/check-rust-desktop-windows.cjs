@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 const root = path.join(__dirname, "..");
 const fixture = path.join(root, "rust", "desktop-windows");
@@ -169,8 +170,21 @@ function checkWindows() {
   }
 }
 
+function checkHostUnitTests() {
+  const target = resolveTargetDir(root, "rust/desktop-windows");
+  const env = { ...process.env, CARGO_TARGET_DIR: target };
+  const result = spawnSync(
+    "cargo",
+    ["test", "--locked", "--manifest-path", path.join(fixture, "Cargo.toml")],
+    { cwd: root, env, stdio: "inherit", timeout: 600_000 },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, "cargo test rust/desktop-windows failed");
+}
+
 checkPreload().then(() => {
   if (process.argv.includes("--windows")) checkWindows();
+  else checkHostUnitTests();
 }).catch(error => {
   console.error(error);
   process.exitCode = 1;
