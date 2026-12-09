@@ -21234,6 +21234,11 @@ function showReaderOpenError(message, emailId) {
   if (emailId) pane.appendChild(bodyRetryButton({ id: emailId }));
 }
 
+async function loadReaderAccounts() {
+  const data = await call("mail:listAccounts");
+  acceptBodyAccounts(Array.isArray(data) ? data : []);
+}
+
 async function bootReaderWindow() {
   try { document.documentElement.dataset.window = "reader"; } catch { /* the page is still the reader surface */ }
   if (!api) {
@@ -21248,22 +21253,24 @@ async function bootReaderWindow() {
     if (Array.isArray(payload?.accounts)) acceptBodyAccounts(payload.accounts);
   });
   if (typeof api.on === "function") api.on("mail:localFoldersUpdated", payload => { if (payload?.account) state.localAccount = payload.account; });
-  await Promise.allSettled([loadLook(), loadShellPrefs()]);
-  try {
-    const data = await call("mail:listAccounts");
-    await loadLocalFolders();
-    acceptBodyAccounts(Array.isArray(data) ? data : []);
-  } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), true);
-  }
-  let seed = null;
-  try {
-    if (typeof api.pullReaderSeed === "function") seed = await api.pullReaderSeed();
-  } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), true);
-  }
   publishReaderTitle("");
   paintReaderPending({ subject: "" });
+  const seedTask = typeof api.pullReaderSeed === "function" ? api.pullReaderSeed() : Promise.resolve(null);
+  const [seedResult, , , accountsResult] = await Promise.allSettled([
+    seedTask,
+    loadLook(),
+    loadReaderPrefs(),
+    loadReaderAccounts(),
+  ]);
+  if (accountsResult.status === "rejected") {
+    showStatus(accountsResult.reason instanceof Error ? accountsResult.reason.message : String(accountsResult.reason), true);
+  }
+  let seed = null;
+  if (seedResult.status === "fulfilled") {
+    seed = seedResult.value;
+  } else {
+    showStatus(seedResult.reason instanceof Error ? seedResult.reason.message : String(seedResult.reason), true);
+  }
   const messageId = seed && seed.messageId;
   const accountId = seed && seed.accountId;
   if (!messageId) {
@@ -21288,7 +21295,7 @@ async function bootReaderWindow() {
     showStatus("That message is no longer in the mailbox.", true);
     return;
   }
-  if (email.bodyEpoch != null && !bodyIdentity(email)) {
+  if (email.bodyEpoch != null && !isLocalMail(email) && !bodyIdentity(email)) {
     showReaderOpenError("The mailbox connection changed. Reopen the message."); return;
   }
   pendingOpenId = ""; pendingOpenBody = false;
@@ -21300,10 +21307,6 @@ async function bootReaderWindow() {
   renderReader(false);
   if (seed.openedFromLocalLink) return;
   pumpBodyRefreshes();
-  const openedId = email.id;
-  loadSnoozed().then(() => loadProviderFolders(accountGen)).then(() => {
-    if (state.email && state.email.id === openedId) renderReader(false);
-  }).catch(() => {});
   if (!email.unread || seed.keepUnread === true) return;
   try {
     await setRead(email, true);
@@ -23774,6 +23777,17 @@ const COMPOSE_PREFS = [
 
 function loadComposePrefs() {
   return loadShellPrefs(COMPOSE_PREFS);
+}
+
+const READER_WINDOW_PREFS = [
+  "morrow:configGetAutoLoadRemoteImages",
+  "morrow:configGetTranslateTargetLanguage",
+  "morrow:configGetTimeFormat",
+  "morrow:configGetDateFormat",
+];
+
+function loadReaderPrefs() {
+  return loadShellPrefs(READER_WINDOW_PREFS);
 }
 
 async function loadLook() {
@@ -34489,13 +34503,14 @@ async function bootTranslateWindow() {
     showStatus("Mail preload is unavailable.", true);
     return;
   }
-  await loadLook();
   if (typeof api.on === "function") api.on("translate:update", acceptTranslateSnap);
+  const seedTask = typeof api.pullTranslateSeed === "function" ? api.pullTranslateSeed() : Promise.resolve(null);
+  const [, snapResult] = await Promise.allSettled([loadLook(), seedTask]);
   let snap = null;
-  try {
-    if (typeof api.pullTranslateSeed === "function") snap = await api.pullTranslateSeed();
-  } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), true);
+  if (snapResult.status === "fulfilled") {
+    snap = snapResult.value;
+  } else {
+    showStatus(snapResult.reason instanceof Error ? snapResult.reason.message : String(snapResult.reason), true);
   }
   if (snap) acceptTranslateSnap(snap);
   else {
