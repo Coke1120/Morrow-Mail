@@ -2290,7 +2290,7 @@ assert.strictEqual(brainUi.brainLearnedRow({ id: "priorities" }, { id: "prioriti
 assert.strictEqual(brainUi.brainLearnedRow({ id: "ai-setup" }, { id: "ai-setup:0", source: "auto" }), false);
 assert.strictEqual(brainUi.brainLearnedRow({ id: "recent-mail" }, { id: "recent-mail:0", source: "auto" }), false);
 assert.strictEqual(brainUi.brainLearnedRow({ id: "how-you-write" }, { id: "how-you-write:user:1", source: "user" }), false);
-assert.deepStrictEqual(brainUi.brainPaneIds().map((row) => row[0]), ["profile", "categories", "skills", "rules"]);
+assert.deepStrictEqual(brainUi.brainPaneIds().map((row) => row[0]), ["profile", "categories", "skills", "rules", "blocked"]);
 assert.strictEqual(brainUi.brainMessage({ error: "host down", accepted: false }).text, "host down");
 assert.strictEqual(brainUi.brainMessage({ refreshing: true }).text, "Refreshing…");
 assert.strictEqual(brainUi.brainMessage({ rebuilding: true, percent: 15, refreshing: true }).text, "Rebuilding 15%…");
@@ -2354,7 +2354,7 @@ for (const channel of [
   assert.ok(used.has(channel), `renderer does not call ${channel}`);
 }
 assert.ok(html.includes('id="brain"') && html.includes('id="brain-rule"') && html.includes('id="brain-add"') && html.includes('id="brain-refresh"') && html.includes('id="brain-rebuild"'));
-assert.ok(html.includes('id="brain-tab-profile"') && html.includes('id="brain-tab-categories"') && html.includes('id="brain-tab-skills"') && html.includes('id="brain-tab-rules"') && html.includes('id="brain-meta"'));
+assert.ok(html.includes('id="brain-tab-profile"') && html.includes('id="brain-tab-categories"') && html.includes('id="brain-tab-skills"') && html.includes('id="brain-tab-rules"') && html.includes('id="brain-tab-blocked"') && html.includes('id="brain-meta"'));
 assert.ok(html.includes('class="brain-summary"') && html.includes('id="brain-persona-hint"') && html.includes("Refresh distills the living profile."));
 assert.ok(css.includes(".brain-summary") && css.includes(".brain-meta[hidden]"));
 {
@@ -3673,9 +3673,11 @@ assert.ok(composeScripts.includes("./mail-html-sanitizer.js")
 assert.ok(readerScripts.includes("./mail-html-sanitizer.js")
   && readerScripts.includes("./reader-attachment-save-list.js")
   && readerScripts.includes("./reader-find.js")
-  && readerScripts.includes("./reader-links.js"),
-  "Reader role must keep reader and attachment scripts before app.js");
+  && readerScripts.includes("./reader-links.js")
+  && readerScripts.includes("./spam-block.js"),
+  "Reader role must keep reader, attachment, and spam-block scripts before app.js");
 assert.ok(!readerScripts.includes("./compose-recipient-paste.js"), "Reader role must skip compose-only ./compose-recipient-paste.js");
+assert.ok(!composeScripts.includes("./spam-block.js"), "Compose role must skip ./spam-block.js");
 assert.ok(!translateScripts.includes("./compose-recipient-paste.js"), "Translate role must skip compose-only ./compose-recipient-paste.js");
 for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js", "./sent-followup.js"]) {
   assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);

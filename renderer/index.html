@@ -20,6 +20,7 @@
     <link rel="stylesheet" href="./attachment-data-preview.css" />
     <link rel="stylesheet" href="./ai-consent.css" />
     <link rel="stylesheet" href="./timeline.css" />
+    <link rel="stylesheet" href="./spam-block.css" />
     <script src="./compose-role.js"></script>
   </head>
   <body data-ui="first-party">
@@ -597,6 +598,7 @@
         <button type="button" class="brain-tab" role="tab" id="brain-tab-categories" aria-controls="brain-categories" aria-selected="false" tabindex="-1">Categories</button>
         <button type="button" class="brain-tab" role="tab" id="brain-tab-skills" aria-controls="brain-skills" aria-selected="false" tabindex="-1">Skills</button>
         <button type="button" class="brain-tab" role="tab" id="brain-tab-rules" aria-controls="brain-rules" aria-selected="false" tabindex="-1">Automation</button>
+        <button type="button" class="brain-tab" role="tab" id="brain-tab-blocked" aria-controls="brain-blocked" aria-selected="false" tabindex="-1">Blocked Senders</button>
       </div>
       <section id="brain-profile" class="motion-block" role="tabpanel" aria-labelledby="brain-tab-profile">
         <section class="brain-summary" aria-label="Profile summary">
@@ -729,6 +731,31 @@
         <div class="row">
           <button type="button" class="ghost" id="inbox-rule-grant" hidden>Grant inbox rules</button>
         </div>
+      </section>
+      <section id="brain-blocked" class="motion-block" role="tabpanel" aria-labelledby="brain-tab-blocked" hidden>
+        <h3 id="brain-blocked-title">Blocked Senders</h3>
+        <p class="hint" id="blocked-senders-note">Block future mail from specific sender addresses across your connected accounts. Unblocking removes only the block rule; existing messages in Spam, Junk, or Trash stay where they are.</p>
+        <div class="blocked-controls">
+          <label class="sr" for="blocked-senders-account-filter">Filter by mailbox</label>
+          <select id="blocked-senders-account-filter" aria-label="Filter by mailbox"></select>
+          <label class="sr" for="blocked-senders-search">Search blocked senders</label>
+          <input id="blocked-senders-search" type="search" placeholder="Search sender or mailbox…" autocomplete="off" spellcheck="false" />
+          <button type="button" class="ghost" id="blocked-senders-refresh">Refresh</button>
+        </div>
+        <div id="blocked-senders-grants" class="blocked-grants" hidden></div>
+        <p id="blocked-senders-status" role="status"></p>
+        <form id="blocked-sender-add-form" class="blocked-add-form" novalidate>
+          <div class="blocked-add-field">
+            <label for="blocked-sender-add-account">Mailbox</label>
+            <select id="blocked-sender-add-account"></select>
+          </div>
+          <div class="blocked-add-field">
+            <label for="blocked-sender-add-email">Sender email</label>
+            <input id="blocked-sender-add-email" type="email" maxlength="254" placeholder="sender@example.com" autocomplete="off" spellcheck="false" />
+          </div>
+          <button type="submit" class="primary" id="blocked-sender-add-submit">Add blocked sender</button>
+        </form>
+        <div id="blocked-senders-list"></div>
       </section>
     </section>
     <section id="templates-panel" class="primary-space" aria-labelledby="templates-title" hidden>
@@ -1796,6 +1823,13 @@
               </svg>
               <span>Inbox Automation</span>
             </button>
+            <button type="button" class="ghost icon-label" id="blocked-senders-open">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"></circle>
+                <line x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line>
+              </svg>
+              <span>Blocked Senders</span>
+            </button>
             <button type="button" class="ghost icon-label" id="signatures-open">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 20h9"></path>
@@ -2533,6 +2567,29 @@
         </div>
       </form>
     </dialog>
+    <dialog id="spam-block-dialog" aria-labelledby="spam-block-title">
+      <form id="spam-block-form" novalidate>
+        <h2 id="spam-block-title">Mark as spam</h2>
+        <p id="spam-block-summary" class="hint"></p>
+        <p id="spam-block-warning" class="spam-block-alert" hidden></p>
+        <label id="spam-block-check-wrap" class="check spam-block-check" for="spam-block-also">
+          <input id="spam-block-also" type="checkbox" />
+          <span id="spam-block-also-label">Also block future mail from this sender</span>
+        </label>
+        <p id="spam-block-reader-note" class="hint" hidden></p>
+        <div id="spam-block-preview" class="spam-block-preview" hidden>
+          <p id="spam-block-preview-address" class="spam-block-address"></p>
+          <p id="spam-block-preview-scope" class="hint"></p>
+          <p id="spam-block-preview-detail" class="hint"></p>
+        </div>
+        <p id="spam-block-status" class="hint error" role="alert"></p>
+        <div class="row">
+          <button type="submit" class="primary" id="spam-block-confirm">Mark as spam</button>
+          <button type="button" class="ghost" id="spam-block-grant" hidden>Grant rules access</button>
+          <button type="button" class="ghost" id="spam-block-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <aside id="folder-operation-activity" class="folder-operation-activity" aria-label="Pending folder actions" hidden></aside>
     <aside id="attachment-transfer-activity" aria-label="Attachment transfers" hidden>
       <div class="attachment-task-list" data-attachment-tasks="all" hidden></div>
@@ -2607,6 +2664,7 @@
     { "src": "./mail-triage.js", "roles": ["reader"] },
     { "src": "./compact-mail.js", "roles": ["reader"] },
     { "src": "./mail-templates.js", "roles": ["compose"] },
+    { "src": "./spam-block.js", "roles": ["reader"] },
     { "src": "./app.js", "roles": ["reader", "compose", "translate"] }
   ]
 }

@@ -2,5 +2,5 @@
   "inbox-rules",
   "Inbox Automation Rules",
   "Mail",
-  "Gmail filters and Outlook rules save on the provider after you grant access. Other accounts store the rule here and apply it to new Inbox mail."
+  "Gmail filters and Outlook rules save on the provider after you grant access. Other accounts store the rule here and apply it to new Inbox mail. Blocked-sender rules are labeled separately and managed in Email Brain → Blocked Senders so unblocking a sender never removes custom automation rules."
 ]
