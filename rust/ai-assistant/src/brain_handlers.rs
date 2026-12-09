@@ -483,7 +483,12 @@ pub fn refresh_or_rebuild(
         );
     }
     host.emit_event("emailBrain:updated", json!({}));
-    ok(json!({ "accepted": true, "mode": mode }))
+    ok(json!({
+        "accepted": true,
+        "cached": true,
+        "completed": true,
+        "mode": mode,
+    }))
 }
 
 fn emit_job_failure(host: &mut dyn SpokeHost, is_refresh: bool, msg: &str) {
