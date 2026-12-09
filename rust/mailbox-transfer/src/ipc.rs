@@ -41,35 +41,17 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         Window::Reader => {
             if !matches!(
                 channel,
-                "mail:modifyMessageLabels" | "mail:moveProviderMessage"
+                "mail:modifyMessageLabels"
+                    | "mail:moveProviderMessage"
+                    | "mail:listProviderFolders"
             ) {
                 return Some(wrap_live_result(Err(error_envelope(
                     "invalid",
                     "Unsupported window.",
                 ))));
             }
-            let Some(seed) = host.reader_seed() else {
-                return Some(wrap_live_result(Err(error_envelope(
-                    "invalid",
-                    "Reader window is not bound.",
-                ))));
-            };
-            let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
-            let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
-            let req_msg = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
-            if seed_acc.is_empty() || seed_msg.is_empty() || req_msg != seed_msg {
-                return Some(wrap_live_result(Err(error_envelope(
-                    "invalid",
-                    "Action does not belong to this reader.",
-                ))));
-            }
-            if let Some(req_acc) = payload.get("accountId").and_then(Value::as_str) {
-                if req_acc != seed_acc {
-                    return Some(wrap_live_result(Err(error_envelope(
-                        "invalid",
-                        "Action does not belong to this reader.",
-                    ))));
-                }
+            if let Err(err_reply) = check_reader_scope(host.reader_seed(), channel, payload) {
+                return Some(err_reply);
             }
         }
         Window::Compose | Window::Translate | Window::AiSetup | Window::ReceiptPdf => {
@@ -94,6 +76,35 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         | "mail:crossMailboxMove" => Some(dispatch_profile(host, channel, payload)),
         _ => None,
     }
+}
+
+fn check_reader_scope(seed: Option<&Value>, channel: &str, payload: &Value) -> Result<(), Value> {
+    let deny = |msg: &str| wrap_live_result(Err(error_envelope("invalid", msg)));
+    let Some(seed) = seed else {
+        return Err(deny("Reader window is not bound."));
+    };
+    let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+    if seed_acc.is_empty() || seed_msg.is_empty() {
+        return Err(deny("Reader window is not bound."));
+    }
+    let allowed = match channel {
+        "mail:listProviderFolders" => {
+            payload.get("accountId").and_then(Value::as_str) == Some(seed_acc)
+        }
+        "mail:modifyMessageLabels" | "mail:moveProviderMessage" => {
+            payload.get("emailId").and_then(Value::as_str) == Some(seed_msg)
+                && payload
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|a| a == seed_acc)
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err(deny("Action does not belong to this reader."));
+    }
+    Ok(())
 }
 
 /// Dispatches `mail:crossMailboxCopy` or `mail:crossMailboxMove` on `Window::Main` with an
@@ -651,6 +662,68 @@ mod tests {
         }
         let mut comp = WindowStub(host.dir.clone(), Window::Compose);
         assert!(dispatch(&mut comp, "mail:crossMailboxCopy", &json!({})).is_none());
+
+        struct ScopedTransferReader(PathBuf, Value, HashMap<String, String>);
+        impl SpokeHost for ScopedTransferReader {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.0)
+            }
+            fn window(&self) -> Window {
+                Window::Reader
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                Some(&self.1)
+            }
+            fn emit_event(&mut self, _ch: &str, _p: Value) {}
+            fn read_secret(&self, a: &str) -> Result<Option<String>, String> {
+                Ok(self.2.get(a).cloned())
+            }
+            fn write_secret(&mut self, _a: &str, _s: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _a: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _s: &str, _m: &str) {}
+        }
+        let mut rhost = ScopedTransferReader(
+            host.dir.clone(),
+            json!({ "accountId": "src", "messageId": "m1" }),
+            host.secrets.clone(),
+        );
+        // Reader rejects folder-creation/management channels and cross-account listProviderFolders.
+        let bad_create = dispatch(
+            &mut rhost,
+            "mail:createProviderFolder",
+            &json!({ "accountId": "src", "name": "New" }),
+        )
+        .unwrap();
+        assert_eq!(bad_create["value"]["error"]["code"], "invalid");
+        let cross_list = dispatch(
+            &mut rhost,
+            "mail:listProviderFolders",
+            &json!({ "accountId": "dst" }),
+        )
+        .unwrap();
+        assert_eq!(cross_list["value"]["error"]["code"], "invalid");
+        let ok_list = dispatch(
+            &mut rhost,
+            "mail:listProviderFolders",
+            &json!({ "accountId": "src" }),
+        )
+        .unwrap();
+        assert_eq!(ok_list["value"]["success"], true, "{ok_list}");
+        assert_eq!(ok_list["value"]["data"]["api"], true);
+        // Reader keeps crossMailboxCopy/Move strictly Window::Main-only (ADR 2026-12-08).
+        for blocked_ch in ["mail:crossMailboxCopy", "mail:crossMailboxMove"] {
+            let blocked_res = dispatch(
+                &mut rhost,
+                blocked_ch,
+                &json!({ "action": "destinations", "items": [{ "emailId": "m1", "accountId": "src" }], "destinationAccountId": "dst" }),
+            )
+            .unwrap();
+            assert_eq!(blocked_res["value"]["error"]["code"], "invalid");
+        }
 
         // SQLite hardening: symlinked sidecar must fail closed in mailbox-transfer too.
         #[cfg(unix)]
@@ -1899,16 +1972,16 @@ mod tests {
         };
 
         // Non-Main windows must remain rejected by dispatch_cross_mailbox_with_transport.
-        struct ReaderHost(PathBuf);
-        impl SpokeHost for ReaderHost {
+        struct ScopedLiveReader(PathBuf, Option<Value>, Window);
+        impl SpokeHost for ScopedLiveReader {
             fn profile_dir(&self) -> Option<&Path> {
                 Some(&self.0)
             }
             fn window(&self) -> Window {
-                Window::Reader
+                self.2
             }
             fn reader_seed(&self) -> Option<&Value> {
-                None
+                self.1.as_ref()
             }
             fn emit_event(&mut self, _ch: &str, _p: Value) {}
             fn read_secret(&self, _a: &str) -> Result<Option<String>, String> {
@@ -1922,14 +1995,29 @@ mod tests {
             }
             fn diagnostics_note(&mut self, _s: &str, _m: &str) {}
         }
-        let mut reader = ReaderHost(host.dir.clone());
+        let mut compose_host = ScopedLiveReader(host.dir.clone(), None, Window::Compose);
         assert!(dispatch_cross_mailbox_with_transport(
-            &mut reader,
+            &mut compose_host,
             "mail:crossMailboxCopy",
             &json!({}),
             &mut transport,
         )
         .is_none());
+
+        let mut bound_reader = ScopedLiveReader(
+            host.dir.clone(),
+            Some(json!({ "accountId": "tls-src", "messageId": "tm-1" })),
+            Window::Reader,
+        );
+        for blocked_ch in ["mail:crossMailboxCopy", "mail:crossMailboxMove"] {
+            assert!(dispatch_cross_mailbox_with_transport(
+                &mut bound_reader,
+                blocked_ch,
+                &json!({ "action": "destinations", "items": [{ "emailId": "tm-1", "accountId": "tls-src" }], "destinationAccountId": "tls-dst" }),
+                &mut transport,
+            )
+            .is_none());
+        }
 
         let dest = dispatch_cross_mailbox_with_transport(
             &mut host,

@@ -302,19 +302,37 @@ pub fn handle_get_compose_context(host: &mut dyn SpokeHost, payload: &Value) -> 
                 );
             }
             if matches!(kind, "reply" | "all") {
-                let rh: Value = row
+                let rh = row
                     .recipient_headers_json
                     .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_else(|| json!({}));
-                if !rh.get("replyTo").is_some_and(Value::is_array) {
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(Value::is_object);
+                let Some(rh) = rh else {
+                    return fail(
+                        "read",
+                        "Reply headers could not be downloaded. Reopen the message to retry before replying.",
+                    );
+                };
+                if !rh
+                    .get("replyTo")
+                    .is_none_or(|v| v.is_null() || v.is_array())
+                {
                     return fail(
                         "read",
                         "Reply headers could not be downloaded. Reopen the message to retry before replying.",
                     );
                 }
             }
-            Some(message_detail(&row))
+            let mut detail = message_detail(&row);
+            if !detail["replyTo"].is_array() {
+                detail["replyTo"] = json!([]);
+            }
+            if detail["from"].as_str().unwrap_or("").trim().is_empty()
+                && !row.from_address.trim().is_empty()
+            {
+                detail["from"] = json!(row.from_address);
+            }
+            Some(detail)
         }
         _ => None,
     };
@@ -327,9 +345,19 @@ pub fn handle_get_compose_context(host: &mut dyn SpokeHost, payload: &Value) -> 
         explicit_from,
     );
     if let Some(msg) = message {
-        resolved["replyTo"] = msg["replyTo"].clone();
+        resolved["replyTo"] = if msg["replyTo"].is_array() {
+            msg["replyTo"].clone()
+        } else {
+            json!([])
+        };
         if matches!(kind, "reply" | "all" | "forward") {
-            let seed = reply::seed(&msg, kind, &resolved["selfAddresses"]);
+            let mut seed = reply::seed(&msg, kind, &resolved["selfAddresses"]);
+            if matches!(kind, "reply" | "all") {
+                let refs = reply::reply_references(&msg);
+                if !refs.is_empty() {
+                    seed["references"] = json!(refs);
+                }
+            }
             resolved["seed"] = seed;
         }
     }
@@ -581,10 +609,16 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         MutationState::Confirmed,
         Some(revision.clone()),
     );
+    let _ = conn.execute(
+        "UPDATE folders SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
+         WHERE account_id = ?1 AND path = ?2",
+        params![account.id, drafts_path],
+    );
     host.emit_event(
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": drafts_path }),
     );
+    host.emit_event("mail:accountsUpdated", json!({ "accountId": account.id }));
     ok(json!({
         "emailId": email_id,
         "draftId": email_id,
@@ -1279,9 +1313,7 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         MutationState::Confirmed,
         Some(sched_id.clone()),
     );
-    if outbox {
-        host.emit_event("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
-    }
+    host.emit_event("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
     match query_scheduled(&conn, &sched_id) {
         Some(row) => ok(public_scheduled(&row)),
         None => fail("mail_db", "Scheduled send could not be read back."),
@@ -1628,10 +1660,16 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
     if tx.commit().is_err() {
         return fail("mail_db", "Could not commit scheduled recovery.");
     }
+    let _ = conn.execute(
+        "UPDATE folders SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
+         WHERE account_id = ?1 AND path = ?2",
+        params![account.id, drafts_path],
+    );
     host.emit_event(
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": drafts_path }),
     );
+    host.emit_event("mail:accountsUpdated", json!({ "accountId": account.id }));
     let warning = if !partial_warning.is_empty() {
         partial_warning
     } else if matches!(row.status.as_str(), "unknown" | "sent") {

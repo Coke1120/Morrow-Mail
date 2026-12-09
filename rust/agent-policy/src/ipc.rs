@@ -11,8 +11,41 @@ use std::path::PathBuf;
 /// Returns `None` when the channel belongs elsewhere or is not yet migrated.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
     if channel == "aiDraftWrite:replySuggestions" {
-        if !matches!(host.window(), Window::Main | Window::Compose) {
-            return None;
+        match host.window() {
+            Window::Main | Window::Compose => {}
+            Window::Reader => {
+                let Some(seed) = host.reader_seed() else {
+                    return Some(wrap_live_result(Err(error_envelope(
+                        "invalid",
+                        "Reader window is not bound.",
+                    ))));
+                };
+                let seed_acc = seed.get("accountId").and_then(Value::as_str).unwrap_or("");
+                let seed_msg = seed.get("messageId").and_then(Value::as_str).unwrap_or("");
+                if seed_acc.is_empty() || seed_msg.is_empty() {
+                    return Some(wrap_live_result(Err(error_envelope(
+                        "invalid",
+                        "Reader window is not bound.",
+                    ))));
+                }
+                let req_acc = payload
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload["email"].get("accountId").and_then(Value::as_str));
+                let req_msg = payload
+                    .get("emailId")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("sourceMessageId").and_then(Value::as_str))
+                    .or_else(|| payload["email"].get("id").and_then(Value::as_str));
+                if req_acc.is_some_and(|a| a != seed_acc) || req_msg.is_some_and(|m| m != seed_msg)
+                {
+                    return Some(wrap_live_result(Err(error_envelope(
+                        "invalid",
+                        "Action does not belong to this reader.",
+                    ))));
+                }
+            }
+            _ => return None,
         }
         return Some(handle_reply_suggestions(host, payload));
     }
@@ -598,6 +631,63 @@ mod tests {
 
         let mut reader = TestHost::new(&profile.0, Window::Reader);
         assert!(dispatch(&mut reader, "host:aiGetConfig", &Value::Null).is_none());
+        // Reader replySuggestions fails closed without bound reader_seed or on cross-scope IDs, and executes when bound.
+        let unbound_rs =
+            dispatch(&mut reader, "aiDraftWrite:replySuggestions", &json!({})).unwrap();
+        assert_eq!(unbound_rs["value"]["success"], false);
+        assert_eq!(unbound_rs["value"]["error"]["code"], "invalid");
+
+        struct ScopedPolicyReader<'a>(&'a Path, Value);
+        impl SpokeHost for ScopedPolicyReader<'_> {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(self.0)
+            }
+            fn window(&self) -> Window {
+                Window::Reader
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                Some(&self.1)
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+        let mut scoped_reader = ScopedPolicyReader(
+            &profile.0,
+            json!({ "accountId": "acct-1", "messageId": "msg-1" }),
+        );
+        let cross_acc = dispatch(
+            &mut scoped_reader,
+            "aiDraftWrite:replySuggestions",
+            &json!({ "accountId": "acct-other", "emailId": "msg-1" }),
+        )
+        .unwrap();
+        assert_eq!(cross_acc["value"]["success"], false);
+        assert_eq!(cross_acc["value"]["error"]["code"], "invalid");
+        let cross_msg = dispatch(
+            &mut scoped_reader,
+            "aiDraftWrite:replySuggestions",
+            &json!({ "accountId": "acct-1", "email": { "id": "msg-other" } }),
+        )
+        .unwrap();
+        assert_eq!(cross_msg["value"]["success"], false);
+        assert_eq!(cross_msg["value"]["error"]["code"], "invalid");
+        let allowed_unconf = dispatch(
+            &mut scoped_reader,
+            "aiDraftWrite:replySuggestions",
+            &json!({ "accountId": "acct-1", "emailId": "msg-1" }),
+        )
+        .unwrap();
+        assert_eq!(allowed_unconf["value"]["success"], false);
+        assert_eq!(allowed_unconf["value"]["error"]["code"], "ai-unconfigured");
     }
 
     #[test]
@@ -660,5 +750,36 @@ mod tests {
             symlink(&real_sub, &sym_dir).unwrap();
             assert!(runtime::write_json_atomic(&sym_dir.join("ai.json"), &json!({})).is_err());
         }
+    }
+
+    #[test]
+    fn env_api_key_fallback_only_applies_when_secret_store_and_legacy_file_lack_key() {
+        let profile = TempProfile::new("env-fallback");
+        let mut host = TestHost::new(&profile.0, Window::AiSetup);
+
+        let fallback =
+            runtime::load_config_record_with_env(&host, &profile.0, Some("  sk-env-1234  "))
+                .unwrap();
+        assert_eq!(fallback.host_record()["apiKey"], "sk-env-1234");
+        assert!(fallback.public().has_key);
+
+        host.write_secret(
+            runtime::API_KEY_SECRET,
+            &json!({ "apiKey": "sk-secret-9999" }).to_string(),
+        )
+        .unwrap();
+        let with_secret =
+            runtime::load_config_record_with_env(&host, &profile.0, Some("sk-env-1234")).unwrap();
+        assert_eq!(with_secret.host_record()["apiKey"], "sk-secret-9999");
+
+        host.delete_secret(runtime::API_KEY_SECRET).unwrap();
+        runtime::write_json_atomic(
+            &profile.0.join("ai.json"),
+            &json!({ "apiKey": "sk-file-7777" }),
+        )
+        .unwrap();
+        let with_legacy =
+            runtime::load_config_record_with_env(&host, &profile.0, Some("sk-env-1234")).unwrap();
+        assert_eq!(with_legacy.host_record()["apiKey"], "sk-file-7777");
     }
 }

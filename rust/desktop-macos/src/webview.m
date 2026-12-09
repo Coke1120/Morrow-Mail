@@ -548,7 +548,6 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     if (window) {
         if (window.attachedSheet) [window endSheet:window.attachedSheet returnCode:NSModalResponseCancel];
         [window unbind:NSTitleBinding];
-        [self.window removeChildWindow:window];
     }
     if (view && window) {
         [self releaseView:view fromWindow:window];
@@ -579,7 +578,6 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     self.readerView = [self makeWebView:frame];
     self.readerWindow = [self makeWindow:frame view:self.readerView kind:@"reader"];
     [self.readerWindow bind:NSTitleBinding toObject:self.readerView withKeyPath:@"title" options:nil];
-    [self.window addChildWindow:self.readerWindow ordered:NSWindowAbove];
     [self.readerWindow makeKeyAndOrderFront:nil];
     if (self.smoke.length) [self.readerWindow orderFrontRegardless];
     [self.readerView loadRequest:[NSURLRequest requestWithURL:self.readerEntry]];
@@ -2239,7 +2237,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
         BOOL isSaveMbox = main && [channel isEqual:@"mail:exportLocalMbox"]
             && [p[@"action"] isEqual:@"save"] && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
-        BOOL isSaveTimeline = main && [channel isEqual:@"timeline:export"]
+        BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"]
             && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
 
         if (isOpenMulti || isOpenJson || isOpenDir || isSaveAttachment || isSaveZip || isSaveEml || isSaveMbox || isSaveTimeline) {
@@ -2420,6 +2418,45 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             };
             if (sheetWindow) [panel beginSheetModalForWindow:sheetWindow completionHandler:onSave];
             else onSave([panel runModal]);
+            return;
+        }
+    }
+
+    if ((main || reader) && invoke && [channel isEqual:@"mail:unsubscribe"]) {
+        NSDictionary *p = payloadDict ?: @{};
+        NSString *sourceName = reader ? @"reader" : @"main";
+        if (self.liveSmoke && self.smokeConfirmQueue.count > 0) {
+            NSNumber *queued = self.smokeConfirmQueue.firstObject;
+            [self.smokeConfirmQueue removeObjectAtIndex:0];
+            NSMutableDictionary *nextBody = [message.body mutableCopy];
+            NSMutableDictionary *nextPayload = [p mutableCopy];
+            nextPayload[@"confirmed"] = [queued isEqual:@YES] ? @YES : @NO;
+            nextBody[@"payload"] = nextPayload;
+            [self sendAsyncRequest:@{ @"source": sourceName, @"request": nextBody } pending:pending];
+            return;
+        }
+        if (!self.smoke.length) {
+            WKWebView *originView = message.webView;
+            NSWindow *sheetWindow = originView.window;
+            NSMutableDictionary *nextBody = [message.body mutableCopy];
+            NSMutableDictionary *nextPayload = [p mutableCopy];
+            NSAlert *alert = [NSAlert new];
+            alert.alertStyle = NSAlertStyleInformational;
+            alert.messageText = @"Unsubscribe from this mailing list?";
+            alert.informativeText = @"Confirm to send or open the sender's unsubscribe request. Cancel leaves this message untouched.";
+            [alert addButtonWithTitle:@"Unsubscribe"];
+            [alert addButtonWithTitle:@"Cancel"];
+            void (^onAlert)(NSModalResponse) = ^(NSModalResponse resp) {
+                if (![self entryForView:originView]) {
+                    reply(nil, @"Window closed");
+                    return;
+                }
+                nextPayload[@"confirmed"] = (resp == NSAlertFirstButtonReturn) ? @YES : @NO;
+                nextBody[@"payload"] = nextPayload;
+                [self sendAsyncRequest:@{ @"source": sourceName, @"request": nextBody } pending:pending];
+            };
+            if (sheetWindow) [alert beginSheetModalForWindow:sheetWindow completionHandler:onAlert];
+            else onAlert([alert runModal]);
             return;
         }
     }
