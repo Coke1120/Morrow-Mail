@@ -14446,6 +14446,7 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
 }
 
 async function loadList(fromNetwork, requestedOffset, options) {
+  reloadListStarted = true;
   if (nextUnreadLookup || $("next-unread-status")?.textContent) cancelNextUnread();
   const cacheOnly = options?.cacheOnly;
   const resolvedPage = options?.resolvedPage ?? (Array.isArray(options?.emails) ? options : undefined);
@@ -17626,27 +17627,39 @@ function onEmailsUpdated(payload) {
 }
 let reloadRunning = false;
 let reloadAgain = false;
+let reloadListStarted = false;
+let reloadStartedAt = 0;
 function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
   reloadAccounts ||= accountsChanged;
   reloadMail ||= !accountsChanged;
   if (snapshot) reloadSnapshot = snapshot;
   if (typeof preferredId === "string" && preferredId) reloadPreferred = preferredId;
+  if (reloadRunning) {
+    const withinBurst = (Date.now() - reloadStartedAt) < 16;
+    if (!accountsChanged && (!reloadListStarted || withinBurst)) return;
+    reloadAgain = true;
+    return;
+  }
   reloadAgain = true;
-  if (reloadTimer || reloadRunning) return;
+  if (reloadTimer) return;
   reloadTimer = setTimeout(async () => {
     reloadTimer = null;
     reloadRunning = true;
     reloadAgain = false;
+    reloadListStarted = false;
+    reloadStartedAt = Date.now();
     const accounts = reloadAccounts, preferred = reloadPreferred, snapshot = reloadSnapshot, mail = reloadMail;
     reloadAccounts = false; reloadPreferred = "";
     reloadSnapshot = null;
     reloadMail = false;
     try {
       const loaded = accounts ? await loadAccounts(preferred || undefined, snapshot) : false;
-      if (mail && state.view === "mail") {
+      const wantMail = mail || (reloadMail && !reloadListStarted);
+      if (wantMail || loaded) reloadMail = false;
+      if (wantMail && state.view === "mail") {
         if (snoozeDirty) { snoozeDirty = false; await loadSnoozed(); renderReader(false, true); }
         if (!loaded) { mailListDirty = false; await loadList(); }
-      } else if (mail) mailListDirty = true;
+      } else if (wantMail) mailListDirty = true;
     } catch (error) { pushDebug("sync", error.message); }
     finally {
       reloadRunning = false;
@@ -18123,11 +18136,11 @@ function rememberEditorRange(editor) {
 
 function restoreEditorRange(editor, range) {
   if (!range || typeof document.getSelection !== "function") return;
+  if (editor && typeof editor.focus === "function" && document.activeElement !== editor) editor.focus();
   const sel = document.getSelection();
   if (!sel) return;
   sel.removeAllRanges();
-  sel.addRange(range);
-  if (editor && typeof editor.focus === "function") editor.focus();
+  sel.addRange(typeof range.cloneRange === "function" ? range.cloneRange() : range);
 }
 
 function paintColorSwatch(input) {
@@ -18200,7 +18213,7 @@ function applyComposeCommand(command, editor, value) {
   if (!applied && !colored && !fontSize) insertComposeFallback(command);
   if (!applied && command === "foreColor" && target.id !== "compose-editor") wrapRichStyle(target, "color", color);
   if (!applied && (command === "hiliteColor" || command === "backColor")) wrapRichStyle(target, "background-color", color);
-  if (colored) revealEditorStyles(target);
+  if (useCss || colored) revealEditorStyles(target);
 }
 
 function insertComposeMarkup(markup, editor) {
@@ -18265,7 +18278,7 @@ function focusComposeBody() {
   if (typeof body.scrollTop === "number") body.scrollTop = 0;
 }
 
-function bindComposeTextColor(editor, applyColor) {
+function bindComposeTextColor(editor, applyColor, onBeforeOpen) {
   const trigger = $("compose-text-color");
   const palette = $("compose-color-palette");
   const custom = $("compose-color-custom");
@@ -18281,8 +18294,13 @@ function bindComposeTextColor(editor, applyColor) {
     palette.hidden = true;
     trigger.setAttribute("aria-expanded", "false");
   }
+  trigger.addEventListener("mousedown", (event) => {
+    if (typeof onBeforeOpen === "function") onBeforeOpen();
+    event.preventDefault();
+  });
   trigger.addEventListener("click", () => {
     if (!palette.hidden) return close();
+    if (typeof onBeforeOpen === "function") onBeforeOpen();
     const value = document.queryCommandValue?.("foreColor");
     const rgb = /^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/.exec(value);
     const hex = rgb ? "#" + rgb.slice(1).map(part => Number(part).toString(16).padStart(2, "0")).join("") : value;
@@ -18346,17 +18364,23 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
   let saved = null;
   let savedSession = null;
   const steps = bar?.querySelectorAll?.("[data-font-step]");
-  if ((steps?.length || pastePolicy === "mail-template") && editor) {
-    editor.addEventListener("focusout", () => {
-      saved = rememberEditorRange(editor);
+  const rememberSelection = () => {
+    const range = rememberEditorRange(editor);
+    if (range) {
+      saved = range;
       savedSession = state.composeSession;
-    });
+    }
+  };
+  const hasRestorableSelection = () => !!(saved
+    && (!steps?.length || savedSession === state.composeSession)
+    && (saved.commonAncestorContainer === editor || (editor.contains && editor.contains(saved.commonAncestorContainer))));
+  if (editor && typeof editor.addEventListener === "function") {
+    editor.addEventListener("focusout", rememberSelection);
   }
   if (steps?.length && editor) {
     function applyFormat(command, value) {
       if (steps[0].disabled) return;
-      if (document.activeElement !== editor && saved && savedSession === state.composeSession
-          && editor.contains(saved.commonAncestorContainer)) restoreEditorRange(editor, saved);
+      if (document.activeElement !== editor && hasRestorableSelection()) restoreEditorRange(editor, saved);
       editor.focus();
       const argument = command === "fontSize" ? steppedComposeFontSize(editor, value) : value;
       applyComposeCommand(command, editor, argument);
@@ -18364,26 +18388,27 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
       paintFormatState(bar);
     }
     for (const button of steps) button.addEventListener("click", () => applyFormat("fontSize", Number(button.dataset.fontStep)));
-    bindComposeTextColor(editor, color => applyFormat("foreColor", color));
+    bindComposeTextColor(editor, color => applyFormat("foreColor", color), rememberSelection);
   }
   if (bar && typeof bar.addEventListener === "function") {
     if (typeof bar.querySelectorAll === "function") {
       for (const input of bar.querySelectorAll("input[data-command]")) paintColorSwatch(input);
     }
-    bar.addEventListener("mousedown", (event) => {
-      const button = event.target && event.target.closest && event.target.closest("button");
+    const handleBarPress = (event) => {
+      const target = event && event.target;
+      const button = target && target.closest && target.closest("button");
       if (button && button.id === "compose-ai-open") return;
-      if (button) event.preventDefault();
-      if (!steps?.length || document.activeElement === editor) {
-        saved = rememberEditorRange(editor);
-        savedSession = state.composeSession;
-      }
-    });
+      const colorControl = target && target.closest && target.closest(".compose-color, input[type='color']");
+      if (button && !colorControl && event.type === "mousedown") event.preventDefault();
+      if (button || colorControl) rememberSelection();
+    };
+    bar.addEventListener("pointerdown", handleBarPress);
+    bar.addEventListener("mousedown", handleBarPress);
     bar.addEventListener("click", (event) => {
       const button = event.target && event.target.closest && event.target.closest("button[data-command]");
       if (!button || button.disabled) return;
       if (pastePolicy === "mail-template" && document.activeElement !== editor
-          && saved && editor.contains(saved.commonAncestorContainer)) restoreEditorRange(editor, saved);
+          && hasRestorableSelection()) restoreEditorRange(editor, saved);
       applyComposeCommand(button.getAttribute("data-command"), editor);
       if (onInput) onInput();
       paintFormatState(bar);
@@ -18391,9 +18416,10 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
     bar.addEventListener("input", (event) => {
       const input = event.target && event.target.closest && event.target.closest("input[data-command]");
       if (!input || input.disabled) return;
-      restoreEditorRange(editor, saved);
+      if (hasRestorableSelection()) restoreEditorRange(editor, saved);
       applyComposeCommand(input.getAttribute("data-command"), editor, input.value);
       paintColorSwatch(input);
+      rememberSelection();
       if (onInput) onInput();
     });
   }
@@ -18416,8 +18442,8 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
     revealEditorStyles(editor);
     if (onInput) onInput();
   });
-  editor.addEventListener("keyup", () => paintFormatState(bar));
-  editor.addEventListener("mouseup", () => paintFormatState(bar));
+  editor.addEventListener("keyup", () => { rememberSelection(); paintFormatState(bar); });
+  editor.addEventListener("mouseup", () => { rememberSelection(); paintFormatState(bar); });
   editor.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
     event.stopPropagation();
@@ -20716,9 +20742,28 @@ async function initializeComposeIdentity(fields) {
   const accountEpoch = account.bodyEpoch ?? 0;
   const edits = state.composeInputVersions;
   const versions = { ...edits };
-  const context = await call("mail:getComposeContext", { accountId: account.id,
-    sourceMessageId: fields.sourceMessageId || undefined, kind: fields.kind || "new",
-    fromAddress: fields.fromAddress || undefined });
+  const kind = fields.kind || "new";
+  const contextPayload = {
+    accountId: account.id,
+    sourceMessageId: fields.sourceMessageId || undefined,
+    kind,
+    fromAddress: fields.fromAddress || undefined,
+  };
+  let context;
+  try {
+    context = await call("mail:getComposeContext", contextPayload);
+  } catch (error) {
+    if ((kind !== "reply" && kind !== "all") || error?.code !== "read" || !fields.sourceMessageId) throw error;
+    await call("mail:openEmail", {
+      emailId: fields.sourceMessageId,
+      accountId: account.id,
+      full: true,
+      retry: true,
+      includeThread: false,
+    }).catch(() => null);
+    if (session !== state.composeSession || edits !== state.composeInputVersions) return;
+    context = await call("mail:getComposeContext", contextPayload);
+  }
   if (session !== state.composeSession || edits !== state.composeInputVersions) return;
   if (!context || !context.fromAddress) throw new Error("The mailbox did not return a From address.");
   state.composeMeta.fromAddress = context.fromAddress;
@@ -21098,16 +21143,26 @@ async function bootComposeWindow() {
     if (accounts) acceptBodyAccounts(accounts);
   });
   wire();
-  let seed = {};
-  try {
-    if (typeof api.pullComposeSeed === "function") seed = (await api.pullComposeSeed()) || {};
-  } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), true);
+  const seedTask = (typeof api.pullComposeSeed === "function" ? api.pullComposeSeed() : Promise.resolve({}))
+    .then((value) => {
+      const resolved = value || {};
+      publishComposeTitle((resolved && resolved.title) || "New message");
+      return resolved;
+    });
+  const [seedResult, , , accountsResult] = await Promise.allSettled([
+    seedTask,
+    loadLook(),
+    loadComposePrefs(),
+    loadComposeAccounts(),
+  ]);
+  const seed = seedResult.status === "fulfilled" ? seedResult.value : {};
+  if (seedResult.status === "rejected") {
+    publishComposeTitle("New message");
+    showStatus(seedResult.reason instanceof Error ? seedResult.reason.message : String(seedResult.reason), true);
   }
-  publishComposeTitle((seed && seed.title) || "New message");
-  await Promise.allSettled([loadLook(), loadShellPrefs()]);
-  try { await loadComposeAccounts(); }
-  catch (error) { showStatus(error instanceof Error ? error.message : String(error), true); }
+  if (accountsResult.status === "rejected") {
+    showStatus(accountsResult.reason instanceof Error ? accountsResult.reason.message : String(accountsResult.reason), true);
+  }
   if (seed && seed.accountId) state.accountId = seed.accountId;
   try { await openCompose(seed || {}); }
   catch (error) {
@@ -23705,21 +23760,39 @@ const READER_PREFS = {
   "morrow:configGetSnoozeEffective": "snooze",
 };
 
+const COMPOSE_PREFS = [
+  "morrow:configGetAiWriteAutoOpenOnReply",
+  "morrow:configGetAutoLoadRemoteImages",
+  "morrow:configGetMarkReadCompletesAgentTodos",
+  "morrow:configGetTranslateTargetLanguage",
+  "morrow:configGetUndoSendDelaySeconds",
+  "morrow:configGetComposeQuoteWidth",
+  "morrow:configGetDefaultScheduleDelayMinutes",
+  "morrow:configGetTimeFormat",
+  "morrow:configGetDateFormat",
+];
+
+function loadComposePrefs() {
+  return loadShellPrefs(COMPOSE_PREFS);
+}
+
 async function loadLook() {
   try {
     const [theme, accent] = await Promise.all([api.invoke("config:getTheme"), api.invoke("morrow:configGetAccent")]);
-    applyShellTheme(document.documentElement, theme, accent);
+    const look = shellLook({ theme, accent });
+    state.prefs.theme = look.theme;
+    state.prefs.accent = look.accent;
+    applyShellTheme(document.documentElement, look.theme, look.accent);
   } catch (error) {
     showStatus(error instanceof Error ? error.message : String(error), true);
   }
 }
 
-async function loadShellPrefs() {
+async function loadShellPrefs(selectedChannels = null) {
   const expansionRevision = accountExpansionRevision;
-  const next = { ...state.prefs };
   const shellEntries = Object.entries(SHELL_PREFS);
   const readerEntries = Object.entries(READER_PREFS);
-  const channels = [
+  const channels = Array.isArray(selectedChannels) ? selectedChannels : [
     ...shellEntries.map(([channel]) => channel),
     "config:getTheme",
     "morrow:configGetAccent",
@@ -23750,16 +23823,19 @@ async function loadShellPrefs() {
   }
   const has = (channel) => byChannel.has(channel);
   const get = (channel) => byChannel.get(channel);
+  const next = { ...state.prefs };
 
   for (const [channel, key] of shellEntries) {
     if (has(channel)) next[key] = get(channel) === true;
   }
-  const look = shellLook({
-    theme: has("config:getTheme") ? get("config:getTheme") : state.prefs.theme,
-    accent: has("morrow:configGetAccent") ? get("morrow:configGetAccent") : state.prefs.accent,
-  });
-  next.theme = look.theme;
-  next.accent = look.accent;
+  if (has("config:getTheme") || has("morrow:configGetAccent")) {
+    const look = shellLook({
+      theme: has("config:getTheme") ? get("config:getTheme") : state.prefs.theme,
+      accent: has("morrow:configGetAccent") ? get("morrow:configGetAccent") : state.prefs.accent,
+    });
+    next.theme = look.theme;
+    next.accent = look.accent;
+  }
   if (has("morrow:configGetTranslateTargetLanguage")) {
     next.translateLang = translateLangPref(get("morrow:configGetTranslateTargetLanguage"));
   }
@@ -23767,15 +23843,11 @@ async function loadShellPrefs() {
     if (has(channel)) next[key] = get(channel) === true;
   }
   const collapse = folderCollapse();
-  if (collapse && has("morrow:configGetSidebarCollapsedFolders")) {
-    next.collapsedFolders = collapse.normalize(get("morrow:configGetSidebarCollapsedFolders"));
-  } else if (!collapse) {
-    next.collapsedFolders = state.prefs.collapsedFolders || {};
+  if (has("morrow:configGetSidebarCollapsedFolders")) {
+    next.collapsedFolders = collapse ? collapse.normalize(get("morrow:configGetSidebarCollapsedFolders")) : (state.prefs.collapsedFolders || {});
   }
-  if (collapse && has("morrow:configGetSidebarAccountFoldersExpanded")) {
-    next.accountExpanded = collapse.normalizeAccountExpanded(get("morrow:configGetSidebarAccountFoldersExpanded"));
-  } else if (!collapse) {
-    next.accountExpanded = state.prefs.accountExpanded || {};
+  if (has("morrow:configGetSidebarAccountFoldersExpanded")) {
+    next.accountExpanded = collapse ? collapse.normalizeAccountExpanded(get("morrow:configGetSidebarAccountFoldersExpanded")) : (state.prefs.accountExpanded || {});
   }
   if (has("morrow:configGetUndoSendDelaySeconds")) {
     next.undoSend = sendDelayMs(get("morrow:configGetUndoSendDelaySeconds")) / 1000;
@@ -23797,8 +23869,8 @@ async function loadShellPrefs() {
   }
   const formats = typeof morrowDisplayFormat === "object" && morrowDisplayFormat ? morrowDisplayFormat : null;
   if (!formats) {
-    next.timeFormat = "system";
-    next.dateFormat = "system";
+    if (has("morrow:configGetTimeFormat")) next.timeFormat = "system";
+    if (has("morrow:configGetDateFormat")) next.dateFormat = "system";
   } else {
     if (has("morrow:configGetTimeFormat")) {
       next.timeFormat = formats.castTimeFormat(get("morrow:configGetTimeFormat"), true);
@@ -23812,9 +23884,11 @@ async function loadShellPrefs() {
   }
   next.mailView = state.prefs.mailView;
   state.prefs = next;
-  applyLook(next);
-  applyLayoutPanes(next.layout);
-  document.documentElement.style.setProperty("--compose-quote", state.prefs.quoteWidth + "px");
+  if (has("config:getTheme") || has("morrow:configGetAccent")) applyLook(next);
+  if (has("morrow:configGetLayoutPanes")) applyLayoutPanes(next.layout);
+  if (has("morrow:configGetComposeQuoteWidth") || !selectedChannels) {
+    document.documentElement.style.setProperty("--compose-quote", state.prefs.quoteWidth + "px");
+  }
 }
 
 function refreshReader() {
