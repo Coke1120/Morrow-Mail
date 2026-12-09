@@ -29,6 +29,9 @@ async function main() {
   const unit = spawnCargo(["test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests"], { encoding: "utf8", timeout: 90_000 });
   assert.ifError(unit.error);
   assert.equal(unit.status, 0, unit.stderr || unit.stdout);
+  const opsUnit = spawnCargo(["test", "--locked", "--manifest-path", manifest, "--lib", "ops::tests"], { encoding: "utf8", timeout: 90_000 });
+  assert.ifError(opsUnit.error);
+  assert.equal(opsUnit.status, 0, opsUnit.stderr || opsUnit.stdout);
   console.log(`Mailbox transfer parity passed (${requests.length} cases)`);
 }
 
