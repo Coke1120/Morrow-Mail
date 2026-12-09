@@ -1330,6 +1330,118 @@ pub fn set_folder_provider_id(
     );
 }
 
+#[derive(Debug, Default)]
+pub struct PendingMailActionGuards {
+    pub protected_read_ids: HashSet<String>,
+    pub protected_move_ids: HashSet<String>,
+    pub protected_label_gmail_ids: HashSet<String>,
+    pub protected_move_gmail_ids: HashSet<String>,
+    pub suppressed_source_gids: HashSet<String>,
+    pub suppressed_source_uids: HashSet<(i64, i64)>,
+}
+
+impl PendingMailActionGuards {
+    pub fn is_suppressed_imap_source(&self, uid: i64, uid_validity: i64) -> bool {
+        if uid <= 0 {
+            return false;
+        }
+        self.suppressed_source_uids.contains(&(uid, uid_validity))
+            || self.suppressed_source_uids.contains(&(uid, 0))
+    }
+}
+
+pub fn load_pending_action_guards(
+    db: &Connection,
+    account_id: &str,
+    folder_id: &str,
+) -> PendingMailActionGuards {
+    let mut guards = PendingMailActionGuards::default();
+    if !table_exists(db, "mail_actions") {
+        return guards;
+    }
+    let has_gmail_id =
+        table_exists(db, "messages") && table_columns(db, "messages").contains("gmail_id");
+    let sql = if has_gmail_id {
+        "SELECT ma.message_id, ma.intent_json, ma.source_json, COALESCE(m.gmail_id, '')
+         FROM mail_actions ma
+         LEFT JOIN messages m ON m.id = ma.message_id
+         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing')"
+    } else {
+        "SELECT ma.message_id, ma.intent_json, ma.source_json, ''
+         FROM mail_actions ma
+         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing')"
+    };
+    let Ok(mut stmt) = db.prepare(sql) else {
+        return guards;
+    };
+    let Ok(rows) = stmt.query_map([account_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) else {
+        return guards;
+    };
+    for (msg_id, intent_raw, source_raw, gmail_id) in rows.flatten() {
+        let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
+        let source: Value = serde_json::from_str(&source_raw).unwrap_or(Value::Null);
+        let kind = intent.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !gmail_id.is_empty() {
+            guards.protected_label_gmail_ids.insert(gmail_id.clone());
+        }
+        match kind {
+            "read" => {
+                guards.protected_read_ids.insert(msg_id);
+            }
+            "remove" | "undo" => {
+                guards.protected_move_ids.insert(msg_id);
+                if !gmail_id.is_empty() {
+                    guards.protected_move_gmail_ids.insert(gmail_id.clone());
+                }
+                if source.get("folderPath").and_then(Value::as_str) == Some(folder_id) {
+                    let uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+                    let uv = source
+                        .get("uidValidity")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    if uid > 0 {
+                        guards.suppressed_source_uids.insert((uid, uv));
+                    }
+                    if !gmail_id.is_empty() {
+                        guards.suppressed_source_gids.insert(gmail_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    guards
+}
+
+pub(crate) fn delete_matching_ids_unless_protected(
+    tx: &Connection,
+    select_sql: &str,
+    params_slice: &[&dyn rusqlite::ToSql],
+    protected_ids: &HashSet<String>,
+) {
+    let Ok(mut stmt) = tx.prepare(select_sql) else {
+        return;
+    };
+    let ids: Vec<String> = stmt
+        .query_map(params_slice, |r| r.get::<_, String>(0))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|id| !protected_ids.contains(id))
+        .collect();
+    for id in ids {
+        let _ = tx.execute("DELETE FROM messages WHERE id = ?1", [id]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_gmail_folder_sync(
     db: &mut Connection,
@@ -1360,10 +1472,14 @@ pub fn reconcile_gmail_folder_sync(
     let tx = db
         .transaction()
         .map_err(|_| fail("mail_db", "Could not start Gmail sync transaction."))?;
+    let guards = load_pending_action_guards(&tx, account_id, folder_id);
 
     if has_gmail_messages && !label_updates.is_empty() {
         let has_local_uid = gcols.contains("local_uid");
         for (gid, labels_json) in label_updates {
+            if guards.protected_label_gmail_ids.contains(gid) {
+                continue;
+            }
             let updated = tx
                 .execute(
                     "UPDATE gmail_messages SET labels_json = ?3 WHERE account_id = ?1 AND provider_id = ?2",
@@ -1411,7 +1527,7 @@ pub fn reconcile_gmail_folder_sync(
                          subject = ?5, snippet = ?6, from_addr = ?7,
                          from_address = ?8, from_display_name = ?9,
                          to_json = ?10, date_iso = ?11, list_sort_ts = ?12,
-                         unread = ?13,
+                         unread = CASE WHEN ?17 != 0 THEN unread ELSE ?13 END,
                          text_body = COALESCE(NULLIF(text_body, ''), ?14),
                          gmail_id = ?15
                      WHERE id = ?16",
@@ -1424,6 +1540,9 @@ pub fn reconcile_gmail_folder_sync(
 
         for msg in msgs {
             let gid = msg.gmail_id.unwrap_or(msg.id);
+            if guards.suppressed_source_gids.contains(gid) {
+                continue;
+            }
             let existing_rows: Vec<(String, i64)> = if has_gmail_id {
                 let pending_expr = if has_pending {
                     "COALESCE(draft_pending, 0)"
@@ -1452,13 +1571,14 @@ pub fn reconcile_gmail_folder_sync(
 
             if let Some((kept_id, pending)) = existing_rows.first() {
                 for (dup_id, dup_pending) in existing_rows.iter().skip(1) {
-                    if *dup_pending == 0 {
+                    if *dup_pending == 0 && !guards.protected_move_ids.contains(dup_id) {
                         let _ = tx.execute("DELETE FROM messages WHERE id = ?1", [dup_id]);
                     }
                 }
                 if *pending != 0 {
                     continue;
                 }
+                let keep_unread = guards.protected_read_ids.contains(kept_id);
                 if let Some(ref mut ustmt) = update_stmt {
                     ustmt
                         .execute(params![
@@ -1478,14 +1598,28 @@ pub fn reconcile_gmail_folder_sync(
                             msg.text_body,
                             msg.gmail_id,
                             kept_id,
+                            i64::from(keep_unread),
                         ])
                         .map_err(|_| fail("mail_db", "Could not update synced message."))?;
                 } else {
                     let mut owned_msg = msg.clone();
                     owned_msg.id = kept_id;
+                    if keep_unread {
+                        if let Ok(cur_unread) = tx.query_row(
+                            "SELECT unread FROM messages WHERE id = ?1",
+                            [kept_id],
+                            |r| r.get::<_, i64>(0),
+                        ) {
+                            owned_msg.unread = cur_unread != 0;
+                        }
+                    }
                     execute_upsert_synced_stmt(&mut insert_stmt, &owned_msg, false)
                         .map_err(|_| fail("mail_db", "Could not persist synced message."))?;
                 }
+                continue;
+            }
+
+            if guards.protected_move_gmail_ids.contains(gid) {
                 continue;
             }
 
@@ -1523,10 +1657,18 @@ pub fn reconcile_gmail_folder_sync(
             "1 = 1"
         };
         for gid in excluded_gids {
-            let del_sql = format!(
-                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND gmail_id = ?3 AND {not_pending}"
+            if guards.protected_move_gmail_ids.contains(gid) {
+                continue;
+            }
+            let sel_sql = format!(
+                "SELECT id FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND gmail_id = ?3 AND {not_pending}"
             );
-            let _ = tx.execute(&del_sql, params![account_id, folder_id, gid]);
+            delete_matching_ids_unless_protected(
+                &tx,
+                &sel_sql,
+                params![account_id, folder_id, gid],
+                &guards.protected_move_ids,
+            );
         }
         if complete_list {
             let stale_sql = format!(
@@ -1544,7 +1686,9 @@ pub fn reconcile_gmail_folder_sync(
                     })
                     .map_err(|_| fail("mail_db", "Could not scan stale synced rows."))?
                     .filter_map(Result::ok)
-                    .filter(|(_, gid)| !listed_gids.contains(gid))
+                    .filter(|(id, gid)| {
+                        !listed_gids.contains(gid) && !guards.protected_move_ids.contains(id)
+                    })
                     .map(|(id, _)| id)
                     .collect();
                 collected
@@ -1556,7 +1700,7 @@ pub fn reconcile_gmail_folder_sync(
         if has_gmail_messages {
             if is_all_mail {
                 let prune_sql = format!(
-                    "DELETE FROM messages
+                    "SELECT id FROM messages
                      WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
                        AND gmail_id IS NOT NULL AND gmail_id != ''
                        AND EXISTS (
@@ -1571,10 +1715,15 @@ pub fn reconcile_gmail_folder_sync(
                              )
                        )"
                 );
-                let _ = tx.execute(&prune_sql, params![account_id, folder_id]);
+                delete_matching_ids_unless_protected(
+                    &tx,
+                    &prune_sql,
+                    params![account_id, folder_id],
+                    &guards.protected_move_ids,
+                );
             } else if label_id == "TRASH" || label_id == "SPAM" {
                 let prune_sql = format!(
-                    "DELETE FROM messages
+                    "SELECT id FROM messages
                      WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
                        AND gmail_id IS NOT NULL AND gmail_id != ''
                        AND EXISTS (
@@ -1589,10 +1738,15 @@ pub fn reconcile_gmail_folder_sync(
                              )
                        )"
                 );
-                let _ = tx.execute(&prune_sql, params![account_id, folder_id, label_id]);
+                delete_matching_ids_unless_protected(
+                    &tx,
+                    &prune_sql,
+                    params![account_id, folder_id, label_id],
+                    &guards.protected_move_ids,
+                );
             } else {
                 let prune_sql = format!(
-                    "DELETE FROM messages
+                    "SELECT id FROM messages
                      WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
                        AND gmail_id IS NOT NULL AND gmail_id != ''
                        AND EXISTS (
@@ -1613,7 +1767,12 @@ pub fn reconcile_gmail_folder_sync(
                              )
                        )"
                 );
-                let _ = tx.execute(&prune_sql, params![account_id, folder_id, label_id]);
+                delete_matching_ids_unless_protected(
+                    &tx,
+                    &prune_sql,
+                    params![account_id, folder_id, label_id],
+                    &guards.protected_move_ids,
+                );
             }
         }
     }
