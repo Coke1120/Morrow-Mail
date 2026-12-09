@@ -23,15 +23,24 @@ use crate::zip_directory;
 use super::{
     error_envelope, fts_sync,
     local_archive_read::{build_search_excerpt, fold_nfc_lower},
+    now_epoch_ms,
     recipient_index::{self, DbIdentity, RecipientIndex},
-    PlatformEffects, MAIL_DB, TEMPLATES_DB,
+    PlatformEffects, LOCAL_FOLDERS_DB, MAIL_DB, TEMPLATES_DB,
 };
 
-const READONLY_BUSY_TIMEOUT_MS: u64 = 2_500;
+const READONLY_BUSY_TIMEOUT_MS: u64 = 5_000;
+const TRANSIENT_SIDECAR_MAX_WAIT: Duration = Duration::from_millis(5_000);
 const READONLY_CACHE_SIZE_KIB: i64 = -16_384;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const LIST_COUNT_CACHE_CAPACITY: usize = 16;
 pub(crate) const QUERY_INTERRUPTED_CODE: &str = "__query_interrupted__";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidecarMode {
+    #[default]
+    StrictSynthetic,
+    LiveSqlite,
+}
 
 pub(crate) fn is_query_interrupted_envelope(value: &Value) -> bool {
     value["error"]["code"].as_str() == Some(QUERY_INTERRUPTED_CODE)
@@ -274,9 +283,14 @@ impl CachedDb {
 pub struct DbCache {
     mail: Option<CachedDb>,
     templates: Option<CachedDb>,
+    sidecar_mode: SidecarMode,
 }
 
 impl DbCache {
+    pub fn set_sidecar_mode(&mut self, mode: SidecarMode) {
+        self.sidecar_mode = mode;
+    }
+
     pub fn close_all(&mut self) {
         self.mail = None;
         self.templates = None;
@@ -293,16 +307,19 @@ impl DbCache {
         directory: &Path,
         filename: &str,
         register_functions: bool,
+        mode: SidecarMode,
     ) -> Result<&'a mut CachedDb, (Value, bool)> {
-        if let Err((err, transient)) = check_db_sidecars_with_opener(open_file, directory, filename)
+        if let Err((err, transient)) =
+            check_db_sidecars_with_mode_and_opener(open_file, directory, filename, mode)
         {
             *slot = None;
             return Err((err, transient));
         }
         let Ok(fp) = file_fingerprint(&directory.join(filename)) else {
             *slot = None;
-            let db =
-                open_readonly_db_after_sidecar_check_with_opener(open_file, directory, filename)?;
+            let db = open_readonly_db_after_sidecar_check_with_opener(
+                open_file, directory, filename, mode,
+            )?;
             drop(db);
             return Err((
                 error_envelope("mail_db", "Synthetic database is unavailable."),
@@ -315,8 +332,9 @@ impl DbCache {
         };
         if !hit {
             *slot = None;
-            let db =
-                open_readonly_db_after_sidecar_check_with_opener(open_file, directory, filename)?;
+            let db = open_readonly_db_after_sidecar_check_with_opener(
+                open_file, directory, filename, mode,
+            )?;
             if register_functions {
                 register_sqlite_functions(&db).map_err(|_| {
                     (
@@ -360,20 +378,31 @@ impl DbCache {
         directory: &Path,
         filename: &str,
         register_functions: bool,
+        mode: SidecarMode,
     ) -> Result<&'a mut CachedDb, Value> {
-        const MAX_SPOKE_RETRY_ATTEMPTS: usize = 25;
         let is_active = || active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0);
         let mut saw_active = is_active();
-        let mut attempt = 0usize;
+        let start = std::time::Instant::now();
+        let mut delay = Duration::from_millis(10);
         loop {
-            match Self::ensure_slot_once(slot, open_file, directory, filename, register_functions) {
+            match Self::ensure_slot_once(
+                slot,
+                open_file,
+                directory,
+                filename,
+                register_functions,
+                mode,
+            ) {
                 Ok(_) => return Ok(slot.as_mut().expect("cached database slot populated")),
                 Err((err, true)) => {
                     let active_now = is_active();
-                    if active_now && attempt + 1 < MAX_SPOKE_RETRY_ATTEMPTS {
-                        saw_active = true;
-                        attempt += 1;
-                        std::thread::sleep(Duration::from_millis(10));
+                    let can_retry = active_now || mode == SidecarMode::LiveSqlite;
+                    if can_retry && start.elapsed() < TRANSIENT_SIDECAR_MAX_WAIT {
+                        if active_now {
+                            saw_active = true;
+                        }
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_millis(50));
                     } else if saw_active && !active_now {
                         saw_active = false;
                     } else {
@@ -393,6 +422,7 @@ impl DbCache {
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let mode = self.sidecar_mode;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             &open_file,
@@ -400,6 +430,7 @@ impl DbCache {
             directory,
             MAIL_DB,
             true,
+            mode,
         )?;
         f(cached)
     }
@@ -411,6 +442,7 @@ impl DbCache {
         directory: &Path,
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
+        let mode = self.sidecar_mode;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             open_file,
@@ -418,6 +450,7 @@ impl DbCache {
             directory,
             MAIL_DB,
             true,
+            mode,
         )?;
         f(cached)
     }
@@ -430,6 +463,7 @@ impl DbCache {
         f: impl FnOnce(Option<&mut CachedDb>) -> T,
     ) -> T {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let mode = self.sidecar_mode;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             &open_file,
@@ -437,6 +471,7 @@ impl DbCache {
             directory,
             MAIL_DB,
             true,
+            mode,
         )
         .ok();
         f(cached)
@@ -449,6 +484,7 @@ impl DbCache {
         directory: &Path,
         f: impl FnOnce(Option<&mut CachedDb>) -> T,
     ) -> T {
+        let mode = self.sidecar_mode;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             open_file,
@@ -456,6 +492,7 @@ impl DbCache {
             directory,
             MAIL_DB,
             true,
+            mode,
         )
         .ok();
         f(cached)
@@ -469,6 +506,7 @@ impl DbCache {
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+        let mode = self.sidecar_mode;
         let cached = Self::ensure_slot_with_opener(
             &mut self.templates,
             &open_file,
@@ -476,6 +514,7 @@ impl DbCache {
             directory,
             TEMPLATES_DB,
             false,
+            mode,
         )?;
         f(cached)
     }
@@ -487,6 +526,7 @@ impl DbCache {
         directory: &Path,
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
+        let mode = self.sidecar_mode;
         let cached = Self::ensure_slot_with_opener(
             &mut self.templates,
             open_file,
@@ -494,6 +534,7 @@ impl DbCache {
             directory,
             TEMPLATES_DB,
             false,
+            mode,
         )?;
         f(cached)
     }
@@ -511,10 +552,60 @@ fn is_sharing_violation(err: &io::Error) -> bool {
     }
 }
 
-fn check_db_sidecars_with_opener(
+fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn is_single_link_regular_meta(meta: &fs::Metadata) -> bool {
+    if is_reparse_or_symlink_meta(meta) || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_single_link_open_handle_meta(meta: &fs::Metadata) -> bool {
+    if is_reparse_or_symlink_meta(meta) || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // nlink == 0 occurs when an active writer unlinks a transient rollback journal while open.
+        if meta.nlink() > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_path_regular_single_link(path: &Path) -> Result<(), ()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_single_link_regular_meta(&meta) => Ok(()),
+        Ok(_) => Err(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(()),
+    }
+}
+
+fn check_db_sidecars_with_mode_and_opener(
     open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
     directory: &Path,
     db_name: &str,
+    mode: SidecarMode,
 ) -> Result<(), (Value, bool)> {
     for (suffix, journal) in [
         (".journal", true),
@@ -525,43 +616,67 @@ fn check_db_sidecars_with_opener(
         ("-wal", false),
         ("-shm", false),
     ] {
-        match open_file(directory, &format!("{db_name}{suffix}")) {
+        let sidecar_name = format!("{db_name}{suffix}");
+        match open_file(directory, &sidecar_name) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Ok(file) if journal && file.metadata().is_ok_and(|m| m.len() == 0) => {}
-            Ok(_) if journal => {
-                return Err((
-                    error_envelope(
-                        "mail_journal",
-                        "The mail journal needs replay before the mailbox can be read.",
-                    ),
-                    false,
-                ));
-            }
-            Ok(_) if suffix == "-journal" => {
+            Err(err) => {
+                let transient = !journal
+                    && is_sharing_violation(&err)
+                    && (mode == SidecarMode::LiveSqlite || suffix == "-journal");
                 return Err((
                     error_envelope(
                         "mail_sidecar",
                         "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
                     ),
-                    true,
+                    transient,
                 ));
             }
-            Err(err) if suffix == "-journal" && is_sharing_violation(&err) => {
+            Ok(file) => {
+                let path = directory.join(&sidecar_name);
+                if verify_path_regular_single_link(&path).is_err()
+                    || !file
+                        .metadata()
+                        .is_ok_and(|meta| is_single_link_open_handle_meta(&meta))
+                {
+                    return Err((
+                        error_envelope(
+                            "mail_sidecar",
+                            "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                        ),
+                        false,
+                    ));
+                }
+                if journal {
+                    if file.metadata().is_ok_and(|m| m.len() == 0) {
+                        continue;
+                    }
+                    return Err((
+                        error_envelope(
+                            "mail_journal",
+                            "The mail journal needs replay before the mailbox can be read.",
+                        ),
+                        false,
+                    ));
+                }
+                if matches!(suffix, ".live" | ".tmp") {
+                    return Err((
+                        error_envelope(
+                            "mail_sidecar",
+                            "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                        ),
+                        false,
+                    ));
+                }
+                if mode == SidecarMode::LiveSqlite {
+                    continue;
+                }
+                let transient = suffix == "-journal";
                 return Err((
                     error_envelope(
                         "mail_sidecar",
                         "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
                     ),
-                    true,
-                ));
-            }
-            _ => {
-                return Err((
-                    error_envelope(
-                        "mail_sidecar",
-                        "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
-                    ),
-                    false,
+                    transient,
                 ));
             }
         }
@@ -569,19 +684,30 @@ fn check_db_sidecars_with_opener(
     Ok(())
 }
 
+pub fn check_db_sidecars_with_mode(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    db_name: &str,
+    mode: SidecarMode,
+) -> Result<(), (Value, bool)> {
+    let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+    check_db_sidecars_with_mode_and_opener(&open_file, directory, db_name, mode)
+}
+
 pub fn check_db_sidecars(
     effects: &dyn PlatformEffects,
     directory: &Path,
     db_name: &str,
 ) -> Result<(), Value> {
-    let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
-    check_db_sidecars_with_opener(&open_file, directory, db_name).map_err(|(err, _)| err)
+    check_db_sidecars_with_mode(effects, directory, db_name, SidecarMode::StrictSynthetic)
+        .map_err(|(err, _)| err)
 }
 
 fn open_readonly_db_after_sidecar_check_with_opener(
     open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
     directory: &Path,
     filename: &str,
+    mode: SidecarMode,
 ) -> Result<Connection, (Value, bool)> {
     let db_path = directory.join(filename);
     let file = open_file(directory, filename).map_err(|err| {
@@ -614,10 +740,15 @@ fn open_readonly_db_after_sidecar_check_with_opener(
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .map_err(|_| {
+    .map_err(|err| {
+        let transient = mode == SidecarMode::LiveSqlite
+            && matches!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::CannotOpen)
+            );
         (
             error_envelope("mail_db", "Synthetic database could not be opened."),
-            false,
+            transient,
         )
     })?;
     db.busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
@@ -658,8 +789,58 @@ fn open_readonly_db_after_sidecar_check(
     filename: &str,
 ) -> Result<Connection, Value> {
     let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
-    open_readonly_db_after_sidecar_check_with_opener(&open_file, directory, filename)
-        .map_err(|(err, _)| err)
+    open_readonly_db_after_sidecar_check_with_opener(
+        &open_file,
+        directory,
+        filename,
+        SidecarMode::StrictSynthetic,
+    )
+    .map_err(|(err, _)| err)
+}
+
+pub fn normalize_live_sqlite_dbs(effects: &dyn PlatformEffects, directory: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Ok(canon_dir) = fs::canonicalize(directory) else {
+        return notes;
+    };
+    let canon_dir = super::updater::strip_windows_verbatim(canon_dir);
+    for db_name in [MAIL_DB, TEMPLATES_DB, LOCAL_FOLDERS_DB] {
+        let db_path = directory.join(db_name);
+        match fs::symlink_metadata(&db_path) {
+            Ok(meta) if is_single_link_regular_meta(&meta) => {}
+            Ok(_) | Err(_) => continue,
+        }
+        let Ok(file) = effects.open_regular_profile_file(directory, db_name) else {
+            continue;
+        };
+        drop(file);
+        if check_db_sidecars_with_mode(effects, directory, db_name, SidecarMode::LiveSqlite)
+            .is_err()
+        {
+            continue;
+        }
+        let canon_db = canon_dir.join(db_name);
+        let Ok(conn) = Connection::open_with_flags(
+            &canon_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            continue;
+        };
+        if conn
+            .busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
+            .is_err()
+            || conn.pragma_update(None, "trusted_schema", false).is_err()
+        {
+            continue;
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if conn.pragma_update(None, "journal_mode", "DELETE").is_ok() {
+            notes.push(format!("normalized {db_name} to DELETE"));
+        }
+    }
+    notes
 }
 
 pub fn open_readonly_db(
@@ -1704,17 +1885,7 @@ fn sqlite_ref_to_json(val: rusqlite::types::ValueRef<'_>) -> Value {
 
 /// Read sanitized account rows from `main.accounts` for Spoke crates, supporting both
 /// minimal 4-column test fixtures and full 18-column production schemas.
-pub fn list_spoke_accounts(
-    effects: &dyn PlatformEffects,
-    directory: &Path,
-) -> Result<Value, String> {
-    let db = open_mail_db(effects, directory).map_err(|envelope| {
-        let code = envelope["error"]["code"].as_str().unwrap_or("mail_db");
-        let message = envelope["error"]["message"]
-            .as_str()
-            .unwrap_or("Synthetic database is unavailable.");
-        format!("{code}: {message}")
-    })?;
+pub fn list_spoke_accounts_with_db(db: &Connection) -> Result<Value, String> {
     let mut stmt = db
         .prepare("SELECT * FROM main.accounts")
         .map_err(|_| "mail_db: Accounts query failed.".to_owned())?;
@@ -1771,6 +1942,143 @@ pub fn list_spoke_accounts(
     Ok(Value::Array(
         records.into_iter().map(|(_, _, entry)| entry).collect(),
     ))
+}
+
+#[allow(dead_code)]
+pub fn list_spoke_accounts(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+) -> Result<Value, String> {
+    let db = open_mail_db(effects, directory).map_err(|envelope| {
+        let code = envelope["error"]["code"].as_str().unwrap_or("mail_db");
+        let message = envelope["error"]["message"]
+            .as_str()
+            .unwrap_or("Synthetic database is unavailable.");
+        format!("{code}: {message}")
+    })?;
+    list_spoke_accounts_with_db(&db)
+}
+
+pub(crate) fn read_sync_scope_labels_and_synced_at(
+    db: &Connection,
+    account_id: &str,
+    folder_id: &str,
+) -> Option<(String, String, Option<i64>)> {
+    if !has_table(db, "accounts") {
+        return None;
+    }
+    let has_email = has_column(db, "accounts", "email");
+    let has_label = has_column(db, "accounts", "label");
+    let has_display = has_column(db, "accounts", "display_name");
+    let email_expr = if has_email { "email" } else { "NULL" };
+    let label_expr = if has_label { "label" } else { "NULL" };
+    let display_expr = if has_display { "display_name" } else { "NULL" };
+    let sql = format!(
+        "SELECT {email_expr}, {label_expr}, {display_expr} FROM main.accounts WHERE id COLLATE BINARY = ?1 LIMIT 1"
+    );
+    let (email, label, display): (Option<String>, Option<String>, Option<String>) = db
+        .query_row(&sql, [account_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .ok()?;
+    let account_label = [label, display, email]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| account_id.to_owned());
+
+    let mut folder_label = if folder_id.eq_ignore_ascii_case("INBOX") {
+        "Inbox".to_owned()
+    } else {
+        folder_id.to_owned()
+    };
+    let mut synced_at = None;
+    if has_table(db, "folders") {
+        let has_name = has_column(db, "folders", "name");
+        let has_synced = has_column(db, "folders", "synced_at");
+        let has_well = has_column(db, "folders", "well_known");
+        let name_expr = if has_name { "name" } else { "NULL" };
+        let synced_expr = if has_synced { "synced_at" } else { "NULL" };
+        let folder_sql = if has_well && folder_id.eq_ignore_ascii_case("INBOX") {
+            format!(
+                "SELECT {name_expr}, {synced_expr} FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND (path COLLATE BINARY = ?2 OR well_known = 'inbox') ORDER BY CASE WHEN path COLLATE BINARY = ?2 THEN 0 ELSE 1 END LIMIT 1"
+            )
+        } else {
+            format!(
+                "SELECT {name_expr}, {synced_expr} FROM main.folders WHERE account_id COLLATE BINARY = ?1 AND path COLLATE BINARY = ?2 LIMIT 1"
+            )
+        };
+        if let Ok((fname, f_synced)) =
+            db.query_row(&folder_sql, params![account_id, folder_id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                ))
+            })
+        {
+            if let Some(clean_name) = fname.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+                folder_label = clean_name;
+            }
+            synced_at = f_synced.filter(|&ts| ts > 0);
+        }
+    }
+    Some((account_label, folder_label, synced_at))
+}
+
+pub(crate) fn read_sync_boot_fallback(db: &Connection) -> Option<Value> {
+    if !has_table(db, "accounts") {
+        return None;
+    }
+    let has_created = has_column(db, "accounts", "created_at");
+    let order = if has_created {
+        "ORDER BY created_at ASC, id ASC"
+    } else {
+        "ORDER BY id ASC"
+    };
+    let sql = format!("SELECT id FROM main.accounts {order} LIMIT 1");
+    let account_id: String = db.query_row(&sql, [], |row| row.get(0)).ok()?;
+    let (account_label, folder_label, synced_at) =
+        read_sync_scope_labels_and_synced_at(db, &account_id, "INBOX")?;
+    let now = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+    Some(json!({
+        "accountId": account_id,
+        "accountLabel": account_label,
+        "folderId": "INBOX",
+        "folderLabel": folder_label,
+        "state": "done",
+        "lastSuccessAt": synced_at,
+        "updatedAt": synced_at.unwrap_or(now),
+    }))
+}
+
+pub(crate) fn read_body_progress_accounts(db: &Connection) -> Vec<(String, bool)> {
+    if !has_table(db, "accounts") {
+        return Vec::new();
+    }
+    let has_created = has_column(db, "accounts", "created_at");
+    let has_auth_error = has_column(db, "accounts", "auth_error");
+    let auth_expr = if has_auth_error { "auth_error" } else { "NULL" };
+    let order = if has_created {
+        "ORDER BY created_at ASC, id ASC"
+    } else {
+        "ORDER BY id ASC"
+    };
+    let sql = format!("SELECT id, {auth_expr} FROM main.accounts {order}");
+    let Ok(mut stmt) = db.prepare_cached(&sql) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |row| {
+        let id: String = row.get(0)?;
+        let auth_err: Option<String> = row.get(1)?;
+        let needs_conn = auth_err.as_deref().is_some_and(|s| !s.trim().is_empty());
+        Ok((id, needs_conn))
+    })
+    .ok()
+    .into_iter()
+    .flatten()
+    .filter_map(Result::ok)
+    .collect()
 }
 
 pub fn handle_list_from_cache(

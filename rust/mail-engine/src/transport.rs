@@ -2163,6 +2163,53 @@ pub fn list_from_network(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     list_from_network_with_imap_rule_planner(host, payload, None)
 }
 
+fn sanitize_sync_error(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(400));
+    let mut prev_ws = false;
+    let mut chars = raw.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !prev_ws && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        prev_ws = false;
+        cleaned.push(ch);
+    }
+    let tokens: Vec<String> = cleaned
+        .split_whitespace()
+        .map(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            if lower.starts_with("ya29.")
+                || lower.starts_with("sk-")
+                || lower.starts_with("eyj")
+                || lower.contains("access_token=")
+                || lower.contains("refresh_token=")
+                || lower.contains("client_secret=")
+                || lower.contains("password=")
+                || (tok.len() > 48 && !tok.contains('/'))
+            {
+                "[redacted]".to_owned()
+            } else {
+                tok.to_owned()
+            }
+        })
+        .collect();
+    let joined = tokens.join(" ");
+    let mut out = String::new();
+    for ch in joined.chars().take(400) {
+        out.push(ch);
+    }
+    let trimmed = out.trim().to_owned();
+    if trimmed.is_empty() {
+        "Mail sync failed.".to_owned()
+    } else {
+        trimmed
+    }
+}
+
 pub fn list_from_network_with_imap_rule_planner(
     host: &mut dyn SpokeHost,
     payload: &Value,
@@ -2204,26 +2251,49 @@ pub fn list_from_network_with_imap_rule_planner(
         );
     }
 
+    let mut sync_meta: Option<Value> = None;
     if is_online() {
         let sync_res = if account.mail_transport == "gmail_api" {
             sync_gmail_folder(host, &mut db, &account, folder_id)
         } else {
             sync_imap_folder(host, &mut db, &account, folder_id, rule_planner)
         };
-        if let Err(err_msg) = sync_res {
-            let cached = list_from_cache(&db, account_id, folder_id, limit, offset);
-            if cached["total"].as_i64().unwrap_or(0) == 0 {
-                return fail("sync", &err_msg);
+        match sync_res {
+            Err(err_msg) => {
+                let safe_err = sanitize_sync_error(&err_msg);
+                let mut cached = list_from_cache(&db, account_id, folder_id, limit, offset);
+                if cached["total"].as_i64().unwrap_or(0) == 0 {
+                    return fail("sync", &safe_err);
+                }
+                let now = now_ms();
+                cached["sync"] = json!({
+                    "accountId": account_id,
+                    "folderId": folder_id,
+                    "state": "error",
+                    "lastError": safe_err,
+                    "message": safe_err,
+                    "updatedAt": now,
+                });
+                return ok(cached);
+            }
+            Ok(()) => {
+                let now = now_ms();
+                sync_meta = Some(json!({
+                    "accountId": account_id,
+                    "folderId": folder_id,
+                    "state": "done",
+                    "lastSuccessAt": now,
+                    "updatedAt": now,
+                }));
             }
         }
     }
 
-    let views = account_views(&db);
-    host.emit_event(
-        "mail:accountsUpdated",
-        json!({ "source": "server", "accounts": views }),
-    );
-    ok(list_from_cache(&db, account_id, folder_id, limit, offset))
+    let mut result = list_from_cache(&db, account_id, folder_id, limit, offset);
+    if let Some(sync) = sync_meta {
+        result["sync"] = sync;
+    }
+    ok(result)
 }
 
 struct OwnedSyncedRow {
@@ -2702,7 +2772,10 @@ fn force_imap_oauth_retry(host: &mut dyn SpokeHost, account: &AccountRecord) -> 
         .is_some_and(|s| host.write_secret(&key, &s).is_ok())
 }
 
-async fn authenticate_imap_session_with_caps<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+async fn authenticate_imap_session_with_caps<
+    R: AsyncBufReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+>(
     reader: &mut R,
     wr: &mut W,
     auth_cmd: &str,
@@ -3688,7 +3761,9 @@ fn reconcile_imap_folder_sync(
                     if prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv {
                         sets.push(format!("uid_cursor = {max_uid}"));
                     } else {
-                        sets.push(format!("uid_cursor = MAX(COALESCE(uid_cursor, 0), {max_uid})"));
+                        sets.push(format!(
+                            "uid_cursor = MAX(COALESCE(uid_cursor, 0), {max_uid})"
+                        ));
                     }
                 }
             }
@@ -3868,14 +3943,7 @@ fn sync_imap_folder(
                 )?;
                 if let Some(planner) = rule_planner {
                     execute_imap_on_sync_rules(
-                        host,
-                        db,
-                        account,
-                        folder_id,
-                        eff_uv,
-                        &all_set,
-                        &rows,
-                        planner,
+                        host, db, account, folder_id, eff_uv, &all_set, &rows, planner,
                     );
                 }
                 return Ok(());
@@ -5303,24 +5371,20 @@ pub fn oauth_status_cmd(host: &dyn SpokeHost) -> Value {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImapMoveOutcome {
-    Moved {
-        new_uid: i64,
-        new_uid_validity: i64,
-    },
-    NotMoved {
-        code: &'static str,
-        message: String,
-    },
-    Unknown {
-        message: String,
-    },
+    Moved { new_uid: i64, new_uid_validity: i64 },
+    NotMoved { code: &'static str, message: String },
+    Unknown { message: String },
 }
 
 pub fn prepare_gmail_organize_secret(
     host: &mut dyn SpokeHost,
     payload: &Value,
 ) -> Result<Option<String>, Value> {
-    let Some(email_id) = payload.get("emailId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+    let Some(email_id) = payload
+        .get("emailId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(None);
     };
     let db = open_mail_db(host.profile_dir())?;
@@ -5550,8 +5614,9 @@ async fn imap_uid_move_or_copy_expunge_async<
                 message: "IMAP server refused UID MOVE; the original message was kept.".to_owned(),
             },
             Err(_) => ImapMoveOutcome::Unknown {
-                message: "IMAP UID MOVE outcome is uncertain after sending. Refresh before retrying."
-                    .to_owned(),
+                message:
+                    "IMAP UID MOVE outcome is uncertain after sending. Refresh before retrying."
+                        .to_owned(),
             },
         };
     }
@@ -5586,8 +5651,9 @@ async fn imap_uid_move_or_copy_expunge_async<
         }
         Err(_) => {
             return ImapMoveOutcome::Unknown {
-                message: "IMAP UID COPY outcome is uncertain after sending. Refresh before retrying."
-                    .to_owned(),
+                message:
+                    "IMAP UID COPY outcome is uncertain after sending. Refresh before retrying."
+                        .to_owned(),
             };
         }
     };
@@ -5597,7 +5663,10 @@ async fn imap_uid_move_or_copy_expunge_async<
     let store_cmd = format!("{store_tag} UID STORE {uid} +FLAGS.SILENT (\\Deleted)\r\n");
     if wr.write_all(store_cmd.as_bytes()).await.is_err()
         || wr.flush().await.is_err()
-        || !matches!(read_imap_tagged_bounded(reader, &store_tag).await, Ok((true, _, _)))
+        || !matches!(
+            read_imap_tagged_bounded(reader, &store_tag).await,
+            Ok((true, _, _))
+        )
     {
         return ImapMoveOutcome::Unknown {
             message: "Message was copied to the destination folder, but marking the source deleted could not be confirmed."
@@ -5920,8 +5989,7 @@ fn execute_imap_on_sync_rules(
         }) else {
             return;
         };
-        for (id, name, enabled, match_raw, actions_raw, since_uid, position) in
-            rule_rows.flatten()
+        for (id, name, enabled, match_raw, actions_raw, since_uid, position) in rule_rows.flatten()
         {
             if enabled != 0 {
                 min_since_uid = Some(min_since_uid.map_or(since_uid, |cur| cur.min(since_uid)));
@@ -5931,8 +5999,7 @@ fn execute_imap_on_sync_rules(
             } else {
                 "general"
             };
-            let match_val: Value =
-                serde_json::from_str(&match_raw).unwrap_or_else(|_| json!({}));
+            let match_val: Value = serde_json::from_str(&match_raw).unwrap_or_else(|_| json!({}));
             let actions_val: Value =
                 serde_json::from_str(&actions_raw).unwrap_or_else(|_| json!({}));
             rules_vec.push(json!({
@@ -6034,7 +6101,10 @@ fn execute_imap_on_sync_rules(
             .iter()
             .find(|f| {
                 matches!(
-                    f.well_known.as_deref().map(str::to_ascii_lowercase).as_deref(),
+                    f.well_known
+                        .as_deref()
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
                     Some("deleteditems" | "trash")
                 )
             })
@@ -6053,7 +6123,11 @@ fn execute_imap_on_sync_rules(
             .into_iter()
             .flatten()
             .filter_map(|step| {
-                let uid = step.get("uid").and_then(Value::as_f64).map(|u| u as i64).filter(|&u| u > 0)?;
+                let uid = step
+                    .get("uid")
+                    .and_then(Value::as_f64)
+                    .map(|u| u as i64)
+                    .filter(|&u| u > 0)?;
                 let mark_read = step.get("markRead").and_then(Value::as_bool) == Some(true);
                 let star = step.get("star").and_then(Value::as_bool) == Some(true);
                 let trash = step.get("trash").and_then(Value::as_bool) == Some(true);
@@ -6158,8 +6232,13 @@ fn execute_imap_on_sync_rules(
 
             let mut tag_num = 2usize;
             let (has_move, has_uidplus) = if needs_move {
-                match ensure_imap_move_or_uidplus_caps(&mut reader, &mut wr, &mut caps, &mut tag_num)
-                    .await
+                match ensure_imap_move_or_uidplus_caps(
+                    &mut reader,
+                    &mut wr,
+                    &mut caps,
+                    &mut tag_num,
+                )
+                .await
                 {
                     Ok(v) => v,
                     Err(msg) => return BatchOutcome::Abort(msg),
@@ -6184,7 +6263,9 @@ fn execute_imap_on_sync_rules(
                 };
             if !select_ok || select_line.to_ascii_uppercase().contains("[READ-ONLY]") {
                 let logout_tag = format!("A{tag_num:03}");
-                let _ = wr.write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes()).await;
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
                 let _ = wr.flush().await;
                 return BatchOutcome::Abort("INBOX could not be selected for rules.".to_owned());
             }
@@ -6192,7 +6273,9 @@ fn execute_imap_on_sync_rules(
                 if let Some(got_uv) = extract_imap_uidvalidity(&select_lines) {
                     if got_uv != eff_uv {
                         let logout_tag = format!("A{tag_num:03}");
-                        let _ = wr.write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes()).await;
+                        let _ = wr
+                            .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                            .await;
                         let _ = wr.flush().await;
                         return BatchOutcome::Abort("INBOX UIDVALIDITY changed.".to_owned());
                     }
@@ -6209,7 +6292,10 @@ fn execute_imap_on_sync_rules(
                     let cmd = format!("{t} UID STORE {} +FLAGS.SILENT (\\Seen)\r\n", step.uid);
                     if wr.write_all(cmd.as_bytes()).await.is_err()
                         || wr.flush().await.is_err()
-                        || !matches!(read_imap_tagged_bounded(&mut reader, &t).await, Ok((true, _, _)))
+                        || !matches!(
+                            read_imap_tagged_bounded(&mut reader, &t).await,
+                            Ok((true, _, _))
+                        )
                     {
                         failed_at_uid = Some(step.uid);
                         break;
@@ -6223,7 +6309,10 @@ fn execute_imap_on_sync_rules(
                     let cmd = format!("{t} UID STORE {} +FLAGS.SILENT (\\Flagged)\r\n", step.uid);
                     if wr.write_all(cmd.as_bytes()).await.is_err()
                         || wr.flush().await.is_err()
-                        || !matches!(read_imap_tagged_bounded(&mut reader, &t).await, Ok((true, _, _)))
+                        || !matches!(
+                            read_imap_tagged_bounded(&mut reader, &t).await,
+                            Ok((true, _, _))
+                        )
                     {
                         if mark_read_ok {
                             applied.push(AppliedRuleStep {
@@ -6279,7 +6368,9 @@ fn execute_imap_on_sync_rules(
                 });
             }
             let logout_tag = format!("A{tag_num:03}");
-            let _ = wr.write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes()).await;
+            let _ = wr
+                .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                .await;
             let _ = wr.flush().await;
             BatchOutcome::Done(applied, failed_at_uid)
         });
@@ -6333,15 +6424,7 @@ fn execute_imap_on_sync_rules(
             let _ = tx.execute(
                 "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3
                  WHERE account_id = ?4 AND folder_path = ?5 AND uid = ?6 AND uid_validity = ?7",
-                params![
-                    dest,
-                    final_uid,
-                    final_uv,
-                    account.id,
-                    folder_id,
-                    step.uid,
-                    eff_uv
-                ],
+                params![dest, final_uid, final_uv, account.id, folder_id, step.uid, eff_uv],
             );
             if !touched_folders.contains(dest) {
                 touched_folders.push(dest.clone());
@@ -6359,11 +6442,9 @@ fn execute_imap_on_sync_rules(
                     "SELECT COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
                      FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}"
                 );
-                if let Ok((tot, unr)) =
-                    tx.query_row(&sql, params![account.id, fp], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                    })
-                {
+                if let Ok((tot, unr)) = tx.query_row(&sql, params![account.id, fp], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                }) {
                     if has_total && has_unread {
                         let _ = tx.execute(
                             "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
@@ -6444,9 +6525,111 @@ mod tests {
         assert_eq!(extract_imap_copyuid(&lines), Some((77, 901)));
         let tagged_only = vec!["A004 OK [COPYUID 88 20:21 501,502] UID COPY".to_owned()];
         assert_eq!(extract_imap_copyuid(&tagged_only), Some((88, 501)));
-        assert_eq!(
-            extract_imap_copyuid(&["A004 OK UID MOVE".to_owned()]),
+        assert_eq!(extract_imap_copyuid(&["A004 OK UID MOVE".to_owned()]), None);
+    }
+
+    struct LocalTestHost {
+        dir: std::path::PathBuf,
+        secrets: HashMap<String, String>,
+        events: Vec<(String, Value)>,
+    }
+
+    impl morrow_ipc_dispatcher::spoke::SpokeHost for LocalTestHost {
+        fn profile_dir(&self) -> Option<&std::path::Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> morrow_ipc_dispatcher::Window {
+            morrow_ipc_dispatcher::Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
             None
+        }
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            self.events.push((channel.to_owned(), payload));
+        }
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.secrets.get(account).cloned())
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets
+                .insert(account.to_owned(), secret_json.to_owned());
+            Ok(())
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            Ok(self.secrets.remove(account).is_some())
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn list_accounts(&self) -> Result<Value, String> {
+            Ok(Value::Array(Vec::new()))
+        }
+        fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn list_from_network_reports_sync_error_when_cache_nonempty_and_omits_premature_accounts_updated(
+    ) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-w1hf1-err-swallow-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, uid_validity INTEGER, unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0, synced_at INTEGER);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER);
+             INSERT INTO accounts VALUES ('acct-err','u@example.test','u@example.test','custom','127.0.0.1',1,0,'127.0.0.1',1,0,'/',NULL,1000,'U',NULL,'password','imap',0);
+             INSERT INTO folders VALUES ('acct-err','INBOX','Inbox','inbox',NULL,1,1,1,900);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread)
+             VALUES ('m-cached','acct-err','INBOX',1,1,'thr-1','Cached Subject','Snip','s@example.test','2026-12-09T00:00:00Z',1000,1);"
+        )
+        .unwrap();
+        drop(db);
+
+        let closed_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        {
+            let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+            db.execute(
+                "UPDATE accounts SET imap_port = ?1 WHERE id = 'acct-err'",
+                [i64::from(closed_port)],
+            )
+            .unwrap();
+        }
+
+        let mut secrets = HashMap::new();
+        secrets.insert("acct-err".to_owned(), "pw".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+        let reply = list_from_network(
+            &mut host,
+            &json!({ "accountId": "acct-err", "folderId": "INBOX", "limit": 20, "offset": 0 }),
         );
+        assert_eq!(reply["value"]["success"], true);
+        assert_eq!(reply["value"]["data"]["total"], 1);
+        assert_eq!(reply["value"]["data"]["sync"]["state"], "error");
+        assert!(
+            reply["value"]["data"]["sync"]["lastError"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "expected non-empty sync.lastError, got {reply}"
+        );
+        assert!(
+            !host
+                .events
+                .iter()
+                .any(|(ch, _)| ch == "mail:accountsUpdated"),
+            "transport::list_from_network must not emit mail:accountsUpdated prematurely"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

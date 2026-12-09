@@ -531,9 +531,11 @@ pub struct LiveProfile {
 impl LiveProfile {
     pub fn new_with_mode(directory: PathBuf, smoke: bool) -> io::Result<Self> {
         Ok(Self {
-            core: LiveCore::new(
+            core: LiveCore::new_with_options(
                 directory,
                 MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, smoke),
+                false,
+                !smoke,
             )?,
         })
     }

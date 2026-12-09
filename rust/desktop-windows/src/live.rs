@@ -655,6 +655,18 @@ impl LiveProfile {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn new_with_mode(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        Ok(Self {
+            core: LiveCore::new_with_options(
+                directory,
+                WindowsEffects::new_with_options(ProfileMode::SandboxedTemp, smoke)?,
+                false,
+                !smoke,
+            )?,
+        })
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn new_default(directory: PathBuf, smoke: bool) -> io::Result<Self> {
         Ok(Self {
             core: LiveCore::new_with_settlement(
