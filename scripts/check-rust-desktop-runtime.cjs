@@ -176,6 +176,35 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
     verifyDb.close();
   }
   console.log("desktop-runtime --smoke SQLite read-only invariant passed (5 search/read paths, SHA-256 unchanged).");
+
+  const emptySmokeDir = path.join(workDir, "smoke-readonly-empty");
+  fs.mkdirSync(emptySmokeDir, { recursive: true, mode: 0o700 });
+  const emptyRequests = [
+    { channel: "mail:listAccounts" },
+    { channel: "mail:listScheduled", payload: { summary: true } },
+    { channel: "mail:connectImapSmtp", payload: {} },
+  ];
+  const emptyRes = spawnSync(parityExe, ["--smoke-readonly", emptySmokeDir], {
+    input: JSON.stringify(emptyRequests),
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+    timeout: 60_000,
+  });
+  if (emptyRes.error) throw emptyRes.error;
+  assert.equal(emptyRes.status, 0, emptyRes.stderr);
+  const emptyReplies = JSON.parse(emptyRes.stdout);
+  assert.equal(emptyReplies.length, emptyRequests.length);
+  assert.equal(
+    fs.existsSync(path.join(emptySmokeDir, "mail.sqlite")),
+    false,
+    "--smoke-readonly on empty profile must not create mail.sqlite",
+  );
+  assert.deepEqual(
+    fs.readdirSync(emptySmokeDir),
+    [],
+    "--smoke-readonly on empty profile must create zero files",
+  );
+  console.log("desktop-runtime --smoke-readonly empty profile zero-file invariant passed.");
 }
 
 async function main() {
@@ -217,6 +246,18 @@ async function main() {
         summaryTranslateTests.length >= 4,
         `Expected >=4 ai_summary_translate unit tests, found ${summaryTranslateTests.length}`,
       );
+
+      const listedW1a = spawnCargo([
+        "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
+        "--", "live_core::tests::w1_a_", "--list",
+      ], { encoding: "utf8", timeout: 120_000 });
+      if (listedW1a.error) throw listedW1a.error;
+      assert.equal(listedW1a.status, 0, listedW1a.stderr);
+      const w1aTests = listedW1a.stdout
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => /^live_core::tests::w1_a_.*: test$/.test(line));
+      assert.ok(w1aTests.length >= 4, `Expected >=4 w1_a_ unit tests, found ${w1aTests.length}`);
 
       const unit = spawnCargo([
         "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
