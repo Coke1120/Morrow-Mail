@@ -830,6 +830,92 @@ pub(crate) fn local_message_exists(
     Ok(exists)
 }
 
+pub(crate) fn read_local_receipt_email(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    email_id: &str,
+) -> Result<morrow_receipt_pdf::document::Email, Value> {
+    if email_id.trim().is_empty() {
+        return Err(error_envelope(
+            "email-gone",
+            "That local message is no longer available.",
+        ));
+    }
+    let Some(conn) = open_local_archive_readonly(effects, directory)? else {
+        return Err(error_envelope(
+            "email-gone",
+            "That local message is no longer available.",
+        ));
+    };
+    let row: Option<(String, String, i64, i64, String, i64)> = conn
+        .prepare_cached(
+            "SELECT folder_id, info, unread, starred, body, sort_ts
+             FROM main.messages WHERE id COLLATE BINARY = ?1",
+        )
+        .map_err(|_| error_envelope("local_archive", "Local message query failed."))?
+        .query_row([email_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()
+        .map_err(|_| error_envelope("local_archive", "Local message query failed."))?;
+    let Some((folder_id, info_json, unread, starred, body_json, sort_ts)) = row else {
+        return Err(error_envelope(
+            "email-gone",
+            "That local message is no longer available.",
+        ));
+    };
+    let (email, _) = project_local_message(
+        email_id,
+        &folder_id,
+        &info_json,
+        Some(&body_json),
+        unread,
+        starred,
+        sort_ts,
+    )?;
+    let html_body = email["htmlBody"].as_str().map(str::to_owned);
+    let text_body = email["textBody"].as_str().map(str::to_owned);
+    let has_body = email
+        .get("hasBody")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            html_body.as_deref().is_some_and(|s| !s.is_empty())
+                || text_body.as_deref().is_some_and(|s| !s.is_empty())
+        });
+    let body_complete = email
+        .get("bodyComplete")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Ok(morrow_receipt_pdf::document::Email {
+        subject: email["subject"].as_str().map(str::to_owned),
+        from_address: email["fromAddress"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| email["from"].as_str())
+            .map(str::to_owned),
+        date: email["date"].as_str().map(str::to_owned),
+        html_body,
+        text_body,
+        has_body,
+        body_complete,
+        body_warning: email["bodyWarning"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        encoding_warning: email["encodingWarning"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    })
+}
+
 pub(crate) fn handle_local_open_email(
     effects: &dyn PlatformEffects,
     directory: &Path,
