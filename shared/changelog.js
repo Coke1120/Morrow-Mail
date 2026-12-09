@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.2.0": [
+      "Deliver native desktop upgrades across macOS and Windows: cascaded secondary windows, Cmd+P printing and HTML-to-PDF receipts, native file and save dialogs, persistent WebKit storage, single-instance locking, and accessible modal dialogs.",
+      "Add live AI draft streaming, email summarization, and multi-window translation with cancellation, ChatGPT OAuth credential alignment, automatic SecretStore migration for legacy ai.json keys, Email Brain refresh completion, and smart Compose recipient paste and chip drag-and-drop.",
+      "Download and preview attachments (.csv, .tsv, .zip) on demand, display inline IMAP cid: images on initial sync, confirm one-click List-Unsubscribe with DKIM checks, and search CJK messages accurately alongside Snoozed and Local Folders actions.",
+      "Validate multi-recipient SMTP addresses, auto-create and upgrade live 17-table mail.sqlite storage idempotently, align secondary Reader/Compose/Translate windows, and polish the default 5-column layout, Settings overflow, and atomic Debug Log export.",
+    ],
     "2.1.5": [
       "Add lightweight background sync with IMAP IDLE and native new-mail notifications, incremental Gmail and IMAP synchronization with on-demand full message bodies, full 14-channel remote mailbox settlement, RFC 2047/2231 MIME attachments, scheduled-send execution, and Compose Attach from Inbox.",
       "Compact the top mail shell and align pane headers, and add Mark as Spam, Block Sender confirmation, and Blocked Senders management with live IMAP moves and inbox rules.",
