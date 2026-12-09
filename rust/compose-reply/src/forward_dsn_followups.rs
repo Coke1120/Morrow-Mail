@@ -740,7 +740,7 @@ fn mailbox_label(account: Option<&AccountRow>) -> String {
     )
 }
 
-fn normalize_message_id(raw: Option<&Value>) -> Option<String> {
+pub(crate) fn normalize_message_id(raw: Option<&Value>) -> Option<String> {
     let s = raw.and_then(Value::as_str)?.trim();
     if s.is_empty() || s.len() > 512 || s.contains(['\r', '\n', '\0']) {
         return None;
@@ -1091,7 +1091,7 @@ fn handle_personal_followup(
             let Some(target_row) = row.as_ref().filter(|m| {
                 saved.is_some()
                     && m.body_complete == 1
-                    && m.body_warning.as_deref().is_none_or(|w| !w.is_empty())
+                    && m.body_warning.as_deref().is_none_or(str::is_empty)
             }) else {
                 return fail(
                     "sent_followup",

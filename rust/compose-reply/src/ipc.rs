@@ -13,6 +13,12 @@ use serde_json::Value;
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
     let window = host.window();
     if window == Window::Reader {
+        if channel == "mail:prepareDraft"
+            && (payload.get("inboxAttachmentReview").is_some()
+                || payload.get("strictLocal").is_some())
+        {
+            return None;
+        }
         if !matches!(
             channel,
             "mail:prepareForward"
@@ -120,9 +126,7 @@ fn check_reader_scope(host: &dyn SpokeHost, channel: &str, payload: &Value) -> R
         }
         "mail:sentFollowups" => {
             let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
-            if matches!(action, "list" | "overview") || req_acc != Some(seed_acc) {
-                false
-            } else if matches!(
+            let base_ok = matches!(
                 action,
                 "inspect"
                     | "save"
@@ -130,9 +134,42 @@ fn check_reader_scope(host: &dyn SpokeHost, channel: &str, payload: &Value) -> R
                     | "savePersonal"
                     | "openPersonal"
                     | "completePersonal"
-            ) || payload.get("emailId").is_some()
-            {
-                payload.get("emailId").and_then(Value::as_str) == Some(seed_msg)
+            ) && req_acc == Some(seed_acc)
+                && payload.get("emailId").and_then(Value::as_str) == Some(seed_msg);
+            if !base_ok {
+                false
+            } else if action == "save" {
+                if let Some(raw_msg_id) = payload.get("messageId") {
+                    let Some(req_rfc) =
+                        forward_dsn_followups::normalize_message_id(Some(raw_msg_id))
+                    else {
+                        return Err(deny("invalid", "Action does not belong to this reader."));
+                    };
+                    let Some(profile) = host.profile_dir() else {
+                        return Err(deny("invalid", "Action does not belong to this reader."));
+                    };
+                    let Ok(Some(conn)) = crate::storage::open_mail_ro_if_present(profile) else {
+                        return Err(deny("invalid", "Action does not belong to this reader."));
+                    };
+                    let db_rfc: Option<String> = conn
+                        .query_row(
+                            "SELECT rfc_message_id FROM messages WHERE id = ?1 AND account_id = ?2",
+                            rusqlite::params![seed_msg, seed_acc],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    db_rfc
+                        .as_deref()
+                        .and_then(|raw| {
+                            forward_dsn_followups::normalize_message_id(Some(&Value::String(
+                                raw.to_owned(),
+                            )))
+                        })
+                        .is_some_and(|expected| expected == req_rfc)
+                } else {
+                    true
+                }
             } else {
                 true
             }
@@ -678,6 +715,71 @@ mod tests {
         assert_eq!(open_receipt["value"]["data"]["email"]["id"], "fwd-src");
         assert_eq!(open_receipt["value"]["data"]["email"]["subject"], "FwdSrc");
         assert_eq!(open_receipt["value"]["data"]["email"]["bodyComplete"], true);
+
+        // openPersonal accepts empty string body_warning ('') and rejects non-empty body_warning ('truncated').
+        let mail = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        mail.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, from_address, from_display_name, to_json, date_iso, date_source, list_sort_ts, text_body, attachments_json, body_complete, body_warning)
+             VALUES
+               ('pers-empty-warn', 'acct-1', 'INBOX', 13, 1, 'pers-empty-warn', '<pew@example.test>', 'EmptyWarn', 'alice@example.test', 'alice@example.test', '', '[\"owner@example.test\"]', '2026-01-03T00:00:00Z', 'header', 2600, 'Clean body', '[]', 1, ''),
+               ('pers-trunc-warn', 'acct-1', 'INBOX', 14, 1, 'pers-trunc-warn', '<ptw@example.test>', 'TruncWarn', 'alice@example.test', 'alice@example.test', '', '[\"owner@example.test\"]', '2026-01-03T00:01:00Z', 'header', 2700, 'Partial body', '[]', 1, 'truncated');",
+        )
+        .unwrap();
+        drop(mail);
+        for id in ["pers-empty-warn", "pers-trunc-warn"] {
+            let saved_p = dispatch(
+                &mut host,
+                "mail:sentFollowups",
+                &json!({
+                    "action": "savePersonal",
+                    "accountId": "acct-1",
+                    "emailId": id,
+                    "dueAt": future,
+                    "label": "WarnCheck",
+                    "expectedDueAt": null,
+                    "expectedLabel": ""
+                }),
+            )
+            .unwrap();
+            assert_eq!(saved_p["value"]["success"], true, "{id}: {saved_p}");
+        }
+        let open_empty_warn = dispatch(
+            &mut host,
+            "mail:sentFollowups",
+            &json!({
+                "action": "openPersonal",
+                "accountId": "acct-1",
+                "emailId": "pers-empty-warn",
+                "expectedDueAt": future,
+                "expectedLabel": "WarnCheck"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            open_empty_warn["value"]["success"], true,
+            "{open_empty_warn}"
+        );
+        assert_eq!(
+            open_empty_warn["value"]["data"]["email"]["textBody"],
+            "Clean body"
+        );
+        let open_trunc_warn = dispatch(
+            &mut host,
+            "mail:sentFollowups",
+            &json!({
+                "action": "openPersonal",
+                "accountId": "acct-1",
+                "emailId": "pers-trunc-warn",
+                "expectedDueAt": future,
+                "expectedLabel": "WarnCheck"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            open_trunc_warn["value"]["success"], false,
+            "{open_trunc_warn}"
+        );
+        assert_eq!(open_trunc_warn["value"]["error"]["code"], "sent_followup");
     }
 
     #[test]
@@ -751,13 +853,20 @@ mod tests {
             assert_eq!(res["value"]["success"], false);
             assert_eq!(res["value"]["error"]["code"], "invalid");
         }
+        assert!(dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "inboxAttachmentReview": {}, "strictLocal": true }),
+        )
+        .is_none());
 
         // Bound Reader permits seed-scoped calls and blocks cross-account / cross-message / global overview.
         {
             let mail = Connection::open(host.dir.join("mail.sqlite")).unwrap();
             mail.execute(
                 "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, date_iso, list_sort_ts, body_complete, recipient_headers_json)
-                 VALUES ('seed-msg', 'acct-1', 'INBOX', 1, 1, 'thr-seed', '<seed@example.test>', 'Hi', 'Alice <alice@example.test>', '[\"owner@example.test\"]', '2026-12-09T00:00:00Z', 1000, 1, '{\"replyTo\":[]}')",
+                 VALUES ('seed-msg', 'acct-1', 'INBOX', 1, 1, 'thr-seed', '<seed@example.test>', 'Hi', 'Alice <alice@example.test>', '[\"owner@example.test\"]', '2026-12-09T00:00:00Z', 1000, 1, '{\"replyTo\":[]}'),
+                        ('other-sent', 'acct-1', 'Sent', 2, 1, 'thr-other', '<other-sent@example.test>', 'Other', 'owner@example.test', '[\"bob@example.test\"]', '2026-12-09T00:00:00Z', 1001, 1, '{\"replyTo\":[]}')",
                 [],
             )
             .unwrap();
@@ -823,6 +932,40 @@ mod tests {
                 "mail:sentFollowups",
                 json!({ "action": "inspect", "accountId": "acct-1", "emailId": "other-msg" }),
             ),
+            (
+                "mail:sentFollowups",
+                json!({ "action": "open", "accountId": "acct-1", "emailId": "seed-msg", "messageId": "<other-sent@example.test>", "expectedDueAt": null }),
+            ),
+            (
+                "mail:sentFollowups",
+                json!({ "action": "dismiss", "accountId": "acct-1", "emailId": "seed-msg", "messageId": "<other-sent@example.test>", "expectedDueAt": null }),
+            ),
+            (
+                "mail:sentFollowups",
+                json!({ "action": "openReceipt", "accountId": "acct-1", "emailId": "seed-msg", "messageId": "<other-sent@example.test>", "expectedClearedAt": 0 }),
+            ),
+            (
+                "mail:sentFollowups",
+                json!({
+                    "action": "save",
+                    "accountId": "acct-1",
+                    "emailId": "seed-msg",
+                    "messageId": "<other-sent@example.test>",
+                    "dueAt": crate::storage::now_ms() + 60_000,
+                    "expectedDueAt": null
+                }),
+            ),
+            (
+                "mail:sentFollowups",
+                json!({
+                    "action": "save",
+                    "accountId": "acct-1",
+                    "emailId": "seed-msg",
+                    "messageId": null,
+                    "dueAt": crate::storage::now_ms() + 60_000,
+                    "expectedDueAt": null
+                }),
+            ),
         ] {
             let denied = dispatch(&mut rhost, bad_call.0, &bad_call.1).unwrap();
             assert_eq!(
@@ -839,6 +982,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_inspect["value"]["success"], true);
+        let ok_save = dispatch(
+            &mut rhost,
+            "mail:sentFollowups",
+            &json!({
+                "action": "save",
+                "accountId": "acct-1",
+                "emailId": "seed-msg",
+                "messageId": "<seed@example.test>",
+                "dueAt": crate::storage::now_ms() + 60_000,
+                "expectedDueAt": null
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_save["value"]["success"], true, "{ok_save}");
+
+        assert!(dispatch(
+            &mut rhost,
+            "mail:prepareDraft",
+            &json!({ "emailId": "seed-msg", "inboxAttachmentReview": {}, "strictLocal": true }),
+        )
+        .is_none());
 
         host.window = Window::Compose;
         for ch in ["mail:saveTemplate", "mail:deleteTemplate"] {

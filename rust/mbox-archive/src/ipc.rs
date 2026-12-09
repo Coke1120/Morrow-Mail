@@ -136,10 +136,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         let Some(seed) = host.reader_seed().cloned() else {
             return matches!(
                 channel,
-                "mail:exportLocalMessage"
-                    | "mail:localFolders"
-                    | "mail:moveLocalMessage"
-                    | "mail:transferToLocal"
+                "mail:exportLocalMessage" | "mail:localFolders" | "mail:moveLocalMessage"
             )
             .then(|| {
                 if channel == "mail:exportLocalMessage" {
@@ -157,10 +154,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         if seed_acct.is_empty() || seed_msg.is_empty() {
             return matches!(
                 channel,
-                "mail:exportLocalMessage"
-                    | "mail:localFolders"
-                    | "mail:moveLocalMessage"
-                    | "mail:transferToLocal"
+                "mail:exportLocalMessage" | "mail:localFolders" | "mail:moveLocalMessage"
             )
             .then(|| {
                 if channel == "mail:exportLocalMessage" {
@@ -187,17 +181,6 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
                 }
                 Some(wrap_outcome(handle_move_local_message(host, payload)))
             }
-            "mail:transferToLocal" => {
-                if let Err(err_reply) = check_reader_transfer_scope(Some(&seed), payload) {
-                    return Some(err_reply);
-                }
-                let mut offline = OfflineTransferTransport;
-                Some(wrap_outcome(handle_transfer_to_local(
-                    host,
-                    payload,
-                    &mut offline,
-                )))
-            }
             "mail:exportLocalMessage" => {
                 let requested_id = payload["emailId"].as_str().unwrap_or("");
                 let requested_acct = payload["accountId"].as_str().unwrap_or(ACCOUNT_ID);
@@ -216,7 +199,6 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         return None;
     }
     let result = match channel {
-        "mail:localFolders" => handle_local_folders(host, payload),
         "mail:mboxPick" => handle_pick(host, payload, import::Format::Mbox),
         "mail:emlPick" => handle_pick(host, payload, import::Format::Eml),
         "mail:mboxJobs" => handle_mbox_jobs(host),
@@ -282,49 +264,15 @@ fn handle_local_folders(host: &dyn SpokeHost, payload: &Value) -> HandlerResult 
     Ok(store.account()?)
 }
 
-fn check_reader_transfer_scope(seed: Option<&Value>, payload: &Value) -> Result<(), Value> {
-    let Some(seed) = seed else {
-        return Err(wrap_outcome(Err(HandlerError::new(
-            "invalid",
-            "Reader window is not bound.",
-        ))));
-    };
-    let seed_acct = seed["accountId"].as_str().unwrap_or("");
-    let seed_msg = seed["messageId"].as_str().unwrap_or("");
-    if seed_acct.is_empty() || seed_msg.is_empty() {
-        return Err(wrap_outcome(Err(HandlerError::new(
-            "invalid",
-            "Reader window is not bound.",
-        ))));
-    }
-    let req_acct = payload["accountId"].as_str().unwrap_or("");
-    let req_msg = payload["emailId"].as_str().unwrap_or("");
-    if req_acct != seed_acct || req_msg != seed_msg {
-        return Err(wrap_outcome(Err(HandlerError::new(
-            "invalid",
-            "Action does not belong to this reader.",
-        ))));
-    }
-    Ok(())
-}
-
-/// Dispatches `mail:transferToLocal` on `Window::Main` and single-message `(seed_acc, seed_msg)`
-/// `Window::Reader` with a live transport backend. Returns `None` for all other windows.
+/// Dispatches `mail:transferToLocal` on `Window::Main` with a live transport backend.
+/// Preserves strict `Window::Main`-only isolation (returns `None` for all other windows).
 pub fn dispatch_transfer_to_local_with_transport(
     host: &mut dyn SpokeHost,
     payload: &Value,
     transport: &mut dyn TransferTransport,
 ) -> Option<Value> {
-    match host.window() {
-        Window::Main => {}
-        Window::Reader => {
-            if let Err(err_reply) = check_reader_transfer_scope(host.reader_seed(), payload) {
-                return Some(err_reply);
-            }
-        }
-        Window::Compose | Window::Translate | Window::AiSetup | Window::ReceiptPdf => {
-            return None;
-        }
+    if host.window() != Window::Main {
+        return None;
     }
     Some(wrap_outcome(handle_transfer_to_local(
         host, payload, transport,
@@ -2706,6 +2654,7 @@ mod tests {
             "mail:mboxCancel",
             "mail:mboxDiscard",
             "mail:manageLocalFolder",
+            "mail:transferToLocal",
             "mail:exportLocalMbox",
             "mail:getIncompleteBodyTarget",
         ] {
@@ -2714,13 +2663,9 @@ mod tests {
                 "Reader window must reject {channel}"
             );
         }
-        let cross_transfer = dispatch(
-            &mut reader_host,
-            "mail:transferToLocal",
-            &json!({ "mode": "copy", "accountId": "acct-other", "emailId": stored_id, "folderId": ARCHIVE_ID }),
-        )
-        .unwrap();
-        assert_eq!(cross_transfer["value"]["error"]["code"], "invalid");
+        // Main window leaves mail:localFolders to desktop-runtime's baseline handler.
+        let mut main_host = TestHost::new(&profile.dir);
+        assert!(dispatch(&mut main_host, "mail:localFolders", &json!({})).is_none());
 
         // Reader allows read-only mail:localFolders without creating missing sqlite or when seeded.
         let empty_profile = TempProfile::new("reader-no-db");
@@ -3031,33 +2976,18 @@ mod tests {
         assert_eq!(r2_blocked["value"]["data"]["status"], "remote_unknown");
         assert_eq!(transport.remove_calls.get(), 3);
 
-        // 4. Unbound/cross-scope Reader stays rejected while seed-scoped Reader succeeds; Compose returns None.
+        // 4. Reader and non-Main windows remain strictly rejected (Window::Main-only).
         host.window = Window::Reader;
-        host.seed = None;
-        let unbound_tl = dispatch_transfer_to_local_with_transport(
-            &mut host,
-            &json!({ "mode": "copy", "accountId": "acct-1", "emailId": "m2", "folderId": ARCHIVE_ID }),
-            &mut transport,
-        )
-        .unwrap();
-        assert_eq!(unbound_tl["value"]["error"]["code"], "invalid");
-
         host.seed = Some(json!({ "accountId": "acct-1", "messageId": "m2" }));
-        let cross_tl = dispatch_transfer_to_local_with_transport(
-            &mut host,
-            &json!({ "mode": "copy", "accountId": "acct-1", "emailId": "m1", "folderId": ARCHIVE_ID }),
-            &mut transport,
-        )
-        .unwrap();
-        assert_eq!(cross_tl["value"]["error"]["code"], "invalid");
-
-        let ok_reader_tl = dispatch_transfer_to_local_with_transport(
-            &mut host,
-            &json!({ "mode": "copy", "accountId": "acct-1", "emailId": "m2", "folderId": ARCHIVE_ID }),
-            &mut transport,
-        )
-        .unwrap();
-        assert_eq!(ok_reader_tl["value"]["success"], true, "{ok_reader_tl}");
+        assert!(
+            dispatch_transfer_to_local_with_transport(
+                &mut host,
+                &json!({ "mode": "copy", "accountId": "acct-1", "emailId": "m2", "folderId": ARCHIVE_ID }),
+                &mut transport,
+            )
+            .is_none(),
+            "Reader window must not be admitted for mail:transferToLocal"
+        );
 
         host.window = Window::Compose;
         assert!(
