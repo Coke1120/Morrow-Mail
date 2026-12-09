@@ -5260,6 +5260,7 @@ dialog::backdrop { background: rgba(16, 40, 34, 0.72); }
    A modal with both block insets stretches to the viewport (About was a
    full-height sheet). bottom: auto drops that stretch. top + translate
    centers the content-sized box. max-height is only the overflow ceiling. */
+#sent-followups-dialog,
 #about-dialog,
 #confirm,
 #compose-close-review,
@@ -6909,10 +6910,22 @@ html[data-window="translate"] #reader {
 
 .translate-chrome {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--line);
+}
+
+.translate-chrome select[data-action="translate-language"] {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 240px;
+  min-width: 0;
+}
+
+.translate-chrome button {
+  flex: none;
 }
 
 html[data-window="translate"] #reader h2.translate-title {
@@ -7083,6 +7096,21 @@ html[data-window="translate"] #reader .translate-column h2 {
 }
 #shell[data-mail-layout="window"] { grid-template-rows: minmax(var(--mail-list-min-height, 200px), 1fr); overflow: auto; }
 #shell[data-mail-layout="window"] > #reader-area, #shell[data-mail-layout="window"] > [data-split="messages"] { display: none; }
+#shell[data-mail-layout="window"] #messages > #selection-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  flex: 0 0 auto;
+  margin-top: 0;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+  border-radius: 0 0 16px 16px;
+}
+#shell[data-mail-layout="window"] #messages:has(> #selection-bar:not([hidden])) #message-list,
+#shell[data-mail-layout="window"] #messages:has(> #selection-bar:not([hidden])) #list-paging {
+  border-radius: 0;
+}
 
 @media (max-width: 800px) {
   #shell[data-mail-layout] {

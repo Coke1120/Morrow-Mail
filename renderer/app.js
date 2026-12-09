@@ -536,7 +536,7 @@ function openLocalMessageMenu(messages, x, y, origin, selection, readerBody) {
   const menu = ensureOrganizeMenu(); menu.replaceChildren(); menu.setAttribute("aria-label", "Local messages");
   if (readerBody) appendReaderBodyActions(menu, messages[0], readerBody);
   appendMenuAction(menu, "Move to folder…", () => openLocalTransfer(messages, "move"));
-  appendMenuAction(menu, "Move / Copy to other mailbox…", () => openLocalTransfer(messages, "copy"));
+  if (!isReaderWindow()) appendMenuAction(menu, "Move / Copy to other mailbox…", () => openLocalTransfer(messages, "copy"));
   appendMenuAction(menu, "Labels…", null, "Local Folders uses folders, not Gmail labels.");
   appendMessageFlagActions(menu, messages);
   appendMenuAction(menu, "Move to trash", () => guard(() => trashLocalMessages(messages)), contextTrashReason(messages));
@@ -1649,6 +1649,7 @@ function canonicalFolderRole(wellKnownName) {
     case "archives":
     case "archived": return "archive";
     case "important": return "important";
+    case "snoozed": return "snoozed";
     default: return "";
   }
 }
@@ -4137,6 +4138,7 @@ function revealPanel(id) {
 function openDialog(id) {
   const dialog = $(id);
   if (!dialog || dialog.open) return;
+  if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
   const motion = motionApi();
   if (motion) motion.prepare(dialog);
   dialog.showModal();
@@ -4424,6 +4426,7 @@ function folderIcon(wellKnownName) {
     case "deleteditems": return "🗑️";
     case "junkemail": return "🚫";
     case "important": return "❗";
+    case "snoozed": return "⏰";
     default: return "📁";
   }
 }
@@ -4601,7 +4604,10 @@ function applyMailView() {
   if (moving) mailViewScroll.set(previous, position);
   shell.dataset.mailLayout = layout;
   shell.style.setProperty("--mail-list-height", pref.listHeight + "px");
-  if (previous !== layout) syncMailListMinimum();
+  if (previous !== layout) {
+    syncMailListMinimum();
+    if ($("selection-bar")) placeSelectionBar($("selection-bar"));
+  }
   if (moving) {
     const restore = mailViewScroll.get(layout) || position;
     list.scrollLeft = restore.left;
@@ -6308,6 +6314,15 @@ function onFolderNavKey(event) {
 
 const sidebarAccountTreeCache = new Map();
 
+function snoozedFolderVisible(account, folder) {
+  if (folder?.id !== "__morrow_snoozed__" && canonicalFolderRole(folder?.wellKnownName || folder?.wellKnown) !== "snoozed") {
+    return true;
+  }
+  return state.prefs.snooze !== false
+    || Number(folder.totalCount) > 0
+    || (account?.id === state.accountId && state.folderId === folder.id);
+}
+
 function sidebarAccountTreeSignature(account, recoveryBlocked) {
   const folders = foldersOf(account);
   let sig = [
@@ -6326,6 +6341,8 @@ function sidebarAccountTreeSignature(account, recoveryBlocked) {
     account.reauthReason || "",
     account.delimiter || "",
     recoveryBlocked || "",
+    state.prefs.snooze !== false ? "1" : "0",
+    account.id === state.accountId && state.folderId === "__morrow_snoozed__" ? "1" : "0",
   ].join("\x01");
   for (let i = 0; i < folders.length; i += 1) {
     const folder = folders[i];
@@ -6338,6 +6355,7 @@ function sidebarAccountTreeSignature(account, recoveryBlocked) {
       folder.wellKnown || "",
       folder.type || "",
       folder.parentId || "",
+      folder.id === "__morrow_snoozed__" && Number(folder.totalCount) > 0 ? "1" : "0",
     ].join("\x01");
   }
   return sig;
@@ -6351,7 +6369,7 @@ function sidebarAccountModel(account) {
     cached.account = account;
     return cached;
   }
-  const tree = folderTree(foldersOf(account), accountDelimiter(account)).map((folder) => {
+  const tree = folderTree(foldersOf(account).filter((folder) => snoozedFolderVisible(account, folder)), accountDelimiter(account)).map((folder) => {
     const label = sidebarFolderLabel(folder, account);
     const chip = chipLabel({ ...folder, label });
     const virtual = isVirtualMailbox(folder);
@@ -9247,6 +9265,7 @@ function syncRowActionIcons(row, active) {
   }
 }
 
+let lastRowPointerClick = { time: 0, x: 0, y: 0 };
 const mailListDelegationState = new WeakMap();
 
 function ensureMailListDelegation(list) {
@@ -9350,6 +9369,9 @@ function ensureMailListDelegation(list) {
     if (mods.shift || mods.meta || mods.ctrl) {
       event.preventDefault();
       return;
+    }
+    if (event.clientX || event.clientY) {
+      lastRowPointerClick = { time: Date.now(), x: event.clientX, y: event.clientY };
     }
     const keepUnread = keepUnreadFromMailList(row.mailMessage);
     if (effectiveMailViewLayout() === "window") {
@@ -9758,6 +9780,21 @@ function setSelectionLabel(id, label) {
   if (text) text.textContent = label;
 }
 
+function placeSelectionBar(bar) {
+  const windowLayout = typeof effectiveMailViewLayout === "function" && effectiveMailViewLayout() === "window";
+  const messages = $("messages");
+  const listHead = $("list-head");
+  if (windowLayout) {
+    if (messages && bar.parentElement !== messages) messages.appendChild(bar);
+    return;
+  }
+  if (listHead && bar.parentElement !== listHead) {
+    const anchor = $("recipient-filter");
+    if (anchor && anchor.parentElement === listHead) listHead.insertBefore(bar, anchor);
+    else listHead.appendChild(bar);
+  }
+}
+
 function paintSelectionBar(shownById) {
   paintReaderDelete();
   const bar = $("selection-bar");
@@ -9774,6 +9811,7 @@ function paintSelectionBar(shownById) {
     selectAll.setAttribute("aria-label", `Select ${shown} messages shown on this page`);
   }
   if (!bar) return;
+  placeSelectionBar(bar);
   const wasHidden = bar.hidden;
   if (!state.selectedIds.length) {
     bar.hidden = true;
@@ -10530,7 +10568,12 @@ function renderActions(pane, email) {
   besideStar.className = "reader-star-group";
   besideStar.append(star);
   renderTranslate(besideStar, email);
-  bar.append(reply, replyAll, suggest, forward, summaryActions, timeline);
+  if (!email.isDraft) {
+    bar.append(reply, replyAll, suggest, forward, summaryActions, timeline);
+  } else if (typeof window !== "undefined" && window.morrowCompactMail) {
+    summaryActions.replaceChildren();
+    bar.append(summaryActions);
+  }
   if (!email.isDraft && !isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
   bar.append(besideStar, archive, trash);
   window.morrowSpamBlock?.appendReaderButtons?.(bar, email, { readerButton, strokeIcon });
@@ -11539,7 +11582,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     pane.appendChild(line);
   }
   if (!isReaderWindow()) renderThread(pane, email);
-  if (!isReaderWindow() && window.morrowReaderNavigation && !email.isDraft && !pendingOpenId) {
+  if (window.morrowReaderNavigation && !email.isDraft && !pendingOpenId) {
     renderReaderConversation(pane, email);
   }
   renderUnsubscribe(pane, email);
@@ -12140,6 +12183,11 @@ function threadMessageButton(member, email) {
   }
   button.addEventListener("click", () => {
     if (member.id === email.id) return;
+    if (isReaderWindow()) {
+      openSenderReader({ accountId: member.accountId || email.accountId || state.accountId, id: member.id })
+        .catch((error) => showStatus(error.message, true));
+      return;
+    }
     openMessage(member.id).catch((error) => showStatus(error.message, true));
   });
   return button;
@@ -13728,6 +13776,12 @@ async function toggleStar(email, focus = true) {
   if (rejected) throw new Error(rejected.error || "The mailbox did not confirm the star change. Refresh before retrying.");
   showStatus(next ? "Starred." : "Removed the star.");
   await settleOpenView();
+  if (isLocalMail(email) && !isReaderWindow() && typeof loadLocalFolders === "function") {
+    try {
+      await loadLocalFolders();
+      if (typeof renderAccounts === "function") renderAccounts();
+    } catch { /* local sidebar badge refresh is best-effort */ }
+  }
 }
 
 const readWrites = new Map();
@@ -13782,6 +13836,12 @@ async function setRead(email, isRead) {
   // Re-paint after success so a list reload during the network wait still gets the confirmed unread flag.
   paint(!isRead);
   await settleOpenView();
+  if (isLocalMail(email) && !isReaderWindow() && typeof loadLocalFolders === "function") {
+    try {
+      await loadLocalFolders();
+      if (typeof renderAccounts === "function") renderAccounts();
+    } catch { /* local sidebar badge refresh is best-effort */ }
+  }
   return data;
 }
 
@@ -14139,6 +14199,7 @@ async function snoozeOpen(email, preset) {
   await loadList();
   renderReader(false);
   focusAction("snooze");
+  scheduleAccountBadgeRefresh();
 }
 
 async function unsnoozeOpen(email) {
@@ -14149,6 +14210,7 @@ async function unsnoozeOpen(email) {
   await loadList();
   renderReader(false);
   focusAction("snooze");
+  scheduleAccountBadgeRefresh();
 }
 
 async function loadSnoozed() {
@@ -15893,7 +15955,9 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   menu.replaceChildren();
   if (body) appendReaderBodyActions(menu, email, body);
   appendMenuAction(menu, "Move to folder…", context.run(openContextMove), model.move.length ? "" : "No writable folder destinations are available. Refresh this mailbox first.");
-  appendMenuAction(menu, "Move / Copy to other mailbox…", context.run(rows => openLocalTransfer(rows, "move")), email.isDraft ? "Save and close the draft before transferring it." : "");
+  if (!isReaderWindow()) {
+    appendMenuAction(menu, "Move / Copy to other mailbox…", context.run(rows => openLocalTransfer(rows, "move")), email.isDraft ? "Save and close the draft before transferring it." : "");
+  }
   appendMenuAction(menu, "Labels…", context.run(openContextLabels), provider === "gmail" && model.add.length ? "" : provider === "gmail" ? "Refresh Gmail labels or authorize the existing Gmail label capability first." : "This mailbox uses folders. Labels are available for Gmail accounts.");
   appendMessageFlagActions(menu, context.rows, context.run);
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(context.rows));
@@ -17103,11 +17167,12 @@ async function restoreReaderHistoryEntry(entry, notice = "") {
 }
 
 function renderReaderConversation(pane, email) {
+  if (isReaderWindow()) renderThread(pane, email);
   const generation = openGen;
   const navigation = mailboxNavigationGen;
   const current = () => generation === openGen && navigation === mailboxNavigationGen
-    && state.view === "mail" && window.morrowReaderNavigation.sameSource(state.email, email)
-    && !!bodyIdentity(email);
+    && (isReaderWindow() || state.view === "mail") && window.morrowReaderNavigation.sameSource(state.email, email)
+    && (isLocalMail(email) || !!bodyIdentity(email));
   let lookup;
   const filesAction = window.morrowReaderNavigation.renderConversation(pane, {
     email,
@@ -17117,6 +17182,7 @@ function renderReaderConversation(pane, email) {
     returning: readerAttachmentReturn?.accountId === email.accountId && readerAttachmentReturn.threadId === email.threadId
       ? readerAttachmentReturn.key : "",
     lookup: async () => {
+      if (isReaderWindow()) return Array.isArray(state.thread) ? state.thread : [];
       if (!email.threadId) return [];
       lookup ||= call("mail:listThreadMessages", {
         threadId: email.threadId, accountId: email.accountId, emailId: email.id, headersOnly: true,
@@ -17125,6 +17191,10 @@ function renderReaderConversation(pane, email) {
     },
     jump: async (source, attachment) => {
       if (!current() || source.accountId !== email.accountId) return;
+      if (isReaderWindow()) {
+        await openSenderReader({ accountId: source.accountId || email.accountId || state.accountId, id: source.id });
+        return;
+      }
       if (window.morrowReaderNavigation.sameSource(email, source)) {
         focusReaderAttachment(pane);
         return;
@@ -17412,7 +17482,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   clearMessageSummary();
   paintMessageSummary(state.email);
   const known = navigation?.source || listedMessage(emailId);
-  const expectedAccountId = known?.accountId || (state.email?.id === emailId ? state.email.accountId : "");
+  const expectedAccountId = known?.accountId || (state.email?.id === emailId ? state.email.accountId : "") || (isReaderWindow() ? state.accountId : "");
   if ((attachedMessagePreviewSource || dataAttachmentPreviewSource)
       && (state.email?.id !== emailId || state.email?.accountId !== expectedAccountId)) {
     closeAttachmentPreview();
@@ -17598,7 +17668,38 @@ let mailListDirty = false;
 let reloadMail = false;
 let snoozeDirty = false;
 
+let badgeRefreshTimer = null;
+let badgeRefreshRunning = false;
+let badgeRefreshAgain = false;
+
+function scheduleAccountBadgeRefresh() {
+  if (isReaderWindow() || isComposeWindow() || isTranslateWindow()) return;
+  if (!api || typeof api.invoke !== "function") return;
+  if (badgeRefreshRunning) { badgeRefreshAgain = true; return; }
+  if (badgeRefreshTimer) return;
+  badgeRefreshTimer = setTimeout(async () => {
+    badgeRefreshTimer = null;
+    badgeRefreshRunning = true;
+    badgeRefreshAgain = false;
+    try {
+      const gen = accountGen;
+      const data = await call("mail:listAccounts");
+      if (gen !== accountGen || !Array.isArray(data)) return;
+      acceptBodyAccounts(data);
+      rememberSelection();
+      renderAccounts();
+    } catch { /* sidebar badge refresh is best-effort */ }
+    finally {
+      badgeRefreshRunning = false;
+      if (badgeRefreshAgain) scheduleAccountBadgeRefresh();
+    }
+  }, 150);
+}
+
 function onEmailsUpdated(payload) {
+  if (payload?.scheduledUpdated && !isReaderWindow() && !isComposeWindow() && !isTranslateWindow()) {
+    loadScheduled({ invalidate: true }).catch(() => {});
+  }
   if (state.outbox) return;
   const samePath = (left, right) => {
     if (!left || !right) return false;
@@ -17610,20 +17711,20 @@ function onEmailsUpdated(payload) {
     accounts: state.accounts, query: state.query, searchAccountId: state.searchAccountId, searchFolderId: state.searchFolderId });
   const params = request.params || {};
   if (payload?.accountId) {
-    if (params.accountId && params.accountId !== payload.accountId) return;
+    if (params.accountId && params.accountId !== payload.accountId) { scheduleAccountBadgeRefresh(); return; }
     const paths = payload.folderIds || (payload.folderId ? [payload.folderId] : []);
     const folderNode = selectedFolderNode();
     const virtualFolder = isVirtualMailbox(folderNode) || !!(folderNode?.view && (folderNode.view.unread || folderNode.view.flagged));
-    if (paths.length && params.folderId && !paths.some(path => samePath(path, params.folderId)) && !virtualFolder) return;
+    if (paths.length && params.folderId && !paths.some(path => samePath(path, params.folderId)) && !virtualFolder) { scheduleAccountBadgeRefresh(); return; }
     if (params.mailboxes?.length && !params.mailboxes.some(box => box.accountId === payload.accountId
-      && (!paths.length || paths.some(path => samePath(path, box.path) || (box.role === "all" && String(path).toUpperCase() === "INBOX"))))) return;
+      && (!paths.length || paths.some(path => samePath(path, box.path) || (box.role === "all" && String(path).toUpperCase() === "INBOX"))))) { scheduleAccountBadgeRefresh(); return; }
     if (paths.length && (params.aggregateView === "sent" || params.aggregateView === "drafts")) {
       const account = state.accounts.find(row => row.id === payload.accountId);
       const role = params.aggregateView === "sent" ? "sentitems" : "drafts";
       const folders = foldersOf(account);
       if (paths.every(path => folders.some(folder => folder.id === path))
         && !folders.some(folder => paths.includes(folder.id)
-          && canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === role)) return;
+          && canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === role)) { scheduleAccountBadgeRefresh(); return; }
     }
   }
   if (!payload?.folderId && !payload?.folderIds?.length) snoozeDirty = true;
@@ -21224,8 +21325,9 @@ function publishReaderTitle(subject) {
   document.title = title.slice(0, 180) + " — Morrow Mail";
 }
 
-function showReaderOpenError(message, emailId) {
+function showReaderOpenError(message, emailId, accountId = state.accountId) {
   invalidateReaderOpen();
+  if (accountId) state.accountId = accountId;
   const pane = $("reader");
   if (!pane) return;
   pane.removeAttribute("aria-busy");
@@ -21236,7 +21338,56 @@ function showReaderOpenError(message, emailId) {
   error.className = "hint error";
   error.textContent = message || "That message could not be opened.";
   pane.append(readerCloseBar(), heading, error);
-  if (emailId) pane.appendChild(bodyRetryButton({ id: emailId }));
+  if (emailId) pane.appendChild(bodyRetryButton({ id: emailId, accountId: accountId || state.accountId }));
+}
+
+async function loadReaderWindowSeed(seed) {
+  const messageId = seed && seed.messageId;
+  const accountId = seed && seed.accountId;
+  if (!messageId) {
+    showReaderOpenError("That message could not be opened.");
+    showStatus("That message could not be opened.", true);
+    return;
+  }
+  state.accountId = accountId || state.accountId;
+  pendingOpenId = messageId; pendingOpenBody = true;
+  let opened;
+  try {
+    opened = await call("mail:openEmail", {
+      emailId: messageId,
+      accountId: accountId,
+      includeThread: state.prefs.conversation !== false,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    showReaderOpenError(message, messageId, accountId);
+    showStatus(message, true);
+    return;
+  }
+  const email = opened && opened.email;
+  if (!email) {
+    showReaderOpenError("That message is no longer in the mailbox.");
+    showStatus("That message is no longer in the mailbox.", true);
+    return;
+  }
+  if (email.bodyEpoch != null && !isLocalMail(email) && !bodyIdentity(email)) {
+    showReaderOpenError("The mailbox connection changed. Reopen the message."); return;
+  }
+  pendingOpenId = ""; pendingOpenBody = false;
+  noteBody(email);
+  state.email = preferBody(email);
+  state.thread = state.prefs.conversation === false ? [] : (Array.isArray(opened?.threadMessages) ? opened.threadMessages : []);
+  state.accountId = email.accountId || accountId || state.accountId;
+  publishReaderTitle(email.subject || "");
+  renderReader(false);
+  if (seed.openedFromLocalLink) return;
+  pumpBodyRefreshes();
+  if (!email.unread || seed.keepUnread === true) return;
+  try {
+    await setRead(email, true);
+  } catch (error) {
+    showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
+  }
 }
 
 async function loadReaderAccounts() {
@@ -21276,48 +21427,7 @@ async function bootReaderWindow() {
   } else {
     showStatus(seedResult.reason instanceof Error ? seedResult.reason.message : String(seedResult.reason), true);
   }
-  const messageId = seed && seed.messageId;
-  const accountId = seed && seed.accountId;
-  if (!messageId) {
-    showReaderOpenError("That message could not be opened.");
-    showStatus("That message could not be opened.", true);
-    return;
-  }
-  state.accountId = accountId || state.accountId;
-  pendingOpenId = messageId; pendingOpenBody = true;
-  let opened;
-  try {
-    opened = await call("mail:openEmail", { emailId: messageId, accountId: accountId, includeThread: false });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    showReaderOpenError(message, messageId);
-    showStatus(message, true);
-    return;
-  }
-  const email = opened && opened.email;
-  if (!email) {
-    showReaderOpenError("That message is no longer in the mailbox.");
-    showStatus("That message is no longer in the mailbox.", true);
-    return;
-  }
-  if (email.bodyEpoch != null && !isLocalMail(email) && !bodyIdentity(email)) {
-    showReaderOpenError("The mailbox connection changed. Reopen the message."); return;
-  }
-  pendingOpenId = ""; pendingOpenBody = false;
-  noteBody(email);
-  state.email = preferBody(email);
-  state.thread = [];
-  state.accountId = email.accountId || accountId || state.accountId;
-  publishReaderTitle(email.subject || "");
-  renderReader(false);
-  if (seed.openedFromLocalLink) return;
-  pumpBodyRefreshes();
-  if (!email.unread || seed.keepUnread === true) return;
-  try {
-    await setRead(email, true);
-  } catch (error) {
-    showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
-  }
+  await loadReaderWindowSeed(seed);
 }
 
 async function openCompose(seed) {
@@ -21545,7 +21655,12 @@ function resumeDraft(email, extra) {
 }
 
 async function prepareDraftCompose(email, extra) {
-  const data = await call("mail:openEmail", { emailId: email.id, full: true, includeThread: false });
+  const data = await call("mail:openEmail", {
+    emailId: email.id,
+    ...(email?.accountId ? { accountId: email.accountId } : {}),
+    full: true,
+    includeThread: false,
+  });
   let draft = data && data.email;
   if (!draft?.isDraft || draft.id !== email.id || draft.accountId !== email.accountId) throw new Error("That draft is no longer available.");
   if (!draft.fromAddress) throw new Error("This draft's sender address could not be resolved. The saved draft was retained.");
@@ -21653,6 +21768,24 @@ async function readScheduled(request) {
     }
     if (!request.outbox && state.view === "mail" && state.outbox) {
       await readScheduled({ outbox: true, includeRows: true, offset: 0, selectedId: state.email?.outbox ? state.email.id : "" });
+    } else if (!isComposeWindow() && !isReaderWindow() && !isTranslateWindow()) {
+      let bannerRows = Array.isArray(data)
+        ? outboxRowsFrom(data)
+        : (request.includeRows && request.outbox ? state.outboxRows : []);
+      if (!Array.isArray(data) && !request.outbox && state.outboxCount > 0) {
+        const outboxData = await call("mail:listScheduled", {
+          summary: true,
+          outbox: true,
+          includeRows: true,
+          offset: 0,
+          selectedId: "",
+          limit: 200,
+        });
+        if (gen !== scheduledGen) return;
+        const listedRows = Array.isArray(outboxData) ? outboxData : outboxData?.rows || [];
+        bannerRows = outboxRowsFrom(listedRows);
+      }
+      syncOutboxUndoBanner(bannerRows);
     }
   } catch (error) {
     if (gen !== scheduledGen) return;
@@ -21775,7 +21908,7 @@ async function undoCancelScheduled() {
 }
 
 async function showScheduled() {
-  if ($("compose").open && !(await requestComposeClose())) return;
+  if (!isComposeWindow() && $("compose").open && !(await requestComposeClose())) return;
   if (!scheduleUndo) $("scheduled-status").textContent = "";
   openDialog("scheduled-dialog");
   await loadScheduled();
@@ -22475,15 +22608,69 @@ async function saveDraft() {
   });
 }
 
+let outboxUndoRow = null;
+let outboxUndoTimer = null;
+
+function hideOutboxUndoBanner() {
+  if (outboxUndoTimer) clearTimeout(outboxUndoTimer);
+  outboxUndoTimer = null;
+  outboxUndoRow = null;
+  const button = $("undo-send");
+  if (!button || sendTimer) return;
+  button.hidden = true;
+  button.textContent = "Undo send";
+  button.removeAttribute?.("aria-label");
+}
+
+function syncOutboxUndoBanner(rows) {
+  if (isReaderWindow() || isComposeWindow() || isTranslateWindow()) return;
+  const now = Date.now();
+  const active = (Array.isArray(rows) ? rows : [])
+    .filter((row) => row && row.outbox && row.status === "pending" && Number.isFinite(Date.parse(row.sendAt)) && Date.parse(row.sendAt) > now)
+    .sort((a, b) => Date.parse(b.sendAt) - Date.parse(a.sendAt))[0] || null;
+  if (!active) {
+    hideOutboxUndoBanner();
+    return;
+  }
+  outboxUndoRow = active;
+  if (outboxUndoTimer) clearTimeout(outboxUndoTimer);
+  outboxUndoTimer = null;
+  const paint = () => {
+    if (!outboxUndoRow || outboxUndoRow.id !== active.id) return;
+    const remainingMs = Date.parse(active.sendAt) - Date.now();
+    if (remainingMs <= 0) {
+      hideOutboxUndoBanner();
+      return;
+    }
+    const button = $("undo-send");
+    if (!button) return;
+    const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+    const subject = String(active.subject || "").trim() || "(no subject)";
+    button.textContent = `Undo send (${secs}s)`;
+    button.setAttribute("aria-label", `Undo send for ${subject}, ${secs} seconds remaining`);
+    button.hidden = false;
+    outboxUndoTimer = setTimeout(paint, Math.min(1000, Math.max(50, remainingMs)));
+    if (outboxUndoTimer && typeof outboxUndoTimer.unref === "function") outboxUndoTimer.unref();
+  };
+  paint();
+}
+
 function hideUndoSend() {
   sendGen += 1;
   if (sendTimer) clearTimeout(sendTimer);
   sendTimer = null;
-  const button = $("undo-send");
-  if (button) button.hidden = true;
+  if (!outboxUndoRow) {
+    const button = $("undo-send");
+    if (button) button.hidden = true;
+  }
 }
 
 function cancelUndoSend() {
+  if (outboxUndoRow) {
+    const row = outboxUndoRow;
+    hideOutboxUndoBanner();
+    return guard(() => undoOutboxItem(row));
+  }
   if (!sendTimer) return false;
   hideUndoSend();
   openDialog("compose");
@@ -22583,6 +22770,7 @@ async function undoOutboxItem(row) {
   }
   state.outboxRows = (state.outboxRows || []).filter((item) => item && item.id !== row.id);
   state.outboxCount = Math.max(0, (state.outboxCount ?? state.outboxRows.length + 1) - 1);
+  syncOutboxUndoBanner(state.outboxCount > 0 ? state.outboxRows : []);
   const nav = $("folders");
   if (nav && typeof nav.querySelector === "function") applyOutboxChrome(nav.querySelector(".outbox-mail"));
   if (state.outbox) {
@@ -22659,6 +22847,7 @@ async function removeAccount() {
   const label = account.email || account.id;
   if (!window.confirm(`Remove ${label} from Morrow Mail? Messages stay on the server. Every related local timeline is deleted, including multi-account results. Exported files, backups and historical journal bytes remain.`)) return;
   hideUndoSend();
+  hideOutboxUndoBanner();
   clearUndo();
   showStatus("Removing account…");
   await call("mail:removeAccount", { accountId: account.id });
@@ -23784,11 +23973,62 @@ function loadComposePrefs() {
   return loadShellPrefs(COMPOSE_PREFS);
 }
 
+const LOOK_SYNC_KEY = "morrow.lookSync";
+let lookSyncWatched = false;
+let lastLookSyncStamp = 0;
+
+function publishLookSync(theme, accent) {
+  if (isReaderWindow() || isComposeWindow() || isTranslateWindow()) return;
+  if (typeof localStorage === "undefined") return;
+  const look = shellLook({ theme, accent });
+  const stamp = Math.max(Date.now(), lastLookSyncStamp + 1);
+  lastLookSyncStamp = stamp;
+  try {
+    localStorage.setItem(LOOK_SYNC_KEY, JSON.stringify({ theme: look.theme, accent: look.accent, t: stamp }));
+  } catch { /* cross-window look sync via storage is best-effort */ }
+}
+
+function applySyncedLookPayload(raw) {
+  if (!raw || typeof document === "undefined") return;
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!parsed || typeof parsed !== "object") return;
+    if (typeof parsed.t === "number" && parsed.t < lastLookSyncStamp) return;
+    if (typeof parsed.t === "number") lastLookSyncStamp = parsed.t;
+    const look = shellLook(parsed);
+    state.prefs.theme = look.theme;
+    state.prefs.accent = look.accent;
+    applyShellTheme(document.documentElement, look.theme, look.accent);
+  } catch { /* ignore invalid look sync payload */ }
+}
+
+function syncLookFromStorage() {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const raw = localStorage.getItem(LOOK_SYNC_KEY);
+    if (raw) applySyncedLookPayload(raw);
+  } catch { /* ignore storage access failures */ }
+}
+
+function watchLookSync() {
+  if (lookSyncWatched || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  lookSyncWatched = true;
+  window.addEventListener("storage", (event) => {
+    if (!event || event.key !== LOOK_SYNC_KEY) return;
+    applySyncedLookPayload(event.newValue);
+  });
+  window.addEventListener("focus", () => {
+    syncLookFromStorage();
+  });
+}
+
 const READER_WINDOW_PREFS = [
   "morrow:configGetAutoLoadRemoteImages",
   "morrow:configGetTranslateTargetLanguage",
   "morrow:configGetTimeFormat",
   "morrow:configGetDateFormat",
+  "morrow:configGetSnoozeEffective",
+  "morrow:configGetConversationViewEnabled",
 ];
 
 function loadReaderPrefs() {
@@ -23802,6 +24042,7 @@ async function loadLook() {
     state.prefs.theme = look.theme;
     state.prefs.accent = look.accent;
     applyShellTheme(document.documentElement, look.theme, look.accent);
+    publishLookSync(look.theme, look.accent);
   } catch (error) {
     showStatus(error instanceof Error ? error.message : String(error), true);
   }
@@ -25045,6 +25286,7 @@ async function savePref(row) {
   if (id === "pref-theme" || id === "pref-accent") {
     syncAccentPicker($("pref-accent").value);
     applyShellTheme(document.documentElement, $("pref-theme").value, $("pref-accent").value);
+    publishLookSync($("pref-theme").value, $("pref-accent").value);
   }
 }
 
@@ -33357,13 +33599,36 @@ function retrySenderAccount(accountId) {
 
 async function openSenderReader(row, keepUnread = false) {
   if (!row) return;
+  const seed = {
+    accountId: String(row.accountId),
+    messageId: String(row.id),
+    ...(keepUnread ? { keepUnread: true } : {}),
+  };
+  if (isReaderWindow()) {
+    closeDialog("sender-history");
+    if (String(row.id) === String(state.email?.id) && String(row.accountId || "") === String(state.email?.accountId || "")) {
+      return;
+    }
+    if (api && typeof api.openReaderWindow === "function") {
+      try {
+        await api.openReaderWindow(seed);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!/already open/i.test(msg)) {
+          showStatus(msg, true);
+          return;
+        }
+      }
+    }
+    await loadReaderWindowSeed(seed);
+    return;
+  }
   if (!api || typeof api.openReaderWindow !== "function") {
     showStatus("That message could not be opened.", true);
     return;
   }
   try {
-    await api.openReaderWindow({ accountId: String(row.accountId), messageId: String(row.id),
-      ...(keepUnread ? { keepUnread: true } : {}) });
+    await api.openReaderWindow(seed);
   } catch (error) {
     showStatus(error instanceof Error ? error.message : String(error), true);
   }
@@ -33377,12 +33642,8 @@ function wireSenderHistory() {
     if (event.target === dialog) closeDialog("sender-history");
   });
   dialog.addEventListener("close", () => {
-    const genAtClose = senderHistoryGen;
-    queueMicrotask(() => {
-      if (senderHistoryGen !== genAtClose) return;
-      senderHistoryGen += 1;
-      senderHistoryView = null;
-    });
+    senderHistoryGen += 1;
+    senderHistoryView = null;
   });
   const more = $("sender-history-more");
   if (more) more.addEventListener("click", () => { loadMoreSenderHistory(); });
@@ -34078,6 +34339,18 @@ function wire() {
   $("refresh").addEventListener("click", () => guard(refresh));
   $("next-unread")?.addEventListener("click", jumpToNextUnread);
   ensureMailListDelegation($("message-list"));
+  $("selection-bar")?.addEventListener("click", (event) => {
+    if (!event.target?.closest?.("button")) return;
+    const hasCoords = (event.clientX || event.clientY) && (lastRowPointerClick.x || lastRowPointerClick.y);
+    if (!hasCoords) return;
+    if (Date.now() - lastRowPointerClick.time < 400
+      && Math.hypot(event.clientX - lastRowPointerClick.x, event.clientY - lastRowPointerClick.y) < 12) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  watchLookSync();
   $("list-prev").addEventListener("click", () => guard(() => changeListPage(-1)));
   $("list-next").addEventListener("click", () => guard(() => changeListPage(1)));
   $("list-sync-more").addEventListener("click", () => guard(() => loadList(true)));
@@ -34586,6 +34859,59 @@ function buildTranslateWindow(pane, snap) {
   heading.className = "translate-title";
   heading.dataset.role = "translate-title";
   heading.textContent = translateHeading(snap);
+  const languageSelect = document.createElement("select");
+  languageSelect.dataset.action = "translate-language";
+  languageSelect.setAttribute("aria-label", "Translate into");
+  const codes = (typeof window !== "undefined" && window.morrowTranslateLang?.CODES)
+    || ["zh-Hant", "en", "es", "fr", "de", "ja"];
+  for (const code of codes) {
+    languageSelect.appendChild(option(code, translateLangLabel(code)));
+  }
+  languageSelect.value = translateLangPref(snap?.targetLanguage || snap?.language || state.prefs?.translateLang);
+  languageSelect.disabled = !pane.dataset.translateReq;
+  languageSelect.addEventListener("change", () => {
+    const reqId = pane.dataset.translateReq;
+    const targetLanguage = languageSelect.value;
+    if (!reqId || !targetLanguage || !api) return;
+    pane.dataset.translateCopied = "";
+    const errEl = pane.querySelector("[data-role='translate-error']");
+    if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+    call("mail:translateStart", { reqId, targetLanguage }).catch((error) => {
+      if (errEl) {
+        errEl.hidden = false;
+        errEl.textContent = error instanceof Error ? error.message : String(error);
+      }
+    });
+  });
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "ghost";
+  copy.dataset.action = "translate-copy";
+  copy.textContent = "Copy";
+  copy.disabled = !(snap && snap.translated && String(snap.translated).trim());
+  copy.addEventListener("click", async () => {
+    const text = pane.querySelector("[data-role='translated']")?.textContent || "";
+    if (!text.trim()) return;
+    const stateEl = pane.querySelector("[data-role='translate-state']");
+    const errEl = pane.querySelector("[data-role='translate-error']");
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        throw new Error("Could not copy translation.");
+      }
+      await navigator.clipboard.writeText(text);
+      pane.dataset.translateCopied = "1";
+      if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+      if (stateEl) {
+        stateEl.hidden = false;
+        stateEl.textContent = "Copied translation.";
+      }
+    } catch (error) {
+      if (errEl) {
+        errEl.hidden = false;
+        errEl.textContent = error instanceof Error ? error.message : "Could not copy translation.";
+      }
+    }
+  });
   const cancel = document.createElement("button");
   cancel.type = "button";
   cancel.className = "ghost";
@@ -34604,7 +34930,7 @@ function buildTranslateWindow(pane, snap) {
   close.addEventListener("click", () => {
     if (typeof window.close === "function") window.close();
   });
-  chrome.append(heading, cancel, close);
+  chrome.append(heading, languageSelect, copy, cancel, close);
   const columns = document.createElement("div");
   columns.className = "translate-columns";
   const left = document.createElement("section");
@@ -34646,6 +34972,7 @@ function renderTranslateWindow(snap) {
   const reqId = snap.reqId ? String(snap.reqId) : "";
   if (pane.dataset.translateReq !== reqId || !pane.querySelector("[data-role='original']")) {
     pane.dataset.translateReq = reqId;
+    pane.dataset.translateCopied = "";
     buildTranslateWindow(pane, snap);
   }
   const heading = pane.querySelector("[data-role='translate-title']");
@@ -34653,22 +34980,43 @@ function renderTranslateWindow(snap) {
   const errorLine = pane.querySelector("[data-role='translate-error']");
   const translated = pane.querySelector("[data-role='translated']");
   const cancel = pane.querySelector("[data-action='translate-cancel']");
+  const languageSelect = pane.querySelector("[data-action='translate-language']");
+  const copy = pane.querySelector("[data-action='translate-copy']");
   if (heading) heading.textContent = translateHeading(snap);
   document.title = translateHeading(snap).slice(0, 180) + " — Morrow Mail";
+  if (languageSelect) {
+    languageSelect.disabled = !reqId;
+    if (snap.targetLanguage || snap.language) {
+      languageSelect.value = translateLangPref(snap.targetLanguage || snap.language);
+    }
+  }
   const pending = snap.pending === true && !snap.error;
-  if (pending) pane.setAttribute("aria-busy", "true");
-  else pane.removeAttribute("aria-busy");
+  if (pending) {
+    pane.setAttribute("aria-busy", "true");
+    pane.dataset.translateCopied = "";
+  } else {
+    pane.removeAttribute("aria-busy");
+  }
+  const nextText = snap.translated ? String(snap.translated) : "";
+  if (translated && translated.textContent !== nextText) {
+    translated.textContent = nextText;
+    pane.dataset.translateCopied = "";
+  }
   if (stateLine) {
-    stateLine.hidden = !pending;
-    stateLine.textContent = pending ? translateStatusLabel(snap) : "";
+    if (pending) {
+      stateLine.hidden = false;
+      stateLine.textContent = translateStatusLabel(snap);
+    } else if (pane.dataset.translateCopied !== "1") {
+      stateLine.hidden = true;
+      stateLine.textContent = "";
+    }
   }
   if (errorLine) {
     errorLine.hidden = !snap.error;
     errorLine.textContent = snap.error ? String(snap.error) : "";
   }
-  const nextText = snap.translated ? String(snap.translated) : "";
-  if (translated && translated.textContent !== nextText) translated.textContent = nextText;
   if (cancel) cancel.hidden = !pending;
+  if (copy) copy.disabled = !nextText.trim();
 }
 
 function acceptTranslateSnap(snap) {
@@ -34680,6 +35028,7 @@ function acceptTranslateSnap(snap) {
 
 async function bootTranslateWindow() {
   try { document.documentElement.dataset.window = "translate"; } catch { /* the page is still the translation surface */ }
+  watchLookSync();
   if (!api) {
     showStatus("Mail preload is unavailable.", true);
     return;

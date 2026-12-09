@@ -86,7 +86,433 @@ async function run() {
   await assert.rejects(ui.run(`confirmProposal({id:'p-empty',accountId:'b',messageId:'source',labelName:'Archive',status:'pending'})`),/did not confirm/);
   assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:moveToFolder,emailBrain:confirmProposal');
   assert.equal(ui.run(`filingCalls[2].p.filing.status`),'unknown','empty moveToFolder pending array must not be treated as truthy pending');
+  await runW23Checks();
   console.log('ux-remainder-ok');
+}
+
+async function runW23Checks() {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const { JSDOM } = require('jsdom');
+  const { readScriptManifest, scriptsForRole } = require('../renderer/window-scripts');
+  const root = path.resolve(__dirname, '../renderer');
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const appSource = fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/boot\(\)\.catch\([^\n]+\);\s*$/, '');
+
+  function bootDom({ role = 'main', url = 'https://fixture.invalid/', invoke, openReaderWindow } = {}) {
+    const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
+    const { window } = dom;
+    const { document } = window;
+    const timers = new Map();
+    let timerSerial = 0;
+    window.setTimeout = (fn, delay) => { const id = ++timerSerial; timers.set(id, { fn, delay }); return { id, unref() {} }; };
+    window.clearTimeout = (handle) => { if (handle && handle.id) timers.delete(handle.id); else timers.delete(handle); };
+    window.requestAnimationFrame = (fn) => { fn(); return 1; };
+    window.cancelAnimationFrame = () => {};
+    window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    if (!window.HTMLElement.prototype.showPopover) {
+      const openSet = new Set();
+      window.HTMLElement.prototype.showPopover = function () {
+        if (!openSet.has(this)) {
+          openSet.add(this);
+          this.dispatchEvent(new window.Event('toggle'));
+        }
+      };
+      window.HTMLElement.prototype.hidePopover = function () {
+        if (openSet.delete(this)) this.dispatchEvent(new window.Event('toggle'));
+      };
+      const origMatches = window.HTMLElement.prototype.matches;
+      window.HTMLElement.prototype.matches = function (selector) {
+        if (selector === ':popover-open') return openSet.has(this);
+        return origMatches.call(this, selector);
+      };
+    }
+    const protoDialog = window.HTMLDialogElement ? window.HTMLDialogElement.prototype : window.HTMLElement.prototype;
+    protoDialog.showModal = function () { this.setAttribute('open', ''); };
+    protoDialog.close = function () { this.removeAttribute('open'); this.dispatchEvent(new window.Event('close')); };
+    for (const dialog of document.querySelectorAll('dialog')) {
+      dialog.showModal = protoDialog.showModal;
+      dialog.close = protoDialog.close;
+    }
+    const clipboardWrites = [];
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text) => { clipboardWrites.push(text); } },
+    });
+    const listeners = new Map();
+    window.morrow = {
+      on(channel, fn) {
+        if (!listeners.has(channel)) listeners.set(channel, new Set());
+        listeners.get(channel).add(fn);
+      },
+      invoke: invoke || (async () => ({ success: true, data: null })),
+      ...(openReaderWindow ? { openReaderWindow } : {}),
+    };
+    const runScript = (code) => vm.runInContext(code, dom.getInternalVMContext());
+    const manifest = readScriptManifest(document);
+    const scripts = scriptsForRole(role, manifest);
+    for (const file of scripts) {
+      if (file === './app.js' || file === './motion.bundle.js') continue;
+      runScript(fs.readFileSync(path.resolve(root, file), 'utf8'));
+    }
+    runScript(appSource);
+    const flushTimers = async (delay = 150) => {
+      for (const [id, item] of [...timers]) {
+        if (item.delay === delay) {
+          timers.delete(id);
+          await item.fn();
+        }
+      }
+      await new Promise((r) => setImmediate(r));
+    };
+    return { dom, window, document, run: runScript, scripts, clipboardWrites, flushTimers };
+  }
+
+  // 1. Reader script manifest, Thread rendering, Draft action gating, Sender History in-place & Retry accountId
+  {
+    const invoked = [];
+    const readerFixture = bootDom({
+      role: 'reader',
+      url: 'https://fixture.invalid/?role=reader',
+      openReaderWindow: async (seed) => {
+        invoked.push({ channel: 'reader:open', payload: seed });
+        if (seed.messageId === 'm3') throw new Error('Reader is already open');
+        return { ok: true };
+      },
+      invoke: async (channel, payload) => {
+        invoked.push({ channel, payload });
+        if (channel === 'config:getTheme') return 'light';
+        if (channel === 'morrow:configGetAccent') return '#193C34';
+        if (channel === 'morrow:configGetConversationViewEnabled') return true;
+        if (channel === 'morrow:configGetSnoozeEffective') return true;
+        if (channel === 'mail:listAccounts') return { success: true, data: [{ id: 'a1', email: 'me@example.test', bodyEpoch: 1, folders: { primary: [], more: [] } }] };
+        if (channel === 'mail:openEmail') {
+          if (payload.emailId === 'fail-id') return { success: false, error: { message: 'Temporary fetch error' } };
+          if (payload.emailId === 'd1') {
+            return {
+              success: true,
+              data: {
+                email: { id: 'd1', accountId: 'a2', fromAddress: 'me@example.test', isDraft: true, bodyComplete: true, bodyEpoch: 1, subject: 'Draft', textBody: 'Draft body' },
+              },
+            };
+          }
+          return {
+            success: true,
+            data: {
+              email: { id: payload.emailId, accountId: payload.accountId, subject: 'Subj ' + payload.emailId, textBody: 'Body ' + payload.emailId, threadId: 'th-1', unread: false, bodyComplete: true, bodyEpoch: 1 },
+              threadMessages: [
+                { id: 'm1', accountId: 'a1', from: 'Alice <a@example.test>', date: '2026-12-09T08:00:00Z', snippet: 'First' },
+                { id: 'm2', accountId: 'a1', from: 'Bob <b@example.test>', date: '2026-12-09T09:00:00Z', snippet: 'Second' },
+              ],
+            },
+          };
+        }
+        return { success: true, data: [] };
+      },
+    });
+    try {
+      assert.ok(readerFixture.scripts.includes('./timeline.js')
+        && readerFixture.scripts.includes('./forward-originals.js')
+        && readerFixture.scripts.includes('./sent-followup.js')
+        && readerFixture.scripts.includes('./reader-navigation.js')
+        && readerFixture.scripts.includes('../shared/translate-lang.js'));
+      readerFixture.window.morrow.pullReaderSeed = async () => ({ accountId: 'a1', messageId: 'm1', keepUnread: true });
+      await readerFixture.run('bootReaderWindow()');
+      const openCall = invoked.find((c) => c.channel === 'mail:openEmail');
+      assert.equal(openCall.payload.includeThread, true);
+      const threadItems = readerFixture.document.querySelectorAll('#reader .thread-item');
+      assert.equal(threadItems.length, 2, 'Reader window must render thread strip');
+      assert.ok(readerFixture.document.querySelector('#reader .reader-navigation'), 'Reader window renders reader-navigation');
+      threadItems[1].click();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(invoked.some((c) => c.channel === 'reader:open' && c.payload.messageId === 'm2'));
+      assert.ok(invoked.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm2' && c.payload.accountId === 'a1'));
+
+      // ADR 2026-12-08: Reader window hides cross-mailbox "Move / Copy to other mailbox..." in organize menus
+      readerFixture.run(`openOrganizeMenu({ id: 'm2', accountId: 'a1', folderId: 'INBOX' }, 10, 10)`);
+      const remoteMenuLabels = [...readerFixture.document.querySelectorAll('#organize-menu button')].map((b) => b.textContent);
+      assert.ok(remoteMenuLabels.includes('Move to folder…'));
+      assert.ok(!remoteMenuLabels.includes('Move / Copy to other mailbox…'));
+      readerFixture.run(`openLocalMessageMenu([{ id: 'loc1', accountId: '__morrow_local__', folderId: 'local:inbox' }], 10, 10)`);
+      const localMenuLabels = [...readerFixture.document.querySelectorAll('#organize-menu button')].map((b) => b.textContent);
+      assert.ok(localMenuLabels.includes('Move to folder…'));
+      assert.ok(!localMenuLabels.includes('Move / Copy to other mailbox…'));
+
+      // Sender History click when Reader is already open loads in-place & closing clears synchronously
+      invoked.length = 0;
+      readerFixture.run(`senderHistoryView = { address: 'alice@example.test', rows: [], accounts: [], loading: false }; $("sender-history").showModal();`);
+      await readerFixture.run(`openSenderReader({ id: 'm3', accountId: 'a1' })`);
+      assert.equal(readerFixture.document.getElementById('sender-history').open, false);
+      assert.equal(readerFixture.run('senderHistoryView'), null);
+      assert.ok(invoked.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm3' && c.payload.accountId === 'a1'));
+      invoked.length = 0;
+      readerFixture.run(`senderHistoryView = { address: 'bob@example.test', rows: [] }; $("sender-history").showModal(); closeDialog('sender-history');`);
+      assert.equal(readerFixture.run('senderHistoryView'), null);
+      assert.equal(invoked.length, 0, 'closing #sender-history triggers zero IPC calls');
+
+      // Draft in Reader hides Reply / Reply All / Forward / Summary / Suggest; prepareDraftCompose passes accountId
+      readerFixture.run(`state.email = { id: 'd1', accountId: 'a2', isDraft: true, textBody: 'Draft body', unread: false }; renderReader(false);`);
+      for (const action of ['reply', 'reply-all', 'forward', 'summary', 'suggest']) {
+        assert.equal(readerFixture.document.querySelector(`#reader [data-action="${action}"]`), null, `Draft must omit ${action}`);
+      }
+      assert.ok(readerFixture.document.querySelector('#reader button')?.textContent);
+      invoked.length = 0;
+      await readerFixture.run(`openCompose = async () => {}; prepareDraftCompose({ id: 'd1', accountId: 'a2' })`).catch(() => {});
+      const draftOpen = invoked.find((c) => c.channel === 'mail:openEmail');
+      assert.equal(draftOpen?.payload?.accountId, 'a2');
+
+      // showReaderOpenError passes accountId to retry button
+      invoked.length = 0;
+      readerFixture.run(`showReaderOpenError('Failed', 'fail-id', 'a9')`);
+      readerFixture.document.querySelector('#reader [data-action="retry-body"]').click();
+      await new Promise((r) => setImmediate(r));
+      const retryOpen = invoked.find((c) => c.channel === 'mail:openEmail');
+      assert.deepEqual(JSON.parse(JSON.stringify(retryOpen.payload)), {
+        emailId: 'fail-id',
+        accountId: 'a9',
+        includeThread: true,
+        full: true,
+        retry: true,
+      });
+
+      // Local star/read in Reader does NOT invoke mail:localFolders
+      invoked.length = 0;
+      await readerFixture.run(`renderList = () => {}; toggleStar({ id: 'loc1', accountId: '__morrow_local__', isStarred: false }, false)`);
+      assert.ok(!invoked.some((c) => c.channel === 'mail:localFolders'));
+    } finally {
+      readerFixture.dom.window.close();
+    }
+  }
+
+  // 2. Main window: Snoozed tree gating, Local star/read sidebar refresh, onEmailsUpdated badge refresh, #undo-send banner, LookSync, double-click & selection-bar placement
+  {
+    const calls = [];
+    let localUnread = 2;
+    let draftCount = 1;
+    let pendingOutbox = true;
+    const futureSendAt = new Date(Date.now() + 25_000).toISOString();
+    const mainFixture = bootDom({
+      role: 'main',
+      url: 'https://fixture.invalid/',
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === 'mail:toggleStar' || channel === 'mail:markRead') return { success: true, data: { outcomes: [{ id: payload.emailId, status: 'completed' }] } };
+        if (channel === 'mail:localFolders') return { success: true, data: { id: '__morrow_local__', email: 'Local Folders', isLocal: true, folders: { primary: [{ id: 'local:inbox', name: 'Inbox', unreadCount: localUnread }], more: [] } } };
+        if (channel === 'mail:listAccounts') return { success: true, data: [{ id: 'a1', email: 'a@example.test', folders: { primary: [{ id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 0, totalCount: 1 }, { id: 'Drafts', name: 'Drafts', wellKnownName: 'drafts', unreadCount: draftCount, totalCount: draftCount }], more: [] } }] };
+        if (channel === 'mail:listScheduled') {
+          if (payload.outbox && payload.includeRows) {
+            return { success: true, data: { outboxTotal: pendingOutbox ? 1 : 0, reviewCount: 0, hasMore: false, rows: pendingOutbox ? [{ id: 'ob1', accountId: 'a1', outbox: true, status: 'pending', subject: 'StandaloneQueued', sendAt: futureSendAt }] : [] } };
+          }
+          return { success: true, data: { outboxTotal: pendingOutbox ? 1 : 0, reviewCount: 0, hasMore: false, rows: [] } };
+        }
+        if (channel === 'mail:cancelScheduled') {
+          pendingOutbox = false;
+          return { success: true, data: { emailId: 'draft-ob1', accountId: 'a1' } };
+        }
+        return { success: true, data: null };
+      },
+    });
+    try {
+      mainFixture.run(`wire(); state.view = 'mail'; state.accountId = 'a1'; state.folderId = 'INBOX';`);
+      assert.equal(mainFixture.run(`folderIcon('snoozed')`), '⏰');
+      const hiddenSnooze = mainFixture.run(`state.prefs.snooze = false; sidebarAccountModel({ id: 'a1', folders: { primary: [{ id: '__morrow_snoozed__', name: 'Snoozed', wellKnownName: 'snoozed', type: 'virtual', totalCount: 0 }], more: [] } }).tree.some(f => f.id === '__morrow_snoozed__')`);
+      assert.equal(hiddenSnooze, false);
+      const shownSnooze = mainFixture.run(`state.prefs.snooze = true; sidebarAccountModel({ id: 'a1', folders: { primary: [{ id: '__morrow_snoozed__', name: 'Snoozed', wellKnownName: 'snoozed', type: 'virtual', totalCount: 0 }], more: [] } }).tree.some(f => f.id === '__morrow_snoozed__')`);
+      assert.equal(shownSnooze, true);
+
+      // Local markRead refreshes localFolders + renders updated unread badge
+      localUnread = 1;
+      await mainFixture.run(`setRead({ id: 'loc-1', accountId: '__morrow_local__', unread: true }, true)`);
+      assert.ok(calls.some((c) => c.channel === 'mail:localFolders'));
+      assert.equal(mainFixture.run('state.localAccount.folders.primary[0].unreadCount'), 1);
+
+      // Cross-folder onEmailsUpdated refreshes account counts without triggering listFromCache
+      calls.length = 0;
+      draftCount = 4;
+      mainFixture.run(`onEmailsUpdated({ accountId: 'a1', folderId: 'Drafts' })`);
+      await mainFixture.flushTimers(150);
+      assert.ok(calls.some((c) => c.channel === 'mail:listAccounts'));
+      assert.ok(!calls.some((c) => c.channel === 'mail:listFromCache'));
+      assert.equal(mainFixture.run(`state.accounts[0].folders.primary[1].unreadCount`), 4);
+
+      // Main window #undo-send banner countdown + cancel click
+      calls.length = 0;
+      await mainFixture.run(`loadScheduled({ invalidate: true })`);
+      const undoBtn = mainFixture.document.getElementById('undo-send');
+      assert.equal(undoBtn.hidden, false);
+      assert.match(undoBtn.textContent, /^Undo send \(\d+s\)$/);
+      mainFixture.run(`resumeDraft = async () => {};`);
+      undoBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(calls.some((c) => c.channel === 'mail:cancelScheduled' && c.payload.id === 'ob1'));
+      assert.equal(undoBtn.hidden, true);
+
+      // Layout selection-bar placement + 400ms <12px same-coordinate double-click guard
+      mainFixture.run(`
+        state.prefs.mailView = { layout: 'window', listHeight: 320 };
+        state.emails = [{ id: 'row1', accountId: 'a1', folderId: 'INBOX', subject: 'Hello', from: 'a@example.test', date: '2026-12-09T08:00:00Z' }];
+        state.selectedIds = ['row1'];
+        applyMailView();
+        renderList();
+      `);
+      const selBar = mainFixture.document.getElementById('selection-bar');
+      assert.equal(selBar.parentElement.id, 'messages', 'window layout moves #selection-bar into #messages');
+      mainFixture.run(`askConfirm = async () => ({ ok: false });`);
+      const archiveBtn = mainFixture.document.getElementById('selection-archive');
+      let blockedCount = 0;
+      archiveBtn.addEventListener('click', () => { blockedCount += 1; });
+      const msgBtn = mainFixture.document.querySelector('#message-list button.message');
+      msgBtn.dispatchEvent(new mainFixture.window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: 120, clientY: 180 }));
+      archiveBtn.dispatchEvent(new mainFixture.window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: 123, clientY: 182 }));
+      assert.equal(blockedCount, 0, '400ms <12px click on #selection-bar must be blocked');
+      archiveBtn.dispatchEvent(new mainFixture.window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: 120, clientY: 500 }));
+      assert.equal(blockedCount, 1, 'intentional click outside 12px radius proceeds');
+      await new Promise((r) => setImmediate(r));
+      mainFixture.run(`state.prefs.mailView = { layout: 'right', listHeight: 320 }; applyMailView(); renderList();`);
+      assert.equal(selBar.parentElement.id, 'list-head');
+
+      // Cross-window look sync storage event updates theme & accent
+      mainFixture.window.dispatchEvent(new mainFixture.window.StorageEvent('storage', {
+        key: 'morrow.lookSync',
+        newValue: JSON.stringify({ theme: 'dark', accent: '#2867BD', t: Date.now() + 1000 }),
+      }));
+      assert.equal(mainFixture.document.documentElement.dataset.theme, 'dark');
+      assert.equal(mainFixture.document.documentElement.style.getPropertyValue('--accent'), '#2867BD');
+    } finally {
+      mainFixture.dom.window.close();
+    }
+  }
+
+  // 3. Standalone Compose View scheduled dialog stays over #compose without requestComposeClose
+  {
+    const composeFixture = bootDom({ role: 'compose', url: 'https://fixture.invalid/?role=compose' });
+    try {
+      composeFixture.run(`
+        wire();
+        $("compose").showModal();
+        let closedCalled = false;
+        requestComposeClose = async () => { closedCalled = true; return false; };
+        loadScheduled = async () => {};
+        globalThis.wasClosed = () => closedCalled;
+      `);
+      await composeFixture.run('showScheduled()');
+      assert.equal(composeFixture.run('wasClosed()'), false);
+      assert.equal(composeFixture.document.getElementById('scheduled-dialog').open, true);
+      assert.equal(composeFixture.document.getElementById('compose').open, true);
+    } finally {
+      composeFixture.dom.window.close();
+    }
+  }
+
+  // 4. Translate window target language switcher + Copy button + manifests
+  {
+    const trCalls = [];
+    const trFixture = bootDom({
+      role: 'translate',
+      url: 'https://fixture.invalid/?role=translate',
+      invoke: async (channel, payload) => {
+        trCalls.push({ channel, payload });
+        return { success: true, data: { reqId: payload?.reqId } };
+      },
+    });
+    try {
+      assert.ok(trFixture.scripts.includes('../shared/translate-lang.js'));
+      trFixture.run(`acceptTranslateSnap({ seq: 1, reqId: 'tr-9', subject: 'Subj', language: 'Japanese', original: 'Hi', translated: '', error: '', pending: true, current: 0, total: 1 })`);
+      const select = trFixture.document.querySelector('[data-action="translate-language"]');
+      const copyBtn = trFixture.document.querySelector('[data-action="translate-copy"]');
+      assert.equal(select.value, 'ja');
+      assert.equal(copyBtn.disabled, true);
+      select.value = 'fr';
+      select.dispatchEvent(new trFixture.window.Event('change', { bubbles: true }));
+      await new Promise((r) => setImmediate(r));
+      assert.ok(trCalls.some((c) => c.channel === 'mail:translateStart' && c.payload.reqId === 'tr-9' && c.payload.targetLanguage === 'fr'));
+      trFixture.run(`acceptTranslateSnap({ seq: 2, reqId: 'tr-9', subject: 'Subj', language: 'French', targetLanguage: 'fr', original: 'Hi', translated: 'Bonjour', error: '', pending: false, current: 1, total: 1 })`);
+      assert.equal(select.value, 'fr');
+      assert.equal(copyBtn.disabled, false);
+      copyBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(trFixture.clipboardWrites, ['Bonjour']);
+      assert.equal(trFixture.document.querySelector('[data-role="translate-state"]').textContent, 'Copied translation.');
+    } finally {
+      trFixture.dom.window.close();
+    }
+  }
+
+  // 5. compact-mail Search popover manual light-dismiss + sent-followup dialog backdrop + CSS checks
+  {
+    const css = fs.readFileSync(path.join(root, 'app.css'), 'utf8');
+    assert.match(css, /#sent-followups-dialog,\s*#about-dialog/);
+    assert.match(css, /#shell\[data-mail-layout="window"\] #messages > #selection-bar/);
+    const calls = [];
+    const mainFixture = bootDom({
+      role: 'main',
+      url: 'https://fixture.invalid/',
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === 'mail:sentFollowups') {
+          if (payload.action === 'open') return { success: true, data: { accountId: 'a1', emailId: 'm-orig' } };
+          if (payload.action === 'inspect') return { success: true, data: { accountId: 'a1', emailId: 'm-orig', messageId: '<orig@x>', subject: 'Orig Subj', recipient: 'you@example.test', dueAt: null } };
+          if (payload.action === 'overview') return { success: true, data: { sent: [{ accountId: 'a1', emailId: 'm-orig', messageId: '<orig@x>', subject: 'Orig Subj', recipient: 'you@example.test', mailbox: 'a@example.test', state: 'due', canOpen: true, dueAt: Date.now() - 1000 }], personal: [], history: [], accounts: [] } };
+          return { success: true, data: [] };
+        }
+        if (channel === 'mail:openEmail') {
+          return { success: true, data: { email: { id: 'm-orig', accountId: 'a1', subject: 'Orig Subj', from: 'me@example.test', to: ['you@example.test'], textBody: 'Body text' } } };
+        }
+        return { success: true, data: null };
+      },
+    });
+    try {
+      mainFixture.run('morrowCompactMail.mountInbox()');
+      const searchPopup = mainFixture.document.getElementById('compact-search');
+      const searchOpen = mainFixture.document.getElementById('compact-search-open');
+      assert.equal(searchPopup.getAttribute('popover'), 'manual');
+      const summary = searchPopup.querySelector('summary');
+      assert.equal(summary.tabIndex, 0);
+      searchPopup.showPopover();
+      assert.equal(searchPopup.matches(':popover-open'), true);
+      summary.dispatchEvent(new mainFixture.window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
+      assert.equal(searchPopup.matches(':popover-open'), true, 'pointerdown inside <summary> stays open');
+      const readerPane = mainFixture.document.getElementById('reader');
+      readerPane.dispatchEvent(new mainFixture.window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
+      assert.equal(searchPopup.matches(':popover-open'), false, 'outside pointerdown closes search popover');
+
+      // Popover open must close before sent-followup modal dialog.showModal() & openOriginal fallback
+      mainFixture.run(`
+        sentFollowups = morrowSentFollowups.create({ call, paintOriginal: appendMessageBody });
+        state.accounts = [{ id: 'a1', email: 'me@example.test', platform: 'imap', folders: { primary: [{ id: 'Sent', name: 'Sent', wellKnownName: 'sentitems' }], more: [] } }];
+        state.email = { id: 'm-orig', accountId: 'a1', folderId: 'Sent', to: ['you@example.test'], subject: 'Orig Subj', textBody: 'Sent body' };
+        renderReader(false);
+      `);
+      const morePopup = mainFixture.document.getElementById('compact-reader-more');
+      morePopup.showPopover();
+      assert.equal(morePopup.matches(':popover-open'), true);
+      const remindBtn = [...morePopup.querySelectorAll('button')].find((b) => b.textContent.includes('Remind me'));
+      assert.ok(remindBtn, 'Remind me button rendered inside compact Reader More popover');
+      remindBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(morePopup.matches(':popover-open'), false, 'open compact popover closes before follow-up dialog');
+      assert.equal(mainFixture.document.getElementById('sent-followups-dialog').open, true);
+
+      // Follow-ups list "Open sent message" uses openOriginal fallback { accountId, emailId } -> mail:openEmail cacheOnly
+      const host = mainFixture.document.createElement('div');
+      mainFixture.document.body.appendChild(host);
+      mainFixture.run(`
+        const host = document.body.lastElementChild;
+        sentFollowups.installList(host);
+        host.querySelector('button').click();
+      `);
+      await new Promise((r) => setImmediate(r));
+      const viewOrig = [...mainFixture.document.querySelectorAll('#sent-followups-dialog button')].find((b) => b.textContent === 'Open sent message');
+      assert.ok(viewOrig, 'Open sent message button rendered');
+      viewOrig.click();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(calls.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm-orig' && c.payload.cacheOnly === true));
+    } finally {
+      mainFixture.dom.window.close();
+    }
+  }
 }
 module.exports={run};
 if(require.main===module)run().catch(error=>{console.error(error);process.exitCode=1;});

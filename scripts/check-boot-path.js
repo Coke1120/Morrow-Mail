@@ -3716,11 +3716,20 @@ assert.ok(!readerScripts.includes("./compose-recipient-move.js"), "Reader role m
 assert.ok(!composeScripts.includes("./spam-block.js"), "Compose role must skip ./spam-block.js");
 assert.ok(!translateScripts.includes("./compose-recipient-paste.js"), "Translate role must skip compose-only ./compose-recipient-paste.js");
 assert.ok(!translateScripts.includes("./compose-recipient-move.js"), "Translate role must skip compose-only ./compose-recipient-move.js");
-for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./timeline.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js", "./sent-followup.js"]) {
+assert.ok(
+  readerScripts.includes("./timeline.js")
+  && readerScripts.includes("./forward-originals.js")
+  && readerScripts.includes("./sent-followup.js"),
+  "Reader role must load timeline, forward-originals, and sent-followup scripts",
+);
+for (const readerOnly of ["./timeline.js", "./forward-originals.js", "./sent-followup.js"]) {
+  assert.ok(!composeScripts.includes(readerOnly), `Compose role must skip ${readerOnly}`);
+}
+for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js"]) {
   assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);
   assert.ok(!composeScripts.includes(mainOnly), `Compose role must skip main-only script ${mainOnly}`);
 }
-assert.deepStrictEqual(translateScripts, ["./app.js"], "Translate role must load only ./app.js beyond the role/loader scripts");
+assert.deepStrictEqual(translateScripts, ["../shared/translate-lang.js", "./app.js"], "Translate role must load translate-lang and ./app.js beyond the role/loader scripts");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: { window: "reader" } } }, null), "reader");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: {} } }, { location: { search: "?role=compose" } }), "compose");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: {} } }, { location: { search: "?role=unknown" } }), "main");
@@ -5084,13 +5093,13 @@ async function checkSecondaryWindowBootAllowlists() {
     "morrow:configGetTranslateTargetLanguage",
     "morrow:configGetTimeFormat",
     "morrow:configGetDateFormat",
+    "morrow:configGetConversationViewEnabled",
+    "morrow:configGetSnoozeEffective",
     "mail:listAccounts",
     "mail:openEmail",
     "mail:markRead",
   ]);
   const FORBIDDEN_READER_CHANNELS = new Set([
-    "morrow:configGetConversationViewEnabled",
-    "morrow:configGetSnoozeEffective",
     "morrow:configGetLayoutPanes",
     "morrow:configGetCompactMessageList",
     "morrow:configGetShowFolderChips",
@@ -5137,6 +5146,8 @@ async function checkSecondaryWindowBootAllowlists() {
         if (channel === "morrow:configGetTranslateTargetLanguage") return Promise.resolve("ja");
         if (channel === "morrow:configGetTimeFormat") return Promise.resolve("24h");
         if (channel === "morrow:configGetDateFormat") return Promise.resolve("yyyy-mm-dd");
+        if (channel === "morrow:configGetConversationViewEnabled") return Promise.resolve(true);
+        if (channel === "morrow:configGetSnoozeEffective") return Promise.resolve(true);
         if (channel === "mail:openEmail") {
           return Promise.resolve({
             success: true,
@@ -5185,6 +5196,8 @@ async function checkSecondaryWindowBootAllowlists() {
         "morrow:configGetTranslateTargetLanguage",
         "morrow:configGetTimeFormat",
         "morrow:configGetDateFormat",
+        "morrow:configGetConversationViewEnabled",
+        "morrow:configGetSnoozeEffective",
         "mail:listAccounts",
       ]) {
         assert.ok(initialChannels.includes(expected), `Reader boot must start ${expected} in parallel`);
@@ -5201,7 +5214,7 @@ async function checkSecondaryWindowBootAllowlists() {
       assert.deepStrictEqual(JSON.parse(JSON.stringify(openCall.payload)), {
         emailId: "msg-1",
         accountId: "acc-1",
-        includeThread: false,
+        includeThread: true,
       });
       assert.ok(invoked.some((item) => item.channel === "mail:markRead"));
       assert.strictEqual(f.document.title, "Quarterly Invoice — Morrow Mail");

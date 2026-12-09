@@ -20,6 +20,17 @@
     return local.toISOString().slice(0, 16);
   }
 
+  function closeCompactPopovers() {
+    if (typeof window !== "undefined" && window.morrowCompactMail?.closePanels) {
+      window.morrowCompactMail.closePanels();
+      return;
+    }
+    if (typeof HTMLElement === "undefined" || !HTMLElement.prototype.hidePopover) return;
+    for (const node of document.querySelectorAll(".compact-menu:popover-open")) {
+      node.hidePopover();
+    }
+  }
+
   function create({ call, paintOriginal }) {
     const request = (action, fields) => call("mail:sentFollowups", { action, ...fields });
     const dialog = make("dialog");
@@ -44,6 +55,7 @@
       heading.textContent = title;
       status.textContent = "";
       content.replaceChildren();
+      closeCompactPopovers();
       if (!dialog.open) dialog.showModal();
     }
     function close() { dialog.close(); }
@@ -108,8 +120,14 @@
     async function openOriginal(action, fields) {
       const viewing = revision;
       try {
-        const { email } = await request(action, fields);
+        let data = await request(action, fields);
         if (viewing !== revision) return;
+        if (!data?.email && data?.accountId && data?.emailId) {
+          data = await call("mail:openEmail", { accountId: data.accountId, emailId: data.emailId, cacheOnly: true });
+          if (viewing !== revision) return;
+        }
+        const email = data?.email;
+        if (!email) throw new Error("The original sent message could not be loaded.");
         show(email.subject || "(No subject)", "original");
         content.append(make("p", `From ${email.from || ""}`, "meta"), make("p", `To ${(email.to || []).join(", ")}`, "meta"));
         paintOriginal(content, email);
@@ -259,6 +277,7 @@
     function addReaderAction(parent, email, privateDate = false) {
       const label = privateDate ? "Set private follow-up…" : "Remind me if there’s no reply";
       const open = button(label, async () => {
+        closeCompactPopovers();
         try {
           open.disabled = true;
           const row = await request(privateDate ? "inspectPersonal" : "inspect", { accountId: email.accountId, emailId: email.id });
