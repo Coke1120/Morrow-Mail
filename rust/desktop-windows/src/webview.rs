@@ -14,6 +14,7 @@ use crate::{
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
     translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
+    webview_policy::{read_asset_bytes, ChildWindowCounts, SecondInstanceAction, ShellLifecycle},
     webview_profile,
     windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
 };
@@ -29,9 +30,9 @@ use std::{
     borrow::Cow,
     cell::Cell,
     collections::HashMap,
-    env, fs,
+    env,
     io::{self, BufReader},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -47,7 +48,7 @@ use tao::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use wry::{
-    http::{Method, Request, Response},
+    http::{Request, Response},
     NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
     WebViewBuilderExtWindows,
 };
@@ -151,47 +152,14 @@ fn apply_placement(
 
 fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, Vec<u8>)> {
     let uri = request.uri();
-    if request.method() != Method::GET
-        || uri.scheme_str() != Some("morrow")
-        || uri.authority()?.as_str() != "localhost"
-        || (uri.query().is_some()
-            && (uri.path() != "/renderer/index.html"
-                || !matches!(
-                    uri.query(),
-                    Some("role=reader" | "role=compose" | "role=translate")
-                )))
-    {
-        return None;
-    }
-    let path = Path::new(uri.path().strip_prefix('/')?);
-    let mut parts = path.components();
-    let Component::Normal(directory) = parts.next()? else {
-        return None;
-    };
-    let allowed_dir = matches!(directory.to_str()?, "renderer" | "resources" | "shared");
-    if !allowed_dir || !parts.all(|part| matches!(part, Component::Normal(_))) {
-        return None;
-    }
-    let file = root.join(path).canonicalize().ok()?;
-    if !file.starts_with(root.join(directory)) {
-        return None;
-    }
-    let mime = match file.extension()?.to_str()? {
-        "html" => "text/html; charset=utf-8",
-        "js" => "application/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "woff2" => "font/woff2",
-        "ttf"
-            if uri.path() == "/renderer/vendor/pdfjs/standard_fonts/LiberationSans-Regular.ttf" =>
-        {
-            "font/ttf"
-        }
-        _ => return None,
-    };
-    Some((mime, fs::read(file).ok()?))
+    read_asset_bytes(
+        root,
+        request.method().as_str(),
+        uri.scheme_str(),
+        uri.authority().map(|authority| authority.as_str()),
+        uri.path(),
+        uri.query(),
+    )
 }
 
 fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
@@ -679,6 +647,22 @@ fn close_receipt(
     }
 }
 
+fn child_window_counts(
+    reader: &Option<Reader>,
+    link_notice: &Option<LinkNoticeWindow>,
+    receipt: &Option<ReceiptWindow>,
+    compose_windows: &HashMap<u64, ComposeWindow>,
+    translate_windows: &HashMap<u64, TranslateWindow>,
+) -> ChildWindowCounts {
+    ChildWindowCounts {
+        has_reader: reader.is_some(),
+        has_link_notice: link_notice.is_some(),
+        has_receipt: receipt.is_some(),
+        compose_count: compose_windows.len(),
+        translate_count: translate_windows.len(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_bridge_reply(
     source: Source,
@@ -692,6 +676,7 @@ fn finalize_bridge_reply(
     webview: &WebView,
     window: &Window,
     reader: &mut Option<Reader>,
+    link_notice: &Option<LinkNoticeWindow>,
     receipt: &mut Option<ReceiptWindow>,
     receipts: &mut ReceiptWindows,
     compose: &mut ComposeWindows,
@@ -704,7 +689,7 @@ fn finalize_bridge_reply(
     preload: &str,
     proxy: &EventLoopProxy<HostEvent>,
     generation: &mut u64,
-    shell_closed: bool,
+    shell_lifecycle: ShellLifecycle,
     result: &mut Result<String, String>,
     control: &mut ControlFlow,
 ) {
@@ -887,8 +872,18 @@ fn finalize_bridge_reply(
     }
     if cancel_receipt {
         close_receipt(receipt, receipts, backend);
-        window.set_focus();
-        let _ = webview.focus();
+        if !shell_lifecycle.is_shell_closed() {
+            window.set_focus();
+            let _ = webview.focus();
+        } else if shell_lifecycle.should_exit(child_window_counts(
+            reader,
+            link_notice,
+            receipt,
+            compose_windows,
+            translate_windows,
+        )) {
+            *control = ControlFlow::Exit;
+        }
     }
     if let Some(id) = close_translate {
         drop(translate_windows.remove(&id));
@@ -900,7 +895,13 @@ fn finalize_bridge_reply(
         if let Backend::Live(live) = backend {
             live.close_window(WindowKey::Compose(id));
         }
-        if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
+        if shell_lifecycle.should_exit(child_window_counts(
+            reader,
+            link_notice,
+            receipt,
+            compose_windows,
+            translate_windows,
+        )) {
             *control = ControlFlow::Exit;
         }
     }
@@ -1295,10 +1296,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             &mut backend,
         )?);
     }
-    let mut shell_closed = false;
+    let mut shell_lifecycle = ShellLifecycle::default();
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
-    let close_reader = |reader: &mut Option<Reader>, backend: &mut Backend| {
+    let close_reader = |reader: &mut Option<Reader>, backend: &mut Backend, focus_main: bool| {
         if let Some(child) = reader.take() {
             save_window_state(&child.window, WindowKind::Reader, backend);
             drop(child);
@@ -1307,8 +1308,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Backend::Fixture(desktop) => desktop.close_reader(),
             Backend::Live(live) => live.close_reader(),
         }
-        window.set_focus();
-        let _ = webview.focus();
+        if focus_main {
+            window.set_focus();
+            let _ = webview.focus();
+        }
     };
     println!("WebView2 Runtime: {}", wry::webview_version()?);
     if live_mode && !live_smoke && extract_message_link_args(&message_link_args).is_some() {
@@ -1333,11 +1336,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             } if window_id == window.id() => {
                 save_window_state(&window, WindowKind::Main, &backend);
                 drop(receipt_render.take());
-                close_reader(&mut reader, &mut backend);
+                close_reader(&mut reader, &mut backend, false);
                 close_receipt(&mut receipt, &mut receipts, &mut backend);
-                shell_closed = true;
                 window.set_visible(false);
-                if compose_windows.is_empty() && translate_windows.is_empty() {
+                if shell_lifecycle.close_main(child_window_counts(
+                    &reader,
+                    &link_notice,
+                    &receipt,
+                    &compose_windows,
+                    &translate_windows,
+                )) {
                     *control = ControlFlow::Exit;
                 }
             }
@@ -1346,17 +1354,45 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 window_id,
                 ..
             } if reader.as_ref().is_some_and(|child| child.window.id() == window_id) => {
-                close_reader(&mut reader, &mut backend);
+                close_reader(&mut reader, &mut backend, !shell_lifecycle.is_shell_closed());
+                if shell_lifecycle.should_exit(child_window_counts(
+                    &reader,
+                    &link_notice,
+                    &receipt,
+                    &compose_windows,
+                    &translate_windows,
+                )) {
+                    *control = ControlFlow::Exit;
+                }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
                 if link_notice.as_ref().is_some_and(|n| n.window.id() == window_id) {
                     drop(link_notice.take());
+                    if shell_lifecycle.should_exit(child_window_counts(
+                        &reader,
+                        &link_notice,
+                        &receipt,
+                        &compose_windows,
+                        &translate_windows,
+                    )) {
+                        *control = ControlFlow::Exit;
+                    }
                     return;
                 }
                 if receipt.as_ref().is_some_and(|child| child.window.id() == window_id) {
                     close_receipt(&mut receipt, &mut receipts, &mut backend);
-                    window.set_focus();
-                    let _ = webview.focus();
+                    if !shell_lifecycle.is_shell_closed() {
+                        window.set_focus();
+                        let _ = webview.focus();
+                    } else if shell_lifecycle.should_exit(child_window_counts(
+                        &reader,
+                        &link_notice,
+                        &receipt,
+                        &compose_windows,
+                        &translate_windows,
+                    )) {
+                        *control = ControlFlow::Exit;
+                    }
                     return;
                 }
                 let translate_id = translate_windows.iter()
@@ -1368,7 +1404,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Backend::Live(live) = &mut backend {
                         live.close_window(WindowKey::Translate(id));
                     }
-                    if shell_closed && compose_windows.is_empty() && translate_windows.is_empty() {
+                    if shell_lifecycle.should_exit(child_window_counts(
+                        &reader,
+                        &link_notice,
+                        &receipt,
+                        &compose_windows,
+                        &translate_windows,
+                    )) {
                         *control = ControlFlow::Exit;
                     }
                     return;
@@ -1380,50 +1422,64 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Event::UserEvent(HostEvent::SecondInstance(args)) => {
-                if let Some(link_opt) = extract_message_link_args(&args) {
-                    close_reader(&mut reader, &mut backend);
-                    let open_res = match &mut backend {
-                        Backend::Live(live) => Some(live.open_local_message_link(link_opt.as_deref())),
-                        Backend::Fixture(_) => None,
-                    };
-                    match open_res {
-                        Some(Ok(_)) => match open_reader_window(
-                            &mut context,
-                            target,
-                            &mut generation,
-                            &mut backend,
-                            &window,
-                            &root,
-                            &preload,
-                            &proxy,
-                        ) {
-                            Ok(child) => reader = Some(child),
-                            Err(_) => {
-                                if let Backend::Live(live) = &mut backend {
-                                    live.close_reader();
+                let link_arg = extract_message_link_args(&args);
+                match shell_lifecycle.handle_second_instance(link_arg.is_some()) {
+                    SecondInstanceAction::OpenMessageLink => {
+                        let link_opt = link_arg.expect("message link argument");
+                        close_reader(&mut reader, &mut backend, !shell_lifecycle.is_shell_closed());
+                        let open_res = match &mut backend {
+                            Backend::Live(live) => Some(live.open_local_message_link(link_opt.as_deref())),
+                            Backend::Fixture(_) => None,
+                        };
+                        match open_res {
+                            Some(Ok(_)) => match open_reader_window(
+                                &mut context,
+                                target,
+                                &mut generation,
+                                &mut backend,
+                                &window,
+                                &root,
+                                &preload,
+                                &proxy,
+                            ) {
+                                Ok(child) => reader = Some(child),
+                                Err(_) => {
+                                    if let Backend::Live(live) = &mut backend {
+                                        live.close_reader();
+                                    }
+                                    if !live_smoke {
+                                        link_notice = open_link_notice_window(
+                                            &mut context,
+                                            target,
+                                            LOCAL_LINK_UNAVAILABLE,
+                                        );
+                                    }
                                 }
+                            },
+                            Some(Err(notice)) => {
                                 if !live_smoke {
-                                    link_notice = open_link_notice_window(
-                                        &mut context,
-                                        target,
-                                        LOCAL_LINK_UNAVAILABLE,
-                                    );
+                                    link_notice =
+                                        open_link_notice_window(&mut context, target, notice);
                                 }
                             }
-                        },
-                        Some(Err(notice)) => {
-                            if !live_smoke {
-                                link_notice =
-                                    open_link_notice_window(&mut context, target, notice);
-                            }
+                            None => {}
                         }
-                        None => {}
+                        if shell_lifecycle.should_exit(child_window_counts(
+                            &reader,
+                            &link_notice,
+                            &receipt,
+                            &compose_windows,
+                            &translate_windows,
+                        )) {
+                            *control = ControlFlow::Exit;
+                        }
                     }
-                } else {
-                    window.set_visible(true);
-                    window.set_minimized(false);
-                    window.set_focus();
-                    let _ = webview.focus();
+                    SecondInstanceAction::ShowMainWindow => {
+                        window.set_visible(true);
+                        window.set_minimized(false);
+                        window.set_focus();
+                        let _ = webview.focus();
+                    }
                 }
             }
             Event::UserEvent(HostEvent::ComposeLoad(id, event)) => {
@@ -1478,7 +1534,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Backend::Live(live) = &mut backend {
                     for (key, batch) in live.drain_all_events() {
                         let target_view = match key {
-                            WindowKey::Main => (!shell_closed).then_some(&webview),
+                            WindowKey::Main => (!shell_lifecycle.is_shell_closed()).then_some(&webview),
                             WindowKey::Reader(_) => reader.as_ref().map(|r| &r.webview),
                             WindowKey::Compose(id) => compose_windows.get(&id).map(|c| &c.webview),
                             WindowKey::Translate(id) => {
@@ -1503,7 +1559,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 reply,
             }) => {
                 let still_open = match source {
-                    Source::Main => !shell_closed,
+                    Source::Main => !shell_lifecycle.is_shell_closed(),
                     Source::Reader(gen_id) => {
                         reader.as_ref().is_some_and(|child| child.generation == gen_id)
                     }
@@ -1526,6 +1582,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &webview,
                     &window,
                     &mut reader,
+                    &link_notice,
                     &mut receipt,
                     &mut receipts,
                     &mut compose,
@@ -1538,14 +1595,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &preload,
                     &proxy,
                     &mut generation,
-                    shell_closed,
+                    shell_lifecycle,
                     &mut result,
                     control,
                 );
             }
             Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
                 let origin = match source {
-                    Source::Main if !shell_closed => Some(Origin::Main),
+                    Source::Main if !shell_lifecycle.is_shell_closed() => Some(Origin::Main),
                     Source::Reader(generation)
                         if reader.as_ref().is_some_and(|child| child.generation == generation) => Some(Origin::Reader),
                     Source::Compose(id) if compose_windows.contains_key(&id) => Some(Origin::Compose(id)),
@@ -1558,7 +1615,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outcome: Result<String, String> = serde_json::from_str(&body)
                             .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
                         if matches!(source, Source::Reader(_)) && outcome.is_ok() {
-                            close_reader(&mut reader, &mut backend);
+                            close_reader(&mut reader, &mut backend, !shell_lifecycle.is_shell_closed());
                             smoke_readers_closed += 1;
                         } else if let Source::Translate(id) = source {
                             if outcome.is_err() {
@@ -1830,7 +1887,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 json!({ "value": live.smoke_clipboard_text() })
                             }
                             ("openMessageLink", Backend::Live(_)) => {
-                                close_reader(&mut reader, &mut backend);
+                                close_reader(&mut reader, &mut backend, !shell_lifecycle.is_shell_closed());
                                 let link = payload["link"].as_str();
                                 let open_res = match &mut backend {
                                     Backend::Live(live) => live.open_local_message_link(link),
@@ -1937,6 +1994,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &webview,
                     &window,
                     &mut reader,
+                    &link_notice,
                     &mut receipt,
                     &mut receipts,
                     &mut compose,
@@ -1949,7 +2007,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &preload,
                     &proxy,
                     &mut generation,
-                    shell_closed,
+                    shell_lifecycle,
                     &mut result,
                     control,
                 );

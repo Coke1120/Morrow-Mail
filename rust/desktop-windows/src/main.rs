@@ -9,6 +9,8 @@ mod receipt;
 #[cfg(any(windows, test))]
 mod single_instance;
 #[cfg(any(windows, test))]
+mod webview_policy;
+#[cfg(any(windows, test))]
 mod webview_profile;
 #[cfg(any(windows, test))]
 mod windows_protocol;
