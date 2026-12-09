@@ -6350,6 +6350,20 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
     assert!(!written.contains("topsecret999"));
     assert!(!written.contains("mmb_v1_secretkey"));
     assert!(!written.contains("sk-live123456789"));
+    let exported_path = exported["value"]["data"]["path"]
+        .as_str()
+        .expect("exported path string");
+    assert!(
+        !exported_path.starts_with(r"\\?\"),
+        "unexpected verbatim prefix in exported path: {exported_path}"
+    );
+    let multiline_redacted = super::redact_debug_credentials(
+        "Authorization: Bearer \n[2026-12-10T01:00:00Z] preserved-line",
+    );
+    assert!(
+        multiline_redacted.contains("[2026-12-10T01:00:00Z] preserved-line"),
+        "Bearer regex must not eat across newline: {multiline_redacted}"
+    );
 
     #[cfg(unix)]
     {
@@ -6371,6 +6385,87 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
             }),
         );
         assert_eq!(sym_res["value"]["success"], false, "{sym_res}");
+
+        let profile_alias = export_dir.path().join("profile-alias");
+        std::os::unix::fs::symlink(live_dir.path(), &profile_alias).unwrap();
+        let via_ancestor_symlink = profile_alias.join("nested").join("leaked-ancestor-sym.txt");
+        let ancestor_res = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": via_ancestor_symlink, "content": "log" }
+            }),
+        );
+        assert_eq!(ancestor_res["value"]["success"], false, "{ancestor_res}");
+        assert!(!sub_dir.join("leaked-ancestor-sym.txt").exists());
+    }
+
+    #[cfg(windows)]
+    {
+        let canon_sub = std::fs::canonicalize(&sub_dir).unwrap();
+        let verbatim_sub = if canon_sub.to_string_lossy().starts_with(r"\\?\") {
+            canon_sub.clone()
+        } else {
+            PathBuf::from(format!(r"\\?\{}", canon_sub.display()))
+        };
+        let verbatim_inside = verbatim_sub.join("leaked-verbatim.txt");
+        let verbatim_res = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": verbatim_inside, "content": "log" }
+            }),
+        );
+        assert_eq!(verbatim_res["value"]["success"], false, "{verbatim_res}");
+        assert!(!sub_dir.join("leaked-verbatim.txt").exists());
+
+        let stripped_sub = super::updater::strip_windows_verbatim(canon_sub);
+        let alt_case_str: String = stripped_sub
+            .to_string_lossy()
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else if ch.is_ascii_uppercase() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        let alt_case_inside = PathBuf::from(alt_case_str).join("leaked-case.txt");
+        let alt_case_res = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": alt_case_inside, "content": "log" }
+            }),
+        );
+        assert_eq!(alt_case_res["value"]["success"], false, "{alt_case_res}");
+        assert!(!sub_dir.join("leaked-case.txt").exists());
+
+        let canon_export_dir = std::fs::canonicalize(export_dir.path()).unwrap();
+        let verbatim_export_dir = if canon_export_dir.to_string_lossy().starts_with(r"\\?\") {
+            canon_export_dir
+        } else {
+            PathBuf::from(format!(r"\\?\{}", canon_export_dir.display()))
+        };
+        let verbatim_outside = verbatim_export_dir.join("verbatim-outside.txt");
+        let verbatim_ok = live_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "host:getDebugLog",
+                "payload": { "action": "export", "targetPath": verbatim_outside, "content": "ok line" }
+            }),
+        );
+        assert_eq!(verbatim_ok["value"]["success"], true, "{verbatim_ok}");
+        let ok_path = verbatim_ok["value"]["data"]["path"]
+            .as_str()
+            .expect("verbatim export path string");
+        assert!(
+            !ok_path.starts_with(r"\\?\"),
+            "returned export path must strip Windows verbatim prefix: {ok_path}"
+        );
     }
 }
 

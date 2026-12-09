@@ -3157,6 +3157,27 @@ fn check_debug_export_single_link(meta: &fs::Metadata) -> Result<(), Value> {
     Ok(())
 }
 
+fn path_within_dir(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if candidate == root || candidate.starts_with(root) {
+            return true;
+        }
+        let cand_stripped = super::updater::strip_windows_verbatim(candidate.to_path_buf());
+        let root_stripped = super::updater::strip_windows_verbatim(root.to_path_buf());
+        if cand_stripped == root_stripped || cand_stripped.starts_with(&root_stripped) {
+            return true;
+        }
+        let cand_lower = PathBuf::from(cand_stripped.to_string_lossy().to_lowercase());
+        let root_lower = PathBuf::from(root_stripped.to_string_lossy().to_lowercase());
+        cand_lower == root_lower || cand_lower.starts_with(&root_lower)
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == root || candidate.starts_with(root)
+    }
+}
+
 fn write_debug_export_atomic(
     profile_dir: &Path,
     target_str: &str,
@@ -3184,15 +3205,12 @@ fn write_debug_export_atomic(
         .ok_or_else(|| error_envelope("invalid", "Invalid export filename."))?;
     let (real_parent, _) = fs_nofollow::inspect_regular_dir(parent)
         .map_err(|err| error_envelope(err.code, err.message))?;
+    let real_parent = super::updater::strip_windows_verbatim(real_parent);
     let canon_profile = super::updater::strip_windows_verbatim(
         fs::canonicalize(profile_dir)
             .map_err(|_| error_envelope("invalid", "Profile directory is unavailable."))?,
     );
-    if real_parent == canon_profile
-        || real_parent.starts_with(&canon_profile)
-        || parent == profile_dir
-        || parent.starts_with(profile_dir)
-    {
+    if path_within_dir(&real_parent, &canon_profile) || path_within_dir(parent, profile_dir) {
         return Err(error_envelope(
             "invalid",
             "Debug log export cannot write inside the Morrow Mail profile folder.",

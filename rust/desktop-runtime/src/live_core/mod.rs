@@ -1552,7 +1552,7 @@ pub(crate) fn resolve_local_link_for_dir(
 
 pub(crate) fn redact_debug_credentials(text: &str) -> String {
     static BEARER_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\bbearer\s+\S+").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i)\bbearer[ \t]+\S+").unwrap());
     static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:sk-[A-Za-z0-9._-]{4,}|mmb_v1_[A-Za-z0-9._=-]+|mmb_[A-Za-z0-9._=-]+|ya29\.[A-Za-z0-9._-]+)")
             .unwrap()

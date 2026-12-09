@@ -1240,7 +1240,7 @@ fn non_reply_folders(conn: &Connection, account_id: &str) -> HashSet<String> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT path FROM folders
          WHERE account_id = ?1
-           AND LOWER(COALESCE(well_known, '')) IN ('sentitems', 'sent', 'drafts', 'deleteditems', 'trash', 'junkemail', 'junk')",
+           AND LOWER(COALESCE(well_known, '')) IN ('sentitems', 'sent', 'drafts', 'deleteditems', 'trash', 'junkemail', 'junk', 'spam')",
     ) else {
         return HashSet::new();
     };
