@@ -22,7 +22,7 @@ function uiFixture(t) {
   const saved=[]; window.morrow={invoke:async(channel,payload)=>{saved.push({channel,payload});return payload},on(){}};
   for(const d of document.querySelectorAll('dialog')) { d.showModal=()=>{d.open=true};d.close=()=>{d.open=false;d.dispatchEvent(new window.Event('close'))}; }
   const ui=renderer({window,document,localStorage:window.localStorage,Event:window.Event,Node:window.Node});
-  ui.run("globalThis.productionRenderList=renderList;renderList=()=>paintMailListColumns($('message-list'));globalThis.sortCalls=[];changeMailListSort=async key=>sortCalls.push(key);paintMailListColumns($('message-list'));wireMailColumnEditor();");
+  ui.run("globalThis.productionRenderList=renderList;renderList=()=>paintMailListColumns($('message-list'));globalThis.sortCalls=[];changeMailListSort=async key=>sortCalls.push(key);paintMailListColumns($('message-list'));wireMailColumns();");
   return {ui,window,document,saved,frames,paintFrame,get:id=>document.getElementById(id)};
 }
 test('column normalization upgrades missing/new columns and rejects unknown/duplicate entries',()=>{
@@ -36,17 +36,20 @@ test('column normalization upgrades missing/new columns and rejects unknown/dupl
   assert.deepEqual(columns.normalizeHidden(['time','time','subject','status']),[]);
   assert.deepEqual(columns.normalizeHidden(['status','sender']),['sender']);
 });
-test('keyboard and dialog movement reorder headers and cells without sorting; reset restores defaults',async t=>{
-  const f=uiFixture(t);const subject=f.document.querySelector('[data-sort-key="subject"] button');
+test('keyboard movement reorders headers and cells without sorting; header menu reset restores defaults',async t=>{
+  const f=uiFixture(t);
+  assert.equal(f.get('mail-columns-open'),null);assert.equal(f.get('mail-columns'),null);
+  const subject=f.document.querySelector('[data-sort-key="subject"] button');
   subject.dispatchEvent(new f.window.KeyboardEvent('keydown',{key:'ArrowLeft',altKey:true,bubbles:true,cancelable:true}));await settle();
   assert.deepEqual(Array.from(f.ui.run('mailColumnOrder()')),['star','date','recipient','subject','sender']);
   assert.equal(f.ui.run('sortCalls.length'),0);
   const row=f.ui.run("messageRow({id:'one',subject:'Hello',from:'a@fixture.invalid',to:['b@fixture.invalid']})");
   assert.deepEqual([...row.querySelector('.row-main').children].slice(0,5).map(n=>n.dataset.mailColumn),['star','date','recipient','subject','sender']);
-  f.get('mail-columns-open').click();f.document.querySelector('[data-column="date"][data-direction="1"]').click();await settle();
-  assert.deepEqual(Array.from(f.ui.run('mailColumnOrder()')),['star','recipient','date','subject','sender']);
-  f.get('mail-columns-reset').click();await settle();assert.deepEqual(Array.from(f.ui.run('mailColumnOrder()')),columns.defaults);
-  assert.equal(f.saved.filter(r=>r.channel==='morrow:configSetMailColumnOrder').length,3);
+  subject.dispatchEvent(new f.window.MouseEvent('contextmenu',{clientX:100,clientY:120,bubbles:true,cancelable:true}));
+  f.get('mail-column-menu').querySelector('[data-column-action="reset"]').click();await settle();
+  assert.deepEqual(Array.from(f.ui.run('mailColumnOrder()')),columns.defaults);
+  assert.equal(f.get('mail-column-menu').hidden,true);
+  assert.equal(f.saved.filter(r=>r.channel==='morrow:configSetMailColumnOrder').length,2);
 });
 test('drag cancellation, foreign drops and Escape do not save or sort; successful drop saves once',async t=>{
   const f=uiFixture(t),source=f.document.querySelector('[data-sort-key="date"] button'),target=f.document.querySelector('[data-sort-key="subject"]');
@@ -99,12 +102,13 @@ test('repainting an unchanged header preserves keyboard focus and pending load c
   const read=f.ui.run('loadMailColumnOrder()');await f.ui.run("changeMailColumnOrder(['subject','sender','date','recipient'])");finish(['date','recipient','sender','subject']);await read;
   assert.deepEqual(Array.from(f.ui.run('mailColumnOrder()')),['star','subject','sender','date','recipient']);
 });
-test('header menu and dialog share visibility without changing sorting or full order; keyboard closes and restores focus',async t=>{
+test('header menu shares visibility, show-all, and reset without changing sorting; keyboard closes and restores focus',async t=>{
   const f=uiFixture(t),subject=f.document.querySelector('[data-sort-key="subject"] button');
   const before=JSON.stringify(f.ui.run('state.listSort'));
   subject.dispatchEvent(new f.window.MouseEvent('contextmenu',{clientX:100,clientY:120,bubbles:true,cancelable:true}));
   const menu=f.get('mail-column-menu');assert.equal(menu.hidden,false);
   assert.equal(menu.getAttribute('role'),'menu');assert.equal(menu.querySelector('[data-column="date"]').getAttribute('aria-checked'),'true');
+  assert.equal(menu.querySelector('[data-column="subject"]').disabled,true);
   menu.querySelector('[data-column="date"]').click();await settle();
   assert.equal(f.document.querySelector('[data-sort-key="date"]').hidden,true);
   assert.equal(menu.querySelector('[data-column="date"]').getAttribute('aria-checked'),'false');
@@ -119,14 +123,14 @@ test('header menu and dialog share visibility without changing sorting or full o
   assert.equal(menu.hidden,true);assert.equal(f.document.activeElement,subject);
   subject.dispatchEvent(new f.window.KeyboardEvent('keydown',{key:'F10',shiftKey:true,bubbles:true,cancelable:true}));assert.equal(menu.hidden,false);
   f.document.dispatchEvent(new f.window.Event('pointerdown',{bubbles:true}));assert.equal(menu.hidden,true);
-  f.get('mail-columns-open').click();const date=f.document.querySelector('[data-visibility="date"]');assert.equal(date.checked,false);date.click();await settle();
-  const time=f.document.querySelector('[data-visibility="star"]');assert.equal(time.checked,false);time.click();await settle();
-  assert.equal(f.document.querySelector('[data-sort-key="star"]').hidden,false);
-  assert.equal(f.document.querySelector('[data-sort-key="date"]').hidden,false);
-  assert.equal(f.document.querySelector('[data-visibility="subject"]').disabled,true);
-  await f.ui.run("changeMailColumnVisibility('sender',false)");f.get('mail-columns-reset').click();await settle();
-  assert.equal(f.document.querySelector('[data-sort-key="sender"]').hidden,true,'reset order keeps hidden choices');
-  f.get('mail-columns-show-all').click();await settle();assert.deepEqual(Array.from(f.ui.run('visibleMailColumns()')),columns.defaults);
+  await f.ui.run("changeMailColumnOrder(['subject','date','recipient','sender'])");
+  subject.dispatchEvent(new f.window.MouseEvent('contextmenu',{clientX:100,clientY:120,bubbles:true,cancelable:true}));
+  menu.querySelector('[data-column-action="reset"]').click();await settle();
+  assert.equal(f.document.querySelector('[data-sort-key="date"]').hidden,true,'reset order keeps hidden choices');
+  assert.deepEqual(Array.from(f.ui.run('mailColumnOrder()')),columns.defaults);
+  subject.dispatchEvent(new f.window.MouseEvent('contextmenu',{clientX:100,clientY:120,bubbles:true,cancelable:true}));
+  menu.querySelector('[data-column-action="show-all"]').click();await settle();
+  assert.deepEqual(Array.from(f.ui.run('visibleMailColumns()')),columns.defaults);
   assert.equal(f.ui.run('sortCalls.length'),0);
 });
 test('subject prefix icons only describe explicit positive flags, with no status column or visibility control',async t=>{
@@ -142,8 +146,8 @@ test('subject prefix icons only describe explicit positive flags, with no status
     for(const icon of cell.querySelectorAll('svg'))assert.equal(icon.getAttribute('aria-hidden'),'true');
   }
   assert.equal(f.document.querySelector('[data-sort-key="status"]'),null);
-  f.get('mail-columns-open').click();
-  assert.equal(f.document.querySelector('[data-visibility="status"]'),null);
+  f.document.querySelector('[data-sort-key="subject"] button').dispatchEvent(new f.window.MouseEvent('contextmenu',{clientX:100,clientY:120,bubbles:true,cancelable:true}));
+  assert.equal(f.get('mail-column-menu').querySelector('[data-column="status"]'),null);
   assert.equal(f.ui.run('sortCalls.length'),0);
 });
 test('a failed visibility save is visible and queued later writes can recover; a late settings read cannot undo visibility edits',async t=>{
@@ -152,7 +156,7 @@ test('a failed visibility save is visible and queued later writes can recover; a
   const read=f.ui.run('loadMailColumnOrder()');await f.ui.run("changeMailColumnVisibility('sender',false)");finish([]);await read;
   assert.equal(f.ui.run("visibleMailColumns().includes('sender')"),false);
   f.window.morrow.invoke=async()=>{throw new Error('synthetic settings failure')};
-  await assert.rejects(f.ui.run("changeMailColumnVisibility('date',false)"));await settle();assert.match(f.get('mail-columns-status').textContent,/Could not save/);
+  await assert.rejects(f.ui.run("changeMailColumnVisibility('date',false)"));await settle();assert.match(f.get('status').textContent,/Could not save/);
   f.window.morrow.invoke=async()=>null;await f.ui.run("changeMailColumnVisibility('date',true)");assert.equal(f.ui.run("visibleMailColumns().includes('date')"),true);
 });
 test('switching aggregate filters fences a late sent page and keeps unread selection',async t=>{
@@ -338,9 +342,9 @@ test('a late width load cannot overwrite local edits and failed saves remain vis
   assert.equal(f.ui.run('state.mailColumnWidths.sender'),250);
   f.window.morrow.invoke=async()=>{throw new Error('Synthetic width save failure')};
   await assert.rejects(f.ui.run("changeMailColumnWidth('sender',260)"));await settle();
-  assert.equal(f.ui.run('state.mailColumnWidths.sender'),260);assert.match(f.get('mail-columns-status').textContent,/Could not save/i);
+  assert.equal(f.ui.run('state.mailColumnWidths.sender'),260);assert.match(f.get('status').textContent,/Could not save/i);
   f.window.morrow.invoke=async()=>null;await f.ui.run("changeMailColumnWidth('sender',270)");
-  assert.equal(f.ui.run('state.mailColumnWidths.sender'),270);assert.doesNotMatch(f.get('mail-columns-status').textContent,/Could not save/i);
+  assert.equal(f.ui.run('state.mailColumnWidths.sender'),270);assert.doesNotMatch(f.get('status').textContent,/Could not save/i);
 });
 
 test('queued width saves retain their own snapshots and stale failures do not replace newer feedback', async t => {
@@ -358,7 +362,7 @@ test('queued width saves retain their own snapshots and stale failures do not re
   rejectFirst(new Error('old synthetic save failure'));await handled;await second;await settle();
   assert.deepEqual(calls,[{sender:210},{sender:290}]);
   assert.equal(f.ui.run('state.mailColumnWidths.sender'),290);
-  assert.doesNotMatch(f.get('mail-columns-status').textContent,/Could not save/i);
+  assert.doesNotMatch(f.get('status').textContent,/Could not save/i);
 });
 
 test('a canceled drag does not hide a delayed keyboard resize save failure', async t => {
@@ -379,7 +383,6 @@ test('a canceled drag does not hide a delayed keyboard resize save failure', asy
   await assert.rejects(f.ui.run('mailColumnWidthSave'));
   assert.equal(widthSaves(f).length, 1);
   assert.equal(f.ui.run('state.mailColumnWidths.subject'), 310);
-  assert.match(f.get('mail-columns-status').textContent, /Could not save column widths/);
   assert.match(f.get('status').textContent, /Could not save column widths/);
 });
 

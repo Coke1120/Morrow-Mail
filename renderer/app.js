@@ -1906,6 +1906,7 @@ let mailColumnDrag = null;
 let mailColumnClickUntil = 0;
 let mailColumnSave = Promise.resolve();
 let mailColumnRevision = 0;
+let mailColumnLayoutScrollUntil = 0;
 const mailColumnLabels = { star: "Star", date: "Date", recipient: "Recipient", sender: "Sender", subject: "Subject", location: "Location" };
 const locationColumnKey = "morrow.mail-location-column";
 let showLocationColumn = false;
@@ -1992,12 +1993,11 @@ function saveMailColumnWidths(key) {
   const value = normalizedMailColumnWidths();
   ++mailColumnWidthRevision;
   const message = mailColumnLabels[key] + " column: " + (Object.hasOwn(value, key) ? value[key] + " pixels." : "automatic width.");
-  if ($("mail-columns-status")) $("mail-columns-status").textContent = message;
+  showStatus(message);
   const save = mailColumnWidthSave.catch(() => {}).then(() => api.invoke("morrow:configSetMailColumnWidths", value));
   mailColumnWidthSave = save;
   save.catch(() => {
     if (save !== mailColumnWidthSave) return;
-    if ($("mail-columns-status")) $("mail-columns-status").textContent = "Could not save column widths. This window keeps your layout; resize again to save it.";
     showStatus("Could not save column widths. Resize again to keep them after restart.", true);
   });
   return save;
@@ -2141,20 +2141,19 @@ function changeMailColumnOrder(order) {
   state.mailColumnOrder = next;
   const revision = ++mailColumnRevision;
   cancelMailColumnDrag();
+  if ($("mail-column-menu") && !$("mail-column-menu").hidden) mailColumnLayoutScrollUntil = Date.now() + 150;
   renderList();
-  paintMailColumnEditor();
   paintMailColumnMenu();
   const message = "Column order: " + next.map(key => mailColumnLabels[key]).join(", ") + ".";
-  $("mail-columns-status").textContent = message;
   showStatus(message);
   mailColumnSave = mailColumnSave.catch(() => {}).then(() => api.invoke("morrow:configSetMailColumnOrder", next));
-  mailColumnSave.catch(() => { if (revision !== mailColumnRevision) return; $("mail-columns-status").textContent = "Could not save the column order. This window keeps your layout; try again to save it."; showStatus("Could not save the column order. Try again to keep it after restart.", true); });
+  mailColumnSave.catch(() => { if (revision !== mailColumnRevision) return; showStatus("Could not save the column order. Try again to keep it after restart.", true); });
   return mailColumnSave;
 }
 function changeMailColumnVisibility(key, show) {
   if (key === "location") {
     showLocationColumn = show;
-    renderList(); paintMailColumnEditor(); paintMailColumnMenu();
+    renderList(); paintMailColumnMenu();
     try { localStorage.setItem(locationColumnKey, String(show)); }
     catch { showStatus("Could not save Location column visibility for the next launch.", true); }
     return Promise.resolve();
@@ -2164,26 +2163,31 @@ function changeMailColumnVisibility(key, show) {
   state.mailHiddenColumns = window.morrowMailColumns.normalizeHidden([...hidden]);
   const revision = ++mailColumnRevision;
   cancelMailColumnDrag();
-  renderList(); paintMailColumnEditor(); paintMailColumnMenu();
+  if ($("mail-column-menu") && !$("mail-column-menu").hidden) mailColumnLayoutScrollUntil = Date.now() + 150;
+  renderList(); paintMailColumnMenu();
   const message = "Visible columns: " + visibleMailColumns().map(key => mailColumnLabels[key]).join(", ") + ".";
-  $("mail-columns-status").textContent = message;
   showStatus(message);
   const value = state.mailHiddenColumns.slice();
   mailColumnSave = mailColumnSave.catch(() => {}).then(() => api.invoke("morrow:configSetMailHiddenColumns", value));
   mailColumnSave.catch(() => {
     if (revision !== mailColumnRevision) return;
-    $("mail-columns-status").textContent = "Could not save column visibility. This window keeps your choice; try again to save it.";
     showStatus("Could not save column visibility. Try again to keep it after restart.", true);
   });
   return mailColumnSave;
 }
 let mailColumnMenuAnchor = null;
+function mailColumnFallbackAnchor() {
+  return document.querySelector('.mail-list-columns [role="columnheader"]:not([hidden]) button:not(:disabled)')
+    || document.querySelector('.mail-list-columns [role="columnheader"]:not([hidden]) button')
+    || $("message-list");
+}
 function closeMailColumnMenu(restoreFocus = false) {
   const menu = $("mail-column-menu");
   if (!menu || menu.hidden) return;
   menu.hidden = true;
   if (restoreFocus) {
-    const anchor = mailColumnMenuAnchor?.isConnected && !mailColumnMenuAnchor.closest("[hidden]") ? mailColumnMenuAnchor : $("mail-columns-open");
+    const anchor = mailColumnMenuAnchor?.isConnected && !mailColumnMenuAnchor.closest("[hidden]")
+      ? mailColumnMenuAnchor : mailColumnFallbackAnchor();
     anchor?.focus();
   }
 }
@@ -2198,7 +2202,7 @@ function paintMailColumnMenu() {
 function openMailColumnMenu(event, anchor) {
   event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag();
   closeOrganizeMenu(); closeMailViewMenu();
-  anchor = anchor || $("mail-columns-open");
+  anchor = anchor || mailColumnFallbackAnchor();
   mailColumnMenuAnchor = anchor;
   let menu = $("mail-column-menu");
   if (!menu) {
@@ -2212,6 +2216,27 @@ function openMailColumnMenu(event, anchor) {
       button.addEventListener("click", () => changeMailColumnVisibility(key, !visibleMailColumns().includes(key)).catch(() => {}));
       menu.append(button);
     }
+    const separator = document.createElement("hr");
+    separator.setAttribute("role", "separator");
+    menu.append(separator);
+    const showAll = document.createElement("button"); showAll.type = "button";
+    showAll.setAttribute("role", "menuitem"); showAll.dataset.columnAction = "show-all";
+    showAll.textContent = "Show all columns";
+    showAll.addEventListener("click", () => {
+      state.mailHiddenColumns = [];
+      if (locationAvailable()) changeMailColumnVisibility("location", true);
+      changeMailColumnVisibility("subject", true).catch(() => {});
+      closeMailColumnMenu(true);
+    });
+    menu.append(showAll);
+    const resetOrder = document.createElement("button"); resetOrder.type = "button";
+    resetOrder.setAttribute("role", "menuitem"); resetOrder.dataset.columnAction = "reset";
+    resetOrder.textContent = "Reset column order";
+    resetOrder.addEventListener("click", () => {
+      changeMailColumnOrder(window.morrowMailColumns.defaults).catch(() => {});
+      closeMailColumnMenu(true);
+    });
+    menu.append(resetOrder);
     menu.addEventListener("keydown", event => {
       event.stopPropagation();
       if (["Escape", "Tab"].includes(event.key)) { event.preventDefault(); closeMailColumnMenu(true); return; }
@@ -2224,7 +2249,7 @@ function openMailColumnMenu(event, anchor) {
     document.body.append(menu);
   }
   paintMailColumnMenu(); menu.hidden = false;
-  const rect = anchor.getBoundingClientRect();
+  const rect = anchor?.getBoundingClientRect?.() || { left: 16, bottom: 16 };
   const keyboard = event.type === "keydown" || (!event.clientX && !event.clientY);
   const bounds = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(keyboard ? rect.left : event.clientX, window.innerWidth - bounds.width - 8)) + "px";
@@ -2270,52 +2295,15 @@ function wireMailColumnHeader(cell, button, key) {
     document.querySelector(`[data-sort-key="${key}"] button`)?.focus();
   });
 }
-function paintMailColumnEditor() {
-  const root = $("mail-columns-order");
-  if (!root || !$("mail-columns").open) return;
-  root.replaceChildren();
-  mailColumnOrder(locationAvailable()).filter(key => key !== "location" || locationAvailable()).forEach((key, index, order) => {
-    const row = document.createElement("li"), label = document.createElement("label"), check = document.createElement("input");
-    check.type = "checkbox"; check.dataset.visibility = key;
-    check.checked = mailColumnShown(key); check.disabled = key === "subject" || (key === "location" && !locationAvailable());
-    check.addEventListener("change", () => {
-      changeMailColumnVisibility(key, check.checked).catch(() => {});
-      root.querySelector(`[data-visibility="${key}"]`)?.focus();
-    });
-    label.append(check, mailColumnLabels[key] + (key === "subject" ? " (always shown)" : "")); row.append(label);
-    for (const direction of [-1, 1]) {
-      const button = document.createElement("button"); button.type = "button"; button.className = "ghost";
-      button.textContent = direction < 0 ? "Move left" : "Move right";
-      button.setAttribute("aria-label", `${button.textContent}: ${mailColumnLabels[key]}`);
-      button.dataset.column = key; button.dataset.direction = direction;
-      button.disabled = index + direction < 0 || index + direction >= order.length;
-      button.addEventListener("click", () => {
-        moveMailColumn(key, direction, true);
-        const candidates = [...root.querySelectorAll("button")].filter(node => node.dataset.column === key && !node.disabled);
-        (candidates.find(node => node.dataset.direction === String(direction)) || candidates[0])?.focus();
-      });
-      row.append(button);
-    }
-    root.append(row);
-  });
-}
-function wireMailColumnEditor() {
-  $("mail-columns-open").addEventListener("click", () => { openDialog("mail-columns"); paintMailColumnEditor(); });
+function wireMailColumns() {
   $("draft-recipients").addEventListener("click", () => {
     const scope = draftRecipientView();
     draftRecipientScope = draftRecipientScope === scope ? "" : scope;
     paintDraftRecipients();
   });
-  $("mail-columns-close").addEventListener("click", () => closeDialog("mail-columns"));
-  $("mail-columns-reset").addEventListener("click", () => changeMailColumnOrder(window.morrowMailColumns.defaults).catch(() => {}));
-  $("mail-columns-show-all").addEventListener("click", () => {
-    state.mailHiddenColumns = [];
-    if (locationAvailable()) changeMailColumnVisibility("location", true);
-    changeMailColumnVisibility("subject", true).catch(() => {});
-  });
   document.addEventListener("pointerdown", event => { if (!event.target.closest?.("#mail-column-menu")) closeMailColumnMenu(); });
   window.addEventListener("resize", () => closeMailColumnMenu(true));
-  $("message-list").addEventListener("scroll", () => closeMailColumnMenu(true));
+  $("message-list").addEventListener("scroll", () => { if (Date.now() >= mailColumnLayoutScrollUntil) closeMailColumnMenu(true); });
   document.addEventListener("keydown", event => { if (event.key === "Escape" && mailColumnDrag) { event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag(); } });
 }
 
@@ -2389,7 +2377,7 @@ function paintMailListColumns(list) {
     }
     const timestampColumn = cell.dataset.sortKey === "date";
     const sortHelp = timestampColumn ? " Sorts by the full date and time, in chronological order." : "";
-    button.title = state.outbox ? "Outbox uses scheduled send order. Use Columns to change the layout." : "Click to sort by " + button.dataset.label.toLowerCase() + "." + sortHelp + " Drag to reorder, or press Alt + Left / Right.";
+    button.title = state.outbox ? "Outbox uses scheduled send order. Right-click a header to change the layout." : "Click to sort by " + button.dataset.label.toLowerCase() + "." + sortHelp + " Drag to reorder, or press Alt + Left / Right.";
     button.setAttribute("aria-label", button.dataset.label + (active ? (ascending ? ", ascending. Sort descending" : ", descending. Sort ascending") : ". Sort " + (timestampColumn ? "descending" : "ascending")) + sortHelp);
   }
   applyMailColumnWidths(list);
@@ -2426,7 +2414,7 @@ function draftRecipientView() {
   return folder ? JSON.stringify([state.accountId, folder.id, effectiveMailViewLayout()]) : "";
 }
 
-function paintDraftRecipients(focusFallback = $("mail-columns-open")) {
+function paintDraftRecipients(focusFallback = $("list-filter")) {
   const button = $("draft-recipients");
   if (!button) return;
   const scope = draftRecipientView();
@@ -33389,7 +33377,7 @@ function wire() {
   if (motion) motion.bindChrome(document);
   wireGoogleOnboarding();
   wireSetupGuide();
-  wireMailColumnEditor();
+  wireMailColumns();
   wireMailView();
   wireSettingsFolds();
   $("pref-brain-refresh").addEventListener("change", saveBrainCadence);
