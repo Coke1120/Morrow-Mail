@@ -400,6 +400,15 @@ pub fn append_morrowj1_record(
         .map_err(|_| fail("journal_write", "Could not flush MORROWJ1 intent frame."))
 }
 
+pub fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
+        [table],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 pub fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
     let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
         return false;
@@ -449,91 +458,80 @@ impl AccountRow {
     }
 }
 
+fn account_select_sql(conn: &Connection) -> String {
+    let has_email = table_has_column(conn, "accounts", "email");
+    let has_transport = table_has_column(conn, "accounts", "mail_transport");
+    let has_display = table_has_column(conn, "accounts", "display_name");
+    let has_send_as = table_has_column(conn, "accounts", "send_as_json");
+    let has_auth_error = table_has_column(conn, "accounts", "auth_error");
+    let has_label = table_has_column(conn, "accounts", "label");
+    let has_created_at = table_has_column(conn, "accounts", "created_at");
+    format!(
+        "SELECT id, {email}, {display}, {send_as}, {auth_error}, {transport}, {label}, {created_at}
+         FROM accounts",
+        email = if has_email {
+            "COALESCE(email, '')"
+        } else {
+            "''"
+        },
+        display = if has_display {
+            "COALESCE(display_name, '')"
+        } else {
+            "''"
+        },
+        send_as = if has_send_as {
+            "COALESCE(send_as_json, '')"
+        } else {
+            "''"
+        },
+        auth_error = if has_auth_error { "auth_error" } else { "NULL" },
+        transport = if has_transport {
+            "COALESCE(mail_transport, 'imap')"
+        } else {
+            "'imap'"
+        },
+        label = if has_label { "label" } else { "NULL" },
+        created_at = if has_created_at {
+            "COALESCE(created_at, 0)"
+        } else {
+            "0"
+        },
+    )
+}
+
+fn map_account_row(row: &Row<'_>) -> rusqlite::Result<AccountRow> {
+    Ok(AccountRow {
+        id: row.get(0)?,
+        email: row.get(1)?,
+        display_name: row.get(2)?,
+        send_as_json: row.get(3)?,
+        auth_error: row.get(4)?,
+        mail_transport: row.get(5)?,
+        label: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
 pub fn get_account(conn: &Connection, account_id: &str) -> Option<AccountRow> {
     if account_id.is_empty() || account_id.len() > 256 {
         return None;
     }
-    let has_transport = table_has_column(conn, "accounts", "mail_transport");
-    let has_display = table_has_column(conn, "accounts", "display_name");
-    let has_send_as = table_has_column(conn, "accounts", "send_as_json");
-    let has_label = table_has_column(conn, "accounts", "label");
-    let sql = format!(
-        "SELECT id, email, {display}, {send_as}, auth_error, {transport}, {label}, created_at
-         FROM accounts WHERE id COLLATE BINARY = ?1",
-        display = if has_display {
-            "COALESCE(display_name, '')"
-        } else {
-            "''"
-        },
-        send_as = if has_send_as {
-            "COALESCE(send_as_json, '')"
-        } else {
-            "''"
-        },
-        transport = if has_transport {
-            "COALESCE(mail_transport, 'imap')"
-        } else {
-            "'imap'"
-        },
-        label = if has_label { "label" } else { "NULL" },
-    );
-    conn.query_row(&sql, [account_id], |row| {
-        Ok(AccountRow {
-            id: row.get(0)?,
-            email: row.get(1)?,
-            display_name: row.get(2)?,
-            send_as_json: row.get(3)?,
-            auth_error: row.get(4)?,
-            mail_transport: row.get(5)?,
-            label: row.get(6)?,
-            created_at: row.get(7)?,
-        })
-    })
-    .optional()
-    .ok()
-    .flatten()
+    let sql = format!("{} WHERE id COLLATE BINARY = ?1", account_select_sql(conn));
+    conn.query_row(&sql, [account_id], map_account_row)
+        .optional()
+        .ok()
+        .flatten()
 }
 
 pub fn list_accounts(conn: &Connection) -> Vec<AccountRow> {
-    let has_transport = table_has_column(conn, "accounts", "mail_transport");
-    let has_display = table_has_column(conn, "accounts", "display_name");
-    let has_send_as = table_has_column(conn, "accounts", "send_as_json");
-    let has_label = table_has_column(conn, "accounts", "label");
     let sql = format!(
-        "SELECT id, email, {display}, {send_as}, auth_error, {transport}, {label}, created_at
-         FROM accounts ORDER BY created_at ASC, id ASC",
-        display = if has_display {
-            "COALESCE(display_name, '')"
-        } else {
-            "''"
-        },
-        send_as = if has_send_as {
-            "COALESCE(send_as_json, '')"
-        } else {
-            "''"
-        },
-        transport = if has_transport {
-            "COALESCE(mail_transport, 'imap')"
-        } else {
-            "'imap'"
-        },
-        label = if has_label { "label" } else { "NULL" },
+        "{} ORDER BY created_at ASC, id ASC",
+        account_select_sql(conn)
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok(AccountRow {
-            id: row.get(0)?,
-            email: row.get(1)?,
-            display_name: row.get(2)?,
-            send_as_json: row.get(3)?,
-            auth_error: row.get(4)?,
-            mail_transport: row.get(5)?,
-            label: row.get(6)?,
-            created_at: row.get(7)?,
-        })
-    }) else {
+    let Ok(rows) = stmt.query_map([], map_account_row) else {
         return Vec::new();
     };
     rows.flatten().collect()

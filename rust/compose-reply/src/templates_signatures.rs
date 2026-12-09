@@ -2,8 +2,8 @@
 
 use crate::identity;
 use crate::storage::{
-    fail, get_account, new_uuid, now_ms, ok, open_mail_rw, open_templates_rw_if_present,
-    profile_dir, random_hex,
+    fail, get_account, new_uuid, now_ms, ok, open_mail_ro_if_present, open_mail_rw,
+    open_templates_rw_if_present, profile_dir, random_hex, table_exists,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -82,6 +82,43 @@ const TEMPLATE_ATTRS: &[&str] = &[
 const MAX_TEMPLATES_PER_ACCOUNT: i64 = 50;
 const MAX_HTML_LEN: usize = 100_000;
 const MAX_DOMAINS: usize = 100;
+
+const MAIL_TEMPLATES_DDL: &str = "
+CREATE TABLE IF NOT EXISTS mail_templates (
+    account_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    html_body TEXT NOT NULL,
+    PRIMARY KEY (account_id, id)
+);";
+
+const SIGNATURES_DDL: &str = "
+CREATE TABLE IF NOT EXISTS signatures (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    body_text TEXT,
+    body_html TEXT,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS signatures_account ON signatures(account_id, created_at);
+CREATE TABLE IF NOT EXISTS signature_domains (
+    account_id TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    signature_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, domain)
+);";
+
+fn ensure_mail_templates_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(MAIL_TEMPLATES_DDL)
+}
+
+fn ensure_signatures_tables(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SIGNATURES_DDL)
+}
 
 /// Rejects active HTML markup, disallowed tags/attributes, unsafe `href`, and
 /// CSS expression/url escapes matching `host/mail/engine.js:5514-5533`.
@@ -255,6 +292,57 @@ fn is_valid_uuid_lower(id: &str) -> bool {
         })
 }
 
+pub fn handle_list_templates(host: &mut dyn SpokeHost, payload: &Value) -> Value {
+    let profile = match profile_dir(host) {
+        Ok(p) => p,
+        Err(err) => return err,
+    };
+    let Some(conn) = (match open_mail_ro_if_present(profile) {
+        Ok(c) => c,
+        Err(err) => return err,
+    }) else {
+        return fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        );
+    };
+    let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
+        return fail(
+            "template_mailbox",
+            "Choose a connected mailbox for templates.",
+        );
+    };
+    if account_id.len() > 256 || get_account(&conn, account_id).is_none() {
+        return fail(
+            "template_mailbox",
+            "Choose a connected mailbox for templates.",
+        );
+    }
+    if !table_exists(&conn, "mail_templates") {
+        return ok(json!([]));
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, subject, html_body FROM mail_templates
+         WHERE account_id COLLATE BINARY = ?1 ORDER BY name COLLATE NOCASE, id",
+    ) else {
+        return fail("mail_db", "Templates query failed.");
+    };
+    let rows = stmt
+        .query_map([account_id], |row| {
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "subject": row.get::<_, String>(2)?,
+                "htmlBody": row.get::<_, String>(3)?,
+            }))
+        })
+        .and_then(|mapped| mapped.collect::<rusqlite::Result<Vec<_>>>());
+    match rows {
+        Ok(items) => ok(json!(items)),
+        Err(_) => fail("mail_db", "Templates query failed."),
+    }
+}
+
 pub fn handle_save_template(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
         Ok(p) => p,
@@ -333,6 +421,8 @@ fn save_template_tx(
     let tx = conn
         .transaction()
         .map_err(|_| fail("template_write", "Could not start template transaction."))?;
+    ensure_mail_templates_table(&tx)
+        .map_err(|_| fail("template_write", "Could not prepare templates table."))?;
     let final_id = if !id.is_empty() {
         let exists: bool = tx
             .query_row(
@@ -424,6 +514,7 @@ pub fn handle_delete_template(host: &mut dyn SpokeHost, payload: &Value) -> Valu
         );
     }
     let deleted = conn.transaction().and_then(|tx| {
+        ensure_mail_templates_table(&tx)?;
         tx.execute(
             "DELETE FROM mail_templates WHERE account_id = ?1 AND id = ?2",
             params![account_id, id],
@@ -439,26 +530,30 @@ pub fn handle_delete_template(host: &mut dyn SpokeHost, payload: &Value) -> Valu
 
 fn sync_templates_snapshot_save(profile: &Path, account_id: &str, saved: &Value) {
     if let Some(conn) = open_templates_rw_if_present(profile) {
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO mail_templates (account_id, id, name, subject, html_body)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                account_id,
-                saved["id"].as_str().unwrap_or(""),
-                saved["name"].as_str().unwrap_or(""),
-                saved["subject"].as_str().unwrap_or(""),
-                saved["htmlBody"].as_str().unwrap_or(""),
-            ],
-        );
+        if ensure_mail_templates_table(&conn).is_ok() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO mail_templates (account_id, id, name, subject, html_body)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    account_id,
+                    saved["id"].as_str().unwrap_or(""),
+                    saved["name"].as_str().unwrap_or(""),
+                    saved["subject"].as_str().unwrap_or(""),
+                    saved["htmlBody"].as_str().unwrap_or(""),
+                ],
+            );
+        }
     }
 }
 
 fn sync_templates_snapshot_delete(profile: &Path, account_id: &str, id: &str) {
     if let Some(conn) = open_templates_rw_if_present(profile) {
-        let _ = conn.execute(
-            "DELETE FROM mail_templates WHERE account_id = ?1 AND id = ?2",
-            params![account_id, id],
-        );
+        if table_exists(&conn, "mail_templates") {
+            let _ = conn.execute(
+                "DELETE FROM mail_templates WHERE account_id = ?1 AND id = ?2",
+                params![account_id, id],
+            );
+        }
     }
 }
 
@@ -507,21 +602,35 @@ fn query_signature_by_id(conn: &Connection, id: &str) -> Option<SignatureRow> {
     .flatten()
 }
 
+fn empty_signatures_pack() -> Value {
+    ok(json!({
+        "signatures": [],
+        "defaultSignatureId": Value::Null,
+        "defaultSignaturePerAccount": {},
+        "signatureByDomainPerAccount": {},
+    }))
+}
+
 pub fn handle_list_signatures(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
         Ok(p) => p,
         Err(err) => return err,
     };
-    let conn = match open_mail_rw(profile) {
+    let Some(conn) = (match open_mail_ro_if_present(profile) {
         Ok(c) => c,
         Err(err) => return err,
+    }) else {
+        return empty_signatures_pack();
     };
     let account_id = payload
         .get("accountId")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let rows: Vec<SignatureRow> = if account_id.is_empty() {
+    let has_signatures = table_exists(&conn, "signatures");
+    let rows: Vec<SignatureRow> = if !has_signatures {
+        Vec::new()
+    } else if account_id.is_empty() {
         conn.prepare(
             "SELECT id, account_id, name, body_text, body_html FROM signatures ORDER BY created_at ASC, id ASC",
         )
@@ -558,31 +667,35 @@ pub fn handle_list_signatures(host: &mut dyn SpokeHost, payload: &Value) -> Valu
     };
 
     let mut per = BTreeMap::<String, String>::new();
-    if let Ok(mut st) = conn.prepare(
-        "SELECT id, account_id FROM signatures WHERE is_default = 1 ORDER BY account_id ASC",
-    ) {
-        if let Ok(mapped) = st.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }) {
-            for (sig_id, acct) in mapped.flatten() {
-                per.insert(acct, sig_id);
+    if has_signatures {
+        if let Ok(mut st) = conn.prepare(
+            "SELECT id, account_id FROM signatures WHERE is_default = 1 ORDER BY account_id ASC",
+        ) {
+            if let Ok(mapped) = st.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (sig_id, acct) in mapped.flatten() {
+                    per.insert(acct, sig_id);
+                }
             }
         }
     }
 
     let mut by_domain = BTreeMap::<String, BTreeMap<String, String>>::new();
-    if let Ok(mut st) = conn.prepare(
-        "SELECT account_id, domain, signature_id FROM signature_domains ORDER BY account_id ASC, domain ASC",
-    ) {
-        if let Ok(mapped) = st.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        }) {
-            for (acct, domain, sig_id) in mapped.flatten() {
-                by_domain.entry(acct).or_default().insert(domain, sig_id);
+    if table_exists(&conn, "signature_domains") {
+        if let Ok(mut st) = conn.prepare(
+            "SELECT account_id, domain, signature_id FROM signature_domains ORDER BY account_id ASC, domain ASC",
+        ) {
+            if let Ok(mapped) = st.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                for (acct, domain, sig_id) in mapped.flatten() {
+                    by_domain.entry(acct).or_default().insert(domain, sig_id);
+                }
             }
         }
     }
@@ -690,6 +803,9 @@ pub fn handle_upsert_signature(host: &mut dyn SpokeHost, payload: &Value) -> Val
         Ok(t) => t,
         Err(_) => return fail("invalid", "Could not start signature transaction."),
     };
+    if ensure_signatures_tables(&tx).is_err() {
+        return fail("invalid", "Could not prepare signatures table.");
+    }
     if existing.is_some() {
         if tx
             .execute(
@@ -817,6 +933,7 @@ pub fn handle_delete_signature(host: &mut dyn SpokeHost, payload: &Value) -> Val
         return fail("not-found", "That signature is gone.");
     }
     let deleted = conn.transaction().and_then(|tx| {
+        ensure_signatures_tables(&tx)?;
         tx.execute(
             "DELETE FROM signature_domains WHERE signature_id = ?1",
             [id],

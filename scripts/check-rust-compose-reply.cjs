@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -226,7 +227,6 @@ function checkB23Ipc(b23Dir) {
   assert.equal(phase3[1].value.success, true);
   assert.equal(phase3[2].value.success, true);
 
-  const crypto = require("node:crypto");
   const inboxBytes = Buffer.from("fixture");
   mailDb.prepare("INSERT INTO blobs (id, filename, mime, data) VALUES ('inbox-blob-1', 'quote.pdf', 'application/pdf', ?)").run(inboxBytes);
   mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, attachments_json, body_complete)
@@ -355,6 +355,74 @@ function checkB23Ipc(b23Dir) {
   mailDb.close();
 }
 
+function checkMissingTemplateSignatureSchema(minimalDir, deleteOnlyDir) {
+  const seedAccountsOnly = (dir) => {
+    const dbPath = path.join(dir, "mail.sqlite");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+      INSERT INTO accounts (id, email) VALUES ('a', '${owner}');
+    `);
+    db.close();
+    return dbPath;
+  };
+
+  const mailDbPath = seedAccountsOnly(minimalDir);
+  const sha256 = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+  const beforeSha = sha256(mailDbPath);
+
+  const readPhase = invokeB23(minimalDir, [
+    { channel: "mail:listTemplates", payload: { accountId: "a" } },
+    { channel: "mail:listSignatures", payload: { accountId: "a" } },
+  ]);
+  assert.equal(readPhase[0].value.success, true);
+  assert.deepEqual(readPhase[0].value.data, []);
+  assert.equal(readPhase[1].value.success, true);
+  assert.deepEqual(readPhase[1].value.data.signatures, []);
+  assert.equal(readPhase[1].value.data.defaultSignatureId, null);
+  assert.equal(sha256(mailDbPath), beforeSha, "Read-only list calls must not mutate mail.sqlite");
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    assert.equal(fs.existsSync(`${mailDbPath}${suffix}`), false);
+  }
+
+  seedAccountsOnly(deleteOnlyDir);
+  const deleteFirst = invokeB23(deleteOnlyDir, [
+    { channel: "mail:deleteTemplate", payload: { accountId: "a", id: "11111111-2222-4333-8444-555555555555" } },
+  ]);
+  assert.equal(deleteFirst[0].value.success, true);
+  assert.equal(deleteFirst[0].value.data, true);
+
+  const writePhase = invokeB23(minimalDir, [
+    { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Welcome", subject: "Greeting", htmlBody: "<p>Hi</p>" } },
+    { channel: "mail:listTemplates", payload: { accountId: "a" } },
+    { channel: "mail:upsertSignature", payload: { accountId: "a", name: "Main", text: "-- Owner", isDefault: true, domains: ["work.invalid"] } },
+    { channel: "mail:listSignatures", payload: { accountId: "a" } },
+  ]);
+  assert.equal(writePhase[0].value.success, true);
+  const tplId = writePhase[0].value.data.id;
+  assert.equal(writePhase[1].value.success, true);
+  assert.equal(writePhase[1].value.data.length, 1);
+  assert.equal(writePhase[1].value.data[0].id, tplId);
+  assert.equal(writePhase[2].value.success, true);
+  const sigId = writePhase[2].value.data.id;
+  assert.equal(writePhase[3].value.success, true);
+  assert.equal(writePhase[3].value.data.defaultSignatureId, sigId);
+  assert.equal(writePhase[3].value.data.signatureByDomainPerAccount.a["work.invalid"], sigId);
+
+  const cleanupPhase = invokeB23(minimalDir, [
+    { channel: "mail:saveTemplate", payload: { accountId: "a", id: tplId, name: "Welcome v2", subject: "Hi", htmlBody: "<p>Updated</p>" } },
+    { channel: "mail:deleteTemplate", payload: { accountId: "a", id: tplId } },
+    { channel: "mail:listTemplates", payload: { accountId: "a" } },
+    { channel: "mail:deleteSignature", payload: { accountId: "a", id: sigId } },
+    { channel: "mail:listSignatures", payload: { accountId: "a" } },
+  ]);
+  assert.equal(cleanupPhase[0].value.success, true);
+  assert.equal(cleanupPhase[1].value.data, true);
+  assert.deepEqual(cleanupPhase[2].value.data, []);
+  assert.equal(cleanupPhase[3].value.data, true);
+  assert.deepEqual(cleanupPhase[4].value.data.signatures, []);
+}
+
 async function main() {
   let directory;
   try {
@@ -374,11 +442,16 @@ async function main() {
     let b23Ran = false;
     if (directory) {
       const b23Dir = path.join(directory, "b23-profile");
+      const minimalDir = path.join(directory, "b23-minimal-schema");
+      const deleteOnlyDir = path.join(directory, "b23-delete-only-schema");
       fs.mkdirSync(b23Dir, { recursive: true });
+      fs.mkdirSync(minimalDir, { recursive: true });
+      fs.mkdirSync(deleteOnlyDir, { recursive: true });
       checkB23Ipc(b23Dir);
+      checkMissingTemplateSignatureSchema(minimalDir, deleteOnlyDir);
       b23Ran = true;
     }
-    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 19 B2-3 IPC channels + MORROWJ1" : ""}).`);
+    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 20 B2-3 IPC channels + MORROWJ1 + minimal-schema" : ""}).`);
   } finally {
     if (directory) fs.rmSync(directory, { recursive: true, force: true });
   }
