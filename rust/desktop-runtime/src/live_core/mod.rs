@@ -6,6 +6,7 @@ pub mod fts_sync;
 pub mod handlers;
 pub mod html;
 pub mod local_archive_read;
+pub(crate) mod mail_schema;
 pub mod recipient_index;
 pub mod updater;
 

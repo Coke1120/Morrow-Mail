@@ -570,7 +570,7 @@ fn is_sharing_violation(err: &io::Error) -> bool {
     }
 }
 
-fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -581,7 +581,7 @@ fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn is_single_link_regular_meta(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_single_link_regular_meta(meta: &fs::Metadata) -> bool {
     if is_reparse_or_symlink_meta(meta) || !meta.is_file() {
         return false;
     }
@@ -816,7 +816,7 @@ fn open_readonly_db_after_sidecar_check(
     .map_err(|(err, _)| err)
 }
 
-fn ensure_live_mail_indexes(conn: &Connection) -> usize {
+pub(crate) fn ensure_live_mail_indexes(conn: &Connection) -> usize {
     let has_account_id = has_column(conn, "messages", "account_id");
     let has_folder_path = has_column(conn, "messages", "folder_path");
     let has_list_sort_ts = has_column(conn, "messages", "list_sort_ts");
@@ -873,11 +873,15 @@ fn ensure_live_mail_indexes(conn: &Connection) -> usize {
 
 pub fn normalize_live_sqlite_dbs(effects: &dyn PlatformEffects, directory: &Path) -> Vec<String> {
     let mut notes = Vec::new();
+    match super::mail_schema::ensure_live_mail_db(effects, directory) {
+        Ok(mail_notes) => notes.extend(mail_notes),
+        Err(err) => notes.push(err),
+    }
     let Ok(canon_dir) = fs::canonicalize(directory) else {
         return notes;
     };
     let canon_dir = super::updater::strip_windows_verbatim(canon_dir);
-    for db_name in [MAIL_DB, TEMPLATES_DB, LOCAL_FOLDERS_DB] {
+    for db_name in [TEMPLATES_DB, LOCAL_FOLDERS_DB] {
         let db_path = directory.join(db_name);
         match fs::symlink_metadata(&db_path) {
             Ok(meta) if is_single_link_regular_meta(&meta) => {}
@@ -911,12 +915,6 @@ pub fn normalize_live_sqlite_dbs(effects: &dyn PlatformEffects, directory: &Path
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         if conn.pragma_update(None, "journal_mode", "DELETE").is_ok() {
             notes.push(format!("normalized {db_name} to DELETE"));
-        }
-        if db_name == MAIL_DB && has_table(&conn, "messages") {
-            let indexed = ensure_live_mail_indexes(&conn);
-            if indexed > 0 {
-                notes.push(format!("ensured {indexed} messages indexes"));
-            }
         }
     }
     notes
@@ -1010,7 +1008,7 @@ pub(crate) fn open_mail_db_rw_with_mode(
     Ok(Some(conn))
 }
 
-fn has_column(db: &Connection, table: &str, column: &str) -> bool {
+pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> bool {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1, 'main') WHERE name = ?2 COLLATE NOCASE)",
         params![table, column],
