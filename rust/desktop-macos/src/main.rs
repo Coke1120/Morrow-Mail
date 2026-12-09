@@ -96,7 +96,22 @@ enum HostRequest {
     },
     SmokeClipboard,
     SmokeExternalUrls,
+    SmokeNotifications,
     SmokeSecretsService,
+    #[serde(rename_all = "camelCase")]
+    NotificationSupport {
+        supported: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    NotificationDeliveryResult {
+        ok: bool,
+        #[serde(default)]
+        unsupported: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    NotificationClicked {
+        id: String,
+    },
 }
 
 fn dispatch_subscription(
@@ -468,10 +483,33 @@ fn serve_loop(
                 BackendRef::Live(live) => json!({ "value": live.smoke_external_urls() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
             },
+            Some(HostRequest::SmokeNotifications) if smoke => match backend {
+                BackendRef::Live(live) => json!({ "value": live.smoke_mail_notifications() }),
+                BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
+            },
             Some(HostRequest::SmokeSecretsService) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.secrets_service() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
             },
+            Some(HostRequest::NotificationSupport { supported }) => {
+                if let BackendRef::Live(live) = backend {
+                    live.set_notifications_supported(supported);
+                }
+                json!({ "value": true })
+            }
+            Some(HostRequest::NotificationDeliveryResult { ok, unsupported }) => {
+                if let BackendRef::Live(live) = backend {
+                    live.record_notification_delivery_result(ok, unsupported);
+                }
+                json!({ "value": true })
+            }
+            Some(HostRequest::NotificationClicked { id }) => {
+                let matched = match backend {
+                    BackendRef::Live(live) => live.activate_notification(&id),
+                    BackendRef::Fixture(_) => false,
+                };
+                json!({ "value": matched })
+            }
             Some(HostRequest::TranslateClosed(id)) => {
                 translate.remove(id);
                 if let BackendRef::Live(live) = backend {

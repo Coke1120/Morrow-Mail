@@ -5,13 +5,16 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use morrow_desktop_runtime::{
     live_core::{
         is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
-        MemorySandboxSecrets, PlatformEffects,
+        MailNotificationRequest, MemorySandboxSecrets, NotificationDelivery, PlatformEffects,
     },
     paths::{
         resolve as resolve_runtime_paths, select_default_user_data_dir, Environment, Platform,
@@ -167,6 +170,111 @@ impl ExternalUrlSink for LiveExternalUrl {
     }
 }
 
+pub trait NotificationSink {
+    fn is_supported(&self) -> bool;
+    fn show(&mut self, request: &MailNotificationRequest) -> Result<NotificationDelivery, String>;
+    fn read_smoke_notifications(&self) -> &[MailNotificationRequest];
+}
+
+#[derive(Default)]
+struct PipeNotificationSink {
+    pipe: Option<Arc<Mutex<Box<dyn io::Write + Send>>>>,
+    supported: AtomicBool,
+}
+
+impl PipeNotificationSink {
+    fn attach_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
+        self.pipe = Some(pipe);
+    }
+
+    fn set_supported(&self, supported: bool) {
+        self.supported.store(supported, Ordering::Relaxed);
+    }
+}
+
+impl NotificationSink for PipeNotificationSink {
+    fn is_supported(&self) -> bool {
+        self.supported.load(Ordering::Relaxed)
+    }
+
+    fn show(&mut self, request: &MailNotificationRequest) -> Result<NotificationDelivery, String> {
+        if !self.is_supported() {
+            return Ok(NotificationDelivery::Unsupported);
+        }
+        let pipe = self
+            .pipe
+            .as_ref()
+            .ok_or_else(|| "Notification host pipe unavailable".to_owned())?;
+        let frame = json!({
+            "hostAction": "showNotification",
+            "id": request.id,
+            "title": request.title,
+            "body": request.body,
+        })
+        .to_string();
+        let mut guard = pipe
+            .lock()
+            .map_err(|_| "Notification host pipe poisoned".to_owned())?;
+        writeln!(guard, "{frame}").map_err(|_| "Failed to write notification frame".to_owned())?;
+        guard
+            .flush()
+            .map_err(|_| "Failed to flush notification frame".to_owned())?;
+        Ok(NotificationDelivery::Dispatched)
+    }
+
+    fn read_smoke_notifications(&self) -> &[MailNotificationRequest] {
+        &[]
+    }
+}
+
+#[derive(Default)]
+struct MemoryNotificationSink {
+    notifications: Vec<MailNotificationRequest>,
+}
+
+impl NotificationSink for MemoryNotificationSink {
+    fn is_supported(&self) -> bool {
+        true
+    }
+
+    fn show(&mut self, request: &MailNotificationRequest) -> Result<NotificationDelivery, String> {
+        self.notifications.push(request.clone());
+        Ok(NotificationDelivery::Recorded)
+    }
+
+    fn read_smoke_notifications(&self) -> &[MailNotificationRequest] {
+        &self.notifications
+    }
+}
+
+enum LiveNotifications {
+    Pipe(PipeNotificationSink),
+    Memory(MemoryNotificationSink),
+}
+
+impl NotificationSink for LiveNotifications {
+    fn is_supported(&self) -> bool {
+        match self {
+            Self::Pipe(sink) => sink.is_supported(),
+            Self::Memory(sink) => sink.is_supported(),
+        }
+    }
+
+    fn show(&mut self, request: &MailNotificationRequest) -> Result<NotificationDelivery, String> {
+        match self {
+            Self::Pipe(sink) => sink.show(request),
+            Self::Memory(sink) => sink.show(request),
+        }
+    }
+
+    fn read_smoke_notifications(&self) -> &[MailNotificationRequest] {
+        match self {
+            Self::Pipe(sink) => sink.read_smoke_notifications(),
+            Self::Memory(sink) => sink.read_smoke_notifications(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProfileMode {
     SandboxedTemp,
@@ -186,6 +294,7 @@ pub struct MacOsEffects {
     profile_mode: ProfileMode,
     clipboard: LiveClipboard,
     external_urls: LiveExternalUrl,
+    notifications: LiveNotifications,
     secrets: MacOsSecrets,
 }
 
@@ -213,6 +322,11 @@ impl MacOsEffects {
             } else {
                 LiveExternalUrl::Pipe(PipeExternalUrlSink::default())
             },
+            notifications: if use_memory {
+                LiveNotifications::Memory(MemoryNotificationSink::default())
+            } else {
+                LiveNotifications::Pipe(PipeNotificationSink::default())
+            },
             secrets: if use_memory {
                 MacOsSecrets::Memory(MemorySandboxSecrets::default())
             } else {
@@ -227,7 +341,16 @@ impl MacOsEffects {
 
     fn attach_host_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
         if let LiveExternalUrl::Pipe(sink) = &mut self.external_urls {
+            sink.attach_pipe(Arc::clone(&pipe));
+        }
+        if let LiveNotifications::Pipe(sink) = &mut self.notifications {
             sink.attach_pipe(pipe);
+        }
+    }
+
+    fn set_notifications_supported(&mut self, supported: bool) {
+        if let LiveNotifications::Pipe(sink) = &self.notifications {
+            sink.set_supported(supported);
         }
     }
 }
@@ -263,6 +386,21 @@ impl PlatformEffects for MacOsEffects {
 
     fn smoke_external_urls(&self) -> &[String] {
         self.external_urls.read_smoke_urls()
+    }
+
+    fn mail_notifications_supported(&self) -> bool {
+        self.notifications.is_supported()
+    }
+
+    fn show_mail_notification(
+        &mut self,
+        request: &MailNotificationRequest,
+    ) -> Result<NotificationDelivery, String> {
+        self.notifications.show(request)
+    }
+
+    fn smoke_mail_notifications(&self) -> &[MailNotificationRequest] {
+        self.notifications.read_smoke_notifications()
     }
 
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
@@ -605,6 +743,26 @@ impl LiveProfile {
         self.core.secrets_service()
     }
 
+    pub fn set_notifications_supported(&self, supported: bool) {
+        self.core
+            .with_effects(|effects| effects.set_notifications_supported(supported));
+    }
+
+    pub fn record_notification_delivery_result(&self, ok: bool, unsupported: bool) {
+        self.core
+            .record_notification_delivery_result(ok, unsupported);
+    }
+
+    pub fn activate_notification(&self, notification_id: &str) -> bool {
+        self.core.activate_notification(notification_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn smoke_mail_notifications(&self) -> Vec<MailNotificationRequest> {
+        self.core
+            .with_effects(|effects| effects.smoke_mail_notifications().to_vec())
+    }
+
     #[cfg(test)]
     pub fn updater_startup_ready(&self) -> bool {
         self.core.updater_startup_ready()
@@ -660,6 +818,15 @@ impl LiveProfile {
     pub fn open_external_url_for_test(&self, url: &str) -> Result<ExternalUrlOutput, String> {
         self.core
             .with_effects(|effects| effects.open_external_url(url))
+    }
+
+    #[cfg(test)]
+    pub fn show_mail_notification_for_test(
+        &self,
+        request: &MailNotificationRequest,
+    ) -> Result<NotificationDelivery, String> {
+        self.core
+            .with_effects(|effects| effects.show_mail_notification(request))
     }
 
     pub fn reply_for_key(&self, key: WindowKey, body: &Value) -> Value {
@@ -1022,5 +1189,77 @@ mod tests {
             &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
         );
         assert_eq!(err_reply["value"]["error"]["code"], "mail_journal");
+    }
+
+    #[test]
+    fn pipe_notification_sink_tracks_support_dispatches_and_updates_delivery_status() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter {
+            tx: mpsc::Sender<String>,
+            pending: Vec<u8>,
+        }
+        impl io::Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    let _ = self.tx.send(String::from_utf8_lossy(&line).into_owned());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let shared_out: Arc<Mutex<Box<dyn io::Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(ChannelWriter {
+                tx,
+                pending: Vec::new(),
+            })));
+        let live = LiveProfile::new_native_pipe_for_test(dir.path().to_path_buf()).unwrap();
+        live.attach_host_pipe(shared_out);
+
+        let initial = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:getNotificationSettings" }),
+        );
+        assert_eq!(initial["value"]["data"]["state"], "unsupported");
+
+        live.set_notifications_supported(true);
+        let ready = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:getNotificationSettings" }),
+        );
+        assert_eq!(ready["value"]["data"]["state"], "ready");
+
+        let delivery = live.show_mail_notification_for_test(&MailNotificationRequest {
+            id: "notif-mac-1".to_owned(),
+            title: "Morrow Mail".to_owned(),
+            body: "New mail received".to_owned(),
+        });
+        assert_eq!(delivery, Ok(NotificationDelivery::Dispatched));
+        let wire: Value = serde_json::from_str(rx.recv().unwrap().trim()).unwrap();
+        assert_eq!(wire["hostAction"], "showNotification");
+        assert_eq!(wire["id"], "notif-mac-1");
+        assert_eq!(wire["title"], "Morrow Mail");
+        assert_eq!(wire["body"], "New mail received");
+
+        live.record_notification_delivery_result(false, false);
+        let failed = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:getNotificationSettings" }),
+        );
+        assert_eq!(failed["value"]["data"]["state"], "failed");
+
+        live.record_notification_delivery_result(true, false);
+        let recovered = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:getNotificationSettings" }),
+        );
+        assert_eq!(recovered["value"]["data"]["state"], "ready");
     }
 }

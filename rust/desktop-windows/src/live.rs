@@ -10,7 +10,8 @@ use morrow_desktop_runtime::{
     live_core::{
         async_ipc::{is_slow_spoke_channel, SpokePool},
         is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, ExternalUrlOutput,
-        LiveCore, MemorySandboxSecrets, PlatformEffects, RecoveryScan,
+        LiveCore, MailNotificationRequest, MemorySandboxSecrets, NotificationDelivery,
+        PlatformEffects, RecoveryScan,
     },
     paths::{
         resolve as resolve_runtime_paths, select_default_user_data_dir, Environment, Platform,
@@ -75,6 +76,34 @@ impl ExternalUrlSink for MemoryExternalUrlSink {
 
     fn smoke_urls(&self) -> &[String] {
         &self.urls
+    }
+}
+
+pub trait NotificationSink {
+    fn is_supported(&self) -> bool;
+    fn show(&mut self, request: &MailNotificationRequest) -> Result<NotificationDelivery, String>;
+    fn smoke_notifications(&self) -> &[MailNotificationRequest] {
+        &[]
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryNotificationSink {
+    notifications: Vec<MailNotificationRequest>,
+}
+
+impl NotificationSink for MemoryNotificationSink {
+    fn is_supported(&self) -> bool {
+        true
+    }
+
+    fn show(&mut self, request: &MailNotificationRequest) -> Result<NotificationDelivery, String> {
+        self.notifications.push(request.clone());
+        Ok(NotificationDelivery::Recorded)
+    }
+
+    fn smoke_notifications(&self) -> &[MailNotificationRequest] {
+        &self.notifications
     }
 }
 
@@ -143,6 +172,7 @@ pub struct WindowsEffects {
     sandboxed_effects: bool,
     clipboard: Box<dyn ClipboardSink + Send>,
     external_urls: Box<dyn ExternalUrlSink + Send>,
+    notifications: Box<dyn NotificationSink + Send>,
     protocol_registrar: Box<dyn ProtocolRegistrar + Send>,
     secrets: WindowsSecrets,
 }
@@ -154,6 +184,7 @@ impl Default for WindowsEffects {
             sandboxed_effects: true,
             clipboard: Box::new(MemoryClipboardSink::default()),
             external_urls: Box::new(MemoryExternalUrlSink::default()),
+            notifications: Box::new(MemoryNotificationSink::default()),
             protocol_registrar: Box::new(NoopProtocolRegistrar),
             secrets: WindowsSecrets::Memory(SandboxSecretStore::default()),
         }
@@ -195,6 +226,7 @@ impl WindowsEffects {
             sandboxed_effects: use_memory,
             clipboard: Box::new(MemoryClipboardSink::default()),
             external_urls: Box::new(MemoryExternalUrlSink::default()),
+            notifications: Box::new(MemoryNotificationSink::default()),
             protocol_registrar: Box::new(NoopProtocolRegistrar),
             secrets,
         })
@@ -324,6 +356,21 @@ impl PlatformEffects for WindowsEffects {
 
     fn ensure_protocol_registered(&mut self) -> Result<(), String> {
         self.protocol_registrar.ensure_registered()
+    }
+
+    fn mail_notifications_supported(&self) -> bool {
+        self.notifications.is_supported()
+    }
+
+    fn show_mail_notification(
+        &mut self,
+        request: &MailNotificationRequest,
+    ) -> Result<NotificationDelivery, String> {
+        self.notifications.show(request)
+    }
+
+    fn smoke_mail_notifications(&self) -> &[MailNotificationRequest] {
+        self.notifications.smoke_notifications()
     }
 }
 
@@ -728,6 +775,32 @@ impl LiveProfile {
     #[cfg(test)]
     pub fn smoke_external_urls(&self) -> Vec<String> {
         self.core.smoke_external_urls()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_notification_sink(&self, sink: Box<dyn NotificationSink + Send>) {
+        self.core
+            .with_effects(|effects| effects.notifications = sink);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn activate_notification(&self, notification_id: &str) -> bool {
+        self.core.activate_notification(notification_id)
+    }
+
+    #[cfg(test)]
+    pub fn smoke_mail_notifications(&self) -> Vec<MailNotificationRequest> {
+        self.core
+            .with_effects(|effects| effects.smoke_mail_notifications().to_vec())
+    }
+
+    #[cfg(test)]
+    pub fn show_mail_notification_for_test(
+        &self,
+        request: &MailNotificationRequest,
+    ) -> Result<NotificationDelivery, String> {
+        self.core
+            .with_effects(|effects| effects.show_mail_notification(request))
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -1381,5 +1454,47 @@ mod tests {
             &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
         );
         assert_eq!(err_reply["value"]["error"]["code"], "mail_journal");
+    }
+
+    #[test]
+    fn notification_sink_supports_memory_recording_and_unsupported_fallback() {
+        struct UnsupportedNotificationSink;
+        impl NotificationSink for UnsupportedNotificationSink {
+            fn is_supported(&self) -> bool {
+                false
+            }
+
+            fn show(
+                &mut self,
+                _request: &MailNotificationRequest,
+            ) -> Result<NotificationDelivery, String> {
+                Ok(NotificationDelivery::Unsupported)
+            }
+        }
+
+        let dir = temp_profile();
+        let live = LiveProfile::new(dir.path().to_path_buf()).unwrap();
+
+        let ready = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:getNotificationSettings" }),
+        );
+        assert_eq!(ready["value"]["data"]["state"], "ready");
+
+        let delivery = live.show_mail_notification_for_test(&MailNotificationRequest {
+            id: "notif-win-1".to_owned(),
+            title: "Morrow Mail".to_owned(),
+            body: "New mail received".to_owned(),
+        });
+        assert_eq!(delivery, Ok(NotificationDelivery::Recorded));
+        assert_eq!(live.smoke_mail_notifications().len(), 1);
+        assert_eq!(live.smoke_mail_notifications()[0].id, "notif-win-1");
+
+        live.set_notification_sink(Box::new(UnsupportedNotificationSink));
+        let unsupported = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:getNotificationSettings" }),
+        );
+        assert_eq!(unsupported["value"]["data"]["state"], "unsupported");
     }
 }
