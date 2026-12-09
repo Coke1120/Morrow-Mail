@@ -29045,14 +29045,20 @@ async function confirmProposal(proposal) {
   try {
     let handledProvider = false;
     if (providerKind === "gmail" || providerKind === "outlook") {
+      let listed = null;
       try {
-        const listed = await call("mail:listProviderFolders", { accountId });
+        listed = await call("mail:listProviderFolders", { accountId });
+      } catch (listErr) {
+        if (!prep?.targetFolderPath) throw listErr;
+      }
+      if (listed) {
         const folders = listed?.api === true && Array.isArray(listed.folders) ? listed.folders : [];
         const match = folders.find((f) =>
           String(f?.name || "").trim().toLowerCase() === wanted
           || String(f?.id || "").trim().toLowerCase() === wanted
         );
         if (match?.id) {
+          handledProvider = true;
           if (providerKind === "gmail" || listed?.provider === "google" || listed?.provider === "gmail") {
             await call("mail:modifyMessageLabels", {
               emailId: messageId,
@@ -29061,7 +29067,6 @@ async function confirmProposal(proposal) {
               removeLabelIds: [],
             });
             filing = { status: "completed", detail: `Labeled “${labelName}”.` };
-            handledProvider = true;
           } else {
             await call("mail:moveProviderMessage", {
               emailId: messageId,
@@ -29069,7 +29074,6 @@ async function confirmProposal(proposal) {
               destinationId: match.id,
             });
             filing = { status: "completed", detail: `Moved to “${labelName}”.` };
-            handledProvider = true;
           }
         } else if (listed?.api === true) {
           filing = {
@@ -29078,8 +29082,6 @@ async function confirmProposal(proposal) {
           };
           handledProvider = true;
         }
-      } catch (providerErr) {
-        if (!prep?.targetFolderPath) throw providerErr;
       }
     }
 
@@ -29112,7 +29114,7 @@ async function confirmProposal(proposal) {
         const pendingRow = pendingRows.find((row) => String(row?.id || "") === messageId) || pendingRows[0] || null;
         if (outcome?.status === "completed") {
           filing = { status: "completed", actionId: outcome.actionId || "", detail: `Moved to “${labelName}”.` };
-        } else if (pendingRow || (outcomes.length === 0 && moveRes?.pending)) {
+        } else if (pendingRow || (outcomes.length === 0 && moveRes?.pending === true)) {
           filing = {
             status: "pending",
             actionId: pendingRow?.actionId || "",

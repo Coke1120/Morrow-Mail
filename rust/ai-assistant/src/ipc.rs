@@ -1506,41 +1506,60 @@ mod tests {
         seed_synthetic_mail_db(dir.path());
         let conn = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
         conn.execute_batch(
-            "CREATE TABLE mail_actions (id TEXT PRIMARY KEY, status TEXT NOT NULL, error_message TEXT);
-             INSERT INTO mail_actions (id, status, error_message) VALUES
-               ('act-done', 'completed', NULL),
-               ('act-sup', 'superseded', NULL);",
+            "CREATE TABLE mail_actions (
+               id TEXT PRIMARY KEY,
+               batch_id TEXT NOT NULL,
+               message_id TEXT NOT NULL,
+               account_id TEXT NOT NULL,
+               generation INTEGER NOT NULL,
+               intent_json TEXT NOT NULL,
+               prior_json TEXT NOT NULL,
+               prior_row_json TEXT,
+               source_json TEXT NOT NULL,
+               phase TEXT NOT NULL,
+               receipt TEXT,
+               error TEXT,
+               undo_op_id TEXT,
+               created_at INTEGER NOT NULL
+             );
+             INSERT INTO mail_actions (id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at) VALUES
+               ('act-done', 'b1', 'm-1', 'acc-1', 1, '{}', '{}', NULL, '{}', 'closed', 'completed', NULL, NULL, 1),
+               ('act-sup', 'b1', 'm-1', 'acc-1', 2, '{}', '{}', NULL, '{}', 'closed', 'superseded', NULL, NULL, 2),
+               ('act-unk', 'b1', 'm-1', 'acc-1', 3, '{}', '{}', NULL, '{}', 'closed', 'unknown', 'Connection lost after UID MOVE; check mailbox.', NULL, 3),
+               ('act-fail', 'b1', 'm-1', 'acc-1', 4, '{}', '{}', NULL, '{}', 'closed', 'failed', 'Mailbox rejected MOVE.', NULL, 4),
+               ('act-acc', 'b1', 'm-1', 'acc-1', 5, '{}', '{}', NULL, '{}', 'accepted', NULL, NULL, NULL, 5),
+               ('act-pub', 'b1', 'm-1', 'acc-1', 6, '{}', '{}', NULL, '{}', 'publishing', 'completed', NULL, NULL, 6),
+               ('act-closed-null', 'b1', 'm-1', 'acc-1', 7, '{}', '{}', NULL, '{}', 'closed', NULL, NULL, NULL, 7);",
         )
         .unwrap();
         drop(conn);
 
+        assert!(crate::mailbox::lookup_mail_action(dir.path(), "act-acc").is_none());
+        assert!(crate::mailbox::lookup_mail_action(dir.path(), "act-pub").is_none());
+        assert!(crate::mailbox::lookup_mail_action(dir.path(), "act-closed-null").is_none());
+
         let mut store = crate::store::AgentStore::load(dir.path());
-        store.proposals = vec![
+        store.proposals = [
+            "p-commit",
+            "p-pending",
+            "p-sup",
+            "p-unk",
+            "p-fail",
+            "p-acc",
+            "p-pub",
+        ]
+        .into_iter()
+        .map(|id| {
             json!({
-                "id": "p-commit",
+                "id": id,
                 "kind": "move",
                 "messageId": "m-1",
                 "accountId": "acc-1",
                 "labelName": "Planning",
                 "status": "pending"
-            }),
-            json!({
-                "id": "p-pending",
-                "kind": "move",
-                "messageId": "m-1",
-                "accountId": "acc-1",
-                "labelName": "Planning",
-                "status": "pending"
-            }),
-            json!({
-                "id": "p-sup",
-                "kind": "move",
-                "messageId": "m-1",
-                "accountId": "acc-1",
-                "labelName": "Planning",
-                "status": "pending"
-            }),
-        ];
+            })
+        })
+        .collect();
         store.save(dir.path()).unwrap();
 
         let mut host = TestHost::new(dir.path());
@@ -1559,50 +1578,84 @@ mod tests {
         assert_eq!(committed["value"]["data"]["accepted"], json!(true));
         assert_eq!(committed["value"]["data"]["pending"], json!(false));
 
-        let queued_done = dispatch(
-            &mut host,
-            "emailBrain:confirmProposal",
-            &json!({
-                "proposalId": "p-pending",
-                "messageId": "m-1",
-                "accountId": "acc-1",
-                "labelName": "Planning",
-                "filing": { "status": "pending", "actionId": "act-done" }
-            }),
-        )
-        .unwrap();
-        assert_eq!(queued_done["value"]["data"]["accepted"], json!(false));
-        assert_eq!(queued_done["value"]["data"]["pending"], json!(true));
+        for (pid, aid) in [
+            ("p-pending", "act-done"),
+            ("p-sup", "act-sup"),
+            ("p-unk", "act-unk"),
+            ("p-fail", "act-fail"),
+            ("p-acc", "act-acc"),
+            ("p-pub", "act-pub"),
+        ] {
+            let queued = dispatch(
+                &mut host,
+                "emailBrain:confirmProposal",
+                &json!({
+                    "proposalId": pid,
+                    "messageId": "m-1",
+                    "accountId": "acc-1",
+                    "labelName": "Planning",
+                    "filing": { "status": "pending", "actionId": aid }
+                }),
+            )
+            .unwrap();
+            assert_eq!(queued["value"]["data"]["accepted"], json!(false), "{pid}");
+            assert_eq!(queued["value"]["data"]["pending"], json!(true), "{pid}");
+        }
 
-        let queued_sup = dispatch(
-            &mut host,
-            "emailBrain:confirmProposal",
-            &json!({
-                "proposalId": "p-sup",
-                "messageId": "m-1",
-                "accountId": "acc-1",
-                "labelName": "Planning",
-                "filing": { "status": "pending", "actionId": "act-sup" }
-            }),
-        )
-        .unwrap();
-        assert_eq!(queued_sup["value"]["data"]["accepted"], json!(false));
-        assert_eq!(queued_sup["value"]["data"]["pending"], json!(true));
-
-        // Loading home reconciles both pending mail_actions: p-pending confirms, p-sup becomes unknown.
+        // Loading home reconciles closed mail_actions while leaving accepted/publishing pending.
         let home = dispatch(&mut host, "nativeAgent:home", &json!({})).unwrap();
         let pending_props = home["value"]["data"]["proposals"].as_array().unwrap();
-        assert_eq!(pending_props.len(), 1);
-        assert_eq!(pending_props[0]["id"], json!("p-sup"));
-        assert_eq!(pending_props[0]["filing"]["status"], json!("unknown"));
+        assert_eq!(pending_props.len(), 5);
+        let by_id = |id: &str| {
+            pending_props
+                .iter()
+                .find(|p| p["id"].as_str() == Some(id))
+                .unwrap()
+        };
+        assert_eq!(by_id("p-sup")["filing"]["status"], json!("unknown"));
+        assert!(by_id("p-sup")["filing"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("superseded"));
+        assert_eq!(by_id("p-unk")["filing"]["status"], json!("unknown"));
+        assert_eq!(
+            by_id("p-unk")["filing"]["error"],
+            json!("Connection lost after UID MOVE; check mailbox.")
+        );
+        assert_eq!(by_id("p-fail")["filing"]["status"], json!("failed"));
+        assert_eq!(
+            by_id("p-fail")["filing"]["error"],
+            json!("Mailbox rejected MOVE.")
+        );
+        assert_eq!(by_id("p-acc")["filing"]["status"], json!("pending"));
+        assert_eq!(by_id("p-pub")["filing"]["status"], json!("pending"));
 
-        // Superseded/unknown proposal refuses silent retry.
-        let retry_sup = dispatch(
+        // Superseded, unknown, and in-progress proposals refuse silent retry; failed may prepare retry.
+        for (pid, expected_pending) in [
+            ("p-sup", false),
+            ("p-unk", false),
+            ("p-acc", true),
+            ("p-pub", true),
+        ] {
+            let retry = dispatch(
+                &mut host,
+                "emailBrain:confirmProposal",
+                &json!({ "proposalId": pid }),
+            )
+            .unwrap();
+            assert_eq!(retry["value"]["data"]["accepted"], json!(false), "{pid}");
+            assert_eq!(
+                retry["value"]["data"]["pending"],
+                json!(expected_pending),
+                "{pid}"
+            );
+        }
+        let retry_fail = dispatch(
             &mut host,
             "emailBrain:confirmProposal",
-            &json!({ "proposalId": "p-sup" }),
+            &json!({ "proposalId": "p-fail", "phase": "prepare" }),
         )
         .unwrap();
-        assert_eq!(retry_sup["value"]["data"]["accepted"], json!(false));
+        assert_eq!(retry_fail["value"]["data"]["accepted"], json!(true));
     }
 }

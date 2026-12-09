@@ -322,21 +322,34 @@ pub fn lookup_mail_action(profile_dir: &Path, action_id: &str) -> Option<(String
         return None;
     }
     let cols = table_cols(&db, "mail_actions");
-    if !cols.contains("id") || !cols.contains("status") {
+    if !cols.contains("id") || !cols.contains("phase") || !cols.contains("receipt") {
         return None;
     }
-    let err_expr = if cols.contains("error_message") {
-        "error_message"
+    let err_expr = if cols.contains("error") {
+        "error"
     } else {
         "NULL"
     };
     let sql = format!(
-        "SELECT COALESCE(status, ''), {err_expr} FROM main.mail_actions WHERE id COLLATE BINARY = ?1"
+        "SELECT COALESCE(phase, ''), receipt, {err_expr} FROM main.mail_actions WHERE id COLLATE BINARY = ?1"
     );
-    db.query_row(&sql, params![id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    })
-    .ok()
+    let (phase, receipt, error) = db
+        .query_row(&sql, params![id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .ok()?;
+    if phase != "closed" {
+        return None;
+    }
+    let receipt = receipt
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty())?;
+    let error = error.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
+    Some((receipt, error))
 }
 
 pub fn move_message_local(

@@ -74,6 +74,18 @@ async function run() {
   assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:moveToFolder,emailBrain:confirmProposal');
   assert.equal(ui.run(`filingCalls[2].p.filing.status`),'completed');
   assert.equal(ui.run(`testProp.status`),'confirmed');
+  ui.run(`globalThis.filingCalls=[];state.accounts=[{id:'g',platform:'gmail',folders:[{id:'Archive',name:'Archive',path:'Archive'}]},{id:'o',platform:'outlook',folders:[{id:'Archive',name:'Archive',path:'Archive'}]},{id:'b',platform:'imap',folders:[{id:'Archive',name:'Archive',path:'Archive'}]}];call=async(ch,p)=>{filingCalls.push({ch,p});if(ch==='emailBrain:confirmProposal'&&p?.phase==='prepare')return{accepted:true,ready:true,accountId:p.proposalId==='p-o'?'o':p.proposalId==='p-empty'?'b':'g',messageId:'source',labelName:'Archive',sourceFolderPath:'INBOX',targetFolderPath:'Archive',proposals:[]};if(ch==='mail:listProviderFolders')return{api:true,provider:p.accountId==='g'?'google':'outlook',folders:[{id:'PROV_ARC',name:'Archive'}]};if(ch==='mail:modifyMessageLabels')throw new Error('Gmail label write failed');if(ch==='mail:moveProviderMessage')throw new Error('Outlook move write timed out');if(ch==='mail:moveToFolder')return{outcomes:[],pending:[]};if(ch==='emailBrain:confirmProposal')return{accepted:false,pending:false,error:p?.filing?.error||'failed',proposals:[]};return{};};`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-g',accountId:'g',messageId:'source',labelName:'Archive',status:'pending'})`),/Gmail label write failed/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:listProviderFolders,mail:modifyMessageLabels,emailBrain:confirmProposal','matched Gmail write error must not fall back to mail:moveToFolder');
+  assert.equal(ui.run(`filingCalls[3].p.filing.status`),'failed');
+  ui.run(`globalThis.filingCalls=[];`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-o',accountId:'o',messageId:'source',labelName:'Archive',status:'pending'})`),/Outlook move write timed out/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:listProviderFolders,mail:moveProviderMessage,emailBrain:confirmProposal','matched Outlook write error must not fall back to mail:moveToFolder');
+  assert.equal(ui.run(`filingCalls[3].p.filing.status`),'unknown');
+  ui.run(`globalThis.filingCalls=[];`);
+  await assert.rejects(ui.run(`confirmProposal({id:'p-empty',accountId:'b',messageId:'source',labelName:'Archive',status:'pending'})`),/did not confirm/);
+  assert.equal(ui.run(`filingCalls.map(r=>r.ch).join(',')`),'emailBrain:confirmProposal,mail:moveToFolder,emailBrain:confirmProposal');
+  assert.equal(ui.run(`filingCalls[2].p.filing.status`),'unknown','empty moveToFolder pending array must not be treated as truthy pending');
   console.log('ux-remainder-ok');
 }
 module.exports={run};

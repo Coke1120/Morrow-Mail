@@ -1536,11 +1536,11 @@ pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
             .get("filing")
             .and_then(|f| f["actionId"].as_str())
             .unwrap_or("");
-        let Some((status, error_msg)) = mailbox::lookup_mail_action(profile_dir, action_id) else {
+        let Some((receipt, error_msg)) = mailbox::lookup_mail_action(profile_dir, action_id) else {
             continue;
         };
         let now = now_iso();
-        match status.as_str() {
+        match receipt.as_str() {
             "completed" => {
                 proposal["status"] = json!("confirmed");
                 proposal["confirmedAt"] = json!(now.clone());
@@ -1551,17 +1551,23 @@ pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
                 }
                 dirty = true;
             }
-            "superseded" => {
+            "unknown" | "superseded" => {
+                let fallback = if receipt == "superseded" {
+                    "A newer mailbox action superseded this move. Check the mailbox before retrying."
+                } else {
+                    "The mailbox outcome could not be confirmed. Check the mailbox before retrying."
+                };
                 proposal["filing"]["status"] = json!("unknown");
-                proposal["filing"]["error"] = json!(error_msg.unwrap_or_else(|| {
-                    "A newer mailbox action superseded this move. Check the mailbox before retrying.".to_owned()
-                }));
+                proposal["filing"]["error"] = json!(error_msg
+                    .map(|msg| clip_str(&msg, 240))
+                    .unwrap_or_else(|| fallback.to_owned()));
                 proposal["filing"]["at"] = json!(now);
                 dirty = true;
             }
             "failed" => {
                 proposal["filing"]["status"] = json!("failed");
                 proposal["filing"]["error"] = json!(error_msg
+                    .map(|msg| clip_str(&msg, 240))
                     .unwrap_or_else(|| "The mailbox did not complete this filing.".to_owned()));
                 proposal["filing"]["at"] = json!(now);
                 dirty = true;
