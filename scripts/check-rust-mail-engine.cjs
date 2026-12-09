@@ -100,6 +100,11 @@ async function main() {
     assert.deepEqual(results[i], exp, `${requests[i].op} fixture ${i + 1}`);
   }
   await sec07LoopbackCase(manifest);
+  const storageTests = spawnCargo([
+    "test", "--locked", "--manifest-path", manifest, "--lib", "storage::tests",
+  ], { encoding: "utf8" });
+  if (storageTests.error) throw storageTests.error;
+  assert.equal(storageTests.status, 0, storageTests.stderr || storageTests.stdout);
   const ipcTests = spawnCargo([
     "test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests",
   ], { encoding: "utf8" });

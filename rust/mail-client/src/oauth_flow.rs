@@ -1,10 +1,10 @@
 use crate::redacted_diag::{RedactedError, SafeErrorCode, SafeOp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 pub const EXPIRY_MARGIN_MS: i64 = 60_000;
@@ -593,6 +593,23 @@ pub fn classify_token_error(status: u16, json: &Value) -> RedactedError {
 #[derive(Debug, Default)]
 pub struct ImapLoginRetry {
     retried: bool,
+}
+
+type OAuthRefreshLockMap = Mutex<HashMap<(String, String), Arc<Mutex<()>>>>;
+
+static OAUTH_REFRESH_LOCKS: LazyLock<OAuthRefreshLockMap> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Returns a process-wide single-flight mutex for refreshing `(account_id, secret_key)`.
+/// Callers must re-read the Keychain grant after locking to avoid rotating a refresh token twice.
+pub fn acquire_oauth_refresh_lock(account_id: &str, secret_key: &str) -> Arc<Mutex<()>> {
+    let mut map = OAUTH_REFRESH_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        map.entry((account_id.to_owned(), secret_key.to_owned()))
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 impl ImapLoginRetry {

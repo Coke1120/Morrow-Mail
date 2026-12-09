@@ -834,6 +834,89 @@ pub fn upsert_account_and_folders(
     Ok(detached_drafts)
 }
 
+/// Reconciles the local `folders` table for an IMAP account against a live `LIST "" "*"`
+/// response, preserving cached `unread`/`total`/`uid_validity`/`synced_at`/`uid_cursor`
+/// on surviving folders while adding new folders and pruning deleted ones.
+pub fn reconcile_imap_folder_list(
+    db: &mut Connection,
+    account_id: &str,
+    delimiter: &str,
+    folders: &[FolderSpec],
+) -> Result<(), Value> {
+    if folders.is_empty() || !table_exists(db, "folders") {
+        return Ok(());
+    }
+    let mut deduped: Vec<&FolderSpec> = Vec::with_capacity(folders.len());
+    let mut server_paths: HashSet<&str> = HashSet::with_capacity(folders.len());
+    for spec in folders {
+        if !spec.0.is_empty() && server_paths.insert(spec.0.as_str()) {
+            deduped.push(spec);
+        }
+    }
+    if deduped.is_empty() {
+        return Ok(());
+    }
+    let acols = table_columns(db, "accounts");
+    let fcols = table_columns(db, "folders");
+    let tx = db.transaction().map_err(|_| {
+        fail(
+            "storage",
+            "Could not start folder reconciliation transaction.",
+        )
+    })?;
+    if !delimiter.is_empty() && acols.contains("delimiter") {
+        let _ = tx.execute(
+            "UPDATE accounts SET delimiter = ?1 WHERE id = ?2",
+            params![delimiter, account_id],
+        );
+    }
+    let existing_paths: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT path FROM folders WHERE account_id = ?1")
+            .map_err(|_| fail("storage", "Could not inspect existing folders."))?;
+        let rows: Vec<String> = stmt
+            .query_map([account_id], |r| r.get(0))
+            .map_err(|_| fail("storage", "Could not inspect existing folders."))?
+            .filter_map(Result::ok)
+            .collect();
+        rows
+    };
+    let existing_set: HashSet<String> = existing_paths.iter().cloned().collect();
+    for path in &existing_paths {
+        if !server_paths.contains(path.as_str()) {
+            let _ = tx.execute(
+                "DELETE FROM folders WHERE account_id = ?1 AND path = ?2",
+                params![account_id, path],
+            );
+        }
+    }
+    for (path, name, well_known, provider_id) in deduped {
+        if existing_set.contains(path.as_str()) {
+            let _ = tx.execute(
+                "UPDATE folders SET name = ?1, well_known = ?2 WHERE account_id = ?3 AND path = ?4",
+                params![name, well_known, account_id, path],
+            );
+        } else if fcols.contains("provider_id") {
+            tx.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![account_id, path, name, well_known, provider_id],
+            )
+            .map_err(|_| fail("storage", "Could not save reconciled folder."))?;
+        } else {
+            tx.execute(
+                "INSERT INTO folders (account_id, path, name, well_known)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![account_id, path, name, well_known],
+            )
+            .map_err(|_| fail("storage", "Could not save reconciled folder."))?;
+        }
+    }
+    tx.commit()
+        .map_err(|_| fail("storage", "Could not commit folder reconciliation."))?;
+    Ok(())
+}
+
 pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
     let mut blockers = 0i64;
     if table_exists(db, "mail_actions") {
@@ -1075,14 +1158,12 @@ pub fn list_from_cache(
             if let (Some(ref mut lstmt), Some(gid)) =
                 (&mut label_stmt, gid_opt.filter(|s| !s.is_empty()))
             {
-                if let Ok(Some(raw)) = lstmt
+                if let Ok(Some(Some(raw_str))) = lstmt
                     .query_row(params![account_id, gid], |r| r.get::<_, Option<String>>(0))
                     .optional()
                 {
-                    if let Some(raw_str) = raw {
-                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_str) {
-                            item["labelIds"] = Value::Array(arr);
-                        }
+                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_str) {
+                        item["labelIds"] = Value::Array(arr);
                     }
                 }
             }
@@ -1882,10 +1963,17 @@ pub struct SentMessageLocal<'a> {
     pub account_id: &'a str,
     pub rfc_message_id: &'a str,
     pub from_addr: &'a str,
+    pub from_display_name: &'a str,
     pub to_list: &'a [String],
+    pub cc_list: &'a [String],
+    pub bcc_list: &'a [String],
+    pub in_reply_to: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
     pub subject: &'a str,
     pub html_body: &'a str,
     pub text_body: &'a str,
+    pub has_attachments: bool,
+    pub attachments_json: &'a str,
     pub gmail_id: Option<&'a str>,
 }
 
@@ -1907,36 +1995,102 @@ pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -
     let now = now_ms();
     let date_iso = now_iso_utc(now);
     let to_json = serde_json::to_string(info.to_list).unwrap_or_else(|_| "[]".into());
-    let snippet: String = info.text_body.chars().take(160).collect();
+    let cc_json = serde_json::to_string(info.cc_list).unwrap_or_else(|_| "[]".into());
+    let bcc_json = serde_json::to_string(info.bcc_list).unwrap_or_else(|_| "[]".into());
+    let from_full = if info.from_display_name.is_empty() {
+        info.from_addr.to_owned()
+    } else {
+        format!("{} <{}>", info.from_display_name, info.from_addr)
+    };
+    let effective_thread = info
+        .thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&email_id);
+    let snippet_src = if info.text_body.trim().is_empty() {
+        info.html_body
+    } else {
+        info.text_body
+    };
+    let snippet: String = snippet_src.chars().take(160).collect();
+    let stored_text = if info.text_body.is_empty() {
+        info.html_body
+    } else {
+        info.text_body
+    };
     let msg = SyncedMessage {
         id: &email_id,
         account_id: info.account_id,
         folder_path: &sent_path,
         uid: 0,
         uid_validity: 0,
-        thread_id: &email_id,
+        thread_id: effective_thread,
         rfc_message_id: Some(info.rfc_message_id),
         subject: info.subject,
         snippet: &snippet,
-        from_addr: info.from_addr,
+        from_addr: &from_full,
         from_address: info.from_addr,
-        from_display_name: "",
+        from_display_name: info.from_display_name,
         to_json: &to_json,
         date_iso: &date_iso,
         list_sort_ts: now,
         unread: false,
-        text_body: Some(if info.text_body.is_empty() {
-            info.html_body
-        } else {
-            info.text_body
-        }),
+        text_body: Some(stored_text),
         gmail_id: info.gmail_id,
     };
-    if upsert_synced_message(db, &msg).is_ok() {
-        Some(email_id)
-    } else {
-        None
+    if upsert_synced_message(db, &msg).is_err() {
+        return None;
     }
+    let mcols = table_columns(db, "messages");
+    if mcols.contains("html_body") {
+        let html_val = (!info.html_body.is_empty()).then_some(info.html_body);
+        let _ = db.execute(
+            "UPDATE messages SET html_body = ?1 WHERE id = ?2",
+            params![html_val, email_id],
+        );
+    }
+    if mcols.contains("has_attachments") {
+        let _ = db.execute(
+            "UPDATE messages SET has_attachments = ?1 WHERE id = ?2",
+            params![i64::from(info.has_attachments), email_id],
+        );
+    }
+    if mcols.contains("attachments_json") {
+        let att_json = if info.attachments_json.is_empty() {
+            "[]"
+        } else {
+            info.attachments_json
+        };
+        let _ = db.execute(
+            "UPDATE messages SET attachments_json = ?1 WHERE id = ?2",
+            params![att_json, email_id],
+        );
+    }
+    if mcols.contains("cc_json") {
+        let _ = db.execute(
+            "UPDATE messages SET cc_json = ?1 WHERE id = ?2",
+            params![cc_json, email_id],
+        );
+    }
+    if mcols.contains("bcc_json") {
+        let _ = db.execute(
+            "UPDATE messages SET bcc_json = ?1 WHERE id = ?2",
+            params![bcc_json, email_id],
+        );
+    }
+    if mcols.contains("in_reply_to") && info.in_reply_to.is_some() {
+        let _ = db.execute(
+            "UPDATE messages SET in_reply_to = ?1 WHERE id = ?2",
+            params![info.in_reply_to, email_id],
+        );
+    }
+    if mcols.contains("has_body") {
+        let _ = db.execute(
+            "UPDATE messages SET has_body = 1 WHERE id = ?1",
+            [&email_id],
+        );
+    }
+    Some(email_id)
 }
 
 #[cfg(test)]
