@@ -492,9 +492,9 @@ fn account_select_sql(conn: &Connection) -> String {
         },
         label = if has_label { "label" } else { "NULL" },
         created_at = if has_created_at {
-            "COALESCE(created_at, 0)"
+            "COALESCE(created_at, 0) AS created_at"
         } else {
-            "0"
+            "0 AS created_at"
         },
     )
 }

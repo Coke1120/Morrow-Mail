@@ -1086,6 +1086,7 @@ mod tests {
 
         // Verify exact legacy Electron columns and index exist.
         let conn = Connection::open(&mail_path).unwrap();
+        assert_eq!(crate::storage::list_accounts(&conn).len(), 1);
         let col_names = |table: &str| -> Vec<String> {
             let mut st = conn
                 .prepare(&format!("PRAGMA table_info({table})"))
