@@ -384,10 +384,15 @@ mod tests {
                         "200 OK",
                         json!({ "id": "g1", "labelIds": ["STARRED"] }),
                     ));
-                } else if req_line.starts_with("POST /messages/move ") {
+                } else if req_line.starts_with("GET /messages?") {
                     let _ = stream.write_all(&reply_json(
                         "200 OK",
-                        json!({ "id": "m2", "destinationId": "Archive" }),
+                        json!({ "value": [{ "id": "graph-m2", "parentFolderId": "Inbox" }] }),
+                    ));
+                } else if req_line.starts_with("POST /messages/graph-m2/move ") {
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "graph-m2", "parentFolderId": "Archive" }),
                     ));
                 } else {
                     let _ = stream.write_all(&reply_json(
@@ -412,7 +417,7 @@ mod tests {
         })
         .to_string();
         host.secrets.insert("src".into(), secret.clone());
-        host.secrets.insert("dst".into(), secret);
+        host.secrets.insert("dst:bundle".into(), secret);
 
         // 1. Move before verified Copy must be rejected without touching source or network.
         let m_rev = dispatch(
@@ -502,7 +507,7 @@ mod tests {
         let secret =
             json!({ "accessToken": "tok", "apiBaseUrl": "http://127.0.0.1:9" }).to_string();
         host.secrets.insert("src".into(), secret.clone());
-        host.secrets.insert("dst".into(), secret);
+        host.secrets.insert("dst:bundle".into(), secret);
 
         // Simulate crashed in-flight Copy row in copy-recovery.sqlite ("unverified").
         let copy_db = Connection::open(host.dir.join("copy-recovery.sqlite")).unwrap();
@@ -568,7 +573,7 @@ mod tests {
             json!({ "accessToken": "tok", "apiBaseUrl": format!("http://127.0.0.1:{port}") })
                 .to_string();
         host.secrets.insert("src".into(), secret.clone());
-        host.secrets.insert("dst".into(), secret);
+        host.secrets.insert("dst:bundle".into(), secret);
         let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
         conn.execute_batch(
             "INSERT INTO folders (account_id, path, name, well_known) VALUES ('src', 'Archive', 'Archive', '');
@@ -1310,7 +1315,8 @@ mod tests {
             "UNREAD".into(),
         ]));
         let src_labels_srv = src_labels.clone();
-        let imported_raw: Arc<Mutex<Option<(String, Vec<String>)>>> = Arc::new(Mutex::new(None));
+        type ImportedRawState = Option<(String, Vec<String>)>;
+        let imported_raw: Arc<Mutex<ImportedRawState>> = Arc::new(Mutex::new(None));
         let imp_srv = imported_raw.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1601,7 +1607,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let stored_raw: Arc<Mutex<Option<(Vec<u8>, String)>>> = Arc::new(Mutex::new(None));
+        type StoredRawImap = Option<(Vec<u8>, String)>;
+        let stored_raw: Arc<Mutex<StoredRawImap>> = Arc::new(Mutex::new(None));
         let log_c = log.clone();
         let raw_c = stored_raw.clone();
 
@@ -1764,6 +1771,25 @@ mod tests {
         assert_eq!(move_res["value"]["data"]["status"], "moved", "{move_res}");
         assert_eq!(move_res["value"]["data"]["sourceRemoved"], true);
         assert_eq!(move_res["value"]["data"]["sourceTrashed"], true);
+
+        let verify_conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (moved_folder, moved_uid, moved_uv): (String, i64, i64) = verify_conn
+            .query_row(
+                "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'im-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(moved_folder, "Trash");
+        assert_eq!(
+            moved_uid, 0,
+            "Z1-11: uid must be zeroed after IMAP move to Trash"
+        );
+        assert_eq!(
+            moved_uv, 0,
+            "Z1-11: uid_validity must be zeroed after IMAP move to Trash"
+        );
+        drop(verify_conn);
 
         let src_cmds = src_log.lock().unwrap();
         assert!(src_cmds.iter().any(|c| c.contains("UID MOVE 10 \"Trash\"")));
@@ -1956,6 +1982,25 @@ mod tests {
         assert_eq!(move_res["value"]["data"]["status"], "moved", "{move_res}");
         assert_eq!(move_res["value"]["data"]["sourceRemoved"], true);
         assert_eq!(move_res["value"]["data"]["sourceTrashed"], true);
+
+        let verify_conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (moved_folder, moved_uid, moved_uv): (String, i64, i64) = verify_conn
+            .query_row(
+                "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'tm-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(moved_folder, "Trash");
+        assert_eq!(
+            moved_uid, 0,
+            "Z1-11: uid must be zeroed after IMAP move to Trash"
+        );
+        assert_eq!(
+            moved_uv, 0,
+            "Z1-11: uid_validity must be zeroed after IMAP move to Trash"
+        );
+        drop(verify_conn);
 
         assert!(transport
             .seen_tls_hosts
@@ -2226,5 +2271,335 @@ mod tests {
         .unwrap();
         assert_eq!(move_res["value"]["success"], false, "{move_res}");
         assert_eq!(move_called.load(Ordering::SeqCst), 0);
+    }
+
+    type GraphLoopbackHandle = (u16, Arc<Mutex<Vec<RecordedReq>>>, Arc<Mutex<Vec<Value>>>);
+
+    fn spawn_graph_crud_loopback() -> GraphLoopbackHandle {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests: Arc<Mutex<Vec<RecordedReq>>> = Arc::new(Mutex::new(Vec::new()));
+        let lookup_results: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![
+            json!({ "id": "graph-msg-1", "parentFolderId": "graph-inbox" }),
+        ]));
+        let reqs_c = requests.clone();
+        let lookup_c = lookup_results.clone();
+        let seq = Arc::new(AtomicUsize::new(1));
+
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some((method, path, body_bytes)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let body_val: Value = if body_bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
+                };
+                reqs_c.lock().unwrap().push(RecordedReq {
+                    method: method.clone(),
+                    path: path.clone(),
+                    body: body_val.clone(),
+                });
+
+                let reply_json = |code: &str, body: Value| -> Vec<u8> {
+                    let s = body.to_string();
+                    format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        s.len(),
+                        s
+                    )
+                    .into_bytes()
+                };
+
+                if method == "GET" && path == "/v1.0/me/mailFolders" {
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({
+                            "value": [
+                                { "id": "graph-inbox", "displayName": "Inbox", "wellKnownName": "inbox" },
+                                { "id": "graph-proj", "displayName": "Projects" },
+                                { "id": "graph-arch", "displayName": "Archive", "wellKnownName": "archive" }
+                            ]
+                        }),
+                    ));
+                } else if method == "POST" && path == "/v1.0/me/mailFolders" {
+                    match body_val.get("displayName").and_then(Value::as_str) {
+                        Some(name) if body_val.get("name").is_none() => {
+                            let id = format!("graph-new-{}", seq.fetch_add(1, Ordering::SeqCst));
+                            let _ = stream.write_all(&reply_json(
+                                "201 Created",
+                                json!({ "id": id, "displayName": name }),
+                            ));
+                        }
+                        _ => {
+                            let _ = stream.write_all(&reply_json(
+                                "400 Bad Request",
+                                json!({ "error": { "code": "ErrorInvalidRequest", "message": "displayName required" } }),
+                            ));
+                        }
+                    }
+                } else if method == "POST" && path == "/v1.0/me/mailFolders/graph-proj/childFolders"
+                {
+                    match body_val.get("displayName").and_then(Value::as_str) {
+                        Some(name)
+                            if body_val.get("name").is_none()
+                                && body_val.get("parentId").is_none() =>
+                        {
+                            let id = format!("graph-child-{}", seq.fetch_add(1, Ordering::SeqCst));
+                            let _ = stream.write_all(&reply_json(
+                                "201 Created",
+                                json!({ "id": id, "displayName": name, "parentFolderId": "graph-proj" }),
+                            ));
+                        }
+                        _ => {
+                            let _ = stream.write_all(&reply_json(
+                                "400 Bad Request",
+                                json!({ "error": { "code": "ErrorInvalidRequest", "message": "childFolders expects displayName only" } }),
+                            ));
+                        }
+                    }
+                } else if method == "PATCH" && path == "/v1.0/me/mailFolders/graph-proj" {
+                    match body_val.get("displayName").and_then(Value::as_str) {
+                        Some(name) if body_val.get("name").is_none() => {
+                            let _ = stream.write_all(&reply_json(
+                                "200 OK",
+                                json!({ "id": "graph-proj", "displayName": name }),
+                            ));
+                        }
+                        _ => {
+                            let _ = stream.write_all(&reply_json(
+                                "400 Bad Request",
+                                json!({ "error": { "code": "ErrorInvalidRequest", "message": "displayName required" } }),
+                            ));
+                        }
+                    }
+                } else if method == "POST" && path == "/v1.0/me/mailFolders/graph-proj/move" {
+                    let dest = body_val["destinationId"].as_str().unwrap_or("");
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "graph-proj", "displayName": "ActiveProjects", "parentFolderId": dest }),
+                    ));
+                } else if method == "GET" && path.starts_with("/v1.0/me/messages?") {
+                    let vals = lookup_c.lock().unwrap().clone();
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "value": vals })));
+                } else if method == "POST" && path == "/v1.0/me/messages/graph-msg-1/move" {
+                    let dest = body_val["destinationId"].as_str().unwrap_or("");
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "graph-msg-moved-1", "parentFolderId": dest }),
+                    ));
+                } else {
+                    let _ = stream.write_all(&reply_json(
+                        "404 Not Found",
+                        json!({ "error": "unexpected graph request", "method": method, "path": path }),
+                    ));
+                }
+            }
+        });
+        (port, requests, lookup_results)
+    }
+
+    #[test]
+    fn graph_default_v1_me_endpoints_display_name_token_isolation_and_message_move_zeroes_uid() {
+        let _lock = LOOPBACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (port, reqs, lookup_results) = spawn_graph_crud_loopback();
+        let _env = EnvGuard::set(&json!({ "graphPort": port }).to_string());
+
+        let mut host = TestHost::new("graph-z1-05");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN unread INTEGER DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER DEFAULT 0;
+             INSERT INTO accounts (id, email, profile, auth_kind, delimiter, mail_transport)
+               VALUES ('ms-1', 'user@outlook.com', 'outlook', 'oauth2', '/', 'imap');
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total)
+               VALUES ('ms-1', 'INBOX', 'Inbox', 'inbox', 'graph-inbox', 1, 1),
+                      ('ms-1', 'Projects', 'Projects', '', 'graph-proj', 0, 0),
+                      ('ms-1', 'Archive', 'Archive', 'archive', 'graph-arch', 0, 0);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, unread, starred)
+               VALUES ('ms-m1', 'ms-1', 'INBOX', 42, 777, '<o''malley@example.invalid>', 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Primary IMAP/SMTP token (key = "ms-1") must NEVER be accepted for Microsoft Graph.
+        host.secrets.insert(
+            "ms-1".into(),
+            json!({ "accessToken": "imap-primary-tok" }).to_string(),
+        );
+        let list_no_grant = dispatch(
+            &mut host,
+            "mail:listProviderFolders",
+            &json!({ "accountId": "ms-1" }),
+        )
+        .unwrap();
+        assert_eq!(list_no_grant["value"]["data"]["api"], false);
+        assert_eq!(list_no_grant["value"]["data"]["reason"], "oauth_missing");
+
+        let move_no_grant = dispatch(
+            &mut host,
+            "mail:moveProviderMessage",
+            &json!({ "accountId": "ms-1", "emailId": "ms-m1", "destinationId": "graph-arch" }),
+        )
+        .unwrap();
+        assert_eq!(move_no_grant["value"]["success"], false);
+        assert_eq!(move_no_grant["value"]["error"]["code"], "oauth_missing");
+        assert!(
+            reqs.lock().unwrap().is_empty(),
+            "Primary IMAP secret must never hit Graph endpoints"
+        );
+
+        // 2. Grant :bundle token -> list, create root, create child, rename all hit /v1.0/me with displayName.
+        host.secrets.insert(
+            "ms-1:bundle".into(),
+            json!({ "accessToken": "graph-bundle-tok" }).to_string(),
+        );
+
+        let listed = dispatch(
+            &mut host,
+            "mail:listProviderFolders",
+            &json!({ "accountId": "ms-1" }),
+        )
+        .unwrap();
+        assert_eq!(listed["value"]["success"], true, "{listed}");
+        assert_eq!(listed["value"]["data"]["api"], true);
+        let proj_item = listed["value"]["data"]["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "graph-proj")
+            .unwrap();
+        assert_eq!(proj_item["name"], "Projects");
+        assert_eq!(proj_item["editable"], true);
+
+        let created_root = dispatch(
+            &mut host,
+            "mail:createProviderFolder",
+            &json!({ "accountId": "ms-1", "name": "Clients", "parentId": "" }),
+        )
+        .unwrap();
+        assert_eq!(created_root["value"]["success"], true, "{created_root}");
+
+        let created_child = dispatch(
+            &mut host,
+            "mail:createProviderFolder",
+            &json!({ "accountId": "ms-1", "name": "VIP", "parentId": "graph-proj" }),
+        )
+        .unwrap();
+        assert_eq!(created_child["value"]["success"], true, "{created_child}");
+
+        let renamed = dispatch(
+            &mut host,
+            "mail:renameProviderFolder",
+            &json!({ "accountId": "ms-1", "folderId": "Projects", "name": "ActiveProjects" }),
+        )
+        .unwrap();
+        assert_eq!(renamed["value"]["success"], true, "{renamed}");
+
+        let sys_rename_denied = dispatch(
+            &mut host,
+            "mail:renameProviderFolder",
+            &json!({ "accountId": "ms-1", "folderId": "Inbox", "name": "RenamedInbox" }),
+        )
+        .unwrap();
+        assert_eq!(sys_rename_denied["value"]["success"], false);
+        assert_eq!(sys_rename_denied["value"]["error"]["code"], "unsupported");
+
+        let moved_folder = dispatch(
+            &mut host,
+            "mail:moveProviderFolder",
+            &json!({ "accountId": "ms-1", "folderId": "graph-proj", "destinationId": "" }),
+        )
+        .unwrap();
+        assert_eq!(moved_folder["value"]["success"], true, "{moved_folder}");
+
+        // 3. Message move fail-closed on 0 matches and >1 matches.
+        *lookup_results.lock().unwrap() = vec![];
+        let zero_match = dispatch(
+            &mut host,
+            "mail:moveProviderMessage",
+            &json!({ "accountId": "ms-1", "emailId": "ms-m1", "destinationId": "graph-arch" }),
+        )
+        .unwrap();
+        assert_eq!(zero_match["value"]["success"], false);
+
+        *lookup_results.lock().unwrap() = vec![
+            json!({ "id": "graph-msg-1", "parentFolderId": "graph-inbox" }),
+            json!({ "id": "graph-msg-2", "parentFolderId": "graph-inbox" }),
+        ];
+        let multi_match = dispatch(
+            &mut host,
+            "mail:moveProviderMessage",
+            &json!({ "accountId": "ms-1", "emailId": "ms-m1", "destinationId": "graph-arch" }),
+        )
+        .unwrap();
+        assert_eq!(multi_match["value"]["success"], false);
+
+        // 4. Unique match resolves graph_id, calls POST /v1.0/me/messages/{id}/move, resolves local path "Archive", zeroes uid/uid_validity, updates counts.
+        *lookup_results.lock().unwrap() =
+            vec![json!({ "id": "graph-msg-1", "parentFolderId": "graph-inbox" })];
+        let moved = dispatch(
+            &mut host,
+            "mail:moveProviderMessage",
+            &json!({ "accountId": "ms-1", "emailId": "ms-m1", "destinationId": "graph-arch" }),
+        )
+        .unwrap();
+        assert_eq!(moved["value"]["success"], true, "{moved}");
+        assert_eq!(moved["value"]["data"]["destinationId"], "graph-arch");
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let child_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'ms-1' AND path = 'Projects/VIP'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_exists, 1);
+
+        let (folder_path, uid, uid_validity): (String, i64, i64) = conn
+            .query_row(
+                "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'ms-m1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(folder_path, "Archive");
+        assert_eq!(uid, 0);
+        assert_eq!(uid_validity, 0);
+
+        let inbox_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'ms-1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inbox_counts, (0, 0));
+
+        let arch_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'ms-1' AND path = 'Archive'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(arch_counts, (1, 1));
+
+        let recorded = reqs.lock().unwrap();
+        assert!(recorded.iter().all(|r| r.path.starts_with("/v1.0/me/")));
+        assert!(recorded.iter().any(|r| {
+            r.method == "GET"
+                && r.path.contains(
+                    "internetMessageId%20eq%20%27%3Co%27%27malley%40example.invalid%3E%27",
+                )
+                && r.path.contains("$select=id,parentFolderId")
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/v1.0/me/messages/graph-msg-1/move"
+                && r.body["destinationId"] == "graph-arch"
+        }));
     }
 }
