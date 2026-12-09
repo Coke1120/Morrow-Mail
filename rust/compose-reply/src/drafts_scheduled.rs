@@ -51,6 +51,45 @@ fn address_list_from_input(input: Option<&Value>) -> Vec<String> {
     crate::addresses(&json!(raw))
 }
 
+fn draft_recipient_list(input: Option<&Value>) -> Vec<String> {
+    let Some(val) = input else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = if let Some(arr) = val.as_array() {
+        arr.iter().collect()
+    } else if !val.is_null() {
+        vec![val]
+    } else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            if let Some(s) = item.as_str() {
+                let trimmed = s.trim();
+                return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+            let obj = item.as_object()?;
+            let addr = obj
+                .get("address")
+                .or_else(|| obj.get("email"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                Some(addr.to_owned())
+            } else {
+                Some(format!("{name} <{addr}>"))
+            }
+        })
+        .collect()
+}
+
 fn has_any_recipient(to: &Value, cc: &Value, bcc: &Value) -> bool {
     !address_strings(Some(to)).is_empty()
         || !address_strings(Some(cc)).is_empty()
@@ -285,10 +324,11 @@ pub fn handle_get_compose_context(host: &mut dyn SpokeHost, payload: &Value) -> 
     if let Some(msg) = message {
         resolved["replyTo"] = msg["replyTo"].clone();
         if matches!(kind, "reply" | "all" | "forward") {
-            let seed = reply::seed(&msg, kind, &resolved);
+            let seed = reply::seed(&msg, kind, &resolved["selfAddresses"]);
             resolved["seed"] = seed;
         }
     }
+    resolved["settings"] = settings;
     ok(resolved)
 }
 
@@ -400,9 +440,9 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         .to_owned();
     let text = strip_html_plain(&html);
     let snippet: String = text.chars().take(180).collect();
-    let to_list = address_list_from_input(payload.get("to"));
-    let cc_list = address_list_from_input(payload.get("cc"));
-    let bcc_list = address_list_from_input(payload.get("bcc"));
+    let to_list = draft_recipient_list(payload.get("to"));
+    let cc_list = draft_recipient_list(payload.get("cc"));
+    let bcc_list = draft_recipient_list(payload.get("bcc"));
     let date_iso = now_iso();
     let sort_ts = now_ms();
     let message_id = rfc_message_id(&account.email);

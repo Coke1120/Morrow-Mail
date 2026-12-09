@@ -480,13 +480,7 @@ fn recipient_address(text: &str) -> Option<String> {
     if text.contains(['\r', '\n', '\0']) {
         return None;
     }
-    let bare = trim_js(
-        text.split('<')
-            .skip(1)
-            .filter_map(|piece| piece.split_once('>').map(|(addr, _)| addr))
-            .find(|addr| !addr.is_empty())
-            .unwrap_or(text),
-    );
+    let bare = trim_js(morrow_compose_reply::last_angled(text).unwrap_or(text));
     let (local, domain) = bare.split_once('@')?;
     if local.is_empty()
         || !domain

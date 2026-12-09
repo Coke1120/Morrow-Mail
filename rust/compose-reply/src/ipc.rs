@@ -541,4 +541,87 @@ mod tests {
         )
         .is_some());
     }
+
+    #[test]
+    fn bug06_bug07_bug08_compose_context_settings_nested_angles_and_draft_recipients() {
+        let mut host = setup_fixture_profile("w1-s1-repro");
+        std::fs::write(
+            host.dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "ccByDomain": { "work.invalid": ["team@work.invalid"] },
+                "bccByDomain": { "work.invalid": ["audit@work.invalid"] },
+                "accounts": {
+                    "acct-1": {
+                        "aliases": [{ "address": "owner@example.test", "domain": "work.invalid" }]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
+             VALUES ('src-angle', 'acct-1', 'INBOX', 1, 1, 'thr-angle', '<src@example.test>', 'Nested', 'Team <Ops> <ops@example.test>', '[\"owner@example.test\", \"Lead <Dev> <lead@example.test>\"]', '[\"\\\"Ops <inner@wrong.test>\\\" <cc@example.test>\"]', '2026-12-09T00:00:00Z', 1000, '{\"replyTo\":[]}')",
+            [],
+        )
+        .unwrap();
+
+        // BUG-06: mail:getComposeContext must include normalized settings for changeComposeFrom.
+        // BUG-07: reply-all seed must keep Team <Ops> <ops@example.test>, Lead <Dev> <lead@example.test>, and quoted angle names.
+        let ctx = dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1", "sourceMessageId": "src-angle", "kind": "all" }),
+        )
+        .unwrap();
+        assert_eq!(ctx["value"]["success"], true);
+        let data = &ctx["value"]["data"];
+        assert_eq!(
+            data["settings"]["ccByDomain"]["work.invalid"],
+            json!(["team@work.invalid"])
+        );
+        assert_eq!(
+            data["settings"]["accounts"]["acct-1"]["aliases"][0]["domain"],
+            "work.invalid"
+        );
+        assert_eq!(data["seed"]["to"], "Team <Ops> <ops@example.test>");
+        assert_eq!(
+            data["seed"]["cc"],
+            "Lead <Dev> <lead@example.test>, \"Ops <inner@wrong.test>\" <cc@example.test>"
+        );
+
+        // BUG-08: upsertDraft must preserve recipient display names and unfinished tokens.
+        let saved = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["Alice Smith <alice@example.test>", "bob@"],
+                "cc": [{ "name": "Ops, Team", "address": "ops@example.test" }],
+                "bcc": "Carol <carol@example.test>",
+                "subject": "Draft recipients",
+                "body": "<p>Body</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true);
+        let draft_id = saved["value"]["data"]["draftId"].as_str().unwrap();
+        let rev = saved["value"]["data"]["draftRevision"].as_str().unwrap();
+        let prepared = dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "emailId": draft_id, "draftRevision": rev }),
+        )
+        .unwrap();
+        let email = &prepared["value"]["data"]["email"];
+        assert_eq!(
+            email["to"],
+            json!(["Alice Smith <alice@example.test>", "bob@"])
+        );
+        assert_eq!(email["cc"], json!(["Ops, Team <ops@example.test>"]));
+        assert_eq!(email["bcc"], json!(["Carol <carol@example.test>"]));
+    }
 }

@@ -1,4 +1,4 @@
-use crate::{angled, rows, string, trim, truthy, SPACE};
+use crate::{last_angled, rows, string, trim, truthy, SPACE};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -9,7 +9,7 @@ fn address_rows(value: &Value) -> impl Iterator<Item = (String, String)> + '_ {
         let structured = string(&item["address"]);
         let (address, text) = if structured.is_empty() {
             let text = trim(string(item));
-            (angled(text).unwrap_or(text), text.to_owned())
+            (last_angled(text).unwrap_or(text), text.to_owned())
         } else {
             let text = if truthy(&item["name"]) {
                 format!("{} <{structured}>", item["name"])
