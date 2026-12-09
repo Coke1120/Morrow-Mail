@@ -4430,3 +4430,158 @@ fn rf_s3_live_sqlite_startup_indexes_batch_list_from_cache_and_10k_benchmark() {
     assert_eq!(im_after["value"]["data"]["total"], 5001);
     assert_eq!(im_after["value"]["data"]["emails"][0]["id"], "im-m-extra");
 }
+
+#[test]
+fn live_sqlite_list_templates_reads_mail_sqlite_and_stays_readonly_before_save() {
+    use rusqlite::OpenFlags;
+    use sha2::{Digest, Sha256};
+
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             INSERT INTO accounts VALUES ('syn-1');",
+        )
+        .unwrap();
+    }
+    assert!(!dir.path().join(TEMPLATES_DB).exists());
+
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    let sha_before: Vec<u8> = Sha256::digest(std::fs::read(&db_path).unwrap()).to_vec();
+
+    // Pre-save listTemplates must succeed with [] without creating mail_templates or modifying mail.sqlite.
+    let main_empty = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listTemplates", "payload": { "accountId": "syn-1" } }),
+    );
+    assert_eq!(main_empty["value"]["success"], true, "{main_empty}");
+    assert_eq!(main_empty["value"]["data"], json!([]));
+
+    let compose_empty = core.reply(
+        Window::Compose,
+        &json!({ "channel": "mail:listTemplates", "payload": { "accountId": "syn-1" } }),
+    );
+    assert_eq!(compose_empty["value"]["success"], true, "{compose_empty}");
+    assert_eq!(compose_empty["value"]["data"], json!([]));
+
+    let bad_acct = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listTemplates", "payload": { "accountId": "missing" } }),
+    );
+    assert_eq!(bad_acct["value"]["success"], false, "{bad_acct}");
+    assert_eq!(bad_acct["value"]["error"]["code"], "template_mailbox");
+
+    // Preserve Window::Main | Window::Compose gating.
+    core.with_state(|state| {
+        state.reader_seed = Some(json!({ "accountId": "syn-1", "messageId": "m-1" }));
+    });
+    for restricted in [Window::Reader, Window::Translate, Window::AiSetup] {
+        let denied = core.reply(
+            restricted,
+            &json!({ "channel": "mail:listTemplates", "payload": { "accountId": "syn-1" } }),
+        );
+        assert_eq!(
+            denied["error"], "Unsupported channel",
+            "expected Unsupported channel for {restricted:?}: {denied}"
+        );
+    }
+    core.with_state(|state| {
+        state.reader_seed = None;
+    });
+
+    let sha_after_ro: Vec<u8> = Sha256::digest(std::fs::read(&db_path).unwrap()).to_vec();
+    assert_eq!(
+        sha_after_ro, sha_before,
+        "pre-save mail:listTemplates mutated mail.sqlite SHA-256"
+    );
+    assert!(!dir.path().join(TEMPLATES_DB).exists());
+    for sidecar in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
+        assert!(
+            !dir.path().join(sidecar).exists(),
+            "unexpected sidecar {sidecar} after read-only mail:listTemplates"
+        );
+    }
+    {
+        let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let table_count: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'mail_templates'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            table_count, 0,
+            "mail:listTemplates must not create mail_templates table"
+        );
+    }
+
+    // Save a template on a minimal live profile (no pre-existing mail_templates table) -> lists cleanly.
+    let saved = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:saveTemplate",
+            "payload": {
+                "accountId": "syn-1",
+                "name": "Follow-up",
+                "subject": "Checking in",
+                "htmlBody": "<p>Hello</p>"
+            }
+        }),
+    );
+    assert_eq!(saved["value"]["success"], true, "{saved}");
+    let saved_tpl = saved["value"]["data"].clone();
+    let saved_id = saved_tpl["id"].as_str().unwrap().to_owned();
+    assert!(!saved_id.is_empty());
+    assert_eq!(saved_tpl["name"], "Follow-up");
+    assert_eq!(saved_tpl["subject"], "Checking in");
+    assert_eq!(saved_tpl["htmlBody"], "<p>Hello</p>");
+    assert!(!dir.path().join(TEMPLATES_DB).exists());
+
+    {
+        let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let table_count: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'mail_templates'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            table_count, 1,
+            "mail:saveTemplate should create mail_templates in mail.sqlite"
+        );
+    }
+
+    for win in [Window::Main, Window::Compose] {
+        let listed = core.reply(
+            win,
+            &json!({ "channel": "mail:listTemplates", "payload": { "accountId": "syn-1" } }),
+        );
+        assert_eq!(listed["value"]["success"], true, "{win:?}: {listed}");
+        assert_eq!(
+            listed["value"]["data"],
+            json!([saved_tpl]),
+            "{win:?} did not list newly saved template from mail.sqlite"
+        );
+    }
+
+    let deleted = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:deleteTemplate",
+            "payload": { "accountId": "syn-1", "id": saved_id }
+        }),
+    );
+    assert_eq!(deleted["value"]["success"], true, "{deleted}");
+
+    let after_delete = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listTemplates", "payload": { "accountId": "syn-1" } }),
+    );
+    assert_eq!(after_delete["value"]["success"], true, "{after_delete}");
+    assert_eq!(after_delete["value"]["data"], json!([]));
+}
