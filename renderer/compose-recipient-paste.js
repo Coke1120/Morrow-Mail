@@ -1,4 +1,4 @@
-/* Local batch recipient parser and preview modal. Paste data stays in Compose. */
+/* Local batch recipient parser, 3-tier paste router, and preview modal. Paste data stays in Compose. */
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
     module.exports = factory(require("../shared/compose-policy"), require("../shared/recipient-suggest"));
@@ -9,9 +9,14 @@
   "use strict";
 
   const MAX_CHARS = 64_000;
+  const AUTO_MAX_COUNT = 20;
+  const PLAIN_SEARCH_MAX_CHARS = 200;
+  const MID_TOKEN_MAX_CHARS = 254;
   const MAX_DETAIL_ROWS = 100;
   const ROLES = { to: "To", cc: "Cc", bcc: "Bcc" };
   const FIELDS = Object.keys(ROLES);
+  const mountedDialogs = new WeakSet();
+  let callbacks = { owner: () => "", update: () => {}, notify: () => {} };
   let refresh = () => {};
 
   function mailboxKey(mailbox) {
@@ -20,9 +25,12 @@
     const at = address.lastIndexOf("@");
     const domainPart = at > 0 ? address.slice(at + 1).toLowerCase() : "";
     if (!domainPart) return "";
+    // Compare IDN spellings using the same host mapping as MIME. Only a domain
+    // can enter the URL parser, so URL delimiters cannot change its meaning.
     if (/[^\x00-\x7f]/.test(domainPart) && /^[a-z0-9.\-\u0080-\u{10ffff}]+$/u.test(domainPart)) {
       try {
-        const hostname = new URL("https://" + domainPart).hostname;
+        const UrlCtor = (typeof window === "object" && window.URL) || globalThis.URL;
+        const hostname = new UrlCtor("https://" + domainPart).hostname;
         return policy.domain(hostname) ? policy.address(address.slice(0, at + 1) + hostname) : "";
       } catch {
         return "";
@@ -40,22 +48,49 @@
     return { header, malformed };
   }
 
+  function parseRecipientToken(rawToken) {
+    const trimmed = String(rawToken || "").trim();
+    if (!trimmed) return null;
+    const { header, malformed } = maskComments(trimmed);
+    if (malformed || /[\p{Cc}\p{Cf}]/u.test(trimmed)) return null;
+    let parsed = null;
+    for (const range of suggest.recipientRanges(header, { trailingComments: true })) {
+      const slice = trimmed.slice(range.start, range.end).trim();
+      if (!slice) continue;
+      if (parsed) return null;
+      const prefix = (range.mailboxEnd === undefined
+        ? header.slice(range.start, range.end)
+        : header.slice(range.start, range.mailboxEnd)).trim();
+      const named = /^(?:[^"<>()@:;]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(prefix);
+      const key = mailboxKey(named ? named[1] : prefix);
+      if (!key) return null;
+      parsed = { text: trimmed, email: key };
+    }
+    return parsed;
+  }
+
+  function parseRecipientTokens(value) {
+    const text = String(value || "");
+    if (!text.trim()) return { chips: [], remainder: "" };
+    const chips = [];
+    const invalid = [];
+    for (const range of suggest.recipientRanges(text, { trailingComments: true })) {
+      const raw = text.slice(range.start, range.end).trim();
+      if (!raw) continue;
+      const parsed = parseRecipientToken(raw);
+      if (parsed) chips.push(parsed);
+      else invalid.push(raw);
+    }
+    return { chips, remainder: invalid.join(", ") };
+  }
+
   function extractExistingKeys(fieldValue) {
     const text = String(fieldValue || "");
     const keys = new Set();
     if (!text.trim()) return keys;
-    const { header, malformed } = maskComments(text);
-    if (!malformed) {
-      for (const range of suggest.recipientRanges(header, { trailingComments: true })) {
-        const raw = text.slice(range.start, range.end).trim();
-        if (!raw) continue;
-        const prefix = (range.mailboxEnd === undefined ? header.slice(range.start, range.end) : header.slice(range.start, range.mailboxEnd)).trim();
-        const named = /^(?:[^"<>()@:;]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(prefix);
-        const key = mailboxKey(named ? named[1] : prefix);
-        if (key) keys.add(key);
-      }
-      return keys;
-    }
+    const { chips } = parseRecipientTokens(text);
+    for (const chip of chips) keys.add(chip.email);
+    if (keys.size) return keys;
     for (const email of policy.addresses(text)) {
       const key = mailboxKey(email);
       if (key) keys.add(key);
@@ -67,6 +102,13 @@
     if (!trimmed.includes('""')) return trimmed;
     const match = /^"((?:[^"]|"")+)"$/.exec(trimmed);
     return match ? match[1].replace(/""/g, '"').trim() : trimmed;
+  }
+
+  function stripTrailingBlankLines(text) {
+    const normalized = String(text || "").replace(/\r\n?/g, "\n");
+    const lines = normalized.split("\n");
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    return lines.join("\n");
   }
 
   function formatSnippet(raw) {
@@ -190,13 +232,39 @@
     container.append(heading, list);
   }
 
+  function entryRemainder(entryEl) {
+    if (!entryEl) return "";
+    const text = String(entryEl.value || "");
+    const start = entryEl.selectionStart ?? text.length;
+    const end = entryEl.selectionEnd ?? text.length;
+    return (text.slice(0, start) + text.slice(end)).trim();
+  }
+
+  function isPlainSearchOrPartial(pasted, entryEl, isEntryTarget) {
+    if (pasted.length <= PLAIN_SEARCH_MAX_CHARS && !/[@,;\t<>\r\n]/.test(pasted)) {
+      return true;
+    }
+    if (isEntryTarget && entryEl) {
+      const remaining = entryRemainder(entryEl);
+      if (remaining.length > 0 && pasted.length <= MID_TOKEN_MAX_CHARS && !/[,;\t\r\n]/.test(pasted)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function mount({ owner, update, notify }) {
+    callbacks = {
+      owner: typeof owner === "function" ? owner : () => "",
+      update: typeof update === "function" ? update : () => {},
+      notify: typeof notify === "function" ? notify : () => {},
+    };
     const get = id => document.getElementById("compose-recipient-paste-" + id);
     const dialog = document.getElementById("compose-recipient-paste");
-    const open = get("open");
-    if (!dialog || !open) return;
+    if (!dialog) return;
     const compose = document.getElementById("compose");
     const inputs = Object.fromEntries(FIELDS.map(id => [id, document.getElementById("compose-" + id)]));
+    const entries = Object.fromEntries(FIELDS.map(id => [id, document.getElementById("compose-" + id + "-entry")]));
     const target = get("target");
     const textInput = get("text");
     const status = get("status");
@@ -204,12 +272,16 @@
     const cancel = get("cancel");
     const confirm = get("confirm");
     const form = get("form");
+    if (!inputs.to || !target || !textInput || !status || !preview || !cancel || !confirm || !form) return;
+
     let draft = null;
     let parsed = null;
+    let returnFocusEl = null;
 
     const current = () => Object.fromEntries(FIELDS.map(id => [id, inputs[id].value]));
     const matches = values => Object.keys(values).every(id => inputs[id].value === values[id]);
-    const owns = entry => !!(entry && entry.owner === owner() && matches(entry.values));
+    const owns = entry => !!(entry && entry.owner === callbacks.owner() && matches(entry.values));
+    const EventCtor = () => (typeof window !== "undefined" && window.Event) || globalThis.Event;
 
     function renderPreview(rawText, oversized = false) {
       const field = ROLES[target.value] ? target.value : "to";
@@ -261,6 +333,7 @@
     function clearState() {
       draft = null;
       parsed = null;
+      returnFocusEl = null;
       textInput.value = "";
       status.textContent = "";
       status.classList.remove("error");
@@ -270,27 +343,129 @@
       confirm.textContent = "Add recipients";
     }
 
+    function focusTarget(el) {
+      if (el && !el.disabled && !el.readOnly && el.isConnected && typeof el.focus === "function") {
+        el.focus();
+      }
+    }
+
     function close(restoreFocus) {
+      const targetFocus = restoreFocus === true ? returnFocusEl : (restoreFocus || null);
       if (dialog.open) dialog.close();
       clearState();
-      if (restoreFocus && !open.disabled && open.isConnected) open.focus();
+      if (targetFocus) focusTarget(targetFocus);
+    }
+
+    function openPreviewModal(field, initialText, oversized, focusTargetEl) {
+      const scope = callbacks.owner();
+      if (!scope) return;
+      returnFocusEl = focusTargetEl || entries[field] || inputs[field] || null;
+      draft = { owner: scope, values: current() };
+      target.value = ROLES[field] ? field : "to";
+      textInput.value = oversized ? "" : initialText;
+      renderPreview(textInput.value, oversized);
+      dialog.showModal();
+      textInput.focus();
+    }
+
+    function applyRecipientsToField(field, validRows, { clearSelection = false, baseValue = inputs[field].value } = {}) {
+      const moveApi = typeof window !== "undefined" ? window.morrowComposeRecipientMove : null;
+      if (moveApi && typeof moveApi.appendRecipients === "function") {
+        moveApi.appendRecipients(field, validRows, { clearSelection });
+        return;
+      }
+      inputs[field].value = appendRecipients(baseValue, validRows);
+      const Ctor = EventCtor();
+      inputs[field].dispatchEvent(new Ctor("input", { bubbles: true }));
+      inputs[field].dispatchEvent(new Ctor("change", { bubbles: true }));
+      callbacks.update();
+    }
+
+    function handleFieldPaste(field, targetEl, isEntryTarget, event) {
+      const pasted = event.clipboardData?.getData("text/plain");
+      if (typeof pasted !== "string") return;
+      if (!callbacks.owner() || targetEl.disabled || targetEl.readOnly) return;
+
+      const entryEl = entries[field] || targetEl;
+      const focusBack = entries[field] || inputs[field];
+
+      // Bound large clipboard payloads before regex/line-splitting work.
+      if (pasted.length > MAX_CHARS) {
+        event.preventDefault();
+        openPreviewModal(field, "", true, focusBack);
+        return;
+      }
+
+      if (isPlainSearchOrPartial(pasted, entryEl, isEntryTarget)) {
+        return;
+      }
+
+      const cleaned = stripTrailingBlankLines(pasted);
+      if (!cleaned) {
+        if (/[\r\n]/.test(pasted)) event.preventDefault();
+        return;
+      }
+
+      const label = ROLES[field];
+      const result = parseBatch(cleaned, inputs[field].value, label);
+      const remaining = isEntryTarget ? entryRemainder(entryEl) : "";
+      const clearSelection = isEntryTarget && remaining === "";
+
+      if (!result.error && result.invalid.length === 0) {
+        if (result.valid.length >= 1 && result.valid.length <= AUTO_MAX_COUNT) {
+          event.preventDefault();
+          applyRecipientsToField(field, result.valid, { clearSelection });
+          refresh();
+          if (result.valid.length > 1 || result.duplicates.length > 0) {
+            const added = `${result.valid.length} recipient${result.valid.length === 1 ? "" : "s"}`;
+            const dupNote = result.duplicates.length
+              ? ` (${result.duplicates.length} duplicate${result.duplicates.length === 1 ? "" : "s"} skipped)`
+              : "";
+            callbacks.notify(`Added ${added} to ${label}${dupNote}.`);
+          }
+          return;
+        }
+        if (result.valid.length === 0 && result.duplicates.length > 0) {
+          event.preventDefault();
+          const moveApi = typeof window !== "undefined" ? window.morrowComposeRecipientMove : null;
+          if (clearSelection && entryEl.value) {
+            if (moveApi && typeof moveApi.appendRecipients === "function") {
+              moveApi.appendRecipients(field, [], { clearSelection: true });
+            } else {
+              entryEl.value = "";
+            }
+          }
+          callbacks.notify(
+            result.duplicates.length === 1
+              ? `Already in ${label}.`
+              : `All ${result.duplicates.length} pasted addresses are already in ${label}.`,
+          );
+          return;
+        }
+      }
+
+      event.preventDefault();
+      openPreviewModal(field, cleaned, !!result.error, focusBack);
     }
 
     refresh = () => {
       if (dialog.open && !owns(draft)) close(false);
-      open.disabled = !owner();
     };
 
-    open.addEventListener("click", () => {
-      const scope = owner();
-      if (!scope) return;
-      draft = { owner: scope, values: current() };
-      target.value = "to";
-      textInput.value = "";
-      renderPreview("");
-      dialog.showModal();
-      textInput.focus();
-    });
+    if (mountedDialogs.has(dialog)) {
+      refresh();
+      return;
+    }
+    mountedDialogs.add(dialog);
+
+    for (const field of FIELDS) {
+      if (entries[field]) {
+        entries[field].addEventListener("paste", event => handleFieldPaste(field, entries[field], true, event));
+      }
+      if (inputs[field]) {
+        inputs[field].addEventListener("paste", event => handleFieldPaste(field, inputs[field], false, event));
+      }
+    }
 
     target.addEventListener("change", () => {
       if (dialog.open) renderPreview(textInput.value);
@@ -330,23 +505,21 @@
       event.preventDefault();
       if (!dialog.open || !owns(draft)) {
         close(true);
-        notify("The draft changed. Open Paste recipients again.", true);
+        callbacks.notify("The draft changed. Paste recipients again.", true);
         return;
       }
       const field = parsed?.field || target.value;
       const label = ROLES[field];
       const result = parsed?.result;
       if (!label || !result || result.error || !result.valid.length) return;
-      const nextValue = appendRecipients(draft.values[field], result.valid);
-      const addedCount = result.valid.length;
-      close(true);
-      inputs[field].value = nextValue;
-      const EventCtor = (typeof window !== "undefined" && window.Event) || globalThis.Event;
-      inputs[field].dispatchEvent(new EventCtor("input", { bubbles: true }));
-      inputs[field].dispatchEvent(new EventCtor("change", { bubbles: true }));
-      update();
+      const validRows = result.valid;
+      const addedCount = validRows.length;
+      const baseValue = draft.values[field];
+      close(false);
+      applyRecipientsToField(field, validRows, { clearSelection: false, baseValue });
       refresh();
-      notify(`Added ${addedCount} recipient${addedCount === 1 ? "" : "s"} to ${label}.`);
+      focusTarget(entries[field] || inputs[field]);
+      callbacks.notify(`Added ${addedCount} recipient${addedCount === 1 ? "" : "s"} to ${label}.`);
     });
 
     compose?.addEventListener("close", () => {
@@ -359,7 +532,12 @@
 
   return {
     MAX_CHARS,
+    AUTO_MAX_COUNT,
     mailboxKey,
+    maskComments,
+    parseRecipientToken,
+    parseRecipientTokens,
+    stripTrailingBlankLines,
     extractExistingKeys,
     parseBatch,
     appendRecipients,

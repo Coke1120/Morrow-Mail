@@ -1,6 +1,6 @@
 [
   "compose-recipient-move",
-  "Move recipients between fields",
+  "Move recipient chips between fields",
   "Mail",
-  "In Compose, choose Move recipient, then select the source field, a complete address, and To, Cc, or Bcc as the destination. Confirm the move to keep the display name, address comments, and other recipients. If the destination already contains that address, including an equivalent internationalized domain spelling, explicitly replace its entry or cancel. Use Undo recipient move to reverse the latest move before editing either affected field."
+  "In Compose, confirmed To, Cc, and Bcc addresses display as chips you can drag directly between fields or onto the Cc and Bcc toggles to reveal hidden rows, or move with Alt+Arrow and Alt+T/C/B shortcuts. Moving keeps display names, address comments, and other recipients, replaces equivalent internationalized domain entries without duplicates, and shows Undo recipient move until you edit either affected field."
 ]
