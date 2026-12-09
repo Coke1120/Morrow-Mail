@@ -7,7 +7,7 @@ use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_ipc_dispatcher::Window;
 use serde_json::Value;
 
-/// Handles all 18 Wave 2 B2-3 IPC channels owned by `morrow-compose-reply`:
+/// Handles all 19 Wave 2 B2-3 IPC channels owned by `morrow-compose-reply`:
 /// forward originals, compose context, sent followups, draft & forward prep,
 /// DSN redraft, draft save & wording, scheduled sends, templates, and signatures.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
@@ -15,7 +15,11 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
     if !matches!(window, Window::Main | Window::Compose) {
         return None;
     }
-    if matches!(channel, "mail:saveTemplate" | "mail:deleteTemplate") && window != Window::Main {
+    if matches!(
+        channel,
+        "mail:saveTemplate" | "mail:deleteTemplate" | "mail:listScheduled"
+    ) && window != Window::Main
+    {
         return None;
     }
     let reply = match channel {
@@ -33,6 +37,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         "mail:upsertDraft" => drafts_scheduled::handle_upsert_draft(host, payload),
         "mail:readDraftWording" => drafts_scheduled::handle_read_draft_wording(host, payload),
         "mail:scheduleSend" => drafts_scheduled::handle_schedule_send(host, payload),
+        "mail:listScheduled" => drafts_scheduled::handle_list_scheduled(host, payload),
         "mail:cancelScheduled" => drafts_scheduled::handle_cancel_scheduled(host, payload),
         "mail:restoreScheduled" => drafts_scheduled::handle_restore_scheduled(host, payload),
         "mail:editScheduled" => drafts_scheduled::handle_edit_scheduled(host, payload),
@@ -476,7 +481,7 @@ mod tests {
 
     #[test]
     fn non_compose_windows_and_compose_template_writes_are_rejected() {
-        const CHANNELS: [&str; 18] = [
+        const CHANNELS: [&str; 19] = [
             "mail:reviewForwardOriginals",
             "mail:stageForwardOriginals",
             "mail:getComposeContext",
@@ -487,6 +492,7 @@ mod tests {
             "mail:upsertDraft",
             "mail:readDraftWording",
             "mail:scheduleSend",
+            "mail:listScheduled",
             "mail:cancelScheduled",
             "mail:restoreScheduled",
             "mail:editScheduled",
@@ -514,7 +520,11 @@ mod tests {
         }
 
         host.window = Window::Compose;
-        for ch in ["mail:saveTemplate", "mail:deleteTemplate"] {
+        for ch in [
+            "mail:saveTemplate",
+            "mail:deleteTemplate",
+            "mail:listScheduled",
+        ] {
             assert!(
                 dispatch(&mut host, ch, &json!({})).is_none(),
                 "Compose must reject {ch}"
@@ -540,5 +550,316 @@ mod tests {
             &json!({ "accountId": "acct-1", "id": "missing" })
         )
         .is_some());
+    }
+
+    #[test]
+    fn bug06_bug07_bug08_compose_context_settings_nested_angles_and_draft_recipients() {
+        let mut host = setup_fixture_profile("w1-s1-repro");
+        std::fs::write(
+            host.dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "ccByDomain": { "work.invalid": ["team@work.invalid"] },
+                "bccByDomain": { "work.invalid": ["audit@work.invalid"] },
+                "accounts": {
+                    "acct-1": {
+                        "aliases": [{ "address": "owner@example.test", "domain": "work.invalid" }]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
+             VALUES ('src-angle', 'acct-1', 'INBOX', 1, 1, 'thr-angle', '<src@example.test>', 'Nested', 'Team <Ops> <ops@example.test>', '[\"owner@example.test\", \"Lead <Dev> <lead@example.test>\"]', '[\"\\\"Ops <inner@wrong.test>\\\" <cc@example.test>\"]', '2026-12-09T00:00:00Z', 1000, '{\"replyTo\":[]}')",
+            [],
+        )
+        .unwrap();
+
+        // BUG-06: mail:getComposeContext must include normalized settings for changeComposeFrom.
+        // BUG-07: reply-all seed must keep Team <Ops> <ops@example.test>, Lead <Dev> <lead@example.test>, and quoted angle names.
+        let ctx = dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1", "sourceMessageId": "src-angle", "kind": "all" }),
+        )
+        .unwrap();
+        assert_eq!(ctx["value"]["success"], true);
+        let data = &ctx["value"]["data"];
+        assert_eq!(
+            data["settings"]["ccByDomain"]["work.invalid"],
+            json!(["team@work.invalid"])
+        );
+        assert_eq!(
+            data["settings"]["accounts"]["acct-1"]["aliases"][0]["domain"],
+            "work.invalid"
+        );
+        assert_eq!(data["seed"]["to"], "Team <Ops> <ops@example.test>");
+        assert_eq!(
+            data["seed"]["cc"],
+            "Lead <Dev> <lead@example.test>, \"Ops <inner@wrong.test>\" <cc@example.test>"
+        );
+
+        // BUG-08: upsertDraft must preserve recipient display names and unfinished tokens.
+        let saved = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["Alice Smith <alice@example.test>", "bob@"],
+                "cc": [{ "name": "Ops, Team", "address": "ops@example.test" }],
+                "bcc": "Carol <carol@example.test>",
+                "subject": "Draft recipients",
+                "body": "<p>Body</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true);
+        let draft_id = saved["value"]["data"]["draftId"].as_str().unwrap();
+        let rev = saved["value"]["data"]["draftRevision"].as_str().unwrap();
+        let prepared = dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "emailId": draft_id, "draftRevision": rev }),
+        )
+        .unwrap();
+        let email = &prepared["value"]["data"]["email"];
+        assert_eq!(
+            email["to"],
+            json!(["Alice Smith <alice@example.test>", "bob@"])
+        );
+        assert_eq!(email["cc"], json!(["\"Ops, Team\" <ops@example.test>"]));
+        assert_eq!(email["bcc"], json!(["Carol <carol@example.test>"]));
+
+        // Control characters (\r/\n/\0) in draft recipients must be rejected.
+        let crlf_draft = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["Bad\r\nUser <bad@example.test>"],
+                "subject": "Bad",
+                "body": "<p>Body</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(crlf_draft["value"]["success"], false);
+        assert_eq!(crlf_draft["value"]["error"]["code"], "invalid");
+
+        // editScheduled -> draft recovery must also preserve display names.
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 180_000;
+        let sched = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["Sched Display <sched@example.test>"],
+                "cc": ["CC Name <cc@example.test>"],
+                "subject": "Scheduled",
+                "body": "<p>Later</p>",
+                "sendAt": future
+            }),
+        )
+        .unwrap();
+        assert_eq!(sched["value"]["success"], true);
+        let sched_id = sched["value"]["data"]["id"].as_str().unwrap();
+        let recovered =
+            dispatch(&mut host, "mail:editScheduled", &json!({ "id": sched_id })).unwrap();
+        assert_eq!(recovered["value"]["success"], true);
+        let recovered_id = recovered["value"]["data"]["emailId"].as_str().unwrap();
+        let recovered_row = crate::storage::get_message(&conn, recovered_id).unwrap();
+        let recovered_rev = crate::storage::draft_revision(&recovered_row);
+        let recovered_open = dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "emailId": recovered_id, "draftRevision": recovered_rev }),
+        )
+        .unwrap();
+        assert_eq!(recovered_open["value"]["success"], true);
+        assert_eq!(
+            recovered_open["value"]["data"]["email"]["to"],
+            json!(["Sched Display <sched@example.test>"])
+        );
+        assert_eq!(
+            recovered_open["value"]["data"]["email"]["cc"],
+            json!(["CC Name <cc@example.test>"])
+        );
+    }
+
+    #[test]
+    fn list_scheduled_supports_summary_pagination_outbox_and_id_queries() {
+        let mut host = setup_fixture_profile("list-sched");
+        let now = crate::storage::now_ms();
+        let sched = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["sched@example.test"],
+                "subject": "Future Scheduled",
+                "body": "<p>Scheduled body</p>",
+                "sendAt": now + 120_000
+            }),
+        )
+        .unwrap();
+        assert_eq!(sched["value"]["success"], true);
+        let sched_id = sched["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+        let outbox = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["undo@example.test"],
+                "subject": "Undo Send Item",
+                "body": "<p>Undo body</p>",
+                "outbox": true,
+                "sendAt": now + 10_000
+            }),
+        )
+        .unwrap();
+        assert_eq!(outbox["value"]["success"], true);
+        let outbox_id = outbox["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, error, created_at)
+             VALUES ('sched-unknown', 'acct-1', '{\"to\":[\"u@example.test\"],\"subject\":\"Uncertain\",\"body\":\"<p>U</p>\"}', ?1, 'unknown', 'Check Sent', ?2)",
+            params![now - 5_000, now - 10_000],
+        )
+        .unwrap();
+
+        let sum_sched = dispatch(
+            &mut host,
+            "mail:listScheduled",
+            &json!({ "summary": true, "outbox": false, "includeRows": true, "offset": 0, "limit": 1 }),
+        )
+        .unwrap();
+        assert_eq!(sum_sched["value"]["success"], true);
+        assert_eq!(sum_sched["value"]["data"]["outboxTotal"], 1);
+        assert_eq!(sum_sched["value"]["data"]["reviewCount"], 1);
+        assert_eq!(sum_sched["value"]["data"]["hasMore"], true);
+        assert_eq!(
+            sum_sched["value"]["data"]["rows"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(sum_sched["value"]["data"]["rows"][0]["id"], "sched-unknown");
+
+        let sum_outbox = dispatch(
+            &mut host,
+            "mail:listScheduled",
+            &json!({ "summary": true, "outbox": true, "includeRows": true, "offset": 0, "limit": 200, "selectedId": outbox_id }),
+        )
+        .unwrap();
+        assert_eq!(sum_outbox["value"]["success"], true);
+        assert_eq!(
+            sum_outbox["value"]["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(sum_outbox["value"]["data"]["rows"][0]["id"], outbox_id);
+        assert_eq!(
+            sum_outbox["value"]["data"]["rows"][0]["htmlBody"],
+            "<p>Undo body</p>"
+        );
+        assert_eq!(sum_outbox["value"]["data"]["selected"]["id"], outbox_id);
+
+        let full_by_id = dispatch(
+            &mut host,
+            "mail:listScheduled",
+            &json!({ "id": sched_id, "accountId": "acct-1" }),
+        )
+        .unwrap();
+        assert_eq!(full_by_id["value"]["success"], true);
+        let arr = full_by_id["value"]["data"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], sched_id);
+        assert_eq!(arr[0]["htmlBody"], "<p>Scheduled body</p>");
+    }
+
+    #[test]
+    fn get_compose_context_resolves_alias_from_recipient_headers_and_allows_empty_reply_to() {
+        let mut host = setup_fixture_profile("alias-reply-headers");
+        std::fs::write(
+            host.dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "accounts": {
+                    "acct-1": {
+                        "aliases": [
+                            { "address": "support@alias.example.test", "domain": "" },
+                            { "address": "billing@alias.example.test", "domain": "" }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
+             VALUES
+             ('msg-delivered-alias', 'acct-1', 'INBOX', 1, 1, 'thr-1', '<m1@sender.test>', 'Support ticket', 'Customer <cust@sender.test>', '[\"list@external.test\"]', '[]', '2026-12-09T00:00:00Z', 1000, '{\"originalTo\":[],\"deliveredTo\":[\"support@alias.example.test\"],\"envelopeTo\":[],\"replyTo\":[]}'),
+             ('msg-original-alias', 'acct-1', 'INBOX', 2, 1, 'thr-2', '<m2@sender.test>', 'Billing ticket', 'Vendor <vendor@sender.test>', '[\"list@external.test\"]', '[]', '2026-12-09T00:01:00Z', 2000, '{\"originalTo\":[\"billing@alias.example.test\"],\"deliveredTo\":[],\"envelopeTo\":[],\"replyTo\":[]}'),
+             ('msg-missing-headers', 'acct-1', 'INBOX', 3, 1, 'thr-3', '<m3@sender.test>', 'No headers', 'Peer <peer@sender.test>', '[\"owner@example.test\"]', '[]', '2026-12-09T00:02:00Z', 3000, NULL)",
+            [],
+        )
+        .unwrap();
+
+        let delivered_ctx = dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1", "sourceMessageId": "msg-delivered-alias", "kind": "reply" }),
+        )
+        .unwrap();
+        assert_eq!(delivered_ctx["value"]["success"], true);
+        assert_eq!(
+            delivered_ctx["value"]["data"]["fromAddress"],
+            "support@alias.example.test"
+        );
+        assert_eq!(delivered_ctx["value"]["data"]["replyTo"], json!([]));
+        assert_eq!(
+            delivered_ctx["value"]["data"]["seed"]["to"],
+            "Customer <cust@sender.test>"
+        );
+
+        let original_ctx = dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1", "sourceMessageId": "msg-original-alias", "kind": "all" }),
+        )
+        .unwrap();
+        assert_eq!(original_ctx["value"]["success"], true);
+        assert_eq!(
+            original_ctx["value"]["data"]["fromAddress"],
+            "billing@alias.example.test"
+        );
+        assert_eq!(
+            original_ctx["value"]["data"]["seed"]["to"],
+            "Vendor <vendor@sender.test>"
+        );
+
+        let missing_ctx = dispatch(
+            &mut host,
+            "mail:getComposeContext",
+            &json!({ "accountId": "acct-1", "sourceMessageId": "msg-missing-headers", "kind": "reply" }),
+        )
+        .unwrap();
+        assert_eq!(missing_ctx["value"]["success"], false);
+        assert_eq!(missing_ctx["value"]["error"]["code"], "read");
     }
 }

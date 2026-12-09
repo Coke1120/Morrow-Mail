@@ -20,6 +20,7 @@
     <link rel="stylesheet" href="./attachment-data-preview.css" />
     <link rel="stylesheet" href="./ai-consent.css" />
     <link rel="stylesheet" href="./timeline.css" />
+    <link rel="stylesheet" href="./spam-block.css" />
     <script src="./compose-role.js"></script>
   </head>
   <body data-ui="first-party">
@@ -112,17 +113,9 @@
       </button>
       </div>
     </nav>
-    <div class="workspace">
+    <div class="workspace" data-view="mail">
     <header>
       <h1 class="sr">Morrow Mail</h1>
-      <div class="leading">
-        <button type="button" class="primary" id="compose-open" aria-keyshortcuts="Control+N Meta+N">
-          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-            <path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" />
-          </svg>
-          New Mail
-        </button>
-      </div>
       <div class="actions">
         <div id="page-refresh-slot"><div class="sync-slot" id="sync-control">
         <button type="button" class="ghost icon-label" id="refresh" aria-label="Sync mail" aria-busy="false" aria-describedby="body-sync-label">
@@ -145,22 +138,6 @@
           </div>
         </div>
         </div>
-        </div>
-        <form id="search-form" role="search">
-          <label class="sr" for="search-query">Search downloaded mail</label>
-          <input id="search-query" type="search" placeholder="Search downloaded mail" title="Press Enter to search. Clear the search field to return to the message list. Matches all typed word prefixes in downloaded subject, sender, and available message text. Gmail query operators are not supported." autocomplete="off" spellcheck="false" />
-        </form>
-        <div id="mail-view-control" class="mail-view-control">
-          <button type="button" class="ghost icon-label" id="mail-view-open" aria-haspopup="menu" aria-expanded="false" aria-controls="mail-view-menu" title="Reading layout: Right preview">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M12 3v18"></path></svg>
-            View
-          </button>
-          <div id="mail-view-menu" class="mail-view-menu" role="menu" aria-label="Reading layout" aria-describedby="mail-view-help" hidden>
-            <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-mail-view="right">Right preview</button>
-            <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="bottom">Bottom preview</button>
-            <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="window">Separate window</button>
-          </div>
-          <p id="mail-view-help" class="sr">Separate window: single-click to select, double-click or press Enter to open. Delete and Backspace review the selected messages for Trash. The main reader Delete button uses the same selection. Outbox keeps a bottom preview. Small windows stack previews below the list.</p>
         </div>
       </div>
     </header>
@@ -191,6 +168,14 @@
     <div class="shell" id="shell">
       <div class="side">
         <div id="side-mail" class="side-pane">
+          <div class="sidebar-compose">
+            <button type="button" class="primary" id="compose-open" aria-keyshortcuts="Control+N Meta+N">
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                <path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" />
+              </svg>
+              New Mail
+            </button>
+          </div>
           <div class="sidebar-mail-actions">
             <button type="button" class="ghost icon-label" id="scheduled-open" aria-haspopup="dialog" aria-controls="scheduled-dialog"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></svg><span class="sidebar-mail-action-label">Scheduled<span id="scheduled-review-count" hidden></span></span></button>
             <button type="button" class="ghost icon-label" id="mail-ooo-open" aria-haspopup="dialog" aria-controls="mail-ooo-dialog"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="14" rx="2"></rect><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg><span class="sidebar-mail-action-label">Out of Office</span></button>
@@ -218,7 +203,31 @@
             <h2 class="list-title" id="list-title">Messages</h2>
             <div id="list-chips" class="chips" role="group" aria-label="Mail views" hidden></div>
             <div id="list-refresh-slot"></div>
+            <div class="list-filter">
+              <label class="page-select" title="Select messages shown on this page"><input type="checkbox" id="select-visible" aria-label="Select messages shown on this page" /></label>
+              <label class="sr" for="list-filter">Filter downloaded view</label>
+              <input id="list-filter" data-testid="list-filter" type="search" aria-describedby="list-filter-help" placeholder="Filter downloaded view" autocomplete="off" spellcheck="false" />
+              <button type="button" id="list-to-me" class="chip" data-filter="to-me" aria-pressed="false" aria-controls="message-list" aria-describedby="to-me-help" title="To includes this message's mailbox address. Cc, Bcc and aliases do not match." hidden>To Me</button>
+              <button type="button" id="list-has-files" class="chip" aria-pressed="false" aria-controls="message-list" hidden>Has files</button>
+              <p class="sr" id="list-filter-help">Matches a case-insensitive literal phrase in sender, subject, and preview text across all downloaded messages in the selected folder or view, including Local Folders, before paging. In a local folder with zero matches, choose Search all Local Folders for this text to include saved plain-text bodies. Choose Back to filtered folder or clear the toolbar search to restore the folder filter. In an account’s Drafts folder, it also matches any saved To name or address, even when Recipient is hidden. Search and Outbox filter only their returned or loaded rows. Does not search the server or download older mail; Settings → Mail &amp; Sync controls sync history.</p>
+            </div>
+            <div id="mail-view-control" class="mail-view-control">
+              <button type="button" class="ghost icon-label" id="mail-view-open" aria-label="View" aria-haspopup="menu" aria-expanded="false" aria-controls="mail-view-menu" title="Reading layout: Right preview">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M12 3v18"></path></svg>
+                <span class="compact-btn-label">View</span>
+              </button>
+              <div id="mail-view-menu" class="mail-view-menu" role="menu" aria-label="Reading layout" aria-describedby="mail-view-help" hidden>
+                <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-mail-view="right">Right preview</button>
+                <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="bottom">Bottom preview</button>
+                <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="window">Separate window</button>
+              </div>
+              <p id="mail-view-help" class="sr">Separate window: single-click to select, double-click or press Enter to open. Delete and Backspace review the selected messages for Trash. The main reader Delete button uses the same selection. Outbox keeps a bottom preview. Small windows stack previews below the list.</p>
+            </div>
           </div>
+          <form id="search-form" role="search">
+            <label class="sr" for="search-query">Search downloaded mail</label>
+            <input id="search-query" type="search" placeholder="Search downloaded mail" title="Press Enter to search. Clear the search field to return to the message list. Matches all typed word prefixes in downloaded subject, sender, and available message text. Gmail query operators are not supported." autocomplete="off" spellcheck="false" />
+          </form>
           <p class="sr" id="to-me-help">To Me shows downloaded messages whose To field includes the primary email address of that message's mailbox. Cc, Bcc, aliases and delivery headers do not match. It keeps the current folder, other filters and sort. It also applies to search before its 100-result limit. Sent mail to yourself can match. Outbox is excluded.</p>
           <p id="list-coverage" class="list-filter-note" role="status"></p>
           <label class="list-filter-note" id="search-match-control" hidden><input id="search-match-previews" type="checkbox" aria-controls="message-list" checked /> Show match previews</label>
@@ -264,15 +273,6 @@
             <p id="selection-count">0 selected</p>
             <div id="selection-actions" class="selection-actions" role="toolbar" aria-label="Selected messages"></div>
           </div>
-          <div class="list-filter">
-            <label class="page-select" title="Select messages shown on this page"><input type="checkbox" id="select-visible" aria-label="Select messages shown on this page" /></label>
-            <label class="sr" for="list-filter">Filter downloaded view</label>
-            <input id="list-filter" data-testid="list-filter" type="search" aria-describedby="list-filter-help" placeholder="Filter downloaded view" autocomplete="off" spellcheck="false" />
-            <button type="button" id="list-to-me" class="chip" data-filter="to-me" aria-pressed="false" aria-controls="message-list" aria-describedby="to-me-help" title="To includes this message's mailbox address. Cc, Bcc and aliases do not match." hidden>To Me</button>
-            <button type="button" id="list-has-files" class="chip" aria-pressed="false" aria-controls="message-list" hidden>Has files</button>
-            <button type="button" class="ghost" id="mail-columns-open" aria-haspopup="dialog">Columns</button>
-            <p class="sr" id="list-filter-help">Matches a case-insensitive literal phrase in sender, subject, and preview text across all downloaded messages in the selected folder or view, including Local Folders, before paging. In a local folder with zero matches, choose Search all Local Folders for this text to include saved plain-text bodies. Choose Back to filtered folder or clear the toolbar search to restore the folder filter. In an account’s Drafts folder, it also matches any saved To name or address, even when Recipient is hidden. Search and Outbox filter only their returned or loaded rows. Does not search the server or download older mail; Settings → Mail &amp; Sync controls sync history.</p>
-          </div>
           <details id="recipient-filter" hidden>
             <summary id="recipient-filter-summary">Filter by recipient</summary>
             <form id="recipient-filter-form" aria-label="Filter by recipient">
@@ -290,7 +290,7 @@
           <button type="button" class="ghost local-filter-action" id="local-filter-return" hidden>Back to filtered folder</button>
           <button type="button" class="chip" id="draft-recipients" aria-pressed="false" aria-controls="message-list" hidden>Show draft recipients</button>
         </div>
-        <p id="mail-sort-help" class="sr">Drag headers to reorder columns, or use Columns / Alt + Left or Right. Drag a visible header’s right-edge resize handle to set its width, or focus the handle and use Left / Right (Shift for larger steps). An automatic column at or above its fixed-width limit keeps its responsive width when you try to widen it. Escape cancels a resize; Delete / Backspace or double-clicking the handle restores its responsive default. Widths are saved by column ID and remain attached to that column when reordered or hidden; untouched columns keep their responsive defaults. Right-click a header or press Shift + F10 to choose visible columns; Columns has the same checkboxes. Subject stays visible. Click Date, Recipient, Sender or Subject to sort all downloaded mail before paging; click again to reverse. Date sorts by the full timestamp and shows today’s time or the date of other messages. Star toggles the message’s flag without opening or selecting it. Recipient sorts by the first To recipient. Hiding a column keeps sorting. Reply / forward icons appear before the subject for reported IMAP flags or confirmed Gmail evidence on this device. Unknown states show nothing. Search retains its 100-result limit. Narrow lists scroll horizontally. Outbox keeps scheduled send order and displays saved To recipients across accounts.</p>
+        <p id="mail-sort-help" class="sr">Drag headers to reorder columns, or press Alt + Left or Right on a header. Drag a visible header’s right-edge resize handle to set its width, or focus the handle and use Left / Right (Shift for larger steps). An automatic column at or above its fixed-width limit keeps its responsive width when you try to widen it. Escape cancels a resize; Delete / Backspace or double-clicking the handle restores its responsive default. Widths are saved by column ID and remain attached to that column when reordered or hidden; untouched columns keep their responsive defaults. Right-click a header or press Shift + F10 to show/hide columns, show all columns, or reset column order. Subject stays visible. Click Date, Recipient, Sender or Subject to sort all downloaded mail before paging; click again to reverse. Date sorts by the full timestamp and shows today’s time or the date of other messages. Star toggles the message’s flag without opening or selecting it. Recipient sorts by the first To recipient. Hiding a column keeps sorting. Reply / forward icons appear before the subject for reported IMAP flags or confirmed Gmail evidence on this device. Unknown states show nothing. Search retains its 100-result limit. Narrow lists scroll horizontally. Outbox keeps scheduled send order and displays saved To recipients across accounts.</p>
         <p id="mail-selection-help" class="sr">Shift-click a message or its checkbox to select every visible row between the last clicked message and the new one, including both ends, in the displayed page order. Repeated Shift-clicks keep the same starting message. Ctrl/Cmd-click toggles one message; Ctrl/Cmd + Shift-click adds a range. A hidden or missing starting message selects only the clicked row. Clear or Escape resets the starting message. Hidden, unloaded and other-page messages are not added by a range.</p>
         <div id="message-list" tabindex="0" aria-label="Downloaded messages" aria-describedby="mail-sort-help mail-view-help mail-selection-help"></div>
           <div id="list-paging" class="list-paging" role="group" aria-label="Message pages" hidden>
@@ -597,6 +597,7 @@
         <button type="button" class="brain-tab" role="tab" id="brain-tab-categories" aria-controls="brain-categories" aria-selected="false" tabindex="-1">Categories</button>
         <button type="button" class="brain-tab" role="tab" id="brain-tab-skills" aria-controls="brain-skills" aria-selected="false" tabindex="-1">Skills</button>
         <button type="button" class="brain-tab" role="tab" id="brain-tab-rules" aria-controls="brain-rules" aria-selected="false" tabindex="-1">Automation</button>
+        <button type="button" class="brain-tab" role="tab" id="brain-tab-blocked" aria-controls="brain-blocked" aria-selected="false" tabindex="-1">Blocked Senders</button>
       </div>
       <section id="brain-profile" class="motion-block" role="tabpanel" aria-labelledby="brain-tab-profile">
         <section class="brain-summary" aria-label="Profile summary">
@@ -729,6 +730,31 @@
         <div class="row">
           <button type="button" class="ghost" id="inbox-rule-grant" hidden>Grant inbox rules</button>
         </div>
+      </section>
+      <section id="brain-blocked" class="motion-block" role="tabpanel" aria-labelledby="brain-tab-blocked" hidden>
+        <h3 id="brain-blocked-title">Blocked Senders</h3>
+        <p class="hint" id="blocked-senders-note">Block future mail from specific sender addresses across your connected accounts. Unblocking removes only the block rule; existing messages in Spam, Junk, or Trash stay where they are.</p>
+        <div class="blocked-controls">
+          <label class="sr" for="blocked-senders-account-filter">Filter by mailbox</label>
+          <select id="blocked-senders-account-filter" aria-label="Filter by mailbox"></select>
+          <label class="sr" for="blocked-senders-search">Search blocked senders</label>
+          <input id="blocked-senders-search" type="search" placeholder="Search sender or mailbox…" autocomplete="off" spellcheck="false" />
+          <button type="button" class="ghost" id="blocked-senders-refresh">Refresh</button>
+        </div>
+        <div id="blocked-senders-grants" class="blocked-grants" hidden></div>
+        <p id="blocked-senders-status" role="status"></p>
+        <form id="blocked-sender-add-form" class="blocked-add-form" novalidate>
+          <div class="blocked-add-field">
+            <label for="blocked-sender-add-account">Mailbox</label>
+            <select id="blocked-sender-add-account"></select>
+          </div>
+          <div class="blocked-add-field">
+            <label for="blocked-sender-add-email">Sender email</label>
+            <input id="blocked-sender-add-email" type="email" maxlength="254" placeholder="sender@example.com" autocomplete="off" spellcheck="false" />
+          </div>
+          <button type="submit" class="primary" id="blocked-sender-add-submit">Add blocked sender</button>
+        </form>
+        <div id="blocked-senders-list"></div>
       </section>
     </section>
     <section id="templates-panel" class="primary-space" aria-labelledby="templates-title" hidden>
@@ -911,17 +937,6 @@
         <ul id="changelog-notes"></ul>
         <p class="project-invitation">Commercial use is welcome. For tailor-made services, contact <a href="mailto:leo@hwl-hk.com">leo@hwl-hk.com</a>.</p>
         <div class="row"><button type="button" class="primary" id="changelog-ok">OK</button></div>
-      </div>
-    </dialog>
-    <dialog id="mail-columns" aria-labelledby="mail-columns-title" aria-describedby="mail-columns-help">
-      <div class="dialog-body">
-        <div class="sheet-head"><h2 id="mail-columns-title">Mail columns</h2><button type="button" class="ghost" id="mail-columns-close">Close</button></div>
-        <p id="mail-columns-help">Choose which columns to show. Subject stays visible. Right-click a header or press Shift + F10 for the same choices. Drag a header to reorder it, press Alt + Left or Right, or use the move buttons below. Date sorts by the full timestamp. It displays only the time for today and only the date for other days, using the device timezone. The full timestamp is available on hover and to screen readers. The Star column toggles stars without opening or selecting messages. Outbox retains scheduled send order and has no star controls. The same layout is used across mailboxes, search and Outbox. In Drafts, when the Recipient column is hidden, choose Show draft recipients to read the To line on each draft row. The preview turns off when you leave or switch Drafts, change the reading layout, restore the Recipient column, or restart Morrow. Drag a visible header’s right-edge resize handle to set its width, or focus the handle and use Left / Right (Shift for larger steps). An automatic column at or above its fixed-width limit keeps its responsive width when you try to widen it. Escape cancels a resize; Delete / Backspace or double-clicking the handle restores its responsive default. Widths are saved by column ID and remain attached to that column when reordered or hidden; untouched columns keep their responsive defaults.</p>
-        <p class="hint" id="mail-columns-provider-help">Reply / forward icons sit before Subject. Outlook OAuth, Yahoo app-password and other IMAP accounts use cached provider flags and confirmed successful Morrow sends. After complete SMTP acceptance, Morrow adds the server flag where permitted. Read-only folders, unsupported keywords or flag errors keep a local indicator; flag errors never resend mail. Transient flag failures retry during ordinary sync after five minutes. Cross-device IMAP icons require server and client support. Gmail uses confirmed successful Morrow sends or a unique matching In-Reply-To in downloaded Sent mail; emoji reactions are excluded. Confirmed local replies keep the original Gmail identity even without a Message-ID. Sent sync gradually checks already cached, uninspected reply candidates, at most two per pass within its normal read budget, and resumes after restart or connection recovery. Failed, canceled, partial and uncertain sends add no local indicator. Local evidence stays on this device and survives ordinary sync and restart; cross-device forwards cannot be inferred. No icon means no positive evidence. Drafts and Outbox show no indicators. Both icons can appear; explicit Gmail provider evidence takes priority.</p>
-        <ol id="mail-columns-order"></ol>
-        <button type="button" class="ghost" id="mail-columns-reset">Reset column order</button>
-        <button type="button" class="ghost" id="mail-columns-show-all">Show all columns</button>
-        <p id="mail-columns-status" role="status" aria-live="polite"></p>
       </div>
     </dialog>
     <dialog id="setup-guide" aria-labelledby="setup-guide-title" aria-describedby="setup-guide-help">
@@ -1796,6 +1811,13 @@
               </svg>
               <span>Inbox Automation</span>
             </button>
+            <button type="button" class="ghost icon-label" id="blocked-senders-open">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"></circle>
+                <line x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line>
+              </svg>
+              <span>Blocked Senders</span>
+            </button>
             <button type="button" class="ghost icon-label" id="signatures-open">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 20h9"></path>
@@ -2533,6 +2555,29 @@
         </div>
       </form>
     </dialog>
+    <dialog id="spam-block-dialog" aria-labelledby="spam-block-title">
+      <form id="spam-block-form" novalidate>
+        <h2 id="spam-block-title">Mark as spam</h2>
+        <p id="spam-block-summary" class="hint"></p>
+        <p id="spam-block-warning" class="spam-block-alert" hidden></p>
+        <label id="spam-block-check-wrap" class="check spam-block-check" for="spam-block-also">
+          <input id="spam-block-also" type="checkbox" />
+          <span id="spam-block-also-label">Also block future mail from this sender</span>
+        </label>
+        <p id="spam-block-reader-note" class="hint" hidden></p>
+        <div id="spam-block-preview" class="spam-block-preview" hidden>
+          <p id="spam-block-preview-address" class="spam-block-address"></p>
+          <p id="spam-block-preview-scope" class="hint"></p>
+          <p id="spam-block-preview-detail" class="hint"></p>
+        </div>
+        <p id="spam-block-status" class="hint error" role="alert"></p>
+        <div class="row">
+          <button type="submit" class="primary" id="spam-block-confirm">Mark as spam</button>
+          <button type="button" class="ghost" id="spam-block-grant" hidden>Grant rules access</button>
+          <button type="button" class="ghost" id="spam-block-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <aside id="folder-operation-activity" class="folder-operation-activity" aria-label="Pending folder actions" hidden></aside>
     <aside id="attachment-transfer-activity" aria-label="Attachment transfers" hidden>
       <div class="attachment-task-list" data-attachment-tasks="all" hidden></div>
@@ -2607,6 +2652,7 @@
     { "src": "./mail-triage.js", "roles": ["reader"] },
     { "src": "./compact-mail.js", "roles": ["reader"] },
     { "src": "./mail-templates.js", "roles": ["compose"] },
+    { "src": "./spam-block.js", "roles": ["reader"] },
     { "src": "./app.js", "roles": ["reader", "compose", "translate"] }
   ]
 }

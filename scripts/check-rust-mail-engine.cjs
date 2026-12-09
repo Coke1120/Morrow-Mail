@@ -100,11 +100,21 @@ async function main() {
     assert.deepEqual(results[i], exp, `${requests[i].op} fixture ${i + 1}`);
   }
   await sec07LoopbackCase(manifest);
+  const storageTests = spawnCargo([
+    "test", "--locked", "--manifest-path", manifest, "--lib", "storage::tests",
+  ], { encoding: "utf8" });
+  if (storageTests.error) throw storageTests.error;
+  assert.equal(storageTests.status, 0, storageTests.stderr || storageTests.stdout);
   const ipcTests = spawnCargo([
     "test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests",
   ], { encoding: "utf8" });
   if (ipcTests.error) throw ipcTests.error;
   assert.equal(ipcTests.status, 0, ipcTests.stderr || ipcTests.stdout);
+  const transportTests = spawnCargo([
+    "test", "--locked", "--manifest-path", manifest, "--lib", "transport::tests",
+  ], { encoding: "utf8" });
+  if (transportTests.error) throw transportTests.error;
+  assert.equal(transportTests.status, 0, transportTests.stderr || transportTests.stdout);
   const ipcSource = readFileSync(path.join(__dirname, "../rust/mail-engine/src/ipc.rs"), "utf8");
   for (const ch of [
     "mail:discoverMail", "mail:connectImapSmtp", "mail:addAccount", "mail:migrateGmail",
@@ -115,7 +125,23 @@ async function main() {
   ]) {
     assert.ok(ipcSource.includes(`"${ch}"`), `mail-engine ipc.rs missing channel ${ch}`);
   }
-  console.log(`rust-mail-engine parity ok (${requests.length} fixtures + SEC-07 127.0.0.1:0 loopback + 19 mail-engine IPC channels)`);
+  const storageSource = readFileSync(path.join(__dirname, "../rust/mail-engine/src/storage.rs"), "utf8");
+  assert.ok(storageSource.includes("ON CONFLICT(id) DO UPDATE SET"), "storage.rs must use ON CONFLICT(id) DO UPDATE SET instead of INSERT OR REPLACE");
+  assert.ok(!storageSource.includes("INSERT OR REPLACE INTO messages"), "storage.rs must not use destructive INSERT OR REPLACE INTO messages");
+  for (const idx of [
+    "idx_messages_account_folder_sort",
+    "idx_messages_folder_nocase_sort",
+    "idx_messages_global_sort",
+    "idx_messages_account_unread_sort",
+    "idx_messages_account_gmail",
+    "idx_messages_account_folder_uid",
+  ]) {
+    assert.ok(storageSource.includes(idx), `storage.rs missing composite index ${idx}`);
+  }
+  const transportProd = readFileSync(path.join(__dirname, "../rust/mail-engine/src/transport.rs"), "utf8").split("\nmod tests {")[0];
+  assert.ok(transportProd.includes("COALESCE(draft_pending, 0) = 0"), "transport.rs must gate remote body persist on draft_pending = 0");
+  assert.ok(!transportProd.includes("image/svg+xml"), "transport.rs production code must never whitelist image/svg+xml");
+  console.log(`rust-mail-engine parity ok (${requests.length} fixtures + SEC-07 127.0.0.1:0 loopback + 19 mail-engine IPC channels + RF-S2 invariants)`);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

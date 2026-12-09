@@ -213,6 +213,46 @@ async function main() {
   assert.equal(result.data.length, expectedData.length);
   expectedData.forEach((exp, index) => assert.deepEqual(result.data[index], exp, `mail-rules case ${index + 1} (${requests[index].op})`));
   await checkSec07Loopback(binary);
+  const blockSenderCases = JSON.parse(run(binary, [], JSON.stringify([
+    {
+      op: "imap",
+      rules: [
+        {
+          id: "blk-hr",
+          kind: "block_sender",
+          enabled: true,
+          position: 1,
+          sinceUid: 10,
+          match: { from: "hr@example.com" },
+          actions: { markRead: true, moveToId: "Junk", stopProcessing: true },
+        },
+        {
+          id: "gen-hr",
+          kind: "general",
+          enabled: true,
+          position: 2,
+          sinceUid: 10,
+          match: { from: "hr@example.com" },
+          actions: { markRead: false, moveToId: "Review", stopProcessing: true },
+        },
+      ],
+      messages: [
+        { uid: 11, from: "HR Dept <HR@example.com>" },
+        { uid: 12, from: "Recruiting <no-hr@example.com>" },
+        { uid: 13, from: "Display Only", fromAddress: "HR@Example.COM" },
+      ],
+    },
+  ])));
+  assert.equal(blockSenderCases.success, true);
+  assert.equal(blockSenderCases.data[0].success, true);
+  assert.deepEqual(
+    blockSenderCases.data[0].data.map(step => [step.uid, step.ruleId, step.moveToId]),
+    [
+      [11, "blk-hr", "Junk"],
+      [12, "gen-hr", "Review"],
+      [13, "blk-hr", "Junk"],
+    ],
+  );
   const rulesManifest = path.join(root, "rust/mail-rules/Cargo.toml");
   const libTest = spawnCargo(["test", "--locked", "--manifest-path", rulesManifest, "--lib"], { encoding: "utf8", timeout: 120_000 });
   assert.ifError(libTest.error);
@@ -224,7 +264,9 @@ async function main() {
   ]) {
     assert.ok(rulesIpcSrc.includes(`"${ch}"`), `mail-rules ipc.rs missing channel ${ch}`);
   }
-  console.log(`rust-mail-rules-ok (${requests.length} synthetic cases + SEC-07 127.0.0.1:0 loopback + 5 B4-2 IPC channels)`);
+  const rulesStoreSrc = fs.readFileSync(path.join(root, "rust/mail-rules/src/rules_store.rs"), "utf8");
+  assert.ok(rulesStoreSrc.includes("blocked_sender_rules"), "rules_store.rs missing blocked_sender_rules");
+  console.log(`rust-mail-rules-ok (${requests.length} synthetic cases + block_sender exact IMAP + SEC-07 127.0.0.1:0 loopback + 5 B4-2 IPC channels)`);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

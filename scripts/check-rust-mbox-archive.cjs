@@ -9,8 +9,11 @@ const path = require("node:path");
 const { Persistence } = require("./fixtures/rust-parity/morrowj1");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { probes } = loadParityFixture("mbox-archive.json.gz");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
-const rustDir = path.resolve(__dirname, "../rust");
+const root = path.resolve(__dirname, "..");
+const rustDir = path.join(root, "rust");
+const targetDir = resolveTargetDir(root, "rust/mbox-archive");
 const bytes = buffer => Array.from(buffer);
 const sha = buffer => createHash("sha256").update(buffer).digest("hex");
 const key = buffer => `mbox-v1:${sha(buffer)}`;
@@ -26,7 +29,7 @@ function child(program, args, input) {
 
 function build(crate, name, args) {
   const result = child("cargo", ["build", "--locked", "--manifest-path", path.join(rustDir, crate, "Cargo.toml"),
-    "--target-dir", path.join(rustDir, "mbox-archive", "target"), "--message-format=json", ...args]);
+    "--target-dir", targetDir, "--message-format=json", ...args]);
   const events = result.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
   assert.equal(result.status, 0, result.stderr + events.map(event => event.message?.rendered || "").join(""));
   const artifact = events
@@ -113,7 +116,6 @@ async function compareReplay(binary, root) {
 
 function verifyRustIpcAndRuntime() {
   const mboxManifest = path.join(rustDir, "mbox-archive", "Cargo.toml");
-  const targetDir = path.join(rustDir, "mbox-archive", "target");
   const testRes = child("cargo", ["test", "--locked", "--manifest-path", mboxManifest, "--target-dir", targetDir]);
   assert.equal(testRes.status, 0, testRes.stdout + testRes.stderr);
   const clippyRes = child("cargo", ["clippy", "--locked", "--manifest-path", mboxManifest, "--target-dir", targetDir, "--all-targets", "--", "-D", "warnings"]);

@@ -582,4 +582,357 @@ mod tests {
         }
         fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
     }
+
+    #[test]
+    fn move_to_folder_missing_junk_and_settle_imap_move_completed_and_rollback() {
+        let mut host = TestHost::new("imap-settle-junk");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER NOT NULL DEFAULT 0;
+             UPDATE folders SET unread = 1, total = 1 WHERE account_id = 'a1' AND path = 'INBOX';",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Missing Junk folder returns exact non-destructive error and leaves m_uid5 untouched.
+        let missing_junk = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "emailId": "m_uid5", "targetFolderId": "Junk" }),
+        )
+        .unwrap();
+        assert_eq!(missing_junk["value"]["success"], false);
+        assert_eq!(missing_junk["value"]["error"]["code"], "no_junk_folder");
+        assert!(missing_junk["value"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Create a “Junk” folder"));
+
+        // 2. Add Junk folder; move m_uid5 -> pending accepted; settle Failed rolls back projection & closes action.
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO folders (account_id, path, well_known, unread, total) VALUES ('a1', 'Junk', 'junkemail', 0, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let accepted = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "emailId": "m_uid5", "targetFolderId": "Junk" }),
+        )
+        .unwrap();
+        assert_eq!(accepted["value"]["success"], true, "{accepted}");
+        let action_id = accepted["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let info = crate::actions::read_accepted_imap_move_info(&host.dir, &action_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.src_folder, "INBOX");
+        assert_eq!(info.dest_folder, "Junk");
+        assert_eq!(info.uid, 5);
+
+        let mut settled_events = Vec::new();
+        let fail_outcome = crate::actions::settle_imap_move_action(
+            &host.dir,
+            &action_id,
+            crate::actions::ImapMoveSettlementKind::Failed {
+                error: "Server lacks MOVE/UIDPLUS".into(),
+            },
+            &mut |ch, pl| settled_events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(fail_outcome["status"], "failed");
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (fp, uid): (String, i64) = conn
+            .query_row(
+                "SELECT folder_path, uid FROM messages WHERE id = 'm_uid5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((fp.as_str(), uid), ("INBOX", 5));
+        let pending_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE account_id = 'a1' AND phase IN ('accepted', 'publishing')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_count, 0);
+        drop(conn);
+
+        // 3. Retry move and settle Completed with [COPYUID] (uv=77, uid=901) -> creates opId for undoRemoval.
+        let accepted2 = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "emailId": "m_uid5", "targetFolderId": "Junk" }),
+        )
+        .unwrap();
+        let action_id2 = accepted2["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ok_outcome = crate::actions::settle_imap_move_action(
+            &host.dir,
+            &action_id2,
+            crate::actions::ImapMoveSettlementKind::Completed {
+                new_uid: 901,
+                new_uid_validity: 77,
+            },
+            &mut |ch, pl| settled_events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(ok_outcome["status"], "completed");
+        let op_id = ok_outcome["opId"].as_str().unwrap().to_owned();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (fp2, uid2, uv2): (String, i64, i64) = conn
+            .query_row(
+                "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'm_uid5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((fp2.as_str(), uid2, uv2), ("Junk", 901, 77));
+        let junk_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'a1' AND path = 'Junk'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(junk_counts, (1, 1));
+        drop(conn);
+
+        // 4. undoRemoval creates accepted undo action pointing Junk (uid=901) -> INBOX.
+        let undo_acc =
+            dispatch(&mut host, "mail:undoRemoval", &json!({ "opIds": [op_id] })).unwrap();
+        let undo_action_id = undo_acc["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let undo_info = crate::actions::read_accepted_imap_move_info(&host.dir, &undo_action_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(undo_info.kind, "undo");
+        assert_eq!(undo_info.src_folder, "Junk");
+        assert_eq!(undo_info.dest_folder, "INBOX");
+        assert_eq!(undo_info.uid, 901);
+        let undo_ok = crate::actions::settle_imap_move_action(
+            &host.dir,
+            &undo_action_id,
+            crate::actions::ImapMoveSettlementKind::Completed {
+                new_uid: 902,
+                new_uid_validity: 1,
+            },
+            &mut |ch, pl| settled_events.push((ch.to_owned(), pl)),
+        )
+        .unwrap();
+        assert_eq!(undo_ok["status"], "completed");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (fp3, uid3): (String, i64) = conn
+            .query_row(
+                "SELECT folder_path, uid FROM messages WHERE id = 'm_uid5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((fp3.as_str(), uid3), ("INBOX", 902));
+    }
+
+    #[test]
+    fn claim_supersede_release_and_gmail_settle_preserves_uid_and_labels() {
+        let mut host = TestHost::new("claim-settle-all");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN provider_id TEXT DEFAULT '';
+             ALTER TABLE folders ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER NOT NULL DEFAULT 0;
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             INSERT INTO accounts (id, mail_transport) VALUES ('g1', 'gmail_api');
+             INSERT INTO folders (account_id, path, well_known, provider_id, unread, total)
+                VALUES ('g1', 'INBOX', 'inbox', 'INBOX', 1, 1),
+                       ('g1', '[Gmail]/All Mail', 'all', '__gmail_all__', 0, 0),
+                       ('g1', 'Trash', 'deleteditems', 'TRASH', 0, 0);
+             INSERT INTO messages
+                VALUES ('g_m1', 'g1', 'INBOX', 12345, 1, 'tg1', '<g1@x>', 'gid-1', 1, 0, 0);
+             INSERT INTO gmail_messages (account_id, provider_id, labels_json)
+                VALUES ('g1', 'gid-1', '[\"INBOX\",\"UNREAD\"]');",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Mark read (accepted), claim, release -> returns to accepted, then re-claim and settle Failed -> rolls back unread=1.
+        let r_read = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "g_m1", "isRead": true }),
+        )
+        .unwrap();
+        let read_aid = r_read["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let claimed =
+            match crate::actions::claim_pending_action(&host.dir, &read_aid, &mut |_, _| {})
+                .unwrap()
+            {
+                crate::actions::ClaimActionOutcome::Claimed(act) => *act,
+                other => panic!("expected Claimed, got {other:?}"),
+            };
+        assert_eq!(claimed.kind, "read");
+        assert_eq!(claimed.unread, Some(0));
+        assert_eq!(claimed.gmail_id, "gid-1");
+
+        crate::actions::release_claimed_action(&host.dir, &read_aid).unwrap();
+        let pending_ids =
+            crate::actions::list_pending_action_ids_for_account(&host.dir, "g1").unwrap();
+        assert_eq!(pending_ids, vec![read_aid.clone()]);
+
+        // Re-claim and settle Failed -> restores unread=1.
+        let _ = crate::actions::claim_pending_action(&host.dir, &read_aid, &mut |_, _| {}).unwrap();
+        let failed = crate::actions::settle_claimed_action(
+            &host.dir,
+            &read_aid,
+            crate::actions::MailActionSettlementKind::Failed {
+                error: "rejected".into(),
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["projection"]["unread"], true);
+
+        // 2. Gmail archive (INBOX -> [Gmail]/All Mail) preserves uid > 0 so subsequent star/undo works!
+        let arch = dispatch(&mut host, "mail:archive", &json!({ "emailId": "g_m1" })).unwrap();
+        let arch_aid = arch["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let claimed_arch =
+            match crate::actions::claim_pending_action(&host.dir, &arch_aid, &mut |_, _| {})
+                .unwrap()
+            {
+                crate::actions::ClaimActionOutcome::Claimed(act) => *act,
+                other => panic!("expected Claimed, got {other:?}"),
+            };
+        assert_eq!(claimed_arch.src_label_id, "INBOX");
+        assert_eq!(claimed_arch.dest_label_id, "__gmail_all__");
+        assert_eq!(claimed_arch.well.as_deref(), Some("archive"));
+
+        let settled_arch = crate::actions::settle_claimed_action(
+            &host.dir,
+            &arch_aid,
+            crate::actions::MailActionSettlementKind::Completed {
+                new_uid: None,
+                new_uid_validity: None,
+                gmail_labels: Some(vec!["UNREAD".into()]),
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settled_arch["status"], "completed");
+        let undo_op_id = settled_arch["opId"].as_str().unwrap().to_owned();
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (fp, uid, labels): (String, i64, String) = conn
+            .query_row(
+                "SELECT m.folder_path, m.uid, gm.labels_json
+                 FROM messages m JOIN gmail_messages gm ON gm.account_id = m.account_id AND gm.provider_id = m.gmail_id
+                 WHERE m.id = 'g_m1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(fp, "[Gmail]/All Mail");
+        assert_eq!(uid, 12345);
+        assert_eq!(labels, "[\"UNREAD\"]");
+        drop(conn);
+
+        // 3. Same-family superseding: claim star gen=1, insert star gen=2 while publishing -> inspect_post_publish_state reports newer_pending=true.
+        let s1 = dispatch(
+            &mut host,
+            "mail:toggleStar",
+            &json!({ "emailId": "g_m1", "isStarred": true }),
+        )
+        .unwrap();
+        let s1_aid = s1["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let s1_claimed =
+            match crate::actions::claim_pending_action(&host.dir, &s1_aid, &mut |_, _| {}).unwrap()
+            {
+                crate::actions::ClaimActionOutcome::Claimed(act) => *act,
+                other => panic!("expected Claimed, got {other:?}"),
+            };
+        let s2 = dispatch(
+            &mut host,
+            "mail:toggleStar",
+            &json!({ "emailId": "g_m1", "isStarred": false }),
+        )
+        .unwrap();
+        let s2_aid = s2["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(s1_aid, s2_aid);
+        let (exists, newer) = crate::actions::inspect_post_publish_state(
+            &host.dir,
+            &s1_aid,
+            &s1_claimed.message_id,
+            s1_claimed.generation,
+            &s1_claimed.kind,
+        )
+        .unwrap();
+        assert!(exists);
+        assert!(newer);
+
+        let sup = crate::actions::settle_claimed_action(
+            &host.dir,
+            &s1_aid,
+            crate::actions::MailActionSettlementKind::Superseded,
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sup["status"], "superseded");
+        // Newer generation's starred=false projection is preserved.
+        assert_eq!(sup["projection"]["isStarred"], false);
+
+        // Settle s2 & undoRemoval so 0 open actions remain.
+        let _ = crate::actions::claim_pending_action(&host.dir, &s2_aid, &mut |_, _| {}).unwrap();
+        let _ = crate::actions::settle_claimed_action(
+            &host.dir,
+            &s2_aid,
+            crate::actions::MailActionSettlementKind::Completed {
+                new_uid: None,
+                new_uid_validity: None,
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let undo_res = dispatch(
+            &mut host,
+            "mail:undoRemoval",
+            &json!({ "opIds": [undo_op_id] }),
+        )
+        .unwrap();
+        assert_eq!(
+            undo_res["value"]["data"]["pending"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

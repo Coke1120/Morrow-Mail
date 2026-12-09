@@ -8,6 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { performance } = require("node:perf_hooks");
 const { createInterface } = require("node:readline");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 const launcher = path.join(__dirname, "morrow-mcp.js");
 const installation = "11111111-1111-4111-8111-111111111111";
@@ -81,10 +82,12 @@ async function exchange(dir, helper, protocolVersion, earlyPing) {
 }
 
 async function main() {
-  const helper = path.resolve(process.argv[2] || "rust/mcp-initialize/target/release/morrow-mcp-initialize" + (process.platform === "win32" ? ".exe" : ""));
+  const root = path.resolve(__dirname, "..");
+  const targetDir = resolveTargetDir(root, "rust/mcp-initialize");
+  const helper = path.resolve(process.argv[2] || path.join(targetDir, "release", "morrow-mcp-initialize" + (process.platform === "win32" ? ".exe" : "")));
   if (!process.argv[2] && !existsSync(helper)) {
     execFileSync("cargo", ["build", "--release", "--locked", "--manifest-path",
-      path.join(__dirname, "../rust/mcp-initialize/Cargo.toml")], { stdio: "inherit" });
+      path.join(root, "rust/mcp-initialize/Cargo.toml"), "--target-dir", targetDir], { stdio: "inherit" });
   }
   const dir = mkdtempSync(path.join(os.tmpdir(), "morrow-mcp-rust-"));
   const samples = { js: [], rust: [], missing: [] };

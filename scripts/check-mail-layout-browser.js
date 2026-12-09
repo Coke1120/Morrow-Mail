@@ -50,7 +50,7 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
      return {emails:rows.slice(p.offset||0,(p.offset||0)+(p.limit||200)),total:rows.length,initialSyncDone:true};
     }return [];
    };
-   offerChangelog=async()=>{};refreshMailVacation=()=>{document.getElementById("mail-ooo").hidden=true};await loadMailColumnOrder();await loadMailView();wireMailColumnEditor();wireMailView();wireSplits();renderAccounts();await loadList(false,0);document.getElementById('mail-ooo').hidden=true;
+   offerChangelog=async()=>{};refreshMailVacation=()=>{document.getElementById("mail-ooo").hidden=true};await loadMailColumnOrder();await loadMailView();wireMailColumns();wireMailView();wireSplits();renderAccounts();await loadList(false,0);document.getElementById('mail-ooo').hidden=true;
   })}
   await page.goto(url);await initialize();
   await page.evaluate(()=>changeMailColumnVisibility('recipient',false));
@@ -71,12 +71,13 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   await page.waitForFunction(()=>state.listSort.sortBy==='subject');assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),dragged);
   await page.reload();await initialize();assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),dragged);
   const beforeKeyboard=await page.evaluate(()=>mailColumnOrder());await page.locator(`[data-sort-key="${beforeKeyboard[1]}"] button`).press('Alt+ArrowLeft');assert.equal(await page.evaluate(()=>mailColumnOrder()[0]),beforeKeyboard[1]);
-  await page.locator('#mail-columns-open').click();await page.locator('#mail-columns[open]').waitFor();
+  assert.equal(await page.locator('#mail-columns, #mail-columns-open').count(),0);
+  await page.locator('[data-sort-key="subject"] button').click({button:'right'});await page.locator('#mail-column-menu').waitFor();
   await page.addScriptTag({url:'/axe.js'});
-  const violations=await page.evaluate(async()=> (await axe.run(document.getElementById('mail-columns'),{runOnly:{type:'tag',values:['wcag2a','wcag2aa']}})).violations.map(v=>v.id));assert.deepEqual(violations,[]);
-  await page.getByRole('button',{name:'Reset column order',exact:true}).click();assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','sender','subject']);
-  await page.getByRole('button',{name:'Move left: Date',exact:true}).click();assert.equal(await page.evaluate(()=>mailColumnOrder()[0]),'date');
-  await page.locator('#mail-columns-close').click();await page.locator('#mail-columns').waitFor({state:'hidden'});
+  const violations=await page.evaluate(async()=> (await axe.run(document.getElementById('mail-column-menu'),{runOnly:{type:'tag',values:['wcag2a','wcag2aa']}})).violations.map(v=>v.id));assert.deepEqual(violations,[]);
+  await page.getByRole('menuitem',{name:'Reset column order',exact:true}).click();assert.deepEqual(await page.evaluate(()=>mailColumnOrder()),['star','date','recipient','sender','subject']);
+  await page.locator('#mail-column-menu').waitFor({state:'hidden'});
+  await page.locator('[data-sort-key="date"] button').press('Alt+ArrowLeft');assert.equal(await page.evaluate(()=>mailColumnOrder()[0]),'date');
   const align=await page.evaluate(()=>({head:[...document.querySelectorAll('.mail-list-columns [role="columnheader"]')].map(n=>n.getBoundingClientRect().x),row:[...document.querySelector('.row-main').children].slice(0,5).map(n=>n.getBoundingClientRect().x)}));assert.ok(align.head.every((x,i)=>Math.abs(x-align.row[i])<2),JSON.stringify(align));
   assert.equal(await page.locator('.all-account-inbox .count').count(),0);assert.ok(await page.locator('button.folder[data-account-id="a"] .count').count()>0);
   await page.locator('.all-starred').click();await page.waitForFunction(()=>state.allInboxStarredOnly&&state.emails.every(r=>r.isStarred));
@@ -101,9 +102,10 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   assert.deepEqual(notificationRoute,{newReaders:1,target:{accountId:'b',messageId:'row-1'},previewReads:0});
   assert.equal(await page.locator('#reader').isVisible(),false);
   const dateStarChips = await verifyDateStarChips(page);
+  const compactHeader = await verifyCompactShellHeader(page, initialize);
   await page.evaluate(()=>showFeatures());assert.match(await page.locator('#features-catalog').textContent(),/Drag headers to reorder columns independently of sorting/);
-  assert.match(await page.locator('#features-catalog').textContent(),/View, beside Search downloaded mail/);
-  assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',url,title:await page.title(),checks:'drag, sort, reload persistence, keyboard/dialog/reset, aligned cells, aggregate flags and live counts, shared mailbox chips, whole All Mail card top corners with negative control, right/bottom/window layouts, splitter keyboard and pointer, selection/search/scroll retention, double-click and keyboard popout, narrow/mobile/light/dark/reduced-motion, rendered Features, status flags, visibility menu/restart, Sync stacking with negative control, hidden-column keyboard order, visible notification popout, axe',outerCorners,columns,dateStarChips,output}));
+  assert.match(await page.locator('#features-catalog').textContent(),/View, beside Search mail in the message list toolbar/);
+  assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',url,title:await page.title(),checks:'drag, sort, reload persistence, keyboard/dialog/reset, aligned cells, aggregate flags and live counts, shared mailbox chips, whole All Mail card top corners with negative control, right/bottom/window layouts, splitter keyboard and pointer, selection/search/scroll retention, double-click and keyboard popout, narrow/mobile/light/dark/reduced-motion, rendered Features, status flags, visibility menu/restart, Sync stacking with negative control, hidden-column keyboard order, visible notification popout, compact shell header & alignment, axe',outerCorners,columns,dateStarChips,compactHeader,output}));
  }finally{await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
 
@@ -262,7 +264,7 @@ async function verifyReadingLayouts(page) {
  await handle.press('ArrowDown');assert.ok((await dimensions()).messages.height>height);
  const box=await handle.boundingBox();await page.mouse.move(box.x+box.width/2,box.y+box.height/2);await page.mouse.down();await page.mouse.move(box.x+box.width/2,box.y+box.height/2+30);await page.mouse.up();
  assert.ok((await dimensions()).messages.height>height+24);
- await page.locator('#search-scope summary').click();
+ await page.locator('#search-scope > summary').click();
  await handle.press('ArrowUp');
  await page.evaluate(()=>setPane('messages',200));
  assert.ok(await page.evaluate(()=>{
@@ -270,7 +272,7 @@ async function verifyReadingLayouts(page) {
   return list.height>=96&&list.bottom<=messages.bottom+1;
  }),'expanded controls must leave a usable list inside the card');
  await page.screenshot({path:path.join(output,'bottom-expanded-search.png')});
- await page.locator('#search-scope summary').click();
+ await page.locator('#search-scope > summary').click();
  const rightWidth=await page.evaluate(()=>state.prefs.layout.list);assert.equal(rightWidth,360);
  await choose('Separate window');
  const row=page.locator('button.message').first();await row.scrollIntoViewIfNeeded();
@@ -323,20 +325,22 @@ async function verifyColumnControls(page, initialize) {
  assert.deepEqual(await page.evaluate(()=>({...state.listSort})),originalSort,'hiding the sorted column keeps sorting');
  await page.keyboard.press('Escape');assert.equal(await page.locator('[data-sort-key="subject"] button').evaluate(node=>node===document.activeElement),true);
  await page.keyboard.press('Shift+F10');await page.keyboard.press('End');
+ assert.equal(await page.locator('#mail-column-menu [data-column-action="reset"]').evaluate(node=>node===document.activeElement),true);
+ await page.keyboard.press('ArrowUp');await page.keyboard.press('ArrowUp');
  assert.equal(await page.locator('#mail-column-menu [data-column="sender"]').evaluate(node=>node===document.activeElement),true);
  assert.equal(await page.locator('#mail-column-menu [data-column="status"]').count(),0);
  await page.keyboard.press('Home');await page.keyboard.press('ArrowDown');await page.keyboard.press('Space');assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),false);
  await page.keyboard.press('Escape');
  await page.reload();await initialize();
  assert.equal(await page.locator('[data-sort-key="sender"]').isVisible(),false);assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),false);
- await page.locator('#mail-columns-open').click();
- assert.equal(await page.locator('[data-visibility="sender"]').isChecked(),false);
- const editorGeometry=await page.locator('#mail-columns-order li').evaluateAll(rows=>rows.map(row=>{const label=row.querySelector('label').getBoundingClientRect(),check=row.querySelector('input').getBoundingClientRect(),move=row.querySelector('button').getBoundingClientRect();return {labelRight:label.right,checkRight:check.right,checkWidth:check.width,moveLeft:move.left}}));
- assert.ok(editorGeometry.every(row=>row.checkWidth<=20&&row.checkRight<=row.labelRight&&row.labelRight+4<=row.moveLeft),JSON.stringify(editorGeometry));
- await page.screenshot({path:path.join(output,'columns-dialog.png')});
- await page.getByRole('button',{name:'Show all columns',exact:true}).click();
- assert.equal(await page.locator('[data-visibility="sender"]').isChecked(),true);
- await page.locator('#mail-columns-close').click();
+ await page.locator('[data-sort-key="subject"] button').click({button:'right'});
+ assert.equal(await page.locator('#mail-column-menu [data-column="sender"]').getAttribute('aria-checked'),'false');
+ const menuGeometry=await page.locator('#mail-column-menu button:not(:disabled)').evaluateAll(buttons=>buttons.map(button=>{const r=button.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,height:r.height}}));
+ assert.ok(menuGeometry.every(row=>row.height>=36&&row.left>=0&&row.right<=1440),JSON.stringify(menuGeometry));
+ await page.screenshot({path:path.join(output,'columns-menu.png')});
+ await page.getByRole('menuitem',{name:'Show all columns',exact:true}).click();
+ assert.equal(await page.locator('[data-sort-key="sender"]').isVisible(),true);
+ assert.equal(await page.locator('[data-sort-key="date"]').isVisible(),true);
  const stacking=[];
  for(const [layout,width,theme,compact] of [['right',1440,'light',true],['bottom',1440,'dark',false],['window',900,'light',true],['right',760,'dark',false]]) {
   await page.setViewportSize({width,height:800});
@@ -370,13 +374,17 @@ async function verifyColumnControls(page, initialize) {
   await page.keyboard.press('Escape');stacking.push({layout,width,theme,compact,...result});
  }
  await page.setViewportSize({width:900,height:700});
- await page.locator('#mail-columns-open').tap();
- for(const key of ['star','date','recipient','sender'])await page.locator(`[data-visibility="${key}"]`).tap();
- await page.locator('#mail-columns-close').click();
+ await page.locator('[data-sort-key="subject"] button').scrollIntoViewIfNeeded();
+ await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ await page.locator('[data-sort-key="subject"] button').click({button:'right'});
+ for(const key of ['star','date','recipient','sender'])await page.locator(`#mail-column-menu [data-column="${key}"]`).tap();
+ await page.keyboard.press('Escape');
  assert.equal(await page.locator('.mail-list-columns [role="columnheader"]:visible').count(),1);
  const overflow=await page.locator('#message-list').evaluate(node=>node.scrollWidth>node.clientWidth);assert.equal(overflow,false,'hiding columns reduces the grid minimum width');
  await page.screenshot({path:path.join(output,'subject-only-narrow.png')});
- await page.locator('#mail-columns-open').click();await page.getByRole('button',{name:'Show all columns',exact:true}).click();await page.locator('#mail-columns-close').click();
+ await page.locator('[data-sort-key="subject"] button').scrollIntoViewIfNeeded();
+ await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ await page.locator('[data-sort-key="subject"] button').click({button:'right'});await page.getByRole('menuitem',{name:'Show all columns',exact:true}).click();
  await page.setViewportSize({width:1440,height:900});
  await page.evaluate(()=>{
   state.allInbox=true;state.outbox=true;state.prefs.mailView={layout:'window',listHeight:320};state.prefs.compactList=true;
@@ -390,7 +398,7 @@ async function verifyColumnControls(page, initialize) {
  const disabledHeader=await page.locator('[data-sort-key="recipient"] button').boundingBox();
  await page.mouse.click(disabledHeader.x+12,disabledHeader.y+12,{button:'right'});
  assert.equal(await page.locator('#mail-column-menu').isVisible(),true,'Outbox disabled sorting header still offers column choices');await page.keyboard.press('Escape');
- return {stacking,menuAxeViolations:a11y,editorGeometry,subjectOnlyOverflow:overflow,outboxRecipients:'formatted multi-account To and empty To passed'};
+ return {stacking,menuAxeViolations:a11y,menuGeometry,subjectOnlyOverflow:overflow,outboxRecipients:'formatted multi-account To and empty To passed'};
 }
 
 
@@ -484,4 +492,109 @@ async function verifyDateStarChips(page) {
    assert.ok(await page.evaluate(()=>state.emails.length && state.emails.every(row=>row.accountId==='a')),label);
  }
  return {aggregate:labels,account:labels,stars:'mouse and keyboard preserve focus and selection',axe:violations};
+}
+
+async function verifyCompactShellHeader(page, initialize) {
+ await page.reload();
+ await initialize();
+ await page.evaluate(async () => {
+  await saveMailView({ layout: 'right', listHeight: 320 });
+  state.prefs.chips = false;
+  state.outbox = false;
+  window.morrowCompactMail?.mountInbox();
+  renderAccounts();
+  renderList();
+  paintSyncControl();
+  document.documentElement.style.setProperty('--folders', '220px');
+  document.documentElement.style.setProperty('--list', '360px');
+ });
+ await page.setViewportSize({ width: 1440, height: 960 });
+ const firstId = await page.locator('.message-row').nth(0).getAttribute('data-email-id');
+ const secondId = await page.locator('.message-row').nth(1).getAttribute('data-email-id');
+ await page.locator('.message-row button.message').nth(0).click();
+ await page.waitForFunction(id => state.email?.id === id, firstId);
+ await page.locator('.message-row button.message').nth(1).click();
+ await page.waitForFunction(id => state.email?.id === id, secondId);
+ const checkGeometry = async (listWidth, viewportWidth, viewportHeight, expectSingleRow) => {
+  await page.setViewportSize({ width: viewportWidth, height: viewportHeight });
+  await page.evaluate(w => { document.documentElement.style.setProperty('--list', w + 'px'); }, listWidth);
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  return page.evaluate(singleRow => {
+   const headerEl = document.querySelector('.workspace > header');
+   const headerHidden = getComputedStyle(headerEl).display === 'none';
+   const compose = document.getElementById('compose-open');
+   const scheduled = document.getElementById('scheduled-open');
+   const sideMail = document.getElementById('side-mail');
+   const listHead = document.getElementById('list-head');
+   const messages = document.getElementById('messages');
+   const reader = document.getElementById('reader');
+   const readerActions = reader.querySelector(':scope > .reader-actions');
+   const back = readerActions.querySelector('[data-action="reader-back"]');
+   const forward = readerActions.querySelector('[data-action="reader-forward"]');
+   const reply = readerActions.querySelector('[data-action="reply"]');
+   const controls = ['#list-title', '#refresh', '#select-visible', '#list-filter', '#compact-filters-open', '#compact-search-open', '#mail-view-open']
+    .map(sel => {
+     const el = document.querySelector(sel);
+     const r = el.getBoundingClientRect();
+     return { sel, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+   const headRect = listHead.getBoundingClientRect();
+   const sameRow = controls.every(c => Math.abs((c.top + c.bottom) / 2 - (controls[0].top + controls[0].bottom) / 2) <= 4);
+   const noControlOverlap = controls.every((a, i) => controls.slice(i + 1).every(b =>
+    a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5
+   ));
+   const insideListHead = controls.every(c => c.left >= headRect.left - 0.5 && c.right <= headRect.right + 0.5 && c.bottom <= headRect.bottom + 0.5);
+   const readerButtons = [...readerActions.querySelectorAll('button')].filter(b => b.offsetParent !== null).map(b => {
+    const r = b.getBoundingClientRect();
+    return { action: b.dataset.action || b.id, left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+   });
+   const readerRect = readerActions.getBoundingClientRect();
+   const noReaderOverlap = readerButtons.every((a, i) => readerButtons.slice(i + 1).every(b =>
+    a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5
+   ));
+   const readerInsideBar = readerButtons.every(b => b.left >= readerRect.left - 0.5 && b.right <= readerRect.right + 0.5);
+   return {
+    headerHidden,
+    composeInSidebar: sideMail.contains(compose) && compose.getBoundingClientRect().bottom <= scheduled.getBoundingClientRect().top + 1,
+    topAligned: Math.abs(compose.getBoundingClientRect().top - messages.getBoundingClientRect().top) <= 2 && Math.abs(messages.getBoundingClientRect().top - reader.getBoundingClientRect().top) <= 2,
+    sameRow,
+    expectSingleRow: singleRow,
+    noControlOverlap,
+    insideListHead,
+    noSeparateHistoryRow: reader.querySelectorAll(':scope > .reader-navigation[aria-label="Message history"]').length === 0,
+    historyInlineBeforeReply: !!back && !!forward && !!reply && back.getBoundingClientRect().right <= forward.getBoundingClientRect().left + 1 && forward.getBoundingClientRect().right <= reply.getBoundingClientRect().left + 1,
+    backEnabled: !!back && !back.disabled && back.getAttribute('aria-label') === 'Back' && back.title === 'Back',
+    forwardDisabled: !!forward && forward.disabled && forward.getAttribute('aria-label') === 'Forward' && forward.title === 'Forward',
+    noReaderOverlap,
+    readerInsideBar,
+    noPageOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+   };
+  }, expectSingleRow);
+ };
+ for (const [listW, vw, vh, single] of [[520, 1440, 960, true], [360, 1440, 960, true], [360, 760, 800, true], [320, 390, 844, true]]) {
+  const g = await checkGeometry(listW, vw, vh, single);
+  assert.equal(g.headerHidden, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.composeInSidebar, true, JSON.stringify({ listW, vw, g }));
+  if (vw > 800) assert.equal(g.topAligned, true, JSON.stringify({ listW, vw, g }));
+  if (single) assert.equal(g.sameRow, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.noControlOverlap, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.insideListHead, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.noSeparateHistoryRow, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.historyInlineBeforeReply, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.backEnabled, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.forwardDisabled, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.noReaderOverlap, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.readerInsideBar, true, JSON.stringify({ listW, vw, g }));
+  assert.equal(g.noPageOverflow, true, JSON.stringify({ listW, vw, g }));
+ }
+ await page.setViewportSize({ width: 1440, height: 960 });
+ await page.locator('#reader [data-action="reader-back"]').click();
+ await page.waitForFunction(id => state.email?.id === id, firstId);
+ assert.equal(await page.locator('#reader [data-action="reader-forward"]').isDisabled(), false);
+ await page.addScriptTag({ url: '/axe.js' });
+ const violations = await page.evaluate(async () => (await axe.run({
+  include: [['#side-mail'], ['#list-head'], ['#reader']]
+ }, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa'] } })).violations.map(v => ({ id: v.id, nodes: v.nodes.map(n => n.target) })));
+ assert.deepEqual(violations, []);
+ return { aligned: true, singleRowWidths: [520, 360], narrowChecked: [760, 390], axeViolations: 0 };
 }

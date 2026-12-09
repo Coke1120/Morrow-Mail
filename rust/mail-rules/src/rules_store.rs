@@ -4,7 +4,7 @@ use crate::net::{api_json, AccountRow, ApiError, TestLoopbackEndpoints};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,7 +86,11 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
         .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
     Ok(conn)
 }
@@ -540,6 +544,400 @@ pub fn ensure_inbox_rules_table(db: &Connection) -> Result<(), ApiError> {
     .map_err(|_| ApiError::new("mail_db", "Could not prepare inbox rules table."))
 }
 
+pub fn ensure_blocked_sender_rules_table(db: &Connection) -> Result<(), ApiError> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS blocked_sender_rules (
+            account_id TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            sender_email TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, rule_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_blocked_sender_rules_lookup
+            ON blocked_sender_rules (account_id, sender_email);",
+    )
+    .map_err(|_| ApiError::new("mail_db", "Could not prepare blocked sender rules table."))
+}
+
+pub const BLOCKED_SENDER_PREFIX: &str = "Blocked sender: ";
+
+/// Strictly normalizes a single bare email address (`local@domain.tld`) for `block_sender` rules.
+pub fn normalize_block_sender_email(raw: &str) -> Result<String, ApiError> {
+    let invalid = || ApiError::new("invalid", "Enter a single valid email address to block.");
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 512
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '\0'..='\u{1f}' | '\u{7f}'))
+    {
+        return Err(invalid());
+    }
+    let candidate = if trimmed.contains('<') || trimmed.contains('>') {
+        let Some(without_end) = trimmed.strip_suffix('>') else {
+            return Err(invalid());
+        };
+        let Some((prefix, inside)) = without_end.rsplit_once('<') else {
+            return Err(invalid());
+        };
+        if prefix.contains(['<', '>', '@', ';', '\r', '\n']) {
+            return Err(invalid());
+        }
+        inside.trim()
+    } else {
+        trimmed
+    };
+
+    if candidate.is_empty() || candidate.chars().count() > 200 {
+        return Err(invalid());
+    }
+    if candidate.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\0'..='\u{1f}'
+                    | '\u{7f}'
+                    | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '\\'
+                    | '/'
+            )
+    }) {
+        return Err(invalid());
+    }
+    let Some((local, domain)) = candidate.split_once('@') else {
+        return Err(invalid());
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || domain.is_empty()
+        || domain.contains('@')
+        || !local.is_ascii()
+        || !domain.is_ascii()
+    {
+        return Err(invalid());
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2
+        || labels.iter().any(|lbl| {
+            lbl.is_empty()
+                || lbl.len() > 63
+                || lbl.starts_with('-')
+                || lbl.ends_with('-')
+                || !lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(invalid());
+    }
+    let tld = labels.last().copied().unwrap_or("");
+    if tld.len() < 2 || tld.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    Ok(candidate.to_ascii_lowercase())
+}
+
+fn collect_alias_emails(value: &Value, out: &mut HashSet<String>) {
+    let push = |raw: &str, out: &mut HashSet<String>| {
+        if let Ok(addr) = normalize_block_sender_email(raw) {
+            out.insert(addr);
+        }
+    };
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    push(s, out);
+                } else if let Some(obj) = item.as_object() {
+                    for key in ["email", "address"] {
+                        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                            push(s, out);
+                        }
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(s) = map.get("email").and_then(Value::as_str) {
+                push(s, out);
+            }
+            for list_key in ["identities", "aliases", "sendAs"] {
+                if let Some(arr) = map.get(list_key) {
+                    collect_alias_emails(arr, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn own_account_emails(db: &Connection) -> HashSet<String> {
+    let mut own = HashSet::new();
+    let Ok(mut col_stmt) = db.prepare("PRAGMA table_info(accounts)") else {
+        return own;
+    };
+    let cols: HashSet<String> = col_stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect();
+    if cols.is_empty() || !cols.contains("email") {
+        return own;
+    }
+    let user_expr = if cols.contains("username") {
+        "COALESCE(username, '')"
+    } else {
+        "''"
+    };
+    let send_as_expr = if cols.contains("send_as_json") {
+        "send_as_json"
+    } else {
+        "NULL"
+    };
+    let sql = format!("SELECT email, {user_expr}, {send_as_expr} FROM accounts");
+    let Ok(mut stmt) = db.prepare(&sql) else {
+        return own;
+    };
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok);
+    for (email, username, send_as_json) in rows {
+        if let Ok(addr) = normalize_block_sender_email(&email) {
+            own.insert(addr);
+        }
+        if username.contains('@') {
+            if let Ok(addr) = normalize_block_sender_email(&username) {
+                own.insert(addr);
+            }
+        }
+        if let Some(raw_json) = send_as_json.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
+                collect_alias_emails(&parsed, &mut own);
+            }
+        }
+    }
+    own
+}
+
+pub fn assert_not_self_block(db: &Connection, sender_email: &str) -> Result<(), ApiError> {
+    if own_account_emails(db).contains(sender_email) {
+        return Err(ApiError::new(
+            "self_block",
+            "You cannot block your own email address.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn list_blocked_sender_rules_map(
+    db: &Connection,
+    account_id: &str,
+) -> Result<HashMap<String, String>, ApiError> {
+    ensure_blocked_sender_rules_table(db)?;
+    let mut stmt = db
+        .prepare("SELECT rule_id, sender_email FROM blocked_sender_rules WHERE account_id = ?1")
+        .map_err(|_| ApiError::new("mail_db", "Blocked sender rules query failed."))?;
+    let rows = stmt
+        .query_map([account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|_| ApiError::new("mail_db", "Blocked sender rules query failed."))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()
+        .map_err(|_| ApiError::new("mail_db", "Blocked sender rules query failed."))?;
+    Ok(rows)
+}
+
+pub fn upsert_blocked_sender_rule(
+    db: &Connection,
+    account_id: &str,
+    rule_id: &str,
+    sender_email: &str,
+) -> Result<(), ApiError> {
+    ensure_blocked_sender_rules_table(db)?;
+    db.execute(
+        "INSERT OR REPLACE INTO blocked_sender_rules (account_id, rule_id, sender_email, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![account_id, rule_id, sender_email, now_iso_utc()],
+    )
+    .map_err(|_| ApiError::new("mail_db", "Could not record blocked sender rule."))?;
+    Ok(())
+}
+
+pub fn delete_blocked_sender_rule(
+    db: &Connection,
+    account_id: &str,
+    rule_id: &str,
+) -> Result<(), ApiError> {
+    ensure_blocked_sender_rules_table(db)?;
+    db.execute(
+        "DELETE FROM blocked_sender_rules WHERE account_id = ?1 AND rule_id = ?2",
+        params![account_id, rule_id],
+    )
+    .map_err(|_| ApiError::new("mail_db", "Could not remove blocked sender rule."))?;
+    Ok(())
+}
+
+pub fn prune_stale_blocked_sender_rules(
+    db: &Connection,
+    account_id: &str,
+    live_rules: &[Value],
+) -> Result<(), ApiError> {
+    if live_rules.len() >= MAX_REMOTE_RULES {
+        return Ok(());
+    }
+    ensure_blocked_sender_rules_table(db)?;
+    let live_ids: HashSet<&str> = live_rules.iter().filter_map(|r| r["id"].as_str()).collect();
+    let existing = list_blocked_sender_rules_map(db, account_id)?;
+    for rule_id in existing.keys() {
+        if !live_ids.contains(rule_id.as_str()) {
+            delete_blocked_sender_rule(db, account_id, rule_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn has_only_from_match(rule: &Value) -> bool {
+    let m = &rule["match"];
+    m["to"].as_str().unwrap_or("").trim().is_empty()
+        && m["subject"].as_str().unwrap_or("").trim().is_empty()
+        && m["text"].as_str().unwrap_or("").trim().is_empty()
+        && m["hasAttachment"].is_null()
+}
+
+fn implicit_named_block_sender(rule: &Value) -> Option<String> {
+    if rule["editable"].as_bool() == Some(false) || !has_only_from_match(rule) {
+        return None;
+    }
+    let name = rule["name"].as_str().unwrap_or("").trim();
+    let suffix = name.strip_prefix(BLOCKED_SENDER_PREFIX)?;
+    let name_addr = normalize_block_sender_email(suffix).ok()?;
+    let from_addr =
+        normalize_block_sender_email(rule["match"]["from"].as_str().unwrap_or("")).ok()?;
+    if name_addr != from_addr {
+        return None;
+    }
+    let actions = &rule["actions"];
+    if actions["star"].as_bool() == Some(true) || actions["archive"].as_bool() == Some(true) {
+        return None;
+    }
+    let has_block_action = actions["trash"].as_bool() == Some(true)
+        || !actions["moveToId"].as_str().unwrap_or("").trim().is_empty();
+    has_block_action.then_some(name_addr)
+}
+
+pub fn annotate_rule_kinds(
+    rules: &mut [Value],
+    backend: &str,
+    blocked_map: &HashMap<String, String>,
+) {
+    for rule in rules {
+        let id = rule["id"].as_str().unwrap_or("").to_owned();
+        let tracked = blocked_map.get(&id).and_then(|s| {
+            normalize_block_sender_email(s)
+                .ok()
+                .or_else(|| (!s.is_empty()).then(|| s.clone()))
+        });
+        let matched = tracked.or_else(|| {
+            if backend == "gmail" {
+                None
+            } else {
+                implicit_named_block_sender(rule)
+            }
+        });
+        if let Some(obj) = rule.as_object_mut() {
+            if let Some(addr) = matched {
+                obj.insert("kind".into(), json!("block_sender"));
+                obj.insert("blockedSender".into(), json!(addr));
+            } else {
+                obj.insert("kind".into(), json!("general"));
+                obj.remove("blockedSender");
+            }
+        }
+    }
+}
+
+pub fn is_equivalent_block_sender_rule(
+    rule: &Value,
+    addr: &str,
+    backend: &str,
+    junk_folder_id: &str,
+    require_enabled: bool,
+) -> bool {
+    if rule["editable"].as_bool() == Some(false) {
+        return false;
+    }
+    if require_enabled && rule["enabled"].as_bool() == Some(false) {
+        return false;
+    }
+    if !has_only_from_match(rule) {
+        return false;
+    }
+    let Ok(rule_from) = normalize_block_sender_email(rule["match"]["from"].as_str().unwrap_or(""))
+    else {
+        return false;
+    };
+    if rule_from != addr {
+        return false;
+    }
+    let actions = &rule["actions"];
+    if actions["star"].as_bool() == Some(true) || actions["archive"].as_bool() == Some(true) {
+        return false;
+    }
+    let move_to = actions["moveToId"].as_str().unwrap_or("").trim();
+    let trash = actions["trash"].as_bool() == Some(true);
+    match backend {
+        "gmail" => {
+            trash
+                && move_to.is_empty()
+                && actions["addLabelIds"]
+                    .as_array()
+                    .is_none_or(|items| items.is_empty())
+        }
+        "microsoft" | "imap" => {
+            if junk_folder_id.is_empty() {
+                trash && move_to.is_empty()
+            } else {
+                move_to == junk_folder_id || (trash && move_to.is_empty())
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn enable_local_rule(db: &Connection, account_id: &str, id: &str) -> Result<Value, ApiError> {
+    ensure_inbox_rules_table(db)?;
+    db.execute(
+        "UPDATE inbox_rules SET enabled = 1, updated_at = ?1 WHERE account_id = ?2 AND id = ?3",
+        params![now_iso_utc(), account_id, id],
+    )
+    .map_err(|_| ApiError::new("mail_db", "Could not enable inbox rule."))?;
+    local_rule_by_id(db, account_id, id).ok_or_else(|| {
+        ApiError::new(
+            "not-found",
+            "That inbox rule is no longer on this computer.",
+        )
+    })
+}
+
 fn decode_local_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let id: String = row.get(0)?;
     let name: String = row.get(1)?;
@@ -554,6 +952,7 @@ fn decode_local_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": id,
         "name": name,
+        "kind": "general",
         "enabled": enabled != 0,
         "editable": true,
         "unsupported": "",
@@ -568,30 +967,37 @@ fn decode_local_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 
 pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>, ApiError> {
     ensure_inbox_rules_table(db)?;
+    let blocked_map = list_blocked_sender_rules_map(db, account_id)?;
     let mut stmt = db
         .prepare(
             "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
              FROM inbox_rules WHERE account_id = ?1 ORDER BY position ASC, id ASC",
         )
         .map_err(|_| ApiError::new("mail_db", "Inbox rules query failed."))?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([account_id], decode_local_rule)
         .map_err(|_| ApiError::new("mail_db", "Inbox rules query failed."))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| ApiError::new("mail_db", "Inbox rules query failed."))?;
+    annotate_rule_kinds(&mut rows, "imap", &blocked_map);
     Ok(rows)
 }
 
 fn local_rule_by_id(db: &Connection, account_id: &str, id: &str) -> Option<Value> {
-    db.query_row(
-        "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
-         FROM inbox_rules WHERE account_id = ?1 AND id = ?2",
-        params![account_id, id],
-        decode_local_rule,
-    )
-    .optional()
-    .ok()
-    .flatten()
+    let mut rule = db
+        .query_row(
+            "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
+             FROM inbox_rules WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id],
+            decode_local_rule,
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    if let Ok(blocked_map) = list_blocked_sender_rules_map(db, account_id) {
+        annotate_rule_kinds(std::slice::from_mut(&mut rule), "imap", &blocked_map);
+    }
+    Some(rule)
 }
 
 fn new_rule_id() -> String {
@@ -725,6 +1131,7 @@ pub fn delete_local_rule(db: &Connection, account_id: &str, id: &str) -> Result<
             "That inbox rule is no longer on this computer.",
         ));
     }
+    delete_blocked_sender_rule(db, account_id, id)?;
     Ok(())
 }
 
@@ -879,6 +1286,7 @@ pub fn from_gmail_filter(filter: &Value) -> Option<Value> {
     Some(json!({
         "id": id,
         "name": "",
+        "kind": "general",
         "enabled": true,
         "editable": unsupported.is_empty(),
         "unsupported": unsupported,
@@ -1047,6 +1455,7 @@ pub fn from_graph_rule(rule: &Value, archive_folder_id: &str) -> Option<Value> {
     Some(json!({
         "id": id,
         "name": rule["displayName"].as_str().unwrap_or("").trim(),
+        "kind": "general",
         "enabled": rule["isEnabled"].as_bool() != Some(false),
         "editable": !unsupported,
         "unsupported": if unsupported { "custom" } else { "" },
@@ -1277,6 +1686,30 @@ pub fn list_graph_rules(
     Ok(rules)
 }
 
+pub fn create_graph_rule_with_sequence(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    rule: &NormalizedRule,
+    sequence: i64,
+    archive_folder_id: &str,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<Value, ApiError> {
+    let overrides = TestLoopbackEndpoints::from_env();
+    let base = format!("{}/mailFolders/inbox/messageRules", graph_root(&overrides));
+    let body = graph_body(rule, sequence, archive_folder_id)?;
+    let created_json = api_json(
+        host,
+        account,
+        "rules",
+        &base,
+        "POST",
+        Some(&body),
+        check_current,
+    )?;
+    from_graph_rule(&created_json, archive_folder_id)
+        .ok_or_else(|| ApiError::new("provider", "Outlook did not return the new rule."))
+}
+
 pub fn save_graph_rule(
     host: &mut dyn SpokeHost,
     account: &AccountRow,
@@ -1316,18 +1749,14 @@ pub fn save_graph_rule(
             + 1
     };
 
-    let body = graph_body(rule, sequence, archive_folder_id)?;
-    let created_json = api_json(
+    let created = create_graph_rule_with_sequence(
         host,
         account,
-        "rules",
-        &base,
-        "POST",
-        Some(&body),
+        rule,
+        sequence,
+        archive_folder_id,
         check_current,
     )?;
-    let created = from_graph_rule(&created_json, archive_folder_id)
-        .ok_or_else(|| ApiError::new("provider", "Outlook did not return the new rule."))?;
     if !rule.id.is_empty() && created["id"].as_str() != Some(rule.id.as_str()) {
         let del_url = format!("{base}/{}", rule.id);
         if let Err(err) = api_json(

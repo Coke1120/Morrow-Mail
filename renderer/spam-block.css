@@ -1,0 +1,121 @@
+.spam-block-alert {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger, #c62828);
+  background: color-mix(in srgb, var(--danger, #c62828) 10%, transparent);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.spam-block-check {
+  margin: 10px 0 6px;
+}
+
+.spam-block-preview {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt, var(--hover));
+}
+
+.spam-block-address {
+  margin: 0 0 4px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.blocked-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.blocked-controls select,
+.blocked-controls input[type="search"] {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.blocked-add-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 10px 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+
+.blocked-add-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.blocked-grants {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.blocked-grant-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+
+.blocked-grant-row p {
+  margin: 0;
+  flex: 1 1 220px;
+}
+
+.blocked-sender-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.blocked-sender-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.blocked-sender-email {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.blocked-sender-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.blocked-account-badge,
+.blocked-scope-badge,
+.rule-kind-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  color: var(--muted, var(--ink));
+}

@@ -1,13 +1,14 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const { createLocalMessageLinks } = require("./fixtures/rust-parity/local-message-link");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 assert.equal(process.platform, "darwin", "Run in a graphical macOS session");
 assert.equal(process.arch, "arm64", "Run on macOS ARM64 with native Node.js");
@@ -15,7 +16,7 @@ assert.equal(process.arch, "arm64", "Run on macOS ARM64 with native Node.js");
 const root = path.resolve(__dirname, "..");
 const crate = "rust/desktop-macos";
 const manifest = path.join(crate, "Cargo.toml");
-const target = path.join(root, crate, "target");
+const target = resolveTargetDir(root, crate);
 const env = { ...process.env, CARGO_TARGET_DIR: target };
 const binary = path.join(target, "debug", "morrow-desktop-macos");
 
@@ -237,6 +238,65 @@ try {
   const shellState = JSON.parse(fs.readFileSync(path.join(profile, "window-state.json"), "utf8"));
   assert.equal(shellState.width, 860);
   assert.equal(shellState.height, 560);
+
+  // Verify Z2-03: killing morrow-desktop-macos (SIGTERM -> stdin EOF) exits morrow-webview with zero orphan GUI process.
+  const z203Profile = fs.mkdtempSync(path.join(tempRoot, "morrow-dev-profile-z203-"));
+  try {
+    await new Promise((resolve, reject) => {
+      const proc = spawn(binary, [root, "--live-profile", z203Profile], {
+        cwd: root,
+        env: { ...env, MORROW_MAIL_SECRETS: "memory" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let settled = false;
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer = setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch {}
+        finish(new Error("Timed out waiting for Z2-03 SIGTERM orphan check"));
+      }, 8000);
+      setTimeout(() => {
+        let webviewPid = null;
+        try {
+          const out = execFileSync("pgrep", ["-P", String(proc.pid)], { encoding: "utf8" }).trim();
+          webviewPid = Number(out.split(/\s+/)[0]);
+        } catch (err) {
+          try { proc.kill("SIGKILL"); } catch {}
+          finish(new Error(`Failed to locate morrow-webview child of ${proc.pid}: ${err.message}`));
+          return;
+        }
+        if (!Number.isInteger(webviewPid) || webviewPid <= 0) {
+          try { proc.kill("SIGKILL"); } catch {}
+          finish(new Error(`Invalid morrow-webview pid: ${webviewPid}`));
+          return;
+        }
+        try { proc.kill("SIGTERM"); } catch {}
+        const deadline = Date.now() + 2500;
+        const poll = () => {
+          let alive = false;
+          try { process.kill(webviewPid, 0); alive = true; } catch {}
+          if (!alive) {
+            finish();
+            return;
+          }
+          if (Date.now() >= deadline) {
+            try { process.kill(webviewPid, "SIGKILL"); } catch {}
+            finish(new Error(`morrow-webview pid ${webviewPid} remained alive as orphan after parent SIGTERM`));
+            return;
+          }
+          setTimeout(poll, 50);
+        };
+        setTimeout(poll, 100);
+      }, 1200);
+    });
+  } finally {
+    fs.rmSync(z203Profile, { recursive: true, force: true });
+  }
 
   const readerState = JSON.parse(fs.readFileSync(path.join(profile, "reader-window-state.json"), "utf8"));
   assert.equal(readerState.width, 780);

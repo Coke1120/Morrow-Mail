@@ -12,6 +12,7 @@ function mailbox(run) {
   run("check-cross-mailbox-move-ui.js", 60_000);
   run("check-cross-mailbox-copy-ui.js", 60_000);
   run("check-message-context-menu.js");
+  run("check-spam-block-ui.js");
   run("check-mail-shortcut-target.js");
   run("check-mail-delete-selection.js", 60_000);
   run("check-bot-send-confirm-ui.js");
@@ -27,6 +28,7 @@ function mailbox(run) {
   run("check-rust-mail-protocol-parse.cjs", 0);
   run("check-rust-mail-storage.cjs", 0);
   run("check-rust-sqlite-fts.cjs", 0);
+  run("bench-rust-baseline.cjs", 0, ["--check-digests"]);
   run("check-rust-mail-client.cjs", 0);
   run("check-rust-mail-engine.cjs", 0);
   run("check-rust-mailbox-state.cjs", 0);

@@ -14,7 +14,7 @@ pub mod identity;
 pub mod ipc;
 pub mod list;
 pub mod reply;
-mod storage;
+pub mod storage;
 pub mod templates_signatures;
 
 use serde_json::Value;
