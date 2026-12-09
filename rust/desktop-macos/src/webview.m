@@ -2,7 +2,111 @@
 #import <WebKit/WebKit.h>
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <math.h>
 #include <signal.h>
+#include <sys/stat.h>
+
+static BOOL isSafeRegularSingleLinkFile(NSString *path) {
+    if (!path.length) return NO;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return NO;
+    return !S_ISLNK(st.st_mode) && S_ISREG(st.st_mode) && st.st_nlink == 1;
+}
+
+static BOOL isSafeRegularDir(NSString *path) {
+    if (!path.length) return NO;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return NO;
+    return !S_ISLNK(st.st_mode) && S_ISDIR(st.st_mode);
+}
+
+static BOOL isSafeSaveTargetPath(NSString *path) {
+    if (!path.length || ![path hasPrefix:@"/"]) return NO;
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    if (!isSafeRegularDir(parent)) return NO;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) == 0) {
+        return !S_ISLNK(st.st_mode) && S_ISREG(st.st_mode) && st.st_nlink == 1;
+    }
+    return errno == ENOENT;
+}
+
+static NSString *sanitizePanelFilename(id rawName, NSString *fallback) {
+    NSString *text = [rawName isKindOfClass:NSString.class] ? (NSString *)rawName : @"";
+    NSString *base = text.lastPathComponent ?: @"";
+    NSMutableString *clean = [NSMutableString new];
+    for (NSUInteger i = 0; i < base.length; i++) {
+        unichar ch = [base characterAtIndex:i];
+        if (ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\' || ch == ':') {
+            [clean appendString:@"_"];
+        } else {
+            [clean appendFormat:@"%C", ch];
+        }
+    }
+    NSString *trimmed = [clean stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
+        return fallback;
+    }
+    if (trimmed.length > 240) {
+        trimmed = [trimmed substringToIndex:240];
+    }
+    return trimmed;
+}
+
+static NSString *attachmentExtensionSuffix(NSString *original) {
+    if (!original.length) return @"";
+    NSString *lower = original.lowercaseString;
+    for (NSString *tarSuffix in @[@".tar.gz", @".tar.bz2", @".tar.xz", @".tar.zst"]) {
+        if (lower.length > tarSuffix.length && [lower hasSuffix:tarSuffix]) {
+            return [original substringFromIndex:(original.length - tarSuffix.length)];
+        }
+    }
+    NSRange dot = [original rangeOfString:@"." options:NSBackwardsSearch];
+    if (dot.location == NSNotFound || dot.location == 0 || dot.location + 1 >= original.length) {
+        return @"";
+    }
+    NSString *ext = [original substringFromIndex:dot.location];
+    if (ext.length > 17) return @"";
+    return ext;
+}
+
+static NSString *proposedDownloadFilename(NSDictionary *payload) {
+    NSString *proposed = [payload[@"proposedFilename"] isKindOfClass:NSString.class] ? payload[@"proposedFilename"] : nil;
+    if (proposed.length) {
+        return sanitizePanelFilename(proposed, @"attachment");
+    }
+    NSString *stem = [payload[@"renameStem"] isKindOfClass:NSString.class] ? payload[@"renameStem"] : nil;
+    NSString *orig = [payload[@"filename"] isKindOfClass:NSString.class] ? payload[@"filename"] : nil;
+    if (stem.length && orig.length) {
+        NSString *trimmedStem = [stem stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmedStem.length) {
+            NSString *ext = attachmentExtensionSuffix(orig);
+            NSString *combined = ext.length ? [trimmedStem stringByAppendingString:ext] : trimmedStem;
+            return sanitizePanelFilename(combined, @"attachment");
+        }
+    }
+    return sanitizePanelFilename(orig, @"attachment");
+}
+
+static BOOL isDangerousExternalExtension(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    if (!ext.length) return NO;
+    static NSSet<NSString *> *blocked = nil;
+    if (!blocked) {
+        blocked = [NSSet setWithArray:@[
+            @"app", @"command", @"pkg", @"mpkg", @"terminal", @"tool",
+            @"workflow", @"action", @"scpt", @"applescript", @"osascript",
+            @"sh", @"zsh", @"bash", @"csh", @"pl", @"py", @"rb",
+            @"dmg", @"inetloc", @"webloc", @"fileloc"
+        ]];
+    }
+    return [blocked containsObject:ext];
+}
+
+static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
+    return [payload[@"cancelled"] isEqual:@YES] || [payload[@"canceled"] isEqual:@YES];
+}
 
 @protocol MorrowUNMutableContent <NSObject>
 @property(nonatomic, copy) NSString *title;
@@ -65,6 +169,8 @@
 @property(nonatomic) BOOL pdf;
 @property(nonatomic, strong) NSNumber *composeID;
 @property(nonatomic, strong) NSNumber *translateID;
+@property(nonatomic, copy) NSString *channel;
+@property(nonatomic, copy) NSString *revealToken;
 @end
 
 @implementation PendingWebReply
@@ -107,8 +213,8 @@
 @end
 
 @interface MorrowWebView : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation,
-                                      WKNavigationDelegate, WKURLSchemeHandler, WKScriptMessageHandlerWithReply,
-                                      MorrowUNUserNotificationCenterDelegate>
+                                      WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler,
+                                      WKScriptMessageHandlerWithReply, MorrowUNUserNotificationCenterDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSWindow *readerWindow;
@@ -160,6 +266,19 @@
 @property(nonatomic) BOOL stdinClosed;
 @property(nonatomic) void *unFramework;
 @property(nonatomic) BOOL notificationsSupported;
+@property(nonatomic, copy) NSString *dataStoreId;
+@property(nonatomic, strong) WKWebsiteDataStore *sharedDataStore;
+@property(nonatomic, strong) NSMutableArray<NSString *> *savedLocationOrder;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *savedLocationPaths;
+@property(nonatomic, copy) NSString *pendingQuitNonce;
+@property(nonatomic) BOOL pendingQuitShown;
+@property(nonatomic, strong) NSMutableArray<NSNumber *> *smokeConfirmQueue;
+@property(nonatomic, copy) NSString *smokeLastConfirmMessage;
+@property(nonatomic, strong) NSMutableArray *smokeOpenPanelQueue;
+@property(nonatomic, strong) NSMutableArray *smokeNativePanelQueue;
+@property(nonatomic) NSUInteger smokeSecondaryClosedCount;
+@property(nonatomic) NSUInteger smokeOpenPanelCount;
+@property(nonatomic) BOOL smokeReaderClosedViaScript;
 - (void)startStdinReaderThread;
 - (void)fail:(NSString *)message;
 - (NSDictionary *)rustReply:(NSDictionary *)request;
@@ -174,13 +293,20 @@
         _pendingLock = [NSLock new];
         _pendingAsync = [NSMutableDictionary new];
         _syncWaiters = [NSMutableDictionary new];
+        _savedLocationOrder = [NSMutableArray new];
+        _savedLocationPaths = [NSMutableDictionary new];
+        _smokeConfirmQueue = [NSMutableArray new];
+        _smokeOpenPanelQueue = [NSMutableArray new];
+        _smokeNativePanelQueue = [NSMutableArray new];
     }
     return self;
 }
 
-- (WKWebView *)makeWebView:(NSRect)frame {
+- (WKWebView *)makeWebView:(NSRect)frame persistent:(BOOL)allowPersistent {
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
-    config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    config.websiteDataStore = (allowPersistent && self.sharedDataStore)
+        ? self.sharedDataStore
+        : [WKWebsiteDataStore nonPersistentDataStore];
     [config setURLSchemeHandler:self forURLScheme:@"morrow"];
     [config.userContentController addScriptMessageHandlerWithReply:self
         contentWorld:WKContentWorld.pageWorld name:@"morrow"];
@@ -190,7 +316,12 @@
 
     WKWebView *view = [[WKWebView alloc] initWithFrame:frame configuration:config];
     view.navigationDelegate = self;
+    view.UIDelegate = self;
     return view;
+}
+
+- (WKWebView *)makeWebView:(NSRect)frame {
+    return [self makeWebView:frame persistent:YES];
 }
 
 - (NSWindow *)makeWindow:(NSRect)frame view:(WKWebView *)view kind:(NSString *)kind {
@@ -250,6 +381,11 @@
                        action:@selector(orderFrontStandardAboutPanel:)
                 keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *settingsItem = [appMenu addItemWithTitle:@"Settings…"
+                                                  action:@selector(openSettingsMenu:)
+                                           keyEquivalent:@","];
+    settingsItem.target = self;
+    [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Hide Morrow Mail"
                        action:@selector(hide:)
                 keyEquivalent:@"h"];
@@ -269,6 +405,11 @@
 
     NSMenuItem *fileItem = [[NSMenuItem alloc] initWithTitle:@"File" action:nil keyEquivalent:@""];
     NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    NSMenuItem *newMailItem = [fileMenu addItemWithTitle:@"New Mail"
+                                                  action:@selector(newMailMenu:)
+                                           keyEquivalent:@"n"];
+    newMailItem.target = self;
+    [fileMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *preview = [fileMenu addItemWithTitle:@"Preview Reader as PDF…"
                                               action:@selector(previewReaderPdf:)
                                        keyEquivalent:@""];
@@ -312,6 +453,28 @@
     editItem.submenu = editMenu;
     [menuBar addItem:editItem];
 
+    NSMenuItem *viewItem = [[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *reloadItem = [viewMenu addItemWithTitle:@"Reload"
+                                                 action:@selector(reloadActiveView:)
+                                          keyEquivalent:@"r"];
+    reloadItem.target = self;
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *actualSizeItem = [viewMenu addItemWithTitle:@"Actual Size"
+                                                     action:@selector(resetPageZoom:)
+                                              keyEquivalent:@"0"];
+    actualSizeItem.target = self;
+    NSMenuItem *zoomInItem = [viewMenu addItemWithTitle:@"Zoom In"
+                                                 action:@selector(zoomPageIn:)
+                                          keyEquivalent:@"="];
+    zoomInItem.target = self;
+    NSMenuItem *zoomOutItem = [viewMenu addItemWithTitle:@"Zoom Out"
+                                                  action:@selector(zoomPageOut:)
+                                           keyEquivalent:@"-"];
+    zoomOutItem.target = self;
+    viewItem.submenu = viewMenu;
+    [menuBar addItem:viewItem];
+
     NSMenuItem *windowItem = [[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""];
     NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
     [windowMenu addItemWithTitle:@"Minimize"
@@ -336,6 +499,16 @@
         self.status = 1;
         [self stop];
         return;
+    }
+    if (self.liveMode && !self.smoke.length && self.dataStoreId.length) {
+        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:self.dataStoreId];
+        if (uuid) {
+            if (@available(macOS 14.0, *)) {
+                self.sharedDataStore = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+            } else {
+                self.sharedDataStore = [WKWebsiteDataStore defaultDataStore];
+            }
+        }
     }
     self.entry = [NSURL URLWithString:@"morrow://local/renderer/index.html"];
     self.readerEntry = [NSURL URLWithString:[self.entry.absoluteString stringByAppendingString:@"?role=reader"]];
@@ -391,6 +564,7 @@
 }
 
 - (void)openReader {
+    self.smokeReaderClosedViaScript = NO;
     if (self.readerWindow || self.readerView) {
         NSWindow *oldWindow = self.readerWindow;
         WKWebView *oldView = self.readerView;
@@ -473,12 +647,84 @@
     }
 }
 
+- (WKWebView *)activeWebViewForMenu {
+    NSWindow *key = NSApp.keyWindow;
+    if (key && [key.contentView isKindOfClass:WKWebView.class]) {
+        WKWebView *view = (WKWebView *)key.contentView;
+        if ([self entryForView:view]) return view;
+    }
+    if (self.window && !self.shellClosed && self.webView) return self.webView;
+    return nil;
+}
+
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(previewReaderPdf:)) {
         return self.readerWindow && NSApp.keyWindow == self.readerWindow && !self.pdfWindow
             && !self.readerView.loading;
     }
+    if (item.action == @selector(openSettingsMenu:) || item.action == @selector(newMailMenu:)) {
+        return self.webView != nil && !self.shellClosed && self.mainLoaded;
+    }
+    if (item.action == @selector(reloadActiveView:) || item.action == @selector(resetPageZoom:)) {
+        WKWebView *view = [self activeWebViewForMenu];
+        return view != nil && view != self.pdfView;
+    }
+    if (item.action == @selector(zoomPageIn:)) {
+        WKWebView *view = [self activeWebViewForMenu];
+        return view != nil && view != self.pdfView && view.pageZoom < 3.0;
+    }
+    if (item.action == @selector(zoomPageOut:)) {
+        WKWebView *view = [self activeWebViewForMenu];
+        return view != nil && view != self.pdfView && view.pageZoom > 0.5;
+    }
     return YES;
+}
+
+- (void)bringMainWindowForward {
+    if (!self.window || self.shellClosed) return;
+    if (self.window.isMiniaturized) [self.window deminiaturize:nil];
+    if (!self.smoke.length) [NSApp activateIgnoringOtherApps:YES];
+    [self.window makeKeyAndOrderFront:nil];
+}
+
+- (void)openSettingsMenu:(__unused id)sender {
+    if (!self.webView || self.shellClosed || !self.mainLoaded) return;
+    [self bringMainWindowForward];
+    [self deliverBackgroundEvents:@[@{@"channel": @"host:menuAction", @"payload": @{@"action": @"settings"}}]
+                           target:@"main" targetId:nil];
+}
+
+- (void)newMailMenu:(__unused id)sender {
+    if (!self.webView || self.shellClosed || !self.mainLoaded) return;
+    [self bringMainWindowForward];
+    [self deliverBackgroundEvents:@[@{@"channel": @"host:menuAction", @"payload": @{@"action": @"new-mail"}}]
+                           target:@"main" targetId:nil];
+}
+
+- (void)reloadActiveView:(__unused id)sender {
+    WKWebView *view = [self activeWebViewForMenu];
+    if (!view || view == self.pdfView) return;
+    [view reload];
+}
+
+- (void)resetPageZoom:(__unused id)sender {
+    WKWebView *view = [self activeWebViewForMenu];
+    if (!view || view == self.pdfView) return;
+    view.pageZoom = 1.0;
+}
+
+- (void)zoomPageIn:(__unused id)sender {
+    WKWebView *view = [self activeWebViewForMenu];
+    if (!view || view == self.pdfView) return;
+    CGFloat next = MIN(3.0, round((view.pageZoom + 0.1) * 10.0) / 10.0);
+    view.pageZoom = next;
+}
+
+- (void)zoomPageOut:(__unused id)sender {
+    WKWebView *view = [self activeWebViewForMenu];
+    if (!view || view == self.pdfView) return;
+    CGFloat next = MAX(0.5, round((view.pageZoom - 0.1) * 10.0) / 10.0);
+    view.pageZoom = next;
 }
 
 - (void)openPdfPreviewWithData:(NSData *)data {
@@ -490,7 +736,7 @@
     }
     self.pdfData = data;
     NSRect frame = NSMakeRect(0, 0, 860, 760);
-    self.pdfView = [self makeWebView:frame];
+    self.pdfView = [self makeWebView:frame persistent:NO];
     self.pdfWindow = [self makeWindow:frame view:self.pdfView kind:@"other"];
     self.pdfWindow.title = @"Message PDF preview";
     if (self.readerWindow) [self.readerWindow addChildWindow:self.pdfWindow ordered:NSWindowAbove];
@@ -708,11 +954,16 @@
     [view.configuration.userContentController removeScriptMessageHandlerForName:@"morrow"
         contentWorld:WKContentWorld.pageWorld];
     view.navigationDelegate = nil;
+    view.UIDelegate = nil;
     [view stopLoading];
     window.contentView = nil;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
+    NSWindow *closingWindow = [notification.object isKindOfClass:NSWindow.class] ? (NSWindow *)notification.object : nil;
+    if (closingWindow && closingWindow.attachedSheet) {
+        [closingWindow endSheet:closingWindow.attachedSheet returnCode:NSModalResponseCancel];
+    }
     if (notification.object == self.pdfWindow) {
         NSWindow *window = self.pdfWindow;
         [self rustReply:@{@"source": @"cancelReceiptPreview"}];
@@ -767,6 +1018,46 @@
         }
         return NSTerminateCancel;
     }
+    if ((self.liveMode || self.liveSmoke) && !self.shellClosed && self.mainLoaded) {
+        NSDictionary *check = [self rustReply:@{@"source": @"beforeQuit"}];
+        NSDictionary *val = [check[@"value"] isKindOfClass:NSDictionary.class] ? check[@"value"] : nil;
+        if (val && ![val[@"allowQuit"] boolValue]) {
+            NSDictionary *prompt = [val[@"prompt"] isKindOfClass:NSDictionary.class] ? val[@"prompt"] : nil;
+            NSString *nonce = [prompt[@"nonce"] isKindOfClass:NSString.class] ? prompt[@"nonce"] : nil;
+            if (prompt && nonce.length) {
+                self.pendingQuitNonce = nonce;
+                self.pendingQuitShown = NO;
+                [self bringMainWindowForward];
+                [self deliverBackgroundEvents:@[@{@"channel": @"app:confirmQuitScheduled", @"payload": prompt}]
+                                       target:@"main" targetId:nil];
+                NSString *watchedNonce = nonce;
+                __weak MorrowWebView *weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    MorrowWebView *strongSelf = weakSelf;
+                    if (!strongSelf || strongSelf.shellClosed) return;
+                    if (![strongSelf.pendingQuitNonce isEqualToString:watchedNonce] || strongSelf.pendingQuitShown) return;
+                    strongSelf.pendingQuitNonce = nil;
+                    [strongSelf deliverBackgroundEvents:@[@{@"channel": @"app:dismissQuitScheduled", @"payload": @{@"nonce": watchedNonce}}]
+                                                 target:@"main" targetId:nil];
+                    [strongSelf rustReply:@{@"source": @"quitPromptTimeout", @"request": @{@"nonce": watchedNonce}}];
+                    if (strongSelf.smoke.length) return;
+                    NSAlert *alert = [NSAlert new];
+                    alert.alertStyle = NSAlertStyleWarning;
+                    alert.messageText = @"Scheduled messages are still pending";
+                    alert.informativeText = @"Scheduled messages will not send while Morrow Mail is closed.";
+                    [alert addButtonWithTitle:@"Stay Open"];
+                    [alert addButtonWithTitle:@"Quit Anyway"];
+                    if ([alert runModal] == NSAlertSecondButtonReturn) {
+                        [strongSelf rustReply:@{@"source": @"confirmQuitAnyway"}];
+                        [NSApp terminate:nil];
+                    }
+                });
+            } else {
+                [self bringMainWindowForward];
+            }
+            return NSTerminateCancel;
+        }
+    }
     for (NSWindow *window in self.translateWindows.allValues) {
         [window close];
     }
@@ -808,6 +1099,151 @@
     return nil;
 }
 
+- (BOOL)isTrustedUIWebView:(WKWebView *)webView frame:(WKFrameInfo *)frame {
+    NSURL *entry = [self entryForView:webView];
+    return entry && webView != self.pdfView && frame.mainFrame
+        && [frame.request.URL isEqual:entry] && [webView.URL isEqual:entry];
+}
+
+- (void)openExternalLinkURL:(NSURL *)url {
+    NSString *raw = url.absoluteString ?: @"";
+    if (!raw.length) return;
+    [self rustReply:@{
+        @"source": @"openExternalLink",
+        @"request": @{@"url": raw}
+    }];
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
+    if (![self isTrustedUIWebView:webView frame:frame] || self.smoke.length) {
+        completionHandler();
+        return;
+    }
+    NSString *msg = message ?: @"";
+    if (msg.length > 2048) {
+        msg = [[msg substringToIndex:2048] stringByAppendingString:@"…"];
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = msg;
+    [alert addButtonWithTitle:@"OK"];
+    if (webView.window) {
+        [alert beginSheetModalForWindow:webView.window completionHandler:^(__unused NSModalResponse resp) {
+            completionHandler();
+        }];
+    } else {
+        [alert runModal];
+        completionHandler();
+    }
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL result))completionHandler {
+    if (![self isTrustedUIWebView:webView frame:frame]) {
+        completionHandler(NO);
+        return;
+    }
+    NSString *msg = message ?: @"";
+    if (msg.length > 2048) {
+        msg = [[msg substringToIndex:2048] stringByAppendingString:@"…"];
+    }
+    if (self.smoke.length) {
+        self.smokeLastConfirmMessage = msg;
+        if (self.liveSmoke && self.smokeConfirmQueue.count) {
+            BOOL answer = [self.smokeConfirmQueue.firstObject boolValue];
+            [self.smokeConfirmQueue removeObjectAtIndex:0];
+            completionHandler(answer);
+        } else {
+            completionHandler(NO);
+        }
+        return;
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = msg;
+    [alert addButtonWithTitle:@"OK"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if (webView.window) {
+        [alert beginSheetModalForWindow:webView.window completionHandler:^(NSModalResponse resp) {
+            completionHandler(resp == NSAlertFirstButtonReturn);
+        }];
+    } else {
+        completionHandler([alert runModal] == NSAlertFirstButtonReturn);
+    }
+}
+
+- (void)webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *URLs))completionHandler {
+    if (![self isTrustedUIWebView:webView frame:frame]) {
+        completionHandler(nil);
+        return;
+    }
+    if (self.smoke.length) self.smokeOpenPanelCount++;
+    BOOL allowDirs = parameters.allowsDirectories;
+    BOOL allowMulti = parameters.allowsMultipleSelection;
+    if (self.smoke.length) {
+        if (self.liveSmoke && self.smokeOpenPanelQueue.count) {
+            id entry = self.smokeOpenPanelQueue.firstObject;
+            [self.smokeOpenPanelQueue removeObjectAtIndex:0];
+            if ([entry isKindOfClass:NSArray.class]) {
+                NSMutableArray<NSURL *> *urls = [NSMutableArray new];
+                for (id item in (NSArray *)entry) {
+                    if (![item isKindOfClass:NSString.class]) continue;
+                    NSString *p = (NSString *)item;
+                    if (isSafeRegularSingleLinkFile(p) || (allowDirs && isSafeRegularDir(p))) {
+                        [urls addObject:[NSURL fileURLWithPath:p]];
+                        if (!allowMulti) break;
+                    }
+                }
+                completionHandler(urls.count ? urls : nil);
+                return;
+            }
+        }
+        completionHandler(nil);
+        return;
+    }
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.resolvesAliases = NO;
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = allowDirs;
+    panel.allowsMultipleSelection = allowMulti;
+    void (^handleResponse)(NSModalResponse) = ^(NSModalResponse response) {
+        if (response != NSModalResponseOK) {
+            completionHandler(nil);
+            return;
+        }
+        NSMutableArray<NSURL *> *urls = [NSMutableArray new];
+        for (NSURL *url in panel.URLs) {
+            if (!url.isFileURL || !url.path.length) continue;
+            if (isSafeRegularSingleLinkFile(url.path) || (allowDirs && isSafeRegularDir(url.path))) {
+                [urls addObject:url];
+                if (!allowMulti) break;
+            }
+        }
+        completionHandler(urls.count ? urls : nil);
+    };
+    if (webView.window) {
+        [panel beginSheetModalForWindow:webView.window completionHandler:handleResponse];
+    } else {
+        handleResponse([panel runModal]);
+    }
+}
+
+- (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(__unused WKWebViewConfiguration *)configuration
+    forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(__unused WKWindowFeatures *)windowFeatures {
+    if ([self isTrustedUIWebView:webView frame:navigationAction.sourceFrame]) {
+        [self openExternalLinkURL:navigationAction.request.URL];
+    }
+    return nil;
+}
+
+- (void)webViewDidClose:(WKWebView *)webView {
+    if (!webView || webView == self.webView) return;
+    NSWindow *win = webView.window;
+    if (win) [win performClose:nil];
+}
+
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     if (webView == self.receiptRenderView) {
@@ -815,10 +1251,19 @@
         decide(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
         return;
     }
+    if (!action.targetFrame) {
+        BOOL allowCreate = [self isTrustedUIWebView:webView frame:action.sourceFrame];
+        decide(allowCreate ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+        return;
+    }
     BOOL trusted = action.targetFrame.mainFrame && [action.request.URL isEqual:[self entryForView:webView]];
     if (trusted && webView == self.pdfView) {
         trusted = !self.pdfNavigationStarted;
         self.pdfNavigationStarted = YES;
+    }
+    if (!trusted && action.navigationType == WKNavigationTypeLinkActivated
+        && [self isTrustedUIWebView:webView frame:action.sourceFrame]) {
+        [self openExternalLinkURL:action.request.URL];
     }
     decide(trusted ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
@@ -952,7 +1397,8 @@
 }
 
 - (void)setupUserNotifications {
-    BOOL hasBundle = NSBundle.mainBundle.bundleIdentifier.length > 0;
+    BOOL hasBundle = [NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"]
+        && NSBundle.mainBundle.bundleIdentifier.length > 0;
     BOOL supported = NO;
     if (hasBundle && !self.smoke.length) {
         if (!self.unFramework) {
@@ -1119,6 +1565,46 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         [pasteboard clearContents];
         [pasteboard setString:clipboardText forType:NSPasteboardTypeString];
     }
+    if ([result[@"value"] isKindOfClass:NSDictionary.class]
+        && [result[@"value"][@"success"] isEqual:@YES]
+        && [result[@"value"][@"data"] isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dataDict = result[@"value"][@"data"];
+        if ([pending.channel isEqualToString:@"mail:downloadAttachment"]) {
+            NSDictionary *savedLoc = [dataDict[@"savedLocation"] isKindOfClass:NSDictionary.class] ? dataDict[@"savedLocation"] : nil;
+            NSString *token = [savedLoc[@"token"] isKindOfClass:NSString.class] ? savedLoc[@"token"] : nil;
+            NSString *savedPath = [dataDict[@"path"] isKindOfClass:NSString.class] ? dataDict[@"path"] : nil;
+            if (token.length && savedPath.length) {
+                if (self.savedLocationPaths[token]) {
+                    [self.savedLocationOrder removeObject:token];
+                } else if (self.savedLocationOrder.count >= 32) {
+                    NSString *oldest = self.savedLocationOrder.firstObject;
+                    if (oldest) {
+                        [self.savedLocationOrder removeObjectAtIndex:0];
+                        [self.savedLocationPaths removeObjectForKey:oldest];
+                    }
+                }
+                [self.savedLocationOrder addObject:token];
+                self.savedLocationPaths[token] = savedPath;
+            }
+        } else if (!self.smoke.length && [pending.channel isEqualToString:@"mail:revealSavedAttachment"]) {
+            if ([dataDict[@"revealed"] isEqual:@YES] && pending.revealToken.length) {
+                NSString *savedPath = self.savedLocationPaths[pending.revealToken];
+                if (isSafeRegularSingleLinkFile(savedPath)) {
+                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:savedPath]]];
+                }
+            }
+        } else if (!self.smoke.length && [pending.channel isEqualToString:@"mail:openAttachmentExternally"]) {
+            NSString *openPath = [dataDict[@"path"] isKindOfClass:NSString.class] ? dataDict[@"path"] : nil;
+            if (isSafeRegularSingleLinkFile(openPath)) {
+                NSURL *fileUrl = [NSURL fileURLWithPath:openPath];
+                if (isDangerousExternalExtension(openPath)) {
+                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[fileUrl]];
+                } else {
+                    [NSWorkspace.sharedWorkspace openURL:fileUrl];
+                }
+            }
+        }
+    }
     reply(result[@"value"], result[@"error"]);
     BOOL deliveredViaBus = [result[@"events"] isKindOfClass:NSArray.class];
     if (deliveredViaBus) {
@@ -1199,6 +1685,30 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                         }
                     });
                 }
+                continue;
+            }
+            if ([dict[@"hostAction"] isEqualToString:@"activateApp"]) {
+                NSArray *rawUrls = [dict[@"urls"] isKindOfClass:NSArray.class] ? dict[@"urls"] : @[];
+                NSMutableArray<NSURL *> *parsedUrls = [NSMutableArray new];
+                for (id item in rawUrls) {
+                    if (![item isKindOfClass:NSString.class] || [item length] > 2048) continue;
+                    NSURL *url = [NSURL URLWithString:(NSString *)item];
+                    if (url && [url.scheme.lowercaseString isEqualToString:@"morrow-message"]) {
+                        [parsedUrls addObject:url];
+                    }
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self bringMainWindowForward];
+                    if (parsedUrls.count) {
+                        [self application:NSApp openURLs:parsedUrls];
+                    }
+                });
+                continue;
+            }
+            if ([dict[@"hostAction"] isEqualToString:@"terminateNow"]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSApp terminate:nil];
+                });
                 continue;
             }
             if ([dict[@"hostAction"] isEqualToString:@"showNotification"]) {
@@ -1292,7 +1802,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         reply(@YES, nil);
         return;
     }
-    if (main && invoke && self.smoke.length && [channel isEqual:@"reader:smokeStatus"]) {
+    if ((main || reader) && invoke && self.smoke.length && [channel isEqual:@"reader:smokeStatus"]) {
         reply(@(self.smokeReadersClosed), nil);
         return;
     }
@@ -1348,16 +1858,123 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             return;
         }
         if (main && [action isEqual:@"triggerTerminate"]) {
-            if (!self.composeWindows.count) {
+            if (!self.composeWindows.count && ![payload[@"allowWithoutCompose"] isEqual:@YES]) {
                 reply(@{@"error": @"triggerTerminate requires an open Compose window during smoke"}, nil);
                 return;
             }
             [NSApp terminate:nil];
             reply(@{
-                @"terminated": @NO,
+                @"terminated": self.shellClosed ? @YES : @NO,
                 @"shellClosed": self.shellClosed ? @YES : @NO,
                 @"composeCount": @(self.composeWindows.count),
             }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"queueConfirm"]) {
+            if ([payload[@"result"] isKindOfClass:NSNumber.class]) {
+                [self.smokeConfirmQueue addObject:payload[@"result"]];
+            }
+            reply(@YES, nil);
+            return;
+        }
+        if (main && [action isEqual:@"lastConfirmMessage"]) {
+            reply(self.smokeLastConfirmMessage ?: NSNull.null, nil);
+            return;
+        }
+        if (main && [action isEqual:@"queueOpenPanel"]) {
+            if ([payload[@"cancelled"] isEqual:@YES]) {
+                [self.smokeOpenPanelQueue addObject:NSNull.null];
+            } else if ([payload[@"sampleReadme"] isEqual:@YES]) {
+                NSString *readmePath = [self.root stringByAppendingPathComponent:@"README.md"];
+                [self.smokeOpenPanelQueue addObject:@[readmePath]];
+            } else if ([payload[@"paths"] isKindOfClass:NSArray.class]) {
+                [self.smokeOpenPanelQueue addObject:payload[@"paths"]];
+            }
+            reply(@YES, nil);
+            return;
+        }
+        if (main && [action isEqual:@"queueNativePanel"]) {
+            if ([payload isKindOfClass:NSDictionary.class]) {
+                [self.smokeNativePanelQueue addObject:payload];
+            }
+            reply(@YES, nil);
+            return;
+        }
+        if (main && [action isEqual:@"pageZoom"]) {
+            WKWebView *targetView = [self activeWebViewForMenu] ?: self.webView;
+            reply(@(targetView.pageZoom), nil);
+            return;
+        }
+        if (main && [action isEqual:@"validateMenuAction"]) {
+            NSString *selName = [payload[@"action"] isKindOfClass:NSString.class] ? payload[@"action"] : @"";
+            SEL sel = NSSelectorFromString(selName);
+            NSMenuItem *dummy = [[NSMenuItem alloc] initWithTitle:@"" action:sel keyEquivalent:@""];
+            reply(@([self validateMenuItem:dummy]), nil);
+            return;
+        }
+        if (main && [action isEqual:@"smokeClickPoint"]) {
+            if (![payload[@"x"] isKindOfClass:NSNumber.class] || ![payload[@"y"] isKindOfClass:NSNumber.class]) {
+                reply(@NO, nil);
+                return;
+            }
+            CGFloat cx = [payload[@"x"] doubleValue];
+            CGFloat cy = [payload[@"y"] doubleValue];
+            CGFloat viewY = self.webView.isFlipped ? cy : (self.webView.bounds.size.height - cy);
+            NSPoint viewPt = NSMakePoint(cx, viewY);
+            NSPoint winPt = [self.webView convertPoint:viewPt toView:nil];
+            NSView *superview = self.webView.superview ?: self.webView;
+            NSPoint superPt = [self.webView convertPoint:viewPt toView:superview];
+            NSView *hitView = [self.webView hitTest:superPt] ?: self.webView;
+            NSString *hitName = NSStringFromClass(hitView.class) ?: @"";
+            NSInteger winNum = self.window.windowNumber;
+            NSTimeInterval t0 = NSProcessInfo.processInfo.systemUptime;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.window makeFirstResponder:hitView];
+                NSEvent *moved = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                                    location:winPt
+                                               modifierFlags:0
+                                                   timestamp:t0
+                                                windowNumber:winNum
+                                                     context:nil
+                                                 eventNumber:1
+                                                  clickCount:0
+                                                    pressure:0.0];
+                [hitView mouseMoved:moved];
+                NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                   location:winPt
+                                              modifierFlags:0
+                                                  timestamp:t0 + 0.005
+                                               windowNumber:winNum
+                                                    context:nil
+                                                eventNumber:2
+                                                 clickCount:1
+                                                   pressure:1.0];
+                [hitView mouseDown:down];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                                     location:winPt
+                                                modifierFlags:0
+                                                    timestamp:NSProcessInfo.processInfo.systemUptime
+                                                 windowNumber:winNum
+                                                      context:nil
+                                                  eventNumber:3
+                                                   clickCount:1
+                                                     pressure:0.0];
+                    [hitView mouseUp:up];
+                });
+            });
+            reply(@{
+                @"ok": @YES,
+                @"hitView": hitName,
+                @"flipped": @(self.webView.isFlipped),
+                @"winX": @(winPt.x),
+                @"winY": @(winPt.y),
+                @"isKey": @(self.window.isKeyWindow),
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"secondaryClosedCount"]) {
+            reply(@(self.smokeSecondaryClosedCount), nil);
             return;
         }
         if (main && [action isEqual:@"armTerminateOnFinish"]) {
@@ -1382,12 +1999,26 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             }, nil);
             return;
         }
+        if (main && [action isEqual:@"closeComposeWindows"]) {
+            for (ComposeWindow *compose in self.composeWindows.allValues) {
+                [compose.window performClose:nil];
+            }
+            reply(@YES, nil);
+            return;
+        }
         if (main && [action isEqual:@"receiptState"]) {
+            NSMutableArray<NSString *> *composeTitles = [NSMutableArray new];
+            for (ComposeWindow *compose in self.composeWindows.allValues) {
+                [composeTitles addObject:compose.window.title ?: @""];
+            }
             reply(@{
                 @"readerOpen": self.readerWindow ? @YES : @NO,
                 @"childWindowCount": @(self.window.childWindows.count),
+                @"composeCount": @(self.composeWindows.count),
+                @"composeTitles": composeTitles,
                 @"pdfOpen": self.pdfWindow ? @YES : @NO,
                 @"readersClosed": @(self.smokeReadersClosed),
+                @"openPanelCount": @(self.smokeOpenPanelCount),
                 @"lastLinkNotice": self.lastLinkNotice ?: NSNull.null,
                 @"linkNoticeCount": @(self.linkNoticeCount),
                 @"coldStartLinkCount": @(self.coldStartLinkCount),
@@ -1399,12 +2030,14 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         if (main && [action isEqual:@"inspectMainMenu"]) {
             NSMutableArray *submenus = [NSMutableArray new];
             NSMenuItem *previewItem = nil;
+            NSMenuItem *reloadItem = nil;
             for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
                 NSMenu *submenu = top.submenu;
                 if (!submenu) continue;
                 NSMutableArray *items = [NSMutableArray new];
                 for (NSMenuItem *item in submenu.itemArray) {
                     if (item.action == @selector(previewReaderPdf:)) previewItem = item;
+                    if (item.action == @selector(reloadActiveView:)) reloadItem = item;
                     [items addObject:@{
                         @"title": item.title ?: @"",
                         @"separator": @(item.isSeparatorItem),
@@ -1420,11 +2053,13 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 }];
             }
             if (previewItem) [previewItem.menu update];
+            if (reloadItem) [reloadItem.menu update];
             NSMenu *windowSubmenu = NSApp.mainMenu.itemArray.lastObject.submenu;
             reply(@{
                 @"windowsMenuTitle": NSApp.windowsMenu.title ?: NSNull.null,
                 @"windowsMenuMatches": (NSApp.windowsMenu != nil && NSApp.windowsMenu == windowSubmenu) ? @YES : @NO,
                 @"previewEnabledOnMain": (previewItem && previewItem.enabled) ? @YES : @NO,
+                @"reloadEnabledOnMain": (reloadItem && reloadItem.enabled) ? @YES : @NO,
                 @"submenus": submenus,
             }, nil);
             return;
@@ -1491,10 +2126,14 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 if (!windowHandled) {
                     menuHandled = [NSApp.mainMenu performKeyEquivalent:event];
                 }
-            } else if (matchedItem && matchedItem.action && !matchedItem.target) {
-                // Background Accessory smoke windows have NSApp.keyWindow == nil when another app is active;
-                // dispatch the matched NSApp.mainMenu action along the target window's responder chain.
-                responderDispatched = [win.firstResponder tryToPerform:matchedItem.action with:matchedItem];
+            } else if (matchedItem && matchedItem.action) {
+                if (!matchedItem.target) {
+                    // Background Accessory smoke windows have NSApp.keyWindow == nil when another app is active;
+                    // dispatch the matched NSApp.mainMenu action along the target window's responder chain.
+                    responderDispatched = [win.firstResponder tryToPerform:matchedItem.action with:matchedItem];
+                } else if (matchedItem.target == self && [self validateMenuItem:matchedItem]) {
+                    menuHandled = [NSApp sendAction:matchedItem.action to:matchedItem.target from:matchedItem];
+                }
             }
             reply(@{
                 @"ok": @YES,
@@ -1532,6 +2171,40 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             return;
         }
     }
+    if ((reader || translateID) && invoke && [channel isEqual:@"host:closeSecondaryWindow"]) {
+        NSWindow *win = message.webView.window;
+        if (self.smoke.length) {
+            self.smokeSecondaryClosedCount++;
+            if (reader) {
+                self.smokeReaderClosedViaScript = YES;
+                self.smokeReadersClosed++;
+            }
+        }
+        reply(@YES, nil);
+        if (win) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [win performClose:nil];
+            });
+        }
+        return;
+    }
+    if (main && [channel isEqual:@"app:quitScheduledShown"]) {
+        id payload = message.body[@"payload"];
+        NSString *nonce = [payload isKindOfClass:NSDictionary.class] && [payload[@"nonce"] isKindOfClass:NSString.class]
+            ? payload[@"nonce"] : nil;
+        if (nonce.length && [self.pendingQuitNonce isEqualToString:nonce]) {
+            self.pendingQuitShown = YES;
+        }
+    } else if (main && [channel isEqual:@"app:quitScheduledChoice"]) {
+        id payload = message.body[@"payload"];
+        NSString *nonce = [payload isKindOfClass:NSDictionary.class] && [payload[@"nonce"] isKindOfClass:NSString.class]
+            ? payload[@"nonce"] : nil;
+        if (nonce.length && [self.pendingQuitNonce isEqualToString:nonce]) {
+            self.pendingQuitNonce = nil;
+            self.pendingQuitShown = NO;
+        }
+    }
+
     NSNumber *childID = translateID ?: identifier;
     PendingWebReply *pending = [PendingWebReply new];
     pending.replyHandler = reply;
@@ -1540,6 +2213,217 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     pending.pdf = pdf;
     pending.composeID = identifier;
     pending.translateID = translateID;
+    pending.channel = [channel isKindOfClass:NSString.class] ? (NSString *)channel : nil;
+
+    id rawPayload = message.body[@"payload"];
+    NSDictionary *payloadDict = [rawPayload isKindOfClass:NSDictionary.class] ? (NSDictionary *)rawPayload : nil;
+    if ([pending.channel isEqualToString:@"mail:revealSavedAttachment"] && payloadDict) {
+        pending.revealToken = [payloadDict[@"token"] isKindOfClass:NSString.class] ? payloadDict[@"token"] : nil;
+    }
+
+    BOOL canUsePanel = invoke && (!self.smoke.length || (self.liveSmoke && self.smokeNativePanelQueue.count > 0));
+    if (canUsePanel && [channel isKindOfClass:NSString.class]) {
+        NSDictionary *p = payloadDict ?: @{};
+        BOOL isCancelled = payloadHasCancelledFlag(p);
+        BOOL isOpenMulti = main && ([channel isEqual:@"mail:mboxPick"] || [channel isEqual:@"mail:emlPick"])
+            && !p[@"paths"] && !p[@"filePaths"] && !isCancelled;
+        BOOL isOpenJson = main && [channel isEqual:@"mail:importGoogleOauth"]
+            && !p[@"json"] && !p[@"raw"] && !p[@"filePath"] && !isCancelled;
+        BOOL isOpenDir = (main || reader) && [channel isEqual:@"mail:attachmentSaveList"]
+            && [p[@"action"] isEqual:@"prepare"] && !p[@"directory"] && !isCancelled;
+        BOOL isSaveAttachment = (main || reader) && [channel isEqual:@"mail:downloadAttachment"]
+            && !p[@"targetPath"] && !p[@"path"] && !p[@"filePath"] && !p[@"directory"] && !isCancelled;
+        BOOL isSaveZip = (main || reader) && [channel isEqual:@"mail:downloadAttachmentsZip"]
+            && !p[@"targetPath"] && !p[@"path"] && !p[@"filePath"] && !p[@"directory"] && !isCancelled;
+        BOOL isSaveEml = main && [channel isEqual:@"mail:exportLocalMessage"]
+            && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
+        BOOL isSaveMbox = main && [channel isEqual:@"mail:exportLocalMbox"]
+            && [p[@"action"] isEqual:@"save"] && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
+        BOOL isSaveTimeline = main && [channel isEqual:@"timeline:export"]
+            && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
+
+        if (isOpenMulti || isOpenJson || isOpenDir || isSaveAttachment || isSaveZip || isSaveEml || isSaveMbox || isSaveTimeline) {
+            NSString *sourceName = reader ? @"reader" : @"main";
+            WKWebView *originView = message.webView;
+            NSMutableDictionary *nextBody = [message.body mutableCopy];
+            NSMutableDictionary *nextPayload = [p mutableCopy];
+
+            void (^dispatchWithPayload)(NSDictionary *, NSString *) = ^(NSDictionary *injectedPayload, NSString *validationError) {
+                if (![self entryForView:originView]) {
+                    reply(nil, @"Window closed");
+                    return;
+                }
+                if (validationError.length) {
+                    reply(@{
+                        @"success": @NO,
+                        @"error": @{
+                            @"code": @"invalid",
+                            @"message": validationError,
+                            @"status": @0,
+                            @"retryable": @NO
+                        }
+                    }, nil);
+                    return;
+                }
+                if (injectedPayload) {
+                    nextBody[@"payload"] = injectedPayload;
+                }
+                NSDictionary *req = @{ @"source": sourceName, @"request": nextBody };
+                [self sendAsyncRequest:req pending:pending];
+            };
+
+            if (self.liveSmoke && self.smokeNativePanelQueue.count > 0) {
+                NSDictionary *sim = [self.smokeNativePanelQueue.firstObject isKindOfClass:NSDictionary.class]
+                    ? (NSDictionary *)self.smokeNativePanelQueue.firstObject : @{};
+                [self.smokeNativePanelQueue removeObjectAtIndex:0];
+                if ([sim[@"cancelled"] isEqual:@YES]) {
+                    if (!isSaveTimeline) {
+                        nextPayload[@"cancelled"] = @YES;
+                    }
+                    dispatchWithPayload(nextPayload, nil);
+                    return;
+                }
+                if (isOpenMulti) {
+                    NSArray *rawPaths = [sim[@"paths"] isKindOfClass:NSArray.class] ? sim[@"paths"] : @[];
+                    NSMutableArray<NSString *> *safePaths = [NSMutableArray new];
+                    for (id item in rawPaths) {
+                        if (![item isKindOfClass:NSString.class] || !isSafeRegularSingleLinkFile((NSString *)item)) {
+                            dispatchWithPayload(nil, @"Refusing to open a symbolic or hard link.");
+                            return;
+                        }
+                        [safePaths addObject:(NSString *)item];
+                    }
+                    nextPayload[@"paths"] = safePaths;
+                    dispatchWithPayload(nextPayload, nil);
+                    return;
+                }
+                if (isOpenJson) {
+                    NSString *fp = [sim[@"path"] isKindOfClass:NSString.class] ? sim[@"path"] : @"";
+                    if (!isSafeRegularSingleLinkFile(fp)) {
+                        dispatchWithPayload(nil, @"Refusing to open a symbolic or hard link.");
+                        return;
+                    }
+                    nextPayload[@"filePath"] = fp;
+                    dispatchWithPayload(nextPayload, nil);
+                    return;
+                }
+                if (isOpenDir) {
+                    NSString *dp = [sim[@"directory"] isKindOfClass:NSString.class] ? sim[@"directory"] : @"";
+                    if (!isSafeRegularDir(dp)) {
+                        dispatchWithPayload(nil, @"Refusing to use a symbolic link directory.");
+                        return;
+                    }
+                    nextPayload[@"directory"] = dp;
+                    dispatchWithPayload(nextPayload, nil);
+                    return;
+                }
+                NSString *sp = [sim[@"path"] isKindOfClass:NSString.class] ? sim[@"path"] : @"";
+                if (!isSafeSaveTargetPath(sp)) {
+                    dispatchWithPayload(nil, @"Refusing to write to a symbolic or hard link.");
+                    return;
+                }
+                if (isSaveAttachment || isSaveZip || isSaveTimeline) {
+                    nextPayload[@"targetPath"] = sp;
+                } else {
+                    nextPayload[@"filePath"] = sp;
+                }
+                dispatchWithPayload(nextPayload, nil);
+                return;
+            }
+
+            NSWindow *sheetWindow = originView.window;
+            if (isOpenMulti || isOpenJson || isOpenDir) {
+                NSOpenPanel *panel = [NSOpenPanel openPanel];
+                panel.resolvesAliases = NO;
+                panel.canChooseFiles = !isOpenDir;
+                panel.canChooseDirectories = isOpenDir;
+                panel.canCreateDirectories = isOpenDir;
+                panel.allowsMultipleSelection = isOpenMulti;
+                if (isOpenJson) {
+                    panel.allowedFileTypes = @[@"json"];
+                }
+                void (^onOpen)(NSModalResponse) = ^(NSModalResponse resp) {
+                    if (resp != NSModalResponseOK) {
+                        nextPayload[@"cancelled"] = @YES;
+                        dispatchWithPayload(nextPayload, nil);
+                        return;
+                    }
+                    if (isOpenMulti) {
+                        NSMutableArray<NSString *> *paths = [NSMutableArray new];
+                        for (NSURL *url in panel.URLs) {
+                            if (!url.isFileURL || !isSafeRegularSingleLinkFile(url.path)) {
+                                dispatchWithPayload(nil, @"Refusing to open a symbolic or hard link.");
+                                return;
+                            }
+                            [paths addObject:url.path];
+                            if (paths.count >= 21) break;
+                        }
+                        nextPayload[@"paths"] = paths;
+                    } else if (isOpenJson) {
+                        NSURL *url = panel.URL;
+                        if (!url.isFileURL || !isSafeRegularSingleLinkFile(url.path)) {
+                            dispatchWithPayload(nil, @"Refusing to open a symbolic or hard link.");
+                            return;
+                        }
+                        nextPayload[@"filePath"] = url.path;
+                    } else {
+                        NSURL *url = panel.URL;
+                        if (!url.isFileURL || !isSafeRegularDir(url.path)) {
+                            dispatchWithPayload(nil, @"Refusing to use a symbolic link directory.");
+                            return;
+                        }
+                        nextPayload[@"directory"] = url.path;
+                    }
+                    dispatchWithPayload(nextPayload, nil);
+                };
+                if (sheetWindow) [panel beginSheetModalForWindow:sheetWindow completionHandler:onOpen];
+                else onOpen([panel runModal]);
+                return;
+            }
+
+            NSSavePanel *panel = [NSSavePanel savePanel];
+            panel.canCreateDirectories = YES;
+            if (isSaveAttachment) {
+                panel.nameFieldStringValue = proposedDownloadFilename(p);
+            } else if (isSaveZip) {
+                panel.nameFieldStringValue = sanitizePanelFilename(p[@"filename"], @"attachments.zip");
+            } else if (isSaveEml) {
+                panel.nameFieldStringValue = sanitizePanelFilename(p[@"filename"], @"message.eml");
+            } else if (isSaveMbox) {
+                panel.nameFieldStringValue = sanitizePanelFilename(p[@"filename"], @"local-mail.mbox");
+            } else if (isSaveTimeline) {
+                NSString *fmt = [p[@"format"] isKindOfClass:NSString.class] ? p[@"format"] : @"markdown";
+                NSString *ext = [fmt isEqualToString:@"json"] ? @"json"
+                    : ([fmt isEqualToString:@"pdf"] ? @"pdf"
+                    : ([fmt isEqualToString:@"html"] ? @"html" : @"md"));
+                panel.nameFieldStringValue = [NSString stringWithFormat:@"timeline.%@", ext];
+            }
+            void (^onSave)(NSModalResponse) = ^(NSModalResponse resp) {
+                if (resp != NSModalResponseOK) {
+                    if (!isSaveTimeline) {
+                        nextPayload[@"cancelled"] = @YES;
+                    }
+                    dispatchWithPayload(nextPayload, nil);
+                    return;
+                }
+                NSURL *url = panel.URL;
+                if (!url.isFileURL || !isSafeSaveTargetPath(url.path)) {
+                    dispatchWithPayload(nil, @"Refusing to write to a symbolic or hard link.");
+                    return;
+                }
+                if (isSaveAttachment || isSaveZip || isSaveTimeline) {
+                    nextPayload[@"targetPath"] = url.path;
+                } else {
+                    nextPayload[@"filePath"] = url.path;
+                }
+                dispatchWithPayload(nextPayload, nil);
+            };
+            if (sheetWindow) [panel beginSheetModalForWindow:sheetWindow completionHandler:onSave];
+            else onSave([panel runModal]);
+            return;
+        }
+    }
+
     NSDictionary *request = @{
         @"source": pdf ? @"receiptPdf" : (translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main"))),
         @"request": childID ? @{@"id": childID, @"body": message.body} : message.body
@@ -1585,6 +2469,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 return;
             }
             if (webView == self.readerView) {
+                if (self.smokeReaderClosedViaScript) {
+                    self.smokeReaderClosedViaScript = NO;
+                    return;
+                }
                 if (!self.writerSmoke && self.smokeReadersClosed == 0) {
                     [self startSmokeReaderPdfPreviewWithAttempt:0];
                     return;
@@ -1710,6 +2598,7 @@ int main(int argc, const char *argv[]) {
         BOOL liveSmoke = NO;
         BOOL fixtureSmoke = NO;
         BOOL liveMode = NO;
+        NSString *dataStoreId = nil;
         NSMutableArray<NSString *> *pendingLinks = [NSMutableArray new];
         for (int i = 2; i < argc; i++) {
             const char *arg = argv[i];
@@ -1725,6 +2614,11 @@ int main(int argc, const char *argv[]) {
             } else if (strcmp(arg, "--live") == 0) {
                 if (writerSmoke || liveSmoke || fixtureSmoke || liveMode) return 1;
                 liveMode = YES;
+            } else if (strcmp(arg, "--data-store-id") == 0) {
+                if (dataStoreId || i + 1 >= argc) return 1;
+                NSString *rawUuid = [NSString stringWithUTF8String:argv[++i]];
+                if (!rawUuid.length || ![[NSUUID alloc] initWithUUIDString:rawUuid]) return 1;
+                dataStoreId = rawUuid;
             } else if (strncasecmp(arg, "morrow-message:", 15) == 0) {
                 NSString *urlString = [NSString stringWithUTF8String:arg];
                 if (urlString.length && pendingLinks.count < 8) [pendingLinks addObject:urlString];
@@ -1735,10 +2629,12 @@ int main(int argc, const char *argv[]) {
             }
         }
         BOOL anySmoke = writerSmoke || liveSmoke || fixtureSmoke;
+        if (dataStoreId && (!liveMode || anySmoke)) return 1;
         signal(SIGPIPE, SIG_IGN);
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:anySmoke ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         MorrowWebView *host = [MorrowWebView new];
+        host.dataStoreId = dataStoreId;
         host.pendingMessageLinks = pendingLinks;
         host.coldStartLinkCount = pendingLinks.count;
         host.initialPasteboardChangeCount = [NSPasteboard generalPasteboard].changeCount;

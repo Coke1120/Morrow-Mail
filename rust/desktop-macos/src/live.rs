@@ -809,6 +809,15 @@ impl LiveProfile {
         self.core.reply_receipt_pdf(channel)
     }
 
+    pub fn directory(&self) -> &Path {
+        self.core.directory()
+    }
+
+    pub fn open_external_url(&self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.core
+            .with_effects(|effects| effects.open_external_url(url))
+    }
+
     #[cfg(test)]
     pub fn reply(&self, window: Window, body: &Value) -> Value {
         self.core.reply(window, body)
@@ -816,8 +825,7 @@ impl LiveProfile {
 
     #[cfg(test)]
     pub fn open_external_url_for_test(&self, url: &str) -> Result<ExternalUrlOutput, String> {
-        self.core
-            .with_effects(|effects| effects.open_external_url(url))
+        self.open_external_url(url)
     }
 
     #[cfg(test)]
@@ -850,6 +858,39 @@ impl LiveProfile {
             Err(msg) => json!({ "error": msg }),
         }
     }
+}
+
+pub fn website_data_store_uuid(profile_dir: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let canon = fs::canonicalize(profile_dir)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"morrow-mail-wkwebsitedatastore-v1:");
+    hasher.update(canon.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    ))
 }
 
 #[cfg(test)]
@@ -1073,10 +1114,7 @@ mod tests {
             sandboxed.write_clipboard("sandboxed-clip"),
             Ok(ClipboardOutput::InMemory)
         ));
-        assert_eq!(
-            sandboxed.smoke_clipboard_text().as_deref(),
-            Some("sandboxed-clip")
-        );
+        assert_eq!(sandboxed.smoke_clipboard_text(), Some("sandboxed-clip"));
 
         let mut mem_default =
             MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, true);
@@ -1088,10 +1126,7 @@ mod tests {
             mem_default.write_clipboard("memory-clip"),
             Ok(ClipboardOutput::InMemory)
         ));
-        assert_eq!(
-            mem_default.smoke_clipboard_text().as_deref(),
-            Some("memory-clip")
-        );
+        assert_eq!(mem_default.smoke_clipboard_text(), Some("memory-clip"));
     }
 
     #[test]
@@ -1261,5 +1296,28 @@ mod tests {
             &json!({ "operation": "invoke", "channel": "mail:getNotificationSettings" }),
         );
         assert_eq!(recovered["value"]["data"]["state"], "ready");
+    }
+
+    #[test]
+    fn website_data_store_uuid_is_deterministic_per_canonical_profile_and_valid_rfc4122() {
+        let dir_a = tempfile::TempDir::new().unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap();
+        let uuid_a1 = website_data_store_uuid(dir_a.path()).unwrap();
+        let uuid_a2 = website_data_store_uuid(&dir_a.path().join(".")).unwrap();
+        let uuid_b = website_data_store_uuid(dir_b.path()).unwrap();
+
+        assert_eq!(uuid_a1, uuid_a2);
+        assert_ne!(uuid_a1, uuid_b);
+        assert_eq!(uuid_a1.len(), 36);
+        let parts: Vec<&str> = uuid_a1.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
+        assert!(parts[2].starts_with('5'));
+        assert!(matches!(
+            parts[3].chars().next(),
+            Some('8' | '9' | 'a' | 'b')
+        ));
     }
 }
