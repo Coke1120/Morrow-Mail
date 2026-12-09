@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.1.5": [
+      "Add lightweight background sync with IMAP IDLE and native new-mail notifications, incremental Gmail and IMAP synchronization with on-demand full message bodies, full 14-channel remote mailbox settlement, RFC 2047/2231 MIME attachments, scheduled-send execution, and Compose Attach from Inbox.",
+      "Compact the top mail shell and align pane headers, and add Mark as Spam, Block Sender confirmation, and Blocked Senders management with live IMAP moves and inbox rules.",
+      "Fix Reply and Reply All sender identity, Cc, and alias resolution, preserve email HTML styles and cid: inline images, automatically heal metadata-only v2.1.4 cached messages, and fix text color and highlight selection plus standalone New Mail window boot.",
+      "Accelerate large 10k-message mailboxes and background sync with startup SQLite composite indexes, batched cache queries, fast/slow IPC lane separation, and coalesced list reloads.",
+    ],
     "2.1.4": [
       "Add local Favorites folder pinning above All Account Mail, batch pasted-recipient review before adding to To/Cc/Bcc in Compose, and quick title/location search within the loaded Calendar month.",
       "Deliver cross-mailbox copy and move across Gmail, IMAP, and Local Folders with sticky Move/Copy selection, external TLS IMAP transport, RFC 6851 UID MOVE, and single-label Gmail unlabeling without trashing All Mail.",
