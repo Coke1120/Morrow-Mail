@@ -309,9 +309,11 @@ fn open_rw_sqlite(path: &Path) -> Result<Connection, OpError> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| OpError::new("mail_db", "Synthetic database could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(2500))
+    conn.busy_timeout(Duration::from_millis(5_000))
         .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
         .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
     Ok(conn)
 }

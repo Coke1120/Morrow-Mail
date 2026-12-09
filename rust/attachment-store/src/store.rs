@@ -439,24 +439,156 @@ fn sync_reader_navigation(rt: &mut ProfileRuntime, role: WindowRole, seed_key: O
     }
 }
 
+fn is_safe_regular_single_link(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_dir_no_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    !meta.file_type().is_symlink() && meta.is_dir()
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if !raw.starts_with(r"UNC\") {
+            return PathBuf::from(raw);
+        }
+    }
+    path
+}
+
+fn canonical_mail_dir(dir: &Path) -> Result<PathBuf, Error> {
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|_| err("mail_db", "Mailbox directory is unavailable."))?;
+    if !is_dir_no_symlink(&dir_meta) {
+        return Err(err(
+            "mail_db",
+            "Mailbox directory must be a regular folder.",
+        ));
+    }
+    let canon =
+        fs::canonicalize(dir).map_err(|_| err("mail_db", "Mailbox directory is unavailable."))?;
+    Ok(strip_windows_verbatim(canon))
+}
+
+fn open_regular_mail_file_with_retry(path: &Path) -> Result<(), Error> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        fs_nofollow::ensure_clean_absolute_path(path)?;
+        let lmeta = fs::symlink_metadata(path)
+            .map_err(|_| err("mail_db", "Mailbox database is unavailable."))?;
+        if !is_safe_regular_single_link(&lmeta) {
+            return Err(err("mail_db", "Mailbox database must be a regular file."));
+        }
+        for attempt in 0..15 {
+            match fs::OpenOptions::new()
+                .read(true)
+                .access_mode(GENERIC_READ | FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+            {
+                Ok(file) => {
+                    let info = winapi_util::file::information(&file).map_err(|_| {
+                        err("mail_db", "Mailbox database could not be opened safely.")
+                    })?;
+                    if (info.file_attributes()
+                        & u64::from(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                        != 0
+                        || info.number_of_links() != 1
+                        || info.file_size() != lmeta.len()
+                    {
+                        return Err(err(
+                            "mail_db",
+                            "Mailbox database could not be opened safely.",
+                        ));
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt + 1 < 15 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => {
+                    return Err(err(
+                        "mail_db",
+                        "Mailbox database could not be opened safely.",
+                    ));
+                }
+            }
+        }
+        return Err(err(
+            "mail_db",
+            "Mailbox database could not be opened safely.",
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs_nofollow::open_regular_file_nofollow(path)
+            .map_err(|_| err("mail_db", "Mailbox database could not be opened safely."))?;
+        Ok(())
+    }
+}
+
 fn check_db_sidecars(directory: &Path) -> Result<(), Error> {
-    for (suffix, zero_ok) in [
+    for (suffix, require_empty) in [
         (".journal", true),
         (".journal.pending", true),
         (".live", false),
         (".tmp", false),
-        ("-journal", false),
-        ("-wal", false),
-        ("-shm", false),
     ] {
         let candidate = directory.join(format!("mail.sqlite{suffix}"));
         match fs::symlink_metadata(&candidate) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(meta)
-                if zero_ok
-                    && meta.is_file()
-                    && !meta.file_type().is_symlink()
-                    && meta.len() == 0 => {}
+            Ok(meta) if require_empty && is_safe_regular_single_link(&meta) && meta.len() == 0 => {}
+            Ok(_) => {
+                return Err(err(
+                    "mail_sidecar",
+                    "Use a checkpointed mailbox without active SQLite sidecars.",
+                ));
+            }
+            Err(_) => {
+                return Err(err("mail_db", "Mailbox sidecar check failed."));
+            }
+        }
+    }
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let candidate = directory.join(format!("mail.sqlite{suffix}"));
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if is_safe_regular_single_link(&meta) => {}
             Ok(_) => {
                 return Err(err(
                     "mail_sidecar",
@@ -475,26 +607,33 @@ fn open_mail_readonly(profile_dir: Option<&Path>) -> Result<Option<Connection>, 
     let Some(dir) = profile_dir else {
         return Ok(None);
     };
-    let db_path = dir.join("mail.sqlite");
+    let canon_dir = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => canonical_mail_dir(dir)?,
+    };
+    let db_path = canon_dir.join("mail.sqlite");
     match fs::symlink_metadata(&db_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(err("mail_db", "Mailbox database is unavailable.")),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+        Ok(meta) if !is_safe_regular_single_link(&meta) => {
             return Err(err("mail_db", "Mailbox database must be a regular file."));
         }
         Ok(_) => {}
     }
-    check_db_sidecars(dir)?;
-    let (file, _) = fs_nofollow::open_regular_file_nofollow(&db_path)
-        .map_err(|_| err("mail_db", "Mailbox database could not be opened safely."))?;
-    drop(file);
+    check_db_sidecars(&canon_dir)?;
+    open_regular_mail_file_with_retry(&db_path)?;
     let conn = Connection::open_with_flags(
         &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| err("mail_db", "Mailbox database could not be opened."))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
     Ok(Some(conn))
 }
 
@@ -923,24 +1062,31 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
     let storage_url = format!("local:{id}");
 
     if let Some(dir) = host.profile_dir() {
-        let db_path = dir.join("mail.sqlite");
-        if let Ok(meta) = fs::symlink_metadata(&db_path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(err("mail_db", "Mailbox database cannot be a symlink."));
-            }
-            check_db_sidecars(dir)?;
-            let _ = fs_nofollow::open_regular_file_nofollow(&db_path)?;
-            if let Ok(conn) = Connection::open_with_flags(
-                &db_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            ) {
-                let _ = conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
-                );
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
-                    params![&id, &filename, &mime, &bytes],
-                );
+        if let Ok(canon_dir) = canonical_mail_dir(dir) {
+            let db_path = canon_dir.join("mail.sqlite");
+            if let Ok(meta) = fs::symlink_metadata(&db_path) {
+                if !is_safe_regular_single_link(&meta) {
+                    return Err(err("mail_db", "Mailbox database cannot be a symlink."));
+                }
+                check_db_sidecars(&canon_dir)?;
+                open_regular_mail_file_with_retry(&db_path)?;
+                if let Ok(conn) = Connection::open_with_flags(
+                    &db_path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                ) {
+                    let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
+                    let _ = conn.pragma_update(None, "trusted_schema", false);
+                    let _ = conn.pragma_update(None, "journal_mode", "DELETE");
+                    let _ = conn.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+                    );
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
+                        params![&id, &filename, &mime, &bytes],
+                    );
+                }
             }
         }
     }
@@ -2210,4 +2356,84 @@ pub(crate) fn advance_clock_for_test(profile_dir: &Path, delta_ms: f64) {
     let rt = runtime_for_profile(Some(profile_dir));
     let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
     lock.test_clock_offset_ms += delta_ms;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("morrow-att-store-{tag}-{}", next_unique_hex(8)));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn open_mail_readonly_allows_regular_sqlite_sidecar_and_rejects_live_and_symlink() {
+        let dir = TempDirGuard::new("sidecar");
+        let db_path = dir.0.join("mail.sqlite");
+        let mut writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+                 INSERT INTO accounts VALUES ('acct-1');",
+            )
+            .unwrap();
+        writer
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute("INSERT INTO accounts VALUES ('acct-2')", [])
+            .unwrap();
+        assert!(
+            dir.0.join("mail.sqlite-journal").exists(),
+            "active DELETE transaction should create mail.sqlite-journal"
+        );
+        let ro = open_mail_readonly(Some(&dir.0)).unwrap().unwrap();
+        let count: i64 = ro
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(ro);
+        tx.commit().unwrap();
+        drop(writer);
+
+        fs::write(dir.0.join("mail.sqlite-wal"), b"sqlite-wal-placeholder").unwrap();
+        assert!(
+            open_mail_readonly(Some(&dir.0)).unwrap().is_some(),
+            "regular single-link SQLite -wal sidecar should be allowed"
+        );
+        let _ = fs::remove_file(dir.0.join("mail.sqlite-wal"));
+
+        fs::write(dir.0.join("mail.sqlite.live"), b"live").unwrap();
+        assert!(open_mail_readonly(Some(&dir.0)).is_err());
+        let _ = fs::remove_file(dir.0.join("mail.sqlite.live"));
+
+        fs::write(dir.0.join("mail.sqlite.journal"), b"pending").unwrap();
+        assert!(open_mail_readonly(Some(&dir.0)).is_err());
+        let _ = fs::remove_file(dir.0.join("mail.sqlite.journal"));
+
+        #[cfg(unix)]
+        {
+            let target = dir.0.join("outside.wal");
+            fs::write(&target, b"evil").unwrap();
+            std::os::unix::fs::symlink(&target, dir.0.join("mail.sqlite-wal")).unwrap();
+            assert!(open_mail_readonly(Some(&dir.0)).is_err());
+            let _ = fs::remove_file(dir.0.join("mail.sqlite-wal"));
+
+            fs::hard_link(&target, dir.0.join("mail.sqlite-wal")).unwrap();
+            assert!(open_mail_readonly(Some(&dir.0)).is_err());
+        }
+    }
 }

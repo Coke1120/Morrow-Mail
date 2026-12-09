@@ -647,6 +647,13 @@ fn close_receipt(
     }
 }
 
+fn close_reader_window(reader: &mut Option<Reader>, backend: &mut Backend) {
+    if let Some(child) = reader.take() {
+        save_window_state(&child.window, WindowKind::Reader, backend);
+        drop(child);
+    }
+}
+
 fn child_window_counts(
     reader: &Option<Reader>,
     link_notice: &Option<LinkNoticeWindow>,
@@ -780,6 +787,12 @@ fn finalize_bridge_reply(
             }
         }
     } else if response.remove("openReader").is_some() {
+        if !matches!(source, Source::ReceiptPdf(_)) {
+            close_receipt(receipt, receipts, backend);
+        }
+        if !matches!(source, Source::Reader(_)) {
+            close_reader_window(reader, backend);
+        }
         match open_reader_window(
             context, target, generation, backend, window, root, preload, proxy,
         ) {
@@ -1300,10 +1313,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
     let close_reader = |reader: &mut Option<Reader>, backend: &mut Backend, focus_main: bool| {
-        if let Some(child) = reader.take() {
-            save_window_state(&child.window, WindowKind::Reader, backend);
-            drop(child);
-        }
+        close_reader_window(reader, backend);
         match backend {
             Backend::Fixture(desktop) => desktop.close_reader(),
             Backend::Live(live) => live.close_reader(),
