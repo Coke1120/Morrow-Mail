@@ -1559,6 +1559,7 @@ pub fn set_folder_provider_id(
 #[derive(Debug, Default)]
 pub struct PendingMailActionGuards {
     pub protected_read_ids: HashSet<String>,
+    pub protected_star_ids: HashSet<String>,
     pub protected_move_ids: HashSet<String>,
     pub protected_label_gmail_ids: HashSet<String>,
     pub protected_move_gmail_ids: HashSet<String>,
@@ -1620,6 +1621,9 @@ pub fn load_pending_action_guards(
         match kind {
             "read" => {
                 guards.protected_read_ids.insert(msg_id);
+            }
+            "star" => {
+                guards.protected_star_ids.insert(msg_id);
             }
             "remove" | "undo" => {
                 guards.protected_move_ids.insert(msg_id);

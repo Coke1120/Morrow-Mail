@@ -596,7 +596,11 @@ mod tests {
                     ("GET", "/gmail/v1/users/me/messages?labelIds=INBOX&maxResults=25") => {
                         r#"{"messages":[{"id":"gm-1"}]}"#
                     }
-                    ("GET", "/gmail/v1/users/me/messages/gm-1?format=metadata") => {
+                    ("GET", t)
+                        if t.starts_with(
+                            "/gmail/v1/users/me/messages/gm-1?format=full&fields=",
+                        ) =>
+                    {
                         r#"{"id":"gm-1","threadId":"th-1","snippet":"Hello","internalDate":"1700000000000","labelIds":["INBOX","UNREAD"],"payload":{"headers":[{"name":"Subject","value":"Welcome"},{"name":"From","value":"friend@example.test"}]}}"#
                     }
                     _ => r#"{}"#,

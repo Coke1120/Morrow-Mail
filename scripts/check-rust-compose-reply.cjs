@@ -269,7 +269,7 @@ function checkB23Ipc(b23Dir) {
         inboxAttachmentReview: inboxReview,
         requestId: "b23-pin-bad",
         existingBytes: 0,
-        parts: [{ emailId: "inbox-src-1", partId: "2", proof: `0${inboxProof.slice(1)}` }],
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: `${inboxProof[0] === "0" ? "1" : "0"}${inboxProof.slice(1)}` }],
       },
     },
   ]);
@@ -296,7 +296,7 @@ function checkB23Ipc(b23Dir) {
         inboxAttachmentReview: inboxReview,
         requestId: "b23-confirm-bad-cp",
         existingBytes: 0,
-        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof, contentProof: `0${contentProof.slice(1)}` }],
+        parts: [{ emailId: "inbox-src-1", partId: "2", proof: inboxProof, contentProof: `${contentProof[0] === "0" ? "1" : "0"}${contentProof.slice(1)}` }],
       },
     },
     {
