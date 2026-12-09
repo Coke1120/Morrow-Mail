@@ -201,6 +201,17 @@ async function main() {
     verifySmokeReadOnlySearch(parityExe, dir);
 
     if (!smokeReadOnlyOnly) {
+      const listed = spawnCargo([
+        "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
+        "--", "live_core::ai_draft_write::tests::", "--list",
+      ], { encoding: "utf8", timeout: 120_000 });
+      if (listed.error) throw listed.error;
+      assert.equal(listed.status, 0, listed.stderr);
+      const draftTests = listed.stdout
+        .split(/\r?\n/)
+        .filter(line => /^live_core::ai_draft_write::tests::.*: test$/.test(line.trim()));
+      assert.ok(draftTests.length >= 4, `Expected >=4 ai_draft_write unit tests, found ${draftTests.length}`);
+
       const unit = spawnCargo([
         "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
       ], { stdio: "inherit", timeout: 180_000 });

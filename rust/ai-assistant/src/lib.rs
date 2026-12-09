@@ -14,6 +14,11 @@ mod timeline;
 pub use agent::normalize_skill_result;
 pub use timeline::{Completed, EventSummary, Selection, TimelineJob, TimelineOutput};
 
+/// Read saved writing rules from `<profile_dir>/brain.json` without modifying the store.
+pub fn read_writing_brief(profile_dir: &Path) -> String {
+    store::BrainStore::load(profile_dir).writing_brief()
+}
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
