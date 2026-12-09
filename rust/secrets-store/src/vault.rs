@@ -95,6 +95,7 @@ pub type MacKeychainVaultStore = MasterKeyVaultStore<OsKeychainVaultBackend>;
 struct VaultRuntimeState {
     master_key: Option<Zeroizing<[u8; MASTER_KEY_BYTES]>>,
     migration_completed: bool,
+    legacy_batch_paused: bool,
 }
 
 impl fmt::Debug for VaultRuntimeState {
@@ -289,6 +290,7 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
         write_atomic_secret_file(&self.dir, LEGACY_MIGRATION_MARKER_FILE, &json)?;
         if mig.completed {
             guard.migration_completed = true;
+            guard.legacy_batch_paused = false;
         }
         Ok(())
     }
@@ -387,6 +389,7 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
                 },
                 Ok(None) => continue,
                 Err(err) => {
+                    guard.legacy_batch_paused = true;
                     next_pending.extend(mig.pending[idx..].iter().cloned());
                     aborted = Some((acct.clone(), err));
                     break;
@@ -395,6 +398,7 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
         }
 
         if let Some((failed_acct, err)) = aborted {
+            guard.legacy_batch_paused = true;
             mig.pending = next_pending;
             mig.completed = false;
             self.persist_migration_state(guard, mig)?;
@@ -413,6 +417,43 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
         mig.completed = true;
         self.persist_migration_state(guard, mig)?;
         Ok(())
+    }
+
+    fn migrate_single_pending_for_get(
+        &self,
+        guard: &mut VaultRuntimeState,
+        mig: &mut MigrationState,
+        target_key: &SecretKey,
+    ) -> Result<(), StoreError> {
+        if !mig.pending.iter().any(|acct| acct == target_key.account()) {
+            return Ok(());
+        }
+
+        if self.v2_file_exists(target_key)? {
+            mig.pending.retain(|acct| acct != target_key.account());
+            mig.completed = mig.pending.is_empty();
+            return self.persist_migration_state(guard, mig);
+        }
+
+        let master_key = self.ensure_master_key_for_write(guard)?;
+        create_safe_dir_all(&self.dir)?;
+        let file_store = FileSecretStore::open_existing_strict(
+            &self.dir,
+            &self.service,
+            Mmv1Codec::new(master_key),
+        )?;
+
+        if let Some(bytes) = self
+            .backend
+            .get_legacy_secret(&self.service, target_key.account())?
+        {
+            let record = decode_utf8_record(bytes)?;
+            file_store.set(target_key, &record)?;
+        }
+
+        mig.pending.retain(|acct| acct != target_key.account());
+        mig.completed = mig.pending.is_empty();
+        self.persist_migration_state(guard, mig)
     }
 
     fn drain_pending_after_set(
@@ -450,6 +491,7 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
                 }
                 Ok(None) => continue,
                 Err(_) => {
+                    guard.legacy_batch_paused = true;
                     next_pending.extend(mig.pending[idx..].iter().cloned());
                     aborted = true;
                     break;
@@ -474,13 +516,17 @@ impl<B: VaultKeyBackend> SecretStore for MasterKeyVaultStore<B> {
     }
 
     fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
-        let dir_exists = self.validate_store_context()?;
         let mut guard = self.state.lock().map_err(|_| {
             StoreError::new(StoreErrorKind::Unavailable, "Vault runtime lock poisoned")
         })?;
+        let dir_exists = self.validate_store_context()?;
 
         if let Some(mut mig) = self.load_or_discover_migration_state(&mut guard, dir_exists)? {
-            self.drain_pending_for_get(&mut guard, &mut mig, key)?;
+            if guard.legacy_batch_paused {
+                self.migrate_single_pending_for_get(&mut guard, &mut mig, key)?;
+            } else {
+                self.drain_pending_for_get(&mut guard, &mut mig, key)?;
+            }
         }
 
         // Check target path safety early (rejects symlinks even before Master Key lookup).
@@ -505,10 +551,10 @@ impl<B: VaultKeyBackend> SecretStore for MasterKeyVaultStore<B> {
             ));
         }
 
-        let dir_exists = self.validate_store_context()?;
         let mut guard = self.state.lock().map_err(|_| {
             StoreError::new(StoreErrorKind::Unavailable, "Vault runtime lock poisoned")
         })?;
+        let dir_exists = self.validate_store_context()?;
 
         let master_key = self.ensure_master_key_for_write(&mut guard)?;
         let mig_opt = self.load_or_discover_migration_state(&mut guard, dir_exists)?;
@@ -522,16 +568,21 @@ impl<B: VaultKeyBackend> SecretStore for MasterKeyVaultStore<B> {
 
         if let Some(mut mig) = mig_opt {
             mig.pending.retain(|acct| acct != key.account());
-            self.drain_pending_after_set(&mut guard, &mut mig, master_key)?;
+            if guard.legacy_batch_paused {
+                mig.completed = mig.pending.is_empty();
+                self.persist_migration_state(&mut guard, &mig)?;
+            } else {
+                self.drain_pending_after_set(&mut guard, &mut mig, master_key)?;
+            }
         }
         Ok(())
     }
 
     fn delete(&self, key: &SecretKey) -> Result<bool, StoreError> {
-        let dir_exists = self.validate_store_context()?;
         let mut guard = self.state.lock().map_err(|_| {
             StoreError::new(StoreErrorKind::Unavailable, "Vault runtime lock poisoned")
         })?;
+        let dir_exists = self.validate_store_context()?;
 
         let mig_opt = self.load_or_discover_migration_state(&mut guard, dir_exists)?;
         let had_v2 = self.v2_file_exists(key)?;
@@ -1341,6 +1392,7 @@ mod tests {
             ("acct-1", "legacy-1"),
             ("acct-2", "legacy-2"),
             ("acct-3", "legacy-3"),
+            ("acct-4", "legacy-4"),
             ("acct-existing", "stale-legacy-value"),
         ]);
 
@@ -1373,19 +1425,62 @@ mod tests {
         let k1 = SecretKey::new("acct-1".into()).unwrap();
         let k2 = SecretKey::new("acct-2".into()).unwrap();
         let k3 = SecretKey::new("acct-3".into()).unwrap();
+        let k4 = SecretKey::new("acct-4".into()).unwrap();
         let k_unlisted = SecretKey::new("unlisted".into()).unwrap();
 
-        // Batch stops on `acct-2` AccessDenied without prompting `acct-3` or `acct-existing`.
+        // Batch stops on `acct-2` AccessDenied and pauses legacy batch migration for this instance.
         assert_eq!(store.get(&k1).unwrap().unwrap().as_storage(), "legacy-1");
+        {
+            let guard = backend.inner.lock().unwrap();
+            assert_eq!(
+                guard
+                    .get_legacy_calls
+                    .iter()
+                    .filter(|acct| acct.as_str() == "acct-2")
+                    .count(),
+                1
+            );
+            assert!(!guard.get_legacy_calls.contains(&"acct-3".to_owned()));
+            assert!(!guard.get_legacy_calls.contains(&"acct-4".to_owned()));
+            assert!(!guard.get_legacy_calls.contains(&"acct-existing".to_owned()));
+        }
+
+        // Subsequent reads for non-pending keys (`k1`, `k_unlisted`) incur zero legacy Keychain calls.
+        assert_eq!(store.get(&k1).unwrap().unwrap().as_storage(), "legacy-1");
+        assert!(store.get(&k_unlisted).unwrap().is_none());
+        assert_eq!(
+            backend
+                .inner
+                .lock()
+                .unwrap()
+                .get_legacy_calls
+                .iter()
+                .filter(|acct| acct.as_str() == "acct-2")
+                .count(),
+            1
+        );
+
+        // Explicit read on blocked pending key `k2` tries only `acct-2`, then `get(&k1)` / `get(&k_unlisted)`
+        // still make zero additional `get_legacy_secret("acct-2")` calls.
         assert_eq!(
             store.get(&k2).unwrap_err().kind(),
             StoreErrorKind::AccessDenied
         );
+        assert_eq!(store.get(&k1).unwrap().unwrap().as_storage(), "legacy-1");
         assert!(store.get(&k_unlisted).unwrap().is_none());
 
         {
             let guard = backend.inner.lock().unwrap();
+            assert_eq!(
+                guard
+                    .get_legacy_calls
+                    .iter()
+                    .filter(|acct| acct.as_str() == "acct-2")
+                    .count(),
+                2
+            );
             assert!(!guard.get_legacy_calls.contains(&"acct-3".to_owned()));
+            assert!(!guard.get_legacy_calls.contains(&"acct-4".to_owned()));
             assert!(!guard.get_legacy_calls.contains(&"acct-existing".to_owned()));
         }
 
@@ -1396,10 +1491,45 @@ mod tests {
         assert_eq!(marker["completed"], false);
         assert_eq!(
             marker["pending"],
-            serde_json::json!(["acct-2", "acct-3", "acct-existing"])
+            serde_json::json!(["acct-2", "acct-3", "acct-4", "acct-existing"])
         );
 
-        // Unblock `acct-2` and resume on a fresh store instance.
+        // While paused: `get(&k3)` migrates only `acct-3` on demand, and `set` deducts from `pending`
+        // without re-scanning blocked `acct-2` or triggering `drain_pending_after_set`.
+        assert_eq!(store.get(&k3).unwrap().unwrap().as_storage(), "legacy-3");
+        store
+            .set(&k4, &VaultRecord::from_storage("override-4".into()))
+            .unwrap();
+        store
+            .set(
+                &k_unlisted,
+                &VaultRecord::from_storage("unlisted-v2".into()),
+            )
+            .unwrap();
+        {
+            let guard = backend.inner.lock().unwrap();
+            assert_eq!(
+                guard
+                    .get_legacy_calls
+                    .iter()
+                    .filter(|acct| acct.as_str() == "acct-2")
+                    .count(),
+                2
+            );
+            assert!(!guard.get_legacy_calls.contains(&"acct-4".to_owned()));
+            assert!(!guard.get_legacy_calls.contains(&"acct-existing".to_owned()));
+        }
+        let marker_paused: serde_json::Value = serde_json::from_slice(
+            &fs::read(secrets_dir.join(LEGACY_MIGRATION_MARKER_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker_paused["completed"], false);
+        assert_eq!(
+            marker_paused["pending"],
+            serde_json::json!(["acct-2", "acct-existing"])
+        );
+
+        // Unblock `acct-2` and resume on a fresh store instance (`legacy_batch_paused` resets to false).
         backend.inner.lock().unwrap().legacy_errors.clear();
         let resumed = MasterKeyVaultStore::with_backend(&secrets_dir, SERVICE, backend.clone());
         assert_eq!(
@@ -1408,6 +1538,14 @@ mod tests {
         );
         assert_eq!(resumed.get(&k2).unwrap().unwrap().as_storage(), "legacy-2");
         assert_eq!(resumed.get(&k3).unwrap().unwrap().as_storage(), "legacy-3");
+        assert_eq!(
+            resumed.get(&k4).unwrap().unwrap().as_storage(),
+            "override-4"
+        );
+        assert_eq!(
+            resumed.get(&k_unlisted).unwrap().unwrap().as_storage(),
+            "unlisted-v2"
+        );
 
         // Local existing v2 file was never overwritten or even fetched from legacy Keychain.
         assert!(!backend
@@ -1422,6 +1560,109 @@ mod tests {
         .unwrap();
         assert_eq!(marker_done["completed"], true);
         assert_eq!(marker_done["pending"], serde_json::json!([]));
+
+        // Verify concurrent fresh-start serialization (single legacy discovery, zero resurrection on delete,
+        // and `set` clearing the last pending item while `legacy_batch_paused == true`).
+        let conc_dir = tempfile::tempdir().unwrap();
+        let conc_secrets_dir = conc_dir.path().join("secrets");
+        let conc_backend = MockVaultKeyBackend::with_legacy(vec![
+            ("acct-1", "conc-1"),
+            ("acct-2", "conc-2"),
+            ("acct-del", "conc-del"),
+        ]);
+        conc_backend.inner.lock().unwrap().legacy_errors.insert(
+            "acct-2".into(),
+            StoreError::with_status(StoreErrorKind::AccessDenied, -128, "User canceled"),
+        );
+        let conc_store =
+            MasterKeyVaultStore::with_backend(&conc_secrets_dir, SERVICE, conc_backend.clone());
+        let k_del = SecretKey::new("acct-del".into()).unwrap();
+        let barrier = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let s = conc_store.clone();
+                let b = &barrier;
+                let key = &k1;
+                scope.spawn(move || {
+                    b.wait();
+                    assert_eq!(s.get(key).unwrap().unwrap().as_storage(), "conc-1");
+                });
+            }
+            {
+                let s = conc_store.clone();
+                let b = &barrier;
+                let key = &k_unlisted;
+                scope.spawn(move || {
+                    b.wait();
+                    assert!(s.get(key).unwrap().is_none());
+                });
+            }
+            {
+                let s = conc_store.clone();
+                let b = &barrier;
+                let key = &k_unlisted;
+                scope.spawn(move || {
+                    b.wait();
+                    s.set(key, &VaultRecord::from_storage("conc-u".into()))
+                        .unwrap();
+                });
+            }
+            {
+                let s = conc_store.clone();
+                let b = &barrier;
+                let key = &k_del;
+                scope.spawn(move || {
+                    b.wait();
+                    let _ = s.delete(key).unwrap();
+                });
+            }
+        });
+        {
+            let guard = conc_backend.inner.lock().unwrap();
+            assert_eq!(guard.list_legacy_calls, 1);
+            assert_eq!(
+                guard
+                    .get_legacy_calls
+                    .iter()
+                    .filter(|acct| acct.as_str() == "acct-2")
+                    .count(),
+                1
+            );
+        }
+        conc_store
+            .set(&k2, &VaultRecord::from_storage("override-2".into()))
+            .unwrap();
+        assert_eq!(
+            conc_backend
+                .inner
+                .lock()
+                .unwrap()
+                .get_legacy_calls
+                .iter()
+                .filter(|acct| acct.as_str() == "acct-2")
+                .count(),
+            1
+        );
+        let conc_marker: serde_json::Value = serde_json::from_slice(
+            &fs::read(conc_secrets_dir.join(LEGACY_MIGRATION_MARKER_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(conc_marker["completed"], true);
+        assert_eq!(conc_marker["pending"], serde_json::json!([]));
+
+        conc_backend.inner.lock().unwrap().legacy_errors.clear();
+        let conc_relaunch =
+            MasterKeyVaultStore::with_backend(&conc_secrets_dir, SERVICE, conc_backend.clone());
+        assert_eq!(
+            conc_relaunch.get(&k1).unwrap().unwrap().as_storage(),
+            "conc-1"
+        );
+        assert_eq!(
+            conc_relaunch.get(&k2).unwrap().unwrap().as_storage(),
+            "override-2"
+        );
+        assert!(conc_relaunch.get(&k_del).unwrap().is_none());
+        assert_eq!(conc_backend.inner.lock().unwrap().list_legacy_calls, 1);
     }
 
     #[test]
