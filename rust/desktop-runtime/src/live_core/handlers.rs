@@ -1360,6 +1360,13 @@ fn dispatch_spoke<E: PlatformEffects>(
         }
         res
     } else if window == Window::Main && channel == "mail:listFromNetwork" {
+        if let Some(account_id) = payload
+            .get("accountId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            flush_pending_mail_actions_for_account(&mut host, account_id);
+        }
         let res = morrow_mail_engine::transport::list_from_network_with_imap_rule_planner(
             &mut host,
             payload,
@@ -1367,14 +1374,41 @@ fn dispatch_spoke<E: PlatformEffects>(
         );
         host.core.with_state(|state| state.live_reads += 1);
         Some(res)
-    } else if matches!(window, Window::Main | Window::Reader)
-        && channel == "mail:modifyMessageLabels"
+    } else if (matches!(window, Window::Main | Window::Reader)
+        && matches!(
+            channel,
+            "mail:modifyMessageLabels" | "mail:moveProviderMessage"
+        ))
+        || (window == Window::Main
+            && matches!(
+                channel,
+                "mail:listProviderFolders"
+                    | "mail:createProviderFolder"
+                    | "mail:renameProviderFolder"
+                    | "mail:moveProviderFolder"
+            ))
     {
-        dispatch_modify_message_labels_live(&mut host, window, payload)
+        dispatch_mailbox_transfer_live(&mut host, window, channel, payload)
     } else if matches!(window, Window::Main | Window::Reader)
-        && matches!(channel, "mail:moveToFolder" | "mail:undoRemoval")
+        && matches!(
+            channel,
+            "mail:markRead"
+                | "mail:markReadBatch"
+                | "mail:toggleStar"
+                | "mail:toggleStarBatch"
+                | "mail:archive"
+                | "mail:archiveBatch"
+                | "mail:threadArchive"
+                | "mail:delete"
+                | "mail:deleteBatch"
+                | "mail:threadTrash"
+                | "mail:moveToFolder"
+                | "mail:undoRemoval"
+                | "mail:snoozeThread"
+                | "mail:unsnoozeThread"
+        )
     {
-        dispatch_move_or_undo_live(&mut host, channel, payload)
+        dispatch_mailbox_state_live(&mut host, channel, payload)
     } else if window == Window::Main
         && (channel == "mail:moveFolder" || route_folder_mgmt_to_engine)
     {
@@ -1467,9 +1501,10 @@ fn check_reader_email_scope(host: &dyn SpokeHost, payload: &Value) -> Option<Val
     None
 }
 
-fn dispatch_modify_message_labels_live<E: PlatformEffects>(
+fn dispatch_mailbox_transfer_live<E: PlatformEffects>(
     host: &mut CoreSpokeHost<'_, E>,
     window: Window,
+    channel: &str,
     payload: &Value,
 ) -> Option<Value> {
     if window == Window::Reader {
@@ -1477,7 +1512,7 @@ fn dispatch_modify_message_labels_live<E: PlatformEffects>(
             return Some(err);
         }
     }
-    match morrow_mail_engine::transport::prepare_gmail_organize_secret(host, payload) {
+    match morrow_mail_engine::transport::prepare_organize_secret(host, payload) {
         Err(err_reply) => {
             host.core.with_state(|state| state.live_reads += 1);
             Some(err_reply)
@@ -1487,7 +1522,7 @@ fn dispatch_modify_message_labels_live<E: PlatformEffects>(
             let mut emitted = Vec::<(String, Value)>::new();
             let result = {
                 let read_secret = |key: &str| -> Result<Option<String>, String> {
-                    if key.ends_with(":organize") {
+                    if key.ends_with(":organize") || key.ends_with(":bundle") {
                         Ok(Some(verified_secret_json.clone()))
                     } else {
                         host.read_secret(key)
@@ -1496,12 +1531,56 @@ fn dispatch_modify_message_labels_live<E: PlatformEffects>(
                 let mut emit = |ev_ch: &str, ev_pl: Value| {
                     emitted.push((ev_ch.to_string(), ev_pl));
                 };
-                morrow_mailbox_transfer::ops::handle_modify_message_labels(
-                    &profile_dir,
-                    payload,
-                    &read_secret,
-                    &mut emit,
-                )
+                match channel {
+                    "mail:listProviderFolders" => {
+                        morrow_mailbox_transfer::ops::handle_list_provider_folders(
+                            &profile_dir,
+                            payload,
+                            &read_secret,
+                        )
+                    }
+                    "mail:createProviderFolder" => {
+                        morrow_mailbox_transfer::ops::handle_create_provider_folder(
+                            &profile_dir,
+                            payload,
+                            &read_secret,
+                            &mut emit,
+                        )
+                    }
+                    "mail:renameProviderFolder" => {
+                        morrow_mailbox_transfer::ops::handle_rename_provider_folder(
+                            &profile_dir,
+                            payload,
+                            &read_secret,
+                            &mut emit,
+                        )
+                    }
+                    "mail:moveProviderFolder" => {
+                        morrow_mailbox_transfer::ops::handle_move_provider_folder(
+                            &profile_dir,
+                            payload,
+                            &read_secret,
+                            &mut emit,
+                        )
+                    }
+                    "mail:modifyMessageLabels" => {
+                        morrow_mailbox_transfer::ops::handle_modify_message_labels(
+                            &profile_dir,
+                            payload,
+                            &read_secret,
+                            &mut emit,
+                        )
+                    }
+                    "mail:moveProviderMessage" => {
+                        morrow_mailbox_transfer::ops::handle_move_provider_message(
+                            &profile_dir,
+                            payload,
+                            &read_secret,
+                            &mut emit,
+                        )
+                    }
+                    _ => return morrow_mailbox_transfer::ipc::dispatch(host, channel, payload),
+                }
             };
             for (ev_ch, ev_pl) in emitted {
                 host.emit_event(&ev_ch, ev_pl);
@@ -1514,8 +1593,7 @@ fn dispatch_modify_message_labels_live<E: PlatformEffects>(
             )))
         }
         Ok(None) => {
-            let res =
-                morrow_mailbox_transfer::ipc::dispatch(host, "mail:modifyMessageLabels", payload);
+            let res = morrow_mailbox_transfer::ipc::dispatch(host, channel, payload);
             if res.is_some() {
                 host.core.with_state(|state| state.live_reads += 1);
             }
@@ -1524,7 +1602,211 @@ fn dispatch_modify_message_labels_live<E: PlatformEffects>(
     }
 }
 
-fn dispatch_move_or_undo_live<E: PlatformEffects>(
+fn to_remote_mail_action(
+    act: &morrow_mailbox_state::actions::PendingMailAction,
+) -> morrow_mail_engine::transport::RemoteMailAction {
+    morrow_mail_engine::transport::RemoteMailAction {
+        action_id: act.action_id.clone(),
+        account_id: act.account_id.clone(),
+        mail_transport: act.mail_transport.clone(),
+        kind: act.kind.clone(),
+        unread: act.unread,
+        starred: act.starred,
+        permanent: act.permanent,
+        well: act.well.clone(),
+        dest_well: act.dest_well.clone(),
+        src_folder: act.src_folder.clone(),
+        dest_folder: act.dest_folder.clone(),
+        uid: act.uid,
+        uid_validity: act.uid_validity,
+        gmail_id: act.gmail_id.clone(),
+        src_label_id: act.src_label_id.clone(),
+        dest_label_id: act.dest_label_id.clone(),
+        src_well: act.src_well.clone(),
+    }
+}
+
+fn settle_pending_action_ids<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    action_ids: &[String],
+) -> (Vec<String>, Vec<Value>, Vec<Value>) {
+    use morrow_mail_engine::actions::{after_publish, before_publish, Receipt};
+    use morrow_mail_engine::transport::{publish_remote_mail_actions, RemoteActionOutcome};
+    use morrow_mailbox_state::actions::{
+        claim_pending_action, inspect_post_publish_state, release_claimed_action,
+        settle_claimed_action, ClaimActionOutcome, MailActionSettlementKind, PendingMailAction,
+    };
+
+    let profile_dir = host.core.directory.clone();
+    let mut deferred_ids = Vec::new();
+    let mut settled_outcomes = Vec::new();
+    let mut settled_op_ids = Vec::new();
+
+    if before_publish(false, false, false).is_some() {
+        return (action_ids.to_vec(), settled_outcomes, settled_op_ids);
+    }
+
+    let mut claimed_by_account: Vec<(String, Vec<PendingMailAction>)> = Vec::new();
+    for action_id in action_ids {
+        let mut emitted = Vec::<(String, Value)>::new();
+        let claim_res = claim_pending_action(&profile_dir, action_id, &mut |ev_ch, ev_pl| {
+            emitted.push((ev_ch.to_owned(), ev_pl));
+        });
+        for (ev_ch, ev_pl) in emitted {
+            host.emit_event(&ev_ch, ev_pl);
+        }
+        match claim_res {
+            Ok(ClaimActionOutcome::Claimed(act)) => {
+                if let Some((_, list)) = claimed_by_account
+                    .iter_mut()
+                    .find(|(acc, _)| acc == &act.account_id)
+                {
+                    list.push(*act);
+                } else {
+                    claimed_by_account.push((act.account_id.clone(), vec![*act]));
+                }
+            }
+            Ok(ClaimActionOutcome::Superseded(outcome_val)) => {
+                settled_outcomes.push(outcome_val);
+            }
+            Ok(ClaimActionOutcome::NotFound | ClaimActionOutcome::NotAccepted) => {}
+            Err(_) => {
+                deferred_ids.push(action_id.clone());
+            }
+        }
+    }
+
+    for (account_id, acts) in claimed_by_account {
+        let remote_reqs: Vec<_> = acts.iter().map(to_remote_mail_action).collect();
+        let published = publish_remote_mail_actions(host, &account_id, &remote_reqs);
+        for (act, (_, out)) in acts.into_iter().zip(published) {
+            match out {
+                RemoteActionOutcome::Deferred { .. } => {
+                    let _ = release_claimed_action(&profile_dir, &act.action_id);
+                    deferred_ids.push(act.action_id);
+                }
+                RemoteActionOutcome::Completed {
+                    new_uid,
+                    new_uid_validity,
+                    gmail_labels,
+                } => {
+                    let (exists, newer) = inspect_post_publish_state(
+                        &profile_dir,
+                        &act.action_id,
+                        &act.message_id,
+                        act.generation,
+                        &act.kind,
+                    )
+                    .unwrap_or((true, false));
+                    let settlement = match after_publish(exists, newer, true, false) {
+                        None => continue,
+                        Some(Receipt::Superseded) => MailActionSettlementKind::Superseded,
+                        Some(_) => MailActionSettlementKind::Completed {
+                            new_uid,
+                            new_uid_validity,
+                            gmail_labels,
+                        },
+                    };
+                    let mut emitted = Vec::<(String, Value)>::new();
+                    let settled = settle_claimed_action(
+                        &profile_dir,
+                        &act.action_id,
+                        settlement,
+                        &mut |ev_ch, ev_pl| emitted.push((ev_ch.to_owned(), ev_pl)),
+                    );
+                    for (ev_ch, ev_pl) in emitted {
+                        host.emit_event(&ev_ch, ev_pl);
+                    }
+                    if let Ok(Some(outcome_val)) = settled {
+                        if outcome_val["status"] == "completed" {
+                            if let Some(op_id) = outcome_val.get("opId").and_then(Value::as_str) {
+                                settled_op_ids.push(json!(op_id));
+                            }
+                        }
+                        settled_outcomes.push(outcome_val);
+                    }
+                }
+                RemoteActionOutcome::Failed { message, .. } => {
+                    let (exists, newer) = inspect_post_publish_state(
+                        &profile_dir,
+                        &act.action_id,
+                        &act.message_id,
+                        act.generation,
+                        &act.kind,
+                    )
+                    .unwrap_or((true, false));
+                    let settlement = match after_publish(exists, newer, false, true) {
+                        None => continue,
+                        Some(Receipt::Superseded) => MailActionSettlementKind::Superseded,
+                        Some(_) => MailActionSettlementKind::Failed { error: message },
+                    };
+                    let mut emitted = Vec::<(String, Value)>::new();
+                    let settled = settle_claimed_action(
+                        &profile_dir,
+                        &act.action_id,
+                        settlement,
+                        &mut |ev_ch, ev_pl| emitted.push((ev_ch.to_owned(), ev_pl)),
+                    );
+                    for (ev_ch, ev_pl) in emitted {
+                        host.emit_event(&ev_ch, ev_pl);
+                    }
+                    if let Ok(Some(outcome_val)) = settled {
+                        settled_outcomes.push(outcome_val);
+                    }
+                }
+                RemoteActionOutcome::Unknown { message } => {
+                    let (exists, newer) = inspect_post_publish_state(
+                        &profile_dir,
+                        &act.action_id,
+                        &act.message_id,
+                        act.generation,
+                        &act.kind,
+                    )
+                    .unwrap_or((true, false));
+                    let settlement = match after_publish(exists, newer, true, true) {
+                        None => continue,
+                        Some(Receipt::Superseded) => MailActionSettlementKind::Superseded,
+                        Some(_) => MailActionSettlementKind::Unknown { error: message },
+                    };
+                    let mut emitted = Vec::<(String, Value)>::new();
+                    let settled = settle_claimed_action(
+                        &profile_dir,
+                        &act.action_id,
+                        settlement,
+                        &mut |ev_ch, ev_pl| emitted.push((ev_ch.to_owned(), ev_pl)),
+                    );
+                    for (ev_ch, ev_pl) in emitted {
+                        host.emit_event(&ev_ch, ev_pl);
+                    }
+                    if let Ok(Some(outcome_val)) = settled {
+                        settled_outcomes.push(outcome_val);
+                    }
+                }
+            }
+        }
+    }
+
+    (deferred_ids, settled_outcomes, settled_op_ids)
+}
+
+fn flush_pending_mail_actions_for_account<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    account_id: &str,
+) {
+    let profile_dir = host.core.directory.clone();
+    let Ok(pending_ids) = morrow_mailbox_state::actions::list_pending_action_ids_for_account(
+        &profile_dir,
+        account_id,
+    ) else {
+        return;
+    };
+    if pending_ids.is_empty() {
+        return;
+    }
+    let _ = settle_pending_action_ids(host, &pending_ids);
+}
+
+fn dispatch_mailbox_state_live<E: PlatformEffects>(
     host: &mut CoreSpokeHost<'_, E>,
     channel: &str,
     payload: &Value,
@@ -1542,83 +1824,42 @@ fn dispatch_move_or_undo_live<E: PlatformEffects>(
         return Some(reply);
     }
 
-    let profile_dir = host.core.directory.clone();
-    let mut remaining_pending = Vec::new();
+    let action_ids: Vec<String> = pending
+        .iter()
+        .filter_map(|item| {
+            item.get("actionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    if action_ids.is_empty() {
+        return Some(reply);
+    }
+
+    let (deferred_ids, settled_outcomes, settled_op_ids) =
+        settle_pending_action_ids(host, &action_ids);
+    let deferred_set: std::collections::HashSet<&str> =
+        deferred_ids.iter().map(String::as_str).collect();
+    let remaining_pending: Vec<Value> = pending
+        .into_iter()
+        .filter(|item| {
+            item.get("actionId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| deferred_set.contains(id))
+        })
+        .collect();
+
     let mut outcomes = reply["value"]["data"]["outcomes"]
         .as_array()
         .cloned()
         .unwrap_or_default();
+    outcomes.extend(settled_outcomes);
     let mut op_ids: Vec<Value> = reply["value"]["data"]["opIds"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-
-    for item in pending {
-        let action_id = item
-            .get("actionId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let move_info = if action_id.is_empty() {
-            None
-        } else {
-            morrow_mailbox_state::actions::read_accepted_imap_move_info(&profile_dir, &action_id)
-                .ok()
-                .flatten()
-        };
-        let Some(info) = move_info else {
-            remaining_pending.push(item);
-            continue;
-        };
-
-        let imap_res = morrow_mail_engine::transport::move_imap_message(
-            host,
-            &info.account_id,
-            &info.src_folder,
-            &info.dest_folder,
-            info.uid,
-            info.uid_validity,
-        );
-        let settlement = match imap_res {
-            morrow_mail_engine::transport::ImapMoveOutcome::Moved {
-                new_uid,
-                new_uid_validity,
-            } => morrow_mailbox_state::actions::ImapMoveSettlementKind::Completed {
-                new_uid,
-                new_uid_validity,
-            },
-            morrow_mail_engine::transport::ImapMoveOutcome::NotMoved { message, .. } => {
-                morrow_mailbox_state::actions::ImapMoveSettlementKind::Failed { error: message }
-            }
-            morrow_mail_engine::transport::ImapMoveOutcome::Unknown { message } => {
-                morrow_mailbox_state::actions::ImapMoveSettlementKind::Unknown { error: message }
-            }
-        };
-
-        let mut emitted = Vec::<(String, Value)>::new();
-        let settled = morrow_mailbox_state::actions::settle_imap_move_action(
-            &profile_dir,
-            &info.action_id,
-            settlement,
-            &mut |ev_ch, ev_pl| emitted.push((ev_ch.to_owned(), ev_pl)),
-        );
-        for (ev_ch, ev_pl) in emitted {
-            host.emit_event(&ev_ch, ev_pl);
-        }
-        match settled {
-            Ok(outcome_val) => {
-                if outcome_val["status"] == "completed" {
-                    if let Some(op_id) = outcome_val.get("opId").and_then(Value::as_str) {
-                        op_ids.push(json!(op_id));
-                    }
-                }
-                outcomes.push(outcome_val);
-            }
-            Err(_) => {
-                remaining_pending.push(item);
-            }
-        }
-    }
+    op_ids.extend(settled_op_ids);
 
     if let Some(data_obj) = reply["value"]["data"].as_object_mut() {
         data_obj.insert("pending".to_owned(), Value::Array(remaining_pending));
@@ -5175,6 +5416,592 @@ mod transfer_to_local_tests {
             first_success_at
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_s1_all_14_mailbox_state_channels_offline_flush_and_ms_graph_refresh() {
+        use std::sync::atomic::AtomicUsize;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                morrow_mail_engine::transport::set_online(true);
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-w3s1-e2e-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-w3s1', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, uid_validity INTEGER NOT NULL DEFAULT 1, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, uid_cursor INTEGER DEFAULT 0, synced_at INTEGER DEFAULT 0);
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, replied INTEGER, forwarded INTEGER, is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER);
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO accounts VALUES
+               ('im-w3','im@example.test','im@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000000,'IM',NULL,'password','imap',1),
+               ('g-w3','g@gmail.com','g@gmail.com','gmail','imap.gmail.com',993,1,'smtp.gmail.com',465,1,'/',NULL,1700000000,'G',NULL,'oauth2','gmail_api',1),
+               ('ms-ol','ms@outlook.com','ms@outlook.com','outlook','outlook.office365.com',993,1,'smtp.office365.com',587,1,'/',NULL,1700000000,'MS',NULL,'oauth2','imap',1),
+               ('ms-only','msonly@outlook.com','msonly@outlook.com','outlook','outlook.office365.com',993,1,'smtp.office365.com',587,1,'/',NULL,1700000000,'MSOnly',NULL,'oauth2','imap',1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total) VALUES
+               ('im-w3','INBOX','Inbox','inbox','',1,5,5),
+               ('im-w3','Archive','Archive','archive','',1,0,0),
+               ('im-w3','Trash','Trash','deleteditems','',1,0,1),
+               ('im-w3','Custom','Custom','','',1,0,0),
+               ('g-w3','INBOX','Inbox','inbox','INBOX',1,2,2),
+               ('g-w3','[Gmail]/All Mail','All Mail','all','__gmail_all__',1,0,0),
+               ('g-w3','Trash','Trash','deleteditems','TRASH',1,0,0),
+               ('g-w3','Projects','Projects','','Label_Proj',1,0,0),
+               ('ms-ol','INBOX','Inbox','inbox','Folder_Inbox',1,1,1),
+               ('ms-ol','Projects','Projects','','Folder_Proj',1,0,0),
+               ('ms-only','INBOX','Inbox','inbox','Folder_Inbox',1,0,0);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, snippet, from_addr, from_address, date_iso, list_sort_ts, unread, starred, text_body, gmail_id) VALUES
+               ('im-1','im-w3','INBOX',101,1,'t-im-1','<im1@x>','Imap 1','S','a@x','a@x','2026-12-09T00:00:00Z',100,1,0,'B1',NULL),
+               ('im-2','im-w3','INBOX',102,1,'t-im-2','<im2@x>','Imap 2','S','a@x','a@x','2026-12-09T00:00:00Z',101,1,0,'B2',NULL),
+               ('im-3','im-w3','INBOX',103,1,'t-im-2','<im3@x>','Imap 3','S','a@x','a@x','2026-12-09T00:00:00Z',102,1,0,'B3',NULL),
+               ('im-4','im-w3','INBOX',104,1,'t-im-4','<im4@x>','Imap 4','S','a@x','a@x','2026-12-09T00:00:00Z',103,1,0,'B4',NULL),
+               ('im-5','im-w3','INBOX',105,1,'t-im-5','<im5@x>','Imap 5','S','a@x','a@x','2026-12-09T00:00:00Z',104,1,0,'B5',NULL),
+               ('im-trash','im-w3','Trash',106,1,'t-im-6','<im6@x>','Imap Trash','S','a@x','a@x','2026-12-09T00:00:00Z',105,0,0,'B6',NULL),
+               ('g-1','g-w3','INBOX',201,1,'t-g-1','<g1@x>','Gmail 1','S','a@x','a@x','2026-12-09T00:00:00Z',200,1,0,'GB1','gm-w3-1'),
+               ('g-2','g-w3','INBOX',202,1,'t-g-2','<g2@x>','Gmail 2','S','a@x','a@x','2026-12-09T00:00:00Z',201,1,0,'GB2','gm-w3-2'),
+               ('ms-m1','ms-ol','INBOX',301,1,'t-ms-1','<ms-rfc-1@outlook.com>','MS 1','S','a@x','a@x','2026-12-09T00:00:00Z',300,1,0,'MSB',NULL);
+             INSERT INTO gmail_messages VALUES
+               ('g-w3','gm-w3-1',1,'[\"INBOX\",\"UNREAD\"]'),
+               ('g-w3','gm-w3-2',2,'[\"INBOX\",\"UNREAD\"]');",
+        )
+        .unwrap();
+        drop(db);
+
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-w3s1.apps.googleusercontent.com", "client_secret": "sec-w3s1" } }).to_string(),
+        );
+
+        let imap_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let imap_cmds_srv = Arc::clone(&imap_cmds);
+        let imap_stop = Arc::new(AtomicBool::new(false));
+        let imap_stop_srv = Arc::clone(&imap_stop);
+        let imap_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            let mut next_uid = 800i64;
+            let mut inbox_restored_uid: Option<i64> = None;
+            let mut restored_seen = false;
+            let mut restored_flagged = false;
+            while !imap_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n");
+                let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim().to_owned();
+                    imap_cmds_srv.lock().unwrap().push(tr.clone());
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT") {
+                        let _ = s.write_all(
+                            format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID SEARCH") {
+                        let search_list = match inbox_restored_uid {
+                            Some(u) => format!("101 {u}"),
+                            None => "101".to_owned(),
+                        };
+                        let _ = s.write_all(
+                            format!("* SEARCH {search_list}\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH") {
+                        let raw = "From: a@x\r\nSubject: Imap 1\r\nDate: Mon, 9 Dec 2026 00:00:00 +0000\r\nMessage-ID: <im1@x>\r\n\r\nB1";
+                        let mut out = format!(
+                            "* 1 FETCH (UID 101 FLAGS () INTERNALDATE \"09-Dec-2026 00:00:00 +0000\" BODY[HEADER] {{{}}}\r\n{raw})\r\n",
+                            raw.len()
+                        );
+                        if let Some(u) = inbox_restored_uid {
+                            let mut fl = Vec::new();
+                            if restored_seen {
+                                fl.push("\\Seen");
+                            }
+                            if restored_flagged {
+                                fl.push("\\Flagged");
+                            }
+                            let raw7 = "From: a@x\r\nSubject: T7\r\nDate: Mon, 9 Dec 2026 00:00:00 +0000\r\nMessage-ID: <im7@x>\r\n\r\nB7";
+                            out.push_str(&format!(
+                                "* 2 FETCH (UID {u} FLAGS ({}) INTERNALDATE \"09-Dec-2026 00:00:00 +0000\" BODY[HEADER] {{{}}}\r\n{raw7})\r\n",
+                                fl.join(" "),
+                                raw7.len()
+                            ));
+                        }
+                        out.push_str(&format!("{tag} OK FETCH\r\n"));
+                        let _ = s.write_all(out.as_bytes());
+                    } else if upper.starts_with("UID STORE") || upper.starts_with("UID EXPUNGE") {
+                        if let Some(u) = inbox_restored_uid {
+                            if upper.contains(&format!("UID STORE {u} ")) {
+                                if upper.contains("+FLAGS.SILENT (\\SEEN)") {
+                                    restored_seen = true;
+                                }
+                                if upper.contains("+FLAGS.SILENT (\\FLAGGED)") {
+                                    restored_flagged = true;
+                                }
+                            }
+                        }
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    } else if upper.starts_with("UID MOVE") {
+                        next_uid += 1;
+                        if upper.contains("\"INBOX\"") {
+                            inbox_restored_uid = Some(next_uid);
+                        }
+                        let uid_tok = rest.split_whitespace().nth(2).unwrap_or("1");
+                        let _ = s.write_all(
+                            format!("* OK [COPYUID 1 {uid_tok} {next_uid}] moved\r\n{tag} OK UID MOVE\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let http_stop = Arc::new(AtomicBool::new(false));
+        let http_stop_srv = Arc::clone(&http_stop);
+        let http_calls = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let http_calls_srv = Arc::clone(&http_calls);
+        let ms_tok_calls = Arc::new(AtomicUsize::new(0));
+        let ms_tok_calls_srv = Arc::clone(&ms_tok_calls);
+        let http_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        http_listener.set_nonblocking(true).unwrap();
+        let http_srv = std::thread::spawn(move || {
+            while !http_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = http_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if rdr.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if rdr.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    } else if lower.starts_with("authorization:") {
+                        auth_hdr = h.trim().to_owned();
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = rdr.read_exact(&mut body);
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("").to_owned();
+                let body_val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+
+                let resp = if target == "/ms-token"
+                    || (method == "POST"
+                        && !target.contains("/gmail/")
+                        && !target.contains("/v1.0/"))
+                {
+                    ms_tok_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    json!({
+                        "access_token": "ms-graph-fresh",
+                        "refresh_token": "ms-bundle-rt-new",
+                        "expires_in": 3600
+                    })
+                    .to_string()
+                } else if target.starts_with("/v1.0/me/") {
+                    http_calls_srv.lock().unwrap().push((
+                        method.clone(),
+                        target.clone(),
+                        body_val.clone(),
+                    ));
+                    if !auth_hdr.contains("Bearer ms-graph-fresh") {
+                        let err = json!({ "error": "bad_token" }).to_string();
+                        let _ = s.write_all(
+                            format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err.len(), err)
+                                .as_bytes(),
+                        );
+                        continue;
+                    }
+                    if method == "GET" && target == "/v1.0/me/mailFolders" {
+                        json!({ "value": [{ "id": "Folder_Inbox", "displayName": "Inbox" }, { "id": "Folder_Proj", "displayName": "Projects" }] }).to_string()
+                    } else if method == "POST" && target == "/v1.0/me/mailFolders" {
+                        json!({ "id": "Folder_New", "displayName": body_val["displayName"] })
+                            .to_string()
+                    } else if method == "GET" && target.starts_with("/v1.0/me/messages?") {
+                        json!({ "value": [{ "id": "graph-msg-1", "parentFolderId": "Folder_Inbox" }] }).to_string()
+                    } else if method == "POST" && target == "/v1.0/me/messages/graph-msg-1/move" {
+                        json!({ "id": "graph-msg-1", "parentFolderId": "Folder_Proj" }).to_string()
+                    } else {
+                        "{}".to_owned()
+                    }
+                } else {
+                    http_calls_srv.lock().unwrap().push((
+                        method.clone(),
+                        target.clone(),
+                        body_val.clone(),
+                    ));
+                    if target.ends_with("/modify") {
+                        json!({ "id": "gm-w3-1", "labelIds": ["INBOX"] }).to_string()
+                    } else {
+                        "{}".to_owned()
+                    }
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({
+                "imapPort": imap_port,
+                "gmailPort": http_port,
+                "microsoftTokenPort": http_port,
+                "nowMs": 100_000
+            })
+            .to_string(),
+        );
+
+        let mut effects = TestEffects::new();
+        effects.write_secret("im-w3", "pw-w3").unwrap();
+        effects
+            .write_secret(
+                "g-w3",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "cid-w3s1.apps.googleusercontent.com",
+                    "accessToken": "g-fresh",
+                    "refreshToken": "g-rt",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                    "expiresAtMs": 9_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        effects
+            .write_secret(
+                "ms-ol",
+                &json!({
+                    "provider": "microsoft",
+                    "purpose": "imap",
+                    "accessToken": "ms-imap-only-tok",
+                    "refreshToken": "ms-imap-rt",
+                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+                    "expiresAtMs": 9_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        effects
+            .write_secret(
+                "ms-ol:bundle",
+                &json!({
+                    "provider": "microsoft",
+                    "purpose": "bundle",
+                    "accessToken": "ms-graph-expired",
+                    "refreshToken": "ms-bundle-rt",
+                    "grantedScopes": "Mail.ReadWrite Mail.Send offline_access",
+                    "apiBaseUrl": format!("http://127.0.0.1:{http_port}/v1.0/me"),
+                    "expiresAtMs": 1
+                })
+                .to_string(),
+            )
+            .unwrap();
+        effects
+            .write_secret(
+                "ms-only",
+                &json!({
+                    "provider": "microsoft",
+                    "purpose": "imap",
+                    "accessToken": "ms-only-imap-tok",
+                    "refreshToken": "ms-only-rt",
+                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+                    "apiBaseUrl": format!("http://127.0.0.1:{http_port}/v1.0/me"),
+                    "expiresAtMs": 9_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+
+        // 1. All 14 mailbox-state channels on IMAP settle cleanly with 0 remaining accepted rows.
+        for (ch, pl) in [
+            (
+                "mail:markRead",
+                json!({ "emailId": "im-1", "isRead": true }),
+            ),
+            (
+                "mail:markReadBatch",
+                json!({ "items": [{ "emailId": "im-2" }], "isRead": true }),
+            ),
+            (
+                "mail:toggleStar",
+                json!({ "emailId": "im-1", "isStarred": true }),
+            ),
+            (
+                "mail:toggleStarBatch",
+                json!({ "items": [{ "emailId": "im-2" }], "isStarred": true }),
+            ),
+            ("mail:archive", json!({ "emailId": "im-1" })),
+            (
+                "mail:archiveBatch",
+                json!({ "items": [{ "emailId": "im-4" }] }),
+            ),
+            (
+                "mail:threadArchive",
+                json!({ "accountId": "im-w3", "threadId": "t-im-2" }),
+            ),
+            (
+                "mail:moveToFolder",
+                json!({ "emailId": "im-5", "targetFolderId": "Custom" }),
+            ),
+            ("mail:delete", json!({ "emailId": "im-5" })),
+            (
+                "mail:deleteBatch",
+                json!({ "items": [{ "emailId": "im-trash" }], "folderWellKnownName": "deleteditems" }),
+            ),
+        ] {
+            let r = core.reply(Window::Main, &json!({ "channel": ch, "payload": pl }));
+            assert_eq!(r["value"]["success"], true, "{ch} failed: {r}");
+            assert_eq!(
+                r["value"]["data"]["pending"].as_array().unwrap().len(),
+                0,
+                "{ch} left pending actions: {r}"
+            );
+        }
+        // threadTrash & undoRemoval
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, unread, starred, is_draft)
+             VALUES ('im-7','im-w3','INBOX',107,1,'t-im-7','T7','2026-12-09T00:00:00Z',107,1,0,0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let tt = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:threadTrash", "payload": { "accountId": "im-w3", "threadId": "t-im-7" } }),
+        );
+        assert_eq!(tt["value"]["success"], true, "{tt}");
+        let tt_op = tt["value"]["data"]["opIds"][0].as_str().unwrap().to_owned();
+        let undo_im = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:undoRemoval", "payload": { "opIds": [tt_op] } }),
+        );
+        assert_eq!(undo_im["value"]["success"], true, "{undo_im}");
+        assert_eq!(
+            undo_im["value"]["data"]["outcomes"][0]["status"],
+            "completed"
+        );
+
+        // snoozeThread & unsnoozeThread leave 0 accepted rows
+        let sn = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:snoozeThread", "payload": { "accountId": "im-w3", "threadId": "t-im-7", "snoozedUntil": "2027-01-01T00:00:00Z" } }),
+        );
+        assert_eq!(sn["value"]["success"], true, "{sn}");
+        let usn = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:unsnoozeThread", "payload": { "accountId": "im-w3", "threadId": "t-im-7" } }),
+        );
+        assert_eq!(usn["value"]["success"], true, "{usn}");
+
+        // 2. Gmail API channels publish via messages.modify, clear mail_actions, and unblock gmail_migration_blockers.
+        for (ch, pl) in [
+            ("mail:markRead", json!({ "emailId": "g-1", "isRead": true })),
+            (
+                "mail:toggleStar",
+                json!({ "emailId": "g-1", "isStarred": true }),
+            ),
+            ("mail:archive", json!({ "emailId": "g-1" })),
+            (
+                "mail:moveToFolder",
+                json!({ "emailId": "g-2", "targetFolderId": "Projects" }),
+            ),
+            ("mail:delete", json!({ "emailId": "g-2" })),
+        ] {
+            let r = core.reply(Window::Main, &json!({ "channel": ch, "payload": pl }));
+            assert_eq!(r["value"]["success"], true, "gmail {ch} failed: {r}");
+            assert_eq!(r["value"]["data"]["pending"].as_array().unwrap().len(), 0);
+        }
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let open_actions: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE phase IN ('accepted', 'publishing')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open_actions, 0);
+        assert_eq!(
+            morrow_mail_engine::storage::gmail_migration_blockers(&db, "g-w3"),
+            0
+        );
+        drop(db);
+
+        // 3. Offline -> Online listFromNetwork flushes accepted actions BEFORE sync_imap_folder!
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
+        );
+        let off_read = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:markRead", "payload": { "emailId": "im-7", "isRead": true } }),
+        );
+        assert_eq!(off_read["value"]["success"], true);
+        assert_eq!(
+            off_read["value"]["data"]["pending"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let off_star = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:toggleStar", "payload": { "emailId": "im-7", "isStarred": true } }),
+        );
+        assert_eq!(
+            off_star["value"]["data"]["pending"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+        );
+        let net_sync = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listFromNetwork", "payload": { "accountId": "im-w3", "folderId": "INBOX", "limit": 20 } }),
+        );
+        assert_eq!(net_sync["value"]["success"], true, "{net_sync}");
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let remaining_im: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE account_id = 'im-w3' AND phase IN ('accepted', 'publishing')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining_im, 0,
+            "listFromNetwork must flush accepted actions"
+        );
+        let (unread_7, starred_7): (i64, i64) = db
+            .query_row(
+                "SELECT unread, starred FROM messages WHERE id = 'im-7'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((unread_7, starred_7), (0, 1));
+        drop(db);
+
+        // 4. Z1-05: Microsoft Graph :bundle token auto-refreshes before mail:listProviderFolders / createProviderFolder / moveProviderMessage,
+        //    while ms-only (IMAP-only token) fails closed with oauth_missing.
+        let list_ms = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listProviderFolders", "payload": { "accountId": "ms-ol" } }),
+        );
+        assert_eq!(list_ms["value"]["success"], true, "{list_ms}");
+        assert_eq!(list_ms["value"]["data"]["api"], true, "{list_ms}");
+        assert_eq!(ms_tok_calls.load(Ordering::SeqCst), 1);
+
+        let create_ms = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:createProviderFolder", "payload": { "accountId": "ms-ol", "name": "Ops" } }),
+        );
+        assert_eq!(create_ms["value"]["success"], true, "{create_ms}");
+
+        let move_ms = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:moveProviderMessage", "payload": { "accountId": "ms-ol", "emailId": "ms-m1", "destinationId": "Folder_Proj" } }),
+        );
+        assert_eq!(move_ms["value"]["success"], true, "{move_ms}");
+
+        let imap_only_create = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:createProviderFolder", "payload": { "accountId": "ms-only", "name": "Blocked" } }),
+        );
+        assert_eq!(imap_only_create["value"]["success"], false);
+        assert_eq!(imap_only_create["value"]["error"]["code"], "oauth_missing");
+
+        let imap_log = imap_cmds.lock().unwrap();
+        assert!(imap_log
+            .iter()
+            .any(|c| c.contains("UID STORE 101 +FLAGS.SILENT (\\Seen)")));
+        assert!(imap_log
+            .iter()
+            .any(|c| c.contains("UID STORE 101 +FLAGS.SILENT (\\Flagged)")));
+        assert!(imap_log
+            .iter()
+            .any(|c| c.contains("UID STORE 106 +FLAGS.SILENT (\\Deleted)")));
+        assert!(imap_log.iter().any(|c| c.contains("UID EXPUNGE 106")));
+        assert!(imap_log
+            .iter()
+            .any(|c| c.contains("UID STORE") && c.contains("+FLAGS.SILENT (\\Seen)")));
+
+        let http_log = http_calls.lock().unwrap();
+        assert!(http_log
+            .iter()
+            .any(|(_, p, _)| p == "/gmail/v1/users/me/messages/gm-w3-1/modify"));
+        assert!(http_log
+            .iter()
+            .any(|(_, p, _)| p == "/v1.0/me/messages/graph-msg-1/move"));
+
+        imap_stop.store(true, Ordering::SeqCst);
+        http_stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
+        http_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

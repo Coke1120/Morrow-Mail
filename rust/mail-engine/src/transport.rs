@@ -2737,7 +2737,17 @@ fn refresh_oauth_token_locked(
         &latest_blob.requested_scopes,
         &renewed,
     );
-    let json_str = serde_json::to_string(&updated).unwrap_or_default();
+    let mut out_val = serde_json::to_value(&updated).unwrap_or(Value::Null);
+    if let Ok(Some(prev_raw)) = host.read_secret(key) {
+        if let Ok(prev_val) = serde_json::from_str::<Value>(&prev_raw) {
+            if let Some(api_base) = prev_val.get("apiBaseUrl").and_then(Value::as_str) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert("apiBaseUrl".to_owned(), json!(api_base));
+                }
+            }
+        }
+    }
+    let json_str = out_val.to_string();
     host.write_secret(key, &json_str)
         .map_err(|_| fail("keychain", "Could not persist refreshed OAuth grant."))?;
     if is_primary_mail_secret_key(account, key) && current.auth_error.is_some() {
@@ -4274,6 +4284,7 @@ fn reconcile_imap_folder_sync(
     let tx = db
         .transaction()
         .map_err(|_| "Could not start IMAP sync transaction.".to_owned())?;
+    let guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
 
     if table_exists(&tx, "messages") {
         let mcols = table_columns(&tx, "messages");
@@ -4288,14 +4299,24 @@ fn reconcile_imap_folder_sync(
 
         if prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv {
             let sql = format!(
-                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending} AND uid > 0"
+                "SELECT id FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending} AND uid > 0"
             );
-            let _ = tx.execute(&sql, params![account_id, folder_id]);
+            crate::storage::delete_matching_ids_unless_protected(
+                &tx,
+                &sql,
+                params![account_id, folder_id],
+                &guards.protected_move_ids,
+            );
         } else if exists_count == 0 {
             let sql = format!(
-                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending} AND uid > 0"
+                "SELECT id FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending} AND uid > 0"
             );
-            let _ = tx.execute(&sql, params![account_id, folder_id]);
+            crate::storage::delete_matching_ids_unless_protected(
+                &tx,
+                &sql,
+                params![account_id, folder_id],
+                &guards.protected_move_ids,
+            );
         } else if search_ok {
             let scan_sql = format!(
                 "SELECT id, uid FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending} AND uid > 0"
@@ -4310,7 +4331,9 @@ fn reconcile_imap_folder_sync(
                     })
                     .map_err(|_| "Could not inspect cached messages.".to_owned())?
                     .filter_map(Result::ok)
-                    .filter(|(_, uid)| !all_server_uids.contains(uid))
+                    .filter(|(id, uid)| {
+                        !all_server_uids.contains(uid) && !guards.protected_move_ids.contains(id)
+                    })
                     .map(|(id, _)| id)
                     .collect();
                 collected
@@ -4322,6 +4345,9 @@ fn reconcile_imap_folder_sync(
 
         let extended = mcols.contains("gmail_id") && mcols.contains("body_complete");
         for row in rows {
+            if guards.is_suppressed_imap_source(row.uid, row.uid_validity) {
+                continue;
+            }
             let existing_id: Option<String> = tx
                 .query_row(
                     &format!(
@@ -4337,6 +4363,7 @@ fn reconcile_imap_folder_sync(
                 .flatten();
 
             if let Some(kept_id) = existing_id {
+                let keep_unread = guards.protected_read_ids.contains(&kept_id);
                 if extended {
                     tx.execute(
                         "UPDATE messages
@@ -4350,7 +4377,7 @@ fn reconcile_imap_folder_sync(
                              to_json = ?8,
                              date_iso = ?9,
                              list_sort_ts = ?10,
-                             unread = ?11,
+                             unread = CASE WHEN ?14 != 0 THEN unread ELSE ?11 END,
                              text_body = COALESCE(NULLIF(text_body, ''), ?12)
                          WHERE id = ?13",
                         params![
@@ -4367,6 +4394,7 @@ fn reconcile_imap_folder_sync(
                             i64::from(row.unread),
                             row.text_body,
                             kept_id,
+                            i64::from(keep_unread),
                         ],
                     )
                     .map_err(|_| "Could not update synced IMAP message.".to_owned())?;
@@ -4381,7 +4409,7 @@ fn reconcile_imap_folder_sync(
                              to_json = ?6,
                              date_iso = ?7,
                              list_sort_ts = ?8,
-                             unread = ?9,
+                             unread = CASE WHEN ?12 != 0 THEN unread ELSE ?9 END,
                              text_body = COALESCE(NULLIF(text_body, ''), ?10)
                          WHERE id = ?11",
                         params![
@@ -4396,6 +4424,7 @@ fn reconcile_imap_folder_sync(
                             i64::from(row.unread),
                             row.text_body,
                             kept_id,
+                            i64::from(keep_unread),
                         ],
                     )
                     .map_err(|_| "Could not update synced IMAP message.".to_owned())?;
@@ -6589,44 +6618,64 @@ pub fn prepare_gmail_organize_secret(
     host: &mut dyn SpokeHost,
     payload: &Value,
 ) -> Result<Option<String>, Value> {
-    let Some(email_id) = payload
+    prepare_organize_secret(host, payload)
+}
+
+pub fn prepare_organize_secret(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+) -> Result<Option<String>, Value> {
+    let db = open_mail_db(host.profile_dir())?;
+    let account_id = if let Some(email_id) = payload
         .get("emailId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-    else {
-        return Ok(None);
-    };
-    let db = open_mail_db(host.profile_dir())?;
-    let msg_acc: Option<String> = if table_exists(&db, "messages") {
-        db.query_row(
-            "SELECT account_id FROM messages WHERE id = ?1",
-            [email_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap_or(None)
-    } else {
-        None
-    };
-    let Some(account_id) = msg_acc else {
-        return Ok(None);
-    };
-    if payload
+    {
+        let msg_acc: Option<String> = if table_exists(&db, "messages") {
+            db.query_row(
+                "SELECT account_id FROM messages WHERE id = ?1",
+                [email_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
+        } else {
+            None
+        };
+        let Some(acc_id) = msg_acc else {
+            return Ok(None);
+        };
+        if payload
+            .get("accountId")
+            .and_then(Value::as_str)
+            .is_some_and(|hint| hint != acc_id)
+        {
+            return Ok(None);
+        }
+        acc_id
+    } else if let Some(acc_id) = payload
         .get("accountId")
         .and_then(Value::as_str)
-        .is_some_and(|hint| hint != account_id)
+        .filter(|s| !s.is_empty())
     {
+        acc_id.to_owned()
+    } else {
         return Ok(None);
-    }
+    };
     let Some(account) = account_by_id(&db, &account_id) else {
         return Ok(None);
     };
-    if account.provider() != "google" || account.auth_kind != "oauth2" {
+    let provider = account.provider();
+    if account.auth_kind != "oauth2" || !matches!(provider, "google" | "microsoft") {
         return Ok(None);
     }
 
     let overrides = TestLoopbackEndpoints::from_env();
-    let configured_google = load_google_client(host.profile_dir());
+    let configured_google = if provider == "google" {
+        load_google_client(host.profile_dir())
+    } else {
+        None
+    };
     let cid = configured_google.as_ref().map(|c| c.client_id.as_str());
     let (selected_key, selected_blob) = select_secret_key(host, &account, "organize", cid);
 
@@ -6638,12 +6687,21 @@ pub fn prepare_gmail_organize_secret(
             .unwrap_or_default();
         (selected_key, b, raw)
     } else {
+        // Microsoft Graph requires `:organize` or `:bundle`; never fall back to primary `account.id` (IMAP/SMTP).
+        let candidates: Vec<String> = if provider == "microsoft" {
+            vec![
+                format!("{}:organize", account.id),
+                format!("{}:bundle", account.id),
+            ]
+        } else {
+            vec![
+                format!("{}:organize", account.id),
+                format!("{}:bundle", account.id),
+                account.id.clone(),
+            ]
+        };
         let mut found: Option<(String, StoredGrantBlob, String)> = None;
-        for candidate in [
-            format!("{}:organize", account.id),
-            format!("{}:bundle", account.id),
-            account.id.clone(),
-        ] {
+        for candidate in candidates {
             if let Ok(Some(raw)) = host.read_secret(&candidate) {
                 if let Ok(parsed) = serde_json::from_str::<StoredGrantBlob>(&raw) {
                     found = Some((candidate, parsed, raw));
@@ -6670,21 +6728,23 @@ pub fn prepare_gmail_organize_secret(
         (k, b, raw)
     };
 
-    let Some(cfg) = configured_google else {
-        return Err(fail_with(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration is unavailable.",
-            0,
-            true,
-        ));
-    };
-    if let Err(err) =
-        validate_google_client_id(blob.google_client_id.as_deref(), Some(&cfg.client_id))
-    {
-        return Err(fail_redacted(
-            &err,
-            "Google Desktop client changed. Sign in again.",
-        ));
+    if provider == "google" {
+        let Some(cfg) = configured_google else {
+            return Err(fail_with(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration is unavailable.",
+                0,
+                true,
+            ));
+        };
+        if let Err(err) =
+            validate_google_client_id(blob.google_client_id.as_deref(), Some(&cfg.client_id))
+        {
+            return Err(fail_redacted(
+                &err,
+                "Google Desktop client changed. Sign in again.",
+            ));
+        }
     }
 
     let now = effective_now_ms(&overrides);
@@ -7120,6 +7180,1054 @@ pub fn move_imap_message(
                 };
             }
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteMailAction {
+    pub action_id: String,
+    pub account_id: String,
+    pub mail_transport: String,
+    pub kind: String,
+    pub unread: Option<i64>,
+    pub starred: Option<i64>,
+    pub permanent: bool,
+    pub well: Option<String>,
+    pub dest_well: Option<String>,
+    pub src_folder: String,
+    pub dest_folder: String,
+    pub uid: i64,
+    pub uid_validity: i64,
+    pub gmail_id: String,
+    pub src_label_id: String,
+    pub dest_label_id: String,
+    pub src_well: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum RemoteActionOutcome {
+    Completed {
+        new_uid: Option<i64>,
+        new_uid_validity: Option<i64>,
+        gmail_labels: Option<Vec<String>>,
+    },
+    Deferred {
+        code: &'static str,
+        message: String,
+    },
+    Failed {
+        code: &'static str,
+        message: String,
+    },
+    Unknown {
+        message: String,
+    },
+}
+
+fn is_transient_imap_connect_error(msg: &str) -> bool {
+    msg.contains("Timed out connecting")
+        || msg.contains("Could not connect")
+        || msg.contains("Could not resolve")
+        || msg.contains("IMAP greeting timed out")
+        || msg.contains("IMAP greeting failed")
+}
+
+fn gmail_modify_labels_for_action(
+    action: &RemoteMailAction,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut add_labels = Vec::new();
+    let mut remove_labels = Vec::new();
+    let push_unique = |vec: &mut Vec<String>, val: &str| {
+        if !val.is_empty() && !vec.iter().any(|x| x == val) {
+            vec.push(val.to_owned());
+        }
+    };
+    match action.kind.as_str() {
+        "read" => match action.unread {
+            Some(0) => push_unique(&mut remove_labels, "UNREAD"),
+            Some(1) => push_unique(&mut add_labels, "UNREAD"),
+            _ => return Err("Missing read target state.".to_owned()),
+        },
+        "star" => match action.starred {
+            Some(1) => push_unique(&mut add_labels, "STARRED"),
+            Some(0) => push_unique(&mut remove_labels, "STARRED"),
+            _ => return Err("Missing star target state.".to_owned()),
+        },
+        "remove" | "undo" => {
+            let is_archive = action.kind == "remove" && action.well.as_deref() == Some("archive");
+            if is_archive {
+                if action.src_label_id != "__gmail_all__" {
+                    push_unique(&mut remove_labels, &action.src_label_id);
+                }
+                push_unique(&mut remove_labels, "INBOX");
+                if matches!(action.src_well.as_str(), "deleteditems" | "trash") {
+                    push_unique(&mut remove_labels, "TRASH");
+                }
+                if matches!(action.src_well.as_str(), "junkemail" | "spam" | "junk") {
+                    push_unique(&mut remove_labels, "SPAM");
+                }
+            } else {
+                if !action.dest_label_id.is_empty()
+                    && action.dest_label_id != "__gmail_all__"
+                    && action.dest_label_id != action.src_label_id
+                {
+                    push_unique(&mut add_labels, &action.dest_label_id);
+                }
+                if !action.src_label_id.is_empty()
+                    && action.src_label_id != "__gmail_all__"
+                    && action.src_label_id != action.dest_label_id
+                {
+                    push_unique(&mut remove_labels, &action.src_label_id);
+                }
+                if matches!(action.src_well.as_str(), "deleteditems" | "trash")
+                    && action.dest_label_id != "TRASH"
+                {
+                    push_unique(&mut remove_labels, "TRASH");
+                }
+                if matches!(action.src_well.as_str(), "junkemail" | "spam" | "junk")
+                    && action.dest_label_id != "SPAM"
+                {
+                    push_unique(&mut remove_labels, "SPAM");
+                }
+            }
+        }
+        _ => return Err("Unsupported mail action kind.".to_owned()),
+    }
+    Ok((add_labels, remove_labels))
+}
+
+fn publish_gmail_mail_actions(
+    host: &mut dyn SpokeHost,
+    account: &AccountRecord,
+    actions: &[RemoteMailAction],
+) -> Vec<(String, RemoteActionOutcome)> {
+    let defer_all = |code: &'static str, msg: &str| -> Vec<(String, RemoteActionOutcome)> {
+        actions
+            .iter()
+            .map(|a| {
+                (
+                    a.action_id.clone(),
+                    RemoteActionOutcome::Deferred {
+                        code,
+                        message: msg.to_owned(),
+                    },
+                )
+            })
+            .collect()
+    };
+    let fail_all = |code: &'static str, msg: &str| -> Vec<(String, RemoteActionOutcome)> {
+        actions
+            .iter()
+            .map(|a| {
+                (
+                    a.action_id.clone(),
+                    RemoteActionOutcome::Failed {
+                        code,
+                        message: msg.to_owned(),
+                    },
+                )
+            })
+            .collect()
+    };
+
+    if account.auth_kind != "oauth2" {
+        return fail_all("auth", "Gmail account requires OAuth2 credentials.");
+    }
+    let db = match open_mail_db(host.profile_dir()) {
+        Ok(c) => c,
+        Err(_) => return defer_all("mail_db", "Local mail is still opening."),
+    };
+    let overrides = TestLoopbackEndpoints::from_env();
+    let cfg = load_google_client(host.profile_dir());
+    let cid = cfg.as_ref().map(|c| c.client_id.as_str());
+
+    let (mut key, mut blob, raw_api_base, is_loopback_no_refresh) = {
+        let (sel_key, sel_blob) = select_secret_key(host, account, "imap", cid);
+        if let Some(b) = sel_blob {
+            let raw = host
+                .read_secret(&sel_key)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let raw_val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            let api_base = raw_val
+                .get("apiBaseUrl")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            (sel_key, b, api_base, false)
+        } else {
+            let (org_key, org_blob) = select_secret_key(host, account, "organize", cid);
+            if let Some(b) = org_blob {
+                let raw = host
+                    .read_secret(&org_key)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let raw_val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                let api_base = raw_val
+                    .get("apiBaseUrl")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                (org_key, b, api_base, false)
+            } else {
+                let mut found: Option<(String, StoredGrantBlob, Option<String>)> = None;
+                for candidate in [
+                    format!("{}:organize", account.id),
+                    format!("{}:bundle", account.id),
+                    account.id.clone(),
+                ] {
+                    if let Ok(Some(raw)) = host.read_secret(&candidate) {
+                        if let Ok(parsed) = serde_json::from_str::<StoredGrantBlob>(&raw) {
+                            let raw_val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                            let api_base = raw_val
+                                .get("apiBaseUrl")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            found = Some((candidate, parsed, api_base));
+                            break;
+                        }
+                    }
+                }
+                let Some((k, b, api_base)) = found else {
+                    return defer_all("needs_auth", "Gmail credentials are unavailable.");
+                };
+                let loopback_no_rt = b.refresh_token.is_empty()
+                    && b.effective_expiry_ms() == 0
+                    && b.google_client_id.is_none()
+                    && !b.access_token.is_empty()
+                    && api_base.as_deref().is_some_and(|u| {
+                        u.starts_with("http://127.0.0.1:") || u.starts_with("http://[::1]:")
+                    });
+                (k, b, api_base, loopback_no_rt)
+            }
+        }
+    };
+    let _ = &mut key;
+
+    let is_loopback = overrides
+        .gmail_port
+        .or(overrides.api_port)
+        .or(overrides.token_port)
+        .is_some()
+        || raw_api_base
+            .as_deref()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1:") || u.starts_with("http://[::1]:"));
+    let session = match HttpSession::new(Duration::from_secs(15), Policy::none(), !is_loopback) {
+        Ok(s) => s,
+        Err(_) => return defer_all("runtime", "HTTP client setup failed."),
+    };
+
+    if !is_loopback_no_refresh {
+        if let Some(ref c) = cfg {
+            if validate_google_client_id(blob.google_client_id.as_deref(), Some(&c.client_id))
+                .is_err()
+            {
+                return fail_all(
+                    "google_client_changed",
+                    "Google Desktop client changed. Sign in again.",
+                );
+            }
+        }
+        match ensure_fresh_oauth_token_with_session(
+            host,
+            &db,
+            account,
+            &key,
+            &blob,
+            &overrides,
+            Some(&session),
+        ) {
+            Ok(updated) => blob = updated,
+            Err(err_val) => {
+                let se = SyncError::from_error_value(&err_val);
+                if matches!(se.code, "provider_unavailable" | "needs_auth") {
+                    return defer_all(se.code, &se.message);
+                }
+                return fail_all(se.code, &se.message);
+            }
+        }
+    }
+
+    let base = if let Some(port) = overrides.gmail_port.or(overrides.api_port) {
+        format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+    } else if let Some(ref api_base) = raw_api_base {
+        let trimmed = api_base.trim_end_matches('/');
+        if trimmed.starts_with("http://127.0.0.1:")
+            || trimmed.starts_with("http://[::1]:")
+            || trimmed.starts_with("https://gmail.googleapis.com")
+        {
+            trimmed.to_owned()
+        } else {
+            "https://gmail.googleapis.com/gmail/v1/users/me".to_owned()
+        }
+    } else {
+        "https://gmail.googleapis.com/gmail/v1/users/me".to_owned()
+    };
+
+    let mut refreshed_401 = false;
+    let mut results = Vec::with_capacity(actions.len());
+    for action in actions {
+        let gid = action.gmail_id.trim();
+        if gid.is_empty() {
+            results.push((
+                action.action_id.clone(),
+                RemoteActionOutcome::Failed {
+                    code: "invalid",
+                    message: "Message has no Gmail ID.".to_owned(),
+                },
+            ));
+            continue;
+        }
+        let (add_labels, remove_labels) = match gmail_modify_labels_for_action(action) {
+            Ok(v) => v,
+            Err(msg) => {
+                results.push((
+                    action.action_id.clone(),
+                    RemoteActionOutcome::Failed {
+                        code: "invalid",
+                        message: msg,
+                    },
+                ));
+                continue;
+            }
+        };
+        if add_labels.is_empty() && remove_labels.is_empty() {
+            results.push((
+                action.action_id.clone(),
+                RemoteActionOutcome::Completed {
+                    new_uid: None,
+                    new_uid_validity: None,
+                    gmail_labels: None,
+                },
+            ));
+            continue;
+        }
+        let Ok(mut url) = Url::parse(&format!("{base}/messages")) else {
+            results.push((
+                action.action_id.clone(),
+                RemoteActionOutcome::Failed {
+                    code: "invalid",
+                    message: "Invalid Gmail modify URL.".to_owned(),
+                },
+            ));
+            continue;
+        };
+        if url
+            .path_segments_mut()
+            .map(|mut segs| {
+                segs.push(gid);
+                segs.push("modify");
+            })
+            .is_err()
+        {
+            results.push((
+                action.action_id.clone(),
+                RemoteActionOutcome::Failed {
+                    code: "invalid",
+                    message: "Invalid Gmail message ID.".to_owned(),
+                },
+            ));
+            continue;
+        }
+        let modify_url = url.to_string();
+        let req_body = json!({
+            "addLabelIds": add_labels,
+            "removeLabelIds": remove_labels,
+        });
+
+        let outcome = loop {
+            enum HttpStep {
+                Ok(Option<Vec<String>>),
+                Unauthorized,
+                RateLimited,
+                Rejected(u16),
+                Uncertain(String),
+                ConnectFailed,
+            }
+            let step = session.block_on(async {
+                let resp = match session
+                    .client()
+                    .post(&modify_url)
+                    .bearer_auth(&blob.access_token)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(req_body.to_string())
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if err.is_connect() {
+                            return HttpStep::ConnectFailed;
+                        }
+                        return HttpStep::Uncertain(
+                            "Gmail action outcome is uncertain after sending. Refresh before retrying."
+                                .to_owned(),
+                        );
+                    }
+                };
+                let status = resp.status().as_u16();
+                let body_txt = read_bounded_text(resp, MAX_HTTP_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+                if (200..300).contains(&status) {
+                    let labels = serde_json::from_str::<Value>(&body_txt)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("labelIds").and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect::<Vec<_>>()
+                            })
+                        });
+                    HttpStep::Ok(labels)
+                } else if status == 401 {
+                    HttpStep::Unauthorized
+                } else if status == 429 {
+                    HttpStep::RateLimited
+                } else if (400..500).contains(&status) {
+                    HttpStep::Rejected(status)
+                } else {
+                    HttpStep::Uncertain(format!(
+                        "Gmail returned an uncertain response (HTTP {status}). Refresh before retrying."
+                    ))
+                }
+            });
+            match step {
+                HttpStep::Ok(gmail_labels) => {
+                    break RemoteActionOutcome::Completed {
+                        new_uid: None,
+                        new_uid_validity: None,
+                        gmail_labels,
+                    };
+                }
+                HttpStep::Unauthorized if !refreshed_401 && !is_loopback_no_refresh => {
+                    refreshed_401 = true;
+                    match force_refresh_oauth_token_with_session(
+                        host,
+                        &db,
+                        account,
+                        &key,
+                        &blob,
+                        &blob.access_token,
+                        &overrides,
+                        Some(&session),
+                    ) {
+                        Ok(updated) => {
+                            blob = updated;
+                            continue;
+                        }
+                        Err(err_val) => {
+                            let se = SyncError::from_error_value(&err_val);
+                            if matches!(se.code, "provider_unavailable" | "needs_auth") {
+                                break RemoteActionOutcome::Deferred {
+                                    code: se.code,
+                                    message: se.message,
+                                };
+                            }
+                            break RemoteActionOutcome::Failed {
+                                code: se.code,
+                                message: se.message,
+                            };
+                        }
+                    }
+                }
+                HttpStep::Unauthorized => {
+                    set_auth_error(&db, &account.id, Some(REAUTH_PROMPT));
+                    break RemoteActionOutcome::Deferred {
+                        code: "needs_auth",
+                        message: REAUTH_PROMPT.to_owned(),
+                    };
+                }
+                HttpStep::RateLimited | HttpStep::ConnectFailed => {
+                    break RemoteActionOutcome::Deferred {
+                        code: "provider_unavailable",
+                        message: "Gmail is temporarily unavailable. Will retry on next sync."
+                            .to_owned(),
+                    };
+                }
+                HttpStep::Rejected(status) => {
+                    break RemoteActionOutcome::Failed {
+                        code: "PROVIDER_ERROR",
+                        message: format!("Gmail rejected the action (HTTP {status})."),
+                    };
+                }
+                HttpStep::Uncertain(msg) => {
+                    break RemoteActionOutcome::Unknown { message: msg };
+                }
+            }
+        };
+        results.push((action.action_id.clone(), outcome));
+    }
+    results
+}
+
+fn publish_imap_mail_actions(
+    host: &mut dyn SpokeHost,
+    account: &AccountRecord,
+    actions: &[RemoteMailAction],
+) -> Vec<(String, RemoteActionOutcome)> {
+    let mut results: Vec<(String, RemoteActionOutcome)> = Vec::with_capacity(actions.len());
+    let mut valid_actions: Vec<&RemoteMailAction> = Vec::new();
+    for action in actions {
+        if action.src_folder.trim().is_empty()
+            || has_imap_control_chars(&action.src_folder)
+            || action.uid <= 0
+        {
+            results.push((
+                action.action_id.clone(),
+                RemoteActionOutcome::Failed {
+                    code: "invalid",
+                    message: "Invalid IMAP folder path or message UID.".to_owned(),
+                },
+            ));
+            continue;
+        }
+        if matches!(action.kind.as_str(), "remove" | "undo") && !action.permanent {
+            if action.dest_folder.trim().is_empty() || has_imap_control_chars(&action.dest_folder) {
+                results.push((
+                    action.action_id.clone(),
+                    RemoteActionOutcome::Failed {
+                        code: "invalid",
+                        message: "Invalid destination IMAP folder path.".to_owned(),
+                    },
+                ));
+                continue;
+            }
+            if action.src_folder == action.dest_folder {
+                results.push((
+                    action.action_id.clone(),
+                    RemoteActionOutcome::Completed {
+                        new_uid: Some(action.uid),
+                        new_uid_validity: Some(action.uid_validity),
+                        gmail_labels: None,
+                    },
+                ));
+                continue;
+            }
+        }
+        if !matches!(action.kind.as_str(), "read" | "star" | "remove" | "undo") {
+            results.push((
+                action.action_id.clone(),
+                RemoteActionOutcome::Failed {
+                    code: "invalid",
+                    message: "Unsupported IMAP action.".to_owned(),
+                },
+            ));
+            continue;
+        }
+        valid_actions.push(action);
+    }
+    if valid_actions.is_empty() {
+        return results;
+    }
+
+    let db = match open_mail_db(host.profile_dir()) {
+        Ok(c) => c,
+        Err(_) => {
+            for a in valid_actions {
+                results.push((
+                    a.action_id.clone(),
+                    RemoteActionOutcome::Deferred {
+                        code: "mail_db",
+                        message: "Local mail is still opening.".to_owned(),
+                    },
+                ));
+            }
+            return results;
+        }
+    };
+
+    let overrides = TestLoopbackEndpoints::from_env();
+    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let port = overrides.imap_port.unwrap_or(account.imap_port);
+    let mut retry = ImapLoginRetry::default();
+    let needs_move_or_uidplus = valid_actions
+        .iter()
+        .any(|a| matches!(a.kind.as_str(), "remove" | "undo"));
+
+    loop {
+        let (auth_cmd, used_oauth_token) = match imap_auth_command(host, &db, account, &overrides) {
+            Ok(v) => v,
+            Err(se) => {
+                for a in valid_actions {
+                    let out = if matches!(se.code, "provider_unavailable" | "needs_auth") {
+                        RemoteActionOutcome::Deferred {
+                            code: se.code,
+                            message: se.message.clone(),
+                        }
+                    } else {
+                        RemoteActionOutcome::Failed {
+                            code: se.code,
+                            message: se.message.clone(),
+                        }
+                    };
+                    results.push((a.action_id.clone(), out));
+                }
+                return results;
+            }
+        };
+        let can_renew = used_oauth_token.is_some();
+        let rt = match tokio_rt() {
+            Ok(rt) => rt,
+            Err(_) => {
+                for a in valid_actions {
+                    results.push((
+                        a.action_id.clone(),
+                        RemoteActionOutcome::Deferred {
+                            code: "runtime",
+                            message: "Could not start network runtime.".to_owned(),
+                        },
+                    ));
+                }
+                return results;
+            }
+        };
+
+        enum SessionStep {
+            Done(Vec<(String, RemoteActionOutcome)>),
+            RetryAuth(String),
+        }
+
+        let step = rt.block_on(async {
+            let (mut reader, mut wr, mut caps) = match connect_imap_stream(
+                &account.imap_host,
+                port,
+                account.imap_port,
+                account.imap_tls,
+                is_loopback,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(msg) => {
+                    let transient = is_transient_imap_connect_error(&msg);
+                    let batch = valid_actions
+                        .iter()
+                        .map(|a| {
+                            let out = if transient {
+                                RemoteActionOutcome::Deferred {
+                                    code: "provider_unavailable",
+                                    message: msg.clone(),
+                                }
+                            } else {
+                                RemoteActionOutcome::Failed {
+                                    code: "PROVIDER_ERROR",
+                                    message: msg.clone(),
+                                }
+                            };
+                            (a.action_id.clone(), out)
+                        })
+                        .collect();
+                    return SessionStep::Done(batch);
+                }
+            };
+
+            let (auth_ok_line, auth_lines) =
+                match authenticate_imap_session_with_caps(&mut reader, &mut wr, &auth_cmd).await {
+                    Ok(v) => v,
+                    Err(("auth", msg)) => return SessionStep::RetryAuth(msg),
+                    Err((_, msg)) => {
+                        let batch = valid_actions
+                            .iter()
+                            .map(|a| {
+                                (
+                                    a.action_id.clone(),
+                                    RemoteActionOutcome::Failed {
+                                        code: "auth",
+                                        message: msg.clone(),
+                                    },
+                                )
+                            })
+                            .collect();
+                        return SessionStep::Done(batch);
+                    }
+                };
+            caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+            caps.extend(extract_imap_capabilities(&auth_lines));
+
+            let mut tag_num = 2usize;
+            let (has_move, has_uidplus) = if needs_move_or_uidplus {
+                match ensure_imap_move_or_uidplus_caps(
+                    &mut reader,
+                    &mut wr,
+                    &mut caps,
+                    &mut tag_num,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let batch = valid_actions
+                            .iter()
+                            .map(|a| {
+                                (
+                                    a.action_id.clone(),
+                                    RemoteActionOutcome::Deferred {
+                                        code: "provider_unavailable",
+                                        message: msg.clone(),
+                                    },
+                                )
+                            })
+                            .collect();
+                        return SessionStep::Done(batch);
+                    }
+                }
+            } else {
+                (false, false)
+            };
+
+            let mut selected_folder: Option<(String, Option<i64>)> = None;
+            let mut batch_outcomes: Vec<(String, RemoteActionOutcome)> =
+                Vec::with_capacity(valid_actions.len());
+            let mut connection_broken = false;
+
+            for action in &valid_actions {
+                if connection_broken {
+                    batch_outcomes.push((
+                        action.action_id.clone(),
+                        RemoteActionOutcome::Deferred {
+                            code: "provider_unavailable",
+                            message: "IMAP connection ended before sending this action.".to_owned(),
+                        },
+                    ));
+                    continue;
+                }
+
+                let need_select = selected_folder
+                    .as_ref()
+                    .is_none_or(|(f, _)| f != &action.src_folder);
+                if need_select {
+                    let select_tag = format!("A{tag_num:03}");
+                    tag_num += 1;
+                    let select_cmd = format!(
+                        "{select_tag} SELECT \"{}\"\r\n",
+                        escape_imap_quoted(&action.src_folder)
+                    );
+                    if wr.write_all(select_cmd.as_bytes()).await.is_err()
+                        || wr.flush().await.is_err()
+                    {
+                        connection_broken = true;
+                        batch_outcomes.push((
+                            action.action_id.clone(),
+                            RemoteActionOutcome::Deferred {
+                                code: "provider_unavailable",
+                                message: "IMAP SELECT failed.".to_owned(),
+                            },
+                        ));
+                        continue;
+                    }
+                    let (select_ok, select_line, select_lines) =
+                        match read_imap_tagged_bounded(&mut reader, &select_tag).await {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                connection_broken = true;
+                                batch_outcomes.push((
+                                    action.action_id.clone(),
+                                    RemoteActionOutcome::Deferred {
+                                        code: "provider_unavailable",
+                                        message: msg,
+                                    },
+                                ));
+                                continue;
+                            }
+                        };
+                    if !select_ok || select_line.to_ascii_uppercase().contains("[READ-ONLY]") {
+                        batch_outcomes.push((
+                            action.action_id.clone(),
+                            RemoteActionOutcome::Failed {
+                                code: "PROVIDER_ERROR",
+                                message: "Source IMAP folder could not be opened for updating."
+                                    .to_owned(),
+                            },
+                        ));
+                        continue;
+                    }
+                    let got_uv = extract_imap_uidvalidity(&select_lines);
+                    selected_folder = Some((action.src_folder.clone(), got_uv));
+                }
+
+                if action.uid_validity > 0 {
+                    if let Some((_, Some(got_uv))) = selected_folder {
+                        if got_uv != action.uid_validity {
+                            batch_outcomes.push((
+                                action.action_id.clone(),
+                                RemoteActionOutcome::Failed {
+                                    code: "conflict",
+                                    message: "Source folder UIDVALIDITY changed; refresh before acting again."
+                                        .to_owned(),
+                                },
+                            ));
+                            continue;
+                        }
+                    }
+                }
+
+                let out = match action.kind.as_str() {
+                    "read" | "star" => {
+                        let (op, flag) = if action.kind == "read" {
+                            if action.unread == Some(0) {
+                                ("+FLAGS.SILENT", "\\Seen")
+                            } else {
+                                ("-FLAGS.SILENT", "\\Seen")
+                            }
+                        } else if action.starred == Some(1) {
+                            ("+FLAGS.SILENT", "\\Flagged")
+                        } else {
+                            ("-FLAGS.SILENT", "\\Flagged")
+                        };
+                        let tag = format!("A{tag_num:03}");
+                        tag_num += 1;
+                        let cmd = format!("{tag} UID STORE {} {op} ({flag})\r\n", action.uid);
+                        if wr.write_all(cmd.as_bytes()).await.is_err() || wr.flush().await.is_err()
+                        {
+                            connection_broken = true;
+                            RemoteActionOutcome::Deferred {
+                                code: "provider_unavailable",
+                                message: "Could not send IMAP UID STORE.".to_owned(),
+                            }
+                        } else {
+                            match read_imap_tagged_bounded(&mut reader, &tag).await {
+                                Ok((true, _, _)) => RemoteActionOutcome::Completed {
+                                    new_uid: None,
+                                    new_uid_validity: None,
+                                    gmail_labels: None,
+                                },
+                                Ok((false, _, _)) => RemoteActionOutcome::Failed {
+                                    code: "PROVIDER_ERROR",
+                                    message: "IMAP server refused flag update.".to_owned(),
+                                },
+                                Err(_) => {
+                                    connection_broken = true;
+                                    RemoteActionOutcome::Unknown {
+                                        message: "IMAP UID STORE outcome is uncertain after sending. Refresh before retrying."
+                                            .to_owned(),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "remove" if action.permanent => {
+                        if !has_uidplus {
+                            RemoteActionOutcome::Failed {
+                                code: "unsupported",
+                                message: "This IMAP server does not support UIDPLUS; permanent delete was not sent."
+                                    .to_owned(),
+                            }
+                        } else {
+                            let store_tag = format!("A{tag_num:03}");
+                            tag_num += 1;
+                            let store_cmd = format!(
+                                "{store_tag} UID STORE {} +FLAGS.SILENT (\\Deleted)\r\n",
+                                action.uid
+                            );
+                            if wr.write_all(store_cmd.as_bytes()).await.is_err()
+                                || wr.flush().await.is_err()
+                            {
+                                connection_broken = true;
+                                RemoteActionOutcome::Deferred {
+                                    code: "provider_unavailable",
+                                    message: "Could not send IMAP delete flag.".to_owned(),
+                                }
+                            } else {
+                                match read_imap_tagged_bounded(&mut reader, &store_tag).await {
+                                    Ok((true, _, _)) => {
+                                        let exp_tag = format!("A{tag_num:03}");
+                                        tag_num += 1;
+                                        let exp_cmd =
+                                            format!("{exp_tag} UID EXPUNGE {}\r\n", action.uid);
+                                        if wr.write_all(exp_cmd.as_bytes()).await.is_err()
+                                            || wr.flush().await.is_err()
+                                            || !matches!(
+                                                read_imap_tagged_bounded(&mut reader, &exp_tag)
+                                                    .await,
+                                                Ok((true, _, _))
+                                            )
+                                        {
+                                            connection_broken = true;
+                                            RemoteActionOutcome::Unknown {
+                                                message: "Message was marked deleted, but UID EXPUNGE could not be confirmed."
+                                                    .to_owned(),
+                                            }
+                                        } else {
+                                            RemoteActionOutcome::Completed {
+                                                new_uid: None,
+                                                new_uid_validity: None,
+                                                gmail_labels: None,
+                                            }
+                                        }
+                                    }
+                                    Ok((false, _, _)) => RemoteActionOutcome::Failed {
+                                        code: "PROVIDER_ERROR",
+                                        message: "IMAP server refused marking message deleted."
+                                            .to_owned(),
+                                    },
+                                    Err(_) => {
+                                        connection_broken = true;
+                                        RemoteActionOutcome::Unknown {
+                                            message: "IMAP permanent delete outcome is uncertain after sending."
+                                                .to_owned(),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "remove" | "undo" => {
+                        match imap_uid_move_or_copy_expunge_async(
+                            &mut reader,
+                            &mut wr,
+                            &mut tag_num,
+                            action.uid,
+                            &action.dest_folder,
+                            has_move,
+                            has_uidplus,
+                        )
+                        .await
+                        {
+                            ImapMoveOutcome::Moved {
+                                new_uid,
+                                new_uid_validity,
+                            } => RemoteActionOutcome::Completed {
+                                new_uid: Some(new_uid),
+                                new_uid_validity: Some(new_uid_validity),
+                                gmail_labels: None,
+                            },
+                            ImapMoveOutcome::NotMoved { code, message } => {
+                                RemoteActionOutcome::Failed { code, message }
+                            }
+                            ImapMoveOutcome::Unknown { message } => {
+                                connection_broken = true;
+                                RemoteActionOutcome::Unknown { message }
+                            }
+                        }
+                    }
+                    _ => RemoteActionOutcome::Failed {
+                        code: "invalid",
+                        message: "Unsupported IMAP action.".to_owned(),
+                    },
+                };
+                batch_outcomes.push((action.action_id.clone(), out));
+            }
+
+            if !connection_broken {
+                let logout_tag = format!("A{tag_num:03}");
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
+                let _ = wr.flush().await;
+            }
+            SessionStep::Done(batch_outcomes)
+        });
+
+        match step {
+            SessionStep::Done(batch) => {
+                results.extend(batch);
+                return results;
+            }
+            SessionStep::RetryAuth(msg) if retry.on_login_rejected(can_renew) => {
+                if !force_imap_oauth_retry(host, account, used_oauth_token.as_deref()) {
+                    let out_tpl = if account.auth_kind == "oauth2" {
+                        set_auth_error(&db, &account.id, Some(REAUTH_PROMPT));
+                        RemoteActionOutcome::Deferred {
+                            code: "needs_auth",
+                            message: REAUTH_PROMPT.to_owned(),
+                        }
+                    } else {
+                        RemoteActionOutcome::Failed {
+                            code: "auth",
+                            message: msg,
+                        }
+                    };
+                    for a in valid_actions {
+                        results.push((a.action_id.clone(), out_tpl.clone()));
+                    }
+                    return results;
+                }
+            }
+            SessionStep::RetryAuth(msg) => {
+                let out_tpl = if account.auth_kind == "oauth2" {
+                    set_auth_error(&db, &account.id, Some(REAUTH_PROMPT));
+                    RemoteActionOutcome::Deferred {
+                        code: "needs_auth",
+                        message: REAUTH_PROMPT.to_owned(),
+                    }
+                } else {
+                    RemoteActionOutcome::Failed {
+                        code: "auth",
+                        message: msg,
+                    }
+                };
+                for a in valid_actions {
+                    results.push((a.action_id.clone(), out_tpl.clone()));
+                }
+                return results;
+            }
+        }
+    }
+}
+
+pub fn publish_remote_mail_actions(
+    host: &mut dyn SpokeHost,
+    account_id: &str,
+    actions: &[RemoteMailAction],
+) -> Vec<(String, RemoteActionOutcome)> {
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    if !is_online() {
+        return actions
+            .iter()
+            .map(|a| {
+                (
+                    a.action_id.clone(),
+                    RemoteActionOutcome::Deferred {
+                        code: "offline",
+                        message: "Connect to the internet to sync changes.".to_owned(),
+                    },
+                )
+            })
+            .collect();
+    }
+    let account = {
+        let db = match open_mail_db(host.profile_dir()) {
+            Ok(c) => c,
+            Err(_) => {
+                return actions
+                    .iter()
+                    .map(|a| {
+                        (
+                            a.action_id.clone(),
+                            RemoteActionOutcome::Deferred {
+                                code: "mail_db",
+                                message: "Local mail is still opening.".to_owned(),
+                            },
+                        )
+                    })
+                    .collect();
+            }
+        };
+        let Some(acc) = account_by_id(&db, account_id) else {
+            return actions
+                .iter()
+                .map(|a| {
+                    (
+                        a.action_id.clone(),
+                        RemoteActionOutcome::Failed {
+                            code: "not-found",
+                            message: "That mailbox is no longer connected.".to_owned(),
+                        },
+                    )
+                })
+                .collect();
+        };
+        acc
+    };
+
+    if account.mail_transport == "gmail_api" {
+        publish_gmail_mail_actions(host, &account, actions)
+    } else {
+        publish_imap_mail_actions(host, &account, actions)
     }
 }
 
@@ -9488,6 +10596,744 @@ mod tests {
         }
 
         stop.store(true, Ordering::SeqCst);
+        http_srv.join().unwrap();
+        imap_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_s1_remote_action_publish_reconcile_guards_and_ms_bundle_refresh() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-w3s1-engine-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT,
+                username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER,
+                smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER,
+                auth_kind TEXT, mail_transport TEXT, created_at INTEGER, auth_error TEXT
+            );
+            CREATE TABLE folders (
+                account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT,
+                total INTEGER DEFAULT 0, unread INTEGER DEFAULT 0, uid_validity INTEGER DEFAULT 1, synced_at INTEGER DEFAULT 0
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+                thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT,
+                subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                text_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1, gmail_id TEXT
+            );
+            CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT);
+            CREATE TABLE mail_actions (
+                id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                account_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                intent_json TEXT NOT NULL, prior_json TEXT NOT NULL, prior_row_json TEXT,
+                source_json TEXT NOT NULL, phase TEXT NOT NULL, receipt TEXT, error TEXT,
+                undo_op_id TEXT, created_at INTEGER NOT NULL
+            );
+            INSERT INTO accounts VALUES (
+                'im-1', 'u@ex.test', 'IMAP', 'custom', 'U', 'u@ex.test',
+                '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, 'password', 'imap', 100, NULL
+            );
+            INSERT INTO accounts VALUES (
+                'g-1', 'g@ex.test', 'Gmail', 'gmail', 'G', 'g@ex.test',
+                'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 'oauth2', 'gmail_api', 100, NULL
+            );
+            INSERT INTO accounts VALUES (
+                'ms-1', 'ms@ex.test', 'Outlook', 'outlook', 'MS', 'ms@ex.test',
+                'outlook.office365.com', 993, 1, 'smtp.office365.com', 587, 1, 'oauth2', 'imap', 100, NULL
+            );
+            INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+                ('im-1', 'INBOX', 'Inbox', 'inbox', ''),
+                ('im-1', 'Archive', 'Archive', 'archive', ''),
+                ('g-1', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                ('g-1', 'Trash', 'Trash', 'deleteditems', 'TRASH');
+            INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, unread, starred, gmail_id) VALUES
+                ('im-1:10', 'im-1', 'INBOX', 10, 1, 't1', 'Keep Unread', 0, 1, NULL),
+                ('im-1:11', 'im-1', 'Archive', 11, 1, 't2', 'Moved Offline', 1, 0, NULL),
+                ('g-1:gm1', 'g-1', 'INBOX', 100, 1, 'tg1', 'Gmail Read', 0, 0, 'gm1'),
+                ('g-1:gm2', 'g-1', 'Trash', 101, 1, 'tg2', 'Gmail Trash', 1, 0, 'gm2');
+            INSERT INTO gmail_messages VALUES
+                ('g-1', 'gm1', 1, '[\"INBOX\"]'),
+                ('g-1', 'gm2', 2, '[\"TRASH\"]');
+            INSERT INTO mail_actions VALUES
+                ('a-im-read', 'b1', 'im-1:10', 'im-1', 1, '{\"kind\":\"read\",\"unread\":0}', '{\"unread\":1}', NULL, '{\"folderPath\":\"INBOX\",\"uid\":10,\"uidValidity\":1}', 'accepted', NULL, NULL, NULL, 1),
+                ('a-im-move', 'b1', 'im-1:11', 'im-1', 1, '{\"kind\":\"remove\",\"destPath\":\"Archive\"}', '{\"folderPath\":\"INBOX\",\"uid\":11,\"uidValidity\":1}', NULL, '{\"folderPath\":\"INBOX\",\"uid\":11,\"uidValidity\":1}', 'accepted', NULL, NULL, NULL, 2),
+                ('a-g-read', 'b2', 'g-1:gm1', 'g-1', 1, '{\"kind\":\"read\",\"unread\":0}', '{\"unread\":1}', NULL, '{\"folderPath\":\"INBOX\",\"uid\":100,\"uidValidity\":1}', 'accepted', NULL, NULL, NULL, 3),
+                ('a-g-move', 'b2', 'g-1:gm2', 'g-1', 1, '{\"kind\":\"remove\",\"destPath\":\"Trash\"}', '{\"folderPath\":\"INBOX\",\"uid\":101,\"uidValidity\":1}', NULL, '{\"folderPath\":\"INBOX\",\"uid\":101,\"uidValidity\":1}', 'accepted', NULL, NULL, NULL, 4);",
+        )
+        .unwrap();
+
+        // 1. Reconcile IMAP INBOX & Archive with stale server state -> pending read & move are protected!
+        let mut db_mut = db;
+        let stale_imap_rows = vec![
+            OwnedImapRow {
+                id: "im-1:10".into(),
+                uid: 10,
+                uid_validity: 1,
+                thread_id: "t1".into(),
+                rfc_id: None,
+                subject: "Keep Unread".into(),
+                snippet: String::new(),
+                from_addr: "a@x".into(),
+                bare_from: "a@x".into(),
+                from_display_name: String::new(),
+                to_json: "[]".into(),
+                date_iso: "2026-12-09T00:00:00Z".into(),
+                list_sort_ts: 1,
+                unread: true, // server still says unread!
+                text_body: String::new(),
+            },
+            OwnedImapRow {
+                id: "im-1:11".into(),
+                uid: 11,
+                uid_validity: 1,
+                thread_id: "t2".into(),
+                rfc_id: None,
+                subject: "Moved Offline".into(),
+                snippet: String::new(),
+                from_addr: "a@x".into(),
+                bare_from: "a@x".into(),
+                from_display_name: String::new(),
+                to_json: "[]".into(),
+                date_iso: "2026-12-09T00:00:00Z".into(),
+                list_sort_ts: 2,
+                unread: true,
+                text_body: String::new(),
+            },
+        ];
+        let all_uids: HashSet<i64> = [10, 11].into_iter().collect();
+        reconcile_imap_folder_sync(
+            &mut db_mut,
+            "im-1",
+            "INBOX",
+            2,
+            1,
+            1,
+            true,
+            &all_uids,
+            &stale_imap_rows,
+            1000,
+        )
+        .unwrap();
+        // Sync Archive when server has 0 messages -> im-1:11 must NOT be deleted!
+        reconcile_imap_folder_sync(
+            &mut db_mut,
+            "im-1",
+            "Archive",
+            0,
+            1,
+            1,
+            true,
+            &HashSet::new(),
+            &[],
+            1000,
+        )
+        .unwrap();
+        let inbox_count: i64 = db_mut
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'im-1' AND folder_path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let unread_10: i64 = db_mut
+            .query_row(
+                "SELECT unread FROM messages WHERE id = 'im-1:10'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let folder_11: String = db_mut
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'im-1:11'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox_count, 1, "im-1:11 must not resurrect in INBOX");
+        assert_eq!(unread_10, 0, "pending read state must be preserved");
+        assert_eq!(
+            folder_11, "Archive",
+            "pending move in Archive must not be deleted"
+        );
+
+        // 2. Reconcile Gmail INBOX & Trash with stale server labels -> pending read & move are protected!
+        let g_listed: HashSet<String> = ["gm1".into(), "gm2".into()].into_iter().collect();
+        let g_msgs = vec![
+            SyncedMessage {
+                id: "g-1:gm1",
+                account_id: "g-1",
+                folder_path: "INBOX",
+                uid: 100,
+                uid_validity: 1,
+                thread_id: "tg1",
+                rfc_message_id: None,
+                subject: "Gmail Read",
+                snippet: "",
+                from_addr: "a@x",
+                from_address: "a@x",
+                from_display_name: "",
+                to_json: "[]",
+                date_iso: "2026-12-09T00:00:00Z",
+                list_sort_ts: 1,
+                unread: true, // stale server UNREAD
+                text_body: None,
+                gmail_id: Some("gm1"),
+            },
+            SyncedMessage {
+                id: "g-1:gm2",
+                account_id: "g-1",
+                folder_path: "INBOX",
+                uid: 101,
+                uid_validity: 1,
+                thread_id: "tg2",
+                rfc_message_id: None,
+                subject: "Gmail Trash",
+                snippet: "",
+                from_addr: "a@x",
+                from_address: "a@x",
+                from_display_name: "",
+                to_json: "[]",
+                date_iso: "2026-12-09T00:00:00Z",
+                list_sort_ts: 2,
+                unread: true,
+                text_body: None,
+                gmail_id: Some("gm2"),
+            },
+        ];
+        reconcile_gmail_folder_sync(
+            &mut db_mut,
+            "g-1",
+            "INBOX",
+            "INBOX",
+            false,
+            true,
+            &g_listed,
+            &[],
+            &[
+                ("gm1".into(), "[\"INBOX\",\"UNREAD\"]".into()),
+                ("gm2".into(), "[\"INBOX\"]".into()),
+            ],
+            &g_msgs,
+        )
+        .unwrap();
+        reconcile_gmail_folder_sync(
+            &mut db_mut,
+            "g-1",
+            "Trash",
+            "TRASH",
+            false,
+            true,
+            &HashSet::new(),
+            &["gm2".into()],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let g_inbox_cnt: i64 = db_mut
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g-1' AND folder_path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let g_unread: i64 = db_mut
+            .query_row(
+                "SELECT unread FROM messages WHERE id = 'g-1:gm1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let g_trash_fp: String = db_mut
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'g-1:gm2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(g_inbox_cnt, 1, "gm2 must not resurrect in INBOX");
+        assert_eq!(g_unread, 0, "gm1 pending read must be preserved");
+        assert_eq!(
+            g_trash_fp, "Trash",
+            "gm2 pending trash move must not be deleted"
+        );
+        drop(db_mut);
+
+        // 3. Test publish_remote_mail_actions (IMAP + Gmail) & prepare_organize_secret (Microsoft :bundle refresh)
+        let imap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let imap_cmds_srv = Arc::clone(&imap_cmds);
+        let imap_stop = Arc::new(AtomicBool::new(false));
+        let imap_stop_srv = Arc::clone(&imap_stop);
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            while !imap_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n");
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim();
+                    imap_cmds_srv.lock().unwrap().push(tr.to_owned());
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT") {
+                        let _ = s.write_all(
+                            format!("* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID STORE") || upper.starts_with("UID EXPUNGE") {
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    } else if upper.starts_with("UID MOVE") {
+                        let _ = s.write_all(
+                            format!("* OK [COPYUID 2 11 201] moved\r\n{tag} OK UID MOVE\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let http_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_stop = Arc::new(AtomicBool::new(false));
+        let http_stop_srv = Arc::clone(&http_stop);
+        let modify_bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let modify_bodies_srv = Arc::clone(&modify_bodies);
+        let ms_tok_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ms_tok_hits_srv = Arc::clone(&ms_tok_hits);
+        http_listener.set_nonblocking(true).unwrap();
+        let http_srv = std::thread::spawn(move || {
+            while !http_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = http_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if rdr.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if rdr.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    } else if lower.starts_with("authorization:") {
+                        auth_hdr = h.trim().to_owned();
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = rdr.read_exact(&mut body);
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                if req_line.starts_with("POST ") && !target.contains("/gmail/") {
+                    ms_tok_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = json!({
+                        "access_token": "ms-bundle-fresh-at",
+                        "refresh_token": "ms-bundle-rt-2",
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp.len(),
+                            resp
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
+                let body_val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                modify_bodies_srv
+                    .lock()
+                    .unwrap()
+                    .push((target.to_owned(), body_val));
+                assert!(auth_hdr.contains("Bearer g-at-live"));
+                let (status_line, resp) = if target.contains("gm-500") {
+                    (
+                        "HTTP/1.1 500 Internal Server Error",
+                        json!({ "error": "server" }).to_string(),
+                    )
+                } else if target.contains("gm-429") {
+                    (
+                        "HTTP/1.1 429 Too Many Requests",
+                        json!({ "error": "rate_limit" }).to_string(),
+                    )
+                } else if target.contains("gm-403") {
+                    (
+                        "HTTP/1.1 403 Forbidden",
+                        json!({ "error": "forbidden" }).to_string(),
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({ "id": "gm1", "labelIds": ["INBOX"] }).to_string(),
+                    )
+                };
+                let _ = s.write_all(
+                    format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let cfg = json!({
+            "imapPort": imap_port,
+            "gmailPort": http_port,
+            "microsoftTokenPort": http_port,
+            "nowMs": 100_000
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+
+        let mut secrets = HashMap::new();
+        secrets.insert("im-1".to_owned(), "pw-1".to_owned());
+        secrets.insert(
+            "g-1".to_owned(),
+            json!({
+                "accessToken": "g-at-live",
+                "apiBaseUrl": format!("http://127.0.0.1:{http_port}/gmail/v1/users/me")
+            })
+            .to_string(),
+        );
+        secrets.insert(
+            "ms-1".to_owned(),
+            json!({
+                "provider": "microsoft",
+                "purpose": "imap",
+                "accessToken": "ms-imap-only",
+                "refreshToken": "ms-imap-rt",
+                "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+                "expiresAtMs": 9_999_999_999i64
+            })
+            .to_string(),
+        );
+        secrets.insert(
+            "ms-1:bundle".to_owned(),
+            json!({
+                "provider": "microsoft",
+                "purpose": "bundle",
+                "accessToken": "ms-bundle-stale",
+                "refreshToken": "ms-bundle-rt-1",
+                "grantedScopes": "Mail.ReadWrite Mail.Send offline_access",
+                "expiresAtMs": 1
+            })
+            .to_string(),
+        );
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+
+        // Offline defers cleanly without hitting network.
+        set_online(false);
+        let off_out = publish_remote_mail_actions(
+            &mut host,
+            "im-1",
+            &[RemoteMailAction {
+                action_id: "a-off".into(),
+                account_id: "im-1".into(),
+                mail_transport: "imap".into(),
+                kind: "read".into(),
+                unread: Some(0),
+                starred: None,
+                permanent: false,
+                well: None,
+                dest_well: None,
+                src_folder: "INBOX".into(),
+                dest_folder: String::new(),
+                uid: 10,
+                uid_validity: 1,
+                gmail_id: String::new(),
+                src_label_id: String::new(),
+                dest_label_id: String::new(),
+                src_well: "inbox".into(),
+            }],
+        );
+        assert!(matches!(
+            off_out[0].1,
+            RemoteActionOutcome::Deferred {
+                code: "offline",
+                ..
+            }
+        ));
+
+        set_online(true);
+        let imap_outs = publish_remote_mail_actions(
+            &mut host,
+            "im-1",
+            &[
+                RemoteMailAction {
+                    action_id: "a-read".into(),
+                    account_id: "im-1".into(),
+                    mail_transport: "imap".into(),
+                    kind: "read".into(),
+                    unread: Some(0),
+                    starred: None,
+                    permanent: false,
+                    well: None,
+                    dest_well: None,
+                    src_folder: "INBOX".into(),
+                    dest_folder: String::new(),
+                    uid: 10,
+                    uid_validity: 1,
+                    gmail_id: String::new(),
+                    src_label_id: String::new(),
+                    dest_label_id: String::new(),
+                    src_well: "inbox".into(),
+                },
+                RemoteMailAction {
+                    action_id: "a-star".into(),
+                    account_id: "im-1".into(),
+                    mail_transport: "imap".into(),
+                    kind: "star".into(),
+                    unread: None,
+                    starred: Some(1),
+                    permanent: false,
+                    well: None,
+                    dest_well: None,
+                    src_folder: "INBOX".into(),
+                    dest_folder: String::new(),
+                    uid: 10,
+                    uid_validity: 1,
+                    gmail_id: String::new(),
+                    src_label_id: String::new(),
+                    dest_label_id: String::new(),
+                    src_well: "inbox".into(),
+                },
+                RemoteMailAction {
+                    action_id: "a-move".into(),
+                    account_id: "im-1".into(),
+                    mail_transport: "imap".into(),
+                    kind: "remove".into(),
+                    unread: None,
+                    starred: None,
+                    permanent: false,
+                    well: Some("archive".into()),
+                    dest_well: Some("archive".into()),
+                    src_folder: "INBOX".into(),
+                    dest_folder: "Archive".into(),
+                    uid: 11,
+                    uid_validity: 1,
+                    gmail_id: String::new(),
+                    src_label_id: String::new(),
+                    dest_label_id: String::new(),
+                    src_well: "inbox".into(),
+                },
+                RemoteMailAction {
+                    action_id: "a-perm".into(),
+                    account_id: "im-1".into(),
+                    mail_transport: "imap".into(),
+                    kind: "remove".into(),
+                    unread: None,
+                    starred: None,
+                    permanent: true,
+                    well: None,
+                    dest_well: None,
+                    src_folder: "INBOX".into(),
+                    dest_folder: "INBOX".into(),
+                    uid: 12,
+                    uid_validity: 1,
+                    gmail_id: String::new(),
+                    src_label_id: String::new(),
+                    dest_label_id: String::new(),
+                    src_well: "inbox".into(),
+                },
+            ],
+        );
+        assert!(matches!(
+            imap_outs[0].1,
+            RemoteActionOutcome::Completed { .. }
+        ));
+        assert!(matches!(
+            imap_outs[1].1,
+            RemoteActionOutcome::Completed { .. }
+        ));
+        assert!(matches!(
+            imap_outs[2].1,
+            RemoteActionOutcome::Completed {
+                new_uid: Some(201),
+                new_uid_validity: Some(2),
+                ..
+            }
+        ));
+        assert!(matches!(
+            imap_outs[3].1,
+            RemoteActionOutcome::Completed { .. }
+        ));
+        let cmds_guard = imap_cmds.lock().unwrap();
+        assert!(cmds_guard
+            .iter()
+            .any(|c| c.contains("UID STORE 10 +FLAGS.SILENT (\\Seen)")));
+        assert!(cmds_guard
+            .iter()
+            .any(|c| c.contains("UID STORE 10 +FLAGS.SILENT (\\Flagged)")));
+        assert!(cmds_guard
+            .iter()
+            .any(|c| c.contains("UID MOVE 11 \"Archive\"")));
+        assert!(cmds_guard
+            .iter()
+            .any(|c| c.contains("UID STORE 12 +FLAGS.SILENT (\\Deleted)")));
+        assert!(cmds_guard.iter().any(|c| c.contains("UID EXPUNGE 12")));
+
+        let gmail_outs = publish_remote_mail_actions(
+            &mut host,
+            "g-1",
+            &[
+                RemoteMailAction {
+                    action_id: "g-ok".into(),
+                    account_id: "g-1".into(),
+                    mail_transport: "gmail_api".into(),
+                    kind: "star".into(),
+                    unread: None,
+                    starred: Some(1),
+                    permanent: false,
+                    well: None,
+                    dest_well: None,
+                    src_folder: "INBOX".into(),
+                    dest_folder: String::new(),
+                    uid: 100,
+                    uid_validity: 1,
+                    gmail_id: "gm1".into(),
+                    src_label_id: "INBOX".into(),
+                    dest_label_id: String::new(),
+                    src_well: "inbox".into(),
+                },
+                RemoteMailAction {
+                    action_id: "g-429".into(),
+                    account_id: "g-1".into(),
+                    mail_transport: "gmail_api".into(),
+                    kind: "read".into(),
+                    unread: Some(0),
+                    starred: None,
+                    permanent: false,
+                    well: None,
+                    dest_well: None,
+                    src_folder: "INBOX".into(),
+                    dest_folder: String::new(),
+                    uid: 100,
+                    uid_validity: 1,
+                    gmail_id: "gm-429".into(),
+                    src_label_id: "INBOX".into(),
+                    dest_label_id: String::new(),
+                    src_well: "inbox".into(),
+                },
+                RemoteMailAction {
+                    action_id: "g-403".into(),
+                    account_id: "g-1".into(),
+                    mail_transport: "gmail_api".into(),
+                    kind: "read".into(),
+                    unread: Some(0),
+                    starred: None,
+                    permanent: false,
+                    well: None,
+                    dest_well: None,
+                    src_folder: "INBOX".into(),
+                    dest_folder: String::new(),
+                    uid: 100,
+                    uid_validity: 1,
+                    gmail_id: "gm-403".into(),
+                    src_label_id: "INBOX".into(),
+                    dest_label_id: String::new(),
+                    src_well: "inbox".into(),
+                },
+                RemoteMailAction {
+                    action_id: "g-500".into(),
+                    account_id: "g-1".into(),
+                    mail_transport: "gmail_api".into(),
+                    kind: "read".into(),
+                    unread: Some(0),
+                    starred: None,
+                    permanent: false,
+                    well: None,
+                    dest_well: None,
+                    src_folder: "INBOX".into(),
+                    dest_folder: String::new(),
+                    uid: 100,
+                    uid_validity: 1,
+                    gmail_id: "gm-500".into(),
+                    src_label_id: "INBOX".into(),
+                    dest_label_id: String::new(),
+                    src_well: "inbox".into(),
+                },
+            ],
+        );
+        assert!(matches!(
+            gmail_outs[0].1,
+            RemoteActionOutcome::Completed { .. }
+        ));
+        assert!(matches!(
+            gmail_outs[1].1,
+            RemoteActionOutcome::Deferred { .. }
+        ));
+        assert!(matches!(
+            gmail_outs[2].1,
+            RemoteActionOutcome::Failed { .. }
+        ));
+        assert!(matches!(
+            gmail_outs[3].1,
+            RemoteActionOutcome::Unknown { .. }
+        ));
+
+        // Microsoft :bundle refresh via prepare_organize_secret keeps ms-1 IMAP token untouched.
+        let refreshed_ms = prepare_organize_secret(&mut host, &json!({ "accountId": "ms-1" }))
+            .unwrap()
+            .unwrap();
+        assert!(refreshed_ms.contains("ms-bundle-fresh-at"));
+        assert_eq!(ms_tok_hits.load(Ordering::SeqCst), 1);
+        assert!(host
+            .read_secret("ms-1")
+            .unwrap()
+            .unwrap()
+            .contains("ms-imap-only"));
+
+        http_stop.store(true, Ordering::SeqCst);
+        imap_stop.store(true, Ordering::SeqCst);
         http_srv.join().unwrap();
         imap_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
