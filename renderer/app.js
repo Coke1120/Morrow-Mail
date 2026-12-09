@@ -32,6 +32,7 @@ const state = {
   listSyncDone: true,
   listLoading: false,
   listFilterError: false,
+  listSearchError: "",
   listScope: "",
   email: null,
   thread: [],
@@ -5209,8 +5210,8 @@ function addressRows(value) {
       ? (item.name ? JSON.stringify(item.name) + " <" + item.address + ">" : item.address)
       : String(item || "").trim();
     if (!text) continue;
-    const angled = structured ? null : text.match(/<([^<>]+)>/);
-    const addr = String(structured ? item.address : angled ? angled[1] : text).trim().toLowerCase();
+    const angled = structured ? null : [...text.matchAll(/<([^<>]+)>/g)];
+    const addr = String(structured ? item.address : angled && angled.length ? angled[angled.length - 1][1] : text).trim().toLowerCase();
     if (!addr.includes("@")) continue;
     rows.push({ addr, text });
   }
@@ -8812,7 +8813,11 @@ function pushDebug(source, text) {
 
 function rememberSyncStatus(sync) {
   if (!sync) return;
-  state.sync = sync;
+  if (!sync.accountId || !state.accountId
+    || (sync.accountId === state.accountId && (!sync.folderId || sync.folderId === state.folderId))
+    || sync.state === "paused") {
+    state.sync = sync;
+  }
   if (sync.accountId) state.syncScopes.set(JSON.stringify([sync.accountId, sync.folderId || ""]), sync);
 }
 
@@ -9015,21 +9020,40 @@ function paintSyncControl() {
 }
 
 function beginSync(extra) {
-  const prev = currentFolderSync() || {};
-  rememberSyncStatus(Object.assign({}, prev, extra || {}, {
+  const accountId = extra?.accountId ?? state.accountId;
+  const folderId = extra?.folderId ?? state.folderId;
+  const key = accountId ? JSON.stringify([accountId, folderId || ""]) : "";
+  const prev = (key && state.syncScopes.get(key)) || currentFolderSync() || {};
+  const next = Object.assign({}, prev, extra || {}, {
+    accountId,
+    folderId,
     state: "syncing",
+    lastError: "",
+    retrying: false,
     message: "Syncing…",
     updatedAt: Date.now(),
-  }));
+  });
+  rememberSyncStatus(next);
   paintSyncControl();
-  pushDebug("sync", syncDetail(state.sync) || "Syncing…");
+  pushDebug("sync", syncDetail(next) || "Syncing…");
 }
 
-function finishLocalSync(kind, error) {
+function finishLocalSync(kind, error, scope) {
+  const accountId = scope?.accountId ?? state.accountId;
+  const folderId = scope?.folderId ?? state.folderId;
+  const key = accountId ? JSON.stringify([accountId, folderId || ""]) : "";
+  const prev = (key && state.syncScopes.get(key)) || (!scope ? currentFolderSync() : null) || {};
   if (kind === "error") {
-    const message = redactDebugText(error.message || String(error));
-    rememberSyncStatus({ ...(currentFolderSync() || {}), accountId: state.accountId, folderId: state.folderId,
-      state: "error", lastError: message, message });
+    const message = redactDebugText(error?.message || String(error || "Sync failed"));
+    rememberSyncStatus({
+      ...prev,
+      ...(scope || { accountId, folderId }),
+      state: "error",
+      phase: "",
+      lastError: message,
+      message,
+      updatedAt: Date.now(),
+    });
   }
   paintSyncControl();
 }
@@ -10155,6 +10179,11 @@ function renderList() {
     const listQuery = currentListFilter();
     if (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) {
       empty.textContent = "Connect a mailbox to download messages here.";
+    } else if (state.query && state.listLoading) {
+      empty.textContent = "Searching downloaded mail…";
+    } else if (state.query && state.listSearchError) {
+      empty.setAttribute("role", "status");
+      empty.textContent = `Could not search downloaded mail. ${redactDebugText(state.listSearchError)}`;
     } else if (!state.query && !state.outbox && state.hasFilesOnly && !listQuery) {
       empty.textContent = state.listFilterError ? "Could not filter downloaded mail. Clear Has files to retry." : "No downloaded messages with files in this view.";
     } else if (listQuery) {
@@ -12685,7 +12714,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
       }
       const channel = isMessage ? "mail:previewAttachedMessage" : isData ? "mail:previewAttachmentData" : "mail:fetchAttachmentBytes";
       task = startAttachmentTask(channel, draftPdf || email, [selected], "Preview",
-        draftPdf?.accountId || ((isImage || isMessage || isData) ? email.accountId : undefined));
+        (draftPdf || email)?.accountId);
       attachmentPreviewRequest = task;
       data = await task.promise;
     }
@@ -14423,6 +14452,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
   clearTimeout(listFilterTimer);
   listFilterTimer = null;
   state.listFilterError = false;
+  state.listSearchError = "";
   const listFilter = currentListFilter();
   const gen = ++listGen;
   if (localFilterSearchOrigin && localFilterSearchOrigin.folderId !== localFilterSearchFolder()?.id) endLocalFilterSearch();
@@ -14536,7 +14566,12 @@ async function loadList(fromNetwork, requestedOffset, options) {
     return data;
   } catch (error) {
     if (gen === listGen && scopeChanged && state.allInbox) state.listScope = "";
-    if (gen === listGen && (listFilter || cacheOnly || state.hasFilesOnly) && !state.query && !state.outbox) {
+    if (gen === listGen && state.query) {
+      state.emails = [];
+      state.listSearchError = error instanceof Error ? error.message : String(error || "Search failed.");
+      state.listLoading = false;
+      renderList();
+    } else if (gen === listGen && (listFilter || cacheOnly || state.hasFilesOnly) && !state.query && !state.outbox) {
       state.listFilterError = true;
       state.listLoading = false;
       renderList();
@@ -14548,9 +14583,15 @@ async function loadList(fromNetwork, requestedOffset, options) {
 }
 
 let mailAccountKey = "";
+let mailAllAccountsKey = "";
 function accountFolderKey(account) {
   return JSON.stringify([account?.id, account?.bodyEpoch, account?.authKind, account?.mailTransport, account?.needsReauth,
-    foldersOf(account).map(folder => [folder.id, folder.name])]);
+    foldersOf(account).map(folder => [
+      folder.id,
+      folder.name,
+      folder.unreadCount ?? folder.unread ?? 0,
+      folder.totalCount ?? folder.total ?? 0,
+    ])]);
 }
 
 async function loadAccounts(preferredId, supplied) {
@@ -14572,11 +14613,14 @@ async function loadAccounts(preferredId, supplied) {
   if (window.morrowBrainCompose && typeof window.morrowBrainCompose.sync === "function") window.morrowBrainCompose.sync();
   const account = selectedAccount();
   const key = accountFolderKey(account);
+  const allKey = JSON.stringify(state.accounts.map(accountFolderKey));
   const providerChanged = mailAccountKey !== key;
+  const allAccountsChanged = mailAllAccountsKey !== allKey;
   mailAccountKey = key;
+  mailAllAccountsKey = allKey;
   if (state.view === "folders" && (providerChanged || !state.providerFolders)) loadProviderFolders(gen);
   if (state.view !== "mail") { mailListDirty = true; return; }
-  if (supplied && !providerChanged) return;
+  if (supplied && !(state.allInbox ? allAccountsChanged : providerChanged)) return;
   if (!supplied || previous?.id !== account?.id) await loadSnoozed();
   if (gen !== accountGen) return;
   await loadList();
@@ -16874,7 +16918,7 @@ async function selectFolderFromControl(accountId, folderId) {
 async function selectFolder(accountId, folderId, reveal = null) {
   checkpointReaderHistory(true);
   if (state.allInbox || state.accountId !== accountId) readerHistory?.reset();
-  ++mailboxNavigationGen;
+  const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
   const previous = state.accountId;
@@ -16909,11 +16953,11 @@ async function selectFolder(accountId, folderId, reveal = null) {
   // Paint downloaded mail before waiting for IMAP or provider APIs.
   await loadList(false, reveal?.offset, reveal ? { resolvedPage: reveal.page, cacheOnly: true, restoreOffset: !!reveal.historyContext } : undefined);
   if (reveal) return;
-  if (state.accountId !== accountId || state.folderId !== folderId) return;
+  if (navigation !== mailboxNavigationGen || state.accountId !== accountId || state.folderId !== folderId) return;
   if (live) loadList(true).then(() => {
-    if (state.accountId === accountId && state.folderId === folderId) paintSyncControl();
+    if (navigation === mailboxNavigationGen && state.accountId === accountId && state.folderId === folderId) paintSyncControl();
   }).catch((error) => {
-    if (state.accountId === accountId && state.folderId === folderId) showStatus(error.message, true);
+    if (navigation === mailboxNavigationGen && state.accountId === accountId && state.folderId === folderId) showStatus(error.message, true);
   });
   if (previous !== accountId) {
     loadSnoozed();
@@ -17550,6 +17594,11 @@ let snoozeDirty = false;
 
 function onEmailsUpdated(payload) {
   if (state.outbox) return;
+  const samePath = (left, right) => {
+    if (!left || !right) return false;
+    if (left === right) return true;
+    return String(left).toUpperCase() === "INBOX" && String(right).toUpperCase() === "INBOX";
+  };
   const request = mailListRequest({
       listSort: state.listSort, allInbox: state.allInbox, aggregateView: aggregateMailView(), accountId: state.accountId, folderId: state.folderId,
     accounts: state.accounts, query: state.query, searchAccountId: state.searchAccountId, searchFolderId: state.searchFolderId });
@@ -17557,8 +17606,11 @@ function onEmailsUpdated(payload) {
   if (payload?.accountId) {
     if (params.accountId && params.accountId !== payload.accountId) return;
     const paths = payload.folderIds || (payload.folderId ? [payload.folderId] : []);
-    if (paths.length && params.folderId && !paths.includes(params.folderId) && !isVirtualMailbox(selectedFolderNode())) return;
-    if (params.mailboxes?.length && !params.mailboxes.some(box => box.accountId === payload.accountId && (!paths.length || paths.includes(box.path)))) return;
+    const folderNode = selectedFolderNode();
+    const virtualFolder = isVirtualMailbox(folderNode) || !!(folderNode?.view && (folderNode.view.unread || folderNode.view.flagged));
+    if (paths.length && params.folderId && !paths.some(path => samePath(path, params.folderId)) && !virtualFolder) return;
+    if (params.mailboxes?.length && !params.mailboxes.some(box => box.accountId === payload.accountId
+      && (!paths.length || paths.some(path => samePath(path, box.path) || (box.role === "all" && String(path).toUpperCase() === "INBOX"))))) return;
     if (paths.length && (params.aggregateView === "sent" || params.aggregateView === "drafts")) {
       const account = state.accounts.find(row => row.id === payload.accountId);
       const role = params.aggregateView === "sent" ? "sentitems" : "drafts";
@@ -22584,27 +22636,74 @@ async function refresh() {
   const account = selectedAccount();
   if (!account || !state.folderId) return;
   if (account.isLocal) { await loadLocalFolders(); renderAccounts(); await loadList(); showStatus("Local Folders refreshed from this computer."); return; }
-  beginSync({
-    phase: "fetching",
+  const targetScope = {
     accountId: account.id,
     accountLabel: account.email || accountLabel(account),
     folderId: state.folderId,
     folderLabel: folderTitle(foldersOf(account), state.folderId),
-  });
+  };
+  const syncScopeKey = JSON.stringify([targetScope.accountId, targetScope.folderId || ""]);
+  const priorLastSuccessAt = state.syncScopes.get(syncScopeKey)?.lastSuccessAt;
+  beginSync({ phase: "fetching", ...targetScope });
   try {
     const data = await call("mail:listFromNetwork", {
-      accountId: account.id,
-      folderId: state.folderId,
+      accountId: targetScope.accountId,
+      folderId: targetScope.folderId,
       limit: LIST_PAGE_SIZE,
       offset: state.listOffset,
     });
-    if (data && data.sync) rememberSyncStatus(data.sync);
+    let landedStatus = false;
+    if (data && data.sync) {
+      const now = Date.now();
+      const incoming = { ...targetScope, ...data.sync };
+      if (!incoming.state || incoming.state === "syncing") {
+        incoming.state = "done";
+        incoming.phase = "";
+        incoming.message = "";
+        incoming.lastSuccessAt = incoming.lastSuccessAt || now;
+        incoming.updatedAt = now;
+      } else if (incoming.state === "done" && !incoming.lastSuccessAt) {
+        incoming.lastSuccessAt = now;
+      }
+      if (!incoming.lastSuccessAt && priorLastSuccessAt) incoming.lastSuccessAt = priorLastSuccessAt;
+      if (!incoming.updatedAt) incoming.updatedAt = now;
+      rememberSyncStatus(incoming);
+      landedStatus = true;
+    } else {
+      const scoped = state.syncScopes.get(syncScopeKey);
+      if (!scoped || scoped.state === "syncing") {
+        const now = Date.now();
+        rememberSyncStatus({
+          ...targetScope,
+          state: "done",
+          lastSuccessAt: now,
+          updatedAt: now,
+        });
+        landedStatus = true;
+      }
+    }
     await loadAccounts();
     paintSyncControl();
-    pushDebug("sync", syncDetail(state.sync) || syncStatusLabel(data && data.sync));
+    const settled = state.syncScopes.get(syncScopeKey);
+    if (landedStatus && settled && settled.state !== "syncing") {
+      const line = syncDetail(settled) || syncStatusLabel(settled);
+      if (line) pushDebug("sync", line);
+    }
   } catch (error) {
-    finishLocalSync("error", error);
+    finishLocalSync("error", error, targetScope);
     throw error;
+  } finally {
+    const scoped = state.syncScopes.get(syncScopeKey);
+    if (scoped && scoped.state === "syncing") {
+      const now = Date.now();
+      rememberSyncStatus({
+        ...targetScope,
+        ...(priorLastSuccessAt ? { lastSuccessAt: priorLastSuccessAt } : {}),
+        state: "done",
+        updatedAt: now,
+      });
+    }
+    paintSyncControl();
   }
 }
 
@@ -23234,10 +23333,10 @@ function onShellKey(event) {
   if (event.target.closest && event.target.closest(".row-actions")) return;
   const control = event.target.closest && event.target.closest("button, a[href], summary, [role='button'], [role='link']");
   if (control && !messageButtons().includes(control)) return;
+  if (event.target.closest && event.target.closest("nav, header, dialog, #reader, #notice, .split")) return;
   if (event.key === "Enter") {
     const buttons = messageButtons();
     if (buttons.includes(document.activeElement)) return;
-    if (event.target.closest && event.target.closest("nav, header, dialog, #reader, #notice, .split")) return;
     const target = buttons.find((button) => button.classList.contains("cursor"))
       || buttons.find((button) => button.getAttribute("aria-current") === "true");
     if (!target) return;
