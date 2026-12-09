@@ -86,7 +86,11 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
         .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
     Ok(conn)
 }

@@ -178,7 +178,7 @@ fn open_mail_db_raw(profile_dir: &Path, flags: OpenFlags) -> Result<Connection, 
     }
     let conn = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .map_err(|_| StateError::new("mail_db", "Synthetic database could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(2500))
+    conn.busy_timeout(Duration::from_millis(5_000))
         .map_err(|_| StateError::new("mail_db", "Synthetic database configuration failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| StateError::new("mail_db", "Synthetic database configuration failed."))?;
@@ -201,6 +201,8 @@ fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(|_| StateError::new("mail_db", "Synthetic database configuration failed."))?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS snooze (
             account_id TEXT NOT NULL,
@@ -1639,15 +1641,13 @@ pub fn handle_action(
                 if is_junk_alias {
                     for id in &ids {
                         if let Some(row) = load_message(&conn, id)? {
-                            let is_imap = account_exists(&conn, &row.account_id)?
-                                .as_deref()
+                            let is_imap = account_exists(&conn, &row.account_id)?.as_deref()
                                 != Some("gmail_api");
                             let has_target = target_path
                                 .and_then(|tp| folder_by_path(&conn, &row.account_id, tp))
                                 .is_some();
                             let has_junk =
-                                folder_by_well_known(&conn, &row.account_id, "junkemail")
-                                    .is_some();
+                                folder_by_well_known(&conn, &row.account_id, "junkemail").is_some();
                             if is_imap && !has_target && !has_junk {
                                 return Err(StateError::new(
                                     "no_junk_folder",
@@ -1832,16 +1832,9 @@ pub struct AcceptedImapMoveInfo {
 
 #[derive(Debug, Clone)]
 pub enum ImapMoveSettlementKind {
-    Completed {
-        new_uid: i64,
-        new_uid_validity: i64,
-    },
-    Failed {
-        error: String,
-    },
-    Unknown {
-        error: String,
-    },
+    Completed { new_uid: i64, new_uid_validity: i64 },
+    Failed { error: String },
+    Unknown { error: String },
 }
 
 pub fn read_accepted_imap_move_info(
@@ -1969,7 +1962,10 @@ pub fn settle_imap_move_action(
         .map_err(|_| StateError::new("mail_db", "Could not read pending mail action."))?;
 
     let Some((action, source)) = row else {
-        return Err(StateError::new("not-found", "Mail action is no longer pending."));
+        return Err(StateError::new(
+            "not-found",
+            "Mail action is no longer pending.",
+        ));
     };
     if action.phase != "accepted" {
         return Err(StateError::new("conflict", "Mail action already settled."));
@@ -2038,16 +2034,12 @@ pub fn settle_imap_move_action(
                 } else {
                     source_uv
                 };
-                let is_draft = if action
-                    .intent
-                    .get("destWell")
-                    .and_then(Value::as_str)
-                    == Some("drafts")
-                {
-                    1
-                } else {
-                    0
-                };
+                let is_draft =
+                    if action.intent.get("destWell").and_then(Value::as_str) == Some("drafts") {
+                        1
+                    } else {
+                        0
+                    };
                 conn.execute(
                     "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
                     params![dest_path, final_uid, final_uv, is_draft, action.message_id],
@@ -2066,7 +2058,11 @@ pub fn settle_imap_move_action(
                 }
             }
 
-            recompute_folder_counts(&conn, &action.account_id, &[src_folder.as_str(), dest_path.as_str()]);
+            recompute_folder_counts(
+                &conn,
+                &action.account_id,
+                &[src_folder.as_str(), dest_path.as_str()],
+            );
 
             let dest_well = folder_by_path(&conn, &action.account_id, &dest_path)
                 .map(|(_, w)| w)
