@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+use morrow_attachment_store::preview::{self as att_preview, Preview as AttPreview};
 use morrow_ipc_dispatcher::domain::{self, BotAccountEntry};
+use morrow_mail_engine::transport::TestLoopbackEndpoints;
+use morrow_mail_protocol_parse::list::project_action as project_unsubscribe_action;
 use morrow_receipt_pdf::document;
 use morrow_sqlite_fts::{build_query, inspect_terms, Search, SortField};
 use rusqlite::{
@@ -71,6 +74,10 @@ pub(crate) struct SummaryColumns {
     pub(crate) has_has_attachments: bool,
     pub(crate) has_disposition_json: bool,
     pub(crate) has_gmail_id: bool,
+    pub(crate) has_thread_id: bool,
+    pub(crate) has_recipient_headers_json: bool,
+    pub(crate) has_dsn_redraft_json: bool,
+    pub(crate) has_list_unsubscribe_json: bool,
 }
 
 impl SummaryColumns {
@@ -102,6 +109,10 @@ impl SummaryColumns {
                 "has_attachments" => cols.has_has_attachments = true,
                 "disposition_json" => cols.has_disposition_json = true,
                 "gmail_id" => cols.has_gmail_id = true,
+                "thread_id" => cols.has_thread_id = true,
+                "recipient_headers_json" => cols.has_recipient_headers_json = true,
+                "dsn_redraft_json" => cols.has_dsn_redraft_json = true,
+                "list_unsubscribe_json" => cols.has_list_unsubscribe_json = true,
                 _ => {}
             }
         }
@@ -1287,12 +1298,28 @@ pub fn read_full_email(
     } else {
         "NULL AS disposition_json"
     };
+    let recipient_headers_expr = if cols.has_recipient_headers_json {
+        "recipient_headers_json"
+    } else {
+        "NULL AS recipient_headers_json"
+    };
+    let dsn_redraft_expr = if cols.has_dsn_redraft_json {
+        "dsn_redraft_json"
+    } else {
+        "NULL AS dsn_redraft_json"
+    };
+    let list_unsubscribe_expr = if cols.has_list_unsubscribe_json {
+        "list_unsubscribe_json"
+    } else {
+        "NULL AS list_unsubscribe_json"
+    };
     let full_sql = format!(
         "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
                 date_iso, unread, has_body, body_complete, body_warning, thread_id, snippet,
                 list_sort_ts, text_body, html_body, to_json, cc_json, bcc_json,
                 attachments_json, is_draft, draft_pending, rfc_message_id, in_reply_to,
-                {starred_expr}, {disposition_expr}
+                {starred_expr}, {disposition_expr},
+                {recipient_headers_expr}, {dsn_redraft_expr}, {list_unsubscribe_expr}
          FROM main.messages
          WHERE id COLLATE BINARY = ?1 AND (?2 IS NULL OR account_id COLLATE BINARY = ?2)"
     );
@@ -1345,6 +1372,62 @@ pub fn read_full_email(
     let in_reply_to: Option<String> = row.get(24).unwrap_or(None);
     let is_starred = row.get::<_, Option<i64>>(25).unwrap_or(None).unwrap_or(0) != 0;
     let disposition_json: Option<String> = row.get(26).unwrap_or(None);
+    let recipient_headers_json: Option<String> = row.get(27).unwrap_or(None);
+    let dsn_redraft_json: Option<String> = row.get(28).unwrap_or(None);
+    let list_unsubscribe_json: Option<String> = row.get(29).unwrap_or(None);
+    let recipient_headers_parsed = recipient_headers_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object);
+    let reply_to = recipient_headers_parsed
+        .as_ref()
+        .and_then(|v| v.get("replyTo"))
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let references = recipient_headers_parsed
+        .as_ref()
+        .and_then(|v| v.get("references"))
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let recipient_headers = recipient_headers_parsed.unwrap_or_else(|| json!({ "replyTo": [] }));
+    let dsn_redraft_available = !is_draft
+        && dsn_redraft_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|v| v.get("kind").and_then(Value::as_str) == Some("report"));
+    let unsubscribe_checked = !is_draft && list_unsubscribe_json.is_some();
+    let unsubscribe = if is_draft {
+        Value::Null
+    } else if let Some(parsed) = list_unsubscribe_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        let urls: Vec<String> = parsed
+            .get("urls")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let one_click = parsed.get("oneClick").and_then(Value::as_bool) == Some(true);
+        let allow_loopback = TestLoopbackEndpoints::from_env().dkim_verify_port.is_some();
+        project_unsubscribe_action(&urls, one_click, allow_loopback).map_or(
+            Value::Null,
+            |(kind, destination)| {
+                json!({
+                    "kind": kind,
+                    "destination": destination,
+                })
+            },
+        )
+    } else {
+        Value::Null
+    };
     let revision = if is_draft {
         let draft_row = morrow_compose_reply::storage::MessageRow {
             id: row_id.clone(),
@@ -1411,6 +1494,12 @@ pub fn read_full_email(
         "draftRevision": revision,
         "messageId": rfc_message_id,
         "inReplyTo": in_reply_to,
+        "recipientHeaders": recipient_headers,
+        "replyTo": reply_to,
+        "references": references,
+        "dsnRedraftAvailable": dsn_redraft_available,
+        "unsubscribeChecked": unsubscribe_checked,
+        "unsubscribe": unsubscribe,
         "bodyEpoch": 0,
     })))
 }
@@ -1702,6 +1791,49 @@ pub fn handle_preview_attachment_data(
     handle_preview_attachment_data_with_db(&db, seed, payload)
 }
 
+pub(crate) fn preview_attachment_bytes(
+    filename: &str,
+    mime: Option<&str>,
+    bytes: &[u8],
+    allow_extensionless_zip: bool,
+) -> Result<Value, Value> {
+    let meta = json!({
+        "filename": filename,
+        "mimeType": mime.unwrap_or(""),
+    });
+    let kind = att_preview::kind(&meta);
+    let too_large_msg = match kind {
+        Some(att_preview::Kind::Zip) | None => zip_directory::TOO_LARGE,
+        _ => "This file exceeds the 1 MiB preview limit.",
+    };
+    let Some(kind) = kind else {
+        if allow_extensionless_zip {
+            if bytes.len() > zip_directory::MAX_BYTES as usize {
+                return Err(error_envelope("too-large", zip_directory::TOO_LARGE));
+            }
+            return zip_directory::read(bytes)
+                .map_err(|msg| error_envelope("invalid-data-preview", msg));
+        }
+        return Err(error_envelope(
+            "invalid-data-preview",
+            "Select a supported CSV or ZIP attachment.",
+        ));
+    };
+    let parsed = att_preview::parse(bytes, kind).map_err(|err| {
+        let msg = if err.code == "too-large" {
+            too_large_msg
+        } else {
+            err.message
+        };
+        error_envelope(err.code, msg)
+    })?;
+    match parsed {
+        AttPreview::Zip(val) => Ok(val),
+        AttPreview::Table(tbl) => serde_json::to_value(tbl)
+            .map_err(|_| error_envelope("invalid-data-preview", "Invalid table preview.")),
+    }
+}
+
 pub(crate) fn handle_preview_attachment_data_with_db(
     db: &Connection,
     seed: Option<&Value>,
@@ -1709,50 +1841,207 @@ pub(crate) fn handle_preview_attachment_data_with_db(
 ) -> Result<Value, Value> {
     let query =
         domain::parse_preview_attachment_request(seed, payload).map_err(|err| json!(err))?;
-    let has_table: bool = db
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_list('zip_attachments') WHERE schema = 'main' AND type = 'table')",
-        )
-        .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?
-        .query_row([], |row| row.get(0))
-        .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?;
-    if !has_table {
-        return Err(error_envelope(
-            "not-found",
-            "That attachment is no longer available.",
-        ));
+
+    struct AttachmentPreviewMeta {
+        filename: Option<String>,
+        mime: Option<String>,
+        storage: Option<String>,
     }
-    let mut stmt = db
-        .prepare_cached(
-            "SELECT CASE WHEN length(data) <= ?5 THEN data END FROM main.zip_attachments
-             WHERE account_id COLLATE BINARY = ?1 AND email_id COLLATE BINARY = ?2
-               AND attachment_id COLLATE BINARY = ?3
-               AND EXISTS (
-                   SELECT 1 FROM main.messages
-                   WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2
-                     AND has_body = 1 AND text_body IS NOT NULL
-               )
-             GROUP BY attachment_id COLLATE BINARY
-             HAVING count(*) = 1 AND typeof(data) = 'blob' AND filename <> ''
-               AND (?4 IS NULL OR filename COLLATE BINARY = ?4)",
-        )
-        .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?;
-    let bytes: Option<Vec<u8>> = stmt
-        .query_row(
-            params![
-                query.account_id,
-                query.email_id,
-                query.attachment_id,
-                query.filename,
-                zip_directory::MAX_BYTES
-            ],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?
-        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let bytes = bytes.ok_or_else(|| error_envelope("too-large", zip_directory::TOO_LARGE))?;
-    zip_directory::read(&bytes).map_err(|msg| error_envelope("invalid-data-preview", msg))
+
+    let (msg_exists, att_meta): (bool, Option<AttachmentPreviewMeta>) = if has_table(db, "messages")
+    {
+        let att_col = if has_column(db, "messages", "attachments_json") {
+            "attachments_json"
+        } else {
+            "'[]'"
+        };
+        let msg_sql = format!(
+            "SELECT {att_col} FROM main.messages
+                 WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2
+                 LIMIT 1"
+        );
+        let raw_att: Option<Option<String>> = db
+            .prepare_cached(&msg_sql)
+            .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?
+            .query_row(params![query.account_id, query.email_id], |row| row.get(0))
+            .optional()
+            .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?;
+        match raw_att {
+            None => (false, None),
+            Some(raw_json) => {
+                let found = raw_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| {
+                        v.as_array().and_then(|arr| {
+                            arr.iter().find_map(|item| {
+                                let id_match = item.get("id").and_then(Value::as_str)
+                                    == Some(query.attachment_id)
+                                    || item.get("attachmentId").and_then(Value::as_str)
+                                        == Some(query.attachment_id);
+                                id_match.then(|| {
+                                    let name = item
+                                        .get("filename")
+                                        .or_else(|| item.get("name"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                    let mime = item
+                                        .get("mimeType")
+                                        .or_else(|| item.get("contentType"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                    let storage = item
+                                        .get("storageUrl")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                    AttachmentPreviewMeta {
+                                        filename: name,
+                                        mime,
+                                        storage,
+                                    }
+                                })
+                            })
+                        })
+                    });
+                (true, found)
+            }
+        }
+    } else {
+        (false, None)
+    };
+
+    if let Some(meta) = att_meta.as_ref() {
+        if let Some(meta_name) = meta.filename.as_deref() {
+            if let Some(req_name) = query.filename {
+                if req_name != meta_name {
+                    return Err(error_envelope(
+                        "not-found",
+                        "That attachment is no longer available.",
+                    ));
+                }
+            }
+        }
+    }
+
+    let meta_filename = att_meta.as_ref().and_then(|m| m.filename.as_deref());
+    let meta_mime = att_meta.as_ref().and_then(|m| m.mime.as_deref());
+    let storage_url = att_meta.as_ref().and_then(|m| m.storage.as_deref());
+    let effective_filename = query.filename.or(meta_filename).unwrap_or("");
+    let preview_kind = att_preview::kind(&json!({
+        "filename": effective_filename,
+        "mimeType": meta_mime.unwrap_or(""),
+    }));
+    let max_bytes = att_preview::max_bytes(preview_kind) as i64;
+    let too_large_msg = match preview_kind {
+        Some(att_preview::Kind::Zip) | None => zip_directory::TOO_LARGE,
+        _ => "This file exceeds the 1 MiB preview limit.",
+    };
+
+    if has_table(db, "zip_attachments") {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT filename, CASE WHEN length(data) <= ?5 THEN data END FROM main.zip_attachments
+                 WHERE account_id COLLATE BINARY = ?1 AND email_id COLLATE BINARY = ?2
+                   AND attachment_id COLLATE BINARY = ?3
+                   AND EXISTS (
+                       SELECT 1 FROM main.messages
+                       WHERE account_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2
+                         AND has_body = 1 AND text_body IS NOT NULL
+                   )
+                 GROUP BY attachment_id COLLATE BINARY
+                 HAVING count(*) = 1 AND typeof(data) = 'blob' AND filename <> ''
+                   AND (?4 IS NULL OR filename COLLATE BINARY = ?4)",
+            )
+            .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?;
+        if let Some((zip_name, opt_bytes)) = stmt
+            .query_row(
+                params![
+                    query.account_id,
+                    query.email_id,
+                    query.attachment_id,
+                    query.filename,
+                    zip_directory::MAX_BYTES
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .optional()
+            .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?
+        {
+            let bytes =
+                opt_bytes.ok_or_else(|| error_envelope("too-large", zip_directory::TOO_LARGE))?;
+            return preview_attachment_bytes(
+                query.filename.unwrap_or(&zip_name),
+                meta_mime,
+                &bytes,
+                true,
+            );
+        }
+    }
+
+    if msg_exists && has_table(db, "attachment_bytes") {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT CASE WHEN length(data) <= ?4 THEN data END
+                 FROM main.attachment_bytes
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND email_id COLLATE BINARY = ?2
+                   AND attachment_id COLLATE BINARY = ?3
+                 LIMIT 1",
+            )
+            .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?;
+        if let Some(opt_bytes) = stmt
+            .query_row(
+                params![
+                    query.account_id,
+                    query.email_id,
+                    query.attachment_id,
+                    max_bytes
+                ],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map_err(|_| error_envelope("invalid-data-preview", "Invalid cached mail snapshot"))?
+        {
+            let bytes = opt_bytes.ok_or_else(|| error_envelope("too-large", too_large_msg))?;
+            return preview_attachment_bytes(effective_filename, meta_mime, &bytes, false);
+        }
+    }
+
+    if msg_exists && att_meta.is_some() && has_table(db, "blobs") {
+        let blob_id = storage_url
+            .and_then(|s| s.strip_prefix("local:"))
+            .unwrap_or(query.attachment_id);
+        if !blob_id.is_empty() {
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT CASE WHEN length(data) <= ?2 THEN data END
+                     FROM main.blobs WHERE id COLLATE BINARY = ?1 LIMIT 1",
+                )
+                .map_err(|_| {
+                    error_envelope("invalid-data-preview", "Invalid cached mail snapshot")
+                })?;
+            if let Some(opt_bytes) = stmt
+                .query_row(params![blob_id, max_bytes], |row| {
+                    row.get::<_, Option<Vec<u8>>>(0)
+                })
+                .optional()
+                .map_err(|_| {
+                    error_envelope("invalid-data-preview", "Invalid cached mail snapshot")
+                })?
+            {
+                let bytes = opt_bytes.ok_or_else(|| error_envelope("too-large", too_large_msg))?;
+                return preview_attachment_bytes(effective_filename, meta_mime, &bytes, false);
+            }
+        }
+    }
+
+    Err(error_envelope(
+        "not-found",
+        "That attachment is no longer available.",
+    ))
 }
 
 fn normalize_folder_entry(folder: &mut Value, is_gmail: bool) {
@@ -1805,39 +2094,165 @@ fn normalize_folder_entry(folder: &mut Value, is_gmail: bool) {
     }
 }
 
+fn active_snooze_sql(msg_alias: &str, has_thread_id: bool) -> String {
+    let thread_expr = if has_thread_id {
+        format!("COALESCE(NULLIF({msg_alias}.thread_id, ''), {msg_alias}.id)")
+    } else {
+        format!("{msg_alias}.id")
+    };
+    format!(
+        "EXISTS (
+             SELECT 1 FROM main.snooze s
+             WHERE s.account_id COLLATE BINARY = {msg_alias}.account_id
+               AND s.thread_id COLLATE BINARY = {thread_expr}
+               AND s.until_iso COLLATE BINARY > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         )"
+    )
+}
+
+#[derive(Clone, Copy)]
+struct MailboxFilterCaps {
+    cols: SummaryColumns,
+    has_snooze: bool,
+    has_gmail_messages: bool,
+    has_folder_well_known: bool,
+    has_folder_provider_id: bool,
+}
+
+impl MailboxFilterCaps {
+    fn detect(db: &Connection, cols: SummaryColumns) -> Self {
+        let has_gmail_messages = cols.has_gmail_id && has_table(db, "gmail_messages");
+        Self {
+            cols,
+            has_snooze: has_table(db, "snooze"),
+            has_gmail_messages,
+            has_folder_well_known: has_table(db, "folders")
+                && has_column(db, "folders", "well_known"),
+            has_folder_provider_id: has_gmail_messages
+                && has_table(db, "folders")
+                && has_column(db, "folders", "provider_id"),
+        }
+    }
+
+    fn push_common_non_junk(
+        &self,
+        msg_alias: &str,
+        exclude_sent_drafts: bool,
+        out: &mut Vec<String>,
+    ) {
+        out.push(format!(
+            "{msg_alias}.folder_path COLLATE BINARY != '__search__'"
+        ));
+        if self.cols.has_is_draft {
+            out.push(format!("COALESCE({msg_alias}.is_draft, 0) = 0"));
+        }
+        if self.has_folder_well_known {
+            let well_list = if exclude_sent_drafts {
+                "('sent', 'sentitems', 'drafts', 'trash', 'deleteditems', 'spam', 'junk', 'junkemail')"
+            } else {
+                "('trash', 'deleteditems', 'spam', 'junk', 'junkemail')"
+            };
+            out.push(format!(
+                "NOT EXISTS (
+                     SELECT 1 FROM main.folders f
+                     WHERE f.account_id COLLATE BINARY = {msg_alias}.account_id
+                       AND f.path COLLATE BINARY = {msg_alias}.folder_path
+                       AND lower(replace(replace(COALESCE(f.well_known, ''), '-', ''), '_', '')) IN {well_list}
+                 )"
+            ));
+        }
+        if self.has_gmail_messages {
+            let has_trash_or_spam = gmail_has_trash_or_spam_sql();
+            out.push(gmail_short_circuit_filter_for(
+                msg_alias,
+                &format!(
+                    "SELECT 1 FROM main.gmail_messages gm
+                     WHERE gm.account_id COLLATE BINARY = {msg_alias}.account_id
+                       AND gm.provider_id COLLATE BINARY = {msg_alias}.gmail_id
+                       AND json_valid(gm.labels_json)
+                       AND json_type(gm.labels_json) = 'array'
+                       AND {has_trash_or_spam}"
+                ),
+            ));
+        }
+    }
+
+    fn unread_exclusions_sql(&self, msg_alias: &str) -> String {
+        let mut parts = Vec::new();
+        self.push_common_non_junk(msg_alias, true, &mut parts);
+        if self.has_snooze {
+            parts.push(format!(
+                "NOT {}",
+                active_snooze_sql(msg_alias, self.cols.has_thread_id)
+            ));
+        }
+        parts.join(" AND ")
+    }
+
+    fn snoozed_inclusion_sql(&self, msg_alias: &str) -> String {
+        if !self.has_snooze {
+            return "0 = 1".to_owned();
+        }
+        let mut parts = Vec::new();
+        self.push_common_non_junk(msg_alias, true, &mut parts);
+        parts.push(active_snooze_sql(msg_alias, self.cols.has_thread_id));
+        parts.join(" AND ")
+    }
+}
+
 fn count_virtual_folder_totals(
     db: &Connection,
     account_id: &str,
+    caps: MailboxFilterCaps,
     has_messages: bool,
-    has_starred: bool,
-) -> Result<(i64, i64), Value> {
+) -> Result<(i64, i64, i64, i64), Value> {
     if !has_messages {
-        return Ok((0, 0));
+        return Ok((0, 0, 0, 0));
     }
-    if has_starred {
-        let mut stmt = db
-            .prepare_cached(
-                "SELECT COALESCE(SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0)
-                 FROM main.messages
-                 WHERE account_id COLLATE BINARY = ?1",
-            )
-            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
-        stmt.query_row([account_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))
+    let unread_cond = caps.unread_exclusions_sql("messages");
+    let unread_expr =
+        format!("COALESCE(SUM(CASE WHEN unread = 1 AND {unread_cond} THEN 1 ELSE 0 END), 0)");
+    let starred_expr = if caps.cols.has_starred {
+        "COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0)"
     } else {
-        let mut stmt = db
-            .prepare_cached(
-                "SELECT COALESCE(SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END), 0)
-                 FROM main.messages
-                 WHERE account_id COLLATE BINARY = ?1",
-            )
-            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
-        let unread = stmt
-            .query_row([account_id], |row| row.get(0))
-            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
-        Ok((unread, 0))
-    }
+        "0"
+    };
+    let snoozed_expr = if caps.has_snooze {
+        let snoozed_cond = caps.snoozed_inclusion_sql("messages");
+        format!("COALESCE(SUM(CASE WHEN {snoozed_cond} THEN 1 ELSE 0 END), 0)")
+    } else {
+        "0".to_owned()
+    };
+    let snoozed_inbox_unread_expr = if caps.has_snooze {
+        let active = active_snooze_sql("messages", caps.cols.has_thread_id);
+        let inbox_folder_match = if caps.has_folder_well_known {
+            "(lower(messages.folder_path) = 'inbox' OR EXISTS (SELECT 1 FROM main.folders f WHERE f.account_id COLLATE BINARY = messages.account_id AND f.path COLLATE BINARY = messages.folder_path AND lower(COALESCE(f.well_known, '')) = 'inbox'))"
+        } else {
+            "lower(messages.folder_path) = 'inbox'"
+        };
+        let draft_guard = if caps.cols.has_is_draft {
+            " AND COALESCE(messages.is_draft, 0) = 0"
+        } else {
+            ""
+        };
+        format!(
+            "COALESCE(SUM(CASE WHEN unread = 1{draft_guard} AND {inbox_folder_match} AND {active} THEN 1 ELSE 0 END), 0)"
+        )
+    } else {
+        "0".to_owned()
+    };
+    let sql = format!(
+        "SELECT {unread_expr}, {starred_expr}, {snoozed_expr}, {snoozed_inbox_unread_expr}
+         FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1"
+    );
+    let mut stmt = db
+        .prepare_cached(&sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
+    stmt.query_row([account_id], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })
+    .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))
 }
 
 fn virtual_folder_view(
@@ -1876,7 +2291,14 @@ pub(crate) fn handle_list_accounts_with_db(db: &Connection) -> Result<Value, Val
         return Err(error_envelope("mail_db", "Accounts query failed."));
     }
     let has_messages = has_table(db, "messages");
-    let has_starred = has_messages && SummaryColumns::detect(db).has_starred;
+    let caps = MailboxFilterCaps::detect(
+        db,
+        if has_messages {
+            SummaryColumns::detect(db)
+        } else {
+            SummaryColumns::default()
+        },
+    );
     let mut views = morrow_mail_engine::storage::account_views(db);
 
     for view in &mut views {
@@ -1969,8 +2391,33 @@ pub(crate) fn handle_list_accounts_with_db(db: &Connection) -> Result<Value, Val
             }
         }
 
-        let (unread_total, starred_total) =
-            count_virtual_folder_totals(db, &account_id, has_messages, has_starred)?;
+        let (unread_total, starred_total, snoozed_total, snoozed_inbox_unread) =
+            count_virtual_folder_totals(db, &account_id, caps, has_messages)?;
+        if snoozed_inbox_unread > 0 {
+            for folder in primary.iter_mut().chain(more.iter_mut()) {
+                let is_inbox = folder.get("wellKnownName").and_then(Value::as_str) == Some("inbox")
+                    || folder
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.eq_ignore_ascii_case("INBOX"));
+                if is_inbox {
+                    if let Some(folder_obj) = folder.as_object_mut() {
+                        let cur = folder_obj
+                            .get("unreadCount")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        folder_obj.insert(
+                            "unreadCount".into(),
+                            json!((cur - snoozed_inbox_unread).max(0)),
+                        );
+                    }
+                }
+            }
+            let cur_unread = obj.get("unreadCount").and_then(Value::as_i64).unwrap_or(0);
+            let adjusted_unread = (cur_unread - snoozed_inbox_unread).max(0);
+            obj.insert("unreadCount".into(), json!(adjusted_unread));
+            obj.insert("cachedPrimaryUnreadCount".into(), json!(adjusted_unread));
+        }
         let has_starred_folder = primary
             .iter()
             .chain(more.iter())
@@ -1979,6 +2426,10 @@ pub(crate) fn handle_list_accounts_with_db(db: &Connection) -> Result<Value, Val
             .iter()
             .chain(more.iter())
             .any(|f| f.get("id").and_then(Value::as_str) == Some("__morrow_unread__"));
+        let has_snoozed_folder = primary
+            .iter()
+            .chain(more.iter())
+            .any(|f| f.get("id").and_then(Value::as_str) == Some("__morrow_snoozed__"));
         if !has_starred_folder {
             primary.push(virtual_folder_view(
                 "__morrow_starred__",
@@ -1997,6 +2448,16 @@ pub(crate) fn handle_list_accounts_with_db(db: &Connection) -> Result<Value, Val
                 "unread",
                 unread_total,
                 "Unread is a filter. Mark a message unread instead.",
+            ));
+        }
+        if !has_snoozed_folder {
+            primary.push(virtual_folder_view(
+                "__morrow_snoozed__",
+                "Snoozed",
+                "snoozed",
+                "snoozed",
+                snoozed_total,
+                "Snoozed is a filter. Snooze a message or thread from its actions.",
             ));
         }
 
@@ -2281,10 +2742,14 @@ fn gmail_has_trash_or_spam_sql() -> &'static str {
       AND EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('TRASH', 'SPAM')))"
 }
 
-fn gmail_short_circuit_filter_sql(subquery_body: &str) -> String {
+fn gmail_short_circuit_filter_for(msg_alias: &str, subquery_body: &str) -> String {
     format!(
-        "(CASE WHEN messages.gmail_id IS NOT NULL AND messages.gmail_id != '' THEN NOT EXISTS ({subquery_body}) ELSE 1 END)"
+        "(CASE WHEN {msg_alias}.gmail_id IS NOT NULL AND {msg_alias}.gmail_id != '' THEN NOT EXISTS ({subquery_body}) ELSE 1 END)"
     )
+}
+
+fn gmail_short_circuit_filter_sql(subquery_body: &str) -> String {
+    gmail_short_circuit_filter_for("messages", subquery_body)
 }
 
 pub(crate) fn handle_list_from_cache_with_db(
@@ -2393,9 +2858,16 @@ pub(crate) fn handle_list_from_cache_with_db(
     let mut is_drafts_scope = false;
     let mut folder_initial_sync_done = true;
     let count_scope: ListCountScope;
-    let has_gmail_messages = cols.has_gmail_id && has_table(&cached.conn, "gmail_messages");
-    let has_folder_provider_id =
-        has_gmail_messages && has_column(&cached.conn, "folders", "provider_id");
+    let caps = MailboxFilterCaps::detect(&cached.conn, cols);
+    let has_gmail_messages = caps.has_gmail_messages;
+    let has_folder_provider_id = caps.has_folder_provider_id;
+    let has_any_snooze = caps.has_snooze
+        && cached
+            .conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM main.snooze)")
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
+            .unwrap_or(false);
+    let mut is_snooze_sensitive_scope = false;
 
     let filter_key = format!(
         "u={};tm={};att={};lf={};er={}:{};ret={}",
@@ -2429,17 +2901,25 @@ pub(crate) fn handle_list_from_cache_with_db(
                 }
             }
             "unread" => {
+                is_snooze_sensitive_scope = true;
+                let unread_exclusions = caps.unread_exclusions_sql("messages");
                 if let Some(ref rid) = retain_id {
                     let p = push_param(&mut bindings, rid.clone().into());
                     where_parts.push(format!(
-                        "(unread = 1 OR id COLLATE BINARY = {p}) AND EXISTS (SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = messages.account_id)"
+                        "(unread = 1 OR id COLLATE BINARY = {p}) AND EXISTS (SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = messages.account_id) AND {unread_exclusions}"
                     ));
                 } else {
-                    where_parts.push(
-                        "unread = 1 AND EXISTS (SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = messages.account_id)"
-                            .to_owned(),
-                    );
+                    where_parts.push(format!(
+                        "unread = 1 AND EXISTS (SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = messages.account_id) AND {unread_exclusions}"
+                    ));
                 }
+            }
+            "snoozed" => {
+                is_snooze_sensitive_scope = true;
+                let snoozed_inc = caps.snoozed_inclusion_sql("messages");
+                where_parts.push(format!(
+                    "{snoozed_inc} AND EXISTS (SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = messages.account_id)"
+                ));
             }
             "sent" => {
                 where_parts.push(
@@ -2545,6 +3025,13 @@ pub(crate) fn handle_list_from_cache_with_db(
                    AND ({lacks_inbox} OR {has_trash_or_spam})"
             )));
         }
+        is_snooze_sensitive_scope = true;
+        if caps.has_snooze {
+            where_parts.push(format!(
+                "NOT {}",
+                active_snooze_sql("messages", cols.has_thread_id)
+            ));
+        }
         count_scope = ListCountScope::Primary {
             boxes_json,
             filter_key,
@@ -2561,7 +3048,10 @@ pub(crate) fn handle_list_from_cache_with_db(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| error_envelope("unknown_folder", "Unknown synthetic folder"))?;
 
-        if folder_id == "__morrow_unread__" || folder_id == "__morrow_starred__" {
+        if folder_id == "__morrow_unread__"
+            || folder_id == "__morrow_starred__"
+            || folder_id == "__morrow_snoozed__"
+        {
             let acct_exists: bool = cached
                 .conn
                 .prepare_cached(
@@ -2576,10 +3066,18 @@ pub(crate) fn handle_list_from_cache_with_db(
             let pa = push_param(&mut bindings, account_id.to_owned().into());
             where_parts.push(format!("account_id COLLATE BINARY = {pa}"));
             if folder_id == "__morrow_unread__" {
+                is_snooze_sensitive_scope = true;
+                where_parts.push(caps.unread_exclusions_sql("messages"));
                 if let Some(ref rid) = retain_id {
                     let pr = push_param(&mut bindings, rid.clone().into());
                     where_parts.push(format!("(unread = 1 OR id COLLATE BINARY = {pr})"));
                 } else {
+                    where_parts.push("unread = 1".to_owned());
+                }
+            } else if folder_id == "__morrow_snoozed__" {
+                is_snooze_sensitive_scope = true;
+                where_parts.push(caps.snoozed_inclusion_sql("messages"));
+                if filter_unread {
                     where_parts.push("unread = 1".to_owned());
                 }
             } else if cols.has_starred {
@@ -2608,6 +3106,19 @@ pub(crate) fn handle_list_from_cache_with_db(
             is_drafts_scope = well_known
                 .as_deref()
                 .is_some_and(|w| w.eq_ignore_ascii_case("drafts"));
+            let is_inbox_folder = well_known
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case("inbox"))
+                || folder_id.eq_ignore_ascii_case("INBOX");
+            if is_inbox_folder {
+                is_snooze_sensitive_scope = true;
+                if caps.has_snooze {
+                    where_parts.push(format!(
+                        "NOT {}",
+                        active_snooze_sql("messages", cols.has_thread_id)
+                    ));
+                }
+            }
             folder_initial_sync_done = morrow_mail_engine::storage::is_folder_initial_sync_done(
                 &cached.conn,
                 account_id,
@@ -2805,89 +3316,96 @@ pub(crate) fn handle_list_from_cache_with_db(
         .and_then(|exact| exact.address.as_deref())
         .is_some_and(|addr| !addr.trim().is_empty());
     let has_expensive_filter = list_filter_raw.is_some() || has_exact_recipient;
-    let can_reuse_total = (query.offset > 0 && query.known_total.is_some_and(|n| n >= 0))
-        || cached.lookup_count(&count_scope).is_some();
+    let bypass_snooze_count_cache = has_any_snooze && is_snooze_sensitive_scope;
+    let can_reuse_total = !bypass_snooze_count_cache
+        && ((query.offset > 0 && query.known_total.is_some_and(|n| n >= 0))
+            || cached.lookup_count(&count_scope).is_some());
 
-    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) = if reveal_id.is_some()
-        || (has_expensive_filter && !can_reuse_total)
-    {
-        // Single-pass Phase 1 positioning / total without double full-folder scan.
-        let full_id_sql = format!(
-            "SELECT id FROM main.messages WHERE {where_sql}
+    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) =
+        if reveal_id.is_some() || (has_expensive_filter && !can_reuse_total) {
+            // Single-pass Phase 1 positioning / total without double full-folder scan.
+            let full_id_sql = format!(
+                "SELECT id FROM main.messages WHERE {where_sql}
                  ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}"
-        );
-        let all_ids: Vec<String> = {
-            let mut stmt = cached
-                .conn
-                .prepare_cached(&full_id_sql)
-                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-            let rows = stmt
-                .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
-                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-            rows
-        };
-        let total_len = all_ids.len() as i64;
-        if reveal_id.is_none() {
-            cached.insert_count(count_scope, total_len);
-        }
-        let eff_off = if let Some(target_id) = reveal_id.as_deref() {
-            if let Some(pos) = all_ids.iter().position(|id| id == target_id) {
-                (pos / limit_usize) * limit_usize
+            );
+            let all_ids: Vec<String> = {
+                let mut stmt = cached
+                    .conn
+                    .prepare_cached(&full_id_sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+                let rows = stmt
+                    .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+                rows
+            };
+            let total_len = all_ids.len() as i64;
+            if reveal_id.is_none() {
+                cached.insert_count(count_scope, total_len);
+            }
+            let eff_off = if let Some(target_id) = reveal_id.as_deref() {
+                if let Some(pos) = all_ids.iter().position(|id| id == target_id) {
+                    (pos / limit_usize) * limit_usize
+                } else {
+                    query.offset as usize
+                }
             } else {
                 query.offset as usize
-            }
+            };
+            let slice: Vec<String> = all_ids
+                .into_iter()
+                .skip(eff_off)
+                .take(limit_usize)
+                .collect();
+            (total_len, eff_off, slice)
         } else {
-            query.offset as usize
-        };
-        let slice: Vec<String> = all_ids
-            .into_iter()
-            .skip(eff_off)
-            .take(limit_usize)
-            .collect();
-        (total_len, eff_off, slice)
-    } else {
-        let total = if let Some(known) = query.known_total.filter(|&n| query.offset > 0 && n >= 0) {
-            known
-        } else if let Some(cached_total) = cached.lookup_count(&count_scope) {
-            cached_total
-        } else {
-            let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
-            let computed: i64 = cached
-                .conn
-                .prepare_cached(&count_sql)
-                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
-                .query_row(params_from_iter(&bindings), |row| row.get(0))
-                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
-            cached.insert_count(count_scope, computed);
-            computed
-        };
+            let total = if let Some(known) = query
+                .known_total
+                .filter(|&n| !bypass_snooze_count_cache && query.offset > 0 && n >= 0)
+            {
+                known
+            } else if let Some(cached_total) = (!bypass_snooze_count_cache)
+                .then(|| cached.lookup_count(&count_scope))
+                .flatten()
+            {
+                cached_total
+            } else {
+                let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
+                let computed: i64 = cached
+                    .conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
+                    .query_row(params_from_iter(&bindings), |row| row.get(0))
+                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
+                cached.insert_count(count_scope, computed);
+                computed
+            };
 
-        let mut page_bindings = bindings.clone();
-        let pl = push_param(&mut page_bindings, i64::from(query.limit).into());
-        let po = push_param(&mut page_bindings, i64::from(query.offset).into());
-        let id_sql = format!(
-            "SELECT id FROM main.messages WHERE {where_sql}
+            let mut page_bindings = bindings.clone();
+            let pl = push_param(&mut page_bindings, i64::from(query.limit).into());
+            let po = push_param(&mut page_bindings, i64::from(query.offset).into());
+            let id_sql = format!(
+                "SELECT id FROM main.messages WHERE {where_sql}
                  ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
                  LIMIT {pl} OFFSET {po}"
-        );
-        let ids: Vec<String> = {
-            let mut stmt = cached
-                .conn
-                .prepare_cached(&id_sql)
-                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-            let rows = stmt
-                .query_map(params_from_iter(&page_bindings), |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-            rows
+            );
+            let ids: Vec<String> = {
+                let mut stmt = cached
+                    .conn
+                    .prepare_cached(&id_sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+                let rows = stmt
+                    .query_map(params_from_iter(&page_bindings), |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+                rows
+            };
+            (total, query.offset as usize, ids)
         };
-        (total, query.offset as usize, ids)
-    };
 
     // Phase 2: Batch primary-key projection for <= limit matching rows (single query per chunk).
     let select_cols = cols.select_exprs_aliased(Some("m"));
@@ -3187,42 +3705,23 @@ fn handle_search_inner(
             has_fts_doc,
             &options,
             &search_terms,
+            true,
             limit as i64,
         )?;
-        if !fallback_ids.is_empty() {
-            if ids.is_empty() {
-                ids = fallback_ids;
-            } else {
-                let mut seen: HashSet<String> = ids.iter().cloned().collect();
-                for fid in fallback_ids {
-                    if seen.insert(fid.clone()) {
-                        ids.push(fid);
-                    }
-                }
-                let mut ts_stmt = tx
-                    .prepare_cached(
-                        "SELECT list_sort_ts FROM main.messages WHERE id COLLATE BINARY = ?1",
-                    )
-                    .map_err(|err| map_db_err(err, "mail_db", "Search sort failed."))?;
-                let mut with_ts: Vec<(String, i64)> = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let ts = ts_stmt
-                        .query_row([&id], |row| row.get::<_, i64>(0))
-                        .unwrap_or(0);
-                    with_ts.push((id, ts));
-                }
-                let asc = matches!(options.sort, Some(SortField::Date)) && options.ascending;
-                with_ts.sort_by(|a, b| {
-                    if asc {
-                        a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
-                    } else {
-                        b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0))
-                    }
-                });
-                with_ts.truncate(limit);
-                ids = with_ts.into_iter().map(|(id, _)| id).collect();
-            }
-        }
+        merge_fallback_search_ids(&tx, &mut ids, fallback_ids, &options, limit)?;
+    }
+    if query_has_cjk(options.query, &search_terms) && ids.len() < limit {
+        let cjk_ids = like_fallback_ids(
+            &tx,
+            cols,
+            has_fts,
+            has_fts_doc,
+            &options,
+            &search_terms,
+            false,
+            100,
+        )?;
+        merge_fallback_search_ids(&tx, &mut ids, cjk_ids, &options, limit)?;
     }
     if ids.is_empty() {
         return Ok(json!([]));
@@ -3404,6 +3903,73 @@ fn escape_like_pattern(term: &str) -> String {
     out
 }
 
+fn contains_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+fn query_has_cjk(query: &str, terms: &[&str]) -> bool {
+    query.chars().any(contains_cjk_char)
+        || terms.iter().any(|term| term.chars().any(contains_cjk_char))
+}
+
+fn merge_fallback_search_ids(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &mut Vec<String>,
+    fallback_ids: Vec<String>,
+    options: &Search<'_>,
+    limit: usize,
+) -> Result<(), Value> {
+    if fallback_ids.is_empty() {
+        return Ok(());
+    }
+    if ids.is_empty() {
+        *ids = fallback_ids;
+        ids.truncate(limit);
+        return Ok(());
+    }
+    let mut seen: HashSet<String> = ids.iter().cloned().collect();
+    let mut added = false;
+    for fid in fallback_ids {
+        if seen.insert(fid.clone()) {
+            ids.push(fid);
+            added = true;
+        }
+    }
+    if !added {
+        ids.truncate(limit);
+        return Ok(());
+    }
+    let mut ts_stmt = tx
+        .prepare_cached("SELECT list_sort_ts FROM main.messages WHERE id COLLATE BINARY = ?1")
+        .map_err(|err| map_db_err(err, "mail_db", "Search sort failed."))?;
+    let mut with_ts: Vec<(String, i64)> = Vec::with_capacity(ids.len());
+    for id in ids.drain(..) {
+        let ts = ts_stmt
+            .query_row([&id], |row| row.get::<_, i64>(0))
+            .unwrap_or(0);
+        with_ts.push((id, ts));
+    }
+    let asc = matches!(options.sort, Some(SortField::Date)) && options.ascending;
+    with_ts.sort_by(|a, b| {
+        if asc {
+            a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+        } else {
+            b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0))
+        }
+    });
+    with_ts.truncate(limit);
+    *ids = with_ts.into_iter().map(|(id, _)| id).collect();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn like_fallback_ids(
     tx: &rusqlite::Transaction<'_>,
     cols: SummaryColumns,
@@ -3411,6 +3977,7 @@ fn like_fallback_ids(
     has_fts_doc: bool,
     options: &Search<'_>,
     terms: &[&str],
+    exclude_indexed: bool,
     limit: i64,
 ) -> Result<Vec<String>, Value> {
     let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::new();
@@ -3421,15 +3988,18 @@ fn like_fallback_ids(
         };
     let mut filters: Vec<String> = Vec::new();
 
-    if has_fts && has_fts_doc {
-        filters.push(
-            "NOT EXISTS (SELECT 1 FROM main.message_fts_doc d WHERE d.message_id = m.id)"
-                .to_owned(),
-        );
-    } else if has_fts {
-        filters.push(
-            "NOT EXISTS (SELECT 1 FROM main.message_fts f WHERE f.message_id = m.id)".to_owned(),
-        );
+    if exclude_indexed {
+        if has_fts && has_fts_doc {
+            filters.push(
+                "NOT EXISTS (SELECT 1 FROM main.message_fts_doc d WHERE d.message_id = m.id)"
+                    .to_owned(),
+            );
+        } else if has_fts {
+            filters.push(
+                "NOT EXISTS (SELECT 1 FROM main.message_fts f WHERE f.message_id = m.id)"
+                    .to_owned(),
+            );
+        }
     }
 
     if let Some(account) = options.account.filter(|v| !v.is_empty()) {

@@ -1,6 +1,16 @@
-use std::{cmp::Ordering, fs, path::Path, time::Duration};
+use std::{
+    cmp::Ordering,
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use morrow_attachment_store::{
+    eml_preview, filename, fs_nofollow, preview, requests, save_list::TransferBudget, zip_pack,
+    FILE_BYTES,
+};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
@@ -894,4 +904,833 @@ pub(crate) fn handle_local_read_cached_body(
         ));
     }
     Ok(json!({ "email": opened["email"] }))
+}
+
+fn open_local_archive_rw(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+) -> Result<Option<Connection>, Value> {
+    db::check_db_sidecars(effects, directory, LOCAL_FOLDERS_DB)?;
+    let file = match effects.open_regular_profile_file(directory, LOCAL_FOLDERS_DB) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(error_envelope(
+                "local_archive",
+                "Local archive database is unavailable.",
+            ));
+        }
+    };
+    drop(file);
+
+    let db_path = directory.join(LOCAL_FOLDERS_DB);
+    let meta = fs::symlink_metadata(&db_path)
+        .map_err(|_| error_envelope("local_archive", "Local archive database is unavailable."))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(error_envelope(
+            "local_archive",
+            "Local archive path must be a regular file without symlinks.",
+        ));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(error_envelope(
+            "local_archive",
+            "Local archive path must not have extra hard links.",
+        ));
+    }
+
+    let canon_dir = super::updater::strip_windows_verbatim(
+        fs::canonicalize(directory)
+            .map_err(|_| error_envelope("local_archive", "Profile directory unavailable."))?,
+    );
+    let canon_db = canon_dir.join(LOCAL_FOLDERS_DB);
+    let conn = Connection::open_with_flags(
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| error_envelope("local_archive", "Local archive could not be opened."))?;
+    conn.busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
+        .map_err(|_| error_envelope("local_archive", "Local archive busy timeout failed."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| error_envelope("local_archive", "Local archive security policy failed."))?;
+    Ok(Some(conn))
+}
+
+fn map_att_err(err: morrow_attachment_store::Error) -> Value {
+    error_envelope(err.code, err.message)
+}
+
+fn collect_local_batch_items(is_single: bool, payload: &Value) -> Vec<(Option<String>, String)> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    if is_single {
+        if let Some(id) = payload
+            .get("emailId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let acc = payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            items.push((acc, id.to_owned()));
+        }
+        return items;
+    }
+    if let Some(arr) = payload.get("items").and_then(Value::as_array) {
+        for item in arr {
+            let acc = item
+                .get("accountId")
+                .or_else(|| payload.get("accountId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(id) = item
+                .get("emailId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if seen.insert(id.to_owned()) {
+                    items.push((acc, id.to_owned()));
+                }
+            }
+        }
+    }
+    items
+}
+
+pub(crate) fn handle_local_mark_read(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    channel: &str,
+    payload: &Value,
+) -> Result<(Value, Vec<String>), Value> {
+    let is_single = channel == "mail:markRead";
+    let restore_read = channel == "mail:markReadBatch"
+        && payload.get("restoreRead").and_then(Value::as_bool) == Some(true);
+    let target_unread: i64 = if restore_read {
+        1
+    } else if is_single {
+        let Some(is_read) = payload.get("isRead").and_then(Value::as_bool) else {
+            return Err(error_envelope(
+                "flags",
+                "Read state needs a true or false value.",
+            ));
+        };
+        i64::from(!is_read)
+    } else {
+        if payload
+            .get("isRead")
+            .is_some_and(|v| !v.is_null() && !v.is_boolean())
+        {
+            return Err(error_envelope(
+                "flags",
+                "Read state needs a true or false value.",
+            ));
+        }
+        let is_read = payload
+            .get("isRead")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        i64::from(!is_read)
+    };
+
+    let targets = collect_local_batch_items(is_single, payload);
+    if is_single && targets.is_empty() {
+        return Err(error_envelope(
+            "email-gone",
+            "That message is no longer in the mailbox.",
+        ));
+    }
+    if targets.is_empty() {
+        return Err(error_envelope("invalid", "Select at least one message."));
+    }
+
+    let mut conn = open_local_archive_rw(effects, directory)?
+        .ok_or_else(|| error_envelope("email-gone", "That message is no longer in the mailbox."))?;
+    let tx = conn
+        .transaction()
+        .map_err(|_| error_envelope("local_archive", "Local archive transaction failed."))?;
+
+    let mut outcomes = Vec::with_capacity(targets.len());
+    let mut updated_ids = Vec::new();
+    let mut touched_folders = Vec::new();
+
+    for (acct_hint, id) in targets {
+        if acct_hint
+            .as_deref()
+            .is_some_and(|a| !a.is_empty() && a != LOCAL_ACCOUNT_ID)
+        {
+            outcomes.push(json!({
+                "id": id,
+                "status": "failed",
+                "kind": "read",
+                "error": "That message is no longer in this mailbox.",
+            }));
+            continue;
+        }
+        let existing: Option<(String, i64, i64)> = tx
+            .query_row(
+                "SELECT folder_id, unread, starred FROM main.messages WHERE id COLLATE BINARY = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| error_envelope("local_archive", "Local archive query failed."))?;
+        let Some((folder_id, prior_unread, starred)) = existing else {
+            if is_single {
+                return Err(error_envelope(
+                    "email-gone",
+                    "That message is no longer in the mailbox.",
+                ));
+            }
+            outcomes.push(json!({
+                "id": id,
+                "status": "failed",
+                "kind": "read",
+                "error": "Message or account is no longer available.",
+            }));
+            continue;
+        };
+        tx.execute(
+            "UPDATE main.messages SET unread = ?1 WHERE id COLLATE BINARY = ?2",
+            params![target_unread, &id],
+        )
+        .map_err(|_| error_envelope("local_archive", "Local archive write failed."))?;
+        updated_ids.push(id.clone());
+        if !touched_folders.contains(&folder_id) {
+            touched_folders.push(folder_id.clone());
+        }
+        outcomes.push(json!({
+            "id": id,
+            "status": "completed",
+            "kind": "read",
+            "readUndoable": prior_unread != 0 && target_unread == 0,
+            "projection": {
+                "id": id,
+                "accountId": LOCAL_ACCOUNT_ID,
+                "folderId": folder_id,
+                "unread": target_unread != 0,
+                "isRead": target_unread == 0,
+                "isStarred": starred != 0,
+            }
+        }));
+    }
+
+    tx.commit()
+        .map_err(|_| error_envelope("local_archive", "Local archive commit failed."))?;
+    let mut res = json!({
+        "pending": [],
+        "outcomes": outcomes,
+        "opIds": [],
+        "updatedIds": updated_ids,
+    });
+    if is_single {
+        res["unread"] = json!(target_unread != 0);
+        res["isRead"] = json!(target_unread == 0);
+    }
+    Ok((res, touched_folders))
+}
+
+pub(crate) fn handle_local_toggle_star(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    channel: &str,
+    payload: &Value,
+) -> Result<(Value, Vec<String>), Value> {
+    let is_single = channel == "mail:toggleStar";
+    if payload
+        .get("isStarred")
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+    {
+        return Err(error_envelope("flags", "Star needs a true or false value."));
+    }
+    let explicit_star = payload.get("isStarred").and_then(Value::as_bool);
+    if !is_single && explicit_star.is_none() {
+        return Err(error_envelope("flags", "Star needs a true or false value."));
+    }
+
+    let targets = collect_local_batch_items(is_single, payload);
+    if is_single && targets.is_empty() {
+        return Err(error_envelope(
+            "email-gone",
+            "That message is no longer in the mailbox.",
+        ));
+    }
+    if targets.is_empty() {
+        return Err(error_envelope("invalid", "Select at least one message."));
+    }
+
+    let mut conn = open_local_archive_rw(effects, directory)?
+        .ok_or_else(|| error_envelope("email-gone", "That message is no longer in the mailbox."))?;
+    let tx = conn
+        .transaction()
+        .map_err(|_| error_envelope("local_archive", "Local archive transaction failed."))?;
+
+    let mut outcomes = Vec::with_capacity(targets.len());
+    let mut updated_ids = Vec::new();
+    let mut touched_folders = Vec::new();
+    let mut single_starred = explicit_star.unwrap_or(false);
+
+    for (acct_hint, id) in targets {
+        if acct_hint
+            .as_deref()
+            .is_some_and(|a| !a.is_empty() && a != LOCAL_ACCOUNT_ID)
+        {
+            outcomes.push(json!({
+                "id": id,
+                "status": "failed",
+                "kind": "star",
+                "error": "That message is no longer in this mailbox.",
+            }));
+            continue;
+        }
+        let existing: Option<(String, i64, i64)> = tx
+            .query_row(
+                "SELECT folder_id, unread, starred FROM main.messages WHERE id COLLATE BINARY = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| error_envelope("local_archive", "Local archive query failed."))?;
+        let Some((folder_id, unread, prior_starred)) = existing else {
+            if is_single {
+                return Err(error_envelope(
+                    "email-gone",
+                    "That message is no longer in the mailbox.",
+                ));
+            }
+            outcomes.push(json!({
+                "id": id,
+                "status": "failed",
+                "kind": "star",
+                "error": "Message or account is no longer available.",
+            }));
+            continue;
+        };
+        let next_starred = explicit_star.unwrap_or(prior_starred == 0);
+        single_starred = next_starred;
+        let next_val = i64::from(next_starred);
+        tx.execute(
+            "UPDATE main.messages SET starred = ?1 WHERE id COLLATE BINARY = ?2",
+            params![next_val, &id],
+        )
+        .map_err(|_| error_envelope("local_archive", "Local archive write failed."))?;
+        updated_ids.push(id.clone());
+        if !touched_folders.contains(&folder_id) {
+            touched_folders.push(folder_id.clone());
+        }
+        outcomes.push(json!({
+            "id": id,
+            "status": "completed",
+            "kind": "star",
+            "projection": {
+                "id": id,
+                "accountId": LOCAL_ACCOUNT_ID,
+                "folderId": folder_id,
+                "unread": unread != 0,
+                "isRead": unread == 0,
+                "isStarred": next_starred,
+            }
+        }));
+    }
+
+    tx.commit()
+        .map_err(|_| error_envelope("local_archive", "Local archive commit failed."))?;
+    let mut res = json!({
+        "pending": [],
+        "outcomes": outcomes,
+        "opIds": [],
+        "updatedIds": updated_ids,
+    });
+    if is_single {
+        res["isStarred"] = json!(single_starred);
+    }
+    Ok((res, touched_folders))
+}
+
+struct LocalMessageAttachmentSource {
+    folder_id: String,
+    subject: String,
+    attachments: Vec<Value>,
+}
+
+fn load_local_message_attachments(
+    conn: &Connection,
+    email_id: &str,
+) -> Result<LocalMessageAttachmentSource, Value> {
+    let row: Option<(String, String)> = conn
+        .prepare_cached("SELECT folder_id, info FROM main.messages WHERE id COLLATE BINARY = ?1")
+        .map_err(|_| error_envelope("local_archive", "Local message query failed."))?
+        .query_row([email_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(|_| error_envelope("local_archive", "Local message query failed."))?;
+    let Some((folder_id, info_json)) = row else {
+        return Err(error_envelope(
+            "not-found",
+            "That attachment is no longer available.",
+        ));
+    };
+    let info: Value = serde_json::from_str(&info_json).map_err(|_| {
+        error_envelope(
+            "local_archive",
+            "Local message metadata verification failed.",
+        )
+    })?;
+    let subject = info["subject"].as_str().unwrap_or("").to_owned();
+    let attachments = info
+        .get("attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(LocalMessageAttachmentSource {
+        folder_id,
+        subject,
+        attachments,
+    })
+}
+
+fn read_local_attachment_blob(
+    conn: &Connection,
+    email_id: &str,
+    attachment_id: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Value> {
+    if attachment_id.is_empty() {
+        return Err(error_envelope(
+            "not-found",
+            "That attachment is no longer available.",
+        ));
+    }
+    let opt_bytes: Option<Option<Vec<u8>>> = conn
+        .prepare_cached(
+            "SELECT CASE WHEN length(data) <= ?3 THEN data END
+             FROM main.attachments
+             WHERE message_id COLLATE BINARY = ?1 AND id COLLATE BINARY = ?2
+             LIMIT 1",
+        )
+        .map_err(|_| error_envelope("local_archive", "Local attachment query failed."))?
+        .query_row(params![email_id, attachment_id, max_bytes as i64], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|_| error_envelope("local_archive", "Local attachment query failed."))?;
+    let opt = opt_bytes
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    opt.ok_or_else(|| {
+        error_envelope(
+            "too-large",
+            "This attachment exceeds the maximum allowed size.",
+        )
+    })
+}
+
+fn resolve_local_save_target(payload: &Value, default_filename: &str) -> Result<PathBuf, Value> {
+    if let Some(target_str) = payload
+        .get("targetPath")
+        .or_else(|| payload.get("path"))
+        .or_else(|| payload.get("filePath"))
+        .and_then(Value::as_str)
+    {
+        let p = PathBuf::from(target_str);
+        fs_nofollow::ensure_clean_absolute_path(&p).map_err(map_att_err)?;
+        return Ok(p);
+    }
+    if let Some(dir_str) = payload.get("directory").and_then(Value::as_str) {
+        let dir = PathBuf::from(dir_str);
+        let (real_dir, _) = fs_nofollow::inspect_regular_dir(&dir).map_err(map_att_err)?;
+        let leaf = filename::PathStyle::native().basename(default_filename);
+        let leaf = if leaf.is_empty() || leaf == "." || leaf == ".." {
+            "attachment"
+        } else {
+            leaf
+        };
+        return Ok(real_dir.join(leaf));
+    }
+    Err(error_envelope("cancelled", "cancelled"))
+}
+
+pub(crate) fn handle_local_fetch_attachment_bytes(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let conn = open_local_archive_readonly(effects, directory)?
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let src = load_local_message_attachments(&conn, email_id)?;
+    let files = requests::select(
+        payload,
+        &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
+        &src.attachments,
+        false,
+    )
+    .map_err(map_att_err)?
+    .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
+    let max_bytes = payload
+        .get("maxBytes")
+        .and_then(Value::as_u64)
+        .map_or(FILE_BYTES, |v| (v as usize).min(FILE_BYTES));
+    let bytes = read_local_attachment_blob(&conn, email_id, att_id, max_bytes)?;
+    Ok(json!({ "type": "Buffer", "data": bytes }))
+}
+
+pub(crate) fn handle_local_preview_attachment_data(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    seed: Option<&Value>,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let query = morrow_ipc_dispatcher::domain::parse_preview_attachment_request(seed, payload)
+        .map_err(|err| json!(err))?;
+    if query.account_id != LOCAL_ACCOUNT_ID {
+        return Err(error_envelope(
+            "not-found",
+            "That attachment is no longer available.",
+        ));
+    }
+    let conn = open_local_archive_readonly(effects, directory)?
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let src = load_local_message_attachments(&conn, query.email_id)?;
+    let sel_payload = json!({
+        "accountId": LOCAL_ACCOUNT_ID,
+        "emailId": query.email_id,
+        "attachmentId": query.attachment_id,
+        "filename": query.filename,
+    });
+    let files = requests::select(
+        &sel_payload,
+        &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
+        &src.attachments,
+        false,
+    )
+    .map_err(map_att_err)?
+    .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let meta_filename = selected
+        .get("filename")
+        .or_else(|| selected.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(req_name) = query.filename {
+        if !meta_filename.is_empty() && req_name != meta_filename {
+            return Err(error_envelope(
+                "not-found",
+                "That attachment is no longer available.",
+            ));
+        }
+    }
+    let effective_filename = query.filename.unwrap_or(meta_filename);
+    let meta_mime = selected
+        .get("mimeType")
+        .or_else(|| selected.get("contentType"))
+        .and_then(Value::as_str);
+    let kind = preview::kind(&json!({
+        "filename": effective_filename,
+        "mimeType": meta_mime.unwrap_or(""),
+    }));
+    let max_bytes = preview::max_bytes(kind);
+    let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
+    let bytes = read_local_attachment_blob(&conn, query.email_id, att_id, max_bytes)?;
+    db::preview_attachment_bytes(effective_filename, meta_mime, &bytes, false)
+}
+
+pub(crate) fn handle_local_preview_attached_message(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    if payload.get("attachmentId").is_none_or(Value::is_null) {
+        return Err(error_envelope(
+            "invalid",
+            "Select an attached email in the message reader.",
+        ));
+    }
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let conn = open_local_archive_readonly(effects, directory)?
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let src = load_local_message_attachments(&conn, email_id)?;
+    let files = requests::select(
+        payload,
+        &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
+        &src.attachments,
+        false,
+    )
+    .map_err(map_att_err)?
+    .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    if !eml_preview::matches(selected) {
+        return Err(error_envelope(
+            "invalid",
+            "Select an attached email in the message reader.",
+        ));
+    }
+    if let Some(sz) = selected.get("size").and_then(Value::as_u64) {
+        if sz as usize > eml_preview::MAX_BYTES {
+            let err = eml_preview::too_large();
+            return Err(error_envelope(err.code, err.message));
+        }
+    }
+    let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
+    let raw = read_local_attachment_blob(&conn, email_id, att_id, eml_preview::MAX_BYTES).map_err(
+        |e| {
+            if e["error"]["code"].as_str() == Some("too-large") {
+                let err = eml_preview::too_large();
+                error_envelope(err.code, err.message)
+            } else {
+                e
+            }
+        },
+    )?;
+    eml_preview::parse(&raw).map_err(map_att_err)
+}
+
+pub(crate) fn handle_local_download_attachment(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let conn = open_local_archive_readonly(effects, directory)?
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let src = load_local_message_attachments(&conn, email_id)?;
+    let files = requests::select(
+        payload,
+        &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
+        &src.attachments,
+        false,
+    )
+    .map_err(map_att_err)?
+    .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let original_name = selected
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+
+    let has_rename = payload
+        .as_object()
+        .is_some_and(|m| m.contains_key("renameStem"));
+    let proposed = if has_rename {
+        let stem = payload["renameStem"].as_str().unwrap_or("");
+        if let Some(folder_id) = payload.get("folderId").and_then(Value::as_str) {
+            if folder_id != src.folder_id {
+                return Err(error_envelope(
+                    "source-unavailable",
+                    "This attachment is no longer available. Reopen the message before adding it.",
+                ));
+            }
+        }
+        if let Some(expected_name) = payload.get("filename").and_then(Value::as_str) {
+            if expected_name != original_name {
+                return Err(error_envelope(
+                    "source-unavailable",
+                    "This attachment is no longer available. Reopen the message before adding it.",
+                ));
+            }
+        }
+        let proposed_name = filename::proposed(stem, original_name).ok_or_else(|| {
+            error_envelope(
+                "invalid",
+                "Enter a valid filename without changing the original extension.",
+            )
+        })?;
+        Some(proposed_name)
+    } else {
+        None
+    };
+
+    if payload.get("canceled").and_then(Value::as_bool) == Some(true)
+        || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(error_envelope("cancelled", "cancelled"));
+    }
+
+    let default_name = proposed
+        .as_deref()
+        .or_else(|| payload.get("filename").and_then(Value::as_str))
+        .unwrap_or(original_name);
+    let target_path = resolve_local_save_target(payload, default_name)?;
+    let target_str = target_path.to_string_lossy().into_owned();
+    if has_rename
+        && !filename::native_target(&target_str, original_name, filename::PathStyle::native())
+    {
+        return Err(error_envelope(
+            "invalid",
+            "The chosen filename is invalid or changes the original extension. Try Save as… again.",
+        ));
+    }
+
+    let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
+    let bytes = read_local_attachment_blob(&conn, email_id, att_id, FILE_BYTES)?;
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| error_envelope("invalid", "Choose an absolute file destination."))?;
+    let leaf = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| error_envelope("invalid", "Invalid destination filename."))?;
+    let (written_path, _) = fs_nofollow::write_file_nofollow(parent, leaf, &bytes, has_rename)
+        .map_err(|e| {
+            if has_rename && e.code == "EEXIST" {
+                error_envelope(
+                    "name-taken",
+                    "That name is already taken. The existing file was kept. Choose another name.",
+                )
+            } else {
+                map_att_err(e)
+            }
+        })?;
+    Ok(json!({ "path": written_path }))
+}
+
+pub(crate) fn handle_local_download_attachments_zip(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let conn = open_local_archive_readonly(effects, directory)?
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let src = load_local_message_attachments(&conn, email_id)?;
+    let files = requests::select(
+        payload,
+        &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
+        &src.attachments,
+        true,
+    )
+    .map_err(map_att_err)?
+    .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    if files.is_empty() {
+        return Err(error_envelope(
+            "not-found",
+            "That attachment is no longer available.",
+        ));
+    }
+    if payload.get("canceled").and_then(Value::as_bool) == Some(true)
+        || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(error_envelope("cancelled", "cancelled"));
+    }
+
+    let default_name = payload
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| zip_pack::zip_download_name(&src.subject));
+    let target_path = resolve_local_save_target(payload, &default_name)?;
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| error_envelope("invalid", "Choose an absolute destination path."))?;
+    let _ = fs_nofollow::inspect_regular_dir(parent).map_err(map_att_err)?;
+    let leaf = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| error_envelope("invalid", "Invalid ZIP filename."))?;
+
+    let mut budget = TransferBudget::default();
+    let mut parts = Vec::with_capacity(files.len());
+    for file in &files {
+        let size_val = file.get("size").unwrap_or(&Value::Null);
+        let limit = budget.read_limit(size_val).map_err(map_att_err)?;
+        let att_id = file.get("id").and_then(Value::as_str).unwrap_or("");
+        let data = read_local_attachment_blob(&conn, email_id, att_id, limit)?;
+        budget.charge(data.len()).map_err(map_att_err)?;
+        let name = file
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment")
+            .to_owned();
+        parts.push(zip_pack::ZipPart { name, data });
+    }
+    let archive_bytes = zip_pack::pack_parts(&parts, || false, |_, _| {}).map_err(map_att_err)?;
+    let (written_path, _) = fs_nofollow::write_file_nofollow(parent, leaf, &archive_bytes, false)
+        .map_err(map_att_err)?;
+    Ok(json!({ "path": written_path }))
+}
+
+pub(crate) fn handle_local_open_attachment_externally(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let email_id = requests::message_id(payload)
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let conn = open_local_archive_readonly(effects, directory)?
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let src = load_local_message_attachments(&conn, email_id)?;
+    let files = requests::select(
+        payload,
+        &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
+        &src.attachments,
+        false,
+    )
+    .map_err(map_att_err)?
+    .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let selected = files
+        .first()
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    let raw_name = payload
+        .get("filename")
+        .and_then(Value::as_str)
+        .or_else(|| selected.get("filename").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
+    let bytes = read_local_attachment_blob(&conn, email_id, att_id, FILE_BYTES)?;
+
+    let base_tmp = std::env::temp_dir().join("morrow-mail-attachments");
+    let clean_dir = fs_nofollow::create_private_dir_nofollow(&base_tmp).map_err(map_att_err)?;
+    let safe_suffix: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')' | '[' | ']')
+            {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    let safe_suffix = if safe_suffix.is_empty() {
+        "attachment".to_owned()
+    } else {
+        safe_suffix
+    };
+    let nonce = super::now_epoch_ms();
+    let leaf = format!("{nonce}-{safe_suffix}");
+    let (written_path, _) =
+        fs_nofollow::write_file_nofollow(&clean_dir, &leaf, &bytes, true).map_err(map_att_err)?;
+    Ok(json!({ "path": written_path }))
 }
