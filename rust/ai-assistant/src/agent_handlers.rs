@@ -140,11 +140,15 @@ fn triage_is_stale(snapshot: Option<&Value>) -> bool {
     now_ms().saturating_sub(at) > STALE_MS
 }
 
-fn gate(cfg: &AiConfig, profile_dir: &Path) -> Option<(&'static str, &'static str)> {
-    if !cfg.has_key() {
+fn gate(
+    host: &dyn SpokeHost,
+    cfg: &AiConfig,
+    profile_dir: &Path,
+) -> Option<(&'static str, &'static str)> {
+    if !cfg.is_configured(host) {
         return Some((
             "needs_key",
-            "Choose ChatGPT or add an API key in Morrow Mail -> AI Setup.",
+            "Choose ChatGPT or add an API key in Settings -> AI.",
         ));
     }
     if !mailbox::has_accounts(profile_dir) {
@@ -157,14 +161,16 @@ fn gate(cfg: &AiConfig, profile_dir: &Path) -> Option<(&'static str, &'static st
 }
 
 pub fn home_payload(
+    host: &dyn SpokeHost,
     ai_dir: &Path,
     profile_dir: &Path,
     cfg: &AiConfig,
     extra: Option<Map<String, Value>>,
 ) -> Value {
+    crate::brain_handlers::reconcile_filing_store(ai_dir, profile_dir);
     let brain = BrainStore::load(ai_dir);
     let store = AgentStore::load(ai_dir);
-    let blocked = gate(cfg, profile_dir);
+    let blocked = gate(host, cfg, profile_dir);
     let snapshot = if blocked.is_none() {
         store.triage.as_ref()
     } else {
@@ -230,7 +236,12 @@ pub fn home_library_skills(ai_dir: &Path) -> Value {
     ok(Value::Array(list_library_skills(ai_dir, &store)))
 }
 
-pub fn refresh_taxonomy(ai_dir: &Path, profile_dir: &Path, cfg: &AiConfig) -> Value {
+pub fn refresh_taxonomy(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+) -> Value {
     let mut store = AgentStore::load(ai_dir);
     if let Some(triage) = store.triage.as_mut().and_then(Value::as_object_mut) {
         triage.insert("stale".into(), json!(true));
@@ -238,7 +249,7 @@ pub fn refresh_taxonomy(ai_dir: &Path, profile_dir: &Path, cfg: &AiConfig) -> Va
             return fail("ai-error", &e);
         }
     }
-    ok(home_payload(ai_dir, profile_dir, cfg, None))
+    ok(home_payload(host, ai_dir, profile_dir, cfg, None))
 }
 
 pub fn todo_update(
@@ -260,7 +271,7 @@ pub fn todo_update(
         if mark_read_completes_agent_todos(profile_dir) {
             "done"
         } else {
-            return ok(home_payload(ai_dir, profile_dir, cfg, None));
+            return ok(home_payload(host, ai_dir, profile_dir, cfg, None));
         }
     } else {
         return fail("ai-error", "That todo needs a message and a status.");
@@ -279,7 +290,7 @@ pub fn todo_update(
             {
                 let item_acc = clip_str(existing["accountId"].as_str().unwrap_or(""), 120);
                 if !item_acc.is_empty() && item_acc != account_id {
-                    return ok(home_payload(ai_dir, profile_dir, cfg, None));
+                    return ok(home_payload(host, ai_dir, profile_dir, cfg, None));
                 }
             }
         }
@@ -296,7 +307,7 @@ pub fn todo_update(
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
     }
-    let payload = home_payload(ai_dir, profile_dir, cfg, None);
+    let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
     host.emit_event("nativeAgent:homeUpdated", payload.clone());
     ok(payload)
 }
@@ -423,7 +434,7 @@ pub fn move_category(
         return fail("ai-error", "Move between Needs You, FYI, and Other.");
     };
     if !account_id.is_empty() && !stored_account.is_empty() && account_id != stored_account {
-        return ok(home_payload(ai_dir, profile_dir, cfg, None));
+        return ok(home_payload(host, ai_dir, profile_dir, cfg, None));
     }
 
     if let Some(items) = triage.get_mut("items").and_then(Value::as_array_mut) {
@@ -478,7 +489,7 @@ pub fn move_category(
         }),
     );
 
-    let payload = home_payload(ai_dir, profile_dir, cfg, None);
+    let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
     host.emit_event("nativeAgent:homeUpdated", payload.clone());
     ok(payload)
 }
@@ -520,6 +531,10 @@ pub fn execute_triage(
     cfg: &AiConfig,
     params: &Value,
 ) -> Value {
+    if gate(host, cfg, profile_dir).is_some() {
+        return home_payload(host, ai_dir, profile_dir, cfg, None);
+    }
+
     let automatic =
         params["source"].as_str() == Some("open") || params["automatic"].as_bool() == Some(true);
     if automatic {
@@ -529,12 +544,8 @@ pub fn execute_triage(
             extra.insert("reason".into(), json!("consent_required"));
             extra.insert("errorCode".into(), json!(CONSENT_REQUIRED_CODE));
             extra.insert("error".into(), json!(err));
-            return home_payload(ai_dir, profile_dir, cfg, Some(extra));
+            return home_payload(host, ai_dir, profile_dir, cfg, Some(extra));
         }
-    }
-
-    if gate(cfg, profile_dir).is_some() {
-        return home_payload(ai_dir, profile_dir, cfg, None);
     }
 
     let brain = BrainStore::load(ai_dir);
@@ -561,7 +572,7 @@ pub fn execute_triage(
             "accepted": true,
         }));
         let _ = store.save(ai_dir);
-        let payload = home_payload(ai_dir, profile_dir, cfg, None);
+        let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
         host.emit_event("nativeAgent:homeUpdated", payload.clone());
         return payload;
     }
@@ -601,7 +612,7 @@ pub fn execute_triage(
         }),
     ];
 
-    match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
         Ok(parsed) => {
             let mut sections = blank_sections(categories);
             let mut by_cat: HashMap<String, usize> = HashMap::new();
@@ -709,7 +720,7 @@ pub fn execute_triage(
                 "sections": sections,
             }));
             let _ = store.save(ai_dir);
-            let payload = home_payload(ai_dir, profile_dir, cfg, None);
+            let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
             host.emit_event("nativeAgent:homeUpdated", payload.clone());
             payload
         }
@@ -728,7 +739,7 @@ pub fn execute_triage(
             extra.insert("accepted".into(), json!(false));
             extra.insert("reason".into(), json!("error"));
             extra.insert("error".into(), json!(err));
-            home_payload(ai_dir, profile_dir, cfg, Some(extra))
+            home_payload(host, ai_dir, profile_dir, cfg, Some(extra))
         }
     }
 }
@@ -869,7 +880,7 @@ pub fn chat(
             ok(json!({ "intent": "triage", "turn": turn, "turns": turns, "triage": triage_data }))
         }
         "draft" => {
-            if let Some((_, err)) = gate(cfg, profile_dir) {
+            if let Some((_, err)) = gate(host, cfg, profile_dir) {
                 let (turn, turns) = append_chat_turn(
                     ai_dir,
                     json!({ "role": "agent", "kind": "draft", "text": err, "error": true }),
@@ -896,7 +907,8 @@ pub fn chat(
                     })).unwrap_or_default()
                 }),
             ];
-            let data = match chat_completions(cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+            let data = match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t))
+            {
                 Ok(parsed) => {
                     let body = clip_str(parsed["body"].as_str().unwrap_or(""), 2000);
                     if body.is_empty() {
@@ -935,8 +947,8 @@ pub fn chat(
             ok(json!({ "intent": "draft", "turn": turn, "turns": turns, "result": data }))
         }
         _ => {
-            if !cfg.has_key() {
-                let err = "Choose ChatGPT or add an API key in Morrow Mail -> AI Setup.";
+            if !cfg.is_configured(host) {
+                let err = "Choose ChatGPT or add an API key in Settings -> AI.";
                 let (turn, turns) = match append_chat_turn(
                     ai_dir,
                     json!({ "role": "agent", "kind": "chat", "text": err, "error": true }),
@@ -971,7 +983,7 @@ pub fn chat(
                     })).unwrap_or_default()
                 }),
             ];
-            let (reply_text, is_err) = match chat_completions(cfg, prompt, 0.2) {
+            let (reply_text, is_err) = match chat_completions(host, cfg, prompt, 0.2) {
                 Ok(t) => {
                     let c = clip_str(&t, 4000);
                     if c.is_empty() {
