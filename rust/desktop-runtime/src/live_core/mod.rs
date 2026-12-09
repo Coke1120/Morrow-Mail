@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
     },
     thread::{self, JoinHandle},
 };
@@ -26,6 +26,7 @@ use morrow_attachment_store::body_progress::BodyProgress;
 use morrow_ipc_dispatcher::{
     domain,
     session::{IpcSession, WindowKey},
+    spoke::SpokeHost,
     Window,
 };
 use morrow_mail_engine::transport::{IdleSignal, ImapIdleCancelHandle};
@@ -34,6 +35,7 @@ use morrow_secrets_store::{
     MemoryStore, SecretKey, SecretStore, StoreError, StoreErrorKind, VaultRecord, MEMORY_SERVICE,
 };
 use morrow_updater_policy::quiescence;
+use regex::Regex;
 use rusqlite::{Connection, InterruptHandle};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -779,6 +781,45 @@ impl<E: PlatformEffects> LiveCore<E> {
             core.push_debug_line("storage.normalize", &note);
         }
         if live_sqlite {
+            struct StartupAiMigrationHost<'a, E: PlatformEffects>(&'a LiveCore<E>);
+            impl<E: PlatformEffects> SpokeHost for StartupAiMigrationHost<'_, E> {
+                fn profile_dir(&self) -> Option<&Path> {
+                    Some(&self.0.directory)
+                }
+                fn window(&self) -> Window {
+                    Window::Main
+                }
+                fn reader_seed(&self) -> Option<&Value> {
+                    None
+                }
+                fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+                fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                    self.0.with_effects(|effects| effects.read_secret(account))
+                }
+                fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                    self.0
+                        .with_effects(|effects| effects.write_secret(account, secret_json))
+                }
+                fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                    self.0
+                        .with_effects(|effects| effects.delete_secret(account))
+                }
+                fn diagnostics_note(&mut self, stage: &str, message: &str) {
+                    self.0.push_debug_line(stage, message);
+                }
+            }
+            let mut startup_host = StartupAiMigrationHost(&core);
+            match morrow_agent_policy::ipc::migrate_legacy_plaintext_api_key(
+                &mut startup_host,
+                &core.directory,
+            ) {
+                Ok(true) => core.push_debug_line(
+                    "ai.migrate",
+                    "Migrated legacy plaintext AI API key to secure storage.",
+                ),
+                Ok(false) => {}
+                Err(err) => core.push_debug_line("ai.migrate", &err),
+            }
             handlers::recover_interrupted_scheduled_sends(&core);
             let worker_core = core.clone_without_scheduler();
             let wake_ref = Arc::clone(&core.scheduled_wake);
@@ -1062,7 +1103,8 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn push_debug_line(&self, stage: &str, message: &str) {
-        let redacted = message
+        let cleaned = redact_debug_credentials(message);
+        let redacted = cleaned
             .split_whitespace()
             .map(|tok| {
                 if tok.starts_with("sk-") || tok.starts_with("mmb_") || tok.len() > 36 {
@@ -1073,6 +1115,16 @@ impl<E: PlatformEffects> LiveCore<E> {
             })
             .collect::<Vec<_>>()
             .join(" ");
+        let text = redacted.trim();
+        if text.is_empty() {
+            return;
+        }
+        let source_raw = stage.trim();
+        let source = if source_raw.is_empty() {
+            "host"
+        } else {
+            source_raw
+        };
         let mut lines = match self.debug_lines.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -1082,8 +1134,10 @@ impl<E: PlatformEffects> LiveCore<E> {
         }
         lines.push(json!({
             "at": now_epoch_ms(),
-            "stage": stage,
-            "line": redacted,
+            "source": source,
+            "text": text,
+            "stage": source_raw,
+            "line": text,
         }));
     }
 
@@ -1251,11 +1305,39 @@ impl<E: PlatformEffects> LiveCore<E> {
         presentation: &str,
     ) -> Value {
         self.with_state(|state| state.live_reads += 1);
-        let result = self.with_mail_db(|cached| {
-            let row = db::read_receipt_email(&cached.conn, account_id, email_id)?;
-            document::receipt_html(&row, presentation, html::tokenize_simple_html)
-                .map_err(|err| error_envelope("receipt-pdf", &err.to_string()))
-        });
+        let result = if account_id == local_archive_read::LOCAL_ACCOUNT_ID {
+            self.with_effects(|effects| {
+                local_archive_read::read_local_receipt_email(effects, &self.directory, email_id)
+            })
+            .and_then(|row| {
+                let has_plain = row
+                    .text_body
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let effective = if presentation == "html"
+                    && row.html_body.as_deref().is_none_or(|s| s.trim().is_empty())
+                    && has_plain
+                {
+                    "plain"
+                } else {
+                    presentation
+                };
+                match document::receipt_html(&row, effective, html::tokenize_simple_html) {
+                    Ok(rendered) => Ok(rendered),
+                    Err(document::ReceiptError::NoText) if effective == "html" && has_plain => {
+                        document::receipt_html(&row, "plain", html::tokenize_simple_html)
+                            .map_err(|err| error_envelope("receipt-pdf", &err.to_string()))
+                    }
+                    Err(err) => Err(error_envelope("receipt-pdf", &err.to_string())),
+                }
+            })
+        } else {
+            self.with_mail_db(|cached| {
+                let row = db::read_receipt_email(&cached.conn, account_id, email_id)?;
+                document::receipt_html(&row, presentation, html::tokenize_simple_html)
+                    .map_err(|err| error_envelope("receipt-pdf", &err.to_string()))
+            })
+        };
         match result {
             Ok(html) => json!({ "value": { "html": html } }),
             Err(envelope) => json!({ "value": envelope }),
@@ -1466,6 +1548,17 @@ pub(crate) fn resolve_local_link_for_dir(
         }
         db::derive_db_local_link_proof(db, acct, msg, None)
     })
+}
+
+pub(crate) fn redact_debug_credentials(text: &str) -> String {
+    static BEARER_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bbearer\s+\S+").unwrap());
+    static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:sk-[A-Za-z0-9._-]{4,}|mmb_v1_[A-Za-z0-9._=-]+|mmb_[A-Za-z0-9._=-]+|ya29\.[A-Za-z0-9._-]+)")
+            .unwrap()
+    });
+    let pass1 = BEARER_RE.replace_all(text, "Bearer [redacted]");
+    TOKEN_RE.replace_all(&pass1, "[redacted]").into_owned()
 }
 
 pub fn error_envelope(code: &str, message: &str) -> Value {

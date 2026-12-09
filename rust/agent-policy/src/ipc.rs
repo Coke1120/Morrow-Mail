@@ -7,9 +7,29 @@ use morrow_ipc_dispatcher::{
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+pub use crate::runtime::migrate_legacy_plaintext_api_key;
+
 /// Handles IPC channels owned by this domain spoke.
 /// Returns `None` when the channel belongs elsewhere or is not yet migrated.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    dispatch_inner(host, channel, payload, true)
+}
+
+/// Dispatches IPC channels without migrating legacy `ai.json` credentials (for read-only smoke mode).
+pub fn dispatch_without_migration(
+    host: &mut dyn SpokeHost,
+    channel: &str,
+    payload: &Value,
+) -> Option<Value> {
+    dispatch_inner(host, channel, payload, false)
+}
+
+fn dispatch_inner(
+    host: &mut dyn SpokeHost,
+    channel: &str,
+    payload: &Value,
+    allow_migration: bool,
+) -> Option<Value> {
     if channel == "aiDraftWrite:replySuggestions" {
         match host.window() {
             Window::Main | Window::Compose => {}
@@ -58,6 +78,10 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         Ok(dir) => dir,
         Err(msg) => return is_ai_setup_channel(channel).then(|| json!({ "error": msg })),
     };
+
+    if allow_migration && is_ai_setup_channel(channel) {
+        let _ = runtime::migrate_legacy_plaintext_api_key(host, &profile_dir);
+    }
 
     let result = match channel {
         "host:aiGetConfig" => runtime::load_config_record(host, &profile_dir)
@@ -781,5 +805,122 @@ mod tests {
         let with_legacy =
             runtime::load_config_record_with_env(&host, &profile.0, Some("sk-env-1234")).unwrap();
         assert_eq!(with_legacy.host_record()["apiKey"], "sk-file-7777");
+    }
+
+    #[test]
+    fn legacy_plaintext_ai_json_migrates_to_secret_store_and_preserves_on_failure() {
+        let profile = TempProfile::new("legacy-migrate");
+        let ai_path = profile.0.join("ai.json");
+        runtime::write_json_atomic(
+            &ai_path,
+            &json!({
+                "baseUrl": "https://api.example.invalid/v1",
+                "model": "legacy-model",
+                "apiKey": "sk-legacy-plain-1234",
+                "authMode": "api_key",
+                "chatgptModel": "gpt-5"
+            }),
+        )
+        .unwrap();
+
+        // Failing SecretStore write or readback mismatch must preserve ai.json plaintext key untouched.
+        struct BrokenSecretHost<'a> {
+            profile: &'a Path,
+            stored: Option<String>,
+            fail_write: bool,
+        }
+        impl SpokeHost for BrokenSecretHost<'_> {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(self.profile)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(self.stored.clone())
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                if self.fail_write {
+                    return Err("Keychain locked".to_owned());
+                }
+                self.stored = Some(json!({ "apiKey": "sk-corrupted-readback" }).to_string());
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let mut fail_host = BrokenSecretHost {
+            profile: &profile.0,
+            stored: None,
+            fail_write: true,
+        };
+        assert!(migrate_legacy_plaintext_api_key(&mut fail_host, &profile.0).is_err());
+        assert_eq!(
+            runtime::read_json_or_empty(&ai_path)["apiKey"],
+            "sk-legacy-plain-1234"
+        );
+
+        let mut mismatch_host = BrokenSecretHost {
+            profile: &profile.0,
+            stored: None,
+            fail_write: false,
+        };
+        assert!(migrate_legacy_plaintext_api_key(&mut mismatch_host, &profile.0).is_err());
+        assert_eq!(
+            runtime::read_json_or_empty(&ai_path)["apiKey"],
+            "sk-legacy-plain-1234"
+        );
+
+        // Read-only smoke dispatch must leave legacy ai.json untouched on disk.
+        let mut smoke_host = TestHost::new(&profile.0, Window::AiSetup);
+        let smoke_cfg =
+            dispatch_without_migration(&mut smoke_host, "host:aiGetConfig", &Value::Null).unwrap();
+        assert_eq!(smoke_cfg["value"]["hasKey"], true);
+        assert_eq!(
+            runtime::read_json_or_empty(&ai_path)["apiKey"],
+            "sk-legacy-plain-1234"
+        );
+        assert!(!smoke_host.secrets.contains_key(runtime::API_KEY_SECRET));
+
+        // Live host:aiGetConfig migrates plaintext apiKey into SecretStore and strips ai.json atomically.
+        let mut live_host = TestHost::new(&profile.0, Window::AiSetup);
+        let live_cfg = live_host.call("host:aiGetConfig", Value::Null);
+        assert_eq!(live_cfg["value"]["hasKey"], true);
+        assert_eq!(live_cfg["value"]["keyHint"], "••••1234");
+        assert!(live_host.secrets[runtime::API_KEY_SECRET].contains("sk-legacy-plain-1234"));
+
+        let disk_raw = fs::read_to_string(&ai_path).unwrap();
+        assert!(!disk_raw.contains("sk-legacy-plain-1234"));
+        let disk_val: Value = serde_json::from_str(&disk_raw).unwrap();
+        assert!(disk_val.get("apiKey").is_none());
+        assert_eq!(disk_val["baseUrl"], "https://api.example.invalid/v1");
+        assert_eq!(disk_val["model"], "legacy-model");
+        assert_eq!(disk_val["authMode"], "api_key");
+        assert_eq!(disk_val["chatgptModel"], "gpt-5");
+
+        // Second migration call is a clean no-op.
+        assert!(!migrate_legacy_plaintext_api_key(&mut live_host, &profile.0).unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = fs::metadata(&ai_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let sym_dir = TempProfile::new("legacy-sym");
+            let outside = sym_dir.0.join("outside.json");
+            fs::write(&outside, r#"{"apiKey":"sk-outside-1234"}"#).unwrap();
+            symlink(&outside, sym_dir.0.join("ai.json")).unwrap();
+            let mut sym_host = TestHost::new(&sym_dir.0, Window::Main);
+            assert!(migrate_legacy_plaintext_api_key(&mut sym_host, &sym_dir.0).is_err());
+            assert!(!sym_host.secrets.contains_key(runtime::API_KEY_SECRET));
+        }
     }
 }

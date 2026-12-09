@@ -98,11 +98,23 @@ function seedReadOnlySmokeDb(profileDir) {
 function verifySmokeReadOnlySearch(parityExe, workDir) {
   const smokeDir = path.join(workDir, "smoke-readonly-profile");
   const dbPath = seedReadOnlySmokeDb(smokeDir);
+  const aiJsonPath = path.join(smokeDir, "ai.json");
+  fs.writeFileSync(
+    aiJsonPath,
+    JSON.stringify({
+      baseUrl: "https://api.example.invalid/v1",
+      model: "legacy-model",
+      apiKey: "sk-smoke-readonly-preserve-9999",
+    }),
+    { mode: 0o600 },
+  );
   const sidecars = ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal", "mail.sqlite.journal"];
   for (const name of sidecars) {
     assert.equal(fs.existsSync(path.join(smokeDir, name)), false, `Unexpected pre-existing sidecar ${name}`);
   }
   const beforeSha = sha256File(dbPath);
+  const beforeAiSha = sha256File(aiJsonPath);
+  const blockedExportPath = path.join(workDir, "smoke-readonly-export.txt");
 
   const searchSpecs = [
     { channel: "mail:searchLocal", query: "unindexedneedle", expectedId: "m-unindexed-body", preview: true },
@@ -120,6 +132,9 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
     { channel: "mail:searchSender", payload: { address: "idx@example.invalid", limit: 20 } },
     { channel: "mail:suggestRecipients", payload: { query: "idx", limit: 8 } },
     { channel: "mail:listScheduled", payload: { summary: true } },
+    { channel: "host:aiGetConfig" },
+    { channel: "host:getDebugLog", payload: { action: "export", targetPath: blockedExportPath, content: "blocked" } },
+    { channel: "host:updateManual" },
   ];
 
   const res = spawnSync(parityExe, ["--smoke-readonly", smokeDir], {
@@ -157,8 +172,17 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
   const scheduledReply = replies[searchSpecs.length + 3];
   assert.equal(scheduledReply?.value?.success, true);
   assert.equal(scheduledReply?.value?.data?.outboxTotal, 0);
+  const aiReply = replies[searchSpecs.length + 4];
+  assert.equal(aiReply?.value?.hasKey, true);
+  const exportReply = replies[searchSpecs.length + 5];
+  assert.equal(exportReply?.value?.success, false);
+  assert.equal(fs.existsSync(blockedExportPath), false, "--smoke-readonly must refuse debug log export");
+  const manualReply = replies[searchSpecs.length + 6];
+  assert.equal(manualReply?.value?.manualRequired, true);
+  assert.equal(manualReply?.value?.error, "Manual update in parity fixture.");
 
   assert.equal(sha256File(dbPath), beforeSha, "--smoke read paths mutated mail.sqlite SHA-256");
+  assert.equal(sha256File(aiJsonPath), beforeAiSha, "--smoke-readonly mutated ai.json SHA-256");
   for (const name of sidecars) {
     assert.equal(fs.existsSync(path.join(smokeDir, name)), false, `--smoke read paths created sidecar ${name}`);
   }
