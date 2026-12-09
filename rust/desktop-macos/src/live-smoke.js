@@ -151,10 +151,10 @@ assert(await rejection("morrow:configSetUndoSendDelaySeconds", 99) === "Undo sen
 
 // 2. Window state save + placement (desktop-runtime)
 const placement = await morrow.invoke("live:smokeWindowAction", {
-  action: "saveMainBounds", width: 860, height: 560,
+  action: "saveMainBounds", width: 840, height: 540,
 });
 assert(
-  placement?.bounds?.width === 860 && placement?.bounds?.height === 560,
+  placement?.bounds?.width === 840 && placement?.bounds?.height === 540,
   `Saved main window bounds did not round-trip: ${JSON.stringify(placement?.bounds)}`,
 );
 
@@ -309,8 +309,22 @@ assert(goodOpen?.readerOpen === true && goodOpen?.linkNoticeCount === 1,
   "Valid openURLs did not open native Reader");
 await wait(async () => {
   const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
-  return st?.readersClosed === 3 && st?.lastReaderKeepUnread === true;
+  return st?.readersClosed === 3 && st?.lastReaderKeepUnread === true && st?.childWindowCount === 0;
 }, "openURLs native Reader with keepUnread=true did not complete", 320);
+
+// Replace an open Reader window in-place via consecutive openURLs (Z2-04: no leaked child window or broken IPC)
+const replacedOpen = await morrow.invoke("live:smokeWindowAction", {
+  action: "simulateOpenUrls",
+  urls: [sealedUri, sealedUri],
+});
+assert(
+  replacedOpen?.readerOpen === true && replacedOpen?.childWindowCount === 1,
+  "Consecutive openURLs leaked extra Reader child windows: " + JSON.stringify(replacedOpen),
+);
+await wait(async () => {
+  const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+  return st?.readersClosed === 4 && st?.childWindowCount === 0;
+}, "Replaced native Reader did not run IPC and close cleanly", 320);
 
 // 6c. In-process secrets-store sandbox & updater-policy + quiescence gate
 const secretsSvc = await morrow.invoke("live:smokeWindowAction", { action: "secretsService" });
@@ -491,6 +505,19 @@ assert(cmdWRes?.matchedAction === "performClose:" && cmdWRes?.miniaturizable ===
 await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cmdWCompose.id })) === null,
   `Cmd+W did not close Compose window via windowShouldClose after ${JSON.stringify(cmdWRes)}`, 40);
 
+// Z2-03: Cmd+Q / terminate: must route open Compose windows through requestComposeClose instead of bypassing them.
+const cmdQCompose = await morrow.openComposeWindow({ title: "CmdQ Compose", subject: "Live Compose Assist", body: "Draft" });
+assert(cmdQCompose?.ok === true && Number.isSafeInteger(cmdQCompose.id), "Failed to open Cmd+Q Compose window");
+await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cmdQCompose.id })) === "Live Compose Ready — Morrow Mail",
+  "Cmd+Q Compose window did not become ready", 40);
+const termWithCompose = await morrow.invoke("live:smokeWindowAction", { action: "triggerTerminate" });
+assert(
+  termWithCompose?.terminated === false && termWithCompose?.shellClosed === false,
+  `terminate: bypassed open Compose protection: ${JSON.stringify(termWithCompose)}`,
+);
+await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cmdQCompose.id })) === null,
+  "terminate: did not drive Compose window through compose:requestClose", 40);
+
 const finalState = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
 assert(finalState?.pasteboardUnchanged === true, "Smoke run modified host NSPasteboard");
 
@@ -537,5 +564,13 @@ try {
 } catch (error) {
   assert(String(error?.message ?? error) === "Unsupported channel", `Unexpected error on mail:oauthStatus: ${error?.message ?? error}`);
 }
+
+// Z2-03: Resize Main without explicitly saving and terminate via NSApp terminate: to verify Cmd+Q persists bounds.
+const resizedMain = await morrow.invoke("live:smokeWindowAction", {
+  action: "resizeMainBounds", width: 860, height: 560,
+});
+assert(resizedMain === true, "Failed to resize Main window before terminate:");
+const armedTerm = await morrow.invoke("live:smokeWindowAction", { action: "armTerminateOnFinish" });
+assert(armedTerm === true, "Failed to arm terminate-on-finish");
 
 return "Live non-credential Rust IPC handlers passed in WKWebView";
